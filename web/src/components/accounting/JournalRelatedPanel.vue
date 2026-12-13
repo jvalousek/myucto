@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { btnOutlineSm } from '@/components/ui/buttonStyles'
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { formatDate, formatMoney } from '@/composables/useFormat'
-import { accountingApi, type JournalRelatedItem, type JournalLine } from '@/api/accounting'
+import { accountingApi, type JournalRelatedItem, type JournalLine, type JournalNote } from '@/api/accounting'
+import { ICONS } from '@/components/ui/buttonStyles'
 import JournalLinesTable from '@/components/accounting/JournalLinesTable.vue'
 import type { PermissionKey } from '@/security/permissions'
 
@@ -23,7 +24,15 @@ const props = withDefaults(defineProps<{
   entryId: number
   /** Ve draweru dává smysl přepnout náhled na protějšek; v seznamu ne. */
   showPreview?: boolean
-}>(), { showPreview: false })
+  /**
+   * Zápisy, které volající už vykresluje vedle tohoto panelu (sekce Zaúčtování
+   * na detailu dokladu ukazuje všechny zápisy dokladu pod sebou). Protějšek
+   * s takovým zápisem by se vypsal podruhé i s rozpadem na účty.
+   */
+  hideEntryIds?: number[]
+  /** Doklad, na jehož detailu panel je — sám sobě protějškem není. */
+  hideDocument?: { sourceType: JournalRelatedItem['source_type'], sourceId: number } | null
+}>(), { showPreview: false, hideEntryIds: () => [], hideDocument: null })
 
 const emit = defineEmits<{
   (e: 'preview', entryId: number): void
@@ -37,7 +46,13 @@ const { t } = useI18n()
 const auth = useAuthStore()
 
 const loading = ref(false)
-const items = ref<JournalRelatedItem[]>([])
+const allItems = ref<JournalRelatedItem[]>([])
+const items = computed(() => allItems.value.filter(it => {
+  if (props.hideDocument !== null
+    && it.source_type === props.hideDocument.sourceType
+    && it.source_id === props.hideDocument.sourceId) return false
+  return it.entry_id === null || !props.hideEntryIds.includes(it.entry_id)
+}))
 const truncated = ref(false)
 const failed = ref(false)
 
@@ -46,12 +61,12 @@ async function load(id: number) {
   failed.value = false
   try {
     const r = await accountingApi.getJournalRelated(id)
-    items.value = r.items
+    allItems.value = r.items
     truncated.value = r.truncated
-    emit('loaded', r.items.length)
+    emit('loaded', items.value.length)
   } catch {
     // Panel je doplňková navigace — když se nenačte, nesmí shodit celý detail zápisu.
-    items.value = []
+    allItems.value = []
     truncated.value = false
     failed.value = true
     emit('loaded', 0)
@@ -71,8 +86,15 @@ async function load(id: number) {
  */
 const relatedLines = ref<Record<number, JournalLine[]>>({})
 
+/**
+ * Poznámky protějšku. Poznámka k úhradě (typicky zapsaná u bankovního pohybu) patří
+ * k témuž případu jako doklad, proto ji doklad ukazuje taky; upravuje se v deníku
+ * nebo u pohybu, tady jen pro čtení.
+ */
+const relatedNotes = ref<Record<number, JournalNote[]>>({})
+
 async function loadRelatedLines(): Promise<void> {
-  const ids = items.value.map(i => i.entry_id).filter((id): id is number => id !== null)
+  const ids = items.value.map(i => i.entry_id).filter((id): id is number => id !== null && id !== props.entryId)
   await Promise.all(ids.map(async (id) => {
     if (relatedLines.value[id]) return
     try {
@@ -82,8 +104,18 @@ async function loadRelatedLines(): Promise<void> {
   }))
 }
 
+async function loadRelatedNotes(): Promise<void> {
+  const ids = items.value.map(i => i.entry_id).filter((id): id is number => id !== null && id !== props.entryId)
+  await Promise.all(ids.map(async (id) => {
+    if (relatedNotes.value[id]) return
+    try {
+      relatedNotes.value = { ...relatedNotes.value, [id]: await accountingApi.listJournalNotes(id) }
+    } catch { /* protějšek zůstane bez poznámek */ }
+  }))
+}
+
 watch(() => props.entryId, id => {
-  if (id > 0) void load(id).then(loadRelatedLines)
+  if (id > 0) void load(id).then(() => Promise.all([loadRelatedLines(), loadRelatedNotes()]))
 }, { immediate: true })
 
 function typeLabel(type: string): string {
@@ -103,10 +135,16 @@ function relationBadge(relation: JournalRelatedItem['relation']): string {
   return 'bg-accent-50 text-accent-700'
 }
 
-/** Alokovaná částka se ukazuje jen když se liší od celkové (splátka, souhrnná platba). */
+/**
+ * Alokovaná částka se ukazuje jen když se liší od celkové (splátka, souhrnná platba).
+ * Částka výdaje je záporná, kladná alokace na doklad ale vyjadřuje velikost — u ní se
+ * srovnává s absolutní částkou. Záporná alokace (dobropis v souhrnné platbě) se srovnává
+ * se znaménkem jako dosud, aby nezmizela u platby se stejnou absolutní částkou.
+ */
 function showsAllocation(it: JournalRelatedItem): boolean {
-  return it.allocated_amount !== null && it.amount !== null
-    && Math.abs(it.allocated_amount - it.amount) >= 0.005
+  if (it.allocated_amount === null || it.amount === null) return false
+  const amount = it.allocated_amount >= 0 ? Math.abs(it.amount) : it.amount
+  return Math.abs(it.allocated_amount - amount) >= 0.005
 }
 
 function canOpenDocument(it: JournalRelatedItem): boolean {
@@ -173,9 +211,22 @@ function onEntryClick(e: MouseEvent, entryId: number): void {
             Nezaúčtovaný protějšek je sám o sobě nález (saldo nesedí s deníkem),
             proto se místo prokliku vypíše důvod, ne prázdné místo.
           -->
-          <span v-if="it.entry_id === null"
+          <!-- Záloha se do deníku neúčtuje nikdy (účtuje se až úhrada) — neutrální štítek, ne nález. -->
+          <span v-if="it.entry_id === null && it.postable === false"
+                data-test="related-advance-not-postable"
+                class="rounded bg-neutral-100 px-1.5 py-0.5 text-xs font-medium text-neutral-600 whitespace-nowrap">
+            {{ t('accounting.journal.related.advance_not_postable') }}
+          </span>
+          <span v-else-if="it.entry_id === null"
                 class="rounded bg-warning-50 px-1.5 py-0.5 text-xs font-medium text-warning-600 whitespace-nowrap">
             {{ t('accounting.journal.related.not_posted') }}
+          </span>
+          <!-- Doklad zaúčtovaný právě prohlíženým zápisem (položka ze zůstatku v zápisu
+               původu, faktura krytá pohledávkou v zápisu položky) — odkaz sám na sebe nedává smysl. -->
+          <span v-else-if="it.entry_id === entryId && it.entry_posted"
+                data-test="related-posted-by-this-entry"
+                class="rounded bg-neutral-100 px-1.5 py-0.5 text-xs font-medium text-neutral-600 whitespace-nowrap">
+            {{ t('accounting.journal.related.posted_by_this_entry') }}
           </span>
           <template v-else>
             <button v-if="showPreview" type="button" @click="emit('preview', it.entry_id!)"
@@ -210,8 +261,15 @@ function onEntryClick(e: MouseEvent, entryId: number): void {
       <!-- Jak je protějšek zaúčtovaný. Přesně tohle účetní u vazby doklad ↔
            úhrada ověřuje nejčastěji a dosud kvůli tomu musel odskočit do deníku.
            Tatáž komponenta jako u prohlíženého zápisu, jen kompaktní. -->
-      <JournalLinesTable v-if="it.entry_id !== null && relatedLines[it.entry_id]?.length"
+      <JournalLinesTable v-if="it.entry_id !== null && it.entry_id !== entryId && relatedLines[it.entry_id]?.length"
         class="mt-2" dense :lines="relatedLines[it.entry_id]!" :context-date="it.date" />
+      <ul v-if="it.entry_id !== null && it.entry_id !== entryId && relatedNotes[it.entry_id]?.length" class="mt-2 space-y-1" data-test="related-entry-notes">
+        <li v-for="n in relatedNotes[it.entry_id]" :key="n.id" class="flex items-start gap-1 text-xs"
+          :class="n.pinned ? 'text-warning-600' : 'text-neutral-700'" :title="t('accounting.journal.related.note_title')">
+          <svg class="mt-0.5 h-3 w-3 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" /></svg>
+          <span class="whitespace-pre-wrap break-words">{{ n.body }}</span>
+        </li>
+      </ul>
       </li>
 
       <li v-if="truncated" class="bg-neutral-50 px-3 py-1.5 text-xs text-neutral-500">

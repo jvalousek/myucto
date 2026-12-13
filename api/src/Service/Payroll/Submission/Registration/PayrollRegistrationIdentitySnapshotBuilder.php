@@ -37,6 +37,7 @@ final class PayrollRegistrationIdentitySnapshotBuilder
             $this->object(
                 $source['identifier_sources'] ?? null,
                 'identifier_sources',
+                true,
             ),
             $identifiers,
         );
@@ -95,10 +96,12 @@ final class PayrollRegistrationIdentitySnapshotBuilder
         if ($normalizedScope['agenda_code'] === 'REGZEC25'
             && array_key_exists('regzec_a1', $source)
         ) {
+            $this->assertA1Identifier($identity, $identifiers);
             $regzecA1 = (new PayrollRegistrationA1SnapshotBuilder())->build(
                 $this->object($source['regzec_a1'], 'regzec_a1'),
                 $identity,
                 $normalizedScope,
+                ($source['employer_protected_labor_market'] ?? false) === true,
             );
         }
 
@@ -238,6 +241,12 @@ final class PayrollRegistrationIdentitySnapshotBuilder
             );
         }
 
+        $previousSurnames = $this->nullableText(
+            $source['previous_surnames'] ?? null,
+            100,
+            'identity.previous_surnames',
+        );
+
         return [
             'first_name' => $firstName,
             'last_name' => $lastName,
@@ -272,7 +281,11 @@ final class PayrollRegistrationIdentitySnapshotBuilder
             ),
             'source_effective_from' => $effectiveFrom,
             'source_effective_to' => $effectiveTo,
-        ];
+            // Klíč jen při nalezení dřívějšího příjmení: snímky osob bez změny
+            // příjmení zůstávají bajtově stejné.
+        ] + ($previousSurnames === null
+            ? []
+            : ['previous_surnames' => $previousSurnames]);
     }
 
     /**
@@ -560,6 +573,42 @@ final class PayrollRegistrationIdentitySnapshotBuilder
         ];
     }
 
+    /**
+     * Identifikátor v přihlášce A1 (`client/@bno`, ID 10057 a 10058): u českého
+     * státního občanství je rodné číslo nebo EČP povinné (EDV 1.4.0.6, podmínka
+     * P), datum narození a pohlaví se kontrolují proti rodnému číslu.
+     *
+     * @param array<string,mixed> $identity
+     * @param array{
+     *   birth_number:?string,ecp:?string,vcp:?string,
+     *   foreign_tax_identifier:?string
+     * } $identifiers
+     */
+    private function assertA1Identifier(array $identity, array $identifiers): void
+    {
+        if (($identity['citizenship_country_code'] ?? null) === 'CZ'
+            && $identifiers['birth_number'] === null
+            && $identifiers['ecp'] === null
+        ) {
+            $this->invalid(
+                'registration_identity_regzec_identity_incomplete',
+                'Zaměstnanec s českým státním občanstvím musí mít rodné číslo '
+                . 'nebo EČP - přihlášku REGZEC A1 ČSSZ bez nich nepřijme. '
+                . 'Doplňte je na ' . self::WHERE_IDENTIFIERS . '.',
+            );
+        }
+        // Rodné číslo občana SR narozeného po roce 1992 sestavení neodmítá,
+        // jen na něj upozorní kontrola profilu A1
+        // ({@see PayrollRegistrationSlovakBirthNumberRule}).
+        $problems = PayrollRegistrationBirthNumberConsistency::problems(
+            $identity,
+            $identifiers['birth_number'],
+        );
+        if ($problems !== []) {
+            $this->invalid($problems[0]['code'], $problems[0]['message']);
+        }
+    }
+
     /** @param array<string,mixed> $identity */
     private function hasAlternativeForeignIdentity(array $identity): bool
     {
@@ -570,9 +619,21 @@ final class PayrollRegistrationIdentitySnapshotBuilder
             && ($identity['sex'] ?? null) !== null;
     }
 
-    /** @return array<string,mixed> */
-    private function object(mixed $value, string $field): array
-    {
+    /**
+     * `$allowEmpty` pro mapy, které smějí být prázdné (osoba bez jakéhokoli
+     * identifikátoru nemá žádný zdroj): prázdné pole je v PHP zároveň
+     * seznam, takže by jinak prošlo jako poškozená struktura.
+     *
+     * @return array<string,mixed>
+     */
+    private function object(
+        mixed $value,
+        string $field,
+        bool $allowEmpty = false,
+    ): array {
+        if ($allowEmpty && $value === []) {
+            return [];
+        }
         if (!is_array($value) || array_is_list($value)) {
             $this->invalid(
                 'registration_identity_source_invalid',

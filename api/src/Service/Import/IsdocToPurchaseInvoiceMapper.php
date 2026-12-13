@@ -6,9 +6,11 @@ namespace MyInvoice\Service\Import;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Oss\OssItemPlanner;
+use MyInvoice\Service\PurchaseInvoice\VendorNumberDuplicates;
 
 /**
  * Mapper z ISDOC normalized array (z IsdocParser) na purchase_invoice draft.
@@ -47,7 +49,9 @@ final class IsdocToPurchaseInvoiceMapper
      *        {@see PurchaseInvoiceInboxScanner}, {@see AiPdfExtractor} i dropzone na
      *        novém dokladu zakládají po jednom a uživatel doklad stejně otevírá —
      *        u AI extrakce je kontrola dokonce nutná. Stav volí tedy volající.
-     * @return array{purchase_invoice_id:int, vendor_id:int, vendor_created:bool}
+     * @return array{purchase_invoice_id:int, vendor_id:int, vendor_created:bool, duplicate:bool, likely_duplicate?:bool}
+     *         `likely_duplicate` = doklad zůstal konceptem kvůli pravděpodobné duplicitě
+     *         s jiným datem vystavení, i když volající chtěl `received`.
      * @throws \InvalidArgumentException pokud ISDOC nemá vendor / patří jinému tenantovi
      */
     public function map(array $parsed, int $supplierId, int $userId, string $status = 'draft'): array
@@ -105,6 +109,8 @@ final class IsdocToPurchaseInvoiceMapper
                 throw new \InvalidArgumentException(sprintf('Položka č. %d: %s', $i + 1, $match->message));
             }
             $vatRateId = $match->id;
+            // ISDOC období plnění nenese; časové rozlišení 381 se rozpozná z popisu položky.
+            $accrual = AccrualPeriodDetector::detect((string) ($line['description'] ?? ''));
             $items[] = [
                 'description'            => (string) ($line['description'] ?? ''),
                 'quantity'               => (float) ($line['quantity'] ?? 1),
@@ -114,6 +120,10 @@ final class IsdocToPurchaseInvoiceMapper
                 'unit_price_without_vat' => (float) ($line['unit_price_without_vat'] ?? 0),
                 'vat_rate_id'            => $vatRateId,
                 'order_index'            => $i,
+                'accrual_from'           => $accrual['from'] ?? null,
+                'accrual_to'             => $accrual['to'] ?? null,
+                'seller_item_code'       => $line['seller_item_code'] ?? null,
+                'item_ean'               => $line['item_ean'] ?? null,
             ];
         }
 
@@ -125,22 +135,28 @@ final class IsdocToPurchaseInvoiceMapper
             ? (bool) $vendor['is_vat_payer']
             : null;
 
+        // Datum přijetí z dokladu, ne den importu. Pravidlo (vystavení → DUZP → dnešek,
+        // budoucí datum nikdy) je od migrace 1848 sdílené se všemi ostatními importními
+        // kanály — viz {@see ImportedReceivedDatePolicy}. Dřív tenhle mapper preferoval
+        // DUZP před vystavením; sjednoceno, protože doklad nelze držet dřív, než vznikl.
+        $receivedAt = ImportedReceivedDatePolicy::resolve(
+            ImportedReceivedDatePolicy::modeForSupplier($this->db, $supplierId),
+            $parsed['issue_date'] ?? null,
+            $parsed['tax_date'] ?? null,
+        );
+        $documentKind = $this->mapDocumentKind((string) ($parsed['invoice_type'] ?? 'invoice'));
+
         $payload = [
             'vendor_id'             => $resolved['id'],
             'vendor_is_vat_payer'   => $docVendorPayer
                 ?? $resolved['is_vat_payer']
                 ?? $this->liveVendorVatPayer((int) $resolved['id']),
             'vendor_invoice_number' => $this->safeVarsymbol((string) ($parsed['varsymbol'] ?? '')),
-            'document_kind'         => $this->mapDocumentKind((string) ($parsed['invoice_type'] ?? 'invoice')),
+            'document_kind'         => $documentKind,
             'issue_date'            => (string) ($parsed['issue_date'] ?? date('Y-m-d')),
-            'tax_date'              => $parsed['tax_date'] !== null ? (string) $parsed['tax_date'] : null,
+            'tax_date'              => ImportedTaxDatePolicy::resolve($parsed['tax_date'] ?? null, null, $parsed['issue_date'] ?? null, $documentKind),
             'due_date'              => (string) ($parsed['due_date'] ?? date('Y-m-d', strtotime('+14 days'))),
-            // Datum vlastního dokladu, ne datum importu. Na období odpočtu to nemá vliv —
-            // o tom rozhoduje `received_at_source` (viz níž) — ale migrace tisíce let
-            // starých dokladů jinak vyrobí sloupec „Datum přijetí", ve kterém má celá
-            // historie firmy dnešek. Dnešní datum zůstává jen tam, kde doklad žádné
-            // vlastní nemá, a budoucí datum se nedosazuje nikdy.
-            'received_at'           => self::receivedAtFromDocument($parsed),
+            'received_at'           => $receivedAt['date'],
             // C6 (§ 73/1/a): received_at je jen otisk dat ze souboru, ne vědomé zadání data
             // držení dokladu účetní → 'import', aby VatLedgerService neposunul odpočet.
             'received_at_source'    => 'import',
@@ -172,11 +188,13 @@ final class IsdocToPurchaseInvoiceMapper
 
         // Dedup guard — pokud (supplier, vendor, vendor_invoice_number, issue_date) tuple
         // už v systému je, vrátíme existující ID místo házení SQL duplicate key error.
+        // Stornovaný doklad neblokuje: nový vznikne s dalším pořadím čísla dodavatele.
         $existingId = $this->repo->findIdByVendorInvoice(
             $supplierId,
             $resolved['id'],
             (string) $payload['vendor_invoice_number'],
             (string) $payload['issue_date'],
+            activeOnly: true,
         );
         if ($existingId !== null) {
             return [
@@ -186,8 +204,29 @@ final class IsdocToPurchaseInvoiceMapper
                 'duplicate'           => true,
             ];
         }
+        $payload['vendor_number_seq'] = $this->repo->importDuplicateSeq(
+            $supplierId, $resolved['id'], (string) $payload['vendor_invoice_number'], (string) $payload['issue_date'],
+        );
+        // Tentýž doklad s jiným datem vystavení (převzatý dřív, nebo z jiného zdroje) unikátní
+        // index nechytí. Neblokuje, ale doklad nevznikne jako přijatý: zůstane konceptem
+        // s varováním, ať ho účetní porovná dřív, než vstoupí do nákladů a DPH.
+        $likelyDuplicates = VendorNumberDuplicates::likely(
+            $this->db->pdo(), $supplierId, (int) $resolved['id'],
+            (string) $payload['vendor_invoice_number'], (string) $payload['issue_date'],
+        );
+        if ($likelyDuplicates !== []) {
+            $payload['status'] = 'draft';
+        }
 
         $id = $this->repo->createDraft($payload, $userId, $supplierId);
+        if ($likelyDuplicates !== []) {
+            $this->repo->flagLikelyVendorDuplicate($id, $supplierId, $likelyDuplicates);
+        }
+        // Soubor bez čitelného data vystavení i DUZP → datum přijetí je NÁHRADA. Ať to
+        // uživatel vidí na dokladu, ne aby to tiše prošlo (stejný box jako varování DPH níž).
+        if ($receivedAt['fell_back']) {
+            $this->repo->appendExtractionWarning($id, $supplierId, ImportedReceivedDatePolicy::fallbackWarning());
+        }
         $this->repo->replaceItems($id, $items);
         $this->calc->recompute($id);
 
@@ -212,6 +251,16 @@ final class IsdocToPurchaseInvoiceMapper
             }
         }
 
+        // Rozpory souboru se sebou samým (příznak nedaňového dokladu proti uvedené DPH,
+        // řádky proti rekapitulaci). Import nezastaví, ale uživatel je musí vidět.
+        foreach ((array) ($parsed['file_issues'] ?? []) as $issue) {
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, (string) $issue);
+            } catch (\Throwable) {
+                // Varování je „nice to have" — faktura už je vytvořená.
+            }
+        }
+
         // Auto-ČNB kurz pro non-CZK fakturu pokud ISDOC neobsahoval explicitní kurz
         $this->cnbApplier->applyIfMissing(
             $id,
@@ -224,12 +273,14 @@ final class IsdocToPurchaseInvoiceMapper
         // Zaokrouhlení „k úhradě" z ISDOC <LegalMonetaryTotal>/<PayableAmount>.
         // Až po recompute/seederu/ČNB (kdy je total_with_vat finální).
         $this->applyRoundingFromPayable($id, $supplierId, $parsed, $payload['document_kind'] === 'credit_note');
+        $this->repo->refreshPaymentRegistryCheck($id, $supplierId);
 
         return [
             'purchase_invoice_id' => $id,
             'vendor_id'           => $resolved['id'],
             'vendor_created'      => $resolved['created'],
             'duplicate'           => false,
+            'likely_duplicate'    => $likelyDuplicates !== [],
         ];
     }
 
@@ -263,6 +314,18 @@ final class IsdocToPurchaseInvoiceMapper
             } catch (\Throwable) {
                 // rounding je „nice to have" — faktura je vytvořená správně i bez něj.
             }
+        } elseif ($diff >= 1.0) {
+            // K úhradě víc než součet položek: zálohy úhradu jen snižují, takže položky
+            // dokladu něco chybí (typicky DPH). Neopravujeme, jen hlásíme.
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, sprintf(
+                    'Částka k úhradě v souboru (%s) je vyšší než součet dokladu (%s). '
+                        . 'Zkontrolujte sazby a částky DPH proti PDF.',
+                    number_format($payable, 2, ',', ' '),
+                    number_format($exactTotal, 2, ',', ' '),
+                ));
+            } catch (\Throwable) {
+            }
         }
     }
 
@@ -281,27 +344,6 @@ final class IsdocToPurchaseInvoiceMapper
         $ic = $stmt->fetchColumn();
         if ($ic === false || $ic === '' || $ic === null) return null;
         return $this->normalizeIc((string) $ic);
-    }
-
-    /**
-     * Datum přijetí odvozené z dokladu: DUZP, jinak datum vystavení, jinak dnešek.
-     * Budoucí datum se nedosazuje — doklad, který ještě nenastal, jsme nemohli převzít.
-     *
-     * @param array<string,mixed> $parsed
-     */
-    private static function receivedAtFromDocument(array $parsed): string
-    {
-        $today = date('Y-m-d');
-        foreach ([$parsed['tax_date'] ?? null, $parsed['issue_date'] ?? null] as $candidate) {
-            $date = trim((string) ($candidate ?? ''));
-            if ($date === '') continue;
-            $date = substr($date, 0, 10);
-            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) !== 1) continue;
-
-            return $date <= $today ? $date : $today;
-        }
-
-        return $today;
     }
 
     /**

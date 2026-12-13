@@ -5,15 +5,24 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Import;
 
 use MyInvoice\Bootstrap;
+use MyInvoice\Http\IsoDate;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ClientRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector;
 use MyInvoice\Service\Accounting\Expense\ExpenseKindClassifier;
 use MyInvoice\Service\Accounting\Expense\ExpenseKindSuggestion;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
+use MyInvoice\Service\PurchaseInvoice\VendorNumberDuplicates;
+use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
+use MyInvoice\Service\Tax\Vat\EuAcquisitionTaxDate;
+use MyInvoice\Service\Vat\CounterpartyDic;
 use MyInvoice\Support\AdvanceTaxDocumentText;
+use MyInvoice\Support\CompanyIdNormalizer;
 use MyInvoice\Support\PaymentMethods;
+use MyInvoice\Support\PdfBytes;
 use MyInvoice\Support\PublicAuthorityFeeText;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -35,6 +44,9 @@ use Psr\Log\NullLogger;
  */
 final class AiPdfExtractor
 {
+    /** Příznak v datech extrakce: datum vystavení na dokladu chybělo a bylo doplněno. */
+    public const ISSUE_DATE_FALLBACK = '_issue_date_fallback';
+
     private readonly LoggerInterface $logger;
 
     public function __construct(
@@ -51,8 +63,8 @@ final class AiPdfExtractor
         private readonly \MyInvoice\Repository\TaxConstantsRepository $taxConstants,
         private readonly PurchaseInvoicePdfArchiver $pdfArchiver,
         // §DM: deterministická vrstva klasifikace druhu výdaje. Pure (bez DB), pravidla
-        // tenanta se sem záměrně netahají — ta se vyhodnotí až v editoru nad uloženým
-        // dokladem (endpoint expense-suggestions), kde je uživatel potvrzuje.
+        // tenanta se sem záměrně netahají — automatické zapíše po uložení dokladu
+        // $expenseAutoClassifier, ostatní nabídne editor (endpoint expense-suggestions).
         private readonly ExpenseKindClassifier $expenseClassifier,
         // Jen kvůli párování sazby (`resolveDomesticRate`) — přijatá strana OSS nemá.
         private readonly \MyInvoice\Service\Oss\OssItemPlanner $planner,
@@ -62,6 +74,10 @@ final class AiPdfExtractor
         // Účtenka zaplacená kartou: po založení dokladu ho spáruje s pohybem karty
         // a zaúčtuje vypořádání. Nullable jen kvůli unit testům čistých helperů.
         private readonly ?\MyInvoice\Service\Accounting\Card\CardPaymentAutomation $cardAutomation,
+        // Pravidlo nákladů v režimu „Použít automaticky" se na řádek zapíše hned po importu,
+        // ne až při zaúčtování. Nullable jen kvůli unit testům čistých helperů.
+        private readonly ?\MyInvoice\Service\Accounting\Expense\ExpenseAutoClassifier $expenseAutoClassifier,
+        private readonly PdfTotalExtractor $pdfText,
         ?LoggerInterface $logger = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
@@ -80,12 +96,28 @@ final class AiPdfExtractor
     /**
      * Extract + create draft purchase_invoice.
      *
+     * @param bool $requireReview Klientská cesta vyžaduje kontrolu i u uhrazené účtenky;
+     *        nepovolí přímou úhradu ani kartovou automatiku. ISDOC větve vždy tvoří koncept.
+     * @param bool $allowModelUpgrade false zakáže retry dražším modelem; klient zůstává u výchozího modelu firmy.
+     * @param bool $withoutItems Jednorázová volba při nahrání: AI vytěžený doklad se uloží bez
+     *        rozpisu položek, jen s jedním řádkem na sazbu DPH ({@see summaryLinesByRate}).
+     *        Strukturovaný ISDOC se zakládá vždy z vlastních položek.
+     * @param string|null $uploadedOn Den nahrání ve formátu YYYY-MM-DD, pokud je známý z podatelny.
+     *
      * @return array{ok:bool, purchase_invoice_id?:int, vendor_id?:int, source:string,
      *               error?:string, ai_data?:array<string,mixed>, model?:string,
      *               usage?:array<string,int>}
      */
-    public function extractAndCreate(int $supplierId, int $userId, string $pdfBytes, ?string $modelOverride = null, ?string $originalFilename = null, ?string $importBatchId = null): array
+    public function extractAndCreate(int $supplierId, int $userId, string $pdfBytes, ?string $modelOverride = null, ?string $originalFilename = null, ?string $importBatchId = null, bool $requireReview = false, bool $allowModelUpgrade = true, bool $withoutItems = false, ?string $uploadedOn = null, ?string $pdfIdentityHash = null): array
     {
+        $uploadedOn = $uploadedOn !== null && IsoDate::isValid($uploadedOn) ? $uploadedOn : date('Y-m-d');
+        // Hlavička PDF posunutá o prázdný řádek / BOM (dompdf za PHP skriptem s mezerou)
+        // — oprav na vstupu, ať ISDOC, AI klienti i archivace dostanou PDF od `%PDF-`.
+        // ZIP může mít nekomprimované PDF hned na začátku; normalizace by usekla
+        // obálku ISDOCX a znemožnila načtení strukturovaného dokladu.
+        if (!IsdocxExtractor::isZip($pdfBytes)) {
+            $pdfBytes = PdfBytes::normalize($pdfBytes);
+        }
         // ISDOC-first rozhodnutí (F7 §3.9) — sdílený router (stejný jako inbox scanner).
         // Detekuje isdocx balíček, embedded ISDOC v PDF, a rozhoduje o AI fallbacku
         // s OPRAVENOU sémantikou: validní ISDOC ⇒ AI se NIKDY nevolá; přítomný ISDOC
@@ -135,8 +167,8 @@ final class AiPdfExtractor
         }
 
         // Dedup check — pokud PDF se stejným SHA-256 už existuje u tenanta, vrať existing.
-        $sha256 = hash('sha256', $pdfBytes);
-        $existingId = $this->repo->findIdByPdfHash($supplierId, $sha256);
+        $sha256 = $pdfIdentityHash ?? hash('sha256', $pdfBytes);
+        $existingId = $this->repo->findIdByPdfHash($supplierId, $sha256, activeOnly: true);
         if ($existingId !== null) {
             return [
                 'ok'                  => true,
@@ -152,7 +184,7 @@ final class AiPdfExtractor
         // parse failure už router zalogoval a signalizuje useLlm=true → spadneme do AI.
         if ($decision !== null && $decision->source === 'isdoc_embedded' && !$decision->useLlm) {
             try {
-                $r = $this->isdocMapper->map(((array) $decision->parsed)['invoices'][0], $supplierId, $userId);
+                $r = $this->isdocMapper->map(((array) $decision->parsed)['invoices'][0], $supplierId, $userId, 'draft');
                 // Attach PDF k vytvořené přijaté faktuře
                 $this->attachPdf((int) $r['purchase_invoice_id'], $supplierId, $pdfBytes, $originalFilename);
                 // Zdrojový artefakt = vytažený ISDOC XML (embedded v PDF/A-3) — issue #175.
@@ -190,7 +222,12 @@ final class AiPdfExtractor
         // AI extraction fallback
         $extracted = $this->anthropic->extractInvoice($supplierId, $pdfBytes, $modelOverride);
         if (!$extracted['ok']) {
-            return ['ok' => false, 'error' => $extracted['error'] ?? 'AI extrakce selhala', 'source' => 'ai_failed'];
+            $notConfigured = ($extracted['code'] ?? $extracted['error'] ?? null) === 'provider_not_configured';
+            return [
+                'ok'     => false,
+                'error'  => $extracted['error'] ?? 'AI extrakce selhala',
+                'source' => $notConfigured ? 'ai_not_configured' : 'ai_failed',
+            ];
         }
 
         // Auto-upgrade na silnější model když Haiku vrátil slabý výsledek (vendor=tenant
@@ -201,7 +238,7 @@ final class AiPdfExtractor
         // pro daného tenanta (Anthropic: haiku → sonnet-4-6) nebo null = žádný upgrade.
         // Extrakci retry provedeme JEN když je návrat non-null; jinak chování identické.
         $modelUsed = (string) ($extracted['model'] ?? '');
-        $strongerModel = $this->anthropic->strongerModel($supplierId, $modelUsed);
+        $strongerModel = $allowModelUpgrade ? $this->anthropic->strongerModel($supplierId, $modelUsed) : null;
         if ($strongerModel !== null) {
             $tenantIc = $this->fetchTenantIc($supplierId);
             $weakness = $this->detectWeakExtraction($extracted['data'], $tenantIc);
@@ -218,7 +255,15 @@ final class AiPdfExtractor
                 }
             }
         }
-        $data = $extracted['data'];
+        $yearCheck = AiPurchaseDocumentYear::check(
+            $extracted['data'],
+            $uploadedOn,
+            fn (): ?string => $this->pdfText->extractText($pdfBytes),
+            $originalFilename,
+            $this->accountingStart($supplierId),
+        );
+        $data = self::withIssueDateFallback($yearCheck['data'], date('Y-m-d'));
+        $data = (new AiExtractedDataClipper($this->db))->clipPurchase($data);
 
         $validationError = $this->validateAiData($data);
         if ($validationError !== null) {
@@ -238,6 +283,15 @@ final class AiPdfExtractor
                 'usage'   => $extracted['usage'] ?? null,
             ];
         }
+
+        // Sazba uvedená kódem prodejce (Makro) → dopočet z podílu daně k základu.
+        // Musí proběhnout dřív, než rekapitulaci začne číst kdokoli další.
+        $recapDate = (string) ($data['tax_date'] ?? '') ?: (string) ($data['issue_date'] ?? date('Y-m-d'));
+        $data = self::repairedRateCodes($data, function (float $percent) use ($supplierId, $recapDate): ?float {
+            $match = $this->planner->resolveDomesticRate($supplierId, $percent, $recapDate);
+
+            return $match->found() ? $match->ratePercent : null;
+        }, $this->logger);
 
         // Cross-tenant guard — customer.ic musí matchovat tenant.
         // Swap detection: AI občas zamění vendor↔customer (tenanta dá jako vendora).
@@ -295,14 +349,20 @@ final class AiPdfExtractor
         }
 
         // Resolve vendor (s ARES enrich + create pokud nový)
-        $vendorData = (array) ($data['vendor'] ?? []);
+        // Víc DIČ dodavatele na dokladu (DE… i CZ…): u tuzemského plnění rozhoduje české DIČ
+        // pro kartu i snapshot dokladu, ať se plnění v KH vykáže pod správným DIČ.
+        $vendorData = VendorVatIdSelection::vendor($data);
         if (empty($vendorData['ic']) && empty($vendorData['company_name'])) {
             return ['ok' => false, 'error' => 'AI nevrátila vendor data', 'ai_data' => $data, 'source' => 'no_vendor'];
         }
         $resolved = $this->clientResolver->resolveVendor($vendorData, $supplierId);
+        $vendorDocumentDic = CounterpartyDic::isCzech($vendorData['dic'] ?? null) && str_starts_with((string) CompanyIdNormalizer::dic((string) ($vendorData['dic'] ?? '')), 'CZ')
+            ? CompanyIdNormalizer::dic((string) $vendorData['dic'])
+            : null;
 
-        // Vytěžení tak, jak ho model z PDF přečetl (po opravě prohozených stran), ještě
-        // před doplněním náhradního čísla dokladu — ukládá se ke kontrole proti příloze.
+        // Vytěžení tak, jak ho model z PDF přečetl (po opravě prohozených stran a sazeb
+        // uvedených kódem), ještě před doplněním náhradního čísla dokladu — ukládá se ke
+        // kontrole proti příloze, takže drží též sazby, se kterými doklad opravdu vznikl.
         $extractedData = $data;
 
         // Číslo dokladu chybí (typicky účtenka/paragon bez čísla) → doplň unikátní
@@ -313,16 +373,48 @@ final class AiPdfExtractor
         if (empty($data['vendor_invoice_number'])) {
             $data['vendor_invoice_number'] = 'BEZ-CISLA-' . substr($sha256, 0, 8);
         }
+        $data['vendor_document_dic'] = $vendorDocumentDic;
 
         // Create purchase invoice draft
         try {
-            $invoiceId = $this->createDraft($data, $supplierId, $userId, $resolved['id'], $resolved['is_vat_payer'] ?? null);
+            $existed = false;
+            $invoiceId = $this->createDraft($data, $supplierId, $userId, $resolved['id'], $resolved['is_vat_payer'] ?? null, $existed, $requireReview, $withoutItems);
+            // Stejná faktura v jiném PDF (jiný hash, stejný dodavatel + číslo + datum) —
+            // existující doklad se nesmí měnit: žádné nové PDF ani automatika navíc.
+            if ($existed) {
+                // Stejné číslo i datum, ale jiné částky = nejspíš opravená verze, kterou
+                // dodavatel poslal znovu. Tichá duplicita by opravu zahodila; doklad proto
+                // zůstane k rozhodnutí účetní s odkazem na původní fakturu.
+                $changed = $this->changedAgainstExisting($supplierId, $invoiceId, $data);
+                if ($changed !== null) {
+                    return [
+                        'ok'                  => false,
+                        'source'              => 'changed_duplicate',
+                        'conflict_invoice_id' => $invoiceId,
+                        'error'               => $changed,
+                        'ai_data'             => $data,
+                    ];
+                }
+                return [
+                    'ok'                  => true,
+                    'purchase_invoice_id' => $invoiceId,
+                    'source'              => 'duplicate',
+                    'duplicate'           => true,
+                    'message'             => 'Faktura je již v systému jako faktura #' . $invoiceId,
+                ];
+            }
+            if ($yearCheck['warning'] !== null) {
+                $this->repo->appendExtractionWarning($invoiceId, $supplierId, $yearCheck['warning']);
+            }
             // Attach PDF — uložit do archive a updatnout pdf_path/hash/size na faktuře
-            $this->attachPdf($invoiceId, $supplierId, $pdfBytes, $originalFilename);
+            $this->attachPdf($invoiceId, $supplierId, $pdfBytes, $originalFilename, $pdfIdentityHash);
             $this->tagImportBatch($invoiceId, $supplierId, $importBatchId);
             // Koncept čeká na kontrolu; doklad, který import rovnou uzavřel (účtenka
             // „uhrazeno kartou"), se hned spáruje s pohybem karty a vypořádá.
-            $this->cardAutomation?->afterPurchaseReady($supplierId, $invoiceId, $userId > 0 ? $userId : null);
+            // Klient nejprve provede stejnou kontrolu a přijetí jako při ručním zadání.
+            if (!$requireReview) {
+                $this->cardAutomation?->afterPurchaseReady($supplierId, $invoiceId, $userId > 0 ? $userId : null);
+            }
             $this->extractionRecorder?->record(
                 $supplierId,
                 $invoiceId,
@@ -375,7 +467,7 @@ final class AiPdfExtractor
 
         // Dedup na vnitřním PDF (stejný klíč jako u běžného PDF importu).
         if ($innerPdf !== null) {
-            $existingId = $this->repo->findIdByPdfHash($supplierId, hash('sha256', $innerPdf));
+            $existingId = $this->repo->findIdByPdfHash($supplierId, hash('sha256', $innerPdf), activeOnly: true);
             if ($existingId !== null) {
                 return [
                     'ok'                  => true,
@@ -388,7 +480,7 @@ final class AiPdfExtractor
         }
 
         try {
-            $r = $this->isdocMapper->map($parsed['invoices'][0], $supplierId, $userId);
+            $r = $this->isdocMapper->map($parsed['invoices'][0], $supplierId, $userId, 'draft');
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => 'ISDOCX → faktura selhala: ' . $e->getMessage(), 'source' => 'isdocx_map_failed'];
         }
@@ -437,6 +529,75 @@ final class AiPdfExtractor
     }
 
     /**
+     * Účtenka bez data (paragon z pokladny, která datum netiskne, nebo nečitelná
+     * fotka) by jinak celou extrakci shodila na validaci. Doplní se DUZP, a když
+     * chybí i to, den importu; koncept pak nese varování ({@see self::ISSUE_DATE_FALLBACK})
+     * a datum zkontroluje účetní. Datum rozhoduje o období DPH, proto nejde mlčky.
+     *
+     * @param array<string,mixed> $data
+     * @return array<string,mixed>
+     */
+    public static function withIssueDateFallback(array $data, string $today): array
+    {
+        // AI umí vrátit i neexistující den (31. 9.): regex ho propustil a zápis pak
+        // spadl na chybě databáze. Takové datum se bere jako nenalezené.
+        $valid = static fn (mixed $v): bool => is_string($v) && IsoDate::isValid($v);
+        foreach (['tax_date', 'due_date', 'delivery_date'] as $key) {
+            if (isset($data[$key]) && !$valid($data[$key])) {
+                $data[$key] = null;
+            }
+        }
+        if ($valid($data['issue_date'] ?? null)) {
+            return $data;
+        }
+        $data['issue_date'] = $valid($data['tax_date'] ?? null) ? (string) $data['tax_date'] : $today;
+        $data[self::ISSUE_DATE_FALLBACK] = true;
+
+        return $data;
+    }
+
+    /**
+     * Liší se nově přečtená faktura od už evidované se stejným dodavatelem, číslem
+     * a datem? Porovnávají se částky celkem a bez DPH v měně dokladu (absolutně,
+     * dobropis může AI vrátit kladně); rozdíl do 1 jednotky měny je zaokrouhlení.
+     * Vrací hlášku pro účetní, nebo null, když jde o skutečnou duplicitu.
+     *
+     * @param array<string,mixed> $data výstup AI
+     */
+    private function changedAgainstExisting(int $supplierId, int $invoiceId, array $data): ?string
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT vendor_invoice_number, total_with_vat, total_without_vat, status
+               FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
+        );
+        $stmt->execute([$invoiceId, $supplierId]);
+        $existing = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($existing === false) {
+            return null;
+        }
+        $differs = static function (mixed $new, mixed $old): bool {
+            return is_numeric($new) && is_numeric($old) && abs(abs((float) $new) - abs((float) $old)) > 1.0;
+        };
+        if (!$differs($data['total_with_vat'] ?? null, $existing['total_with_vat'])
+            && !$differs($data['total_without_vat'] ?? null, $existing['total_without_vat'])) {
+            return null;
+        }
+        $money = static fn (mixed $v): string => number_format(abs((float) $v), 2, ',', ' ');
+        $next = in_array((string) $existing['status'], ['draft'], true)
+            ? 'Koncept můžete nahradit opravenou verzí, nebo tento doklad smazat.'
+            : 'Původní doklad už je přijatý, rozdíl řešte opravným dokladem, nebo tento doklad smažte.';
+        return sprintf(
+            'Faktura %s se stejným datem už je v systému (doklad #%d), ale má jiné částky: celkem %s místo %s. '
+                . 'Jde nejspíš o opravenou verzi. %s',
+            (string) $existing['vendor_invoice_number'],
+            $invoiceId,
+            $money($data['total_with_vat'] ?? $data['total_without_vat'] ?? 0),
+            $money($existing['total_with_vat']),
+            $next,
+        );
+    }
+
+    /**
      * Validation — anti-hallucination check.
      */
     private function validateAiData(array $data): ?string
@@ -445,7 +606,10 @@ final class AiPdfExtractor
             return 'chybí vendor objekt';
         }
         if (empty($data['vendor']['company_name']) && empty($data['vendor']['ic'])) {
-            return 'vendor nemá ani company_name ani IČO';
+            // Typicky prázdná zadní strana oboustranného skenu: AI dodavatele nenašla,
+            // protože na stránce není. Opakování stejného vstupu nepomůže.
+            return 'na dokladu není čitelný dodavatel (název ani IČO). Může jít o prázdnou nebo nečitelnou stránku: '
+                . 'zkontrolujte náhled, údaje doplňte ručně, nebo doklad smažte';
         }
         // vendor_invoice_number ZÁMĚRNĚ nevyžadujeme — účtenky/paragony nemusí mít
         // číslo dokladu. Chybějící číslo doplníme fallbackem z PDF hashe v createDraft.
@@ -467,8 +631,9 @@ final class AiPdfExtractor
         return null;
     }
 
-    private function createDraft(array $data, int $supplierId, int $userId, int $vendorId, ?bool $vendorIsVatPayer = null): int
+    private function createDraft(array $data, int $supplierId, int $userId, int $vendorId, ?bool $vendorIsVatPayer = null, bool &$existed = false, bool $requireReview = false, bool $withoutItems = false): int
     {
+        $existed = false;
         // Datum, ke kterému se páruje sazba — DUZP s fallbackem na vystavení, tedy
         // stejná definice „rozhodného data", jakou používá zbytek importní vrstvy.
         $rateDate = (string) ($data['tax_date'] ?? '') ?: (string) ($data['issue_date'] ?? date('Y-m-d'));
@@ -542,6 +707,7 @@ final class AiPdfExtractor
         // JAK JE (s DPH) a fakturu označíme `prices_include_vat=1`. DPH pak spočítá
         // kalkulátor koeficientem shora (§37 ZDPH) → celek sedí na haléř.
         $pricesIncludeVat = self::resolvePricesIncludeVat($data, $documentKind);
+        $matchedRecapItems = $pricesIncludeVat ? null : self::recapMatchedItems($data, $isCredit);
 
         // §DM „AI import" — návrh druhu nákladu per řádek. Počítá se TEĎ, z původních
         // (nesloučených) řádků: níž je collapse může nahradit jediným součtovým řádkem,
@@ -560,9 +726,15 @@ final class AiPdfExtractor
         $kindProposals = [];
 
         $items = [];
-        // array_values: validace zaručuje jen `is_array`, ne souvislé klíče. Bez přeindexování
-        // by se u řídkého pole rozešel $idx (→ order_index, $kindProposals) s pozicí v $items.
-        foreach (array_values($data['items']) as $idx => $line) {
+        // Nulové řádky (předplatné rozepsané na „50 GB reserved … $0.00") do dokladu
+        // nepatří — nemají vliv na základ ani DPH, jen zahlcují hlášení o druhu nákladu.
+        // Doklad, který má nulové úplně všechny řádky, necháme beze změny.
+        $lines = $matchedRecapItems ?? array_values($data['items']);
+        $dropZeroLines = array_filter($lines, static fn ($l): bool => !self::isZeroAmountLine($l)) !== [];
+        // $idx je pozice v $items (→ order_index, $kindProposals), ne v AI poli — po
+        // vyřazení nulových řádků se jinak rozejdou.
+        foreach ($lines as $line) {
+            $idx = count($items);
             $rate = (float) ($line['vat_rate'] ?? 0);
             $qtyAi = (float) ($line['quantity'] ?? 0);
             $priceAi = (float) ($line['unit_price_without_vat'] ?? 0);
@@ -587,6 +759,9 @@ final class AiPdfExtractor
                 // Běžná faktura: trust AI sign (slevy mají záporné quantity nebo price).
                 $qty = $qtyAi;
                 $price = $priceAi;
+            }
+            if ($dropZeroLines && round($qty * $price, 2) === 0.0) {
+                continue;
             }
             // Deterministická vrstva má PŘEDNOST, AI je až fallback — rozhoduje o tom
             // AiExpenseKindProposal::resolve(), ať je vrstvení na jednom místě (§DM).
@@ -614,6 +789,13 @@ final class AiPdfExtractor
                 $unmappedRates[] = $rate;
             }
 
+            // Období plnění (časové rozlišení 381): hodnota z modelu, jinak rozpoznání z popisu.
+            $accrual = AccrualPeriodDetector::resolveForItem(
+                $line['accrual_from'] ?? null,
+                $line['accrual_to'] ?? null,
+                (string) $line['description'],
+            );
+
             $items[] = [
                 'description'            => (string) $line['description'],
                 'quantity'               => $qty,
@@ -621,17 +803,26 @@ final class AiPdfExtractor
                 'unit_price_without_vat' => $price,
                 'vat_rate_id'            => $matchedRateId ?? $defaultVatRateId,
                 'order_index'            => $idx,
+                'accrual_from'           => $accrual['from'] ?? null,
+                'accrual_to'             => $accrual['to'] ?? null,
+                'seller_item_code'       => $line['seller_item_code'] ?? null,
+                'item_ean'               => $line['item_ean'] ?? null,
+                'intrastat_cn8_code'     => $line['intrastat_cn8_code'] ?? null,
+                'intrastat_country_of_origin' => $line['intrastat_country_of_origin'] ?? null,
                 // vat_classification_code tady nesetujeme — PurchaseInvoiceRepository::replaceItems()
                 // auto-derive based on rate + RC + vendor country (lookup z DB). Výjimka:
                 // reverse charge doklady dostanou explicitní kód níže (issue #116).
             ];
         }
 
-        // Dodavatel NEPLÁTCE DPH → na dokladu žádná DPH a NENÍ nárok na odpočet.
-        // Autoritativně z ARES (CZ IČO) / VIES (zahr. DIČ); fallback signál z dokladu.
-        // Vynulujeme sazby (kdyby AI halucinovala 21 %) a níže vynutíme vat_deduction='none'.
-        $vendorNonPayer = self::isVendorNonPayer($vendorIsVatPayer, (array) ($data['vendor'] ?? []));
-        if ($vendorNonPayer) {
+        // Dodavatel NEPLÁTCE DPH → NENÍ nárok na odpočet.
+        // Známé neplátcovství zakazuje odpočet, nikoli vyčíslenou částku závazku.
+        // Sazby bez doložené daně vynulujeme a níže vynutíme vat_deduction='none'.
+        $invoiceVendorIsVatPayer = self::resolveVendorVatPayer($vendorIsVatPayer, (array) ($data['vendor'] ?? []))
+            ?? $this->liveVendorVatPayer($vendorId);
+        $vendorNonPayer = $invoiceVendorIsVatPayer === false;
+        $preserveDocumentVat = $vendorNonPayer && self::hasExplicitDocumentVat($data);
+        if ($vendorNonPayer && !$preserveDocumentVat) {
             $zeroRateId = $this->matchVatRateId($supplierId, 0.0, $rateDate) ?? $defaultVatRateId;
             foreach ($items as &$it) {
                 $it['vat_rate_id'] = $zeroRateId;
@@ -658,15 +849,12 @@ final class AiPdfExtractor
         // tím ztrácí smysl (viz AiExpenseKindProposal::mergeForCollapsedLine()).
         $itemsCollapsed = false;
 
-        // Issue #8 — doklad, který jednotkové ceny VŮBEC NEUVÁDÍ (jen množství a řádkovou
-        // částku, případně rovnou jen souhrn), se zakládá ZE SOUHRNNÉ DAŇOVÉ REKAPITULACE:
-        // jeden řádek na sazbu, `1 ks × základ daně`. Rekonstrukce položek by tu znamenala
-        // vyrobit jednotkovou cenu, která na dokladu není — a u dokladu s předslevovými
-        // i poslevovými částkami model sáhne po těch špatných, takže se doklad rozejde
-        // s rekapitulací a uživateli nezbude než všechny částky přepsat ručně. Takhle
-        // základ i daň sedí na doklad z definice, ne shodou okolností; cenu za to
-        // (chybějící rozpad na položky) uživateli řekneme varováním u konceptu.
-        $recapOnlyRates = $vendorNonPayer ? null : self::recapOnlyRates($data, $isCredit);
+        // Issue #8: bez jednotkových cen ponecháme rozpad jen při shodě explicitních
+        // řádkových částek s rekapitulací. Jinak použijeme jeden řádek na sazbu,
+        // `1 ks × základ daně`, a chybějící spolehlivý rozpad oznámíme u konceptu.
+        $recapOnlyRates = ($vendorNonPayer && !$preserveDocumentVat) || $matchedRecapItems !== null
+            ? null
+            : self::recapOnlyRates($data, $isCredit);
         $recapOnlyWarning = null;
         if ($recapOnlyRates !== null) {
             $recapItems = [];
@@ -689,12 +877,27 @@ final class AiPdfExtractor
             $itemsCollapsed = true;
             // Základ je základ; přesnou daň dle dokladu připne seedVatOverridesFromDocument.
             $pricesIncludeVat = false;
-            $recapOnlyWarning = 'Doklad neuvádí jednotkové ceny — položky nebyly vytěženy. '
+            // Načtení bez položek si vyžádal uživatel, rozpis ručně doplňovat nemá.
+            $recapOnlyWarning = $withoutItems ? null : 'Doklad neuvádí jednotkové ceny — položky nebyly vytěženy. '
                 . 'Doklad je založený ze souhrnné daňové rekapitulace (jeden řádek na sazbu DPH), '
                 . 'takže základ daně i daň odpovídají dokladu. Zkontrolujte a případně rozepište položky ručně.';
+        } elseif ($withoutItems) {
+            // Načtení bez položek: řádky téže sazby se sečtou do jednoho. Částky řádků se
+            // nemění, takže základ, daň i celkem vyjdou stejně jako s rozpisem; přesnou
+            // rekapitulaci dokladu pak dorovnají kroky níž a seeder DPH.
+            $summary = self::summaryLinesByRate($items, $isCredit);
+            if (count($summary) < count($items)) {
+                $this->logger->info('AI extractor: načtení bez položek → jeden řádek na sazbu DPH', [
+                    'vendor_invoice_number' => $data['vendor_invoice_number'] ?? null,
+                    'lines_before'          => count($items),
+                    'lines_after'           => count($summary),
+                ]);
+                $items = $summary;
+                $itemsCollapsed = true;
+            }
         }
 
-        if (!$vendorNonPayer && $recapOnlyRates === null) {
+        if ((!$vendorNonPayer || $preserveDocumentVat) && $recapOnlyRates === null && $matchedRecapItems === null) {
             if (!$pricesIncludeVat && count($items) > 1 && self::linesAreGrossSingleRate($items, $data, $isCredit)) {
                 $this->logger->info('AI extractor: víceřádkové brutto ceny dle rekapitulace → režim ceny s DPH, řádky zachovány', [
                     'vendor_invoice_number' => $data['vendor_invoice_number'] ?? null,
@@ -725,7 +928,7 @@ final class AiPdfExtractor
         // gross→net × množství neround-tripuje na základ z REKAPITULACE) → sluč na 1 řádek
         // 1 ks × základ daně z rekapitulace. Tím základ/daň/celkem sedí na doklad bez
         // umělého „zaokrouhlení". V režimu shora (prices_include_vat) netřeba — celek sedí.
-        if (!$pricesIncludeVat && $recapOnlyRates === null) {
+        if (!$pricesIncludeVat && $recapOnlyRates === null && $matchedRecapItems === null) {
             $collapsed = self::collapseToSummaryBaseLine($items, $data, $isCredit);
             if ($collapsed !== null) {
                 $this->logger->info('AI extractor: sloučeno na 1 řádek dle rekapitulace DPH (haléřový drift)', [
@@ -790,13 +993,12 @@ final class AiPdfExtractor
         // český plátce, je DŮVOD reverse charge, ne důvod k vyřazení z DPH. (Tuzemský
         // neplátce sem nespadá: inferReverseCharge je u CZ dodavatele false.)
         if ($reverseCharge) {
-            $country = $this->vendorCountryInfo($vendorId);
             $nature = strtolower(trim((string) ($data['supply_nature'] ?? '')));
-            $isGoods = $nature === 'goods';
-            // Služba: EU → 24e (ř.5), 3. země → 24 (ř.12). Zboží: EU → 23 (ř.3), 3. země → 25 (ř.7).
-            $rcClassification = $country['is_eu']
-                ? ($isGoods ? '23' : '24e')
-                : ($isGoods ? '25' : '24');
+            // Přednost prefixu DIČ před zemí sídla jen u SLUŽEB (§ 9 odst. 1 se řídí
+            // registrací k DPH). U zboží rozhoduje fyzický pohyb — pořízení z JČS (§ 16)
+            // vs. dovoz (§ 20/§ 23) — o kterém registrace dodavatele nevypovídá nic.
+            $country = $this->vendorCountryInfo($vendorId, preferVatIdCountry: !in_array($nature, ['goods', 'mixed'], true));
+            $rcClassification = self::reverseChargeClassification($nature, $country['is_eu']);
             // Základní sazba pro rok dokladu z číselníku daňových konstant (ne natvrdo 21).
             $rcDate = (string) ($data['tax_date'] ?? $data['issue_date'] ?? '');
             $rcYear = $rcDate !== '' ? (int) substr($rcDate, 0, 4) : (int) date('Y');
@@ -811,7 +1013,7 @@ final class AiPdfExtractor
             unset($it);
 
             $duzpNote = '';
-            if ($rcClassification === '23') {
+            if (in_array($rcClassification, EuAcquisitionTaxDate::GOODS_ACQUISITION_CODES, true)) {
                 // Datum dodání má od migrace 1785 vlastní sloupec. Dokud ho neměl,
                 // sloužilo k tomu vytěžené `tax_date` (které se hned přepsalo dopočteným
                 // DUZP) — fallback zůstává kvůli odpovědím bez `delivery_date`.
@@ -840,10 +1042,26 @@ final class AiPdfExtractor
                 '24e' => 'přijetí služby z EU — ř. 5 + ř. 43',
                 '25'  => 'dovoz zboží ze 3. země — ř. 7 + ř. 43',
             ];
+            // Rozejde-li se země sídla se státem, který dodavateli přidělil DIČ, nesmí to
+            // zůstat jen v logu: doklad kvůli tomu mění řádek přiznání i větu v KH A.2
+            // a platnost registrace umí ověřit (VIES) jen uživatel.
+            $vatIdCountryNote = '';
+            if ($country['iso2'] !== $country['address_iso2']) {
+                $vatIdCountryNote = sprintf(
+                    ' Dodavatel má adresu mimo EU (%s), ale DIČ registrace k DPH v členském státě %s'
+                    . ' — plnění proto jde na ř. 5 a do KH A.2 pod státem %s, ne na ř. 12 jako'
+                    . ' plnění ze 3. země. Ověřte, že jde o platnou registraci k DPH.',
+                    $country['address_iso2'] !== '' ? $country['address_iso2'] : 'země neuvedena',
+                    $country['iso2'],
+                    $country['iso2'],
+                );
+            }
+
             $rcWarning = 'Reverse charge (' . $rcLabels[$rcClassification] . '): položkám byla'
                 . sprintf(' nastavena tuzemská sazba DPH %g %% a klasifikace ', $rcRate) . $rcClassification
                 . ' — daň se samovyměří až v DPH výkazech, částka k úhradě zůstává bez DPH.'
                 . $duzpNote
+                . $vatIdCountryNote
                 . ' Zkontrolujte povahu plnění (zboží = kód 23/25, služba = kód 24/24e).';
             $this->logger->info('AI extractor: reverse charge defaults applied', [
                 'vendor_id' => $vendorId,
@@ -851,6 +1069,18 @@ final class AiPdfExtractor
                 'supply_nature' => $nature !== '' ? $nature : null,
                 'tax_date' => $data['tax_date'] ?? null,
             ]);
+        }
+
+        // Náhradní datum vystavení (dnešek) není údaj z dokladu, DUZP se z něj neodvozuje.
+        if (!in_array($rcClassification, EuAcquisitionTaxDate::GOODS_ACQUISITION_CODES, true)
+            && ($data[self::ISSUE_DATE_FALLBACK] ?? false) !== true
+        ) {
+            $data['tax_date'] = ImportedTaxDatePolicy::resolve(
+                $data['tax_date'] ?? null,
+                $data['delivery_date'] ?? null,
+                $data['issue_date'] ?? null,
+                $documentKind,
+            );
         }
 
         // Platební účet dodavatele pro „Zaplatit pomocí QR" — z AI pole `payment`.
@@ -863,19 +1093,22 @@ final class AiPdfExtractor
         $aiVs = $aiPayment['variable_symbol'] ?? ($data['varsymbol'] ?? null);
 
         // Snapshot plátcovství dodavatele na dokladu (migrace 0133) — explicitně.
-        // Priorita: údaj VYTĚŽENÝ Z DOKLADU (AI vendor.is_vat_payer — doklad může být
-        // zpětně datovaný a nese stav ke svému datu) > dnešní stav z ARES/VIES >
-        // aktuální clients.is_vat_payer (stejné chování jako dřívější implicitní mrazení).
-        $docVendorPayer = array_key_exists('is_vat_payer', (array) ($data['vendor'] ?? []))
-                && $data['vendor']['is_vat_payer'] !== null
-            ? (bool) $data['vendor']['is_vat_payer']
-            : null;
+        // Snapshot odpovídá stavu použitému pro rozhodnutí o odpočtu výše.
+        // Datum přijetí se přebírá Z DOKLADU, ne ze dne vytěžení (migrace 1848) — sdílené
+        // pravidlo všech importních kanálů, viz {@see ImportedReceivedDatePolicy}. Firma si
+        // může den importu vrátit přepínačem `supplier.purchase_import_received_at`.
+        // `issue_date` je v tomhle bodě už ověřené (viz validace výš), takže `fell_back`
+        // je tu čistě defenzivní pojistka.
+        $receivedAt = ImportedReceivedDatePolicy::resolve(
+            ImportedReceivedDatePolicy::modeForSupplier($this->db, $supplierId),
+            $data['issue_date'] ?? null,
+            $data['tax_date'] ?? null,
+        );
 
         $payload = [
             'vendor_id'             => $vendorId,
-            'vendor_is_vat_payer'   => $docVendorPayer
-                ?? $vendorIsVatPayer
-                ?? $this->liveVendorVatPayer($vendorId),
+            'vendor_is_vat_payer'   => $invoiceVendorIsVatPayer,
+            'vendor_document_dic'   => $data['vendor_document_dic'] ?? null,
             'vendor_invoice_number' => $this->sanitizeVendorNumber((string) $data['vendor_invoice_number']),
             'payment'               => [
                 'account_number'  => $fromAccount['account_number'] ?? null,
@@ -902,9 +1135,9 @@ final class AiPdfExtractor
             // aby šel dopočet zpětně ověřit a nemusel se dohadovat z `tax_date`.
             'delivery_date'         => self::firstNonEmptyDate([$data['delivery_date'] ?? null]),
             'due_date'              => (string) ($data['due_date'] ?? $data['issue_date']),
-            'received_at'           => date('Y-m-d'),
-            // C6 (§ 73/1/a): received_at je jen otisk data importu, ne skutečné držení
-            // dokladu → 'import', aby VatLedgerService neposunul odpočet do měsíce importu.
+            'received_at'           => $receivedAt['date'],
+            // C6 (§ 73/1/a): received_at zůstává i po migraci 1848 jen ÚDAJEM Z DOKLADU,
+            // ne vědomým zadáním účetní → 'import', aby VatLedgerService neposunul odpočet.
             'received_at_source'    => 'import',
             'currency_id'           => $this->resolveCurrencyId((string) $data['currency'], $supplierId),
             'exchange_rate'         => null,
@@ -933,16 +1166,24 @@ final class AiPdfExtractor
         ];
         // Dedup guard — jiné PDF stejné faktury (různý hash, stejné číslo+datum+vendor)
         // by hodilo SQL 23000 duplicate key. Skipnout a vrátit existující ID.
+        // Stornovaný doklad neblokuje: nový vznikne s dalším pořadím čísla dodavatele.
         $existingId = $this->repo->findIdByVendorInvoice(
             $supplierId, $vendorId,
             (string) $payload['vendor_invoice_number'],
             (string) $payload['issue_date'],
+            activeOnly: true,
         );
         if ($existingId !== null) {
+            $existed = true;
             return $existingId;
         }
+        $payload['vendor_number_seq'] = $this->repo->importDuplicateSeq(
+            $supplierId, $vendorId, (string) $payload['vendor_invoice_number'], (string) $payload['issue_date'],
+        );
         $id = $this->repo->createDraft($payload, $userId, $supplierId);
-        // Koncovka karty z účtenky / výpisu terminálu (migrace 1800) je silný signál pro
+        // Tentýž doklad už může být v evidenci s jinak přečteným datem vystavení (např.
+        // převzatý z jiného systému). Neblokuje, ale doklad zůstane konceptem s varováním.
+        $likelyDuplicates = VendorNumberDuplicates::likelyForInvoice($this->db->pdo(), $id, $supplierId);
         // párování platby kartou. Čte se přes týž SSOT jako u skenů; ruční hodnotu nepřepíše.
         $cardLast4 = \MyInvoice\Service\Document\ScanAttach\ScanExtractionNormalizer::cardLast4($data['card_last4'] ?? null);
         if ($cardLast4 !== null) {
@@ -971,10 +1212,23 @@ final class AiPdfExtractor
         // bez explicitního total_with_vat_rounded).
         $this->applyRoundingFromPdfTotal($id, $supplierId, $data, $isCredit);
         // Pro non-CZK currency: auto-apply ČNB kurz k tax_date (nebo issue_date).
-        $this->applyCnbRate($id, $supplierId, $data);
-        // Pokud AI detekovala "NEPLAŤTE, JIŽ UHRAZENO" / "PAID" → mark as paid.
+        $this->applyCnbRate($id, $supplierId, $data, $reverseCharge);
+        // „NEPLAŤTE, JIŽ UHRAZENO" / „PAID": vytěžený doklad zůstává KONCEPT, aby šel po
+        // importu volně upravit (uhrazená faktura editor zamyká). Údaj se uloží do podkladů
+        // ke kontrole a úhradu nabídne kontrolní okno. Výjimka je účtenka zaplacená kartou
+        // při zapnutém kartovém vypořádání — ta se dál hned uhradí, spáruje s pohybem karty
+        // a zaúčtuje (plná automatizace plateb kartou).
+        $paidPerDocument = false;
         if (!empty($data['already_paid'])) {
-            $this->markAlreadyPaid($id, $supplierId);
+            // Schvalování manažerem střediska (F6): s ním se účtenka hned neuhradí —
+            // skok draft → paid by schválení obešel. Zůstane konceptem a ke schválení
+            // ji pošle přijetí po kontrole vytěžení.
+            if (!$requireReview && $likelyDuplicates === [] && $this->isCardSettledReceipt($supplierId, $data)
+                && (new \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalRequirements($this->db))->approvalTypes($supplierId) === []) {
+                $this->markAlreadyPaid($id, $supplierId);
+            } else {
+                $paidPerDocument = true;
+            }
         }
         // Forma úhrady z dokladu (migrace 1128) — hlavně INKASO: takovou fakturu nesmíme
         // nabídnout do platebního příkazu, jinak zaplatíme podruhé.
@@ -992,9 +1246,11 @@ final class AiPdfExtractor
                 $this->repo->setExtractionWarning(
                     $id,
                     $supplierId,
-                    'Dodavatel je neplátce DPH — odpočet daně byl automaticky zakázán '
+                    'Dodavatel je neplátce DPH - odpočet daně byl automaticky zakázán '
                         . '(z dokladu od neplátce nelze uplatnit nárok na odpočet DPH). '
-                        . 'Sazby byly nastaveny na 0 %. V editoru lze vědomě přepsat.',
+                        . ($preserveDocumentVat
+                            ? 'DPH vyčíslená na dokladu byla zachována v částce závazku bez nároku na odpočet. Zkontrolujte doklad a plátcovství dodavatele.'
+                            : 'Sazby byly nastaveny na 0 %. V editoru lze vědomě přepsat.'),
                 );
             } catch (\Throwable) {
                 // Varování je „nice to have" — faktura už je vytvořená správně.
@@ -1008,6 +1264,20 @@ final class AiPdfExtractor
         // samotná záloha ('advance'), která se na nic nenavazuje.
         if ($documentKind !== 'advance') {
             $this->maybeSuggestAdvanceLink($id, $supplierId, $vendorId, $data);
+        }
+        // Doplněné datum (doklad žádné nenesl) je NÁHRADA, ne údaj z dokladu. Uživatel to
+        // musí vidět (žluté upozornění), ne se to dozvědět až v knize DPH. Append až po
+        // setExtractionWarning() zápisech výš, které by hlášku přepsaly.
+        if (($data[self::ISSUE_DATE_FALLBACK] ?? false) === true) {
+            $this->repo->appendExtractionWarning($id, $supplierId, sprintf(
+                'Na dokladu jsme nenašli datum vystavení, nastavili jsme %s (%s). '
+                . 'Zkontrolujte datum vystavení i DUZP podle originálu, rozhodují o období DPH.',
+                (new \DateTimeImmutable((string) $data['issue_date']))->format('j. n. Y'),
+                isset($data['tax_date']) && $data['tax_date'] === $data['issue_date'] ? 'DUZP z dokladu' : 'den importu',
+            ));
+        }
+        if ($receivedAt['fell_back']) {
+            $this->repo->appendExtractionWarning($id, $supplierId, ImportedReceivedDatePolicy::fallbackWarning());
         }
         // Varování z rekapitulace DPH (seed) přidáme až teď — po mismatch/neplátce
         // zápisech, které používají setExtractionWarning() (overwrite); append ho
@@ -1058,15 +1328,51 @@ final class AiPdfExtractor
                 // Varování je „nice to have" — faktura už je vytvořená správně.
             }
         }
-        // §DM „AI import": návrhy druhu nákladu. Append (ne set) ze stejného důvodu jako výš —
-        // ostatní hlášky ho nesmí přepsat. Doklad je bez nich uložený správně (neurčeno = 518).
-        if ($expenseKindWarning !== null) {
+        if ($likelyDuplicates !== []) {
             try {
-                $this->repo->appendExtractionWarning($id, $supplierId, $expenseKindWarning);
+                $this->repo->flagLikelyVendorDuplicate($id, $supplierId, $likelyDuplicates);
             } catch (\Throwable) {
                 // Varování je „nice to have" — faktura už je vytvořená správně.
             }
         }
+        // §DM „AI import": návrhy druhu nákladu. Append (ne set) ze stejného důvodu jako výš —
+        // ostatní hlášky ho nesmí přepsat. Doklad je bez nich uložený správně (neurčeno = 518).
+        $review = [];
+        if ($paidPerDocument) {
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, self::PAID_PER_DOCUMENT_WARNING);
+                $review['paid_per_document'] = true;
+            } catch (\Throwable) {
+                // Varování je „nice to have" — faktura už je vytvořená správně.
+            }
+        }
+        if ($expenseKindWarning !== null) {
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, $expenseKindWarning);
+                $review['expense_kinds'] = AiExpenseKindProposal::reviewPayload($kindProposals);
+            } catch (\Throwable) {
+                // Varování je „nice to have" — faktura už je vytvořená správně.
+            }
+        }
+        if ($review !== []) {
+            try {
+                $this->repo->setExtractionReview($id, $supplierId, $review);
+            } catch (\Throwable) {
+            }
+        }
+        // Pravidlo firmy je vědomé rozhodnutí účetní, takže automatické pravidlo se na řádek
+        // zapíše rovnou (návrh AI pro řádek tím odpadne). Pravidlo „Jen navrhovat", katalog
+        // i AI zůstávají návrhem ke kontrole.
+        if ($this->expenseAutoClassifier !== null) {
+            try {
+                if ($this->expenseAutoClassifier->applyToInvoice($supplierId, $id, [], $userId, null, true) !== []) {
+                    (new \MyInvoice\Service\PurchaseInvoice\ExtractionReviewSync($this->db))->afterItemsChanged($supplierId, $id);
+                }
+            } catch (\Throwable $e) {
+                $this->logger->warning('AI import: automatické pravidlo nákladů selhalo', ['purchase_invoice_id' => $id, 'error' => $e->getMessage()]);
+            }
+        }
+        $this->repo->refreshPaymentRegistryCheck($id, $supplierId);
         return $id;
     }
 
@@ -1135,18 +1441,66 @@ final class AiPdfExtractor
     }
 
     /**
-     * Dodavatel je neplátce DPH (→ žádný nárok na odpočet, na dokladu žádná DPH)?
-     * Autoritativní výsledek z ARES/VIES (`VendorVatPayerResolver`) má přednost; když je
-     * nezjištěný (null), použijeme explicitní signál z dokladu (AI `vendor.is_vat_payer`
-     * = false, typicky doklad s textem „DIČ: Neplátce DPH").
+     * Dodavatel je neplátce DPH (→ žádný nárok na odpočet)?
+     * Výsledek z registru má přednost před signálem z dokladu.
      *
      * @param array<string,mixed> $vendorData
      */
     public static function isVendorNonPayer(?bool $resolvedIsVatPayer, array $vendorData): bool
     {
-        if ($resolvedIsVatPayer === true)  return false;
-        if ($resolvedIsVatPayer === false) return true;
-        return array_key_exists('is_vat_payer', $vendorData) && $vendorData['is_vat_payer'] === false;
+        return self::resolveVendorVatPayer($resolvedIsVatPayer, $vendorData) === false;
+    }
+
+    public static function resolveVendorVatPayer(?bool $resolvedIsVatPayer, array $vendorData): ?bool
+    {
+        return $resolvedIsVatPayer
+            ?? (isset($vendorData['is_vat_payer']) ? (bool) $vendorData['is_vat_payer'] : null);
+    }
+
+    public static function hasExplicitDocumentVat(array $data): bool
+    {
+        if (!isset($data['total_without_vat'], $data['total_with_vat'])) {
+            return false;
+        }
+        $base = abs((float) $data['total_without_vat']);
+        $gross = abs((float) $data['total_with_vat']);
+        if ($base <= 0.0 || $gross <= $base) {
+            return false;
+        }
+        $tolerance = PurchaseVatRecapSeeder::toleranceFor((string) ($data['currency'] ?? 'CZK'));
+        $recapBase = 0.0;
+        $recapVat = 0.0;
+        foreach ((array) ($data['vat_recap'] ?? []) as $row) {
+            if (!is_array($row) || !isset($row['base'], $row['vat'], $row['rate'])) {
+                continue;
+            }
+            if (abs((float) $row['vat']) > 0.0 && (float) $row['rate'] <= 0.0) {
+                return false;
+            }
+            $recapBase += abs((float) $row['base']);
+            $recapVat += abs((float) $row['vat']);
+        }
+        if ($recapVat > 0.0 && abs($recapBase - $base) <= $tolerance && abs($recapBase + $recapVat - $gross) <= $tolerance) {
+            return true;
+        }
+        if (!empty($data['unit_prices_include_vat'])) {
+            return false;
+        }
+        $lineBase = 0.0;
+        $lineVat = 0.0;
+        foreach ((array) ($data['items'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $amount = isset($row['line_total_without_vat'])
+                ? (float) $row['line_total_without_vat']
+                : round((float) ($row['quantity'] ?? 0) * (float) ($row['unit_price_without_vat'] ?? 0), 2);
+            $lineBase += $amount;
+            $lineVat += round($amount * (float) ($row['vat_rate'] ?? 0) / 100, 2);
+        }
+        return abs($lineVat) > 0.0
+            && abs(abs($lineBase) - $base) <= $tolerance
+            && abs(abs($lineVat) - ($gross - $base)) <= $tolerance;
     }
 
     /**
@@ -1196,6 +1550,109 @@ final class AiPdfExtractor
             'vat_rate_id'            => (int) $items[0]['vat_rate_id'],
             'order_index'            => 0,
         ]];
+    }
+
+    /**
+     * Opraví sazbu v rekapitulaci, kterou doklad uvádí KÓDEM místo procenta.
+     *
+     * Velkoobchodní účtenky (ověřeno na Makru) tisknou rekapitulaci takhle:
+     *
+     *   23= 12,0   3 663,21   439,59
+     *    6= 21,0   1 757,00   368,97
+     *
+     * `23` a `6` jsou interní kódy sazeb prodejce, procento stojí až za rovnítkem.
+     * Model opíše první číslo ve sloupci „sazba", takže do `vat_recap` dorazí 23 % a 6 %
+     * — sazby, které v tuzemsku neexistují. Každý čtenář rekapitulace takový řádek
+     * zahodí a doklad se založí z položek; u účtenky s cenami BEZ daně tím zmizí celá
+     * daň a zůstane doklad s nulovým DPH (ověřeno: 6 228,77 Kč se naimportovalo jako
+     * 5 420,21 Kč). Na modelu to nezávisí — Haiku i Sonnet čtou čísla správně a shodně
+     * sáhnou po kódu, takže retry na silnější model to neřeší.
+     *
+     * Rekapitulace ale sazbu nese DVAKRÁT: jako popisek a jako podíl daně k základu.
+     * Když popisek neodpovídá žádné platné tuzemské sazbě, vezme se podíl — a použije
+     * se JEN tehdy, když sedne na sazbu z číselníku. Jinak řádek zůstane, jak přišel:
+     * cizí sazba (německých 19 %) i nesmyslný podíl mají propadnout do kontroly, ne se
+     * tady zahladit odhadem.
+     *
+     * Týž kód ale stojí i u POLOŽEK — sloupec sazby na řádku je tátáž tabulka. Sama
+     * oprava rekapitulace proto doklad z Makra ještě nespasí: {@see recapOnlyRates}
+     * se ho nechytí (účtenka jednotkové ceny UVÁDÍ), {@see singleRateConsistentRecap}
+     * taky ne (dvě sazby), řádky spadnou přes {@see matchVatRateId} na zástupnou nulu —
+     * a {@see PurchaseVatRecapSeeder::computedRecap()} nad samou nulou vrátí prázdno,
+     * takže ani seeder nemá co s rekapitulací spárovat a daň na dokladu zůstane nula.
+     * Dopočtený převod kód→procento se proto propisuje i do `items`, a to jen pro kódy,
+     * které se právě prokázaly v rekapitulaci — ne odhadem podle čísla na řádku.
+     *
+     * @param array<string,mixed> $data
+     * @param callable(float):?float $resolveRate procento z číselníku, nebo null když sazba neexistuje
+     * @return array<string,mixed>
+     */
+    public static function repairedRateCodes(array $data, callable $resolveRate, ?LoggerInterface $logger = null): array
+    {
+        if (!isset($data['vat_recap']) || !is_array($data['vat_recap'])) {
+            return $data;
+        }
+        /** @var array<string,float|null> $byCode kód ze sloupce „sazba" => procento z číselníku (null = kód vyšel dvakrát jinak) */
+        $byCode = [];
+        foreach ($data['vat_recap'] as $i => $row) {
+            if (!is_array($row) || !isset($row['rate'], $row['base'], $row['vat'])) {
+                continue;
+            }
+            $rate = abs((float) $row['rate']);
+            $base = abs((float) $row['base']);
+            $vat  = abs((float) $row['vat']);
+            // Bez daně nebo bez základu není z čeho podíl počítat; osvobozený řádek
+            // (0 %) je navíc legitimní a opravovat se nemá.
+            if ($rate <= 0.0 || $base <= 0.0 || $vat <= 0.0) {
+                continue;
+            }
+            if ($resolveRate($rate) !== null) {
+                continue; // sazba existuje → doklad ji uvádí procentem, nic neřešíme
+            }
+            $derived = $resolveRate(round($vat / $base * 100, 2));
+            if ($derived === null) {
+                continue;
+            }
+            $data['vat_recap'][$i]['rate'] = $derived;
+            $key = number_format($rate, 2, '.', '');
+            if (!array_key_exists($key, $byCode)) {
+                $byCode[$key] = $derived;
+            } elseif ($byCode[$key] !== $derived) {
+                $byCode[$key] = null; // týž kód u dvou různých sazeb — na řádky ho použít nelze
+            }
+            $logger?->info('AI extractor: sazba v rekapitulaci byla kód, dopočtena z podílu', [
+                'stated_rate'   => $rate,
+                'resolved_rate' => $derived,
+                'base'          => $base,
+                'vat'           => $vat,
+            ]);
+        }
+        if ($byCode === [] || !isset($data['items']) || !is_array($data['items'])) {
+            return $data;
+        }
+        // Klíč v mapě je z definice sazba, kterou číselník NEZNÁ (jinak by se řádek
+        // rekapitulace vůbec neopravoval), takže platnou sazbu na položce nemá čím trefit.
+        foreach ($data['items'] as $i => $line) {
+            if (!is_array($line) || !isset($line['vat_rate'])) {
+                continue;
+            }
+            $rate = abs((float) $line['vat_rate']);
+            if ($rate <= 0.0) {
+                continue;
+            }
+            $mapped = $byCode[number_format($rate, 2, '.', '')] ?? null;
+            if ($mapped === null) {
+                continue;
+            }
+            $data['items'][$i]['vat_rate'] = $mapped;
+            $logger?->info('AI extractor: sazba položky byla kód, převedena dle rekapitulace', [
+                'stated_rate'   => $rate,
+                'resolved_rate' => $mapped,
+                'item_index'    => $i,
+            ]);
+        }
+
+        return $data;
     }
 
     /**
@@ -1297,9 +1754,31 @@ final class AiPdfExtractor
             return [$qty, $unitPrice]; // 0 částka → nic spolehlivého k dosazení
         }
         if (round($qty * $unitPrice, 2) !== round($lineTotal, 2)) {
+            // Doklad vytiskl jednotkovou cenu zaokrouhlenou na haléře (víčka 0,01 EUR
+            // místo 0,0108 × 250 000 ks). Přesná cena z řádkové částky se od vytištěné
+            // liší méně než o půl haléře → množství zůstane a dosadí se přesná cena.
+            if ($qty != 0.0) {
+                $exact = UnitPricePrecision::normalize($lineTotal / $qty);
+                if (abs($exact - $unitPrice) < 0.005 && round($qty * $exact, 2) === round($lineTotal, 2)) {
+                    return [$qty, $exact];
+                }
+            }
             return [1.0, $lineTotal];
         }
         return [$qty, $unitPrice];
+    }
+
+    /** Řádek AI extrakce s nulovou částkou (qty × cena i případná řádková částka). */
+    public static function isZeroAmountLine(mixed $line): bool
+    {
+        if (!is_array($line)) {
+            return true;
+        }
+        $lineTotal = $line['line_total_without_vat'] ?? null;
+        if (is_numeric($lineTotal) && round((float) $lineTotal, 2) !== 0.0) {
+            return false;
+        }
+        return round((float) ($line['quantity'] ?? 0) * (float) ($line['unit_price_without_vat'] ?? 0), 2) === 0.0;
     }
 
     /**
@@ -1390,6 +1869,60 @@ final class AiPdfExtractor
         return array_values($byRate);
     }
 
+    public static function recapMatchedItems(array $data, bool $isCredit): ?array
+    {
+        $rates = self::recapOnlyRates($data, $isCredit);
+        if ($rates === null || empty($data['items']) || !empty($data['unit_prices_include_vat'])
+            || !isset($data['total_without_vat'], $data['total_with_vat'])) {
+            return null;
+        }
+        $byRate = [];
+        foreach ($rates as $rate) {
+            $byRate[number_format($rate['rate'], 2, '.', '')] = $rate;
+        }
+        foreach ($data['vat_recap'] as $row) {
+            if (is_array($row) && isset($row['rate'], $row['base'], $row['vat'])
+                && (float) $row['rate'] === 0.0 && (float) $row['base'] > 0.0) {
+                $byRate['0.00'] ??= ['rate' => 0.0, 'base' => (float) $row['base'], 'vat' => (float) $row['vat']];
+            }
+        }
+        $tolerance = PurchaseVatRecapSeeder::toleranceFor((string) ($data['currency'] ?? 'CZK'));
+        $recapBase = array_sum(array_column($byRate, 'base'));
+        $recapVat = array_sum(array_column($byRate, 'vat'));
+        if (abs($recapBase - (float) $data['total_without_vat']) > $tolerance
+            || abs($recapBase + $recapVat - (float) $data['total_with_vat']) > $tolerance) {
+            return null;
+        }
+        $lineTotals = [];
+        $items = [];
+        foreach ($data['items'] as $line) {
+            if (!is_array($line) || !isset($line['line_total_without_vat'], $line['vat_rate'])
+                || !is_numeric($line['line_total_without_vat']) || !is_numeric($line['vat_rate'])) {
+                return null;
+            }
+            $amount = (float) $line['line_total_without_vat'];
+            if ($amount === 0.0) {
+                continue;
+            }
+            $rate = (float) $line['vat_rate'];
+            $key = number_format($rate, 2, '.', '');
+            if (!isset($byRate[$key])) {
+                return null;
+            }
+            $lineTotals[$key]['base'] = ($lineTotals[$key]['base'] ?? 0.0) + $amount;
+            $lineTotals[$key]['vat'] = ($lineTotals[$key]['vat'] ?? 0.0) + round($amount * $rate / 100, 2);
+            $items[] = array_replace($line, ['quantity' => 1.0, 'unit' => 'ks', 'unit_price_without_vat' => $amount]);
+        }
+        foreach ($byRate as $key => $recap) {
+            if (!isset($lineTotals[$key])
+                || abs($lineTotals[$key]['base'] - $recap['base']) > $tolerance
+                || abs($lineTotals[$key]['vat'] - $recap['vat']) > $tolerance) {
+                return null;
+            }
+        }
+        return $items !== [] ? $items : null;
+    }
+
     /**
      * Popis řádku odvozeného z rekapitulace. Za obecný text ještě připojíme názvy
      * původních plnění dané sazby — částky z nich nebereme (proto se doklad zakládá
@@ -1419,11 +1952,96 @@ final class AiPdfExtractor
         if ($names === []) {
             return $base;
         }
+        return $base . ' (' . self::joinedNames($names) . ')';
+    }
+
+    /** @param list<string> $names */
+    private static function joinedNames(array $names): string
+    {
         $joined = implode(', ', $names);
         if (mb_strlen($joined) > 300) {
             $joined = mb_substr($joined, 0, 297) . '…';
         }
-        return $base . ' (' . $joined . ')';
+        return $joined;
+    }
+
+    /**
+     * Načtení dokladu bez položek (jednorázová volba při nahrání k vytěžení): řádky téže
+     * sazby DPH sečte do jednoho řádku `1 ks × součet`. Součet bere řádkové částky
+     * zaokrouhlené na haléře stejně jako výpočet dokladu, takže základ, daň i celkem
+     * zůstávají jako u rozpisu. Popis drží názvy sloučených plnění, podle nich se dál
+     * rozpoznává PHM i druh nákladu.
+     *
+     * Odpočet zdaněné zálohy (záporný řádek se sazbou, viz {@see InvoiceExtractionPrompt})
+     * zůstává samostatným řádkem, jako bez volby. Sleva se do řádku své sazby započte.
+     * Skupina, která se sečte na nulu, odpadne, pokud nějaká nenulová zbude.
+     *
+     * @param list<array<string,mixed>> $items řádky po převodu z AI (s `vat_rate_id`)
+     * @return list<array<string,mixed>>
+     */
+    public static function summaryLinesByRate(array $items, bool $isCredit): array
+    {
+        /** @var array<string, list<array<string,mixed>>> $groups */
+        $groups = [];
+        foreach (array_values($items) as $i => $item) {
+            $amount = round((float) ($item['quantity'] ?? 0) * (float) ($item['unit_price_without_vat'] ?? 0), 2);
+            $key = !$isCredit && $amount < 0.0 && self::isAdvanceDeductionText((string) ($item['description'] ?? ''))
+                ? 'advance-' . $i
+                : 'rate-' . (int) ($item['vat_rate_id'] ?? 0);
+            $groups[$key][] = $item;
+        }
+
+        $lines = [];
+        foreach ($groups as $group) {
+            if (count($group) === 1) {
+                $lines[] = $group[0];
+                continue;
+            }
+            $sum = 0.0;
+            $names = [];
+            foreach ($group as $item) {
+                $sum += round((float) ($item['quantity'] ?? 0) * (float) ($item['unit_price_without_vat'] ?? 0), 2);
+                $desc = trim((string) ($item['description'] ?? ''));
+                if ($desc !== '' && !in_array($desc, $names, true)) {
+                    $names[] = $desc;
+                }
+            }
+            $sum = round($sum, 2);
+            $accrualFrom = array_unique(array_map(static fn (array $it): ?string => $it['accrual_from'] ?? null, $group));
+            $accrualTo = array_unique(array_map(static fn (array $it): ?string => $it['accrual_to'] ?? null, $group));
+            $lines[] = [
+                'description'            => self::joinedNames($names),
+                'quantity'               => $isCredit ? -1.0 : 1.0,
+                'unit'                   => 'ks',
+                'unit_price_without_vat' => $isCredit ? -$sum : $sum,
+                'vat_rate_id'            => $group[0]['vat_rate_id'] ?? null,
+                'order_index'            => 0,
+                // Období plnění přežije jen tehdy, když ho sdílejí všechny sloučené řádky.
+                'accrual_from'           => count($accrualFrom) === 1 ? reset($accrualFrom) : null,
+                'accrual_to'             => count($accrualTo) === 1 ? reset($accrualTo) : null,
+                'seller_item_code'       => null,
+                'item_ean'               => null,
+                'intrastat_cn8_code'     => null,
+                'intrastat_country_of_origin' => null,
+            ];
+        }
+
+        $nonZero = array_values(array_filter(
+            $lines,
+            static fn (array $l): bool => round((float) $l['quantity'] * (float) $l['unit_price_without_vat'], 2) !== 0.0,
+        ));
+        $lines = $nonZero !== [] ? $nonZero : $lines;
+        foreach ($lines as $idx => &$line) {
+            $line['order_index'] = $idx;
+        }
+        unset($line);
+        return $lines;
+    }
+
+    /** Text řádku odpočtu zálohy (záloha, proforma, daňový doklad k platbě). */
+    private static function isAdvanceDeductionText(string $text): bool
+    {
+        return preg_match('/z[aá]loh|proform|advance|prepayment|da[nň]ov\S* doklad k (p[rř]ijat\S* )?platb/iu', $text) === 1;
     }
 
     public static function authoritativeRecapBaseLine(array $items, array $data, bool $isCredit): ?array
@@ -1614,6 +2232,29 @@ final class AiPdfExtractor
         }
     }
 
+    /** Sekce hlášení u dokladu, který je podle PDF uhrazený, ale zůstal konceptem. */
+    public const PAID_PER_DOCUMENT_WARNING = 'Podle dokladu je faktura už uhrazená. Import ji nechal jako koncept, '
+        . 'abyste ji mohli upravit; po kontrole ji označte jako uhrazenou.';
+
+    /**
+     * Účtenka zaplacená kartou, kterou si hned převezme kartové vypořádání: firma ho má
+     * zapnuté a doklad nese kartu (forma úhrady s dostatečnou jistotou nebo koncovka karty).
+     *
+     * @param array<string,mixed> $data
+     */
+    private function isCardSettledReceipt(int $supplierId, array $data): bool
+    {
+        if ($this->cardAutomation === null || !$this->cardAutomation->enabledFor($supplierId)) {
+            return false;
+        }
+        $payment = is_array($data['payment'] ?? null) ? $data['payment'] : [];
+        $confidence = $payment['method_confidence'] ?? null;
+        $byMethod = PaymentMethods::normalizeNullable($payment['method'] ?? null) === 'card'
+            && !(is_numeric($confidence) && (float) $confidence < 0.7);
+        $byCard = preg_match('/\d{4}\s*$/', (string) ($data['card_last4'] ?? '')) === 1;
+        return $byMethod || $byCard;
+    }
+
     private function markAlreadyPaid(int $id, int $supplierId): void
     {
         try {
@@ -1650,13 +2291,15 @@ final class AiPdfExtractor
     }
 
     /**
-     * Auto-apply ČNB kurz pro non-CZK přijatou fakturu.
+     * Kurz pro non-CZK přijatou fakturu: kurz uvedený na tuzemském dokladu s DPH, jinak ČNB.
      *
-     * Použije tax_date (DUZP) jako primary; fallback issue_date. CnbExchangeRateClient
-     * má built-in fallback na předchozí pracovní den (víkend/svátek), takže vždy
-     * najde platný kurz.
+     * Tuzemský plátce uvádí na dokladu v cizí měně daň v Kč a kurz, kterým ji přepočetl
+     * (§ 4/8 a § 29/1/l ZDPH), a odpočet se uplatní ve výši daně z dokladu (§ 73/5).
+     * Převzetím jeho kurzu sedí daň v Kč na haléř. U přenesení daňové povinnosti si daň
+     * přepočítává odběratel sám, proto tam zůstává ČNB. ČNB bere DUZP, fallback vystavení;
+     * CnbExchangeRateClient sám ustoupí na předchozí pracovní den.
      */
-    private function applyCnbRate(int $id, int $supplierId, array $data): void
+    private function applyCnbRate(int $id, int $supplierId, array $data, bool $reverseCharge = false): void
     {
         $currency = strtoupper((string) ($data['currency'] ?? 'CZK'));
         if ($currency === 'CZK' || $currency === '') return;
@@ -1670,20 +2313,49 @@ final class AiPdfExtractor
         try {
             $result = $this->cnb->getRate($currency, $issueDate);
         } catch (\Throwable) {
-            return; // ČNB timeout / network — silent
+            $result = null; // ČNB timeout / network — kurz z dokladu i tak platí
         }
-        if ($result === null || !isset($result['rate'])) return;
+        $cnbRate = is_array($result) && isset($result['rate']) ? (float) $result['rate'] : null;
+        $documentRate = self::documentExchangeRate($data, $reverseCharge, $cnbRate);
+        if ($documentRate === null && $cnbRate === null) return;
         try {
             $this->repo->setExchangeRate(
                 $id,
-                (float) $result['rate'],
-                (string) ($result['rate_date'] ?? $dateStr),
-                'cnb',
+                $documentRate ?? $cnbRate,
+                $documentRate !== null ? $issueDate->format('Y-m-d') : (string) ($result['rate_date'] ?? $dateStr),
+                $documentRate !== null ? 'import' : 'cnb',
                 $supplierId,
             );
         } catch (\Throwable) {
             // Pokud setExchangeRate selže (race condition / schema mismatch), silent.
         }
+    }
+
+    /** Odchylka kurzu z dokladu od ČNB, nad kterou ho považujeme za chybně vyčtený. */
+    public const DOCUMENT_RATE_MAX_DEVIATION = 0.10;
+
+    /**
+     * Kurz uvedený na dokladu, pokud se smí převzít: cizí měna, doklad s DPH bez přenesení
+     * daňové povinnosti a kladný kurz nejvýš 10 % od ČNB (bez ČNB jen kladný). Jinak null.
+     */
+    public static function documentExchangeRate(array $data, bool $reverseCharge, ?float $cnbRate): ?float
+    {
+        $currency = strtoupper((string) ($data['currency'] ?? 'CZK'));
+        if ($currency === 'CZK' || $currency === '' || $reverseCharge) {
+            return null;
+        }
+        $raw = $data['exchange_rate'] ?? null;
+        if (!is_int($raw) && !is_float($raw) && !(is_string($raw) && is_numeric($raw))) {
+            return null;
+        }
+        $rate = round((float) $raw, 8);
+        if ($rate <= 0.0 || !self::hasExplicitDocumentVat($data)) {
+            return null;
+        }
+        if ($cnbRate !== null && $cnbRate > 0.0 && abs($rate - $cnbRate) / $cnbRate > self::DOCUMENT_RATE_MAX_DEVIATION) {
+            return null;
+        }
+        return $rate;
     }
 
     /**
@@ -1737,6 +2409,18 @@ final class AiPdfExtractor
         $ic = $stmt->fetchColumn();
         if ($ic === false || $ic === '' || $ic === null) return null;
         return $this->normalizeIc((string) $ic);
+    }
+
+    private function accountingStart(int $supplierId): ?string
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COALESCE(s.accounting_starts_on, (
+                SELECT MIN(ap.starts_on) FROM accounting_periods ap WHERE ap.supplier_id = s.id
+            )) FROM supplier s WHERE s.id = ?'
+        );
+        $stmt->execute([$supplierId]);
+        $start = $stmt->fetchColumn();
+        return is_string($start) && IsoDate::isValid($start) ? $start : null;
     }
 
     /**
@@ -1923,7 +2607,7 @@ final class AiPdfExtractor
         if ($exactTotal === 0.0) return;
 
         $diff = round($pdfTotal - $exactTotal, 2);
-        if (abs($diff) > 0.0 && abs($diff) < 1.0) {
+        if (self::totalGapIsRounding($diff)) {
             try {
                 $this->repo->setRounding($id, $supplierId, $isCredit ? -1.0 * $diff : $diff);
             } catch (\Throwable $e) {
@@ -1932,7 +2616,71 @@ final class AiPdfExtractor
                     'error' => $e->getMessage(),
                 ]);
             }
+
+            return;
         }
+        if ($diff === 0.0) {
+            return;
+        }
+        // Rozdíl větší než haléřové zaokrouhlení: doklad uvádí k úhradě jinou částku,
+        // než dávají jeho řádky, a přes `setRounding` se sem nevejde. Dřív se v téhle
+        // větvi nestalo NIC, takže částka tiše zmizela.
+        //
+        // Typická příčina je řádek MIMO daňovou rekapitulaci — spropitné, vratná záloha,
+        // poplatek. Rekapitulace je pro nás autorita (a správně: viz prompt), takže se
+        // z ní sestaví totály a nedaněný řádek za ní propadne. Zachycený případ: doklad
+        // k úhradě 5 096,57 Kč, rekapitulace 4 532,64 + 543,93 = 5 076,57 a mimo ni
+        // „Spropitné kurýrovi 20,00" → doklad se naimportoval o 20 Kč kratší a nesedl
+        // na platbu.
+        //
+        // `maybeFlagTotalsMismatch()` to nechytí: hlídá odchylku nad 2 % a tohle je
+        // 0,4 %. Dohadovat chybějící řádek by znamenalo vymýšlet si položku, takže se
+        // jen zapíše varování s čísly a uživatel doklad doplní. Připojuje se (append), protože
+        // před touto metodou už může být zapsané varování o náhradním datu přijetí.
+        try {
+            $this->repo->appendExtractionWarning($id, $supplierId, self::totalGapWarning(
+                $pdfTotal,
+                $exactTotal,
+                $diff,
+                (string) ($current['currency'] ?? $data['currency'] ?? 'CZK'),
+            ));
+        } catch (\Throwable $e) {
+            // Varování je „nice to have" — doklad už je založený.
+            $this->logger->warning('AI extractor: applyRoundingFromPdfTotal — varování nešlo zapsat', [
+                'invoice_id' => $id,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Vejde se rozdíl mezi částkou na dokladu a součtem řádků do zaokrouhlení?
+     *
+     * Hranice je korunová: haléře řeší § 36 ZDPH jako zaokrouhlení, cokoli většího je
+     * věcný rozdíl, který se má prošetřit, ne schovat do `rounding`.
+     */
+    public static function totalGapIsRounding(float $diff): bool
+    {
+        return abs($diff) > 0.0 && abs($diff) < 1.0;
+    }
+
+    /** Text varování o rozdílu mezi částkou k úhradě na dokladu a součtem řádků. */
+    public static function totalGapWarning(float $pdfTotal, float $exactTotal, float $diff, string $currency): string
+    {
+        $fmt = static fn (float $v): string => number_format($v, 2, ',', ' ');
+
+        return sprintf(
+            'Doklad uvádí k úhradě %s %s, ale jeho řádky dávají %s %s (rozdíl %s %s). '
+                . 'Zkontrolujte, jestli doklad nemá řádek mimo daňovou rekapitulaci '
+                . '(spropitné, vratná záloha, poplatek, doprava). Takový řádek se do položek '
+                . 'nedostane a doklad pak nesedne na platbu.',
+            $fmt($pdfTotal),
+            $currency,
+            $fmt($exactTotal),
+            $currency,
+            $fmt(abs($diff)),
+            $currency,
+        );
     }
 
     /**
@@ -1993,28 +2741,82 @@ final class AiPdfExtractor
      * (pořízení z JČS vs. dovoz ze 3. země). Při selhání lookupu bezpečný default
      * (prázdné iso2 → chová se jako CZ, žádná RC automatika).
      *
-     * @return array{iso2:string, is_eu:bool}
+     * `$preferVatIdCountry` zapíná přednost prefixu DIČ před zemí sídla a smí ho zapnout
+     * JEN větev SLUŽEB: podle § 9 odst. 1 je rozhodná registrace k DPH uvedená na
+     * dokladu, takže mimoevropská firma fakturující přes registraci v JČS (adresa mimo
+     * EU, DIČ `IE…`) patří na ř. 5 (kód 24e), ne na ř. 12 jako plnění ze 3. země.
+     *
+     * U ZBOŽÍ se přepínač NEZAPÍNÁ: pořízení z JČS (§ 16) a dovoz (§ 20/§ 23) se liší
+     * fyzickým pohybem zboží, o kterém prefix DIČ neříká nic. Navíc klasifikace `23`
+     * u volajícího přepisuje `tax_date` dopočteným DUZP dle § 25 a na to datum se váže
+     * ČNB kurz — chybné překlopení by posunulo i zdaňovací období a kurz.
+     *
+     * {@see inferReverseCharge} volá bez přepínače záměrně: potřebuje jen test
+     * `iso2 !== 'CZ'`, na který registrace v jiném členském státě nemá vliv.
+     *
+     * `address_iso2` nese zemi sídla i po překlopení — volající podle rozdílu upozorní
+     * uživatele na dokladu.
+     *
+     * @return array{iso2:string, is_eu:bool, address_iso2:string}
      */
-    private function vendorCountryInfo(int $vendorId): array
+    private function vendorCountryInfo(int $vendorId, bool $preferVatIdCountry = false): array
     {
         try {
             $stmt = $this->db->pdo()->prepare(
-                'SELECT co.iso2, COALESCE(co.is_eu, 0) AS is_eu
+                'SELECT co.iso2, COALESCE(co.is_eu, 0) AS is_eu, c.dic
                    FROM clients c JOIN countries co ON co.id = c.country_id
                   WHERE c.id = ?'
             );
             $stmt->execute([$vendorId]);
             $row = $stmt->fetch(\PDO::FETCH_ASSOC);
             if ($row !== false && $row !== null) {
-                return [
-                    'iso2'  => strtoupper((string) $row['iso2']),
-                    'is_eu' => (bool) $row['is_eu'],
-                ];
+                $iso2 = strtoupper((string) $row['iso2']);
+                $isEu = (bool) $row['is_eu'];
+                if ($preferVatIdCountry && !$isEu) {
+                    $candidate = self::vatIdCountryCandidate((string) ($row['dic'] ?? ''));
+                    // Prefix `CZ` se záměrně neuplatní: přepis na tuzemsko by vypnul
+                    // i samotnou detekci reverse charge, což je mimo rozsah téhle úvahy.
+                    if ($candidate !== null && $candidate !== 'CZ') {
+                        $this->logger->info('AI extractor: země pro RC klasifikaci z prefixu DIČ (přednost před adresou)', [
+                            'vendor_id'    => $vendorId,
+                            'address_iso2' => $iso2,
+                            'vat_iso2'     => $candidate,
+                        ]);
+                        return ['iso2' => $candidate, 'is_eu' => true, 'address_iso2' => $iso2];
+                    }
+                }
+
+                return ['iso2' => $iso2, 'is_eu' => $isEu, 'address_iso2' => $iso2];
             }
         } catch (\Throwable) {
             // fall through na bezpečný default
         }
-        return ['iso2' => '', 'is_eu' => false];
+        return ['iso2' => '', 'is_eu' => false, 'address_iso2' => ''];
+    }
+
+    /**
+     * ISO2 kód členského státu, který dodavateli přidělil DIČ, nebo null když prefix
+     * není kódem členského státu (`EU…` non-Union OSS, `GB…` po Brexitu) anebo hodnota
+     * vůbec nevypadá jako DIČ.
+     *
+     * Pravidlo ani tabulku členských států tu NEDUPLIKUJEME — obojí drží
+     * {@see KontrolniHlaseniBuilder::euVatIdPrefix}, odkud je bere i VetaA2 kontrolního
+     * hlášení („kód státu, který přidělil DIČ registrace k DPH“). Zařazení dokladu
+     * do přiznání a jeho věta ve výkazu se tak nemůžou rozejít.
+     *
+     * `XI` (Severní Irsko) se ZÁMĚRNĚ neuplatní: Protokol o Irsku/Severním Irsku drží
+     * NI v režimu EU jen pro ZBOŽÍ, pro služby je třetí zemí — a tahle metoda rozhoduje
+     * právě o službách. Řecko se překládá z DPH kódu `EL` na ISO `GR`, protože volající
+     * pracuje s `countries.iso2`.
+     */
+    public static function vatIdCountryCandidate(string $dic): ?string
+    {
+        $prefix = KontrolniHlaseniBuilder::euVatIdPrefix($dic);
+        if ($prefix === '' || $prefix === 'XI') {
+            return null;
+        }
+
+        return $prefix === 'EL' ? 'GR' : $prefix;
     }
 
     /**
@@ -2030,7 +2832,24 @@ final class AiPdfExtractor
      */
     public static function euAcquisitionTaxDate(?string $deliveryDate, string $issueDate): ?string
     {
-        return \MyInvoice\Service\Tax\Vat\EuAcquisitionTaxDate::for($deliveryDate, $issueDate);
+        return EuAcquisitionTaxDate::for($deliveryDate, $issueDate);
+    }
+
+    /**
+     * Klasifikace RC dokladu podle povahy plnění (AI pole supply_nature) a země dodavatele.
+     *
+     * Služba: EU → 24e (ř. 5), 3. země → 24 (ř. 12). Zboží: EU → 23 (ř. 3), 3. země → 25
+     * (ř. 7). Smíšené plnění z EU je pořízení zboží: vedlejší náklady jako doprava jsou
+     * součástí základu daně zboží (§ 36 odst. 3 ZDPH) a sdílí jeho režim včetně DUZP
+     * dle § 25. U 3. země zůstává smíšené plnění službou — dovoz zboží (§ 23) se řídí
+     * propuštěním celním úřadem a samovyměření z faktury ho nevystihne.
+     */
+    public static function reverseChargeClassification(string $supplyNature, bool $vendorIsEu): string
+    {
+        if ($vendorIsEu) {
+            return in_array($supplyNature, ['goods', 'mixed'], true) ? '23' : '24e';
+        }
+        return $supplyNature === 'goods' ? '25' : '24';
     }
 
     /**
@@ -2153,8 +2972,8 @@ final class AiPdfExtractor
      * archivace přes {@see PurchaseInvoicePdfArchiver} (stejně jako dávkový import
      * a inbox scan).
      */
-    private function attachPdf(int $invoiceId, int $supplierId, string $pdfBytes, ?string $originalFilename): void
+    private function attachPdf(int $invoiceId, int $supplierId, string $pdfBytes, ?string $originalFilename, ?string $hashKey = null): void
     {
-        $this->pdfArchiver->archiveBytes($invoiceId, $supplierId, $pdfBytes, $originalFilename ?: 'ai-imported.pdf');
+        $this->pdfArchiver->archiveBytes($invoiceId, $supplierId, $pdfBytes, $originalFilename ?: 'ai-imported.pdf', $hashKey);
     }
 }

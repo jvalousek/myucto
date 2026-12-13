@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollHealthInsuranceOverviewAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -35,7 +34,7 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer()
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ?? throw new \RuntimeException('DI kontejner není dostupný.');
         $db = $container->get(Connection::class);
         $action = $container->get(PayrollHealthInsuranceOverviewAction::class);
@@ -132,6 +131,7 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
             $body['electronic_submission']['isds']['requires_user_confirmation'],
         );
         self::assertCount(1, $body['items']);
+        self::assertSame([], $body['failures']);
         self::assertSame('111', $body['items'][0]['insurer']['code']);
         self::assertSame(
             'Syntetická HTTP osoba',
@@ -189,8 +189,7 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
             'X-Content-Type-Options',
         ));
         self::assertSame(
-            'attachment; filename="zp-prehled-2026-06-111-revize-'
-                . $this->revisionId . '.pdf"',
+            'attachment; filename="zp-prehled-2026-06-111-revize-1.pdf"',
             $response->getHeaderLine('Content-Disposition'),
         );
         $bytes = (string) $response->getBody();
@@ -240,6 +239,9 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
         self::assertSame(0, $payment['incoming_remaining_minor']);
         self::assertTrue($payment['closing_blocked']);
         self::assertSame(['bank_unsettled'], $payment['blockers']);
+        // Splatnost nezaplacené části — bez ní klient nepozná „čeká na
+        // úhradu" od „po splatnosti" a hlásil „uzávěrka blokována".
+        self::assertSame('2026-07-20', $payment['due_on']);
     }
 
     public function testCorrectionRefundUsesDirectIncomingEvidence(): void
@@ -284,6 +286,7 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
         self::assertSame(0, $payment['incoming_remaining_minor']);
         self::assertFalse($payment['closing_blocked']);
         self::assertSame([], $payment['blockers']);
+        self::assertNull($payment['due_on'], 'Uhrazené pojistné už nemá otevřenou splatnost.');
     }
 
     public function testDownloadReturnsValidatedXmlForXmlInsurer(): void
@@ -323,8 +326,7 @@ final class PayrollHealthInsuranceOverviewActionTest extends TestCase
             $response->getHeaderLine('Content-Type'),
         );
         self::assertSame(
-            'attachment; filename="zp-prehled-2026-05-205-revize-'
-                . $revisionId . '.xml"',
+            'attachment; filename="zp-prehled-2026-05-205-revize-1.xml"',
             $response->getHeaderLine('Content-Disposition'),
         );
         $bytes = (string) $response->getBody();

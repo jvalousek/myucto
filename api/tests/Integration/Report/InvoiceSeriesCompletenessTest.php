@@ -7,6 +7,7 @@ namespace MyInvoice\Tests\Integration\Report;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Invoice\InvoiceSeriesCompletenessService;
+use MyInvoice\Service\Invoice\VarsymbolGenerator;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -28,6 +29,7 @@ final class InvoiceSeriesCompletenessTest extends TestCase
 
     private Connection $db;
     private InvoiceSeriesCompletenessService $service;
+    private VarsymbolGenerator $varsymbol;
 
     private int $supplierId = 0;
     private int $currencyId = 0;
@@ -49,9 +51,10 @@ final class InvoiceSeriesCompletenessTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container     = Bootstrap::buildApp()->getContainer();
+            $container     = Bootstrap::buildContainer();
             $this->db      = $container->get(Connection::class);
             $this->service = $container->get(InvoiceSeriesCompletenessService::class);
+            $this->varsymbol = $container->get(VarsymbolGenerator::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI nedostupné: ' . $e->getMessage());
         }
@@ -67,7 +70,8 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         }
 
         $stmt = $pdo->prepare(
-            'SELECT invoice_number_format, credit_note_number_format, invoice_number_period FROM supplier WHERE id = ?'
+            'SELECT invoice_number_format, credit_note_number_format, invoice_number_period,
+                    simplified_number_format FROM supplier WHERE id = ?'
         );
         $stmt->execute([$this->supplierId]);
         $this->originalSupplierRow = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
@@ -88,12 +92,14 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         $pdo = $this->db->pdo();
 
         $pdo->prepare(
-            'UPDATE supplier SET invoice_number_format = ?, credit_note_number_format = ?, invoice_number_period = ?
+            'UPDATE supplier SET invoice_number_format = ?, credit_note_number_format = ?, invoice_number_period = ?,
+                    simplified_number_format = ?
               WHERE id = ?'
         )->execute([
             $this->originalSupplierRow['invoice_number_format'] ?? null,
             $this->originalSupplierRow['credit_note_number_format'] ?? null,
             $this->originalSupplierRow['invoice_number_period'] ?? null,
+            $this->originalSupplierRow['simplified_number_format'] ?? null,
             $this->supplierId,
         ]);
 
@@ -108,7 +114,30 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         foreach ($this->categoryIds as $categoryId) {
             $pdo->prepare('DELETE FROM revenue_categories WHERE id = ?')->execute([$categoryId]);
         }
+        $pdo->prepare('DELETE FROM invoice_counters WHERE supplier_id = ? AND period = ?')
+            ->execute([$this->supplierId, (string) self::YEAR]);
         $this->db->close();
+    }
+
+    /**
+     * Ruční začátek řady — jde ZÁMĚRNĚ přes tutéž službu, kterou volá
+     * PUT /api/settings/supplier/invoice-counter, ne přes vlastní INSERT. Kdyby si test
+     * floor zapsal sám, ověřil by jen svůj vlastní SQL řádek, ne to, co do tabulky
+     * reálně padá z nastavení.
+     */
+    private function setCounterFloor(string $type, int $nextNumber, int $clientId = 0, int $revenueCategoryId = 0): void
+    {
+        if (!$this->db->hasColumn('invoice_counters', 'floor_number')) {
+            $this->markTestSkipped('Schéma nemá invoice_counters.floor_number (migrace 1813).');
+        }
+        $this->varsymbol->setCounter(
+            $this->supplierId,
+            $type,
+            $nextNumber,
+            new \DateTimeImmutable(self::YEAR . '-06-15'),
+            $clientId,
+            $revenueCategoryId,
+        );
     }
 
     /** Kategorie tržby s VLASTNÍ číselnou řadou (migrace 1333). */
@@ -152,20 +181,39 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         string $type = 'invoice',
         ?int $revenueCategoryId = null,
         ?int $clientId = null,
+        ?string $issueDate = null,
+        bool $simplified = false,
     ): void {
-        $issue = self::YEAR . '-06-15';
+        $issue = $issueDate ?? self::YEAR . '-06-15';
         $this->db->pdo()->prepare(
             'INSERT INTO invoices
-                (supplier_id, varsymbol, invoice_type, client_id, revenue_category_id,
+                (supplier_id, varsymbol, invoice_type, is_simplified, client_id, revenue_category_id,
                  issue_date, tax_date, due_date,
                  currency_id, reverse_charge, total_without_vat, total_vat, total_with_vat,
                  status, vat_classification_code, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.00, 210.00, 1210.00, "issued", "1", ?)'
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.00, 210.00, 1210.00, "issued", "1", ?)'
         )->execute([
-            $this->supplierId, $varsymbol, $type, $clientId ?? $this->clientId, $revenueCategoryId,
+            $this->supplierId, $varsymbol, $type, $simplified ? 1 : 0, $clientId ?? $this->clientId, $revenueCategoryId,
             $issue, $issue, $issue,
             $this->currencyId, $this->userId,
         ]);
+    }
+
+    private function setSimplifiedTemplate(?string $template): void
+    {
+        $this->db->pdo()->prepare('UPDATE supplier SET simplified_number_format = ? WHERE id = ?')
+            ->execute([$template, $this->supplierId]);
+    }
+
+    /** @param list<array<string,mixed>> $series */
+    private static function groupOfType(array $series, string $type): array
+    {
+        foreach ($series as $group) {
+            if (empty($group['inferred']) && in_array($type, $group['types'], true)) {
+                return $group;
+            }
+        }
+        self::fail("Řada typu {$type} v reportu chybí.");
     }
 
     /** @param list<array<string,mixed>> $series */
@@ -177,6 +225,54 @@ final class InvoiceSeriesCompletenessTest extends TestCase
             }
         }
         self::fail("Řada pro client_id={$clientId}, revenue_category_id={$categoryId} v reportu chybí.");
+    }
+
+    public function testImportedNumbersOutsideConfiguredTemplatesRevealInternalGap(): void
+    {
+        $this->setTemplates('F{YYYY}{CCCC}', 'D{YYYY}{CCCC}');
+        $this->insertInvoice('20980033');
+        $this->insertInvoice('20980034');
+        $this->insertInvoice('20980036');
+        $this->insertInvoice('20980037', 'credit_note');
+        $this->insertInvoice('20991238');
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        self::assertCount(1, $series);
+        self::assertTrue($series[0]['inferred']);
+        self::assertSame(['invoice', 'credit_note'], $series[0]['types']);
+        self::assertSame('2098{CCCC}', $series[0]['template_by_type']['invoice']);
+        $bucket = $series[0]['buckets'][0];
+        self::assertSame(33, $bucket['range_from']);
+        self::assertSame(37, $bucket['range_to']);
+        self::assertSame(4, $bucket['used_count']);
+        self::assertSame([35], $bucket['missing']);
+        self::assertSame(['20980035'], $bucket['missing_preview']);
+        self::assertSame(1, $bucket['missing_total']);
+    }
+
+    public function testConfiguredSeriesNumbersAreNotDuplicatedInInferredSeries(): void
+    {
+        $this->setTemplates('{YYYY}{CCCC}', 'D{YYYY}{CCCC}');
+        $this->insertInvoice('20980033');
+        $this->insertInvoice('20980035');
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        self::assertCount(1, $series);
+        self::assertArrayNotHasKey('inferred', $series[0]);
+        self::assertContains(34, $series[0]['buckets'][0]['missing']);
+    }
+
+    public function testImportedMonthlyNumbersDoNotBecomeAnnualGaps(): void
+    {
+        $this->setTemplates('F{YYYY}{CCCC}', 'D{YYYY}{CCCC}');
+        $this->insertInvoice('209801001', issueDate: '2098-01-15');
+        $this->insertInvoice('209802001', issueDate: '2098-02-15');
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        self::assertSame([], $series);
     }
 
     public function testSharedSeriesCombinesInvoiceAndCreditNoteNumbers(): void
@@ -203,6 +299,101 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         self::assertSame([5], $bucket['missing'], 'Jen 000005 je skutečná mezera — 000003 pokryl dobropis.');
         self::assertSame(6, $bucket['range_to']);
         self::assertSame(5, $bucket['used_count']);
+    }
+
+    /**
+     * Daňový doklad k přijaté platbě, penalizační faktura a platební kalendář nemají
+     * vlastní řadu: generátor jim přiděluje čísla z řady faktur
+     * ({@see \MyInvoice\Service\Invoice\VarsymbolGenerator::documentTypesInSeries()}).
+     * Jejich čísla proto v řadě faktur nesmí vypadat jako chybějící doklady.
+     */
+    public function testInvoiceSeriesAliasesFillTheirNumbers(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCCCC}');
+
+        $y = self::YEAR;
+        $this->insertInvoice("{$y}000001", 'invoice');
+        $this->insertInvoice("{$y}000002", 'tax_document');
+        $this->insertInvoice("{$y}000003", 'invoice');
+        $this->insertInvoice("{$y}000004", 'penalty');
+        // 000005 chybí OPRAVDU.
+        $this->insertInvoice("{$y}000006", 'invoice');
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        $group = self::groupFor($series, 0, 0);
+        $bucket = $group['buckets'][0];
+        self::assertSame([5], $bucket['missing'], 'Čísla daňového dokladu k platbě a penalizace nejsou mezery.');
+        self::assertSame(5, $bucket['used_count']);
+    }
+
+    /** Vlastní řada zjednodušených dokladů (migrace 2037) je samostatná řada reportu. */
+    public function testSimplifiedSeriesIsReportedOnItsOwn(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCCCC}');
+        $this->setSimplifiedTemplate('ZD{YYYY}{CCCC}');
+
+        $y = self::YEAR;
+        $this->insertInvoice("{$y}000001");
+        $this->insertInvoice("{$y}000002");
+        $this->insertInvoice("ZD{$y}0001", simplified: true);
+        $this->insertInvoice("ZD{$y}0002", simplified: true);
+        // ZD…0003 chybí OPRAVDU.
+        $this->insertInvoice("ZD{$y}0004", simplified: true);
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        $invoices = self::groupOfType($series, 'invoice');
+        self::assertSame([], $invoices['buckets'][0]['missing'], 'Řada faktur je úplná.');
+        self::assertSame(2, $invoices['buckets'][0]['used_count']);
+
+        $simplified = self::groupOfType($series, 'simplified');
+        self::assertSame(0, $simplified['client_id']);
+        self::assertSame([3], $simplified['buckets'][0]['missing']);
+        self::assertSame(["ZD{$y}0003"], $simplified['buckets'][0]['missing_preview']);
+    }
+
+    /**
+     * Řada se pozná podle tvaru čísla, ne podle dnešního nastavení ani příznaku: doklad,
+     * který dostal číslo dřív, než firma řadu zjednodušených dokladů zavedla (nebo u něj
+     * někdo příznak dodatečně přepnul), zůstává v řadě, ze které číslo přišlo.
+     */
+    public function testNumberStaysInSeriesItCameFrom(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCCCC}');
+        $this->setSimplifiedTemplate('ZD{YYYY}{CCCC}');
+
+        $y = self::YEAR;
+        $this->insertInvoice("{$y}000001");
+        $this->insertInvoice("{$y}000002", simplified: true); // vystaven před zavedením řady
+        $this->insertInvoice("{$y}000003");
+        $this->insertInvoice("ZD{$y}0001", simplified: true);
+        $this->insertInvoice("ZD{$y}0002"); // příznak přepnutý až po vystavení
+        $this->insertInvoice("ZD{$y}0003", simplified: true);
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        self::assertSame([], self::groupOfType($series, 'invoice')['buckets'][0]['missing']);
+        self::assertSame(3, self::groupOfType($series, 'invoice')['buckets'][0]['used_count']);
+        self::assertSame([], self::groupOfType($series, 'simplified')['buckets'][0]['missing']);
+        self::assertSame(3, self::groupOfType($series, 'simplified')['buckets'][0]['used_count']);
+    }
+
+    public function testSimplifiedSeriesRespectsManualStart(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCCCC}');
+        $this->setSimplifiedTemplate('ZD{YYYY}{CCCC}');
+        $this->setCounterFloor('simplified', 50);
+
+        $y = self::YEAR;
+        $this->insertInvoice("ZD{$y}0050", simplified: true);
+        $this->insertInvoice("ZD{$y}0051", simplified: true);
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        $bucket = self::groupOfType($series, 'simplified')['buckets'][0];
+        self::assertSame([], $bucket['missing'], 'Čísla pod ručním začátkem řady nejsou chybějící doklady.');
+        self::assertSame(50, $bucket['range_from']);
     }
 
     public function testDistinctSeriesAreReportedIndependently(): void
@@ -375,6 +566,127 @@ final class InvoiceSeriesCompletenessTest extends TestCase
         self::assertSame([2], $bucket['missing']);
         self::assertSame(1, $bucket['missing_total']);
         self::assertFalse($bucket['missing_truncated']);
+    }
+
+    /**
+     * Přechod z jiného software: uživatel navázal na rozjetou řadu a nechal počítadlo
+     * začít na 56 (`floor_number = 55`). Čísla 1–55 v tomhle systému NIKDY nevznikla,
+     * takže je report nesmí hlásit jako 55 chybějících dokladů — vypadalo by to jako
+     * účetní problém tam, kde žádný není.
+     */
+    public function testManualSeriesStartIsNotReportedAsMissingDocuments(): void
+    {
+        $this->setTemplates('{YY}01{CCCCC}', 'D{YYYY}{CCCC}');
+        $this->setCounterFloor('invoice', 56);
+
+        $yy = substr((string) self::YEAR, 2, 2);
+        foreach (range(56, 60) as $n) {
+            $this->insertInvoice($yy . '01' . str_pad((string) $n, 5, '0', STR_PAD_LEFT), 'invoice');
+        }
+
+        $bucket = self::groupFor($this->service->build($this->supplierId, self::YEAR), 0, 0)['buckets'][0];
+
+        self::assertSame([], $bucket['missing'], 'Čísla pod ručním začátkem řady nikdy neexistovala.');
+        self::assertSame(0, $bucket['missing_total'], 'Bez floor by report hlásil 55 neexistujících dokladů.');
+        self::assertSame(56, $bucket['range_from'], 'Rozsah řady začíná na ručně nastaveném čísle.');
+        self::assertSame(60, $bucket['range_to']);
+        self::assertSame(5, $bucket['used_count']);
+        self::assertFalse($bucket['missing_truncated']);
+    }
+
+    /**
+     * Protipól předchozího testu: ruční začátek řady NESMÍ kontrolu vypnout. Mezera
+     * NAD nastaveným číslem je pořád mezera a musí se hlásit.
+     */
+    public function testRealGapAboveManualSeriesStartIsStillReported(): void
+    {
+        $this->setTemplates('{YY}01{CCCCC}', 'D{YYYY}{CCCC}');
+        $this->setCounterFloor('invoice', 56);
+
+        $yy = substr((string) self::YEAR, 2, 2);
+        $this->insertInvoice($yy . '0100056', 'invoice');
+        $this->insertInvoice($yy . '0100058', 'invoice'); // 57 chybí OPRAVDU
+
+        $bucket = self::groupFor($this->service->build($this->supplierId, self::YEAR), 0, 0)['buckets'][0];
+
+        self::assertSame(56, $bucket['range_from']);
+        self::assertSame(58, $bucket['range_to']);
+        self::assertSame([57], $bucket['missing'], 'Mezera nad ručním začátkem řady se hlásit MUSÍ.');
+        self::assertSame(1, $bucket['missing_total']);
+    }
+
+    /**
+     * Floor nastavený dodatečně (až po vystavení starších dokladů) nesmí vydané číslo
+     * z rozsahu vynechat — aritmetika mezer by pak lhala do mínusu.
+     */
+    public function testFloorAboveExistingDocumentsIsClampedDown(): void
+    {
+        $this->setTemplates('{YY}01{CCCCC}', 'D{YYYY}{CCCC}');
+        $this->setCounterFloor('invoice', 56);
+
+        $yy = substr((string) self::YEAR, 2, 2);
+        $this->insertInvoice($yy . '0100010', 'invoice');
+        $this->insertInvoice($yy . '0100012', 'invoice');
+
+        $bucket = self::groupFor($this->service->build($this->supplierId, self::YEAR), 0, 0)['buckets'][0];
+
+        self::assertSame(10, $bucket['range_from'], 'Floor se srovná pod nejnižší skutečně vydané číslo.');
+        self::assertSame(12, $bucket['range_to']);
+        self::assertSame([11], $bucket['missing']);
+        self::assertSame(1, $bucket['missing_total']);
+    }
+
+    /**
+     * Ruční začátek řady existuje na všech třech osách číslování, ne jen u dodavatele.
+     * Report proto musí floor hledat na TÉ SAMÉ ose, kterou zrovna staví: klíč
+     * `invoice_counters` je (supplier_id, client_id, revenue_category_id, invoice_type,
+     * period). Kdyby se četl jen supplier-wide řádek, kategorie tržby navázaná na
+     * rozjetou řadu by hlásila stovky neexistujících dokladů — a naopak floor kategorie
+     * nesmí ztišit skutečnou mezeru v řadě dodavatele.
+     */
+    public function testManualSeriesStartIsScopedToRevenueCategorySeries(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCC}');
+        $categoryId = $this->createCategory('FR3NAVAZ', '{YYYY}9{CCC}');
+        // Ruční začátek JEN na řadě kategorie; dodavatelská řada zůstává od jedničky.
+        $this->setCounterFloor('invoice', 56, 0, $categoryId);
+
+        $y = self::YEAR;
+        $this->insertInvoice("{$y}9056", 'invoice', $categoryId);
+        $this->insertInvoice("{$y}9057", 'invoice', $categoryId);
+        // Dodavatelská řada má skutečnou mezeru (000002) a floor kategorie ji nesmí zakrýt.
+        $this->insertInvoice("{$y}000001", 'invoice');
+        $this->insertInvoice("{$y}000003", 'invoice');
+
+        $series = $this->service->build($this->supplierId, self::YEAR);
+
+        $categoryBucket = self::groupFor($series, 0, $categoryId)['buckets'][0];
+        self::assertSame(56, $categoryBucket['range_from'], 'Floor se musí načíst pro řadu kategorie.');
+        self::assertSame([], $categoryBucket['missing']);
+        self::assertSame(0, $categoryBucket['missing_total']);
+
+        $supplierBucket = self::groupFor($series, 0, 0)['buckets'][0];
+        self::assertSame(1, $supplierBucket['range_from'], 'Řada dodavatele ruční začátek nemá.');
+        self::assertSame([2], $supplierBucket['missing'], 'Floor jiné osy nesmí ztišit mezeru dodavatele.');
+    }
+
+    /**
+     * Řada klienta s vlastní šablonou je třetí osa a chová se stejně.
+     */
+    public function testManualSeriesStartIsScopedToClientSeries(): void
+    {
+        $this->setTemplates('{YYYY}{CCCCCC}', 'D{YYYY}{CCCC}');
+        $ownClientId = $this->createClientWithOwnSeries('K{YYYY}{CCCC}');
+        $this->setCounterFloor('invoice', 56, $ownClientId);
+
+        $y = self::YEAR;
+        $this->insertInvoice("K{$y}0056", 'invoice', null, $ownClientId);
+        $this->insertInvoice("K{$y}0058", 'invoice', null, $ownClientId);
+
+        $bucket = self::groupFor($this->service->build($this->supplierId, self::YEAR), $ownClientId, 0)['buckets'][0];
+
+        self::assertSame(56, $bucket['range_from']);
+        self::assertSame([57], $bucket['missing'], 'Mezera nad ručním začátkem řady klienta se hlásí dál.');
     }
 
     public function testDifferentYearIsNotPolluted(): void

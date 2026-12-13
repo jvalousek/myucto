@@ -6,12 +6,12 @@ namespace MyInvoice\Security;
 
 final class PermissionCatalog
 {
-    public const VERSION = '2026-09-stock-fulfillment-v1';
+    public const VERSION = '2026-11-staff-client-scope-v2';
 
     /** @var list<string> */
     private const GROUPS = [
-        'dashboard', 'clients', 'projects', 'invoices', 'purchase_invoices', 'recurring',
-        'bank', 'documents', 'accounting', 'tax_evidence', 'reports', 'payroll', 'cash', 'assets',
+        'dashboard', 'clients', 'projects', 'invoices', 'purchase_invoices', 'recurring', 'price_list',
+        'bank', 'documents', 'accounting', 'property', 'other_items', 'tax_evidence', 'reports', 'payroll', 'cash', 'eet', 'assets',
         'stock', 'eshop', 'logbook', 'settings', 'utilities', 'profile',
     ];
 
@@ -25,17 +25,17 @@ final class PermissionCatalog
 
         $staffOnly = ['staff'];
         $both = ['staff', 'client'];
-        $clientOnly = ['client'];
         $rows = [
             ['dashboard', 'dashboard', 'Dashboard', $staffOnly],
             ['dashboard.portfolio', 'dashboard', 'Přehled firem', $staffOnly],
+            ['dashboard.portfolio.agendas', 'dashboard', 'Spravovat agendy klientů', $staffOnly],
             ['clients', 'clients', 'Klienti a dodavatelé', $both],
             ['clients.create', 'clients', 'Vytvořit klienta', $both],
             ['clients.archive', 'clients', 'Archivovat klienta', $both],
             ['clients.public_links', 'clients', 'Veřejné odkazy', $staffOnly],
-            ['projects', 'projects', 'Zakázky', $staffOnly],
-            ['projects.create', 'projects', 'Vytvořit zakázku', $staffOnly],
-            ['projects.archive', 'projects', 'Archivovat zakázku', $staffOnly],
+            ['projects', 'projects', 'Zakázky', $both],
+            ['projects.create', 'projects', 'Vytvořit zakázku', $both],
+            ['projects.archive', 'projects', 'Archivovat zakázku', $both],
             ['invoices', 'invoices', 'Vydané faktury', $both],
             ['invoices.create', 'invoices', 'Vytvořit fakturu', $both],
             ['invoices.issue', 'invoices', 'Vydat fakturu', $both],
@@ -46,20 +46,29 @@ final class PermissionCatalog
             ['invoices.clone', 'invoices', 'Klonovat fakturu', $both],
             ['invoices.delete', 'invoices', 'Smazat fakturu', $both],
             ['invoices.approval', 'invoices', 'Schvalování faktur', $both],
+            ['invoices.edit_issued', 'invoices', 'Upravit vystavenou fakturu', $staffOnly],
+            ['sales_quotes', 'invoices', 'Nabídky', $staffOnly],
+            ['sales_quotes.write', 'invoices', 'Upravovat nabídky', $staffOnly],
+            ['sales_quotes.send', 'invoices', 'Odesílat nabídky', $staffOnly],
             ['purchase_invoices', 'purchase_invoices', 'Přijaté faktury', $both],
             ['purchase_invoices.create', 'purchase_invoices', 'Vytvořit přijatou fakturu', $both],
             ['purchase_invoices.transition', 'purchase_invoices', 'Změnit stav přijaté faktury', $both],
             ['purchase_invoices.scan', 'purchase_invoices', 'Skenovat schránku', $staffOnly],
+            ['purchase_invoices.extract', 'purchase_invoices', 'AI vytěžení dokladů', $both],
             ['purchase_invoices.payment_orders', 'purchase_invoices', 'Platební příkazy', $staffOnly],
             ['purchase_invoices.delete', 'purchase_invoices', 'Smazat přijatou fakturu', $both],
+            ['purchase_invoices.approve', 'purchase_invoices', 'Schvalovat přijaté doklady', $staffOnly],
+            ['purchase_invoices.vat_treatment', 'purchase_invoices', 'Změnit DPH zařazení přijaté faktury', $staffOnly],
+            ['price_list', 'price_list', 'Ceník', $both],
             ['recurring', 'recurring', 'Pravidelná fakturace', $both],
             ['recurring.create', 'recurring', 'Vytvořit šablonu', $both],
             ['recurring.run', 'recurring', 'Spustit fakturaci', $both],
             ['recurring.pause', 'recurring', 'Pozastavit fakturaci', $both],
             ['recurring.delete', 'recurring', 'Smazat šablonu', $both],
-            ['bank', 'bank', 'Banka', $staffOnly],
-            ['bank.import', 'bank', 'Importovat výpis', $staffOnly],
-            ['bank.match', 'bank', 'Párovat platby', $staffOnly],
+            ['bank', 'bank', 'Banka', $both],
+            ['bank.import', 'bank', 'Importovat výpis', $both],
+            ['bank.match', 'bank', 'Párovat platby', $both],
+            ['bank.ignore', 'bank', 'Ignorovat platby', $both],
             ['bank.post', 'bank', 'Zaúčtovat banku', $staffOnly],
             ['bank.unpost', 'bank', 'Odúčtovat banku', $staffOnly],
             ['bank.rules', 'bank', 'Pravidla účtování', $staffOnly],
@@ -68,30 +77,67 @@ final class PermissionCatalog
             ['documents.move', 'documents', 'Přesunout dokument', $staffOnly],
             ['documents.delete', 'documents', 'Smazat dokument', $staffOnly],
             ['documents.restore', 'documents', 'Obnovit dokument', $staffOnly],
+            ['documents.messages', 'documents', 'Zprávy klienta a účetní', $both],
+            ['documents.messages.delete', 'documents', 'Trvale smazat téma zpráv', $staffOnly],
             ['documents.requests', 'documents', 'Požadavky klientovi', $staffOnly],
             ['documents.inbox', 'documents', 'Příchozí doklady', $staffOnly],
             ['documents.inbox.delete', 'documents', 'Trvale vyřadit z příchozí fronty', $staffOnly],
-            ['documents.submit', 'documents', 'Předávat doklady účetní', $clientOnly],
+            ['documents.submit', 'documents', 'Předávat doklady účetní', $both],
+            ['documents.cloud_settings', 'documents', 'Spravovat sdílený disk v klientském portálu', ['client']],
             ['accounting', 'accounting', 'Účetnictví', $staffOnly],
             ['accounting.journal.write', 'accounting', 'Zápisy v deníku', $staffOnly],
             ['accounting.journal.post', 'accounting', 'Zaúčtovat doklad', $staffOnly],
+            ['accounting.journal.bulk_repost', 'accounting', 'Hromadně doúčtovat bankovní pohyby', $staffOnly],
+            ['accounting.accruals', 'accounting', 'Časové rozlišení', $staffOnly],
+            ['accounting.accruals.write', 'accounting', 'Spravovat položky časového rozlišení', $staffOnly],
+            ['accounting.bulk_changes', 'accounting', 'Hromadné změny dokladů a zápisů', $staffOnly],
             ['accounting.periods.manage', 'accounting', 'Spravovat období', $staffOnly],
             ['accounting.periods.close', 'accounting', 'Uzavřít období', $staffOnly],
             ['accounting.periods.close_override', 'accounting', 'Uzavřít období přes nezaúčtované doklady', $staffOnly],
+            ['accounting.period_lock', 'accounting', 'Posunout zámek účtování k datu', $staffOnly],
             ['accounting.offsets', 'accounting', 'Vzájemné zápočty', $staffOnly],
             ['accounting.templates', 'accounting', 'Účetní šablony', $staffOnly],
+            ['accounting.membership_erasure', 'accounting', 'Schválit a provést výmaz osobních údajů bývalých členů', $staffOnly],
+            ['property', 'property', 'Registr SVJ', $staffOnly],
+            ['property.registry.manage', 'property', 'Spravovat podklady registru SVJ', $staffOnly],
+            ['property.registry.confirm', 'property', 'Potvrzovat právní podklady SVJ', $staffOnly],
+            ['property.export', 'property', 'Exportovat registr SVJ', $staffOnly],
+            ['property.charges.manage', 'property', 'Spravovat složky a sazby SVJ', $staffOnly],
+            ['property.charges.confirm', 'property', 'Potvrzovat verze předpisů SVJ', $staffOnly],
+            ['property.charges.issue', 'property', 'Vydávat předpisy SVJ', $staffOnly],
+            ['property.charges.post', 'property', 'Účtovat předpisy SVJ', $staffOnly],
+            ['property.charges.reverse', 'property', 'Stornovat předpisy SVJ', $staffOnly],
+            ['property.receivables.manage', 'property', 'Připravovat přechody dluhů SVJ', $staffOnly],
+            ['property.receivables.confirm', 'property', 'Potvrzovat právní přechody dluhů SVJ', $staffOnly],
+            ['property.receivables.certificates', 'property', 'Vydávat potvrzení o dluzích SVJ', $staffOnly],
+            ['property.settlements.manage', 'property', 'Připravovat vyúčtování služeb SVJ', $staffOnly],
+            ['property.settlements.post', 'property', 'Účtovat vyúčtování služeb SVJ', $staffOnly],
+            ['property.settlements.reverse', 'property', 'Stornovat vyúčtování služeb SVJ', $staffOnly],
+            ['property.settlements.unwind', 'property', 'Rozpouštět dohady služeb SVJ', $staffOnly],
+            ['property.funds.post', 'property', 'Účtovat čerpání záloh a příjmy vlastníků SVJ', $staffOnly],
+            ['property.funds.reverse', 'property', 'Stornovat čerpání záloh a příjmy vlastníků SVJ', $staffOnly],
+            ['property.opening.manage', 'property', 'Připravovat počáteční stavy SVJ', $staffOnly],
+            ['property.opening.post', 'property', 'Potvrzovat počáteční stavy SVJ', $staffOnly],
+            ['property.opening.revise', 'property', 'Revidovat a stornovat počáteční stavy SVJ', $staffOnly],
+            ['property.payments.manage', 'property', 'Spravovat úhrady SVJ', $staffOnly],
+            ['property.payments.post', 'property', 'Účtovat úhrady SVJ', $staffOnly],
+            ['property.payments.reverse', 'property', 'Stornovat úhrady SVJ', $staffOnly],
+            ['other_items', 'other_items', 'Ostatní pohledávky a závazky', $staffOnly],
             ['tax_evidence', 'tax_evidence', 'Daňová evidence', $staffOnly],
             ['tax_evidence.classification.write', 'tax_evidence', 'Klasifikovat pohyby', $staffOnly],
             ['tax_evidence.export', 'tax_evidence', 'Exportovat daňovou evidenci', $staffOnly],
             ['reports', 'reports', 'Daně a výkazy', $staffOnly],
             ['reports.finalize', 'reports', 'Finalizovat výkaz', $staffOnly],
-            ['reports.submit', 'reports', 'Elektronicky podat', $staffOnly],
+            ['reports.submissions', 'reports', 'Připravená podání DPH, KH a SH', $both],
+            ['reports.submit', 'reports', 'Elektronicky podat', $both],
+            ['reports.submissions.manage', 'reports', 'Spravovat nastavení daňových podání', $staffOnly],
             ['reports.reopen', 'reports', 'Znovu otevřít výkaz', $staffOnly],
             ['reports.export', 'reports', 'Exportovat výkaz', $staffOnly],
             ['payroll', 'payroll', 'Mzdy', $staffOnly],
             ['payroll.settings', 'payroll', 'Nastavení mezd', $staffOnly],
             ['payroll.person.read_sensitive', 'payroll', 'Odhalit citlivé osobní údaje', $staffOnly],
             ['payroll.person.write', 'payroll', 'Spravovat zaměstnance', $staffOnly],
+            ['payroll.personnel', 'payroll', 'Personální spis', $staffOnly],
             ['payroll.employment.write', 'payroll', 'Spravovat pracovní vztahy', $staffOnly],
             ['payroll.time.write', 'payroll', 'Spravovat docházku a absence', $staffOnly],
             ['payroll.inputs.write', 'payroll', 'Spravovat mzdové vstupy', $staffOnly],
@@ -114,14 +160,20 @@ final class PermissionCatalog
             ['cash', 'cash', 'Pokladna', $staffOnly],
             ['cash.document.write', 'cash', 'Pokladní doklady', $staffOnly],
             ['cash.close', 'cash', 'Uzavřít pokladnu a trvale mazat doklady', $staffOnly],
+            ['eet', 'eet', 'EET – evidence tržeb', $staffOnly],
+            ['eet.accept_payment', 'eet', 'Přijímat platby s evidencí EET', $staffOnly],
+            ['eet.correct', 'eet', 'Opravy a vratky EET, ruční opakování', $staffOnly],
+            ['eet.settings', 'eet', 'Nastavení EET, jednotky a zařízení', $staffOnly],
+            ['eet.certificates', 'eet', 'Správa pokladních certifikátů EET', $staffOnly],
+            ['eet.export', 'eet', 'Export evidence EET', $staffOnly],
             ['assets', 'assets', 'Majetek', $staffOnly],
             ['assets.write', 'assets', 'Spravovat majetek', $staffOnly],
             ['assets.depreciation', 'assets', 'Odpisy', $staffOnly],
             ['assets.dispose', 'assets', 'Vyřadit majetek', $staffOnly],
-            ['stock', 'stock', 'Sklad', $staffOnly],
-            ['stock.items.write', 'stock', 'Skladové karty', $staffOnly],
+            ['stock', 'stock', 'Sklad', $both],
+            ['stock.items.write', 'stock', 'Skladové karty', $both],
             ['stock.documents.write', 'stock', 'Skladové doklady', $staffOnly],
-            ['stock.fulfillment.write', 'stock', 'Vychystání a expedice', $staffOnly],
+            ['stock.fulfillment.write', 'stock', 'Vychystání a expedice', $both],
             ['stock.fulfillment.override', 'stock', 'Odchylky při vychystání', $staffOnly],
             ['stock.orders.write', 'stock', 'Objednávky dodavatelům', $staffOnly],
             ['stock.vendors.write', 'stock', 'Nabídky dodavatelů', $staffOnly],
@@ -130,15 +182,20 @@ final class PermissionCatalog
             ['eshop', 'eshop', 'E-shop číselníky', $staffOnly],
             ['eshop.write', 'eshop', 'Spravovat e-shop číselníky', $staffOnly],
             ['eshop.integrations', 'eshop', 'Spravovat integrace e-shopu', $staffOnly],
-            ['logbook', 'logbook', 'Kniha jízd', $staffOnly],
-            ['logbook.write', 'logbook', 'Spravovat knihu jízd', $staffOnly],
-            ['logbook.import', 'logbook', 'Importovat jízdy', $staffOnly],
-            ['logbook.delete', 'logbook', 'Mazat jízdy', $staffOnly],
+            ['logbook', 'logbook', 'Kniha jízd', $both],
+            ['logbook.write', 'logbook', 'Spravovat knihu jízd', $both],
+            ['logbook.import', 'logbook', 'Importovat jízdy', $both],
+            ['logbook.delete', 'logbook', 'Mazat jízdy', $both],
             ['settings.company', 'settings', 'Nastavení firmy', $both],
             ['settings.company.write', 'settings', 'Měnit nastavení firmy', $staffOnly],
             ['settings.domains', 'settings', 'Spravovat klientské domény', $staffOnly],
             ['settings.bank_accounts', 'settings', 'Bankovní účty firmy', $staffOnly],
-            ['settings.branding', 'settings', 'Branding firmy', $staffOnly],
+            ['settings.email_profiles', 'settings', 'Odesílací profily firmy', $both],
+            ['settings.email_templates', 'settings', 'E-mailové šablony firmy', $both],
+            ['settings.payment_qr', 'settings', 'Platební QR firmy', $both],
+            ['settings.signing_profiles', 'settings', 'Firemní podpisové profily a PDF podpisy', $both],
+            ['settings.branding', 'settings', 'Branding firmy', $both],
+            ['settings.invoice_defaults', 'settings', 'Výchozí hodnoty dokladů', $both],
             ['settings.ai_provider', 'settings', 'AI poskytovatel', $staffOnly],
             ['settings.signing', 'utilities', 'Elektronické podepisování', $staffOnly],
             ['utilities', 'utilities', 'Nástroje', $staffOnly],
@@ -147,6 +204,7 @@ final class PermissionCatalog
             ['utilities.archives', 'utilities', 'ZIP archivy', $staffOnly],
             ['profile', 'profile', 'Osobní profil', $both],
             ['profile.tokens', 'profile', 'API tokeny', $staffOnly],
+            ['profile.mcp', 'profile', 'Připojit AI asistenta (MCP)', $both],
         ];
 
         $definitions = [];
@@ -156,7 +214,7 @@ final class PermissionCatalog
                 'group' => $group,
                 'label' => $label,
                 'description' => $key === 'settings.company'
-                    ? 'Čtení zpřístupní firemní kontext; zápis klientské roli otevře pouze delegované provozní nastavení (odesílací profily a branding), nikoli daňové ani právní údaje.'
+                    ? 'Zpřístupňuje firemní kontext a číselníky. Provozní nastavení má samostatná oprávnění; právní, daňové a účetní údaje mění pouze interní oprávnění Měnit nastavení firmy.'
                     : (str_contains($key, '.')
                         ? 'Povoluje akci „' . $label . '“.'
                         : 'Zpřístupňuje modul „' . $label . '“.'),
@@ -188,12 +246,21 @@ final class PermissionCatalog
     {
         if ($systemKey === 'accountant') {
             $none = [
+                // MCP zápis je opt-in; účetní zachová dosavadní čtecí přístup přes profile.tokens.
+                'profile.mcp',
                 // Neměnný originál je auditní stopa; trvalé vyřazení je zásah pro správce,
                 // který si ho může kterékoli roli přidělit v editoru rolí.
-                'documents.inbox.delete',
-                'accounting.periods.close', 'accounting.periods.manage',
-                'settings.ai_provider', 'settings.bank_accounts', 'settings.branding',
-                'settings.company.write', 'settings.domains', 'utilities.import',
+                'documents.inbox.delete', 'documents.messages.delete',
+                // Úprava vystavené faktury mění doklad, který už odběratel dostal; roli ji
+                // přidělí správce v editoru rolí, výchozí účetní ji nemá.
+                'invoices.edit_issued',
+                'accounting.periods.close', 'accounting.periods.manage', 'accounting.period_lock', 'accounting.journal.bulk_repost',
+                // Hromadné změny mění stovky dokladů jedním krokem; stejně jako hromadné
+                // přeúčtování je roli přidělí správce v editoru rolí.
+                'accounting.bulk_changes',
+                'property.registry.confirm', 'property.receivables.confirm', 'property.charges.confirm', 'property.charges.reverse', 'property.payments.reverse', 'property.opening.revise', 'property.settlements.reverse', 'property.funds.reverse',
+                'settings.ai_provider', 'settings.bank_accounts', 'settings.branding', 'settings.invoice_defaults',
+                'settings.company.write', 'settings.domains', 'settings.email_profiles', 'settings.email_templates', 'settings.payment_qr', 'utilities.import',
                 'payroll.settings', 'payroll.person.read_sensitive', 'payroll.approve',
                 'payroll.reopen', 'payroll.health_evidence', 'payroll.enforcement', 'payroll.enforcement.cooperation', 'payroll.insolvency', 'payroll.rulesets',
                 // Výmaz osobních údajů je nevratný a právně významný — patří ke
@@ -201,10 +268,18 @@ final class PermissionCatalog
                 // ve výchozím stavu zůstávají: prodloužit lhůtu nebo zadržet výmaz
                 // je konzervativní směr, kterým se nic neztratí.
                 'payroll.erasure',
+                // Výmaz osobních údajů bývalých členů spolku je stejně nevratný jako výmaz mezd.
+                'accounting.membership_erasure',
+                // Pokladní certifikát s privátním klíčem podepisuje evidenci tržeb jménem firmy.
+                'eet.certificates',
+                // Rozsah klienta (předání dokladů, připravená podání, firemní podpisy)
+                // dostane interní role jen výslovně v editoru rolí.
+                'documents.submit', 'reports.submissions', 'settings.signing_profiles',
             ];
             $read = [
                 'dashboard', 'dashboard.portfolio', 'tax_evidence', 'tax_evidence.export',
-                'reports.export', 'settings.company', 'utilities',
+                'reports.export', 'settings.company', 'price_list', 'utilities',
+                'property.export', 'eet.settings',
                 'utilities.export', 'utilities.archives', 'profile.tokens',
             ];
             $permissions = [];
@@ -217,18 +292,18 @@ final class PermissionCatalog
 
         $keys = match ($systemKey) {
             'readonly' => [
-                'dashboard', 'dashboard.portfolio', 'clients', 'projects', 'invoices',
-                'purchase_invoices', 'recurring', 'bank', 'documents', 'documents.requests', 'documents.inbox',
-                'accounting', 'tax_evidence', 'tax_evidence.export', 'reports', 'reports.export',
-                'cash', 'assets', 'stock', 'eshop', 'logbook', 'settings.company', 'utilities',
+                'dashboard', 'dashboard.portfolio', 'clients', 'projects', 'invoices', 'sales_quotes',
+                'purchase_invoices', 'purchase_invoices.approve', 'recurring', 'price_list', 'bank', 'documents', 'documents.requests', 'documents.messages', 'documents.inbox',
+                'accounting', 'accounting.accruals', 'property', 'other_items', 'tax_evidence', 'tax_evidence.export', 'reports', 'reports.export',
+                'cash', 'eet', 'assets', 'stock', 'eshop', 'logbook', 'settings.company', 'utilities',
                 'utilities.export', 'utilities.archives', 'profile', 'profile.tokens',
             ],
             'client' => [
                 'clients', 'clients.create', 'clients.archive', 'invoices', 'invoices.create',
                 'invoices.issue', 'invoices.send', 'invoices.reminder', 'invoices.mark_paid',
                 'invoices.cancel', 'invoices.clone', 'invoices.delete', 'invoices.approval',
-                'purchase_invoices', 'purchase_invoices.create', 'purchase_invoices.transition',
-                'purchase_invoices.delete', 'documents.submit', 'recurring', 'recurring.create', 'recurring.run',
+                'purchase_invoices', 'purchase_invoices.create', 'purchase_invoices.extract', 'purchase_invoices.transition',
+                'purchase_invoices.delete', 'documents.submit', 'documents.messages', 'recurring', 'recurring.create', 'recurring.run',
                 'recurring.pause', 'recurring.delete', 'settings.company', 'profile',
             ],
             default => [],
@@ -236,7 +311,7 @@ final class PermissionCatalog
 
         $permissions = [];
         foreach ($keys as $key) {
-            $permissions[$key] = in_array($key, ['profile'], true)
+            $permissions[$key] = $key === 'profile' && $systemKey !== 'readonly'
                 || $systemKey === 'client' && $key !== 'settings.company'
                 ? AccessLevel::WRITE->value
                 : AccessLevel::READ->value;

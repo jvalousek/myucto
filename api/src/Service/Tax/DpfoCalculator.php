@@ -56,16 +56,30 @@ final class DpfoCalculator
         $dip = min((float) ($profile['dip_contrib'] ?? 0), max(0.0, $retirementCap - $penzijko - $zivotko));
         $care = min((float) ($profile['long_term_care'] ?? 0), max(0.0, $retirementCap - $penzijko - $zivotko - $dip));
 
-        // Dary §15/1: odečet jen když ≥ spodní limit (1 000 Kč nebo 2 % ZD), max % ZD.
         $donations = (float) ($profile['donations'] ?? 0);
         $donationCapPct = (float) ($c['donation_cap_fo_pct'] ?? 0.30);
-        $donationMin = min((float) ($c['donation_min_fo'] ?? 1000), (float) ($c['donation_min_fo_pct'] ?? 0.02) * $baseForDonations);
         $donationCap = $donationCapPct * $baseForDonations;
-        $daryDeduct = ($donations > 0 && $donations >= $donationMin)
+        $daryDeduct = self::donationsQualify($donations, $baseForDonations, $c)
             ? min($donations, $donationCap)
             : 0.0;
 
         return $uroky + $penzijko + $zivotko + $dip + $care + $daryDeduct;
+    }
+
+    /**
+     * Spodní hranice odpočtu darů § 15 odst. 1 ZDP: úhrn darů musí 2 % ze základu daně
+     * (ř. 42) PŘESÁHNOUT, anebo činit alespoň 1 000 Kč. Dar přesně ve výši 2 % pod
+     * 1 000 Kč nárok nezakládá. Sdílí ho přiznání i optimalizátor.
+     *
+     * @param array<string,mixed> $c
+     */
+    public static function donationsQualify(float $donations, float $base, array $c): bool
+    {
+        if ($donations <= 0.0) {
+            return false;
+        }
+        return $donations >= (float) ($c['donation_min_fo'] ?? 1000)
+            || $donations > round((float) ($c['donation_min_fo_pct'] ?? 0.02) * $base, 2);
     }
 
     /** Progresivní daň: 15 % do tax_high_threshold, 23 % nad. */
@@ -129,15 +143,54 @@ final class DpfoCalculator
         return round($sum, 2);
     }
 
-    /** @param array<string,mixed>|null $claim */
+    /**
+     * Sleva na manžela/manželku § 35ba odst. 1 písm. b) ZDP po měsících. Vlastní roční
+     * příjem manžela/ky nad `spouse_income_limit` (68 000 Kč) nárok vylučuje celý.
+     *
+     * @param array<string,mixed>|null $claim
+     */
     public static function spouseCreditFromClaim(?array $claim, array $c): float
     {
-        if ($claim === null || (int) ($claim['eligible_months'] ?? 0) <= 0) {
+        if ($claim === null || (int) ($claim['eligible_months'] ?? 0) <= 0
+            || self::spouseIncomeExceedsLimit($claim, $c)) {
             return 0.0;
         }
         $months = max(0, min(12, (int) $claim['eligible_months']));
         $credit = (float) ($c['credit_spouse'] ?? 0) * $months / 12;
         return round($credit * (!empty($claim['ztpp']) ? 2 : 1), 2);
+    }
+
+    /** @param array<string,mixed> $claim @param array<string,mixed> $c */
+    public static function spouseIncomeExceedsLimit(array $claim, array $c): bool
+    {
+        return round((float) ($claim['own_income'] ?? 0), 2) > (float) ($c['spouse_income_limit'] ?? 68000);
+    }
+
+    /**
+     * Rozpor ve způsobu uplatnění výdajů § 7, nebo null. Výdaje se uplatní u všech druhů
+     * samostatných činností stejně — buď prokázané (daňová evidence, účetnictví), nebo
+     * procentem z příjmů (§ 7 odst. 7 ZDP; popis struktury DPFDP7 u kc_vyd7 a kritická
+     * kontrola vyd7proc). Volitelně se ověří i soulad s volbou v daňovém profilu.
+     *
+     * @param list<array<string,mixed>> $activities
+     */
+    public static function section7ExpenseModeConflict(array $activities, ?bool $profileUsesActual = null): ?string
+    {
+        $modes = [];
+        foreach ($activities as $activity) {
+            if (is_array($activity)) {
+                $modes[($activity['expense_mode'] ?? 'pausal') === 'actual' ? 'actual' : 'pausal'] = true;
+            }
+        }
+        if (count($modes) > 1) {
+            return 'Výdaje § 7 se uplatňují u všech činností stejně — buď prokázané, nebo procentem z příjmů '
+                . '(§ 7 odst. 7 ZDP). Sjednoťte způsob uplatnění výdajů u všech činností.';
+        }
+        if ($profileUsesActual !== null && $modes !== [] && isset($modes['actual']) !== $profileUsesActual) {
+            return 'Činnosti § 7 mají jiný způsob uplatnění výdajů než daňový profil roku (§ 7 odst. 7 ZDP: '
+                . 'u všech činností stejně). Sjednoťte způsob u činností a v profilu.';
+        }
+        return null;
     }
 
     /**
@@ -234,6 +287,10 @@ final class DpfoCalculator
      * původní TaxOptimizer::computeRegular. Struktura výstupu zachována kvůli
      * regresním testům optimalizátoru.
      *
+     * Úpravy § 5 a § 23 (ř. 105/106) sem záměrně nevstupují: optimalizátor je poradní
+     * projekce z fakturace v průběhu roku a úpravy vznikají až roční uzávěrkou daňové
+     * evidence. Přiznání a přehledy skládají § 7 přes {@see \MyInvoice\Service\Tax\Return\DpfoReturnCalculator::section7}.
+     *
      * @param array<string,mixed> $profile
      * @param array<string,mixed> $c
      * @return array<string,mixed>
@@ -265,7 +322,15 @@ final class DpfoCalculator
         $nonRefundable = (float) ($c['credit_taxpayer'] ?? 0) + $spouseCredit
             + (float) ($c['credit_disability_12'] ?? 2520) * max(0, min(12, (int) ($profile['disability_12_months'] ?? 0))) / 12
             + (float) ($c['credit_disability_3'] ?? 5040) * max(0, min(12, (int) ($profile['disability_3_months'] ?? 0))) / 12
-            + (float) ($c['credit_ztpp'] ?? 16140) * max(0, min(12, (int) ($profile['ztpp_months'] ?? 0))) / 12;
+            + (float) ($c['credit_ztpp'] ?? 16140) * max(0, min(12, (int) ($profile['ztpp_months'] ?? 0))) / 12
+            // § 35ba odst. 1 písm. h) a § 35be ZDP (od 2027): sleva na evidenci tržeb.
+            + EetTaxSettlement::salesEvidenceCredit(
+                (int) ($c['year'] ?? 0),
+                $section7Base,
+                (float) ($c['credit_taxpayer'] ?? 0),
+                !empty($profile['sales_evidence_credit']),
+                true,
+            );
         $taxAfterCredits = max(0.0, $tax - $nonRefundable);
 
         $children = (array) ($profile['children'] ?? []);
@@ -276,6 +341,13 @@ final class DpfoCalculator
         if ($incomeTax < 0 && $income < (float) ($c['child_bonus_min_income'] ?? 0)) {
             $incomeTax = 0.0;
         }
+        // § 16ab odst. 4 až 6 ZDP (od 2027): přirážka za měsíce přihlášení k EET OFF.
+        $incomeTax += EetTaxSettlement::applySurcharge(
+            (int) ($c['year'] ?? 0),
+            max(0.0, $incomeTax),
+            max(0.0, -$incomeTax),
+            max(0, min(12, (int) ($profile['eet_surcharge_months'] ?? 0))),
+        )['surcharge'];
 
         $profit = $income - $expenses;
         $ins = self::insurance($profit, !empty($profile['is_secondary']), $c);

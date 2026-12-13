@@ -1,6 +1,8 @@
+import type { DocumentListFilterParams, DocumentListInsights } from './documentList'
 import { api } from './client'
-import { apiErrorMessage } from './errors'
-import type { BankTransaction, BankAccountOption } from './bank'
+import { apiErrorMessage, POSTING_PERIOD_ERROR_KEYS } from './errors'
+import type { BankTransaction, BankAccountOption, BankTransactionSortKey } from './bank'
+import type { DimensionMap } from './dimensions'
 
 export type RuleDirection = 'incoming' | 'outgoing'
 export type RuleMode = 'suggest' | 'auto'
@@ -13,6 +15,10 @@ export interface BankPostingRule {
   name: string
   is_active: boolean
   direction: RuleDirection
+  /** Vlastní bankovní účet, na jehož výpisu musí pohyb ležet; null = všechny účty. */
+  bank_account_id?: number | null
+  /** Dimenze, které pravidlo zapíše k pohybu při schválení nebo automatickém zaúčtování. */
+  dimensions?: DimensionMap
   counterparty_account: string | null
   counterparty_bank: string | null
   variable_symbol: string | null
@@ -25,23 +31,33 @@ export interface BankPostingRule {
   auto_amount_cap: number | null
   applies_currency: string
   counterparty_prefix: string | null
+  /** Ostatní pohledávka či závazek, které pravidlo pohyb po zaúčtování přiřadí; null = jen zaúčtovat. */
+  other_item_id?: number | null
+  /** Pohyb se s doklady automaticky nepáruje a zaúčtuje ho pravidlo (jen s účtem protistrany a bankou). */
+  skip_document_matching?: boolean
+  /** Podmínka platby kartou: null = jakýkoli pohyb, 1 = jen kartou, 0 = jen bez karty. */
+  card_payment?: 0 | 1 | null
   approved_streak: number
   promotion_candidate: boolean
   debit_account_code: string
   credit_account_code: string
   description: string | null
   mode: RuleMode
+  /** Kdy uživatel výslovně přepnul pravidlo na automatiku; takové pravidlo nepotřebuje historii použití. */
+  mode_set_manually_at?: string | null
   hit_count: number
   rejected_streak: number
   last_hit_at: string | null
+  /** Odkud pravidlo vzniklo (auditní log); null u pravidel bez záznamu. */
+  origin?: 'wizard' | 'recommendation' | 'transaction' | 'learning' | 'assistant' | 'manual' | 'migration' | null
   created_at: string
   updated_at: string
   created_by_name?: string | null   // jen list endpoint (JOIN users)
 }
 
 export type BankPostingRulePayload = Omit<BankPostingRule,
-  'id' | 'supplier_id' | 'hit_count' | 'rejected_streak' | 'approved_streak' | 'promotion_candidate' | 'last_hit_at' | 'created_at' | 'updated_at' | 'mode' | 'created_by_name' | 'system_template_key'>
-  & { mode?: RuleMode }   // create: BE vynutí 'suggest'; update změnu režimu ignoruje klient
+  'id' | 'supplier_id' | 'hit_count' | 'rejected_streak' | 'approved_streak' | 'promotion_candidate' | 'last_hit_at' | 'created_at' | 'updated_at' | 'mode' | 'mode_set_manually_at' | 'created_by_name' | 'system_template_key' | 'origin'>
+  & { mode?: RuleMode }   // create: BE vynutí 'suggest'; při editaci mění režim promote/demote, ne update
 
 export interface PostingSuggestion {
   id: number
@@ -71,6 +87,11 @@ export interface PostingSuggestion {
   document_no: string | null
   period_closed: boolean
   confidence: number | null
+  /** Zdůvodnění AI (LLM text, u KNN „looks_like:#id"). */
+  ai_reasoning?: string | null
+  /** Jistota KNN/LLM 0..1; uložená `confidence` je u AI škálovaná do 0,40. */
+  ai_raw_confidence?: number | null
+  ai_confidence_band?: 'suggest' | 'review' | null
   detector: string | null
   operation_type: string | null
   tax_advance_schedule_id?: number | null
@@ -92,6 +113,20 @@ export type UnpostedBankTransaction = BankTransaction & {
   account_label: string | null
 }
 
+export type BankMovementListParams = DocumentListFilterParams & {
+  id?: number
+  page?: number; per_page?: number; year?: number; q?: string; scope?: 'unposted' | 'all'; account?: string
+  status?: 'unmatched' | 'auto_exact' | 'auto_partial' | 'manual' | 'ignored'
+  posting_status?: 'unposted' | 'posted'
+  sort?: BankTransactionSortKey; direction?: 'asc' | 'desc'
+}
+
+export interface BankMovementListResult {
+  insights?: DocumentListInsights
+  items: UnpostedBankTransaction[]; total: number; page: number; per_page: number
+  scope: 'unposted' | 'all'; years: number[]; accounts: BankAccountOption[]
+}
+
 export interface RuleHistory {
   events: Array<{ id: number; event_type: string; reason: string | null; created_by_name: string | null; created_at: string }>
   corrections: Array<{ id: number; event_type: string; suggested: string | null; final: string | null; amount: number | null; created_by_name: string | null; created_at: string }>
@@ -104,6 +139,8 @@ export interface RuleHistory {
 export interface RuleDryRunResult {
   matched_count: number
   already_posted_count: number
+  /** Nespárované nezaúčtované shody v otevřeném období mimo zdrojový pohyb. */
+  applicable_count?: number
   shadowed_by_own_transfer: boolean
   sample: Array<{
     id: number
@@ -112,6 +149,32 @@ export interface RuleDryRunResult {
     description: string | null
     already_posted: boolean
   }>
+}
+
+/** Výsledek okamžitého použití pravidla založeného z pohybu. */
+export interface RuleSourceResult {
+  status: 'posted' | 'already_posted' | 'suggested' | 'blocked' | 'skipped'
+  reason?: string | null
+  entry_id?: number
+  suggestion_id?: number
+  same_accounts?: boolean
+}
+
+export interface RuleCreateResult {
+  rule: BankPostingRule
+  backfilled?: number
+  source_result?: RuleSourceResult
+  applied?: number
+}
+
+export type RuleCreateOptions = {
+  backfill_suggestions?: boolean
+  /** Pohyb, ze kterého se pravidlo zakládá: pravidlo je rovnou auto a hned se na něj použije. */
+  source_transaction_id?: number
+  /** Jen se `source_transaction_id`: zaúčtovat i další odpovídající nezaúčtované pohyby. */
+  apply_matching?: boolean
+  /** Odkud pravidlo vzniklo (zapíše se do auditního logu a ukáže v přehledu pravidel). */
+  origin?: 'recommendation' | 'wizard' | 'assistant' | 'manual'
 }
 
 export interface PostResult {
@@ -127,6 +190,8 @@ export interface AiManualPostingSuggestion {
   credit_account_code: string
   reasoning: string
   confidence: number
+  raw_confidence?: number | null
+  confidence_band?: 'suggest' | 'review' | null
 }
 
 export interface BankTransactionPostingPreview {
@@ -135,6 +200,7 @@ export interface BankTransactionPostingPreview {
   lines: Array<{ account_code: string; side: 'debit' | 'credit'; amount: number; currency_code?: string; fx_rate?: number; amount_foreign?: number }>
   resolved: boolean
   reason: string | null
+  message?: string
 }
 
 export const bankPostingApi = {
@@ -162,20 +228,21 @@ export const bankPostingApi = {
   aiAvailability: () =>
     api.get<{ available: boolean }>('/bank-ai-suggestion-availability').then(r => r.data),
 
-  listSuggestions: (params: { status?: SuggestionStatus; account?: string; page?: number; per_page?: number } = {}) =>
+  listSuggestions: (params: { status?: SuggestionStatus; account?: string; page?: number; per_page?: number; ai_band?: 'review' | 'confident' } = {}) =>
     api.get<{ items: PostingSuggestion[]; total: number; page: number; per_page: number }>(
       '/accounting/bank-posting-suggestions', { params }).then(r => r.data),
   suggestionsCount: () =>
     api.get<{ pending: number }>('/accounting/bank-posting-suggestions/count')
       .then(r => r.data.pending),
-  // scope='all' → záložka „Všechny pohyby" (i zaúčtované, napříč účty a roky).
-  listUnposted: (params: {
-    page?: number; per_page?: number; year?: number; q?: string; scope?: 'unposted' | 'all'; account?: string
-  } = {}) =>
-    api.get<{
-      items: UnpostedBankTransaction[]; total: number; page: number; per_page: number
-      scope: 'unposted' | 'all'; years: number[]; accounts: BankAccountOption[]
-    }>('/accounting/bank-posting-unposted', { params }).then(r => r.data),
+  // Fronta „K zaúčtování" — jen podvojné účetnictví.
+  listUnposted: (params: BankMovementListParams = {}) =>
+    api.get<BankMovementListResult>('/accounting/bank-posting-unposted', { params }).then(r => r.data),
+  // Záložka „Všechny pohyby" (i zaúčtované, napříč účty a roky) — každá firma s výpisy,
+  // bez ohledu na režim účetnictví. Stav zaúčtování server vyplní jen v podvojném účetnictví.
+  listMovements: (params: Omit<BankMovementListParams, 'scope'> = {}) =>
+    api.get<BankMovementListResult>('/bank-transactions', { params }).then(r => r.data),
+  getMovement: (id: number) =>
+    api.get<UnpostedBankTransaction>(`/bank-transactions/${id}`).then(r => r.data),
   unpostedCount: () =>
     api.get<{ unposted: number }>('/accounting/bank-posting-unposted/count')
       .then(r => r.data.unposted),
@@ -191,14 +258,14 @@ export const bankPostingApi = {
 
   listRules: (params: { direction?: RuleDirection; active?: boolean; page?: number; per_page?: number } = {}, supplierId?: number) =>
     api.get<{ items: BankPostingRule[]; total: number; page: number; per_page: number }>('/accounting/bank-posting-rules', { params, ...(supplierId ? { headers: { 'X-Supplier-Id': String(supplierId) } } : {}) }).then(r => r.data),
-  createRule: (p: BankPostingRulePayload & { backfill_suggestions?: boolean }) =>
-    api.post<{ rule: BankPostingRule; backfilled?: number }>('/accounting/bank-posting-rules', p)
+  createRule: (p: BankPostingRulePayload & RuleCreateOptions) =>
+    api.post<RuleCreateResult>('/accounting/bank-posting-rules', p)
       .then(r => r.data),
   updateRule: (id: number, p: Partial<BankPostingRulePayload> & { mode?: RuleMode; is_active?: boolean; backfill_suggestions?: boolean }) =>
     api.put<BankPostingRule & { backfilled?: number }>(`/accounting/bank-posting-rules/${id}`, p).then(r => r.data),
   deleteRule: (id: number) =>
     api.delete(`/accounting/bank-posting-rules/${id}`).then(() => undefined),
-  dryRunRule: (p: BankPostingRulePayload) =>
+  dryRunRule: (p: BankPostingRulePayload & { source_transaction_id?: number }) =>
     api.post<RuleDryRunResult>('/accounting/bank-posting-rules/dry-run', p).then(r => r.data),
   promoteRule: (id: number) =>
     api.post<{ rule: BankPostingRule }>(`/accounting/bank-posting-rules/${id}/promote`, {}).then(r => r.data.rule),
@@ -212,12 +279,13 @@ export const bankPostingApi = {
   // Vlastní bankovní účty firmy — metadata pro kontaci (druh, label, analytika 221.xxx).
   listAccounts: () =>
     api.get<{ accounts: SupplierBankAccount[] }>('/accounting/bank-accounts').then(r => r.data.accounts),
-  updateAccount: (id: number, patch: Partial<Pick<SupplierBankAccount, 'kind' | 'label' | 'analytic_suffix' | 'is_active'>>) =>
-    api.patch<SupplierBankAccount>(`/accounting/bank-accounts/${id}`, patch).then(r => r.data),
+  updateAccount: (id: number, patch: Partial<Pick<SupplierBankAccount, 'kind' | 'label' | 'analytic_suffix' | 'document_series' | 'is_active'>>) =>
+    api.patch<SupplierBankAccount & { renumbered_entries?: number }>(`/accounting/bank-accounts/${id}`, patch).then(r => r.data),
 }
 
 // ── Vlastní bankovní účty (kontace 221.xxx) ─────────────────────────────────
-export type BankAccountKind = 'current' | 'savings' | 'term_deposit'
+/** `credit_card` = úvěrový účet kreditní karty (231.xxx); spravuje ho stránka Kreditní karty. */
+export type BankAccountKind = 'current' | 'savings' | 'term_deposit' | 'credit_card'
 
 export interface SupplierBankAccount {
   id: number
@@ -228,13 +296,18 @@ export interface SupplierBankAccount {
   currency: string | null
   kind: BankAccountKind
   analytic_suffix: string | null
+  /** Dokladová řada bankovních zápisů účtu; číslo dokladu v deníku je řada-MM (BCR-08). */
+  document_series: string | null
   is_active: boolean | number
   source: string | null
   currency_id: number | null
 }
 
 const ERROR_KEYS: Record<string, string> = {
+  ...POSTING_PERIOD_ERROR_KEYS,
   document_not_posted: 'automation.reason.document_not_posted',
+  posting_group_saldo_ambiguous: 'bank.posting.reason_posting_group_saldo_ambiguous',
+  fx_revaluation_unproven: 'automation.reason.fx_revaluation_unproven',
   already_paid_verify: 'automation.reason.already_paid_verify',
   overpaid_verify: 'automation.reason.overpaid_verify',
   allocation_mismatch: 'activation.skip.allocation_mismatch',
@@ -254,10 +327,13 @@ const ERROR_KEYS: Record<string, string> = {
   // Dva různé důvody, dva různé kódy: dokud sdílely jeden, hlásila se u
   // špatné bankovní strany hláška o saldokontu a uživatel neměl co opravit.
   rule_bank_side_required: 'bank.posting.err_rule_bank_side',
+  invalid_bank_account:   'bank.posting.err_rule_own_account',
   rule_saldo_forbidden:   'bank.posting.err_rule_account_forbidden',
   rule_account_forbidden: 'bank.posting.err_rule_account_forbidden',
   fx_rule_account_forbidden: 'bank.posting.err_fx_rule_account_forbidden',
   rule_criteria_missing:  'bank.posting.err_rule_criteria',
+  rule_skip_matching_requires_account: 'bank.posting.err_rule_skip_matching_account',
+  invalid_card_payment:   'bank.posting.err_rule_card_payment',
   rule_auto_requirements: 'bank.posting.err_rule_auto_requirements',
   suggestion_not_pending: 'bank.posting.err_suggestion_gone',
   suggestion_replaced:    'bank.posting.err_suggestion_replaced',

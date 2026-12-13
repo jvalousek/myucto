@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Invoice;
 
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Service\Invoice\VarsymbolGenerator;
@@ -21,6 +22,8 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  * Když `client_id` ani `revenue_category_id` nemá vlastní template, použije se
  * supplier-wide řada; jinak counter té úrovně, která template dodala (priorita
  * klient → kategorie → dodavatel, viz VarsymbolGenerator).
+ *
+ * `simplified=1` = zjednodušený daňový doklad; s vlastní řadou firmy ukáže číslo z ní.
  *
  * Response: { "varsymbol": "JD2026-01", "has_template": true }
  *           { "varsymbol": "", "has_template": false }   pokud chybí template
@@ -46,7 +49,7 @@ final class PreviewVarsymbolAction
 
         // Kalendář (§ 31) se čísluje v řadě faktur — VarsymbolGenerator si typ normalizuje
         // sám, takže náhled ukáže číslo, které doklad při vystavení opravdu dostane.
-        if (!in_array($type, ['invoice', 'proforma', 'credit_note', 'payment_calendar'], true)) {
+        if (!in_array($type, ['invoice', 'proforma', 'credit_note', 'payment_calendar', 'rent_calendar', 'advance_calendar'], true)) {
             return Json::error($response, 'invalid_type', 'Neplatný typ.', 400);
         }
 
@@ -56,7 +59,20 @@ final class PreviewVarsymbolAction
             $for = new \DateTimeImmutable('today');
         }
 
-        $varsymbol = $this->varsymbol->preview($supplierId, $type, $for, $clientId, $category);
+        // Zjednodušený daňový doklad (`simplified=1`) může mít vlastní řadu (migrace 2037);
+        // řadu volí týž helper jako vystavení, ať náhled ukáže číslo, které doklad dostane.
+        // Řada z číselníku (`number_series_id` z hlavičky editoru) jde stejnou volbou jako vystavení.
+        try {
+            $varsymbol = $this->varsymbol->previewForInvoice($supplierId, [
+                'invoice_type'        => $type,
+                'is_simplified'       => filter_var($params['simplified'] ?? false, FILTER_VALIDATE_BOOLEAN),
+                'client_id'           => $clientId,
+                'revenue_category_id' => $category,
+                'number_series_id'    => (int) ($params['number_series_id'] ?? 0) ?: null,
+            ], $for);
+        } catch (NumberSeriesException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
 
         return Json::ok($response, [
             'varsymbol'    => $varsymbol,

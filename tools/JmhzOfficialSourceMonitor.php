@@ -23,8 +23,12 @@ final class JmhzOfficialSourceMonitor
 
     private const MAX_INDEX_BYTES = 2 * 1024 * 1024;
     private const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
+    private const MAX_SITE_PAGES = 200;
 
-    /** @var array<string,array{label:string,index_url:string,index_format:string,document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>,api_slug?:string,documentation_title?:string}> */
+    private const NEWS_KEY_PREFIX_CHARS = 40;
+    private const ADF_INLINE_TYPES = ['text', 'hardBreak', 'mention', 'emoji', 'inlineCard', 'mediaInline', 'date', 'status', 'placeholder'];
+
+    /** @var array<string,array{label:string,index_url:string,index_format:string,document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>,api_slug?:string,documentation_title?:string,documentation_titles?:'*'|list<string>,news_titles?:list<string>}> */
     private array $sources;
 
     /** @var Closure(string,int):string */
@@ -103,7 +107,7 @@ final class JmhzOfficialSourceMonitor
             $hosts = $source['document_hosts'] ?? null;
             $prefixes = $source['document_path_prefixes'] ?? null;
             $extensions = $source['document_extensions'] ?? null;
-            if (!is_string($label) || $label === '' || !is_string($indexUrl) || !in_array($indexFormat, ['html', 'mpsv_api', 'article_list', 'epo_structures'], true) || !is_array($hosts) || !is_array($prefixes) || !is_array($extensions)) {
+            if (!is_string($label) || $label === '' || !is_string($indexUrl) || !in_array($indexFormat, ['html', 'document_links', 'site_pages', 'mpsv_api', 'mpsv_api_pages', 'article_list', 'epo_structures'], true) || !is_array($hosts) || !is_array($prefixes) || !is_array($extensions)) {
                 throw new RuntimeException("Monitor oficiálních zdrojů JMHZ má neplatný zdroj {$id}.");
             }
             $this->assertHttpsUrl($indexUrl, []);
@@ -133,6 +137,21 @@ final class JmhzOfficialSourceMonitor
                 $validatedSource['api_slug'] = $apiSlug;
                 $validatedSource['documentation_title'] = trim($documentationTitle);
             }
+            if ($indexFormat === 'mpsv_api_pages') {
+                $apiSlug = $source['api_slug'] ?? null;
+                if (!is_string($apiSlug) || preg_match('/\A[a-z0-9][a-z0-9-]*\z/D', $apiSlug) !== 1) {
+                    throw new RuntimeException("Monitor oficiálních zdrojů JMHZ má neplatný MPSV zdroj {$id}.");
+                }
+                $titles = $source['documentation_titles'] ?? (isset($source['documentation_title']) ? [$source['documentation_title']] : null);
+                $validatedSource['api_slug'] = $apiSlug;
+                $validatedSource['documentation_titles'] = $titles === '*'
+                    ? '*'
+                    : $this->validateTitleList($titles, "Zdroj {$id} má neplatný výčet stránek dokumentace.", false);
+                $validatedSource['news_titles'] = $this->validateTitleList($source['news_titles'] ?? [], "Zdroj {$id} má neplatný výčet stránek s aktualitami.", true);
+                if ($validatedSource['documentation_titles'] !== '*' && array_diff($validatedSource['news_titles'], $validatedSource['documentation_titles']) !== []) {
+                    throw new RuntimeException("Zdroj {$id} hlídá aktuality na stránce, kterou nesleduje.");
+                }
+            }
             $validated[$id] = $validatedSource;
         }
 
@@ -156,6 +175,27 @@ final class JmhzOfficialSourceMonitor
         return $result;
     }
 
+    /** @return list<string> */
+    private function validateTitleList(mixed $values, string $message, bool $allowEmpty): array
+    {
+        if (!is_array($values) || !array_is_list($values)) {
+            throw new RuntimeException($message);
+        }
+        $result = [];
+        foreach ($values as $value) {
+            $title = is_string($value) ? $this->normalizeText($value) : '';
+            if ($title === '') {
+                throw new RuntimeException($message);
+            }
+            $result[] = $title;
+        }
+        if ((!$allowEmpty && $result === []) || count($result) !== count(array_unique($result))) {
+            throw new RuntimeException($message);
+        }
+
+        return $result;
+    }
+
     /** @param array{label:string,index_url:string,index_format:string,document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>,api_slug?:string,documentation_title?:string} $source */
     private function observeSource(string $id, array $source): array
     {
@@ -164,18 +204,31 @@ final class JmhzOfficialSourceMonitor
             $pageUrl = $this->mpsvDocumentationPageUrl($index, $source);
             $page = ($this->fetch)($pageUrl, self::MAX_INDEX_BYTES);
             $documents = $this->extractMpsvDocuments($page, $source);
+        } elseif ($source['index_format'] === 'mpsv_api_pages') {
+            $documents = [];
+            foreach ($this->mpsvSelectedPages($index, $source) as $page) {
+                $json = ($this->fetch)($page['api_url'], self::MAX_INDEX_BYTES);
+                $documents = [...$documents, ...$this->extractMpsvPageDocuments($json, $page, $source)];
+            }
+            usort($documents, static fn (array $a, array $b): int => strcmp($a['key'], $b['key']));
         } elseif ($source['index_format'] === 'article_list') {
             $documents = $this->extractArticles($index, $source);
         } elseif ($source['index_format'] === 'epo_structures') {
             $documents = $this->extractEpoStructures($index, $source);
+        } elseif ($source['index_format'] === 'document_links') {
+            $documents = $this->extractDocumentLinks($index, $source);
+        } elseif ($source['index_format'] === 'site_pages') {
+            $documents = $this->extractSitePages($index, $source);
         } else {
             $documents = $this->extractDocuments($index, $source);
         }
-        if (!in_array($source['index_format'], ['article_list', 'epo_structures'], true)) {
+        if (!in_array($source['index_format'], ['article_list', 'epo_structures', 'mpsv_api_pages', 'document_links'], true)) {
             // Články se po jednom NESTAHUJÍ. Jde o provozní oznámení, kde je
             // signálem to, že přibyla položka — a stránka článku nese menu,
             // patičku a další volatilní obsah, takže by se hlásila změna
             // pokaždé. Otisk se proto počítá z názvu a odkazu.
+            // Přílohy všech stránek MPSV mají desítky MB; u nich stačí název
+            // a odkaz, obsah hlídá zdroj `mpsv_api` u hlavní dokumentace.
             foreach ($documents as &$document) {
                 $contents = ($this->fetch)($document['url'], self::MAX_DOCUMENT_BYTES);
                 $document['sha256'] = hash('sha256', $contents);
@@ -329,6 +382,142 @@ final class JmhzOfficialSourceMonitor
     }
 
     /**
+     * Stránka ČSSZ „Definice e-Podání" (NEMPRI, HZUPN, ELDP, REGZEC) — seznam
+     * ODKAZŮ na dokumenty, ne jejich obsah.
+     *
+     * Každá stránka nese desítky příloh včetně archivních verzí a vzorů tisku
+     * po desítkách MB; stahovat je denně by hlídač zahltil a změnu nijak
+     * nezpřesnilo. ČSSZ novou verzi vystavuje jako NOVÝ soubor s novým
+     * odkazem (DV_NEMPRI25_v1_20260309.pdf vedle …_20240324.pdf), takže
+     * signálem je přibylý nebo změněný odkaz. Otisk je proto z názvu a odkazu.
+     *
+     * Stejný název se na stránce může opakovat s jiným odkazem (aktuální
+     * a archivní verze). Na rozdíl od `html` to není chyba: druhý výskyt dostane
+     * pořadovou příponu, aby se žádný z nich neztratil.
+     *
+     * @param array{label:string,index_url:string,index_format:string,document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>} $source
+     * @return list<array{key:string,title:string,version:?string,url:string,sha256:string,byte_length:int}>
+     */
+    private function extractDocumentLinks(string $html, array $source): array
+    {
+        $documents = [];
+        $seenUrls = [];
+        foreach ($this->indexLinks($html, $source) as [$url, $title]) {
+            if ($url === '' || !$this->isOfficialDocumentUrl($url, $source)) {
+                continue;
+            }
+            $url = $this->canonicalUrl($url);
+            if (isset($seenUrls[$url])) {
+                continue;
+            }
+            $seenUrls[$url] = true;
+            $fileName = rawurldecode($this->documentFileName($url));
+            if (in_array(mb_strtolower($title, 'UTF-8'), ['', 'stáhnout', 'download'], true)) {
+                $title = $fileName;
+            }
+            $baseKey = $this->documentKey($title);
+            if ($baseKey === '') {
+                continue;
+            }
+            $key = $baseKey;
+            for ($n = 2; isset($documents[$key]); $n++) {
+                $key = "{$baseKey}:{$n}";
+            }
+            $fingerprint = $title . "\n" . $url;
+            $documents[$key] = [
+                'key' => $key,
+                'title' => $this->shorten($title),
+                'version' => $this->versionFrom($fileName . ' ' . $title),
+                'url' => $url,
+                'sha256' => hash('sha256', $fingerprint),
+                'byte_length' => strlen($fingerprint),
+            ];
+        }
+        if ($documents === []) {
+            throw new RuntimeException("Index {$source['index_url']} neobsahuje žádný rozpoznatelný oficiální dokument.");
+        }
+        ksort($documents, SORT_STRING);
+
+        return array_values($documents);
+    }
+
+    /**
+     * Statický vícestránkový přehled (např. `/jmhz/2027/`): index odkazuje
+     * relativně na stránky pod stejným prefixem. Klíčem je cesta stránky pod
+     * prefixem, ne text odkazu, protože stejné názvy kapitol se opakují
+     * (Mzda, Meta atributy) a odkazy s fragmentem míří na tutéž stránku.
+     * Obsah každé stránky se stahuje a hlídá otiskem, takže se ohlásí i tichá
+     * úprava karty změnového požadavku.
+     *
+     * @param array{label:string,index_url:string,index_format:string,document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>} $source
+     * @return list<array{key:string,title:string,version:?string,url:string}>
+     */
+    private function extractSitePages(string $html, array $source): array
+    {
+        $indexUrl = $this->canonicalUrl($source['index_url']);
+        $documents = [
+            'index' => [
+                'key' => 'index',
+                'title' => 'Přehled změn (index)',
+                'version' => null,
+                'url' => $indexUrl,
+            ],
+        ];
+        foreach ($this->indexLinks($html, $source) as [$url, $title]) {
+            if ($url === '' || !$this->isOfficialDocumentUrl($url, $source)) {
+                continue;
+            }
+            $url = $this->canonicalUrl($url);
+            $path = (string) parse_url($url, PHP_URL_PATH);
+            $key = null;
+            foreach ($source['document_path_prefixes'] as $prefix) {
+                if (str_starts_with($path, $prefix)) {
+                    $key = rawurldecode(substr($path, strlen($prefix)));
+                    break;
+                }
+            }
+            // `…/index.html` je týž index jako `…/`: portál ho od 11/2026
+            // přesměrovává (HTTP 301) a hlídač přesměrování nenásleduje, takže
+            // celý běh padal na odkazu „Úvod" v navigaci stránky.
+            if ($key === null || $key === '' || $key === 'index.html' || $url === $indexUrl) {
+                continue;
+            }
+            if (count($documents) >= self::MAX_SITE_PAGES) {
+                throw new RuntimeException("Index {$source['index_url']} odkazuje na víc než " . self::MAX_SITE_PAGES . ' stránek.');
+            }
+            if (isset($documents[$key])) {
+                continue;
+            }
+            $documents[$key] = [
+                'key' => $key,
+                'title' => $this->shorten($title === '' ? $key : $title),
+                'version' => null,
+                'url' => $url,
+            ];
+        }
+        if (count($documents) < 2) {
+            throw new RuntimeException("Index {$source['index_url']} neobsahuje žádnou podstránku.");
+        }
+        ksort($documents, SORT_STRING);
+
+        return array_values($documents);
+    }
+
+    /**
+     * Název souboru z odkazu. Liferay ČSSZ ho nese jako předposlední segment
+     * (`/documents/20143/2739697/NEMPRI25.xsd/<uuid>`), jinde je poslední.
+     */
+    private function documentFileName(string $url): string
+    {
+        $path = (string) parse_url($url, PHP_URL_PATH);
+        if (preg_match('#/documents/\d+/\d+/([^/]+)/[0-9a-f-]{36}\z#Di', $path, $matches) === 1) {
+            return $matches[1];
+        }
+
+        return basename($path);
+    }
+
+    /**
      * @param array{index_url:string,document_hosts:list<string>,document_path_prefixes:list<string>} $source
      * @return list<array{0:string,1:string}>
      */
@@ -463,6 +652,91 @@ final class JmhzOfficialSourceMonitor
      */
     private function mpsvDocumentationPageUrl(string $json, array $source): string
     {
+        $candidates = array_values(array_filter(
+            $this->mpsvDocumentationCandidates($json, $source),
+            static fn (array $candidate): bool => $candidate['title'] === $source['documentation_title'],
+        ));
+        if ($candidates === []) {
+            throw new RuntimeException("Katalog {$source['index_url']} neobsahuje veřejnou dokumentaci {$source['documentation_title']}.");
+        }
+        usort($candidates, static fn (array $a, array $b): int => version_compare($b['version'], $a['version']));
+
+        return $this->mpsvPageApiUrl($source, $candidates[0]['api_id'], $candidates[0]['page_id']);
+    }
+
+    /**
+     * Stránky dokumentace ze VŠECH schválených verzí API. Z každého názvu se
+     * vybírá nejvyšší verze, která ho obsahuje, stejně jako u `mpsv_api`.
+     *
+     * @param array{index_url:string,api_slug?:string,documentation_titles?:'*'|list<string>,news_titles?:list<string>} $source
+     * @return list<array{title:string,slug:string,news:bool,api_url:string,url:string}>
+     */
+    private function mpsvSelectedPages(string $json, array $source): array
+    {
+        $wanted = $source['documentation_titles'] ?? '*';
+        $selected = [];
+        foreach ($this->mpsvDocumentationCandidates($json, $source) as $candidate) {
+            if ($candidate['visibility'] !== null && $candidate['visibility'] !== 'PUBLIC') {
+                continue;
+            }
+            $title = $this->normalizeText($candidate['title']);
+            if ($title === '' || ($wanted !== '*' && !in_array($title, $wanted, true))) {
+                continue;
+            }
+            if (!isset($selected[$title]) || version_compare($candidate['version'], $selected[$title]['version']) > 0) {
+                $selected[$title] = $candidate;
+            }
+        }
+        foreach ($wanted === '*' ? [] : $wanted as $title) {
+            if (!isset($selected[$title])) {
+                throw new RuntimeException("Katalog {$source['index_url']} neobsahuje veřejnou dokumentaci {$title}.");
+            }
+        }
+        if ($selected === []) {
+            throw new RuntimeException("Katalog {$source['index_url']} neobsahuje žádnou veřejnou stránku dokumentace.");
+        }
+
+        $pages = [];
+        foreach ($selected as $title => $candidate) {
+            // Klíčem je název stránky, ne její identifikátor: nová verze API
+            // dostává nové identifikátory, a stránka by pak vypadala jako
+            // odebraná a znovu přidaná i se všemi přílohami a aktualitami.
+            $slug = $this->slug((string) $title);
+            if ($slug === '' || isset($pages[$slug])) {
+                throw new RuntimeException("Katalog {$source['index_url']} uvádí stránku dokumentace {$title} víceznačně.");
+            }
+            $host = $this->host($source['index_url']);
+            $url = "https://{$host}/api-list/{$source['api_slug']}/documentation/{$candidate['page_id']}";
+            $this->assertHttpsUrl($url, [$host]);
+            $pages[$slug] = [
+                'title' => (string) $title,
+                'slug' => $slug,
+                'news' => in_array($title, $source['news_titles'] ?? [], true),
+                'api_url' => $this->mpsvPageApiUrl($source, $candidate['api_id'], $candidate['page_id']),
+                'url' => $this->canonicalUrl($url),
+            ];
+        }
+        ksort($pages, SORT_STRING);
+
+        return array_values($pages);
+    }
+
+    /** @param array{index_url:string} $source */
+    private function mpsvPageApiUrl(array $source, string $apiId, string $pageId): string
+    {
+        $host = $this->host($source['index_url']);
+        $url = "https://{$host}/api/apiversion/{$apiId}/documentationPage/{$pageId}";
+        $this->assertHttpsUrl($url, [$host]);
+
+        return $this->canonicalUrl($url);
+    }
+
+    /**
+     * @param array{index_url:string,api_slug?:string} $source
+     * @return list<array{version:string,api_id:string,page_id:string,title:string,visibility:?string}>
+     */
+    private function mpsvDocumentationCandidates(string $json, array $source): array
+    {
         try {
             $catalog = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
@@ -492,28 +766,30 @@ final class JmhzOfficialSourceMonitor
             if (!is_string($apiId) || preg_match('/\A[0-9a-f-]{36}\z/D', $apiId) !== 1 || !is_string($versionNumber)) {
                 continue;
             }
-            $pages = $version['documentationPageItems'] ?? null;
+            // MPSV pole se stránkami dokumentace v katalogu přejmenovalo
+            // (`documentationPageItems` → `documentationPages`). Obsah i identifikátory
+            // zůstaly stejné, jen pod jiným klíčem — hlídač na to spadl a od 9. 9. 2026
+            // hlásil, že dokumentace v katalogu není. Čteme obojí, ať přežijeme i návrat.
+            $pages = $version['documentationPages'] ?? $version['documentationPageItems'] ?? null;
             foreach (is_array($pages) ? $pages : [] as $page) {
-                if (!is_array($page) || ($page['title'] ?? null) !== $source['documentation_title']) {
+                if (!is_array($page) || !is_string($page['title'] ?? null)) {
                     continue;
                 }
                 $pageId = $page['apiVersionDocumentationId'] ?? null;
                 if (!is_string($pageId) || preg_match('/\A[0-9a-f-]{36}\z/D', $pageId) !== 1) {
                     continue;
                 }
-                $candidates[] = ['version' => $versionNumber, 'api_id' => $apiId, 'page_id' => $pageId];
+                $candidates[] = [
+                    'version' => $versionNumber,
+                    'api_id' => $apiId,
+                    'page_id' => $pageId,
+                    'title' => $page['title'],
+                    'visibility' => is_string($page['visibility'] ?? null) ? $page['visibility'] : null,
+                ];
             }
         }
-        if ($candidates === []) {
-            throw new RuntimeException("Katalog {$source['index_url']} neobsahuje veřejnou dokumentaci {$source['documentation_title']}.");
-        }
-        usort($candidates, static fn (array $a, array $b): int => version_compare($b['version'], $a['version']));
-        $selected = $candidates[0];
-        $host = $this->host($source['index_url']);
-        $url = "https://{$host}/api/apiversion/{$selected['api_id']}/documentationPage/{$selected['page_id']}";
-        $this->assertHttpsUrl($url, [$host]);
 
-        return $this->canonicalUrl($url);
+        return $candidates;
     }
 
     /**
@@ -527,8 +803,11 @@ final class JmhzOfficialSourceMonitor
         } catch (\JsonException $e) {
             throw new RuntimeException("Dokumentace {$source['index_url']} není platný JSON.", previous: $e);
         }
-        $attachments = is_array($page) ? ($page['attachments'] ?? null) : null;
-        $body = is_array($page) ? ($page['body'] ?? null) : null;
+        // Druhé přejmenování v témže katalogu: tělo stránky i přílohy se přestěhovaly
+        // pod `payload`. Čteme obě podoby ze stejného důvodu jako u `documentationPages`.
+        $content = is_array($page) ? ($page['payload'] ?? $page) : null;
+        $attachments = is_array($content) ? ($content['attachments'] ?? null) : null;
+        $body = is_array($content) ? ($content['body'] ?? null) : null;
         if (!is_array($attachments) || !is_string($body)) {
             throw new RuntimeException("Dokumentace {$source['index_url']} nemá přílohy nebo tělo.");
         }
@@ -538,11 +817,31 @@ final class JmhzOfficialSourceMonitor
             throw new RuntimeException("Tělo dokumentace {$source['index_url']} není platný JSON.", previous: $e);
         }
         $referencedMediaIds = [];
-        $this->collectMediaIds($bodyTree, $referencedMediaIds);
+        $this->walkAdf($bodyTree, $referencedMediaIds);
         if ($referencedMediaIds === []) {
             throw new RuntimeException("Dokumentace {$source['index_url']} neodkazuje žádné přílohy.");
         }
 
+        $documents = $this->mpsvAttachments($attachments, $referencedMediaIds, $source, "Dokumentace {$source['index_url']}");
+        if ($documents === []) {
+            throw new RuntimeException("Dokumentace {$source['index_url']} nemá žádnou rozpoznatelnou aktuální přílohu.");
+        }
+        ksort($documents, SORT_STRING);
+
+        return array_values($documents);
+    }
+
+    /**
+     * Přílohy, na které tělo stránky SKUTEČNĚ odkazuje. Pole `attachments`
+     * nese i historické soubory, které ze stránky dávno zmizely.
+     *
+     * @param array<mixed> $attachments
+     * @param array<string,true> $referencedMediaIds
+     * @param array{document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>} $source
+     * @return array<string,array{key:string,title:string,version:?string,url:string}>
+     */
+    private function mpsvAttachments(array $attachments, array $referencedMediaIds, array $source, string $context): array
+    {
         $documents = [];
         foreach ($attachments as $attachment) {
             if (!is_array($attachment)) {
@@ -571,25 +870,205 @@ final class JmhzOfficialSourceMonitor
             ];
             if (isset($documents[$key])) {
                 if ($documents[$key]['url'] !== $document['url']) {
-                    throw new RuntimeException("Dokumentace {$source['index_url']} uvádí dokument {$title} víceznačně.");
+                    throw new RuntimeException("{$context} uvádí dokument {$title} víceznačně.");
                 }
                 continue;
             }
             $documents[$key] = $document;
         }
-        if ($documents === []) {
-            throw new RuntimeException("Dokumentace {$source['index_url']} nemá žádnou rozpoznatelnou aktuální přílohu.");
+
+        return $documents;
+    }
+
+    /**
+     * Stránka dokumentace MPSV jako několik sledovaných položek: stránka sama
+     * (verzí je `updatedDate`), přílohy (jen název a odkaz), záznamy stránek
+     * typu katalog a u stránek s aktualitami jednotlivá oznámení.
+     *
+     * @param array{title:string,slug:string,news:bool,api_url:string,url:string} $page
+     * @param array{document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>} $source
+     * @return list<array{key:string,title:string,version:?string,url:string,sha256:string,byte_length:int}>
+     */
+    private function extractMpsvPageDocuments(string $json, array $page, array $source): array
+    {
+        try {
+            $decoded = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new RuntimeException("Dokumentace {$page['api_url']} není platný JSON.", previous: $e);
         }
-        ksort($documents, SORT_STRING);
+        if (!is_array($decoded)) {
+            throw new RuntimeException("Dokumentace {$page['api_url']} nemá očekávaný tvar.");
+        }
+        $content = is_array($decoded['payload'] ?? null) ? $decoded['payload'] : $decoded;
+        $updatedDate = $decoded['updatedDate'] ?? $content['updatedDate'] ?? null;
+        $version = is_string($updatedDate) ? $this->normalizeTimestamp($updatedDate) : null;
+
+        $blocks = [];
+        $mediaIds = [];
+        $body = $content['body'] ?? null;
+        if (is_string($body)) {
+            try {
+                $tree = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+            } catch (\JsonException $e) {
+                throw new RuntimeException("Tělo dokumentace {$page['api_url']} není platný JSON.", previous: $e);
+            }
+            $children = is_array($tree) && is_array($tree['content'] ?? null) ? $tree['content'] : [$tree];
+            foreach ($children as $child) {
+                $blocks[] = [
+                    is_array($child) && is_string($child['type'] ?? null) ? $child['type'] : '',
+                    $this->normalizeText($this->walkAdf($child, $mediaIds)),
+                ];
+            }
+        }
+        $bodyText = implode("\n", array_filter(array_column($blocks, 1), static fn (string $text): bool => $text !== ''));
+
+        $documents = [[
+            'key' => "stranka:{$page['slug']}",
+            'title' => $page['title'],
+            'version' => $version,
+            'url' => $page['url'],
+            'sha256' => hash('sha256', $bodyText),
+            'byte_length' => strlen($json),
+        ]];
+
+        $attachments = $content['attachments'] ?? null;
+        foreach ($this->mpsvAttachments(is_array($attachments) ? $attachments : [], $mediaIds, $source, "Dokumentace {$page['api_url']}") as $attachment) {
+            $fingerprint = $attachment['title'] . "\n" . $attachment['url'];
+            $documents[] = [
+                ...$attachment,
+                'key' => "priloha:{$page['slug']}:{$attachment['key']}",
+                'sha256' => hash('sha256', $fingerprint),
+                'byte_length' => strlen($fingerprint),
+            ];
+        }
+
+        $entries = $content['entries'] ?? null;
+        $documents = [...$documents, ...$this->mpsvEntries(is_array($entries) ? $entries : [], $page)];
+        if ($page['news']) {
+            $documents = [...$documents, ...$this->mpsvNews($blocks, $page)];
+        }
+
+        return $documents;
+    }
+
+    /**
+     * Záznamy stránek typu katalog (pokyny k vyplnění, otázky a odpovědi,
+     * katalog kontrol). Identitou je jejich vlastní ID, otiskem obsah hodnot;
+     * `updatedDate` záznamu se nesleduje, protože ho MPSV přepisuje hromadně
+     * při každém importu katalogu.
+     *
+     * @param array<mixed> $entries
+     * @param array{title:string,slug:string,url:string} $page
+     * @return list<array{key:string,title:string,version:?string,url:string,sha256:string,byte_length:int}>
+     */
+    private function mpsvEntries(array $entries, array $page): array
+    {
+        $documents = [];
+        foreach ($entries as $entry) {
+            $values = is_array($entry) ? ($entry['values'] ?? null) : null;
+            if (!is_array($values)) {
+                continue;
+            }
+            $entryId = $values['id'] ?? $entry['id'] ?? null;
+            $entryId = is_string($entryId) || is_int($entryId) ? $this->normalizeText((string) $entryId) : '';
+            $entrySlug = $this->slug($entryId);
+            if ($entrySlug === '') {
+                continue;
+            }
+            $baseKey = "zaznam:{$page['slug']}:{$entrySlug}";
+            $key = $baseKey;
+            for ($n = 2; isset($documents[$key]); $n++) {
+                $key = "{$baseKey}:{$n}";
+            }
+            $name = $values['name'] ?? $values['question'] ?? '';
+            ksort($values, SORT_STRING);
+            $fingerprint = json_encode($values, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $documents[$key] = [
+                'key' => $key,
+                'title' => $this->shorten("{$page['title']}: {$entryId} " . (is_string($name) ? $this->normalizeText($name) : '')),
+                'version' => null,
+                'url' => $page['url'],
+                'sha256' => hash('sha256', $fingerprint),
+                'byte_length' => strlen($fingerprint),
+            ];
+        }
 
         return array_values($documents);
     }
 
-    /** @param array<string,true> $mediaIds */
-    private function collectMediaIds(mixed $node, array &$mediaIds): void
+    /**
+     * Oznámení na stránce aktualit. Každé začíná odstavcem s datem
+     * („13.8.2026" i „13. 8. 2026") a pokračuje až k dalšímu datu.
+     *
+     * Klíčem je datum a začátek textu, otiskem celý text: oprava překlepu dál
+     * v textu je tak změnou obsahu, ne novým oznámením. Stejný den může nést
+     * více oznámení, proto samotné datum jako klíč nestačí.
+     *
+     * @param list<array{0:string,1:string}> $blocks
+     * @param array{slug:string,url:string} $page
+     * @return list<array{key:string,title:string,version:?string,url:string,sha256:string,byte_length:int}>
+     */
+    private function mpsvNews(array $blocks, array $page): array
+    {
+        $items = [];
+        $current = null;
+        foreach ($blocks as [$type, $text]) {
+            if ($type === 'paragraph'
+                && preg_match('/\A(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})(?!\d)(.*)\z/su', $text, $matches) === 1
+                && checkdate((int) $matches[2], (int) $matches[1], (int) $matches[3])
+            ) {
+                if ($current !== null) {
+                    $items[] = $current;
+                }
+                $current = [
+                    'date' => sprintf('%04d-%02d-%02d', (int) $matches[3], (int) $matches[2], (int) $matches[1]),
+                    'label' => sprintf('%d.%d.%d', (int) $matches[1], (int) $matches[2], (int) $matches[3]),
+                    'parts' => [$matches[4]],
+                ];
+                continue;
+            }
+            if ($current !== null && $text !== '') {
+                $current['parts'][] = $text;
+            }
+        }
+        if ($current !== null) {
+            $items[] = $current;
+        }
+
+        $documents = [];
+        foreach ($items as $item) {
+            $text = $this->normalizeText(implode(' ', $item['parts']));
+            $prefix = $this->slug(mb_substr($text, 0, self::NEWS_KEY_PREFIX_CHARS, 'UTF-8'));
+            $baseKey = "aktualita:{$page['slug']}:{$item['date']}" . ($prefix === '' ? '' : ":{$prefix}");
+            $key = $baseKey;
+            for ($n = 2; isset($documents[$key]); $n++) {
+                $key = "{$baseKey}:{$n}";
+            }
+            $fullText = trim("{$item['label']} {$text}");
+            $documents[$key] = [
+                'key' => $key,
+                'title' => $this->shorten($fullText),
+                'version' => null,
+                'url' => $page['url'],
+                'sha256' => hash('sha256', $fullText),
+                'byte_length' => strlen($fullText),
+            ];
+        }
+
+        return array_values($documents);
+    }
+
+    /**
+     * Jediný průchod stromem Atlassian ADF: vrací text uzlu a zároveň sbírá
+     * přílohy, na které uzel odkazuje. Blokové uzly se oddělují mezerou,
+     * sousední textové uzly jednoho odstavce ne (formátování dělí i slova).
+     *
+     * @param array<string,true> $mediaIds
+     */
+    private function walkAdf(mixed $node, array &$mediaIds): string
     {
         if (!is_array($node)) {
-            return;
+            return '';
         }
         $type = $node['type'] ?? null;
         $attributes = $node['attrs'] ?? null;
@@ -597,9 +1076,18 @@ final class JmhzOfficialSourceMonitor
         if (in_array($type, ['media', 'mediaInline'], true) && is_string($id) && preg_match('/\A[0-9a-f-]{36}\z/Di', $id) === 1) {
             $mediaIds[strtolower($id)] = true;
         }
-        foreach ($node as $child) {
-            $this->collectMediaIds($child, $mediaIds);
+        if ($type === 'text') {
+            return is_string($node['text'] ?? null) ? $node['text'] : '';
         }
+        if ($type === 'hardBreak') {
+            return ' ';
+        }
+        $text = '';
+        foreach ($node as $child) {
+            $text .= $this->walkAdf($child, $mediaIds);
+        }
+
+        return is_string($type) && !in_array($type, self::ADF_INLINE_TYPES, true) ? $text . ' ' : $text;
     }
 
     /** @param array{document_hosts:list<string>,document_path_prefixes:list<string>,document_extensions:list<string>} $source */
@@ -629,8 +1117,15 @@ final class JmhzOfficialSourceMonitor
     {
         $baseline = $previous === null;
         $changes = [];
+        $baselineSources = [];
         foreach ($current['sources'] as $sourceId => $source) {
             $oldSource = $previous['sources'][$sourceId] ?? null;
+            // Zdroj přidaný do konfigurace po prvním běhu je pro sebe baseline.
+            // Jinak by první běh po nasazení nahlásil každou jeho položku jako přidanou.
+            $sourceBaseline = $baseline || !is_array($oldSource);
+            if ($sourceBaseline && !$baseline) {
+                $baselineSources[] = (string) $sourceId;
+            }
             $oldDocuments = is_array($oldSource['documents'] ?? null) ? $oldSource['documents'] : [];
             $oldByKey = [];
             foreach ($oldDocuments as $document) {
@@ -645,7 +1140,7 @@ final class JmhzOfficialSourceMonitor
             foreach ($newByKey as $key => $document) {
                 $old = $oldByKey[$key] ?? null;
                 if ($old === null) {
-                    if (!$baseline) {
+                    if (!$sourceBaseline) {
                         $changes[] = $this->change('added', $sourceId, null, $document);
                     }
                     continue;
@@ -656,7 +1151,7 @@ final class JmhzOfficialSourceMonitor
                     $changes[] = $this->change('content_changed', $sourceId, $old, $document);
                 }
             }
-            if (!$baseline) {
+            if (!$sourceBaseline) {
                 foreach ($oldByKey as $key => $old) {
                     if (!isset($newByKey[$key])) {
                         $changes[] = $this->change('removed', $sourceId, $old, null);
@@ -670,6 +1165,7 @@ final class JmhzOfficialSourceMonitor
             'schema_version' => self::STATE_SCHEMA_VERSION,
             'observed_at' => $current['observed_at'],
             'baseline_created' => $baseline,
+            'baseline_sources' => $baselineSources,
             'changed' => $changes !== [],
             'change_count' => count($changes),
             'changes' => $changes,
@@ -750,7 +1246,14 @@ final class JmhzOfficialSourceMonitor
         }
     }
 
-    private function fetchHttps(string $url, int $maxBytes): string
+    /**
+     * Přesměrování se následuje jen v rámci téhož hostitele a nejvýš třikrát.
+     * Portál MPSV od 11/2026 přesměrovává stránky `…/x.html` na `…/x` a index
+     * `…/index.html` na `…/`; cizí hostitel by znamenal jiný než oficiální zdroj.
+     */
+    private const MAX_REDIRECTS = 3;
+
+    private function fetchHttps(string $url, int $maxBytes, int $redirects = 0): string
     {
         $this->assertHttpsUrl($url, []);
         $context = stream_context_create(['http' => ['method' => 'GET', 'follow_location' => 0, 'timeout' => 20, 'ignore_errors' => true]]);
@@ -762,6 +1265,18 @@ final class JmhzOfficialSourceMonitor
             $meta = stream_get_meta_data($stream);
             $headers = $meta['wrapper_data'] ?? [];
             $status = is_array($headers) && isset($headers[0]) && preg_match('/\s(\d{3})\s/', (string) $headers[0], $matches) === 1 ? (int) $matches[1] : 0;
+            if (in_array($status, [301, 302, 307, 308], true) && $redirects < self::MAX_REDIRECTS) {
+                $location = '';
+                foreach (is_array($headers) ? $headers : [] as $header) {
+                    if (preg_match('/\ALocation:\s*(\S+)/i', (string) $header, $found) === 1) {
+                        $location = $found[1];
+                    }
+                }
+                $target = $location === '' ? '' : $this->resolveUrl($url, $location);
+                if ($target !== '' && $this->host($target) === $this->host($url)) {
+                    return $this->fetchHttps($target, $maxBytes, $redirects + 1);
+                }
+            }
             if ($status !== 200) {
                 throw new RuntimeException("Oficiální zdroj {$url} vrátil HTTP {$status}.");
             }
@@ -794,11 +1309,50 @@ final class JmhzOfficialSourceMonitor
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
             throw new RuntimeException("Nelze vyřešit URL indexu {$base}.");
         }
-        if (str_starts_with($href, '/')) {
-            return $this->canonicalUrl($parts['scheme'] . '://' . $parts['host'] . $href);
+        // Fragment ani dotaz neurčují dokument; odkaz jen na fragment ukazuje
+        // na samotnou stránku indexu a žádný další dokument neznamená.
+        $hrefPath = (string) preg_replace('/[?#].*\z/sD', '', $href);
+        if ($hrefPath === '') {
+            return '';
         }
-        $path = dirname((string) ($parts['path'] ?? '/'));
-        return $this->canonicalUrl($parts['scheme'] . '://' . $parts['host'] . rtrim($path, '/') . '/' . $href);
+        if (str_starts_with($hrefPath, '/')) {
+            return $this->canonicalUrl($parts['scheme'] . '://' . $parts['host'] . $this->removeDotSegments($hrefPath));
+        }
+        // RFC 3986 5.2.3: relativní odkaz se skládá s ADRESÁŘEM základní cesty.
+        // Cesta končící lomítkem (`/jmhz/2027/`) už adresář je; `dirname()` z ní
+        // ukrojil poslední adresář a odkazy `mh/…` mířily vedle indexu.
+        $basePath = (string) ($parts['path'] ?? '/');
+        $directory = str_ends_with($basePath, '/') ? $basePath : substr($basePath, 0, (int) strrpos($basePath, '/') + 1);
+        if ($directory === '') {
+            $directory = '/';
+        }
+
+        return $this->canonicalUrl(
+            $parts['scheme'] . '://' . $parts['host'] . $this->removeDotSegments($directory . $hrefPath),
+        );
+    }
+
+    /** Odstraní segmenty `.` a `..` (i zakódované), aby cesta nemohla opustit prefix dokumentů. */
+    private function removeDotSegments(string $path): string
+    {
+        $segments = explode('/', $path);
+        $last = count($segments) - 1;
+        $output = [];
+        foreach ($segments as $index => $segment) {
+            $decoded = rawurldecode($segment);
+            if ($decoded === '.' || $decoded === '..') {
+                if ($decoded === '..' && count($output) > 1) {
+                    array_pop($output);
+                }
+                if ($index === $last) {
+                    $output[] = '';
+                }
+                continue;
+            }
+            $output[] = $segment;
+        }
+
+        return implode('/', $output);
     }
 
     private function canonicalUrl(string $url): string
@@ -848,8 +1402,30 @@ final class JmhzOfficialSourceMonitor
         $key = (string) preg_replace('/\b\d+(?:[.,]\d+)?\s*(?:kb|mb|gb)\b/ui', '', $key);
         $key = (string) preg_replace('/\b(?:verze?|v)\s*\d+(?:\.\d+){1,4}\b/ui', '', $key);
         $key = (string) preg_replace('/\b\d+(?:\.\d+){1,4}\b/u', '', $key);
-        $key = (string) preg_replace('/[^\p{L}\p{N}]+/u', '-', $key);
-        return trim($key, '-');
+        return $this->slug($key);
+    }
+
+    private function slug(string $value): string
+    {
+        return trim((string) preg_replace('/[^\p{L}\p{N}]+/u', '-', mb_strtolower($value, 'UTF-8')), '-');
+    }
+
+    private function shorten(string $value): string
+    {
+        return mb_strimwidth($this->normalizeText($value), 0, 200, '…', 'UTF-8');
+    }
+
+    /**
+     * Zlomek sekundy zapisuje MPSV s proměnným počtem číslic (koncové nuly
+     * vypouští). Porovnává se proto na sekundy.
+     */
+    private function normalizeTimestamp(string $value): string
+    {
+        try {
+            return (new \DateTimeImmutable($value))->format('Y-m-d\TH:i:sP');
+        } catch (\Exception) {
+            return $this->normalizeText($value);
+        }
     }
 
     private function versionFrom(string $value): ?string

@@ -11,6 +11,12 @@ use PHPUnit\Framework\TestCase;
 
 final class PayrollWageReplacementTitleTest extends TestCase
 {
+    public function testPaidHolidayTimeOffHasSeparateReplacementTitle(): void
+    {
+        self::assertSame(PayrollWageReplacementTitle::HolidayTimeOff,
+            PayrollWageReplacementTitle::forAbsenceType('holiday_compensatory_time_off'));
+        self::assertFalse(PayrollWageReplacementTitle::holidayCutsMonthlyWage('holiday_compensatory_time_off'));
+    }
     /**
      * Krácení mzdy se ptá jinak než měsíční hlášení: nepotřebuje pro každý druh
      * absence vykazovaný atribut, jen odpověď „zůstává ta doba v základní
@@ -41,6 +47,18 @@ final class PayrollWageReplacementTitleTest extends TestCase
      * rozhodlo o penězích — jinak by se krátilo za jiné hodiny, než za které
      * se náhrada vyplatila.
      */
+    public function testUnpaidPublicFunctionAndObstacleKeepNoWage(): void
+    {
+        self::assertSame(
+            PayrollWageReplacementTitle::Unpaid,
+            PayrollWageReplacementTitle::forAbsenceType('public_function'),
+        );
+        self::assertSame(
+            PayrollWageReplacementTitle::Unpaid,
+            PayrollWageReplacementTitle::forAbsenceType('employee_obstacle_unpaid'),
+        );
+    }
+
     public function testHolidayTreatmentMatchesTheMoneyRules(): void
     {
         self::assertSame(

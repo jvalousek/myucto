@@ -97,6 +97,7 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use MyInvoice\Bootstrap;
+use MyInvoice\Http\AfterResponseTasks;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Http\MaintenanceResponse;
 use MyInvoice\Http\RequestPath;
@@ -108,7 +109,11 @@ use Slim\Psr7\Factory\ServerRequestFactory;
 
 try {
     $requestPath = RequestPath::normalize((string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/'));
-    if (!str_starts_with($requestPath, '/api/')) {
+    if (!str_starts_with($requestPath, '/api/')
+        && $requestPath !== '/mcp'
+        && !in_array($requestPath, ['/oauth/authorize', '/oauth/token', '/oauth/register'], true)
+        && !str_starts_with($requestPath, '/.well-known/oauth-')
+    ) {
         // H-03: zámek údržby pro SPA fallback.
         //
         // Tahle větev se do Slim pipeline NIKDY nedostane — front controller
@@ -198,6 +203,8 @@ try {
 
     $app = Bootstrap::buildApp();
     $app->run();
+    // Práce, jejíž délka nesmí být znát na odpovědi (např. e-mail obnovy hesla).
+    AfterResponseTasks::runPending();
 } catch (\Throwable $e) {
     // Pre-bootstrap chyba (typicky chybějící cfg.php nebo nedostupná DB).
     http_response_code(503);

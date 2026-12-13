@@ -68,6 +68,47 @@ final class JmhzComponentSourceRuleTest extends TestCase
     }
 
     /**
+     * Odstupné: zdanitelný příjem do 10286, ale pokyny MPSV k 10328 ho z mzdy
+     * za práci výslovně vylučují a náhradou mzdy (10337) také není. Chybějící
+     * zařazení proto nesmí zablokovat hlášení za poslední měsíc.
+     */
+    public function testSeveranceNeedsNoWageBreakdownMapping(): void
+    {
+        self::assertNull(JmhzComponentSourceRule::issueCode('included', null, 'included', 'severance'));
+        self::assertTrue(JmhzComponentSourceRule::belongsOutsideWageBreakdown('included', 'included', 'severance'));
+        self::assertFalse(JmhzComponentSourceRule::belongsOutsideWageBreakdown('excluded', 'included', 'severance'));
+        self::assertFalse(JmhzComponentSourceRule::belongsOutsideWageBreakdown('included', 'included', 'bonus'));
+        self::assertSame(
+            'component_jmhz_mapping_missing',
+            JmhzComponentSourceRule::issueCode('included', null, 'included', 'bonus'),
+        );
+    }
+
+    /**
+     * Zdaněná (nadlimitní) cestovní náhrada do rozpadu mzdy nepatří: pokyny
+     * k 10328 cestovní náhrady vylučují výslovně. Služební vůz k soukromým
+     * účelům pokyny nejmenují a 10328 zahrnuje i naturální mzdu, zařazení
+     * proto zůstává na účetní stejně jako u obecného nepeněžního příjmu.
+     */
+    public function testTaxedTravelExcessNeedsNoWageBreakdownMappingButCompanyCarDoes(): void
+    {
+        self::assertNull(JmhzComponentSourceRule::issueCode('included', null, 'included', 'travel_reimbursement'));
+        self::assertTrue(JmhzComponentSourceRule::belongsOutsideWageBreakdown('included', 'included', 'travel_reimbursement'));
+        self::assertSame(
+            'component_jmhz_manual_review',
+            JmhzComponentSourceRule::issueCode('manual_review', null, 'manual_review', 'travel_reimbursement'),
+        );
+        foreach (['benefit_vehicle', 'non_cash'] as $kind) {
+            self::assertSame(
+                'component_jmhz_mapping_missing',
+                JmhzComponentSourceRule::issueCode('included', null, 'included', $kind),
+                $kind,
+            );
+            self::assertFalse(JmhzComponentSourceRule::belongsOutsideWageBreakdown('included', 'included', $kind), $kind);
+        }
+    }
+
+    /**
      * Vyřazená složka nemá co mapovat — chybějící zařazení u ní není nález,
      * je to správný stav.
      */

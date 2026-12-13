@@ -6,9 +6,12 @@ namespace MyInvoice\Service\Import;
 
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Oss\OssItemPlanner;
+use MyInvoice\Support\CompanyIdNormalizer;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -78,7 +81,7 @@ final class AiIssuedInvoiceExtractor
         // Služba může v jednom requestu obsloužit víc souborů — bez resetu by druhý
         // doklad zdědil varování prvního.
         $this->ossWarnings = [];
-        $tenantIc = $this->fetchTenantIc($supplierId);
+        $tenant = $this->fetchTenantIdentity($supplierId);
 
         // ISDOC-first rozhodnutí (sdílený router se stejnou sémantikou jako přijatá strana).
         $decision = $this->router->decide($bytes);
@@ -86,7 +89,7 @@ final class AiIssuedInvoiceExtractor
         // Validní ISDOC (isdocx balíček / embedded v PDF/A-3) ⇒ AI se NIKDY nevolá.
         if ($decision->isdocPresent && !$decision->useLlm && $decision->parsed !== null) {
             try {
-                return $this->createFromIsdoc((array) $decision->parsed, $supplierId, $userId, $tenantIc, (string) $decision->source);
+                return $this->createFromIsdoc((array) $decision->parsed, $supplierId, $userId, $tenant['ic'], (string) $decision->source);
             } catch (\Throwable $e) {
                 $this->logger->warning('AI issued import: ISDOC mapování selhalo', [
                     'supplier_id' => $supplierId,
@@ -109,11 +112,16 @@ final class AiIssuedInvoiceExtractor
         }
 
         // AI extrakce (fallback).
-        $extracted = $this->llm->extractInvoice($supplierId, $bytes, $modelOverride);
+        $extracted = $this->llm->extractInvoice($supplierId, $bytes, $modelOverride, LlmGatewayInterface::TENANT_ROLE_VENDOR);
         if (!$extracted['ok']) {
-            return ['ok' => false, 'error' => $extracted['error'] ?? 'AI extrakce selhala', 'source' => 'ai_failed'];
+            $notConfigured = ($extracted['code'] ?? $extracted['error'] ?? null) === 'provider_not_configured';
+            return [
+                'ok'     => false,
+                'error'  => $extracted['error'] ?? 'AI extrakce selhala',
+                'source' => $notConfigured ? 'ai_not_configured' : 'ai_failed',
+            ];
         }
-        $data = (array) ($extracted['data'] ?? []);
+        $data = (new AiExtractedDataClipper($this->db))->clipIssued((array) ($extracted['data'] ?? []));
 
         $validationError = $this->validateAiData($data);
         if ($validationError !== null) {
@@ -127,21 +135,21 @@ final class AiIssuedInvoiceExtractor
             ];
         }
 
-        // Orientace prodejní strany: tenant je DODAVATEL (vendor), odběratel (customer) = náš klient.
-        // AI občas prohodí vendor↔customer (dá tenanta do customer slotu) → prohodit zpět.
-        $vendorIc   = $this->normalizeIc((string) ($data['vendor']['ic'] ?? ''));
-        $customerIc = $this->normalizeIc((string) ($data['customer']['ic'] ?? ''));
-        if ($tenantIc !== null && $customerIc === $tenantIc && $vendorIc !== $tenantIc && $vendorIc !== null) {
-            $this->logger->info('AI issued import: detected vendor↔customer swap (tenant v customer slotu), swapping back', [
-                'vendor_ic' => $vendorIc, 'customer_ic' => $customerIc, 'tenant_ic' => $tenantIc,
-            ]);
-            $tmp = $data['vendor'] ?? [];
-            $data['vendor']   = $data['customer'] ?? [];
-            $data['customer'] = $tmp;
-        }
-
         $customerData = (array) ($data['customer'] ?? []);
-        if (empty($customerData['ic']) && empty($customerData['company_name'])) {
+        if ($this->matchesTenant($customerData, $tenant)) {
+            $vendorData = (array) ($data['vendor'] ?? []);
+            if ($this->matchesTenant($vendorData, $tenant) || !$this->hasCustomerIdentity($vendorData)) {
+                return [
+                    'ok' => false,
+                    'error' => 'V poli odběratele je uveden dodavatel. Zkontrolujte odběratele v originále a založte fakturu s jeho údaji.',
+                    'ai_data' => $data,
+                    'source' => 'no_customer',
+                ];
+            }
+            $data['vendor'] = $customerData;
+            $data['customer'] = $customerData = $vendorData;
+        }
+        if (!$this->hasCustomerIdentity($customerData)) {
             return ['ok' => false, 'error' => 'AI nevrátila odběratele (customer)', 'ai_data' => $data, 'source' => 'no_customer'];
         }
 
@@ -220,6 +228,10 @@ final class AiIssuedInvoiceExtractor
             'prices_include_vat' => false,
             'language'           => 'cs',
             'varsymbol'          => $varsymbol,
+            'payment_variable_symbol' => VariableSymbolNormalizer::importedPaymentOverride(
+                (string) ($inv['varsymbol'] ?? ''),
+                isset($inv['payment']['variable_symbol']) ? (string) $inv['payment']['variable_symbol'] : null,
+            ),
             'items'              => $this->mapItems((array) ($inv['items'] ?? [])),
         ];
 
@@ -230,7 +242,9 @@ final class AiIssuedInvoiceExtractor
         // k záloze. Pravidlo je společné s importem ({@see ImportedIssuedDocumentPolicy}).
         $total = $this->db->pdo()->prepare('SELECT total_with_vat FROM invoices WHERE id = ?');
         $total->execute([$invoiceId]);
-        $assessment = ImportedIssuedDocumentPolicy::assess($inv, (float) $total->fetchColumn());
+        $linesTotal = (float) $total->fetchColumn();
+        $assessment = ImportedIssuedDocumentPolicy::assess($inv, $linesTotal);
+        ImportedIssuedDocumentPolicy::applyPayableRounding($this->db->pdo(), $invoiceId, $inv, $linesTotal);
 
         return [
             'ok' => true,
@@ -250,8 +264,10 @@ final class AiIssuedInvoiceExtractor
     private function mapAiToDraft(array $data, int $clientId, int $supplierId): array
     {
         $documentKind = strtolower((string) ($data['document_kind'] ?? 'invoice'));
-        // Číslo dokladu z AI = varsymbol vydané faktury (jen když nekoliduje).
-        $varsymbol = $this->sanitizeVarsymbol((string) ($data['vendor_invoice_number'] ?? ($data['payment']['variable_symbol'] ?? '')));
+        // Číslo dokladu z AI = varsymbol vydané faktury (jen když nekoliduje). VS z dokladu
+        // jde zvlášť do payment_variable_symbol, když se od čísla liší (#249).
+        $documentNumber = (string) (($data['vendor_invoice_number'] ?? '') ?: ($data['payment']['variable_symbol'] ?? ''));
+        $varsymbol = $this->sanitizeVarsymbol($documentNumber);
         if ($varsymbol !== null && $this->findByVarsymbol($supplierId, $varsymbol) !== null) {
             $varsymbol = null; // nech vygenerovat při vystavení, ať draft nekoliduje na uq indexu
         }
@@ -267,6 +283,10 @@ final class AiIssuedInvoiceExtractor
             'prices_include_vat' => !empty($data['unit_prices_include_vat']),
             'language'           => 'cs',
             'varsymbol'          => $varsymbol,
+            'payment_variable_symbol' => VariableSymbolNormalizer::importedPaymentOverride(
+                $documentNumber,
+                isset($data['payment']['variable_symbol']) ? (string) $data['payment']['variable_symbol'] : null,
+            ),
             'items'              => $this->mapItems((array) ($data['items'] ?? [])),
         ];
     }
@@ -313,13 +333,20 @@ final class AiIssuedInvoiceExtractor
      * ne tichá náhrada.
      *
      * @param list<array<string,mixed>> $lines
-     * @return list<array{description:string, quantity:float, unit:string, unit_price_without_vat:float, vat_rate:float, order_index:int}>
+     * @return list<array{description:string, quantity:float, unit:string, unit_price_without_vat:float, vat_rate:float, order_index:int, accrual_from:?string, accrual_to:?string}>
      */
     private function mapItems(array $lines): array
     {
         $items = [];
         foreach (array_values($lines) as $idx => $line) {
             $line = (array) $line;
+            // Období plnění (časové rozlišení 384): hodnota z modelu, jinak rozpoznání
+            // z popisu. ISDOC období nenese, u něj rozhoduje jen popis.
+            $accrual = AccrualPeriodDetector::resolveForItem(
+                $line['accrual_from'] ?? null,
+                $line['accrual_to'] ?? null,
+                (string) ($line['description'] ?? ''),
+            );
             $items[] = [
                 'description'            => (string) ($line['description'] ?? ''),
                 'quantity'               => (float) ($line['quantity'] ?? 1),
@@ -329,6 +356,8 @@ final class AiIssuedInvoiceExtractor
                 'unit_price_without_vat' => (float) ($line['unit_price_without_vat'] ?? 0),
                 'vat_rate'               => (float) ($line['vat_rate'] ?? 0),
                 'order_index'            => $idx,
+                'accrual_from'           => $accrual['from'] ?? null,
+                'accrual_to'             => $accrual['to'] ?? null,
             ];
         }
         return $items;
@@ -420,15 +449,43 @@ final class AiIssuedInvoiceExtractor
      */
     private function normalizeIc(string $ic): ?string
     {
-        return \MyInvoice\Support\CompanyIdNormalizer::ic($ic);
+        return CompanyIdNormalizer::ic($ic);
     }
 
-    private function fetchTenantIc(int $supplierId): ?string
+    /** @return array{ic:?string,dic:?string,name:?string} */
+    private function fetchTenantIdentity(int $supplierId): array
     {
-        $stmt = $this->db->pdo()->prepare('SELECT ic FROM supplier WHERE id = ?');
+        $stmt = $this->db->pdo()->prepare('SELECT ic, dic, company_name FROM supplier WHERE id = ?');
         $stmt->execute([$supplierId]);
-        $ic = $stmt->fetchColumn();
-        if ($ic === false || $ic === null) return null;
-        return $this->normalizeIc((string) $ic);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+
+        return [
+            'ic' => CompanyIdNormalizer::ic($row['ic'] ?? null),
+            'dic' => CompanyIdNormalizer::dic($row['dic'] ?? null),
+            'name' => CompanyIdNormalizer::nameKey($row['company_name'] ?? null),
+        ];
+    }
+
+    private function hasCustomerIdentity(array $party): bool
+    {
+        return trim((string) ($party['company_name'] ?? '')) !== '' || $this->normalizeIc((string) ($party['ic'] ?? '')) !== null;
+    }
+
+    private function matchesTenant(array $party, array $tenant): bool
+    {
+        $ic = $this->normalizeIc((string) ($party['ic'] ?? ''));
+        if ($ic !== null && $tenant['ic'] !== null) {
+            return $ic === $tenant['ic'];
+        }
+
+        $dic = CompanyIdNormalizer::dic((string) ($party['dic'] ?? ''));
+        if ($dic !== null && $tenant['dic'] !== null) {
+            if (ctype_digit($dic) && str_starts_with($tenant['dic'], 'CZ')) {
+                $dic = 'CZ' . $dic;
+            }
+            return $dic === $tenant['dic'];
+        }
+
+        return $tenant['name'] !== null && $tenant['name'] === CompanyIdNormalizer::nameKey((string) ($party['company_name'] ?? ''));
     }
 }

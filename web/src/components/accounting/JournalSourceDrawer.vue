@@ -1,15 +1,19 @@
 <script setup lang="ts">
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
-import { accountingApi, type JournalSourceSummary, type SourceAction, type SourceFieldFormat } from '@/api/accounting'
+import { accountingApi, type AccountingDocumentSource, type JournalSourceSummary, type SourceAction, type SourceFieldFormat } from '@/api/accounting'
+import { purchaseInvoicesApi } from '@/api/purchaseInvoices'
 import type { PermissionKey } from '@/security/permissions'
 import Drawer from '@/components/ui/Drawer.vue'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import SourceBlockRenderer from '@/components/accounting/SourceBlockRenderer.vue'
 import JournalRelatedPanel from '@/components/accounting/JournalRelatedPanel.vue'
+import LinkedDocumentsPanel from '@/components/documents/LinkedDocumentsPanel.vue'
 
 /**
  * Náhled zdrojového dokladu účetního zápisu.
@@ -18,11 +22,10 @@ import JournalRelatedPanel from '@/components/accounting/JournalRelatedPanel.vue
  * nabízí prokliky. Mutace (vystavení, vyřazení majetku, párování banky) sem
  * ZÁMĚRNĚ nepatří — ty žijí na detailu dokladu, kde je k nim celý kontext.
  *
- * Data tahá jediný generický endpoint /journal/{id}/source klíčovaný ID ZÁPISU;
- * FE nikdy neposílá source_type/source_id, takže přes drawer nejde dotáhnout
- * cizí doklad.
+ * Deník používá /journal/{id}/source; seznam přijatých faktur používá
+ * /purchase-invoices/{id}/preview s ověřením vlastnictví dokladu.
  */
-const props = defineProps<{ entryId: number }>()
+const props = defineProps<{ entryId?: number; purchaseInvoiceId?: number }>()
 const emit = defineEmits<{
   (e: 'close'): void
   /** Odskok na zápis v deníku — drawer visí NAD deníkem, takže to musí řešit stránka. */
@@ -31,6 +34,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const auth = useAuthStore()
+const supplierStore = useSupplierStore()
 const toast = useToast()
 
 const loading = ref(false)
@@ -42,14 +46,17 @@ const summary = ref<JournalSourceSummary | null>(null)
  * v deníku; zpět se vrací šipkou v hlavičce. Historie je jednoúrovňová záměrně:
  * graf vazeb je oboustranný, takže hlubší zanořování jen krouží mezi dvěma zápisy.
  */
-const currentId = ref(props.entryId)
-const rootId = ref(props.entryId)
+const currentId = ref(props.entryId ?? 0)
+const rootId = ref(props.entryId ?? 0)
+const relatedEntryId = computed(() => currentId.value || summary.value?.entry_id || 0)
 
 async function load(id: number) {
+  if (id <= 0 && !props.purchaseInvoiceId) return
   loading.value = true
   summary.value = null
   try {
-    summary.value = await accountingApi.getJournalSource(id)
+    summary.value = id > 0 ? await accountingApi.getJournalSource(id)
+      : await purchaseInvoicesApi.preview(props.purchaseInvoiceId!)
   } catch (e: any) {
     toast.error(e?.response?.data?.error?.message || t('common.error'))
     emit('close')
@@ -59,11 +66,13 @@ async function load(id: number) {
 }
 
 // Drawer se mountuje s v-if, ale entryId se může změnit klikem na jiný řádek.
-watch(() => props.entryId, id => {
-  if (id > 0) { rootId.value = id; currentId.value = id }
+watch(() => [props.entryId, props.purchaseInvoiceId], () => {
+  rootId.value = props.entryId ?? 0
+  if (currentId.value !== rootId.value) currentId.value = rootId.value
+  else void load(rootId.value)
 }, { immediate: true })
 
-watch(currentId, id => { if (id > 0) load(id) }, { immediate: true })
+watch(currentId, id => { void load(id) })
 
 const sourceTypeLabel = computed(() => {
   const type = summary.value?.source_type
@@ -111,7 +120,7 @@ const unavailableText = computed(() => {
  */
 const actions = computed<ActionItem[]>(() => {
   const list = summary.value?.actions ?? []
-  return list
+  const items = list
     .filter((a: SourceAction) => auth.canRead(a.permission as PermissionKey))
     .map((a: SourceAction, i): ActionItem => ({
       key: a.key,
@@ -122,6 +131,32 @@ const actions = computed<ActionItem[]>(() => {
       ...(a.href ? { href: withSupplierScope(a.href) } : {}),
       ...(a.route ? { to: { name: a.route.name, params: a.route.params, query: a.route.query } } : {}),
     }))
+  const docUrl = accountingDocumentUrl.value
+  if (docUrl) {
+    items.push({ key: 'accounting_document', label: t('accounting.accounting_document.print'), icon: 'doc',
+      tier: items.length === 0 ? 'primary' : 'secondary', variant: items.length === 0 ? 'primary' : 'neutral', href: docUrl })
+  }
+  return items
+})
+
+/** Typy náhledu, ke kterým existuje účetní doklad (PDF), a právo modulu dokladu, které route vyžaduje. */
+const ACCOUNTING_DOCUMENT_SOURCES: Record<string, { source: AccountingDocumentSource; permission: PermissionKey }> = {
+  purchase_invoice: { source: 'purchase-invoices', permission: 'purchase_invoices' },
+  cash:             { source: 'cash-documents', permission: 'cash' },
+  other_item:       { source: 'other-items', permission: 'other_items' },
+}
+
+/**
+ * Účetní doklad přímo z náhledu, bez otevírání detailu. Stejné podmínky jako server
+ * (canPrintAccountingDocument + podvojné účetnictví + licence) a jako akce na detailech.
+ */
+const accountingDocumentUrl = computed<string | null>(() => {
+  const s = summary.value
+  const target = s?.available && s.source_id ? ACCOUNTING_DOCUMENT_SOURCES[s.source_type] : undefined
+  if (!s?.source_id || !target) return null
+  if (!auth.hasCommercialFeatures || !auth.canRead('accounting') || !auth.canRead(target.permission)) return null
+  if (supplierStore.currentSupplier?.accounting_mode !== 'double_entry') return null
+  return accountingApi.accountingDocumentPdfUrl(target.source, s.source_id)
 })
 
 /**
@@ -131,7 +166,7 @@ const actions = computed<ActionItem[]>(() => {
  */
 function withSupplierScope(href: string): string {
   if (!href.startsWith('/api/')) return href
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   if (!sid || !/^\d+$/.test(sid)) return href
   return `${href}${href.includes('?') ? '&' : '?'}supplier_id=${sid}`
 }
@@ -141,8 +176,15 @@ function label(key: string): string {
   return v === key ? key.split('.').pop() || key : v
 }
 
-function fmt(value: unknown, format: SourceFieldFormat): string {
+function fmt(value: unknown, format: SourceFieldFormat, key?: string): string {
   if (value === null || value === undefined || value === '') return '—'
+  if (summary.value?.source_type === 'other_item' && key === 'side') {
+    return t(`other_items.side.${String(value)}`)
+  }
+  if (summary.value?.source_type === 'other_item' && key === 'kind') {
+    const side = summary.value.fields.find(field => field.key === 'side')?.value
+    return t(`other_items.kind_by_side.${String(side)}.${String(value)}`)
+  }
   const currency = summary.value?.currency || 'CZK'
   switch (format) {
     case 'currency': return formatMoney(Number(value), currency)
@@ -187,9 +229,12 @@ function fmt(value: unknown, format: SourceFieldFormat): string {
           <div v-for="f in summary.fields" :key="f.key"
                class="flex items-baseline justify-between gap-3 border-b border-neutral-200 py-2 text-sm">
             <dt class="shrink-0 text-neutral-500">{{ label(f.label_key) }}</dt>
-            <dd class="min-w-0 truncate text-right font-medium"
-                :class="f.format === 'currency' || f.format === 'number' ? 'font-mono' : ''">
-              {{ fmt(f.value, f.format) }}
+            <dd class="min-w-0 font-medium"
+                :class="[
+                  f.key === 'note' ? 'whitespace-pre-wrap break-words text-left' : 'truncate text-right',
+                  f.format === 'currency' || f.format === 'number' ? 'font-mono' : '',
+                ]">
+              {{ fmt(f.value, f.format, f.key) }}
             </dd>
           </div>
         </dl>
@@ -200,6 +245,12 @@ function fmt(value: unknown, format: SourceFieldFormat): string {
           :block="b"
           :fallback-currency="summary.currency"
         />
+        <LinkedDocumentsPanel
+          v-if="summary.source_type === 'other_item' && summary.source_id && auth.canRead('other_items') && auth.canRead('documents')"
+          :key="summary.source_id"
+          entity-type="other_item" :entity-id="summary.source_id" readonly collapsible
+          :title="t('accounting.journal.source_drawer.source_documents')"
+        />
       </template>
 
       <!--
@@ -207,7 +258,7 @@ function fmt(value: unknown, format: SourceFieldFormat): string {
         zápočet) dává smysl ukázat, co s ním souvisí — a v draweru navíc umí
         přepnout náhled na protějšek.
       -->
-      <JournalRelatedPanel class="mt-6" :entry-id="currentId" show-preview
+      <JournalRelatedPanel v-if="relatedEntryId && auth.canRead('accounting')" class="mt-6" :entry-id="relatedEntryId" show-preview
                            @preview="id => currentId = id"
                            @focus-entry="id => emit('focus-entry', id)" />
     </template>

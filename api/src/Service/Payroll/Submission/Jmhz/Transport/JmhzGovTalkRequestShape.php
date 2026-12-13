@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz\Transport;
 
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
+
 /**
  * Vědomé, explicitní prohlášení tvaru ODESÍLANÉ GovTalk obálky.
  *
@@ -19,14 +21,27 @@ final readonly class JmhzGovTalkRequestShape
     private const TOKEN = '/^[A-Za-z][A-Za-z0-9._-]{0,63}$/D';
 
     /**
-     * GovTalk `Class` → `Message/@eType` vnořené ČSSZ obálky. Zdroj je
-     * `CSSZSubmClasses.pdf`, sloupec „Envelope 1.2 eType". Viz
-     * {@see forSubmissionClass()}, kde je i důvod, proč to nesmí být konstanta.
+     * Formulář (`Message/@eType` vnořené ČSSZ obálky) → GovTalk `Class`.
+     * Zdroj je `CSSZSubmClasses.pdf` (Přehled obálek ČSSZ, stažen 8. 10. 2026,
+     * shodný s kopií z 15. 8. 2026; `private/normy/zdroje/vrep/`), sloupce
+     * „GOVTALK CLASS" a „Envelope 1.2 eType".
+     *
+     * Klíčem je FORMULÁŘ, ne třída: NEMPRI25 i HZUPN20 sdílejí jedinou třídu
+     * `CSSZ_NEM_PRI` a liší se jen `eType`. Mapa třída → eType by jednu z nich
+     * tiše přepsala a obálka HZUPN by odešla s tělem označeným NEMPRI25.
      */
-    private const ENVELOPE_TYPES = [
-        'CSSZ_JMHZ' => 'JMHZ25',
-        'CSSZ_REGZEC' => 'REGZEC25',
-        'CSSZ_PREZEC' => 'PREZEC26',
+    private const FORM_CLASSES = [
+        'JMHZ25' => 'CSSZ_JMHZ',
+        'REGZEC25' => 'CSSZ_REGZEC',
+        // Verze 2027 (příručka testování změn 2027, kap. 3.1 a 13.2): Class
+        // beze změny, jiný eType. PREZEC27 a DZMH27 tu schválně nejsou, jejich
+        // eType doložený není (O-4) a obálka se pro ně proto nepostaví.
+        'JMHZ27' => 'CSSZ_JMHZ',
+        'REGZEC27' => 'CSSZ_REGZEC',
+        'PREZEC26' => 'CSSZ_PREZEC',
+        'NEMPRI25' => 'CSSZ_NEM_PRI',
+        'HZUPN20' => 'CSSZ_NEM_PRI',
+        'OZUSPOJ23' => 'CSSZ_OZUSPOJ',
     ];
 
     public function __construct(
@@ -107,6 +122,12 @@ final readonly class JmhzGovTalkRequestShape
      * | JMHZ25 | `CSSZ_JMHZ` | `JMHZ25` |
      * | REGZEC25 | `CSSZ_REGZEC` | `REGZEC25` |
      * | PREZEC26 | `CSSZ_PREZEC` | `PREZEC26` |
+     * | NEMPRI25 | `CSSZ_NEM_PRI` | `NEMPRI25` |
+     * | HZUPN20 | `CSSZ_NEM_PRI` | `HZUPN20` |
+     * | OZUSPOJ23 | `CSSZ_OZUSPOJ` | `OZUSPOJ23` |
+     *
+     * NEMPRI25 a HZUPN20 mají tutéž třídu, takže pro ně se tvar staví jen
+     * {@see forForm()}; tady skončí výjimkou.
      *
      * Dokud tenhle výběr nebyl, stavěla se obálka registračního podání pořád
      * přes `documented()`, takže na VREP odcházelo `Class="CSSZ_REGZEC"` s tělem
@@ -114,15 +135,36 @@ final readonly class JmhzGovTalkRequestShape
      * takové podání nemá jak zpracovat — přitom lokální XSD i katalog kontrol
      * projdou, protože ani jedno na obálku nedosáhne.
      */
-    public static function forSubmissionClass(string $submissionClass): self
-    {
-        $envelopeType = self::ENVELOPE_TYPES[$submissionClass] ?? null;
+    public static function forSubmissionClass(
+        string $submissionClass,
+        JmhzSpecVersion $version = JmhzSpecVersion::V2026,
+    ): self {
+        $envelopeType = self::envelopeTypeFor($submissionClass, $version);
         if ($envelopeType === null) {
+            // Neznámá třída, nebo třída sdílená víc formuláři (CSSZ_NEM_PRI):
+            // tam se `eType` z třídy odvodit nedá a musí přijít formulář.
             throw new JmhzTransportException(
                 'jmhz_govtalk_envelope_type_unknown',
                 'Pro tenhle druh podání není doložený `eType` ČSSZ obálky.',
             );
         }
+
+        return self::forForm($envelopeType);
+    }
+
+    /**
+     * Tvar obálky pro konkrétní formulář (`eType`). Jediná cesta pro třídy,
+     * které sdílí víc formulářů (`CSSZ_NEM_PRI` = NEMPRI25 a HZUPN20).
+     */
+    public static function forForm(string $form): self
+    {
+        if (!isset(self::FORM_CLASSES[$form])) {
+            throw new JmhzTransportException(
+                'jmhz_govtalk_envelope_type_unknown',
+                'Pro tenhle druh podání není doložený `eType` ČSSZ obálky.',
+            );
+        }
+        $envelopeType = $form;
 
         return new self(
             submitQualifier: 'request',
@@ -137,15 +179,65 @@ final readonly class JmhzGovTalkRequestShape
         );
     }
 
-    /** Doložený `eType` ČSSZ obálky pro `Class`, viz {@see forSubmissionClass()}. */
-    public static function envelopeTypeFor(string $submissionClass): ?string
+    /**
+     * Tvar obálky pro zmrazenou datovou větu: `eType` se bere z ročníku, který
+     * nese jmenný prostor kořene těla ({@see JmhzSpecVersion::fromDocumentNamespace()}).
+     * Hlavička obálky tak nemůže tvrdit jiný ročník, než jaký je uvnitř.
+     * U formulářů, jejichž jmenný prostor ročník nerozlišuje (PREZEC, NEMPRI,
+     * OZUSPOJ), platí totéž co {@see forSubmissionClass()}; verzi 2027 u nich
+     * hlídá už sestavení podle data události.
+     */
+    public static function forPayload(string $submissionClass, string $payloadXml): self
     {
-        return self::ENVELOPE_TYPES[$submissionClass] ?? null;
+        $version = null;
+        if (JmhzSpecVersion::isVersionedClass($submissionClass)) {
+            $previous = libxml_use_internal_errors(true);
+            $reader = new \XMLReader();
+            $namespace = null;
+            if ($reader->XML($payloadXml, null, LIBXML_NONET)) {
+                while ($reader->read()) {
+                    if ($reader->nodeType === \XMLReader::ELEMENT) {
+                        $namespace = $reader->namespaceURI;
+                        break;
+                    }
+                }
+                $reader->close();
+            }
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+            $version = is_string($namespace) ? JmhzSpecVersion::fromDocumentNamespace($namespace) : null;
+        }
+
+        return self::forSubmissionClass($submissionClass, $version ?? JmhzSpecVersion::V2026);
+    }
+
+    /**
+     * Doložený `eType` ČSSZ obálky pro `Class` ve verzi specifikace, viz
+     * {@see forSubmissionClass()} a {@see JmhzSpecVersion::envelopeTypeFor()}.
+     * U třídy sdílené víc formuláři vrací `null` — jednoznačná odpověď není;
+     * stejně tak u verze, pro kterou `eType` formuláře doložený není.
+     */
+    public static function envelopeTypeFor(
+        string $submissionClass,
+        JmhzSpecVersion $version = JmhzSpecVersion::V2026,
+    ): ?string {
+        if (JmhzSpecVersion::isVersionedClass($submissionClass)) {
+            return $version->envelopeTypeFor($submissionClass);
+        }
+        $forms = array_keys(self::FORM_CLASSES, $submissionClass, true);
+
+        return count($forms) === 1 ? $forms[0] : null;
+    }
+
+    /** Doložená GovTalk `Class` formuláře (`eType`), nebo `null`. */
+    public static function classForForm(string $form): ?string
+    {
+        return self::FORM_CLASSES[$form] ?? null;
     }
 
     /** Je `eType` jedna z doložených agend? Rozhoduje, jestli má smysl hlídat záměnu. */
     public static function isCatalogEnvelopeType(string $envelopeType): bool
     {
-        return in_array($envelopeType, self::ENVELOPE_TYPES, true);
+        return isset(self::FORM_CLASSES[$envelopeType]);
     }
 }

@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\PayrollSubmissionManualAcceptanceRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets2026;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzCancellationXmlSerializer;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzComponentCancellationXmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzCorrectiveSubmissionService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPackageSplitter;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormLedgerResolver;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormStateResolver;
@@ -19,6 +22,9 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationService;
 use MyInvoice\Service\Payroll\Submission\PayrollReceiptVerifierInterface;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptancePolicy;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptanceReader;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptanceService;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionStateMachine;
 use MyInvoice\Service\Payroll\Submission\PayrollVerifiedReceipt;
@@ -50,7 +56,10 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
     private const SUBMISSION_GUID = 'AAAABBBB-1111-7222-8333-CCCCDDDDEEEE';
     private const FORM_GUID = 'AAAABBBB-1111-7222-8333-CCCCDDDDEEEF';
     private const SECOND_FORM_GUID = 'AAAABBBB-1111-7222-8333-CCCCDDDDEEF0';
+    private const THIRD_FORM_GUID = 'AAAABBBB-1111-7222-8333-CCCCDDDDEEF1';
     private const VARIABLE_SYMBOL = '9990000001';
+
+    private bool $thirdForm = false;
 
     private Connection $db;
     private PayrollSubmissionRepository $repository;
@@ -66,7 +75,7 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $encryption = $container->get(SecretEncryption::class);
         self::assertInstanceOf(Connection::class, $connection);
@@ -216,6 +225,62 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
         self::assertSame(self::SUBMISSION_GUID, $this->headerValue($xml, 'idPodani'));
         self::assertStringContainsString(self::FORM_GUID, $xml);
         self::assertStringContainsString('<typFormulare>S</typFormulare>', $xml);
+    }
+
+    /**
+     * Pravidla podání JMHZ 1.4.5, kap. 3: storno víc součástí, než pojme
+     * balík, se zmrazí jako dílčí balíky jednoho podání — součást a artefakt
+     * na balík s příponou `:package:N`, podle které je odeslání najde. Limit je
+     * tu snížený na 1, aby šly dva balíky postavit ze dvou storen.
+     */
+    public function testComponentCancellationAboveThePackageLimitIsFrozenAsPackages(): void
+    {
+        $this->thirdForm = true;
+        $original = $this->acceptedRegularSubmission();
+        $corrections = new JmhzCorrectiveSubmissionService(
+            $this->repository,
+            $this->submissions,
+            $this->obligations,
+            new JmhzFrozenPayloadReader($this->repository, $this->submissions),
+            $this->clock,
+            new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzCancellationXmlSerializer(),
+            new JmhzComponentCancellationXmlSerializer(new JmhzPackageSplitter(1)),
+        );
+
+        $amendment = $corrections->cancelComponents(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['id'],
+            [self::FORM_GUID, self::SECOND_FORM_GUID],
+        );
+
+        $packages = $this->repository->listPackageOutboundXmlArtifacts(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $amendment['submission_id'],
+        );
+        self::assertSame([1, 2], array_column($packages, 'ordinal'));
+        self::assertSame($packages[0]['artifact_id'], $amendment['artifact_id']);
+        foreach ($packages as $package) {
+            $xml = $this->submissions->artifactBytes($this->supplierId, $package['artifact_id']);
+            self::assertSame('O', $this->headerValue($xml, 'typPodani'));
+            self::assertSame(self::SUBMISSION_GUID, $this->headerValue($xml, 'idPodani'));
+            self::assertSame((string) $package['ordinal'], $this->headerValue($xml, 'balikPoradi'));
+            self::assertSame('2', $this->headerValue($xml, 'balikyPocet'));
+            self::assertSame('1', $this->headerValue($xml, 'formularePocetVBaliku'));
+            self::assertSame('2', $this->headerValue($xml, 'formularePocetCelkem'));
+        }
+
+        $this->clock->modify('+1 second');
+        $again = $corrections->cancelComponents(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['id'],
+            [self::SECOND_FORM_GUID, self::FORM_GUID],
+        );
+        self::assertFalse($again['created']);
+        self::assertSame($amendment['artifact_id'], $again['artifact_id']);
     }
 
     public function testComponentCancellationAfterTheDeadlineIsRefused(): void
@@ -710,6 +775,80 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
         );
     }
 
+    /**
+     * Ruční potvrzení „ČSSZ přijala beze změny" zastoupí chybějící podepsaný
+     * verdikt: bez toho by k ručně přijatému hlášení nešlo sestavit opravu ani
+     * storno a ruční přijetí by nemělo stejné následky jako ověřené. Varianta
+     * „ČSSZ podání upravila" zastoupit nesmí — data u ČSSZ už neodpovídají
+     * zmrazenému XML.
+     */
+    public function testManualUnchangedAcceptanceStandsInForMissingSignedVerdict(): void
+    {
+        $submitted = $this->regularSubmissionInStatus('submitted');
+        $this->acceptManually($submitted, 'unchanged');
+
+        $set = $this->manualAwareResolver()->resolve(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $submitted['id'],
+            ['987654321', '987654322'],
+        );
+        self::assertSame('accepted', $set->forEmployment('987654321')->state);
+        self::assertSame(self::FORM_GUID, $set->forEmployment('987654321')->formGuid);
+        self::assertSame('accepted', $set->forEmployment('987654322')->state);
+    }
+
+    public function testManualAcceptanceChangedByAuthorityDoesNotStandInForSignedVerdict(): void
+    {
+        $submitted = $this->regularSubmissionInStatus('submitted');
+        $this->acceptManually($submitted, 'changed_by_authority');
+
+        $this->expectException(JmhzXmlException::class);
+        $this->expectExceptionMessage('podepsaným protokolem');
+        $this->manualAwareResolver()->resolve(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $submitted['id'],
+            ['987654321'],
+        );
+    }
+
+    /** @param array{id:int,row_version:int} $submission */
+    private function acceptManually(array $submission, string $variant): void
+    {
+        $userId = (int) $this->db->pdo()->query('SELECT MIN(id) FROM users')->fetchColumn();
+        $acceptances = new PayrollSubmissionManualAcceptanceRepository($this->db);
+        (new PayrollSubmissionManualAcceptanceService(
+            $acceptances,
+            $this->repository,
+            $this->submissions,
+            new PayrollSubmissionManualAcceptancePolicy(),
+            new PayrollSubmissionManualAcceptanceReader($acceptances),
+            $this->clock,
+        ))->accept(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $submission['id'],
+            $submission['row_version'],
+            $variant,
+            'Stav podání ověřen v aplikaci ČSSZ.',
+            null,
+            null,
+            'manual-effective-' . $variant,
+            $userId,
+        );
+    }
+
+    private function manualAwareResolver(): JmhzEffectiveFormLedgerResolver
+    {
+        return new JmhzEffectiveFormLedgerResolver(
+            $this->repository,
+            new JmhzFrozenPayloadReader($this->repository, $this->submissions),
+            new JmhzEffectiveFormStateResolver(),
+            new PayrollSubmissionManualAcceptanceRepository($this->db),
+        );
+    }
+
     private function foreignFormVerifier(): PayrollReceiptVerifierInterface
     {
         return new class implements PayrollReceiptVerifierInterface {
@@ -1012,7 +1151,18 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
             . '<form:ikMpsv>1234567891</form:ikMpsv>'
             . '<form:idPpv>987654322</form:idPpv>'
             . '</form:identifikace></form:bezPriznaku>'
-            . '</formularOsoby></formulareOsob></jmhz>';
+            . '</formularOsoby>'
+            . ($this->thirdForm
+                ? '<formularOsoby><hlavicka>'
+                    . '<idFormulare>' . self::THIRD_FORM_GUID . '</idFormulare>'
+                    . '<typFormulare>R</typFormulare>'
+                    . '</hlavicka><form:bezPriznaku><form:identifikace>'
+                    . '<form:ikMpsv>1234567892</form:ikMpsv>'
+                    . '<form:idPpv>987654323</form:idPpv>'
+                    . '</form:identifikace></form:bezPriznaku>'
+                    . '</formularOsoby>'
+                : '')
+            . '</formulareOsob></jmhz>';
     }
 
     private function headerValue(string $xml, string $element): string

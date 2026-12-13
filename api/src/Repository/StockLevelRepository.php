@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
+use MyInvoice\Service\Stock\StockLedgerReader;
 use PDO;
 
 /**
@@ -19,28 +21,71 @@ final class StockLevelRepository
 
     /**
      * Stavy zásob s kartou a skladem (list Stav skladu).
-     * Filtry: warehouse_id, item_type, below_min (bool), active (bool), q, item_ids (list<int>).
+     * Filtry: warehouse_id, item_type, below_min (bool), active (bool), q, item_ids (list<int>),
+     * category_id (kategorie včetně podkategorií).
+     *
+     * Volitelné údaje karty pro sestavu Stav zásob (bez nich je řádek beze změny):
+     * `sale_price` a `note` přidají prodejní cenu bez DPH a poznámku karty,
+     * `$attribute` (id + data_type) přidá `attribute_value` = hodnoty parametru karty
+     * spojené čárkou v pořadí karty. Hodnoty se předpočítají jedním seskupeným
+     * dotazem pro celý parametr a připojí JOINem, ne dotazem na každý řádek.
      *
      * @param array<string,mixed> $filters
+     * @param list<string> $extraColumns podmnožina ['sale_price', 'note']
+     * @param array{id:int,data_type:string}|null $attribute
      * @return list<array<string,mixed>>
      */
-    public function levels(int $supplierId, array $filters): array
+    public function levels(int $supplierId, array $filters, array $extraColumns = [], ?array $attribute = null): array
     {
         [$where, $params] = $this->buildLevelsWhereClause($supplierId, $filters);
+
+        $select = '';
+        $join = '';
+        $joinParams = [];
+        if (in_array('sale_price', $extraColumns, true)) {
+            $select .= ', si.sale_price_without_vat AS sale_price';
+        }
+        if (in_array('note', $extraColumns, true)) {
+            $select .= ', si.note';
+        }
+        if ($attribute !== null) {
+            $select .= ', av.attribute_value';
+            $join = ' LEFT JOIN (
+                    SELECT siav.stock_item_id, ' . StockAttributeDisplayValue::AGGREGATE_SQL . ' AS attribute_value
+                      FROM stock_item_attribute_values siav' . StockAttributeDisplayValue::JOINS_SQL . '
+                     WHERE siav.supplier_id = ? AND siav.attribute_id = ?
+                     GROUP BY siav.stock_item_id
+               ) av ON av.stock_item_id = sl.stock_item_id';
+            $joinParams = [$supplierId, (int) $attribute['id']];
+        }
 
         $stmt = $this->db->pdo()->prepare(
             'SELECT sl.warehouse_id, sl.stock_item_id, sl.qty, sl.value_total, sl.avg_unit_cost,
                     si.sku, si.name, si.unit, si.item_type, si.min_qty, si.is_active,
-                    w.code AS warehouse_code, w.name AS warehouse_name
+                    w.code AS warehouse_code, w.name AS warehouse_name' . $select . '
                FROM stock_levels sl
                JOIN stock_items si ON si.id = sl.stock_item_id AND si.supplier_id = sl.supplier_id
-               JOIN warehouses w ON w.id = sl.warehouse_id AND w.supplier_id = sl.supplier_id
+               JOIN warehouses w ON w.id = sl.warehouse_id AND w.supplier_id = sl.supplier_id' . $join . '
               WHERE ' . implode(' AND ', $where) . '
               ORDER BY w.code ASC, si.sku ASC'
         );
-        $stmt->execute($params);
+        $stmt->execute([...$joinParams, ...$params]);
 
-        return array_map([self::class, 'castLevel'], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        $rows = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            $row = self::castLevel($r);
+            if (in_array('sale_price', $extraColumns, true)) {
+                $row['sale_price'] = $r['sale_price'] !== null ? (string) UnitPricePrecision::toDecimalString($r['sale_price']) : null;
+            }
+            if (in_array('note', $extraColumns, true)) {
+                $row['note'] = $r['note'] !== null && $r['note'] !== '' ? (string) $r['note'] : null;
+            }
+            if ($attribute !== null) {
+                $row['attribute_value'] = $r['attribute_value'] !== null && $r['attribute_value'] !== '' ? (string) $r['attribute_value'] : null;
+            }
+            $rows[] = $row;
+        }
+        return $rows;
     }
 
     /**
@@ -113,6 +158,10 @@ final class StockLevelRepository
             $where[]  = '(si.sku LIKE ? OR si.name LIKE ?)';
             $params[] = $q . '%';
             $params[] = '%' . $q . '%';
+        }
+        if (!empty($filters['category_id'])) {
+            $where[]  = StockItemRepository::categorySubtreeSql('si');
+            $params[] = (int) $filters['category_id'];
         }
         if (!empty($filters['item_ids'])) {
             $ids = array_values(array_unique(array_map('intval', (array) $filters['item_ids'])));
@@ -249,53 +298,10 @@ final class StockLevelRepository
     {
         $limit  = max(1, min(500, (int) ($opts['limit'] ?? 100)));
         $offset = max(0, (int) ($opts['offset'] ?? 0));
-        $warehouseId = isset($opts['warehouse_id']) && (int) $opts['warehouse_id'] > 0
-            ? (int) $opts['warehouse_id'] : null;
-
-        $legSelect = static function (bool $receiptLeg): string {
-            // Výdejová noha: receipt/issue/transfer-out na d.warehouse_id;
-            // příjmová noha převodky: d.warehouse_to_id.
-            $warehouseExpr = $receiptLeg ? 'd.warehouse_to_id' : 'd.warehouse_id';
-            $signedQty = $receiptLeg
-                ? 'l.qty'
-                : "CASE WHEN d.doc_type = 'receipt' THEN l.qty ELSE -l.qty END";
-            $typeCond = $receiptLeg
-                ? "d.doc_type = 'transfer'"
-                : "d.doc_type IN ('receipt','issue','transfer')";
-            return "SELECT l.id AS line_id, l.document_id, d.doc_number, d.doc_type, d.origin,
-                           d.status, l.doc_date, l.line_no, {$warehouseExpr} AS warehouse_id,
-                           w.code AS warehouse_code, {$signedQty} AS qty_signed,
-                           l.qty, l.unit_cost, l.value_total, l.note
-                      FROM stock_document_lines l
-                      JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
-                      JOIN warehouses w ON w.id = {$warehouseExpr} AND w.supplier_id = l.supplier_id
-                     WHERE l.supplier_id = ? AND l.stock_item_id = ?
-                       AND d.status IN ('posted','reversed')
-                       AND {$typeCond}";
-        };
 
         $params = [];
-        $buildLegParams = function (bool $receiptLeg) use ($supplierId, $stockItemId, $warehouseId, $opts, &$params, $legSelect): string {
-            $sql = $legSelect($receiptLeg);
-            $params[] = $supplierId;
-            $params[] = $stockItemId;
-            if ($warehouseId !== null) {
-                $sql     .= $receiptLeg ? ' AND d.warehouse_to_id = ?' : ' AND d.warehouse_id = ?';
-                $params[] = $warehouseId;
-            }
-            if (!empty($opts['from'])) {
-                $sql     .= ' AND l.doc_date >= ?';
-                $params[] = (string) $opts['from'];
-            }
-            if (!empty($opts['to'])) {
-                $sql     .= ' AND l.doc_date <= ?';
-                $params[] = (string) $opts['to'];
-            }
-            return $sql;
-        };
-
-        $sql = '(' . $buildLegParams(false) . ') UNION ALL (' . $buildLegParams(true) . ')'
-             . ' ORDER BY doc_date ASC, document_id ASC, line_no ASC, line_id ASC'
+        $sql = $this->ledgerSql($supplierId, $stockItemId, $opts, true, $params)
+             . ' ORDER BY doc_date ASC, document_id ASC, line_no ASC, line_id ASC, leg ASC'
              . ' LIMIT ? OFFSET ?';
 
         $stmt = $this->db->pdo()->prepare($sql);
@@ -323,6 +329,160 @@ final class StockLevelRepository
             'unit_cost'      => (string) $r['unit_cost'],
             'value_total'    => (string) $r['value_total'],
             'note'           => $r['note'] !== null ? (string) $r['note'] : null,
+            'imported'       => (bool) $r['imported'],
+            'invoice_id'     => $r['invoice_id'] !== null ? (int) $r['invoice_id'] : null,
+            'invoice_number' => $r['invoice_number'] !== null ? (string) $r['invoice_number'] : null,
+            'invoice_type'   => $r['invoice_type'] !== null ? (string) $r['invoice_type'] : null,
+            'purchase_invoice_id'     => $r['purchase_invoice_id'] !== null ? (int) $r['purchase_invoice_id'] : null,
+            'purchase_invoice_number' => $r['purchase_invoice_number'] !== null ? (string) $r['purchase_invoice_number'] : null,
+            'partner'        => self::ledgerPartner($r),
+            'sale_unit_price' => $r['sale_unit_price'] !== null ? (string) $r['sale_unit_price'] : null,
+            'sale_unit'       => $r['sale_unit'] !== null ? (string) $r['sale_unit'] : null,
+            'sale_currency'   => $r['sale_currency'] !== null ? (string) $r['sale_currency'] : null,
         ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Součet pohybů PŘED stránkou (prvních `$offset` řádků ve stejném pořadí a se
+     * stejnými filtry) = počáteční bilance stránky. Bez stropu 500 řádků a bez
+     * připojování dokladů, protože potřebuje jen množství.
+     *
+     * @param array{warehouse_id?:int|null, from?:string|null, to?:string|null} $opts
+     */
+    public function ledgerQtyBefore(int $supplierId, int $stockItemId, array $opts, int $offset): string
+    {
+        if ($offset <= 0) {
+            return '0.000';
+        }
+        $params = [];
+        $sql = 'SELECT COALESCE(SUM(qty_signed), 0) FROM ('
+             . $this->ledgerSql($supplierId, $stockItemId, $opts, false, $params)
+             . ' ORDER BY doc_date ASC, document_id ASC, line_no ASC, line_id ASC, leg ASC LIMIT ?) first_rows';
+        $stmt = $this->db->pdo()->prepare($sql);
+        $idx = 1;
+        foreach ($params as $v) {
+            $stmt->bindValue($idx++, $v);
+        }
+        $stmt->bindValue($idx, $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        return bcadd((string) $stmt->fetchColumn(), '0', 3);
+    }
+
+    /**
+     * Jednotková prodejní cena řádku faktury bez DPH. U faktury s cenami s DPH
+     * (`prices_include_vat`) drží `unit_price_without_vat` cenu S DPH (InvoiceMath),
+     * netto cena se proto odvodí ze základu řádku.
+     */
+    public static function netUnitPriceSql(string $invoiceAlias, string $itemAlias): string
+    {
+        return "CASE WHEN {$invoiceAlias}.prices_include_vat = 1 AND {$itemAlias}.quantity <> 0"
+            . " THEN ROUND({$itemAlias}.total_without_vat / {$itemAlias}.quantity, 6)"
+            . " ELSE {$itemAlias}.unit_price_without_vat END";
+    }
+
+    /**
+     * Jméno protistrany ze snapshotu dokladu (JSON sloupec): firma, jinak jméno
+     * a příjmení, jinak `name` (starší a převzaté snapshoty). Stav k datu dokladu,
+     * ne dnešní název v adresáři.
+     */
+    public static function snapshotNameSql(string $jsonColumn): string
+    {
+        return "COALESCE(NULLIF(JSON_VALUE({$jsonColumn}, '$.company_name'), ''),"
+            . " NULLIF(TRIM(CONCAT_WS(' ', JSON_VALUE({$jsonColumn}, '$.first_name'), JSON_VALUE({$jsonColumn}, '$.last_name'))), ''),"
+            . " NULLIF(JSON_VALUE({$jsonColumn}, '$.name'), ''))";
+    }
+
+    /**
+     * Obě nohy skladové knihy (výdejová a příjmová noha převodky) jako UNION ALL
+     * bez ORDER/LIMIT. `$withDocuments` připojí fakturu, řádek faktury a přijatou
+     * fakturu, které pohyb vyvolaly (číslo, protistrana, prodejní cena).
+     *
+     * @param array{warehouse_id?:int|null, from?:string|null, to?:string|null} $opts
+     * @param list<mixed> $params plní se v pořadí placeholderů
+     */
+    private function ledgerSql(int $supplierId, int $stockItemId, array $opts, bool $withDocuments, array &$params): string
+    {
+        $warehouseId = isset($opts['warehouse_id']) && (int) $opts['warehouse_id'] > 0
+            ? (int) $opts['warehouse_id'] : null;
+        $clientName = self::snapshotNameSql('inv.client_snapshot');
+        $vendorName = self::snapshotNameSql('pinv.vendor_snapshot');
+
+        $leg = function (bool $receiptLeg) use ($supplierId, $stockItemId, $warehouseId, $opts, $withDocuments, $clientName, $vendorName, &$params): string {
+            // Výdejová noha: receipt/issue/transfer-out na d.warehouse_id;
+            // příjmová noha převodky: d.warehouse_to_id.
+            $warehouseExpr = $receiptLeg ? 'd.warehouse_to_id' : 'd.warehouse_id';
+            $signedQty = $receiptLeg
+                ? 'l.qty'
+                : "CASE WHEN d.doc_type = 'receipt' THEN l.qty ELSE -l.qty END";
+            $typeCond = $receiptLeg
+                ? "d.doc_type = 'transfer'"
+                : "d.doc_type IN ('receipt','issue','transfer')";
+            $warehouseMovement = StockLedgerReader::WAREHOUSE_MOVEMENT_SQL;
+            $documentCols = $withDocuments
+                ? ", inv.id AS invoice_id, inv.varsymbol AS invoice_number, inv.invoice_type, inv.client_id,
+                   {$clientName} AS client_name,
+                   " . self::netUnitPriceSql('inv', 'ii') . " AS sale_unit_price, ii.unit AS sale_unit, cur.code AS sale_currency,
+                   pinv.id AS purchase_invoice_id,
+                   COALESCE(NULLIF(pinv.vendor_invoice_number, ''), pinv.varsymbol) AS purchase_invoice_number,
+                   pinv.vendor_id, {$vendorName} AS vendor_name, d.partner_name"
+                : '';
+            $documentJoins = $withDocuments
+                ? ' LEFT JOIN invoices inv ON inv.id = d.invoice_id AND inv.supplier_id = d.supplier_id
+                    LEFT JOIN invoice_items ii ON ii.id = l.invoice_item_id AND ii.invoice_id = inv.id
+                    LEFT JOIN currencies cur ON cur.id = inv.currency_id
+                    LEFT JOIN purchase_invoices pinv ON pinv.id = d.purchase_invoice_id AND pinv.supplier_id = d.supplier_id'
+                : '';
+            $sql = "SELECT l.id AS line_id, l.document_id, d.doc_number, d.doc_type, d.origin,
+                           d.status, l.doc_date, l.line_no, {$warehouseExpr} AS warehouse_id,
+                           w.code AS warehouse_code, {$signedQty} AS qty_signed,
+                           l.qty, l.unit_cost, l.value_total, l.note, d.history_import_job_id IS NOT NULL AS imported,
+                           " . ($receiptLeg ? 1 : 0) . " AS leg{$documentCols}
+                      FROM stock_document_lines l
+                      JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
+                      JOIN warehouses w ON w.id = {$warehouseExpr} AND w.supplier_id = l.supplier_id{$documentJoins}
+                     WHERE l.supplier_id = ? AND l.stock_item_id = ?
+                       AND d.status IN ('posted','reversed')
+                       AND {$typeCond} AND {$warehouseMovement}";
+            $params[] = $supplierId;
+            $params[] = $stockItemId;
+            if ($warehouseId !== null) {
+                $sql     .= $receiptLeg ? ' AND d.warehouse_to_id = ?' : ' AND d.warehouse_id = ?';
+                $params[] = $warehouseId;
+            }
+            if (!empty($opts['from'])) {
+                $sql     .= ' AND l.doc_date >= ?';
+                $params[] = (string) $opts['from'];
+            }
+            if (!empty($opts['to'])) {
+                $sql     .= ' AND l.doc_date <= ?';
+                $params[] = (string) $opts['to'];
+            }
+            return $sql;
+        };
+
+        return '(' . $leg(false) . ') UNION ALL (' . $leg(true) . ')';
+    }
+
+    /**
+     * Protistrana pohybu: odběratel u výdeje k FV a vratky k dobropisu, dodavatel
+     * u příjmu z PF, jinak volný text ručního dokladu (bez odkazu do adresáře).
+     *
+     * @param array<string,mixed> $r
+     * @return array{kind:string,id:?int,name:string}|null
+     */
+    private static function ledgerPartner(array $r): ?array
+    {
+        if ($r['invoice_id'] !== null) {
+            $name = (string) ($r['client_name'] ?? '');
+            return $name === '' && $r['client_id'] === null ? null
+                : ['kind' => 'client', 'id' => $r['client_id'] !== null ? (int) $r['client_id'] : null, 'name' => $name];
+        }
+        if ($r['purchase_invoice_id'] !== null) {
+            $name = (string) ($r['vendor_name'] ?? '');
+            return $name === '' && $r['vendor_id'] === null ? null
+                : ['kind' => 'vendor', 'id' => $r['vendor_id'] !== null ? (int) $r['vendor_id'] : null, 'name' => $name];
+        }
+        $name = trim((string) ($r['partner_name'] ?? ''));
+        return $name === '' ? null : ['kind' => 'text', 'id' => null, 'name' => $name];
     }
 }

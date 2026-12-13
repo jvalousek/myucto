@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Accounting\Cash;
 
+use MyInvoice\Action\Invoice\DeletePaymentAction;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\Cash\CashDocumentService;
 use MyInvoice\Service\Accounting\Cash\CashException;
 use MyInvoice\Service\Accounting\Closing\ClosingException;
@@ -17,10 +22,15 @@ use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Invoice\InvoicePaymentService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
+use MyInvoice\Tests\Support\AnalyticAccountFixture;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Slim\Psr7\Factory\ServerRequestFactory;
+use Slim\Psr7\Response as Psr7Response;
 
 /**
  * Integrační testy CashDocumentService (mini-epic POKLADNA #14, §7.2). Podvojnost
@@ -31,6 +41,8 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class CashDocumentServiceTest extends TestCase
 {
+    use AnalyticAccountFixture;
+
     use IsolatedSupplierTrait;
 
     private const YEAR = 2099;
@@ -43,6 +55,8 @@ final class CashDocumentServiceTest extends TestCase
     private DocumentLockService $documentLocks;
     private PostingService $posting;
     private DocumentSeriesService $documentSeries;
+    private InvoicePaymentService $invoicePayments;
+    private DeletePaymentAction $deletePaymentAction;
 
     private int $supplierId = 0;
     private int $currencyId = 0;
@@ -59,7 +73,7 @@ final class CashDocumentServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db        = $container->get(Connection::class);
             $this->service   = $container->get(CashDocumentService::class);
             $this->registers = $container->get(CashRegisterService::class);
@@ -68,6 +82,8 @@ final class CashDocumentServiceTest extends TestCase
             $this->documentLocks = $container->get(DocumentLockService::class);
             $this->posting   = $container->get(PostingService::class);
             $this->documentSeries = $container->get(DocumentSeriesService::class);
+            $this->invoicePayments = $container->get(InvoicePaymentService::class);
+            $this->deletePaymentAction = $container->get(DeletePaymentAction::class);
             $seeder          = $container->get(ChartOfAccountsSeeder::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI nedostupné: ' . $e->getMessage());
@@ -127,6 +143,123 @@ final class CashDocumentServiceTest extends TestCase
         self::assertEqualsWithDelta(1210.00, $byAcc['211']['credit'], 0.001);
     }
 
+    public function testPurchasePostsExplicitExpenseAnalyticWithoutChangingVat(): void
+    {
+        $reg = $this->makeRegister();
+        $this->makeExpenseAccount('518.200');
+        $purchase = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'purchase', 'doc_type' => 'out', 'total_amount' => 1210.00, 'vat_mode' => 'vat',
+            'counter_account_code' => '518.200',
+            'vat_lines' => [['vat_rate' => 21, 'base_amount' => 1000.00, 'vat_amount' => 210.00]],
+        ], $reg), $this->userId);
+
+        self::assertSame([
+            '518.200' => ['debit' => 1000.0, 'credit' => 0.0],
+            '343.100' => ['debit' => 210.0, 'credit' => 0.0],
+            '211' => ['debit' => 0.0, 'credit' => 1210.0],
+        ], $this->linesByAccountCode($purchase['journal_entry_id']));
+    }
+
+    public function testPurchaseWithoutExpenseOverrideKeepsDefaultAndAllowsExplicitSynthetic(): void
+    {
+        $reg = $this->makeRegister();
+        foreach ([[], ['counter_account_code' => null], ['counter_account_code' => '501']] as $override) {
+            $purchase = $this->service->create($this->supplierId, $this->doc(array_merge([
+                'purpose' => 'purchase', 'doc_type' => 'out', 'total_amount' => 100.00,
+            ], $override), $reg), $this->userId);
+            self::assertSame([
+                '501' => ['debit' => 100.0, 'credit' => 0.0],
+                '211' => ['debit' => 0.0, 'credit' => 100.0],
+            ], $this->linesByAccountCode($purchase['journal_entry_id']));
+        }
+    }
+
+    public function testPurchaseWithoutExpenseOverrideKeepsConfiguredPurchaseRule(): void
+    {
+        $reg = $this->makeRegister();
+        $this->makeExpenseAccount('518.100');
+        (new PostingRuleRepository($this->db))->upsertOverride($this->supplierId, 'cash.purchase', '518.100', '211', 'Výchozí nákup');
+        foreach ([[], ['counter_account_code' => null]] as $override) {
+            $purchase = $this->service->create($this->supplierId, $this->doc(array_merge([
+                'purpose' => 'purchase', 'doc_type' => 'out', 'total_amount' => 100.00,
+            ], $override), $reg), $this->userId);
+            self::assertSame([
+                '518.100' => ['debit' => 100.0, 'credit' => 0.0],
+                '211' => ['debit' => 0.0, 'credit' => 100.0],
+            ], $this->linesByAccountCode($purchase['journal_entry_id']));
+        }
+    }
+
+    public function testPurchaseRejectsForeignInactiveAndNonExpenseAccounts(): void
+    {
+        $reg = $this->makeRegister();
+        $foreignSupplier = $this->createIsolatedSupplier($this->db->pdo(), $this->supplierId);
+        $this->makeExpenseAccount('518.987', true, $foreignSupplier);
+        $this->makeExpenseAccount('518.299', false);
+        $this->makeExpenseAccount('518.298', true, null, 'asset');
+
+        foreach (['518.987', '518.299', '518.298', '321', '602'] as $code) {
+            try {
+                $this->service->create($this->supplierId, $this->doc([
+                    'purpose' => 'purchase', 'doc_type' => 'out', 'total_amount' => 100.00,
+                    'counter_account_code' => $code,
+                ], $reg), $this->userId);
+                self::fail('Neplatný nákladový účet ' . $code . ' musí selhat.');
+            } catch (CashException $e) {
+                self::assertSame('counter_account_invalid', $e->errorCode);
+            }
+            self::assertSame(0, $this->countDocuments($reg));
+        }
+    }
+
+    public function testPurchaseDraftRetainsExpenseOverrideWhenOmittedAndClearsExplicitNull(): void
+    {
+        $reg = $this->makeRegister();
+        $this->makeExpenseAccount('518.200');
+        foreach ([[], ['counter_account_code' => null]] as $update) {
+            $draft = $this->service->create($this->supplierId, $this->doc([
+                'purpose' => 'purchase', 'doc_type' => 'out', 'total_amount' => 100.00,
+                'counter_account_code' => '518.200', 'post' => false,
+            ], $reg), $this->userId);
+            $this->service->updateDraft($this->supplierId, $draft['id'], $update + ['description' => 'Upravený nákup']);
+            $posted = $this->service->post($this->supplierId, $draft['id'], $this->userId);
+            $expense = $update === [] ? '518.200' : '501';
+            self::assertSame([
+                $expense => ['debit' => 100.0, 'credit' => 0.0],
+                '211' => ['debit' => 0.0, 'credit' => 100.0],
+            ], $this->linesByAccountCode($posted['journal_entry_id']));
+        }
+    }
+
+    public function testPdfPostingSerializesRedStornoAmountsWithTheirAccountingSign(): void
+    {
+        $reg = $this->makeRegister();
+        $cash = $this->service->create($this->supplierId, $this->sale($reg, 100.00), $this->userId);
+        $entryId = (int) $cash['journal_entry_id'];
+
+        $rewritten = $this->posting->postDocument($this->supplierId, 'cash', (int) $cash['id'], [
+            ['account_code' => '211', 'side' => 'debit', 'amount' => 100.00, 'is_red_storno' => true],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100.00, 'is_red_storno' => true],
+        ], [
+            'entry_date' => self::YEAR . '-06-15',
+            'description' => 'Červené storno pokladního zápisu',
+            'posted' => true,
+            'posted_by' => $this->userId,
+            'user_id' => $this->userId,
+        ]);
+        self::assertSame($entryId, $rewritten);
+
+        $posting = $this->service->pdfData($this->supplierId, (int) $cash['id'])['posting'];
+        self::assertSame([
+            ['side' => 'debit', 'amount' => -100.0, 'account_code' => '211'],
+            ['side' => 'credit', 'amount' => -100.0, 'account_code' => '602'],
+        ], array_map(static fn (array $line): array => [
+            'side' => $line['side'],
+            'amount' => $line['amount'],
+            'account_code' => $line['account_code'],
+        ], $posting));
+    }
+
     public function testExactVatEqualityInsteadOfRounding(): void
     {
         $reg = $this->makeRegister();
@@ -159,6 +292,35 @@ final class CashDocumentServiceTest extends TestCase
         $byAcc = $this->linesByAccountCode($res['journal_entry_id']);
         self::assertEqualsWithDelta(330.00, $byAcc['343.200']['credit'], 0.001);
         self::assertEqualsWithDelta(2000.00, $byAcc['602']['credit'], 0.001);
+    }
+
+    public function testMultiRateSaleAndPurchaseUseConfiguredVatAccounts(): void
+    {
+        $accounts = new ChartOfAccountsRepository($this->db);
+        $rules = new PostingRuleRepository($this->db);
+        $parent = $accounts->findByCode($this->supplierId, '343')['id'];
+        $register = $this->makeRegister();
+        foreach (['sale' => ['in', 'output', 'credit', '343.310', '343.320'],
+            'purchase' => ['out', 'input', 'debit', '343.110', '343.120']] as $purpose => [$type, $direction, $side, $standard, $reduced]) {
+            foreach ([21 => $standard, 12 => $reduced] as $rate => $account) {
+                $accounts->insert($this->supplierId, [
+                    'account_code' => $account, 'name' => 'Vzorová analytika DPH', 'account_type' => 'liability',
+                    'normal_side' => null, 'parent_id' => $parent,
+                ]);
+                $rules->upsertOverride($this->supplierId, 'invoice.vat.' . $direction . '.' . $rate,
+                    $side === 'debit' ? $account : null, $side === 'credit' ? $account : null, 'Vzorová DPH');
+            }
+            $res = $this->service->create($this->supplierId, $this->doc([
+                'purpose' => $purpose, 'doc_type' => $type, 'total_amount' => 2330.0, 'vat_mode' => 'vat',
+                'vat_lines' => [
+                    ['vat_rate' => 21, 'base_amount' => 1000.0, 'vat_amount' => 210.0],
+                    ['vat_rate' => 12, 'base_amount' => 1000.0, 'vat_amount' => 120.0],
+                ],
+            ], $register), $this->userId);
+            $byAccount = $this->linesByAccountCode($res['journal_entry_id']);
+            self::assertSame(210.0, $byAccount[$standard][$side]);
+            self::assertSame(120.0, $byAccount[$reduced][$side]);
+        }
     }
 
     public function testVatRateValidation(): void
@@ -326,6 +488,37 @@ final class CashDocumentServiceTest extends TestCase
         self::assertSame('paid', $inv['status']);
     }
 
+    #[TestWith(['in', '311.300'])]
+    #[TestWith(['out', '311.300'])]
+    #[TestWith(['in', null])]
+    public function testCzkInvoicePaymentUsesPredpisAccountOrRule(string $direction, ?string $predpisAccount): void
+    {
+        $this->seedAnalyticAccounts($this->db->pdo(), $this->supplierId, '311.300', '311.301');
+        $register = $this->makeRegister();
+        $client = $this->client('Odběratel saldokonto hotově', true, false);
+        $refund = $direction === 'out';
+        if ($refund) {
+            $this->db->pdo()->prepare('UPDATE supplier SET allow_refund_invoices = 1 WHERE id = ?')->execute([$this->supplierId]);
+        }
+        $invoice = $this->saleInvoice('FV-SALDO-CASH', $client, $refund ? -1000.00 : 1000.00, $this->currencyId);
+        if ($predpisAccount !== null) {
+            $this->posting->postDocument($this->supplierId, 'invoice', $invoice, [
+                ['account_code' => $predpisAccount, 'side' => $refund ? 'credit' : 'debit', 'amount' => 1000.00],
+                ['account_code' => '602', 'side' => $refund ? 'debit' : 'credit', 'amount' => 1000.00],
+            ], ['entry_date' => self::YEAR . '-06-10']);
+        }
+
+        $cash = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => $direction, 'total_amount' => 1000.00, 'invoice_id' => $invoice,
+        ], $register), $this->userId);
+        $lines = $this->linesByAccountCode($cash['journal_entry_id']);
+        self::assertSame(1000.00, $lines[$predpisAccount ?? '311'][$refund ? 'debit' : 'credit'] ?? null);
+        self::assertSame(1000.00, $lines['211'][$refund ? 'credit' : 'debit'] ?? null);
+        if ($predpisAccount !== null) {
+            self::assertArrayNotHasKey('311', $lines);
+        }
+    }
+
     /**
      * Pokladní cesta musí zakládat TÉŽE doklady jako banka — proto se režim firmy
      * nastavuje výslovně: test hlídá shodu obou cest, ne to, co je zrovna výchozí.
@@ -386,14 +579,16 @@ final class CashDocumentServiceTest extends TestCase
         if ($eurId === 0) {
             self::markTestSkipped('Měna EUR není v číselníku.');
         }
+        // Korunová úhrada cizoměnové FV potřebuje kurz dokladu (CashForeignSettlementTest);
+        // faktura bez kurzu se z pokladny uhradit nedá.
         $eurInvoice = $this->saleInvoice('FV-2099-102', $client, 100.00, $eurId);
         try {
             $this->service->create($this->supplierId, $this->doc([
                 'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 100.00, 'invoice_id' => $eurInvoice,
             ], $reg), $this->userId);
-            self::fail('Úhrada cizoměnové FV musí selhat.');
+            self::fail('Úhrada cizoměnové FV bez kurzu musí selhat.');
         } catch (CashException $e) {
-            self::assertSame('foreign_currency_invoice', $e->errorCode);
+            self::assertSame('fx_rate_unavailable', $e->errorCode);
         }
     }
 
@@ -406,6 +601,7 @@ final class CashDocumentServiceTest extends TestCase
         // Plná výše → 321/211 + status paid.
         $res = $this->service->create($this->supplierId, $this->doc([
             'purpose' => 'purchase_payment', 'doc_type' => 'out', 'total_amount' => 3000.00, 'purchase_invoice_id' => $pfId,
+            'counter_account_code' => '518.200',
         ], $reg), $this->userId);
         $byAcc = $this->linesByAccountCode($res['journal_entry_id']);
         self::assertEqualsWithDelta(3000.00, $byAcc['321']['debit'], 0.001);
@@ -423,7 +619,7 @@ final class CashDocumentServiceTest extends TestCase
             self::assertSame('partial_purchase_payment', $e->errorCode);
         }
 
-        // PF v EUR → chyba.
+        // PF v EUR bez kurzu → chyba (korunová úhrada s kurzem: CashForeignSettlementTest).
         $eurId = (int) ($this->db->pdo()->query("SELECT id FROM currencies WHERE code = 'EUR' ORDER BY id LIMIT 1")->fetchColumn() ?: 0);
         if ($eurId !== 0) {
             $pfEur = $this->purchaseInvoice('PF-2099-102', $vendor, 100.00, $eurId);
@@ -431,9 +627,9 @@ final class CashDocumentServiceTest extends TestCase
                 $this->service->create($this->supplierId, $this->doc([
                     'purpose' => 'purchase_payment', 'doc_type' => 'out', 'total_amount' => 100.00, 'purchase_invoice_id' => $pfEur,
                 ], $reg), $this->userId);
-                self::fail('Úhrada cizoměnové PF musí selhat.');
+                self::fail('Úhrada cizoměnové PF bez kurzu musí selhat.');
             } catch (CashException $e) {
-                self::assertSame('foreign_currency_invoice', $e->errorCode);
+                self::assertSame('fx_rate_unavailable', $e->errorCode);
             }
         }
     }
@@ -562,6 +758,81 @@ final class CashDocumentServiceTest extends TestCase
         self::assertSame('paid', $this->purchaseStatus($pfId));
     }
 
+    #[TestWith([0.50, 0.00, false, '548', 'debit'])]
+    #[TestWith([-0.50, 0.00, false, '648', 'credit'])]
+    #[TestWith([0.50, 20.00, false, '548', 'debit'])]
+    #[TestWith([0.50, 0.00, true, '548', 'debit'])]
+    #[TestWith([0.50, 0.00, false, '548', 'debit', true])]
+    #[TestWith([-0.50, 0.00, false, '648', 'credit', true])]
+    public function testRoundedPurchasePaymentClearsThePayableAndReverses(
+        float $rounding,
+        float $advance,
+        bool $roundingAlreadyPosted,
+        string $roundingAccount,
+        string $roundingSide,
+        bool $single = false,
+    ): void {
+        if ($single) {
+            Bootstrap::buildContainer()->get(\MyInvoice\Service\Accounting\EntryForm\EntryFormService::class)
+                ->seedInstallationDefault($this->supplierId, \MyInvoice\Service\Accounting\EntryForm\EntryForm::Single);
+        }
+        $register = $this->makeRegister();
+        $vendor = $this->client('Syntetický dodavatel', false, true);
+        $invoiceId = $this->purchaseInvoice('SYN-KASA-491', $vendor, 100.50, $this->currencyId);
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE purchase_invoices SET rounding = ?, advance_paid_amount = ?, status = 'booked' WHERE id = ?")
+            ->execute([$rounding, $advance, $invoiceId]);
+
+        $nominal = 100.50 - $advance;
+        $actual = $nominal + $rounding;
+        $booked = 100.50 + ($roundingAlreadyPosted ? $rounding : 0.00);
+        $lines = [
+            ['account_code' => '518', 'side' => 'debit', 'amount' => $booked],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => $booked],
+        ];
+        if ($advance > 0) {
+            $lines[] = ['account_code' => '321', 'side' => 'debit', 'amount' => $advance];
+            $lines[] = ['account_code' => '314', 'side' => 'credit', 'amount' => $advance];
+        }
+        $this->posting->postDocument($this->supplierId, 'purchase_invoice', $invoiceId, $lines, [
+            'entry_date' => self::YEAR . '-06-10', 'posted' => true,
+        ]);
+        $results = $this->service->searchUnpaid($this->supplierId, 'purchase_invoice', 'SYN-KASA-491');
+        self::assertCount(1, $results);
+        self::assertSame($actual, $results[0]['remaining']);
+        self::assertSame($advance, $results[0]['paid']);
+
+        $input = $this->doc(['purpose' => 'purchase_payment', 'doc_type' => 'out',
+            'total_amount' => $actual, 'purchase_invoice_id' => $invoiceId], $register);
+        try {
+            $this->service->create($this->supplierId, array_replace($input, ['total_amount' => $actual - 0.20]), $this->userId);
+            self::fail('Částka mimo doložené zaokrouhlení musí být odmítnutá.');
+        } catch (CashException $exception) {
+            self::assertSame('partial_purchase_payment', $exception->errorCode);
+        }
+        $payment = $this->service->create($this->supplierId, $input, $this->userId);
+        $byAccount = $this->linesByAccountCode($payment['journal_entry_id']);
+        self::assertSame($actual, $byAccount['211']['credit']);
+        self::assertSame($roundingAlreadyPosted ? $actual : $nominal, $byAccount['321']['debit']);
+        if ($roundingAlreadyPosted) {
+            self::assertArrayNotHasKey($roundingAccount, $byAccount);
+        } else {
+            self::assertSame(abs($rounding), $byAccount[$roundingAccount][$roundingSide]);
+        }
+        $paid = $pdo->prepare('SELECT total_amount, settled_document_amount FROM cash_documents WHERE id = ?');
+        $paid->execute([$payment['id']]);
+        self::assertSame([$actual, $nominal], array_map('floatval', $paid->fetch(PDO::FETCH_NUM)));
+        self::assertSame('paid', $this->purchaseStatus($invoiceId));
+        self::assertSame(0.0, $this->service->purchaseRemaining($this->supplierId, $invoiceId, includingRounding: true));
+
+        $reversal = $this->service->reverse($this->supplierId, $payment['id'], ['reason' => 'Zkouška storna'], $this->userId);
+        $reversed = $this->linesByAccountCode($reversal['reversal_entry_id']);
+        self::assertSame($actual, $reversed['211']['debit']);
+        self::assertSame($roundingAlreadyPosted ? $actual : $nominal, $reversed['321']['credit']);
+        self::assertSame('booked', $this->purchaseStatus($invoiceId));
+        self::assertSame($actual, $this->service->purchaseRemaining($this->supplierId, $invoiceId, includingRounding: true));
+    }
+
     /** H-1: faktura plně krytá zálohou (amount_to_pay = 0) se v našeptávači nesmí objevit. */
     public function testUnpaidSearchExcludesFullyAdvancedPurchaseInvoice(): void
     {
@@ -596,6 +867,32 @@ final class CashDocumentServiceTest extends TestCase
             'H-2: protizápis dědí datum původního zápisu, ne dnešek.',
         );
         self::assertNotSame(date('Y-m-d'), substr((string) $reversal['entry_date'], 0, 10));
+    }
+
+    public function testReverseRejectsCashDocumentAllocatedToOtherItem(): void
+    {
+        $reg = $this->makeRegister();
+        $cash = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'other', 'doc_type' => 'in', 'total_amount' => 500.00,
+            'counter_account_code' => '315',
+        ], $reg), $this->userId);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO other_items (supplier_id, side, kind, title, issued_on, due_on, amount)
+             VALUES (?, 'receivable', 'other', 'Syntetická pohledávka', '2099-06-01', '2099-06-30', 500)"
+        )->execute([$this->supplierId]);
+        $itemId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO other_item_allocations (supplier_id, other_item_id, cash_document_id, amount, payment_on)
+             VALUES (?, ?, ?, 500, '2099-06-15')"
+        )->execute([$this->supplierId, $itemId, $cash['id']]);
+
+        try {
+            $this->service->reverse($this->supplierId, $cash['id'], ['reason' => 'Oprava platby'], $this->userId);
+            self::fail('Nejdříve je nutné zrušit alokaci platby.');
+        } catch (CashException $e) {
+            self::assertSame('payment_allocated', $e->errorCode);
+        }
     }
 
     public function testReverseWithCleanup(): void
@@ -644,11 +941,79 @@ final class CashDocumentServiceTest extends TestCase
         // (e) bez reason → chyba.
         $sale2 = $this->service->create($this->supplierId, $this->sale($reg, 100.00), $this->userId);
         try {
-            $this->service->reverse($this->supplierId, $sale2['id'], ['reason' => 'ab'], $this->userId);
+            $this->service->reverse($this->supplierId, $sale2['id'], ['reason' => ' '], $this->userId);
             self::fail('Storno bez důvodu musí selhat.');
         } catch (CashException $e) {
             self::assertSame('reason_required', $e->errorCode);
         }
+    }
+
+    /**
+     * Úhradu faktury ze zaúčtovaného PPD ruší jen storno dokladu. Smazání samotné platby
+     * (detail faktury, „Zrušit úhradu“) by doklad nechalo v pokladně i v pokladní knize.
+     */
+    public function testInvoicePaymentFromCashDocumentIsCancelledOnlyByReversal(): void
+    {
+        $reg = $this->makeRegister();
+        $invoiceId = $this->saleInvoice('FV-2099-400', $this->client('Odběratel', true, false), 1000.00, $this->currencyId);
+        $pay = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 1000.00, 'invoice_id' => $invoiceId,
+        ], $reg), $this->userId);
+        $paymentId = (int) $this->paymentRows($invoiceId)[0]['id'];
+        $docNumber = (string) $this->service->get($this->supplierId, $pay['id'])['doc_number'];
+        self::assertSame($docNumber, $this->invoicePayments->listFor($invoiceId)[0]['cash_document_number']);
+
+        foreach ([fn () => $this->invoicePayments->deletePayment($paymentId), fn () => $this->invoicePayments->deleteAllForInvoice($invoiceId)] as $delete) {
+            $message = null;
+            try {
+                $delete();
+            } catch (\RuntimeException $e) {
+                $message = $e->getMessage();
+            }
+            self::assertNotNull($message, 'Platba z pokladního dokladu se smazala bez storna dokladu.');
+            self::assertStringContainsString('pokladního dokladu ' . $docNumber, $message);
+            self::assertStringContainsString('stornem dokladu v Pokladně', $message);
+        }
+        $request = (new ServerRequestFactory())->createServerRequest('DELETE', '/api/invoices')
+            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'admin'])
+            ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session');
+        $response = ($this->deletePaymentAction)($request, new Psr7Response(), ['id' => (string) $invoiceId, 'paymentId' => (string) $paymentId]);
+        $response->getBody()->rewind();
+        self::assertSame(409, $response->getStatusCode());
+        self::assertSame('payment_locked', json_decode((string) $response->getBody(), true)['error']['code'] ?? null);
+        self::assertCount(1, $this->paymentRows($invoiceId));
+        self::assertSame('paid', $this->invoiceRow($invoiceId)['status']);
+
+        $this->service->reverse($this->supplierId, $pay['id'], ['reason' => 'Storno úhrady', 'entry_date' => self::YEAR . '-06-30'], $this->userId);
+        self::assertSame('reversed', $this->docStatus($pay['id']));
+        self::assertCount(0, $this->paymentRows($invoiceId));
+        self::assertNotSame('paid', $this->invoiceRow($invoiceId)['status']);
+    }
+
+    /**
+     * Doklad, jehož úhradu faktury někdo smazal mimo doklad (platba už neexistuje), jde
+     * stornovat i smazat. Krok s platbou se přeskočí, zbytek storna proběhne.
+     */
+    public function testReverseAndDeleteSkipInvoicePaymentDeletedOutsideDocument(): void
+    {
+        $reg = $this->makeRegister();
+        $invoiceId = $this->saleInvoice('FV-2099-401', $this->client('Odběratel', true, false), 1000.00, $this->currencyId);
+        $first = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 400.00, 'invoice_id' => $invoiceId,
+        ], $reg), $this->userId);
+        $second = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 600.00, 'invoice_id' => $invoiceId,
+        ], $reg), $this->userId);
+        $this->db->pdo()->prepare('DELETE FROM invoice_payments WHERE invoice_id = ?')->execute([$invoiceId]);
+
+        $rev = $this->service->reverse($this->supplierId, $first['id'], ['reason' => 'Storno úhrady', 'entry_date' => self::YEAR . '-06-30'], $this->userId);
+        self::assertGreaterThan(0, $rev['reversal_entry_id']);
+        self::assertSame('reversed', $this->docStatus($first['id']));
+        self::assertNull($this->service->get($this->supplierId, $first['id'])['invoice_payment_id']);
+
+        $this->service->deleteDocument($this->supplierId, $second['id']);
+        self::assertSame(1, $this->countDocuments($reg), 'Zbývá jen stornovaný první doklad.');
     }
 
     public function testDeleteDocumentRemovesJournalEntries(): void
@@ -690,6 +1055,53 @@ final class CashDocumentServiceTest extends TestCase
         } catch (CashException $e) {
             self::assertSame('validation', $e->errorCode);
         }
+    }
+
+    /**
+     * Tvrdé smazání pokladního dokladu mazalo zápis i s okruhem párování a rozpadem
+     * saldokonta. Platí stejné brány jako mazání zápisu v deníku.
+     */
+    public function testDeleteDocumentRefusesPairedOrAllocatedEntry(): void
+    {
+        $reg = $this->makeRegister();
+        $sale = $this->service->create($this->supplierId, $this->sale($reg, 1000.00), $this->userId);
+        $other = $this->service->create($this->supplierId, $this->sale($reg, 1000.00), $this->userId);
+        $entryId = (int) $this->service->get($this->supplierId, $sale['id'])['journal_entry_id'];
+        $otherEntryId = (int) $this->service->get($this->supplierId, $other['id'])['journal_entry_id'];
+        $pdo = $this->db->pdo();
+        $line = $pdo->prepare('SELECT line_no, account_id, side FROM journal_entry_lines WHERE supplier_id = ? AND entry_id = ? ORDER BY line_no LIMIT 1');
+        $line->execute([$this->supplierId, $entryId]);
+        $cashLine = $line->fetch(PDO::FETCH_ASSOC);
+        $line->execute([$this->supplierId, $otherEntryId]);
+        $otherLine = $line->fetch(PDO::FETCH_ASSOC);
+
+        $pdo->prepare('INSERT INTO journal_line_pairings (supplier_id, account_id) VALUES (?, ?)')->execute([$this->supplierId, $cashLine['account_id']]);
+        $pairingId = (int) $pdo->lastInsertId();
+        $item = $pdo->prepare('INSERT INTO journal_line_pairing_items (supplier_id, entry_id, line_no, pairing_id, account_id) VALUES (?, ?, ?, ?, ?)');
+        $item->execute([$this->supplierId, $entryId, $cashLine['line_no'], $pairingId, $cashLine['account_id']]);
+        $item->execute([$this->supplierId, $otherEntryId, $otherLine['line_no'], $pairingId, $otherLine['account_id']]);
+        try {
+            $this->service->deleteDocument($this->supplierId, $sale['id']);
+            self::fail('Spárovaný zápis pokladního dokladu se nesmí smazat.');
+        } catch (PostingException $e) {
+            self::assertSame('entry_paired', $e->errorCode);
+        }
+        self::assertNotNull($this->journal->find($entryId, $this->supplierId));
+        self::assertSame(2, $this->countDocuments($reg));
+
+        $pdo->prepare('DELETE FROM journal_line_pairings WHERE supplier_id = ? AND id = ?')->execute([$this->supplierId, $pairingId]);
+        $pdo->prepare(
+            "INSERT INTO journal_settlement_allocations (supplier_id, entry_id, line_no, account_id, side, doc_type, doc_id, amount, kind)
+             VALUES (?, ?, ?, ?, ?, 'other_item', 1, 100, 'settlement')"
+        )->execute([$this->supplierId, $entryId, $cashLine['line_no'], $cashLine['account_id'], $cashLine['side']]);
+        try {
+            $this->service->deleteDocument($this->supplierId, $sale['id']);
+            self::fail('Zápis s rozpadem saldokonta se nesmí smazat.');
+        } catch (PostingException $e) {
+            self::assertSame('allocation_saldo_in_use', $e->errorCode);
+        }
+        self::assertNotNull($this->journal->find($entryId, $this->supplierId));
+        self::assertSame(2, $this->countDocuments($reg));
     }
 
     public function testDeleteDocumentInClosedPeriodRefused(): void
@@ -1002,10 +1414,11 @@ final class CashDocumentServiceTest extends TestCase
 
     public function testForeignCashManualRateOverride(): void
     {
+        $this->seedRate('USD', self::YEAR . '-06-15', 29.00);
         $reg = $this->registers->create($this->supplierId, [
             'name' => 'USD pokladna', 'account_code' => '211510', 'currency_code' => 'USD',
         ]);
-        // Ruční kurz 30 → 50 USD = 1 500 CZK (žádný ČNB lookup).
+        // Ruční kurz 30 → 50 USD = 1 500 CZK, nikoli kurzem ČNB 29.
         $res = $this->service->create($this->supplierId, $this->doc([
             'purpose' => 'purchase', 'doc_type' => 'out', 'amount_foreign' => 50.00, 'fx_rate' => 30.0,
         ], $reg), $this->userId);
@@ -1268,16 +1681,28 @@ final class CashDocumentServiceTest extends TestCase
      * Peněžní deník s tímhle scénářem počítal odjakživa (snižuje daňový výdaj), ale
      * PURPOSE_MATRIX ho zakazovala, takže vzniknout mohl jen mimo aplikaci.
      */
-    public function testPurchaseRefundIsPostedInReverseAndReopensInvoice(): void
+    #[TestWith(['321'])]
+    #[TestWith(['321.200'])]
+    public function testPurchaseRefundIsPostedInReverseAndReopensInvoice(string $payable): void
     {
         $reg = $this->makeRegister('211');
         $pf = $this->purchaseInvoice('PF-2099-900', $this->client('Dodavatel vratka a.s.', false, true), 5000.00, $this->currencyId);
+
+        if ($payable !== '321') {
+            $this->seedAnalyticAccounts($this->db->pdo(), $this->supplierId, $payable, '321.201');
+            $this->posting->postDocument($this->supplierId, 'purchase_invoice', $pf, [
+                ['account_code' => '518', 'side' => 'debit', 'amount' => 5000.00],
+                ['account_code' => $payable, 'side' => 'credit', 'amount' => 5000.00],
+            ], ['entry_date' => self::YEAR . '-06-10']);
+        }
 
         $payment = $this->service->create($this->supplierId, $this->doc([
             'purpose' => 'purchase_payment', 'doc_type' => 'out', 'total_amount' => 5000.0,
             'purchase_invoice_id' => $pf,
         ], $reg), $this->userId);
         self::assertSame('posted', $payment['status']);
+        $paymentLines = $this->linesByAccountCode($payment['journal_entry_id']);
+        self::assertSame(5000.00, $paymentLines[$payable]['debit'] ?? null);
         self::assertSame('paid', $this->purchaseStatus($pf));
 
         $refund = $this->service->create($this->supplierId, $this->doc([
@@ -1287,7 +1712,7 @@ final class CashDocumentServiceTest extends TestCase
 
         $byAcc = $this->linesByAccountCode($refund['journal_entry_id']);
         self::assertEqualsWithDelta(2000.00, $byAcc['211']['debit'], 0.001, 'Vrácená hotovost jde do pokladny.');
-        self::assertEqualsWithDelta(2000.00, $byAcc['321']['credit'], 0.001, 'Závazek se o vrácenou částku obnoví.');
+        self::assertEqualsWithDelta(2000.00, $byAcc[$payable]['credit'], 0.001, 'Závazek se o vrácenou částku obnoví.');
         self::assertNotSame('paid', $this->purchaseStatus($pf), 'Po vratce už faktura není uhrazená v plné výši.');
     }
 
@@ -1307,6 +1732,134 @@ final class CashDocumentServiceTest extends TestCase
             'purpose' => 'purchase_payment', 'doc_type' => 'in', 'total_amount' => 5001.0,
             'purchase_invoice_id' => $pf, 'issue_date' => self::YEAR . '-06-25',
         ], $reg), $this->userId);
+    }
+
+    /**
+     * Ruční úhrada faktury bez partnera dostane odběratele faktury (název, IČ, DIČ)
+     * stejně jako automatické hotovostní vyrovnání. Platí i pro koncept a jeho úpravu,
+     * kde explicitní null partnera dřív uložený údaj smazal.
+     */
+    public function testInvoicePaymentWithoutPartnerTakesClientOfInvoice(): void
+    {
+        $reg = $this->makeRegister();
+        $client = $this->client('Odběratel hotově s.r.o.', true, false);
+        $this->setClientIc($client, '12345679');
+        $invoiceId = $this->saleInvoice('FV-2099-300', $client, 2000.00, $this->currencyId);
+
+        $res = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 500.00, 'invoice_id' => $invoiceId,
+            'partner_name' => null, 'partner_ic' => null, 'partner_dic' => null,
+        ], $reg), $this->userId);
+        $this->assertPartner($res['id'], 'Odběratel hotově s.r.o.', '12345679', 'CZ12345678');
+
+        $draft = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 500.00, 'invoice_id' => $invoiceId,
+            'post' => false,
+        ], $reg), $this->userId);
+        $this->assertPartner($draft['id'], 'Odběratel hotově s.r.o.', '12345679', 'CZ12345678');
+
+        $this->service->updateDraft($this->supplierId, $draft['id'], [
+            'partner_name' => null, 'partner_ic' => null, 'partner_dic' => null, 'total_amount' => 400.00,
+        ]);
+        $this->assertPartner($draft['id'], 'Odběratel hotově s.r.o.', '12345679', 'CZ12345678');
+    }
+
+    /** Partner zadaný uživatelem má přednost před odběratelem faktury. */
+    public function testInvoicePaymentKeepsExplicitPartner(): void
+    {
+        $reg = $this->makeRegister();
+        $client = $this->client('Odběratel faktury s.r.o.', true, false);
+        $invoiceId = $this->saleInvoice('FV-2099-301', $client, 2000.00, $this->currencyId);
+
+        $res = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 500.00, 'invoice_id' => $invoiceId,
+            'partner_name' => 'Jan Plátce', 'partner_ic' => null, 'partner_dic' => null,
+        ], $reg), $this->userId);
+        $this->assertPartner($res['id'], 'Jan Plátce', null, null);
+    }
+
+    /** Úhrada i vratka přijaté faktury bez partnera dostanou dodavatele faktury. */
+    public function testPurchasePaymentAndRefundWithoutPartnerTakeVendor(): void
+    {
+        $reg = $this->makeRegister();
+        $vendor = $this->client('Dodavatel hotově a.s.', false, true);
+        $this->setClientIc($vendor, '87654321');
+        $pf = $this->purchaseInvoice('PF-2099-300', $vendor, 3000.00, $this->currencyId);
+
+        $payment = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'purchase_payment', 'doc_type' => 'out', 'total_amount' => 3000.00, 'purchase_invoice_id' => $pf,
+        ], $reg), $this->userId);
+        $this->assertPartner($payment['id'], 'Dodavatel hotově a.s.', '87654321', 'CZ12345678');
+
+        $refund = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'purchase_payment', 'doc_type' => 'in', 'total_amount' => 1000.00,
+            'purchase_invoice_id' => $pf, 'issue_date' => self::YEAR . '-06-25',
+        ], $reg), $this->userId);
+        $this->assertPartner($refund['id'], 'Dodavatel hotově a.s.', '87654321', 'CZ12345678');
+    }
+
+    /**
+     * Starší doklad uložený bez partnera dostane na PDF odběratele faktury. Uložený
+     * doklad se tím nemění (zaúčtovaný doklad se nepřepisuje).
+     */
+    public function testPdfDataOfOlderPaymentWithoutPartnerShowsClientOfInvoice(): void
+    {
+        $reg = $this->makeRegister();
+        $client = $this->client('Odběratel PDF s.r.o.', true, false);
+        $this->setClientIc($client, '11223344');
+        $invoiceId = $this->saleInvoice('FV-2099-302', $client, 2000.00, $this->currencyId);
+        $res = $this->service->create($this->supplierId, $this->doc([
+            'purpose' => 'invoice_payment', 'doc_type' => 'in', 'total_amount' => 500.00, 'invoice_id' => $invoiceId,
+        ], $reg), $this->userId);
+        $this->db->pdo()->prepare('UPDATE cash_documents SET partner_name = NULL, partner_ic = NULL, partner_dic = NULL WHERE id = ?')
+            ->execute([$res['id']]);
+
+        $document = $this->service->pdfData($this->supplierId, $res['id'])['document'];
+        self::assertSame('Odběratel PDF s.r.o.', $document['partner_name']);
+        self::assertSame('11223344', $document['partner_ic']);
+        self::assertSame('CZ12345678', $document['partner_dic']);
+        $this->assertPartner($res['id'], null, null, null);
+    }
+
+    /** Našeptávač nese IČ a DIČ partnera, aby je formulář předvyplnil spolu s názvem. */
+    public function testUnpaidSearchReturnsPartnerIcAndDic(): void
+    {
+        $client = $this->client('Odběratel IČ s.r.o.', true, false);
+        $this->setClientIc($client, '12345679');
+        $invoiceId = $this->saleInvoice('FV-2099-310', $client, 1000.00, $this->currencyId);
+        $vendor = $this->client('Dodavatel IČ a.s.', false, true);
+        $pf = $this->purchaseInvoice('PF-2099-310', $vendor, 1000.00, $this->currencyId);
+
+        $invoices = $this->service->searchUnpaid($this->supplierId, 'invoice', 'FV-2099-310');
+        self::assertSame($invoiceId, $invoices[0]['id']);
+        self::assertSame('12345679', $invoices[0]['partner_ic']);
+        self::assertSame('CZ12345678', $invoices[0]['partner_dic']);
+
+        $purchases = $this->service->searchUnpaid($this->supplierId, 'purchase_invoice', 'PF-2099-310');
+        self::assertSame($pf, $purchases[0]['id']);
+        self::assertNull($purchases[0]['partner_ic']);
+        self::assertSame('CZ12345678', $purchases[0]['partner_dic']);
+    }
+
+    private function setClientIc(int $clientId, string $ic): void
+    {
+        $this->db->pdo()->prepare('UPDATE clients SET ic = ? WHERE id = ?')->execute([$ic, $clientId]);
+    }
+
+    private function assertPartner(int $docId, ?string $name, ?string $ic, ?string $dic): void
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT partner_name, partner_ic, partner_dic FROM cash_documents WHERE id = ?');
+        $stmt->execute([$docId]);
+        $row = (array) $stmt->fetch(PDO::FETCH_ASSOC);
+        self::assertSame(['partner_name' => $name, 'partner_ic' => $ic, 'partner_dic' => $dic], $row);
+    }
+
+    private function makeExpenseAccount(string $code, bool $active = true, ?int $supplierId = null, string $type = 'expense'): void
+    {
+        $this->db->pdo()->prepare(
+            "INSERT INTO chart_of_accounts (supplier_id, account_code, name, account_type, normal_side, is_synthetic, is_active)
+             VALUES (?, ?, 'Nákladový účet', ?, 'debit', 0, ?)"
+        )->execute([$supplierId ?? $this->supplierId, $code, $type, $active ? 1 : 0]);
     }
 
     private function makeCashAnalytic(string $code): string

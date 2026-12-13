@@ -26,6 +26,7 @@ export const AUTOMATION_NOTE_CODES = [
   'rule_conflict',
   'duplicate_suspect',
   'cross_currency',
+  'fx_revaluation_unproven',
   'advance_settlement_ambiguous',
   'missing_document',
   'anomaly',
@@ -41,6 +42,7 @@ export const AUTOMATION_NOTE_CODES = [
   'policy_suggest',
   'already_paid_verify',
   'overpaid_verify',
+  'dimension_required',
 ] as const
 
 export const AI_SOURCES = ['knn', 'llm'] as const
@@ -80,6 +82,10 @@ export interface AutomationFeedItem {
   accounts_resolved?: boolean
   source: string
   confidence: number | null
+  /** Zdůvodnění AI (LLM text, u KNN „looks_like:#id"). */
+  ai_reasoning?: string | null
+  ai_raw_confidence?: number | null
+  ai_confidence_band?: 'suggest' | 'review' | null
   detector: string | null
   operation_type: string | null
   rule_id: number | null
@@ -128,7 +134,25 @@ export interface AutomationCounts {
   auto_today: number
   pending: number
   needs_input: number
-  per_supplier: Array<{ supplier_id: number; supplier_name: string; auto_today: number; pending: number; needs_input: number }>
+  /** Pohyby v otevřeném období bez jakéhokoli návrhu zaúčtování. */
+  unevaluated?: number
+  recommendations?: number
+  per_supplier: Array<{
+    supplier_id: number; supplier_name: string; auto_today: number; pending: number; needs_input: number
+    unevaluated?: number; unevaluated_oldest?: string | null; recommendations?: number; recommendations_good?: number
+  }>
+}
+
+export interface SafeAutoCandidate {
+  rule_id: number
+  name: string
+  category: 'bank.fee' | 'bank.transfer.own'
+  debit_account_code: string
+  credit_account_code: string
+  hit_count: number
+  last_hit_at: string | null
+  policy_level: 'off' | 'suggest' | 'auto'
+  can_enable: boolean
 }
 
 export interface AutomationHistoryItem {
@@ -233,7 +257,9 @@ function supplierHeaders(supplierId: number) {
 }
 
 export const automationApi = {
-  feed: (params: Record<string, string | number | undefined>) => api.get<{ items: AutomationFeedItem[]; total: number; page: number; per_page: number }>('/automation/feed', { params }).then(r => r.data),
+  feed: (params: Record<string, string | number | undefined>) => api.get<{ items: AutomationFeedItem[]; total: number; page: number; per_page: number; reason_counts?: Record<string, number> }>('/automation/feed', { params }).then(r => r.data),
+  safeAuto: () => api.get<{ items: SafeAutoCandidate[] }>('/automation/safe-auto').then(r => r.data.items),
+  enableSafeAuto: (ruleId: number) => api.post<{ rule_id: number; category: string }>(`/automation/safe-auto/${ruleId}/enable`).then(r => r.data),
   counts: (params: Record<string, string | undefined> = {}) => api.get<AutomationCounts>('/automation/counts', { params }).then(r => r.data),
   stats: (supplierId: number, from?: string, to?: string) => api.get<AutomationStats>('/automation/stats', { params: { supplier_id: supplierId, from, to } }).then(r => r.data),
   overview: (supplierId?: number) => api.get<AutomationOverview>('/automation/overview', { params: supplierId ? { supplier_id: supplierId } : {} }).then(r => r.data),

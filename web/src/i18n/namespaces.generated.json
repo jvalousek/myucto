@@ -2,23 +2,40 @@
   "core": [
     "accounting",
     "auth",
+    "bank",
+    "cash",
     "client",
     "codebooks",
     "command",
     "common",
+    "company_messages",
     "crm",
     "demo",
+    "display_prefs",
+    "eet",
+    "favorites",
     "hosting",
     "instance_alert",
     "invoice",
+    "jointAllocations",
     "keyboard_shortcuts",
     "license",
+    "maintenance_notice",
+    "mfa_recovery",
+    "myeet_subscription",
     "nav",
+    "nonprofitCapital",
+    "nonprofitDppo",
+    "nonprofitFunding",
+    "nonprofitMembership",
     "passkeys",
     "payment_cards",
+    "purchase_approval",
     "scan_attach",
     "search",
+    "securitiesDebt",
     "session_lock",
+    "sso",
     "status",
     "supplier",
     "support",
@@ -29,6 +46,11 @@
     "workspace"
   ],
   "lazy": [
+    "abra_flexi",
+    "accounting_view",
+    "accrual_period",
+    "accrual_suggest",
+    "accruals",
     "activation",
     "activity_log",
     "aiGateway",
@@ -38,37 +60,57 @@
     "attachment_check",
     "automation",
     "backups",
-    "bank",
     "bank_accounts",
     "bank_connection",
     "bank_template_admin",
-    "cash",
+    "bulk_actions",
+    "capture_photo",
     "cash_settlement",
     "checks",
+    "client_mcp",
     "codebookTransfer",
+    "company_email_templates",
+    "company_message_context",
+    "company_profile",
     "costs",
+    "credit_cards",
+    "credit_note_offset",
     "creditas_bank",
     "cron_jobs",
     "dashboard",
+    "dashboardWidgets",
     "databox",
     "diagnostics",
+    "dimensions",
     "documentCompleteness",
+    "document_collections",
+    "document_list_filter",
     "document_requests",
     "documents",
     "domain_login",
     "domains",
     "electronic_signatures",
+    "email_oversized",
+    "entity_tags",
     "errors",
     "eshop",
     "expense_categories",
     "export",
     "foreign_income",
+    "frameworkConversion",
+    "fx504",
     "gopay",
+    "group_stats",
     "imports",
+    "instance_admin",
     "instance_export",
     "integrations",
+    "internal_documents",
+    "invoice_default_note",
+    "isdsAccess",
     "kb_plus",
     "linked_documents",
+    "list_nav",
     "lock",
     "logbook",
     "logbook_fuel",
@@ -76,9 +118,24 @@
     "markdown_editor",
     "mcp_server_page",
     "mfa_setup",
+    "migrationChecks",
+    "migration_nonprofit_notice",
+    "migration_other_company",
+    "migration_overview",
+    "migration_payroll_notice",
+    "mobile_authorize",
     "money_s3",
     "monthly_report",
+    "myucto_import",
+    "nonprofitTax",
+    "nonprofitTaxJ6",
+    "nonprofitTaxNative",
+    "number_series",
+    "number_template",
     "oss_rates",
+    "other_items",
+    "pamica",
+    "parallelRun",
     "payment_method",
     "payment_order",
     "payroll",
@@ -86,29 +143,53 @@
     "payroll_absence",
     "payroll_bank",
     "payroll_imports",
+    "payroll_posting_import",
     "payroll_travel",
+    "pending_documents",
     "period_filter",
     "permissions",
+    "pohoda",
+    "pohodaSchedule",
     "portal",
     "portfolio",
+    "premier",
     "price_list",
+    "product_posting",
     "profile_signing",
     "project",
+    "propertyCharges",
+    "propertyFunds",
+    "propertyIssuance",
+    "propertyOpening",
+    "propertyPayments",
+    "propertyRegistry",
+    "propertySaldo",
+    "propertyServiceLifecycle",
+    "propertySettlements",
+    "propertySetup",
+    "publicReceipt",
     "public_holidays",
+    "purchase_cloud",
+    "purchase_email",
     "purchase_invoice",
     "purchase_submissions",
     "recovery_codes",
     "recurring",
+    "refundInvoice",
+    "refundPayment",
     "reports",
     "revenue_categories",
     "roles",
     "sales_orders",
+    "sales_quotes",
+    "securities504",
     "sent_emails",
     "settings",
     "setup",
     "shoptet",
     "smtp_logs",
     "stats",
+    "stereo_nx",
     "stock",
     "support_page",
     "tax",
@@ -116,105 +197,31 @@
     "tax_evidence",
     "template_tools",
     "time_billing",
+    "unsettledAdvances",
+    "user_sessions",
     "users",
     "validation",
     "vat_classifications",
     "vendor",
-    "workReportTracking"
+    "workReportDisplay",
+    "workReportTracking",
+    "work_report_billing"
   ],
   "routes": {
-    "login": [
-      "activation",
-      "activity_log",
-      "aiGateway",
-      "api_tokens",
-      "app",
-      "approval_inbox",
-      "attachment_check",
-      "automation",
-      "backups",
-      "bank",
-      "bank_accounts",
-      "bank_connection",
-      "bank_template_admin",
-      "cash",
-      "cash_settlement",
-      "checks",
-      "codebookTransfer",
-      "costs",
-      "creditas_bank",
-      "cron_jobs",
-      "dashboard",
-      "databox",
-      "diagnostics",
-      "documentCompleteness",
-      "document_requests",
-      "documents",
+    "instance-admin": [
+      "instance_admin"
+    ],
+    "instance-admin-profile": [
       "domain_login",
-      "domains",
-      "electronic_signatures",
-      "errors",
-      "eshop",
-      "expense_categories",
-      "export",
-      "foreign_income",
-      "gopay",
-      "imports",
-      "instance_export",
-      "integrations",
-      "kb_plus",
-      "linked_documents",
-      "lock",
-      "logbook",
-      "logbook_fuel",
-      "manualQueue",
-      "markdown_editor",
-      "mcp_server_page",
       "mfa_setup",
-      "money_s3",
-      "monthly_report",
-      "oss_rates",
-      "payment_method",
-      "payment_order",
-      "payroll",
-      "payrollDocumentAccess",
-      "payroll_absence",
-      "payroll_bank",
-      "payroll_imports",
-      "payroll_travel",
-      "period_filter",
-      "permissions",
-      "portal",
-      "portfolio",
-      "price_list",
-      "profile_signing",
-      "project",
-      "public_holidays",
-      "purchase_invoice",
-      "purchase_submissions",
-      "recovery_codes",
-      "recurring",
-      "reports",
-      "revenue_categories",
-      "roles",
-      "sales_orders",
-      "sent_emails",
-      "settings",
-      "setup",
-      "shoptet",
-      "smtp_logs",
-      "stats",
-      "stock",
-      "support_page",
-      "tax",
-      "taxReturn",
-      "tax_evidence",
-      "template_tools",
-      "time_billing",
-      "users",
-      "vat_classifications",
-      "vendor",
-      "workReportTracking"
+      "recovery_codes"
+    ],
+    "login": [
+      "app",
+      "domain_login"
+    ],
+    "mcp-oauth-continue": [
+      "mobile_authorize"
     ],
     "domain-login-callback": [
       "app",
@@ -229,6 +236,7 @@
     ],
     "setup-mfa": [
       "app",
+      "domain_login",
       "mfa_setup",
       "recovery_codes"
     ],
@@ -239,11 +247,19 @@
       "app",
       "errors"
     ],
+    "approval": [
+      "workReportDisplay",
+      "work_report_billing"
+    ],
     "work-report-tracking": [
-      "workReportTracking"
+      "workReportTracking",
+      "work_report_billing"
     ],
     "payroll-document-access": [
       "payrollDocumentAccess"
+    ],
+    "receipt-public": [
+      "publicReceipt"
     ],
     "not-found": [
       "errors"
@@ -251,215 +267,469 @@
     "home": [
       "activation",
       "automation",
-      "bank",
       "dashboard",
       "errors",
       "taxReturn",
-      "time_billing"
+      "time_billing",
+      "workReportDisplay",
+      "work_report_billing"
+    ],
+    "portal-mcp": [
+      "client_mcp",
+      "mcp_server_page"
     ],
     "portal": [
       "portal",
-      "purchase_submissions",
       "reports"
     ],
     "portal-document-requests": [
+      "company_message_context",
       "document_requests",
       "portal"
     ],
     "portal-purchase-invoice-submissions": [
+      "capture_photo",
+      "purchase_cloud",
+      "purchase_email",
       "purchase_invoice",
       "purchase_submissions"
     ],
     "portal-company-settings": [
-      "settings"
+      "company_email_templates",
+      "invoice_default_note",
+      "settings",
+      "stock",
+      "users",
+      "workReportDisplay"
     ],
     "clients": [
       "purchase_invoice"
     ],
     "client-new": [
+      "dimensions",
       "errors",
+      "number_template",
       "payment_method",
-      "purchase_invoice"
+      "purchase_invoice",
+      "settings"
     ],
     "client-detail": [
+      "dimensions",
       "documents",
       "linked_documents",
       "project",
       "purchase_invoice",
       "recurring",
+      "sales_quotes",
       "workReportTracking"
     ],
     "client-edit": [
+      "dimensions",
       "errors",
+      "number_template",
       "payment_method",
-      "purchase_invoice"
+      "purchase_invoice",
+      "settings"
     ],
     "projects": [
       "project"
     ],
     "project-new": [
+      "dimensions",
       "errors",
-      "project"
+      "project",
+      "work_report_billing"
     ],
     "project-detail": [
+      "dimensions",
       "documents",
       "linked_documents",
       "project",
+      "sales_quotes",
       "workReportTracking"
     ],
     "project-edit": [
+      "dimensions",
       "errors",
-      "project"
+      "project",
+      "work_report_billing"
     ],
     "invoices": [
+      "bulk_actions",
+      "dimensions",
+      "document_list_filter",
+      "documents",
+      "entity_tags",
+      "linked_documents",
       "lock",
       "oss_rates",
+      "other_items",
       "payment_method",
       "project",
+      "time_billing",
+      "workReportDisplay",
+      "work_report_billing"
+    ],
+    "sales-quotes": [
+      "sales_quotes"
+    ],
+    "sales-quote-new": [
+      "markdown_editor",
+      "sales_quotes",
+      "time_billing"
+    ],
+    "sales-quote-detail": [
+      "markdown_editor",
+      "sales_quotes",
       "time_billing"
     ],
     "invoice-ai-import": [
       "aiGateway",
+      "capture_photo",
       "integrations"
     ],
     "invoice-new": [
-      "cash",
+      "accounting_view",
+      "accrual_period",
+      "accrual_suggest",
       "cash_settlement",
+      "dimensions",
+      "documents",
+      "entity_tags",
       "errors",
       "lock",
+      "number_series",
+      "number_template",
       "payment_method",
       "price_list",
       "project",
       "purchase_invoice",
+      "refundInvoice",
+      "settings",
       "stock",
-      "time_billing"
+      "time_billing",
+      "workReportDisplay",
+      "work_report_billing"
     ],
     "invoice-detail": [
+      "accrual_period",
+      "accrual_suggest",
+      "accruals",
       "activation",
       "automation",
-      "bank",
-      "cash",
+      "bank_connection",
       "cash_settlement",
+      "company_message_context",
+      "credit_note_offset",
+      "dimensions",
       "documents",
+      "entity_tags",
       "linked_documents",
+      "list_nav",
       "lock",
+      "other_items",
       "payment_method",
+      "payment_order",
+      "purchase_invoice",
       "recurring",
+      "refundPayment",
       "settings",
       "smtp_logs",
       "stock",
-      "time_billing"
+      "time_billing",
+      "workReportDisplay",
+      "work_report_billing"
     ],
     "invoice-edit": [
-      "cash",
+      "accounting_view",
+      "accrual_period",
+      "accrual_suggest",
       "cash_settlement",
+      "dimensions",
+      "documents",
+      "entity_tags",
       "errors",
       "lock",
+      "number_series",
+      "number_template",
       "payment_method",
       "price_list",
       "project",
       "purchase_invoice",
+      "refundInvoice",
+      "settings",
       "stock",
-      "time_billing"
+      "time_billing",
+      "workReportDisplay",
+      "work_report_billing"
     ],
     "invoices-export": [
+      "aiGateway",
+      "dimensions",
       "export",
       "imports",
+      "payroll_posting_import",
+      "pohodaSchedule",
       "purchase_invoice"
     ],
     "invoices-import": [
+      "aiGateway",
+      "dimensions",
       "export",
       "imports",
+      "payroll_posting_import",
+      "pohodaSchedule",
       "purchase_invoice"
     ],
     "purchase-invoices": [
+      "bulk_actions",
+      "dimensions",
+      "document_list_filter",
+      "documents",
+      "linked_documents",
       "lock",
+      "other_items",
+      "payment_method",
       "purchase_invoice"
     ],
     "purchase-invoice-submissions": [
+      "capture_photo",
+      "company_message_context",
+      "dimensions",
+      "email_oversized",
+      "integrations",
+      "purchase_cloud",
+      "purchase_email",
       "purchase_invoice",
       "purchase_submissions"
     ],
     "purchase-invoices-export": [
+      "aiGateway",
+      "dimensions",
       "export",
       "imports",
+      "payroll_posting_import",
+      "pohodaSchedule",
       "purchase_invoice"
     ],
     "purchase-invoices-import": [
+      "aiGateway",
+      "dimensions",
       "export",
       "imports",
+      "payroll_posting_import",
+      "pohodaSchedule",
       "purchase_invoice"
     ],
-    "imports-money-s3": [
+    "imports-overview": [
+      "migration_overview"
+    ],
+    "imports-myucto": [
+      "company_profile",
       "imports",
-      "money_s3"
+      "migration_nonprofit_notice",
+      "myucto_import"
+    ],
+    "imports-checks": [
+      "migrationChecks"
+    ],
+    "imports-check-detail": [
+      "migrationChecks"
+    ],
+    "imports-money-s3": [
+      "company_profile",
+      "imports",
+      "migration_nonprofit_notice",
+      "money_s3",
+      "premier"
+    ],
+    "imports-pohoda": [
+      "company_profile",
+      "imports",
+      "migration_nonprofit_notice",
+      "migration_other_company",
+      "migration_payroll_notice",
+      "pamica",
+      "payroll_posting_import",
+      "pohoda",
+      "premier"
+    ],
+    "imports-pamica": [
+      "company_profile",
+      "imports",
+      "migration_nonprofit_notice",
+      "migration_other_company",
+      "migration_payroll_notice",
+      "pamica",
+      "payroll_posting_import",
+      "pohoda",
+      "premier"
+    ],
+    "imports-premier": [
+      "company_profile",
+      "imports",
+      "migration_nonprofit_notice",
+      "migration_other_company",
+      "premier"
+    ],
+    "imports-stereo-nx": [
+      "company_profile",
+      "imports",
+      "migration_nonprofit_notice",
+      "premier",
+      "stereo_nx"
+    ],
+    "imports-abra-flexi": [
+      "abra_flexi",
+      "imports",
+      "migration_nonprofit_notice"
     ],
     "purchase-invoices-payment-orders": [
       "bank_connection",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "other_items",
       "payment_method",
       "payment_order",
       "purchase_invoice"
     ],
+    "purchase-invoices-renumber": [
+      "number_series",
+      "purchase_invoice"
+    ],
     "purchase-invoice-ai-import": [
       "aiGateway",
-      "integrations"
+      "capture_photo",
+      "dimensions",
+      "integrations",
+      "purchase_invoice"
     ],
     "purchase-invoice-new": [
+      "accounting_view",
+      "accrual_suggest",
       "automation",
-      "cash",
+      "capture_photo",
       "cash_settlement",
+      "dimensions",
       "errors",
       "lock",
+      "number_series",
+      "number_template",
       "payment_method",
       "purchase_invoice",
       "purchase_submissions",
+      "settings",
       "time_billing",
       "vendor"
     ],
     "purchase-invoice-detail": [
+      "accruals",
       "activation",
       "attachment_check",
       "automation",
-      "bank",
-      "cash",
+      "capture_photo",
       "cash_settlement",
+      "company_message_context",
+      "credit_note_offset",
+      "dimensions",
       "documents",
       "linked_documents",
+      "list_nav",
       "lock",
+      "other_items",
       "payment_method",
+      "payment_order",
       "purchase_invoice",
       "stock",
       "vendor"
     ],
     "purchase-invoice-edit": [
+      "accounting_view",
+      "accrual_suggest",
       "automation",
-      "cash",
+      "capture_photo",
       "cash_settlement",
+      "dimensions",
       "errors",
       "lock",
+      "number_series",
+      "number_template",
       "payment_method",
       "purchase_invoice",
       "purchase_submissions",
+      "settings",
       "time_billing",
       "vendor"
     ],
     "documents": [
-      "documents"
+      "capture_photo",
+      "documents",
+      "entity_tags"
+    ],
+    "documents-messages": [
+      "company_message_context"
+    ],
+    "documents-collection": [
+      "document_collections"
     ],
     "scan-attach": [
-      "attachment_check"
+      "attachment_check",
+      "capture_photo"
     ],
     "document-detail": [
-      "documents"
+      "company_message_context",
+      "documents",
+      "entity_tags",
+      "other_items"
+    ],
+    "other-items": [
+      "dimensions",
+      "other_items"
+    ],
+    "other-item-new": [
+      "accrual_period",
+      "accrual_suggest",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "other_items",
+      "pending_documents"
+    ],
+    "other-item-detail": [
+      "accrual_period",
+      "accruals",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "list_nav",
+      "other_items",
+      "purchase_invoice"
+    ],
+    "other-item-edit": [
+      "accrual_period",
+      "accrual_suggest",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "other_items",
+      "pending_documents"
     ],
     "document-requests": [
+      "company_message_context",
       "document_requests"
     ],
     "payroll-dashboard": [
+      "databox",
       "payroll",
       "payroll_absence"
     ],
+    "payroll-month-guide": [
+      "databox",
+      "payroll"
+    ],
     "payroll-runs": [
+      "databox",
       "payroll"
     ],
     "payroll-payments": [
@@ -470,11 +740,15 @@
     "payroll-posting-reconciliation": [
       "payroll"
     ],
+    "payroll-posting-detail": [
+      "payroll"
+    ],
     "payroll-people": [
       "payroll"
     ],
     "payroll-quick-inputs": [
-      "payroll"
+      "payroll",
+      "payroll_absence"
     ],
     "payroll-components": [
       "payroll"
@@ -502,6 +776,9 @@
     "payroll-enforcement-cooperation": [
       "payroll"
     ],
+    "payroll-personnel-file": [
+      "payroll"
+    ],
     "payroll-insolvency": [
       "payroll"
     ],
@@ -512,14 +789,18 @@
       "payroll"
     ],
     "payroll-submissions": [
+      "checks",
       "databox",
       "payroll",
-      "period_filter"
+      "period_filter",
+      "reports"
     ],
     "payroll-submissions-tab": [
+      "checks",
       "databox",
       "payroll",
-      "period_filter"
+      "period_filter",
+      "reports"
     ],
     "payroll-settings": [
       "payroll"
@@ -541,80 +822,230 @@
       "codebookTransfer",
       "users"
     ],
+    "accounting-account-detail": [
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "other_items"
+    ],
     "accounting-journal": [
       "activation",
       "automation",
+      "bulk_actions",
+      "dimensions",
+      "document_list_filter",
       "documents",
+      "internal_documents",
+      "linked_documents",
+      "other_items"
+    ],
+    "accounting-journal-new": [
+      "dimensions"
+    ],
+    "accounting-internal-documents": [
+      "dimensions",
+      "document_list_filter",
+      "internal_documents"
+    ],
+    "accounting-internal-document-new": [
+      "dimensions",
+      "internal_documents",
+      "number_series"
+    ],
+    "accounting-internal-document-detail": [
+      "accruals",
+      "documents",
+      "internal_documents",
       "linked_documents"
     ],
+    "accounting-internal-document-edit": [
+      "dimensions",
+      "internal_documents",
+      "number_series"
+    ],
+    "accounting-accruals": [
+      "accruals"
+    ],
+    "accounting-accrual-new": [
+      "accruals"
+    ],
+    "accounting-accruals-takeover": [
+      "accruals"
+    ],
+    "accounting-accrual-detail": [
+      "accruals",
+      "list_nav"
+    ],
+    "accounting-accrual-edit": [
+      "accruals"
+    ],
+    "accounting-ai-assistant": [
+      "internal_documents",
+      "other_items"
+    ],
+    "accounting-journal-rebook": [
+      "bulk_actions",
+      "dimensions"
+    ],
     "accounting-setup-assistant": [
-      "imports"
+      "dimensions",
+      "documents",
+      "imports",
+      "linked_documents",
+      "other_items",
+      "purchase_invoice",
+      "vendor"
     ],
     "accounting-general-ledger": [
-      "activation"
+      "activation",
+      "dimensions"
     ],
     "accounting-trial-balance": [
-      "activation"
+      "activation",
+      "dimensions"
+    ],
+    "accounting-account-statement": [
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "other_items"
     ],
     "accounting-balance-sheet": [
       "activation",
-      "reports"
+      "dimensions",
+      "reports",
+      "taxReturn"
     ],
     "accounting-income-statement": [
       "activation",
-      "reports"
+      "dimensions",
+      "reports",
+      "taxReturn"
+    ],
+    "accounting-income-statement-by-function": [
+      "taxReturn"
+    ],
+    "accounting-dimension-profit": [
+      "dimensions"
+    ],
+    "accounting-joint-allocations": [
+      "dimensions"
+    ],
+    "accounting-nonprofit-membership": [
+      "dimensions",
+      "errors",
+      "number_template",
+      "payment_method",
+      "purchase_invoice",
+      "settings"
+    ],
+    "accounting-nonprofit-member-detail": [
+      "dimensions"
+    ],
+    "accounting-nonprofit-tax": [
+      "nonprofitTax",
+      "nonprofitTaxJ6",
+      "nonprofitTaxNative"
     ],
     "accounting-statement-mapping": [
       "settings"
     ],
+    "accounting-saldo": [
+      "other_items",
+      "purchase_invoice"
+    ],
     "accounting-document-completeness": [
       "documentCompleteness"
     ],
+    "accounting-unsettled-advances": [
+      "unsettledAdvances"
+    ],
     "accounting-balance-inventory": [
+      "accruals",
       "activation"
     ],
     "accounting-section18-statements": [
       "activation"
     ],
+    "accounting-parallel-run": [
+      "parallelRun"
+    ],
     "accounting-monthly-check": [
+      "accruals",
       "checks"
+    ],
+    "accounting-tax-base-adjustments": [
+      "taxReturn"
     ],
     "manual-posting-queue": [
       "manualQueue"
     ],
     "accounting-monthly-report": [
+      "dimensions",
       "monthly_report"
     ],
     "accounting-assets": [
       "codebookTransfer"
     ],
+    "accounting-asset-new": [
+      "dimensions"
+    ],
+    "accounting-asset-detail": [
+      "dimensions"
+    ],
+    "accounting-asset-edit": [
+      "dimensions"
+    ],
     "accounting-period-closing": [
-      "checks"
+      "accruals",
+      "checks",
+      "dimensions",
+      "fx504",
+      "nonprofitTax",
+      "securities504"
     ],
     "accounting-closing-package": [
       "reports"
     ],
     "accounting-cash": [
       "attachment_check",
-      "cash",
+      "dimensions",
+      "document_list_filter",
       "documents",
       "linked_documents"
     ],
     "accounting-cash-new": [
-      "cash",
+      "capture_photo",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "number_series",
       "purchase_invoice"
     ],
     "accounting-cash-edit": [
-      "cash",
+      "capture_photo",
+      "dimensions",
+      "documents",
+      "linked_documents",
+      "number_series",
       "purchase_invoice"
     ],
-    "accounting-cash-book": [
-      "cash"
-    ],
     "tax-evidence-cash-journal": [
+      "documents",
+      "linked_documents",
       "tax_evidence"
     ],
     "tax-evidence-receivables-payables": [
+      "tax_evidence"
+    ],
+    "tax-evidence-tax-estimate": [
+      "tax_evidence"
+    ],
+    "tax-evidence-expense-rules": [
+      "purchase_invoice",
+      "vendor"
+    ],
+    "tax-evidence-bank-rules": [
       "tax_evidence"
     ],
     "stock-items": [
@@ -623,8 +1054,10 @@
       "stock"
     ],
     "stock-item-new": [
+      "dimensions",
       "eshop",
       "markdown_editor",
+      "product_posting",
       "stock"
     ],
     "stock-item-detail": [
@@ -632,14 +1065,21 @@
       "stock"
     ],
     "stock-item-edit": [
+      "dimensions",
       "eshop",
       "markdown_editor",
+      "product_posting",
       "stock"
     ],
     "stock-documents": [
       "stock"
     ],
     "stock-opening-import": [
+      "eshop",
+      "imports",
+      "stock"
+    ],
+    "stock-history-import": [
       "eshop",
       "imports",
       "stock"
@@ -737,18 +1177,69 @@
       "shoptet"
     ],
     "eshop": [
+      "dimensions",
       "eshop",
       "imports",
+      "product_posting",
       "stock"
     ],
     "logbook": [
-      "cash",
       "logbook",
       "logbook_fuel"
+    ],
+    "property-registry": [
+      "propertyRegistry",
+      "propertySetup"
+    ],
+    "property-charges": [
+      "propertyCharges",
+      "propertyRegistry",
+      "propertySetup"
+    ],
+    "property-service-settlements": [
+      "propertyOpening",
+      "propertyPayments",
+      "propertyRegistry",
+      "propertySaldo",
+      "propertySettlements"
+    ],
+    "accounting-securities-debt": [
+      "securities504"
+    ],
+    "accounting-framework-conversion": [
+      "frameworkConversion"
+    ],
+    "property-service-lifecycles": [
+      "propertyServiceLifecycle"
+    ],
+    "property-funds": [
+      "propertyFunds",
+      "propertyRegistry"
+    ],
+    "property-openings": [
+      "propertyOpening",
+      "propertyRegistry"
+    ],
+    "property-payments": [
+      "propertyCharges",
+      "propertyPayments",
+      "propertyRegistry",
+      "propertySaldo"
+    ],
+    "property-charge-issues": [
+      "propertyCharges",
+      "propertyIssuance",
+      "propertyRegistry",
+      "propertySetup"
+    ],
+    "group-stats": [
+      "errors",
+      "group_stats"
     ],
     "stats": [
       "dashboard",
       "errors",
+      "other_items",
       "project",
       "stats"
     ],
@@ -756,22 +1247,33 @@
       "costs",
       "dashboard",
       "errors",
+      "other_items",
       "purchase_invoice"
+    ],
+    "dimension-stats": [
+      "dimensions"
     ],
     "bank-statements": [
       "activation",
       "automation",
-      "bank",
       "bank_accounts",
       "bank_connection",
+      "bulk_actions",
+      "company_message_context",
       "creditas_bank",
+      "dimensions",
+      "document_list_filter",
       "document_requests",
       "documents",
+      "email_oversized",
       "errors",
       "kb_plus",
       "linked_documents",
+      "number_template",
+      "other_items",
       "payment_method",
       "purchase_invoice",
+      "settings",
       "vendor"
     ],
     "gopay": [
@@ -780,13 +1282,18 @@
     "bank-detail": [
       "activation",
       "automation",
-      "bank",
+      "company_message_context",
+      "dimensions",
+      "document_list_filter",
       "document_requests",
       "documents",
       "errors",
       "linked_documents",
+      "number_template",
+      "other_items",
       "payment_method",
       "purchase_invoice",
+      "settings",
       "vendor"
     ],
     "activity-log": [
@@ -799,44 +1306,84 @@
       "cron_jobs",
       "diagnostics"
     ],
+    "admin-instance": [
+      "instance_admin"
+    ],
     "admin-users": [
+      "instance_admin",
       "roles",
       "settings",
+      "user_sessions",
       "users"
     ],
     "admin-roles": [
+      "client_mcp",
       "permissions",
       "roles"
     ],
     "admin-settings": [
       "activation",
       "automation",
+      "company_email_templates",
+      "company_profile",
+      "dimensions",
       "domains",
+      "invoice_default_note",
+      "number_series",
+      "number_template",
+      "purchase_invoice",
+      "refundInvoice",
       "settings",
-      "stock"
+      "stock",
+      "users",
+      "workReportDisplay"
     ],
     "accounting-activation": [
       "activation"
     ],
     "admin-branding": [
-      "settings"
+      "settings",
+      "stock",
+      "workReportDisplay"
     ],
     "admin-suppliers": [
+      "aiGateway",
       "settings"
+    ],
+    "payment-cards": [
+      "automation",
+      "other_items",
+      "purchase_invoice"
+    ],
+    "credit-cards": [
+      "credit_cards"
+    ],
+    "credit-card-detail": [
+      "automation",
+      "credit_cards",
+      "other_items",
+      "purchase_invoice"
     ],
     "admin-codebooks": [
       "expense_categories",
+      "number_template",
       "oss_rates",
       "public_holidays",
       "revenue_categories",
+      "settings",
       "vat_classifications"
     ],
     "admin-tax-constants": [
       "expense_categories",
+      "number_template",
       "oss_rates",
       "public_holidays",
       "revenue_categories",
+      "settings",
       "vat_classifications"
+    ],
+    "company-dimensions": [
+      "dimensions"
     ],
     "admin-electronic-signatures": [
       "electronic_signatures",
@@ -851,29 +1398,39 @@
     "admin-isds-gateway": [
       "databox"
     ],
+    "admin-access-credentials": [
+      "isdsAccess",
+      "reports"
+    ],
     "isds-gateway-callback": [
       "databox"
     ],
     "admin-bank-rule-templates": [
-      "bank",
       "bank_template_admin"
     ],
     "templates": [
       "activation",
       "automation",
-      "bank",
+      "bank_template_admin",
+      "dimensions",
       "purchase_invoice",
       "template_tools",
       "vendor"
     ],
     "tools": [
-      "cash",
-      "codebookTransfer"
+      "codebookTransfer",
+      "other_items"
     ],
     "admin-integrations": [
       "aiGateway",
       "automation",
+      "errors",
       "integrations"
+    ],
+    "crm-dashboard": [
+      "errors",
+      "group_stats",
+      "other_items"
     ],
     "portfolio-overview": [
       "portfolio"
@@ -881,7 +1438,7 @@
     "automation-cockpit": [
       "activation",
       "automation",
-      "bank",
+      "dimensions",
       "imports",
       "purchase_invoice",
       "settings",
@@ -894,6 +1451,11 @@
       "reports"
     ],
     "reports-dph-book": [
+      "dimensions",
+      "reports"
+    ],
+    "reports-vat-by-dimension": [
+      "dimensions",
       "reports"
     ],
     "reports-s74b": [
@@ -927,12 +1489,20 @@
       "foreign_income"
     ],
     "reports-submissions": [
+      "checks",
+      "databox",
+      "reports"
+    ],
+    "reports-submissions-kh-evidence": [
       "reports"
     ],
     "reports-monthly-export": [
       "reports"
     ],
     "reports-oss": [
+      "reports"
+    ],
+    "reports-oss-threshold": [
       "reports"
     ],
     "tax-optimizer": [
@@ -956,7 +1526,12 @@
       "errors"
     ],
     "admin-price-list": [
-      "price_list"
+      "price_list",
+      "work_report_billing"
+    ],
+    "admin-work-report-billing-templates": [
+      "price_list",
+      "work_report_billing"
     ],
     "admin-price-list-new": [
       "price_list"
@@ -964,31 +1539,50 @@
     "admin-price-list-edit": [
       "price_list"
     ],
+    "admin-price-list-view": [
+      "price_list"
+    ],
     "recurring": [
+      "entity_tags",
       "recurring"
     ],
     "recurring-new": [
+      "dimensions",
+      "documents",
+      "entity_tags",
       "errors",
+      "integrations",
+      "number_template",
       "payment_method",
       "project",
       "purchase_invoice",
       "recurring",
-      "time_billing"
+      "settings",
+      "time_billing",
+      "work_report_billing"
     ],
     "recurring-detail": [
       "payment_method",
       "recurring"
     ],
     "recurring-edit": [
+      "dimensions",
+      "documents",
+      "entity_tags",
       "errors",
+      "integrations",
+      "number_template",
       "payment_method",
       "project",
       "purchase_invoice",
       "recurring",
-      "time_billing"
+      "settings",
+      "time_billing",
+      "work_report_billing"
     ],
     "admin-diagnostics": [
-      "diagnostics"
+      "diagnostics",
+      "instance_admin"
     ],
     "admin-support": [
       "support_page"
@@ -1004,10 +1598,14 @@
       "mfa_setup",
       "recovery_codes"
     ],
+    "profile-display": [
+      "reports"
+    ],
     "profile-api-tokens": [
       "api_tokens"
     ],
     "profile-mcp-server": [
+      "client_mcp",
       "mcp_server_page"
     ]
   }

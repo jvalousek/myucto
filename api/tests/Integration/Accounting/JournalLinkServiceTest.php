@@ -74,6 +74,19 @@ final class JournalLinkServiceTest extends BankPostingTestCase
         self::assertSame('invoice-detail', $fromBank['items'][0]['route']['name']);
     }
 
+    public function testDocumentTitlesShowNumberAndLeaveDeletedDocumentEmpty(): void
+    {
+        $invoiceId = $this->saleInvoice('JL0099', $this->client('Odběratel JL číslo'), 100.0);
+
+        $links = $this->links->withDocumentTitles($this->supplierId, [
+            ['doc_type' => 'invoice', 'doc_id' => $invoiceId, 'note' => 'Zápočet'],
+            ['doc_type' => 'invoice', 'doc_id' => 2147483000],
+        ]);
+
+        self::assertSame(['doc_type' => 'invoice', 'doc_id' => $invoiceId, 'note' => 'Zápočet', 'doc_title' => 'JL0099'], $links[0]);
+        self::assertNull($links[1]['doc_title']);
+    }
+
     public function testDuplicatePaymentEdgesYieldSingleItem(): void
     {
         $clientId  = $this->client('Odběratel JL dedup');
@@ -150,7 +163,7 @@ final class JournalLinkServiceTest extends BankPostingTestCase
         foreach ([$linkedInvoice, $linkedBank, $lonelyInvoice, $lonelyBank, $closing] as $id) {
             $page[] = $this->journal->find($id, $this->supplierId);
         }
-        $map = $this->links->hasRelatedMap($this->supplierId, $page);
+        $map = $this->links->hasRelatedMap($this->supplierId, $page, \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
 
         foreach ($page as $entry) {
             $entryId  = (int) $entry['id'];
@@ -179,7 +192,7 @@ final class JournalLinkServiceTest extends BankPostingTestCase
         ] as [$type, $sourceId]) {
             $related = $this->links->related($this->supplierId, [
                 'id' => 0, 'source_type' => $type, 'source_id' => $sourceId,
-            ]);
+            ], \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
             self::assertSame([], $related['items'], "{$type}/{$sourceId} nesmí mít protějšky.");
         }
     }
@@ -194,7 +207,7 @@ final class JournalLinkServiceTest extends BankPostingTestCase
 
         $related = $this->links->related($this->supplierId + 99999, [
             'id' => 0, 'source_type' => 'invoice', 'source_id' => $invoiceId,
-        ]);
+        ], \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
         self::assertSame([], $related['items'], 'Vazby cizího tenanta nesmí prosáknout.');
     }
 
@@ -218,6 +231,99 @@ final class JournalLinkServiceTest extends BankPostingTestCase
         self::assertSame('not_found', $missing['body']['error']['code']);
     }
 
+    /**
+     * Úhrada zálohy: záloha (proforma) vlastní zápis nemá, zaúčtuje se jen banka.
+     * Bankovní zápis proto musí vést i na daňový doklad k platbě a konečnou fakturu
+     * téže zálohy, a oba doklady zpátky na úhradu zálohy. Odznak musí sedět s panelem.
+     */
+    public function testAdvancePaymentLinksTaxDocumentAndFinalInvoice(): void
+    {
+        $clientId = $this->client('Odběratel JL záloha');
+        $proforma = $this->saleInvoice('JL0101', $clientId, 1210.0, 'proforma', 'paid');
+        $txId     = $this->transaction($this->statement(), 1210.0, ['variable_symbol' => 'JL0101']);
+        $this->invoicePayment($proforma, $txId, 1210.0);
+        $bankEntry = $this->postPredpis('bank', $txId, '221', '324', 1210.0);
+
+        $ddkp = $this->saleInvoice('JL0102', $clientId, 1210.0, 'tax_document', 'paid');
+        $final = $this->saleInvoice('JL0103', $clientId, 1210.0);
+        $this->db->pdo()->prepare('UPDATE invoices SET parent_invoice_id = ? WHERE id IN (?, ?)')
+            ->execute([$proforma, $ddkp, $final]);
+        $ddkpEntry  = $this->postPredpis('invoice', $ddkp, '324', '343', 210.0);
+        $finalEntry = $this->postPredpis('invoice', $final, '311', '604', 1210.0);
+
+        $fromBank = $this->related($bankEntry)['items'];
+        $docs = array_map(static fn (array $i): string => $i['source_type'] . ':' . $i['source_id'], $fromBank);
+        self::assertContains('invoice:' . $proforma, $docs, 'Banka vede na zálohu.');
+        self::assertContains('invoice:' . $ddkp, $docs, 'Banka vede na daňový doklad k platbě.');
+        self::assertContains('invoice:' . $final, $docs, 'Banka vede na konečnou fakturu.');
+        $postable = [];
+        foreach ($fromBank as $i) {
+            $postable[$i['source_type'] . ':' . $i['source_id']] = $i['postable'];
+        }
+        self::assertFalse($postable['invoice:' . $proforma], 'Proforma se neúčtuje — chybějící zápis není nález.');
+        self::assertTrue($postable['invoice:' . $ddkp]);
+
+        foreach ([$ddkpEntry, $finalEntry] as $entryId) {
+            $payments = array_values(array_filter(
+                $this->related($entryId)['items'],
+                static fn (array $i): bool => $i['source_type'] === 'bank',
+            ));
+            self::assertCount(1, $payments, "Zápis #{$entryId} ukazuje úhradu zálohy.");
+            self::assertSame($txId, $payments[0]['source_id']);
+            self::assertSame($bankEntry, $payments[0]['entry_id'], 'S jejím zaúčtováním.');
+            self::assertSame(1210.0, (float) $payments[0]['allocated_amount']);
+        }
+
+        $page = array_map(fn (int $id): array => $this->journal->find($id, $this->supplierId), [$bankEntry, $ddkpEntry, $finalEntry]);
+        $map = $this->links->hasRelatedMap($this->supplierId, $page, \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
+        foreach ([$bankEntry, $ddkpEntry, $finalEntry] as $id) {
+            self::assertArrayHasKey($id, $map, "Odznak u zápisu #{$id} chybí, panel přitom vazbu má.");
+        }
+    }
+
+    /** Zrcadlo pro přijatou stranu: zálohová PF, přijatý DDKP a konečná faktura. */
+    public function testPurchaseAdvancePaymentLinksTaxDocumentAndFinalInvoice(): void
+    {
+        $vendorId = $this->client('Dodavatel JL záloha');
+        $advance  = $this->purchaseInvoice('JLA-1', $vendorId, 1210.0, 'advance');
+        $txId     = $this->transaction($this->statement(), -1210.0);
+        $this->paymentMatch($txId, $advance, 1210.0);
+        $bankEntry = $this->postPredpis('bank', $txId, '314', '221', 1210.0);
+
+        $ddkp  = $this->purchaseInvoice('JLA-2', $vendorId, 1210.0, 'tax_document');
+        $final = $this->purchaseInvoice('JLA-3', $vendorId, 1210.0);
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE purchase_invoices SET parent_purchase_invoice_id = ? WHERE id = ?')->execute([$advance, $ddkp]);
+        $pdo->prepare('UPDATE purchase_invoices SET advance_purchase_invoice_id = ? WHERE id = ?')->execute([$advance, $final]);
+        $ddkpEntry  = $this->postPredpis('purchase_invoice', $ddkp, '343', '314', 210.0);
+        $finalEntry = $this->postPredpis('purchase_invoice', $final, '518', '321', 1210.0);
+
+        $items = $this->related($bankEntry)['items'];
+        $docs = array_map(static fn (array $i): string => $i['source_type'] . ':' . $i['source_id'], $items);
+        self::assertContains('purchase_invoice:' . $advance, $docs);
+        foreach ($items as $i) {
+            if ($i['source_type'] === 'purchase_invoice') {
+                self::assertSame($i['source_id'] !== $advance, $i['postable'], 'Zálohová PF se neúčtuje, ostatní ano.');
+            }
+        }
+        self::assertContains('purchase_invoice:' . $ddkp, $docs);
+        self::assertContains('purchase_invoice:' . $final, $docs);
+
+        foreach ([$ddkpEntry, $finalEntry] as $entryId) {
+            $payments = array_values(array_filter(
+                $this->related($entryId)['items'],
+                static fn (array $i): bool => $i['source_type'] === 'bank',
+            ));
+            self::assertCount(1, $payments, "Zápis #{$entryId} ukazuje úhradu zálohy.");
+            self::assertSame($bankEntry, $payments[0]['entry_id']);
+        }
+
+        $page = array_map(fn (int $id): array => $this->journal->find($id, $this->supplierId), [$ddkpEntry, $finalEntry]);
+        $map = $this->links->hasRelatedMap($this->supplierId, $page, \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
+        self::assertArrayHasKey($ddkpEntry, $map);
+        self::assertArrayHasKey($finalEntry, $map);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     /** @return array{items:list<array<string,mixed>>, truncated:bool} */
@@ -225,7 +331,7 @@ final class JournalLinkServiceTest extends BankPostingTestCase
     {
         $entry = $this->journal->find($entryId, $this->supplierId);
         self::assertIsArray($entry, "Zápis #{$entryId} nenalezen.");
-        return $this->links->related($this->supplierId, $entry);
+        return $this->links->related($this->supplierId, $entry, \MyInvoice\Service\Accounting\JournalRelatedAccess::all());
     }
 
     /** payment_matches pro VYDANOU fakturu (base třída umí jen přijatou). */

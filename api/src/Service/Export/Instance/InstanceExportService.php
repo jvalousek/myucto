@@ -9,6 +9,7 @@ use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Config\RuntimePaths;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ImportJobRepository;
+use MyInvoice\Service\Accounting\Dimension\SharedDimensionReferences;
 use MyInvoice\Service\Backup\BackupFileCollector;
 use MyInvoice\Service\Backup\ReadableDocumentArchiveLayout;
 use MyInvoice\Service\Cron\BackupEncryption;
@@ -35,6 +36,7 @@ use Psr\Log\LoggerInterface;
  * Co je uvnitř (viz `CTI-MNE.txt` v archivu):
  *   data/{tabulka}.jsonl   strojově čitelný export všech agend (JSON Lines)
  *   shared/payroll/…       globální mzdové podklady nutné k obnově
+ *   shared/dimensions/…    dimenze skupiny firem, na které data firmy odkazují
  *   doklady/{rok}/…        PDF a ISDOC vydaných, PDF přijatých, výpisy z účtu
  *   prilohy/…              skeny, přílohy deníku (§ 33a), dokumenty DMS, mzdové doklady
  *   manifest.json          co v archivu je, kolik toho je, k jakému datu, jaká verze
@@ -83,7 +85,8 @@ final class InstanceExportService
     ];
 
     /** Verze formátu archivu — čtečky se podle ní mají rozhodovat. */
-    private const FORMAT_VERSION = 6;
+    public const FORMAT_VERSION = 6;
+    public const FORMAT = 'myucto-instance-export';
 
     public const SHARED_TABLES = [
         'countries', 'vat_rates', 'units', 'email_templates', 'tax_constants', 'exchange_rates',
@@ -476,7 +479,7 @@ final class InstanceExportService
             }
             $this->step($jobId, $progress, 'Manifest a kontrolní součty');
             $manifest = [
-                'format' => 'myucto-instance-export',
+                'format' => self::FORMAT,
                 'version' => self::FORMAT_VERSION,
                 'app_version' => $this->appVersion(),
                 'schema_version' => $this->schemaVersion(),
@@ -492,7 +495,7 @@ final class InstanceExportService
                     'vat_period' => $supplier['vat_period'] ?? null,
                 ],
                 'restore' => [
-                    'format' => 'myucto-instance-export',
+                    'format' => self::FORMAT,
                     'compatibility' => 'Obnova do čisté, předem migrované databáze stejné nebo novější verze MyÚčto.',
                     'available' => in_array(self::PART_RESTORE, $parts, true),
                     'files' => $restoreAssets['files'],
@@ -793,6 +796,7 @@ final class InstanceExportService
         $sharedPayrollTables = $this->exportSharedPayrollTables($archive, $workDir);
         $sharedTables = $this->exportSharedTables($archive, $workDir);
         $identity = $this->exportIdentity($archive, $supplierId, $workDir);
+        $sharedDimensions = $this->exportSharedDimensions($archive, $supplierId, $workDir);
         // Dočasné soubory drží ZipArchive až do close — vynutíme zápis, ať se uvolní.
         $archive->flushNow();
 
@@ -806,6 +810,9 @@ final class InstanceExportService
             'shared_payroll_note' => 'Globální legislativní podklady a výpočetní obsah správcovských '
                 . 'odchylek jsou součástí obnovy. Identita správců, jejich důvody ani globální audit se neexportují.',
             'identity' => $identity,
+            'shared_dimensions' => $sharedDimensions,
+            'shared_dimensions_note' => 'Typy a hodnoty dimenzí skupiny firem, na které odkazují data firmy. '
+                . 'Patří skupině, ne firmě: obnova je v cíli dohledá ve skupině cílové firmy podle kódu, nezakládá je.',
             'skipped_tables' => array_diff_key(
                 $this->scopes->skipped(),
                 array_fill_keys([...self::SHARED_PAYROLL_TABLES, ...self::SHARED_TABLES], true),
@@ -887,6 +894,40 @@ final class InstanceExportService
             ];
         }
         return $tables;
+    }
+
+    /**
+     * Sdílené dimenze skupiny firem (supplier_id IS NULL), na které odkazují data firmy
+     * ({@see SharedDimensionReferences}). Tenantový filtr je nevybere, přiřazení firmy na ně
+     * ale míří: bez nich by archiv nesl ID hodnot bez kódu a názvu a obnova by je neuměla
+     * dohledat. Jen odkazované řádky, ne celý číselník skupiny.
+     *
+     * @return array<string,array<string,mixed>>
+     */
+    private function exportSharedDimensions(InstanceExportArchive $archive, int $supplierId, string $workDir): array
+    {
+        $refs = SharedDimensionReferences::collect($this->db->pdo(), $supplierId, $this->db->schemaSnapshot()['columns']);
+        $out = [];
+        foreach (['dimension_types' => $refs['type_ids'], 'dimension_values' => $refs['value_ids']] as $table => $ids) {
+            $columns = $this->exportableColumns($table);
+            if ($columns === null || $ids === []) {
+                continue;
+            }
+            $select = implode(', ', array_map(static fn (string $column): string => '`' . $column . '`', $columns['exported']));
+            $rows = [];
+            foreach (array_chunk($ids, 500) as $chunk) {
+                $stmt = $this->db->pdo()->prepare('SELECT ' . $select . ' FROM `' . $table . '` WHERE supplier_id IS NULL AND id IN ('
+                    . implode(', ', array_fill(0, count($chunk), '?')) . ') ORDER BY id');
+                $stmt->execute($chunk);
+                array_push($rows, ...$stmt->fetchAll(PDO::FETCH_ASSOC));
+            }
+            $tmp = $workDir . DIRECTORY_SEPARATOR . 'shared-dimensions-' . $table . '.jsonl';
+            $count = $this->writeRowsJsonl($rows, $tmp);
+            $entry = 'shared/dimensions/' . $table . '.jsonl';
+            $archive->addFile($entry, $tmp, deleteAfterFlush: true);
+            $out[$table] = ['rows' => $count, 'entry' => $entry, 'scope' => 'supplier_group_shared', 'redacted_columns' => $columns['redacted']];
+        }
+        return $out;
     }
 
     /**
@@ -997,7 +1038,9 @@ final class InstanceExportService
         // nezůstaly v nové databázi viset.
         foreach ($this->scopes->resolveAll($supplierId) as $scope) {
             foreach ($scope->columns as $column) {
-                if ($column !== 'user_id' && !str_ends_with($column, '_by')) {
+                $messageAuthor = $scope->table === 'company_messages' && $column === 'author_id';
+                $messageAssignee = $scope->table === 'company_message_topics' && $column === 'assignee_user_id';
+                if ($column !== 'user_id' && !str_ends_with($column, '_by') && !$messageAuthor && !$messageAssignee) {
                     continue;
                 }
                 $sql = 'SELECT DISTINCT `' . $column . '` FROM `' . $scope->table . '` WHERE ' . $scope->where
@@ -1139,6 +1182,9 @@ final class InstanceExportService
         $columns = implode(', ', array_map(static fn (string $c): string => '`' . $c . '`', $scope->columns));
         $fh = $this->openForWrite($filePath);
         $rows = 0;
+        $batchSize = in_array('attachment_content', $scope->columns, true) && $scope->table === 'company_messages'
+            ? 1
+            : self::BATCH;
         try {
             $lastKey = null;
             $offset = 0;
@@ -1148,11 +1194,11 @@ final class InstanceExportService
                     // s rostoucím offsetem (OFFSET 500000 znamená přeskákat 500k řádků).
                     $sql = 'SELECT ' . $columns . ' FROM `' . $scope->table . '` WHERE ' . $scope->where
                         . ($lastKey !== null ? ' AND `' . $scope->keysetPk . '` > ?' : '')
-                        . ' ORDER BY `' . $scope->keysetPk . '` LIMIT ' . self::BATCH;
+                        . ' ORDER BY `' . $scope->keysetPk . '` LIMIT ' . $batchSize;
                     $params = $lastKey !== null ? [...$scope->params, $lastKey] : $scope->params;
                 } else {
                     $sql = 'SELECT ' . $columns . ' FROM `' . $scope->table . '` WHERE ' . $scope->where
-                        . ' ORDER BY ' . $scope->orderBy . ' LIMIT ' . self::BATCH . ' OFFSET ' . $offset;
+                        . ' ORDER BY ' . $scope->orderBy . ' LIMIT ' . $batchSize . ' OFFSET ' . $offset;
                     $params = $scope->params;
                 }
                 $stmt = $pdo->prepare($sql);
@@ -1190,7 +1236,7 @@ final class InstanceExportService
                 } else {
                     $offset += $batchCount;
                 }
-                if ($batchCount < self::BATCH) {
+                if ($batchCount < $batchSize) {
                     break;
                 }
             }
@@ -1277,7 +1323,7 @@ final class InstanceExportService
                 }
             }
             try {
-                $invoice = $this->invoiceRepo->find($id);
+                $invoice = $this->invoiceRepo->find($id, includeImportedCzk: true);
                 if ($invoice !== null) {
                     $archive->addString("doklady/{$year}/vydane-faktury-isdoc/{$base}.isdoc", $this->isdoc->buildXml($invoice));
                     $summary['vydane_isdoc']++;
@@ -1484,9 +1530,11 @@ final class InstanceExportService
             [RuntimePaths::storage('payroll-documents/sup-' . $supplierId), null, 'prilohy/mzdy'],
             [RuntimePaths::storage('payroll-payment-exports/sup-' . $supplierId), null, 'prilohy/mzdove-platebni-exporty'],
             [RuntimePaths::storage('payroll-period-exports/sup-' . $supplierId), null, 'prilohy/mzdove-obdobi'],
+            [RuntimePaths::storage('payroll-personnel/sup-' . $supplierId), null, 'prilohy/personalni-spisy'],
             [RuntimePaths::storage('invoices') . '/sup-' . $supplierId . '/_archive', null, 'prilohy/vydane-faktury-archiv'],
             [RuntimePaths::storage('invoices') . '/sup-' . $supplierId . '/attachments', null, 'prilohy/vydane-faktury-prilohy'],
             [RuntimePaths::storage('archives/sup-' . $supplierId), null, 'prilohy/ucetni-archivy'],
+            [RuntimePaths::storage('offers/sup-' . $supplierId), null, 'prilohy/nabidky'],
         ];
         $skipped = [];
         $files = BackupFileCollector::collect(
@@ -1740,6 +1788,8 @@ final class InstanceExportService
             '               Tabulek: ' . $sharedPayrollTableCount . '; neobsahují data jiných firem.',
             'shared/config  Globální číselníky, historické kurzy, vlastní daňové konstanty',
             '               a sdílené e-mailové šablony instance bez identit správců.',
+            'shared/dimensions Typy a hodnoty dimenzí skupiny firem, na které odkazují data',
+            '               firmy (kódy a názvy k ID v přiřazeních dimenzí). Jen je-li co nést.',
             'doklady/       PDF dokladů po LETECH a agendách (vydané faktury, přijaté faktury,',
             '               výpisy z účtu) a ISDOC vydaných faktur. Tohle je část, kterou',
             '               v praxi potřebuješ nejčastěji — otevře ji jakákoli čtečka PDF.',
@@ -1784,7 +1834,8 @@ final class InstanceExportService
         $lines[] = 'Mzdové osobní údaje a platební exporty zůstávají uvnitř kontextově zašifrované;';
         $lines[] = 'pro jejich čtení po obnově musí cílová instalace bezpečně převzít původní';
         $lines[] = 'app.secret_encryption_key (nebo jej ponechat mezi previous keys). Klíč v archivu není.';
-        $lines[] = 'Zachovej také původní app.payroll_hash_key; pokud nebyl nastavený, původní app.pepper.';
+        $lines[] = 'Zachovej také původní app.payroll_hash_key; pokud nebyl nastavený, musí mít cílová';
+        $lines[] = 'instalace app.payroll_hash_key PRÁZDNÝ (i když ho instalátor vygeneroval) a původní app.pepper.';
         $lines[] = 'Bez tohoto hashovacího klíče nelze ověřovat a dohledávat původní mzdové osobní údaje.';
         $lines[] = 'Tyto klíče přenes odděleně a bezpečně, nejsou součástí ZIPu.';
         $lines[] = 'Chybějící zdrojové soubory nelze exportem opravit. Náhradní PDF jsou označena';

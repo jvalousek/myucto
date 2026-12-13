@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Run;
 
+use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Payroll\Payment\PayrollEnforcementLiabilityMaterializer;
 use MyInvoice\Service\Payroll\Payment\PayrollHealthInsuranceLiabilityMaterializer;
 use MyInvoice\Service\Payroll\Payment\PayrollIncomeTaxLiabilityMaterializer;
@@ -45,6 +46,7 @@ final class PayrollRunPaymentPreparationService
         private readonly PayrollEnforcementLiabilityMaterializer $enforcement,
         private readonly PayrollRiskySavingsLiabilityMaterializer $riskySavings,
         private readonly PayrollProductionGate $productionGate,
+        private readonly Connection $db,
     ) {}
 
     /**
@@ -63,7 +65,7 @@ final class PayrollRunPaymentPreparationService
             );
         }
         $this->productionGate->assertActive($supplierId);
-        $this->assertPayoutRules($inputSnapshot);
+        $this->assertPayoutRules($inputSnapshot, $this->withoutPayout($supplierId, $revisionId));
 
         $liabilityIds = [];
         $createdCount = 0;
@@ -108,6 +110,18 @@ final class PayrollRunPaymentPreparationService
         ] as $liabilityKind => $materialize) {
             try {
                 $result = $materialize();
+            } catch (PayrollRunSnapshotFixableException $exception) {
+                // Údaj, který účetní doplní sama: odkaz na místo opravy se musí
+                // dostat až do běhu, jinak zůstane jen věta bez cesty dál.
+                throw new PayrollRunSnapshotFixableException(
+                    $exception->findingCode,
+                    sprintf(
+                        'Platby nelze připravit: závazky %s se nepodařilo vytvořit. %s',
+                        self::KIND_LABELS[$liabilityKind],
+                        $exception->getMessage(),
+                    ),
+                    $exception->remediationPath,
+                );
             } catch (\InvalidArgumentException|\DomainException $exception) {
                 throw new \DomainException(sprintf(
                     'Platby nelze připravit: závazky %s se nepodařilo vytvořit. %s',
@@ -135,11 +149,60 @@ final class PayrollRunPaymentPreparationService
      *
      * @param array<string,mixed> $inputSnapshot
      */
-    private function assertPayoutRules(array $inputSnapshot): void
+    /**
+     * Osoby revize, kterým se nic nevyplácí (výplata po exekucích nulová nebo záporná):
+     * závazek čisté mzdy jim nevzniká, takže výplatní pravidlo nepotřebují
+     * ({@see PayrollNetWageLiabilityMaterializer}).
+     *
+     * @return array<int,true>
+     */
+    private function withoutPayout(int $supplierId, int $revisionId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT employee_id FROM payroll_run_persons
+              WHERE supplier_id = ? AND revision_id = ? AND status = 'calculated'
+                AND CAST(JSON_VALUE(result_json, '$.payable_after_enforcement_minor') AS SIGNED) <= 0"
+        );
+        $stmt->execute([$supplierId, $revisionId]);
+
+        return array_fill_keys(array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN)), true);
+    }
+
+    /**
+     * @param array<int,true> $withoutPayout osoby, kterým se nic nevyplácí
+     */
+    private function assertPayoutRules(array $inputSnapshot, array $withoutPayout = []): void
+    {
+        $people = self::missingPayoutRules($inputSnapshot, $withoutPayout);
+        if ($people === []) {
+            return;
+        }
+        $missing = array_column($people, 'label');
+        sort($missing, SORT_STRING);
+
+        $message = sprintf(
+            count($missing) === 1
+                ? 'Platby nelze připravit: %s nemá nastavené výplatní pravidlo, '
+                    . 'takže není kam poslat čistou mzdu. Na kartě zaměstnance '
+                    . 'doplňte výplatní pravidlo. Pak u běhu zvolte Vyžádat opravu '
+                    . 'a mzdy přepočítejte, aby se pravidlo použilo v nové revizi.'
+                : 'Platby nelze připravit: výplatní pravidlo chybí těmto lidem: %s. '
+                    . 'Není kam poslat jejich čistou mzdu. Doplňte jim výplatní '
+                    . 'pravidlo v kartě zaměstnance, pak u mzdového běhu '
+                    . 'vyžádejte opravu a znovu ho spočítejte - do zmrazených '
+                    . 'podkladů se nová pravidla dostanou až novou revizí.',
+            implode(', ', $missing),
+        );
+        $code = 'payout_rule_missing';
+        $guidance = PayrollRunIssueGuidance::describe($code, count($people) === 1 ? $people[0]['entity_id'] : null);
+        throw new PayrollRunSnapshotFixableException($code, $message, $guidance['remediation_path']);
+    }
+
+    public static function missingPayoutRules(array $inputSnapshot, array $withoutPayout = []): array
     {
         $people = $inputSnapshot['people'] ?? null;
         if (!is_array($people)) {
-            return;
+            return [];
         }
         $missing = [];
         foreach ($people as $person) {
@@ -155,32 +218,19 @@ final class PayrollRunPaymentPreparationService
                 continue;
             }
             $rules = $person['payout_rules'] ?? null;
-            if (is_array($rules) && $rules !== []) {
+            if ((is_array($rules) && $rules !== []) || isset($withoutPayout[$employeeId])) {
                 continue;
             }
             $name = $employee['full_name'] ?? null;
-            $missing[] = is_string($name) && trim($name) !== ''
-                ? trim($name)
-                : "zaměstnanec č. {$employeeId}";
+            $missing[] = [
+                'entity_type' => 'employee',
+                'entity_id' => $employeeId,
+                'label' => is_string($name) && trim($name) !== ''
+                    ? trim($name)
+                    : "zaměstnanec č. {$employeeId}",
+            ];
         }
-        if ($missing === []) {
-            return;
-        }
-        sort($missing, SORT_STRING);
 
-        throw new \DomainException(sprintf(
-            count($missing) === 1
-                ? 'Platby nelze připravit: %s nemá nastavené výplatní pravidlo, '
-                    . 'takže není kam poslat čistou mzdu. Doplňte mu výplatní '
-                    . 'pravidlo v kartě zaměstnance, pak u mzdového běhu '
-                    . 'vyžádejte opravu a znovu ho spočítejte — do zmrazených '
-                    . 'podkladů se nové pravidlo dostane až novou revizí.'
-                : 'Platby nelze připravit: výplatní pravidlo chybí těmto lidem: %s. '
-                    . 'Není kam poslat jejich čistou mzdu. Doplňte jim výplatní '
-                    . 'pravidlo v kartě zaměstnance, pak u mzdového běhu '
-                    . 'vyžádejte opravu a znovu ho spočítejte — do zmrazených '
-                    . 'podkladů se nová pravidla dostanou až novou revizí.',
-            implode(', ', $missing),
-        ));
+        return $missing;
     }
 }

@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { ref } from 'vue'
+import { ref, type ComponentPublicInstance } from 'vue'
+type SelectInstance = ComponentPublicInstance<{ modelValue: unknown }>
+
+vi.mock('@/components/workspace/WorkspaceTeleport.vue', () => ({ default: { template: '<div><slot /></div>' } }))
 
 const m = vi.hoisted(() => ({
   approveInputsBatch: vi.fn(),
+  roundInputsWholeCrowns: vi.fn(),
   exportInputs: vi.fn(),
   routeQuery: {} as Record<string, string | string[]>,
   routerReplace: vi.fn(),
   components: vi.fn(),
+  componentCatalog: vi.fn(),
+  minimumRules: { non_monetary: 'excluded', codes: {} as Record<string, string>, kinds: { bonus: 'included', base_wage: 'included' } as Record<string, string>, fallback: 'manual_review' },
   recurringComponents: vi.fn(),
   inputs: vi.fn(),
   people: vi.fn(),
@@ -21,6 +27,7 @@ const m = vi.hoisted(() => ({
   deleteComponent: vi.fn(),
   deleteRecurringComponent: vi.fn(),
   createComponent: vi.fn(),
+  updateComponent: vi.fn(),
   createRecurringComponent: vi.fn(),
   createInput: vi.fn(),
   previewInput: vi.fn(),
@@ -45,6 +52,7 @@ vi.mock('vue-router', async (importOriginal) => ({
 vi.mock('@/api/payroll', () => ({
   payrollApi: {
     components: m.components,
+    componentCatalog: m.componentCatalog,
     recurringComponents: m.recurringComponents,
     inputs: m.inputs,
     people: m.people,
@@ -58,7 +66,7 @@ vi.mock('@/api/payroll', () => ({
     previewInputImport: m.previewInputImport,
     applyInputImport: m.applyInputImport,
     createComponent: m.createComponent,
-    updateComponent: vi.fn(),
+    updateComponent: m.updateComponent,
     createRecurringComponent: m.createRecurringComponent,
     updateRecurringComponent: vi.fn(),
     deleteRecurringComponent: m.deleteRecurringComponent,
@@ -68,6 +76,7 @@ vi.mock('@/api/payroll', () => ({
     updateInput: vi.fn(),
     approveInput: vi.fn(),
     approveInputsBatch: m.approveInputsBatch,
+    roundInputsWholeCrowns: m.roundInputsWholeCrowns,
     exportInputs: m.exportInputs,
     riskySavings: m.riskySavings,
     institutionAccounts: m.institutionAccounts,
@@ -97,7 +106,7 @@ vi.mock('@/api/slug', () => ({
 vi.mock('vue-i18n', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
-    t: (key: string) => key,
+    t: (key: string, params?: Record<string, unknown>) => key === 'payroll.components.inputs.meal_entitlement_summary' ? `${key}:${JSON.stringify(params)}` : key,
     locale: ref('cs-CZ'),
   }),
 }))
@@ -113,6 +122,17 @@ vi.mock('@/composables/useUserPrefs', async () => {
 })
 
 import PayrollComponents from '@/pages/payroll/PayrollComponents.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+
+async function openMinimumCatalogEditor(existing = false) {
+  const wrapper = mount(PayrollComponents)
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === 'payroll.components.tabs.catalog')!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === (existing ? 'common.edit' : 'payroll.components.catalog.add'))!.trigger('click')
+  await flushPromises()
+  return wrapper
+}
 
 describe('PayrollComponents', () => {
   afterEach(() => {
@@ -136,6 +156,8 @@ describe('PayrollComponents', () => {
       rate_basis_points: 400,
     })
     m.institutionAccounts.mockResolvedValue([])
+    m.minimumRules = { non_monetary: 'excluded', codes: {}, kinds: { bonus: 'included', base_wage: 'included' }, fallback: 'manual_review' }
+    m.componentCatalog.mockImplementation(async () => ({ components: await m.components(), minimum_wage_classification: m.minimumRules }))
     m.components.mockResolvedValue([{
       id: 5,
       supplier_id: 1,
@@ -302,6 +324,7 @@ describe('PayrollComponents', () => {
     m.slugify.mockResolvedValue('ceska-odmena')
     m.createRecurringComponent.mockResolvedValue({})
     m.createComponent.mockResolvedValue({})
+    m.updateComponent.mockResolvedValue({})
     m.createInput.mockResolvedValue({})
     m.previewInput.mockResolvedValue({
       support_status: 'supported',
@@ -403,8 +426,12 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
-  /** Prázdné zúžení se pojmenuje větou, ne tichou prázdnou tabulkou. */
-  it('names an empty narrowing', async () => {
+  /**
+   * Prázdné zúžení se pojmenuje větou, ne tichou prázdnou tabulkou — ale
+   * u ZNÁMÉHO vztahu bez obviňování odkazu. Vztah 12 je v nabídce, takže
+   * „odkaz zestaral, vztah k firmě nepatří" by o něm lhalo.
+   */
+  it('names an empty narrowing without blaming the link when the relation is known', async () => {
     m.routeQuery = { employment: '12' }
     m.inputs.mockResolvedValue({ total: 0, items: [] })
     const wrapper = mount(PayrollComponents)
@@ -412,7 +439,283 @@ describe('PayrollComponents', () => {
 
     const notice = wrapper.find('[data-test="payroll-focus-notice"]')
     expect(notice.exists()).toBe(true)
-    expect(notice.text()).toContain('payroll.agendas.focus.missing')
+    expect(notice.text()).toContain('payroll.agendas.focus.empty_named')
+    expect(notice.text()).not.toContain('payroll.agendas.focus.missing')
+    wrapper.unmount()
+  })
+
+  /** Vztah, který nikde není, je opravdu slepý odkaz — ten se pojmenovat musí. */
+  it('still reports a narrowing to an unknown relation as a blind link', async () => {
+    m.routeQuery = { employment: '999' }
+    m.inputs.mockResolvedValue({ total: 0, items: [] })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="payroll-focus-notice"]').text())
+      .toContain('payroll.agendas.focus.missing')
+    wrapper.unmount()
+  })
+
+  /**
+   * Nabídka vztahů (`/payroll/time/context`) vynechává archivované a
+   * nenastoupivší vztahy, takže odkaz z karty zaměstnance na takový vztah v ní
+   * není. Předpisy přesto existují a server je vrací — seznam je musí vypsat
+   * a lišta nesmí tvrdit, že odkaz zestaral.
+   */
+  it('lists recurring assignments of a relation missing from the offer without calling the link stale', async () => {
+    m.routeQuery = { employment: '48', tab: 'recurring' }
+    m.recurringComponents.mockResolvedValue({
+      recurring_components: [{
+        id: 77,
+        employee_id: 40,
+        employment_id: 48,
+        employee_name: 'Syntetická Archivní',
+        employment_code: 'SYN-ARCH',
+        component_id: 5,
+        component_name: 'Syntetická odměna',
+        component_code: 'SYN_BONUS',
+        calculation_kind: 'fixed_amount',
+        amount_minor: 25000,
+        rate_basis_points: null,
+        valid_from: '2024-01-01',
+        valid_to: '2025-12-31',
+        allocation_rule: 'full_month',
+        maximum_amount_minor: null,
+        note: null,
+        is_active: true,
+        row_version: 1,
+      }],
+      total: 1,
+      limit: 25,
+      offset: 0,
+    })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    const notice = wrapper.get('[data-test="payroll-focus-notice"]')
+    expect(notice.text()).toContain('payroll.agendas.focus.title')
+    expect(notice.text()).not.toContain('payroll.agendas.focus.missing')
+    expect(wrapper.get('[data-layout="desktop"]').text()).toContain('SYN-ARCH')
+    // Předpis skončil loni — v celé historii se nesmí tvářit jako platný.
+    expect(wrapper.get('[data-layout="desktop"]').find('[data-state]').attributes('data-state'))
+      .toBe('expired')
+    expect(wrapper.find('[data-testid="payroll-recurring-all-periods"]').exists()).toBe(true)
+    // Server předpisy podle období nefiltruje, takže přepínač rozsahu by tu
+    // byl ovládací prvek, který nic nedělá.
+    expect(wrapper.find('[data-test="payroll-scope-picker"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('scopes the embedded recurring editor to the selected relationship and month', async () => {
+    m.routeQuery = { employment: '999', tab: 'inputs', period: '2026-10' }
+    m.components.mockResolvedValue([{ id: 5, name: 'Syntetický pravidelný předpis', is_active: true, frequency_kind: 'regular' }])
+    const wrapper = mount(PayrollComponents, {
+      props: { inlineRecurring: { employmentId: 12, period: '2027-01', formId: 'recurring-form' } },
+    })
+    await flushPromises()
+    expect(m.recurringComponents).toHaveBeenCalledWith(12, { limit: 25, offset: 0 })
+    expect(m.inputs).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="payroll-recurring-list"]').findAll('button')
+      .find(button => button.text() === 'payroll.components.recurring.add')!.trigger('click')
+
+    const form = wrapper.get('[data-test="payroll-recurring-editor"]')
+    expect(form.attributes('id')).toBe('recurring-form')
+    expect(form.find('[data-test="payroll-recurring-person"]').exists()).toBe(false)
+    expect(form.find('[data-test="payroll-recurring-employment"]').exists()).toBe(false)
+    await form.get('input[inputmode="decimal"]').setValue('150')
+    expect(wrapper.vm.dirty).toBe(true)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(m.createRecurringComponent).toHaveBeenCalledWith(expect.objectContaining({
+      employment_id: 12, component_id: 5, amount_minor: 15000, valid_from: '2027-01-01',
+    }))
+    expect(wrapper.emitted('recurringChanged')).toHaveLength(1)
+    expect(wrapper.vm.dirty).toBe(false)
+    wrapper.unmount()
+  })
+
+  /**
+   * Rozsah se nabízí jen při zúžení na jeden vztah a mění DOTAZ, ne jen pohled:
+   * server dostane `period_to`, jinak by přepínač jen přebarvil tlačítko.
+   */
+  it('sends the month range to the server and to the export while narrowed to one relation', async () => {
+    m.routeQuery = { employment: '12', period: '2026-06', scope: 'year' }
+    const page = await m.inputs()
+    m.inputs.mockResolvedValue({
+      ...page,
+      summary: { total: 3, draft_total: 0, amount_total_minor: 25000, draft_amount_total_minor: 0 },
+    })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="payroll-scope-picker"]').exists()).toBe(true)
+    expect(m.inputs).toHaveBeenLastCalledWith(
+      '2026-01',
+      { limit: 100, offset: 0 },
+      12,
+      {},
+      null,
+      '2026-12',
+    )
+
+    await wrapper.get('[data-testid="payroll-inputs-export-xlsx"]').trigger('click')
+    await flushPromises()
+    expect(m.exportInputs).toHaveBeenLastCalledWith('xlsx', '2026-01', 12, { period_to: '2026-12' })
+
+    // Zpátky na měsíc: dotaz je zase jednoměsíční, bez `period_to`.
+    await wrapper.get('[data-test="payroll-scope-month"]').trigger('click')
+    await flushPromises()
+    expect(m.inputs).toHaveBeenLastCalledWith(
+      '2026-06',
+      { limit: 100, offset: 0 },
+      12,
+      {},
+      null,
+    )
+    wrapper.unmount()
+  })
+
+  /**
+   * Meze rozsahu „vše" jsou technický sentinel (1990-01…2099-12; server období
+   * vyžaduje vždy). Do textu na obrazovce se nesmí dostat — „leden 1990 –
+   * prosinec 2099" uživateli neřekne nic a vypadá jako rozbitá data.
+   */
+  it('never shows the sentinel bounds of the whole-history range', async () => {
+    m.routeQuery = { employment: '12', period: '2026-06', scope: 'all' }
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { listPeriodLabel: string }
+
+    expect(vm.listPeriodLabel).toBe('payroll.agendas.scope.all_periods')
+    expect(wrapper.text()).not.toContain('1990')
+    expect(wrapper.text()).not.toContain('2099')
+
+    // Rok je konkrétní rozpětí, to se vypsat má.
+    await wrapper.get('[data-test="payroll-scope-year"]').trigger('click')
+    await flushPromises()
+    expect(vm.listPeriodLabel).toBe('leden 2026 – prosinec 2026')
+
+    // A měsíční pohled ukazuje dál jen vybraný měsíc.
+    await wrapper.get('[data-test="payroll-scope-month"]').trigger('click')
+    await flushPromises()
+    expect(vm.listPeriodLabel).toBe('červen 2026')
+    wrapper.unmount()
+  })
+
+  /**
+   * V rozsahu je na obrazovce osm měsíců pod sebou. Bez sloupce s obdobím
+   * nejde poznat, který řádek patří kam — desítky řádků téže složky se liší
+   * jen částkou. V měsíčním pohledu by sloupec jen opakoval hlavičku.
+   */
+  it('shows the period column only over a range', async () => {
+    const base = (await m.inputs()).items[0]
+    m.inputs.mockReset()
+    m.inputs.mockResolvedValue({
+      total: 2,
+      items: [
+        { ...base, id: 31, period_start: '2026-06-01', amount_minor: 25000 },
+        { ...base, id: 32, period_start: '2026-02-01', amount_minor: 27000 },
+      ],
+    })
+    m.routeQuery = { employment: '12', period: '2026-06', scope: 'year' }
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    const desktop = wrapper.get('[data-layout="desktop"]')
+    expect(desktop.text()).toContain('payroll.components.fields.period')
+    expect(wrapper.get('[data-testid="payroll-input-period-31"]').text()).toBe('červen 2026')
+    expect(wrapper.get('[data-testid="payroll-input-period-32"]').text()).toBe('únor 2026')
+    expect(wrapper.get('[data-layout="mobile"]').text()).toContain('únor 2026')
+
+    await wrapper.get('[data-test="payroll-scope-month"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="payroll-input-period-31"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  /** Bez zúžení se rozsah nenabízí — nad celou firmou by „Vše" byl výpis roků všech lidí. */
+  it('does not offer the range without a narrowing', async () => {
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="payroll-scope-picker"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  /**
+   * Hromadné akce server nad rozsahem odmítá (422) schválně — jedou nad jedním
+   * obdobím. Tlačítko se proto nad rozsahem nenabízí vůbec a místo něj je
+   * věta, proč tam není.
+   */
+  it('hides the bulk actions over a range and says why', async () => {
+    m.routeQuery = { employment: '12', period: '2026-06', scope: 'all' }
+    const page = await m.inputs()
+    m.inputs.mockResolvedValue({
+      ...page,
+      summary: { total: 12, draft_total: 4, amount_total_minor: 25000, draft_amount_total_minor: 25000 },
+    })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="payroll-inputs-approve-all"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="payroll-inputs-cancel-matching"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="payroll-inputs-select-page"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="payroll-inputs-batch-range-note"]').text())
+      .toContain('payroll.components.inputs.batch_range_blocked')
+
+    // Po návratu na měsíc jsou hromadné akce zpátky.
+    await wrapper.get('[data-test="payroll-scope-month"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="payroll-inputs-approve-all"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="payroll-inputs-batch-range-note"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  /**
+   * Kontrola běhu `inputs_not_whole_crowns` vede sem: jedním kliknutím se
+   * haléřové vstupy období (zúžené na vztah z odkazu) zaokrouhlí nahoru
+   * a co server nezměnil, zůstane pod lištou s důvodem.
+   */
+  it('does not round inputs when the confirmation dialog is cancelled', async () => {
+    m.routeQuery = { employment: '12', period: '2026-05' }
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="payroll-inputs-round-whole-crowns"]').trigger('click')
+    await flushPromises()
+    wrapper.findComponent(ConfirmDialog).vm.$emit('cancel')
+    await flushPromises()
+
+    expect(wrapper.findComponent(ConfirmDialog).exists()).toBe(false)
+    expect(m.roundInputsWholeCrowns).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('rounds inputs of the period up to whole crowns and lists what stayed', async () => {
+    m.routeQuery = { employment: '12', period: '2026-05' }
+    const confirm = vi.spyOn(window, 'confirm')
+    m.roundInputsWholeCrowns.mockResolvedValue({
+      rounded: [{ id: 9, employee_name: 'Syntetická osoba', component_name: 'Provize', from_minor: 123450, to_minor: 123500 }],
+      skipped: [{ id: 10, employee_name: 'Syntetická osoba', component_name: 'Provize', amount_minor: 50050, reason: 'Uzamčeno během.' }],
+    })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="payroll-inputs-round-whole-crowns"]').trigger('click')
+    await flushPromises()
+    expect(m.roundInputsWholeCrowns).not.toHaveBeenCalled()
+    const dialog = wrapper.findComponent(ConfirmDialog)
+    expect(dialog.exists()).toBe(true)
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+
+    expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(ConfirmDialog).exists()).toBe(false)
+    expect(m.roundInputsWholeCrowns).toHaveBeenCalledWith({ period: '2026-05', employment_id: 12 })
+    expect(wrapper.get('[data-testid="payroll-inputs-batch-failures"]').text())
+      .toContain('Syntetická osoba · Provize: Uzamčeno během.')
+    expect(m.toastSuccess).toHaveBeenCalledWith('payroll.components.inputs.round_whole_crowns_done')
+    confirm.mockRestore()
     wrapper.unmount()
   })
 
@@ -593,6 +896,25 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
+  it('otevře editor vstupu v bočním panelu a neposune seznam', async () => {
+    const scrollIntoView = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      const wrapper = mount(PayrollComponents)
+      await flushPromises()
+
+      await wrapper.get('[data-layout="desktop"]').get('[data-testid="payroll-input-edit"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[role="dialog"]').find('[data-testid="payroll-input-editor"]').exists()).toBe(true)
+      expect(scrollIntoView).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
   it('renders matching desktop tables and mobile cards from one API contract', async () => {
     const wrapper = mount(PayrollComponents)
     await flushPromises()
@@ -716,12 +1038,78 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
+  it('requires a reason for explicit eligibility of an ambiguous component', async () => {
+    const wrapper = await openMinimumCatalogEditor()
+    await wrapper.get('[data-testid="payroll-component-name"]').setValue('Syntetická vlastní prémie')
+    await wrapper.get('[data-testid="payroll-component-code"]').setValue('SYN_CUSTOM_MIN')
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-kind"]').vm.$emit('update:modelValue', 'premium')
+    await flushPromises()
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-minimum-treatment"]').vm.$emit('update:modelValue', 'included')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click')
+    expect(m.createComponent).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="payroll-component-minimum-reason"]').setValue('Syntetické posouzení odměny za běžnou práci')
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click'); await flushPromises()
+    expect(m.createComponent).toHaveBeenCalledWith(expect.objectContaining({ minimum_wage_treatment: 'included', minimum_wage_reason: 'Syntetické posouzení odměny za běžnou práci' }))
+    expect(m.createComponent.mock.calls[0][0]).not.toHaveProperty('effective_minimum_wage_treatment')
+    expect(m.createComponent.mock.calls[0][0]).not.toHaveProperty('minimum_wage_treatment_editable')
+    wrapper.unmount()
+  })
+
+  it('keeps unspecified custom eligibility null instead of inferring it from tax treatment', async () => {
+    const wrapper = await openMinimumCatalogEditor()
+    await wrapper.get('[data-testid="payroll-component-name"]').setValue('Syntetická neurčená prémie')
+    await wrapper.get('[data-testid="payroll-component-code"]').setValue('SYN_UNKNOWN_MIN')
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-kind"]').vm.$emit('update:modelValue', 'premium'); await flushPromises()
+    expect(wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-minimum-treatment"]').props('modelValue')).toBeNull()
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click'); await flushPromises()
+    expect(m.createComponent).toHaveBeenCalledWith(expect.objectContaining({ tax_treatment: 'included', minimum_wage_treatment: null, minimum_wage_reason: null }))
+    wrapper.unmount()
+  })
+
+  it('uses server code and non-monetary precedence without permitting statutory overrides', async () => {
+    m.minimumRules.codes = { SYN_CODE_MIN: 'excluded' }
+    const wrapper = await openMinimumCatalogEditor()
+    await wrapper.get('[data-testid="payroll-component-name"]').setValue('Syntetická složka')
+    await wrapper.get('[data-testid="payroll-component-code"]').setValue('SYN_CODE_MIN')
+    expect(wrapper.find('[data-testid="payroll-component-minimum-treatment"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="payroll-component-minimum-effective"]').text()).toContain('inclusion.excluded')
+    await wrapper.get('[data-testid="payroll-component-code"]').setValue('SYN_UNRESOLVED')
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-kind"]').vm.$emit('update:modelValue', 'premium'); await flushPromises()
+    expect(wrapper.find('[data-testid="payroll-component-minimum-treatment"]').exists()).toBe(true)
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-minimum-treatment"]').vm.$emit('update:modelValue', 'included'); await flushPromises()
+    await wrapper.get('[data-testid="payroll-component-minimum-reason"]').setValue('Syntetické původní posouzení')
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-value-kind"]').vm.$emit('update:modelValue', 'non_monetary'); await flushPromises()
+    expect(wrapper.find('[data-testid="payroll-component-minimum-treatment"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="payroll-component-minimum-effective"]').text()).toContain('inclusion.excluded')
+    wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-value-kind"]').vm.$emit('update:modelValue', 'monetary'); await flushPromises()
+    expect(wrapper.getComponent<SelectInstance>('[data-testid="payroll-component-minimum-treatment"]').props('modelValue')).toBeNull()
+    expect((wrapper.get('[data-testid="payroll-component-minimum-reason"]').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('honours an immutable server row and omits resolver fields from updates', async () => {
+    const rows = await m.components()
+    m.components.mockResolvedValue([{ ...rows[0], minimum_wage_treatment: null, effective_minimum_wage_treatment: 'excluded', minimum_wage_treatment_editable: false }])
+    const wrapper = await openMinimumCatalogEditor(true)
+    expect(wrapper.find('[data-testid="payroll-component-minimum-treatment"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="payroll-component-minimum-effective"]').text()).toContain('inclusion.excluded')
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click'); await flushPromises()
+    expect(m.updateComponent).toHaveBeenCalled()
+    const payload = m.updateComponent.mock.calls[0][2]
+    expect(payload).not.toHaveProperty('minimum_wage_treatment')
+    expect(payload).not.toHaveProperty('minimum_wage_reason')
+    expect(payload).not.toHaveProperty('effective_minimum_wage_treatment')
+    wrapper.unmount()
+  })
+
   it('creates the code from the name until the user edits it manually', async () => {
     const wrapper = mount(PayrollComponents)
     await flushPromises()
     const catalogTab = wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')
     await catalogTab!.trigger('click')
+    await flushPromises()
     const addButton = wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.catalog.add')
     await addButton!.trigger('click')
@@ -749,6 +1137,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.catalog.add')!
       .trigger('click')
@@ -771,6 +1160,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
     await flushPromises()
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.catalog.add')!
@@ -797,6 +1187,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.jmhz.configure')!
       .trigger('click')
@@ -814,6 +1205,40 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
+  it('posune editor mapování JMHZ i úpravy složky do zorného pole nad dlouhým katalogem', async () => {
+    const scrollIntoView = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      const wrapper = mount(PayrollComponents)
+      await flushPromises()
+      await wrapper.findAll('button')
+        .find(button => button.text() === 'payroll.components.tabs.catalog')!
+        .trigger('click')
+      await flushPromises()
+
+      await wrapper.findAll('button')
+        .find(button => button.text() === 'payroll.components.jmhz.configure')!
+        .trigger('click')
+      await flushPromises()
+      const jmhzEditor = wrapper.get('[data-testid="payroll-jmhz-mapping-editor"]')
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView.mock.contexts[0]).toBe(jmhzEditor.element)
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' })
+
+      await wrapper.findAll('button')
+        .find(button => button.text() === 'common.edit')!
+        .trigger('click')
+      await flushPromises()
+      const componentEditor = wrapper.get('[data-testid="payroll-component-editor"]')
+      expect(scrollIntoView).toHaveBeenCalledTimes(2)
+      expect(scrollIntoView.mock.contexts[1]).toBe(componentEditor.element)
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
   it('smaže dosud nepoužitou mzdovou složku po potvrzení', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = mount(PayrollComponents)
@@ -821,6 +1246,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
 
     await wrapper.findAll('[data-testid="payroll-component-delete"]')[0].trigger('click')
     await flushPromises()
@@ -880,6 +1306,73 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
+  /**
+   * Odstupné jde jen do úhrnu příjmu 10286, do rozpadu mzdy nepatří. Štítek
+   * „Chybí mapování" by účetní nutil zařadit ho tam, kam nepatří.
+   */
+  it('složku mimo rozpad mzdy neoznačí jako chybějící zařazení', async () => {
+    m.componentJmhzMappings.mockResolvedValue([{
+      component_id: 5,
+      jmhz_treatment: 'included',
+      status: 'outside_breakdown',
+      mapping: null,
+    }])
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+    await wrapper.findAll('button')
+      .find(button => button.text() === 'payroll.components.tabs.catalog')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('payroll.components.jmhz.status.outside_breakdown')
+    expect(wrapper.text()).not.toContain('payroll.components.jmhz.status.missing')
+    wrapper.unmount()
+  })
+
+  it('odkaz z blokace otevře zařazení konkrétní složky do JMHZ v číselníku', async () => {
+    m.routeQuery = { tab: 'catalog', component: '5', panel: 'jmhz' }
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    const editor = wrapper.find('[data-testid="payroll-jmhz-mapping-editor"]')
+    expect(editor.exists()).toBe(true)
+    expect(editor.text()).toContain('Syntetická odměna')
+    wrapper.unmount()
+  })
+
+  /**
+   * Souhrnný nález „složky nemají zařazení do JMHZ" vede na `?jmhz=missing`.
+   * Stránka parametr nečetla a otevřela celý číselník, takže účetní hledala
+   * nezařazené složky mezi všemi.
+   */
+  it('souhrnný odkaz z blokace vyfiltruje číselník na složky s tímtéž problémem', async () => {
+    const [base] = await m.components() as Array<Record<string, unknown>>
+    m.components.mockResolvedValue([
+      base,
+      { ...base, id: 6, code: 'SYN_OK', name: 'Syntetická mzda zařazená' },
+      { ...base, id: 7, code: 'SYN_REVIEW', name: 'Syntetická složka ke kontrole', jmhz_treatment: 'manual_review' },
+    ])
+    m.componentJmhzMappings.mockResolvedValue([
+      { component_id: 5, jmhz_treatment: 'included', status: 'missing', mapping: null },
+      { component_id: 6, jmhz_treatment: 'included', status: 'configured', mapping: null },
+      { component_id: 7, jmhz_treatment: 'manual_review', status: 'manual_review', mapping: null },
+    ])
+    m.routeQuery = { tab: 'catalog', jmhz: 'missing' }
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('SYN_BONUS')
+    expect(wrapper.text()).not.toContain('SYN_OK')
+    expect(wrapper.text()).not.toContain('SYN_REVIEW')
+    expect(wrapper.find('[data-testid="payroll-component-jmhz-filter"]').text())
+      .toContain('payroll.components.jmhz_filter.missing')
+
+    await wrapper.get('[data-testid="payroll-component-jmhz-filter-clear"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('SYN_OK')
+    wrapper.unmount()
+  })
+
   it('keeps the payroll catalogue usable when JMHZ configuration cannot load', async () => {
     m.componentJmhzTargets.mockRejectedValue(new Error('synthetic JMHZ failure'))
     const wrapper = mount(PayrollComponents)
@@ -888,6 +1381,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
 
     expect(wrapper.text()).toContain('Syntetická odměna')
     expect(m.toastError).toHaveBeenCalledWith('synthetic JMHZ failure')
@@ -902,6 +1396,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
 
     expect(wrapper.text()).toContain('Syntetická odměna')
     expect(wrapper.findAll('button')
@@ -964,7 +1459,7 @@ describe('PayrollComponents', () => {
       .find(option => option.text() === 'payroll.components.calculation.employment_gross_basis_points')!
       .trigger('click')
     await wrapper.get('[data-testid="payroll-recurring-rate"]').setValue('12.5')
-    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click')
+    await wrapper.get('[data-test="payroll-recurring-editor"]').trigger('submit')
     await flushPromises()
     expect(m.createRecurringComponent).toHaveBeenCalledWith(expect.objectContaining({
       rate_basis_points: 1250,
@@ -1134,6 +1629,24 @@ describe('PayrollComponents', () => {
     wrapper.unmount()
   })
 
+  it('u ručního zdroje stravenek zobrazí neznámé počty a neposkládá limit z falešných nul', async () => {
+    m.previewInput.mockResolvedValue({ support_status: 'manual_review', blocker: 'manual_work_source_requires_review', annual_limit_exceeded: false, annual_limit_minor: null, annual_used_minor: 0, annual_after_minor: 10000, exemption_basket: null, meal_entitlement: { period_start: '2026-06-01', basis: 'shift', qualifying_count: null, second_contribution_count: null, count: null, complete: false, missing: ['manual_work_source_requires_review'] } })
+    const wrapper = mount(PayrollComponents)
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.components.tabs.inputs')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.components.inputs.add')!.trigger('click')
+    await wrapper.get('[data-testid="payroll-input-amount"]').setValue('100')
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.components.inputs.preview')!.trigger('click')
+    await flushPromises()
+    const entitlement = wrapper.get('[data-testid="payroll-input-meal-entitlement"]')
+    expect(entitlement.text()).toContain('payroll.components.inputs.meal_missing.manual_work_source_requires_review')
+    expect(entitlement.text()).toContain('"count":"payroll.worked_hours.unknown"')
+    expect(entitlement.text()).toContain('"qualifying":"payroll.worked_hours.unknown"')
+    expect(entitlement.text()).toContain('"second":"payroll.worked_hours.unknown"')
+    expect(wrapper.find('[data-testid="payroll-input-meal-allocation"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('warns with a translated reason when meal evidence is incomplete', async () => {
     m.previewInput.mockResolvedValue({
       support_status: 'manual_review',
@@ -1202,6 +1715,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.catalog.add')!
       .trigger('click')
@@ -1228,6 +1742,7 @@ describe('PayrollComponents', () => {
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.tabs.catalog')!
       .trigger('click')
+    await flushPromises()
     await wrapper.findAll('button')
       .find(button => button.text() === 'payroll.components.catalog.add')!
       .trigger('click')

@@ -81,6 +81,19 @@ final class DocumentLockService
         );
     }
 
+    /**
+     * Zapomene zámky zjištěné v tomto procesu. Volá ho, kdo rozhoduje o zápisu až po zamčení
+     * stavu období v transakci (Kontrola dat po převodu): zámek zjištěný dřív v témže procesu
+     * může být mezitím posunutý.
+     */
+    public function reset(): void
+    {
+        $this->cache = [];
+        $this->modeCache = [];
+        $this->periodsCache = [];
+        $this->lockedUntilCache = [];
+    }
+
     /** Zámek období pro konkrétní datum (create/issue/změna data — H1). */
     public function forDate(int $supplierId, string $refDate): DocumentLock
     {
@@ -126,6 +139,11 @@ final class DocumentLockService
         $postedMap = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $postedMap[(int) $row['source_id']] = (int) $row['id'];
+        }
+        $unposted = array_values(array_diff($ids, array_keys($postedMap)));
+        foreach ((new DocumentPostingGroup($this->db))->activeMany($supplierId, $sourceType, $unposted) as $docId => $group) {
+            $owned = self::firstOwnedEntryId($group);
+            if ($owned !== null) $postedMap[$docId] = $owned;
         }
 
         if ($sourceType === 'invoice') {
@@ -206,6 +224,11 @@ final class DocumentLockService
             if ($entry !== null && $entry['posted_at'] !== null && $entry['reversed_by'] === null) {
                 $posted = true;
                 $entryId = (int) $entry['id'];
+            } else {
+                // Převzatý doklad drží předpis i vlastněným zápisem skupiny, když
+                // přímý člen se zdrojem někdo v deníku stornoval.
+                $entryId = self::firstOwnedEntryId((new DocumentPostingGroup($this->db))->active($supplierId, $sourceType, $id));
+                $posted = $entryId !== null;
             }
         }
         [$closed, $closing, $periodStatus] = $this->periodFlags($supplierId, $refDate);
@@ -300,6 +323,15 @@ final class DocumentLockService
             }
         }
         return $best;
+    }
+
+    /** Jen vlastněné členy skupiny: u nativního dokladu nemění dosavadní výsledek. */
+    private static function firstOwnedEntryId(array $group): ?int
+    {
+        foreach ($group as $entry) {
+            if ((bool) ($entry['grouped'] ?? false)) return (int) $entry['id'];
+        }
+        return null;
     }
 
     private static function nullableString(mixed $v): ?string

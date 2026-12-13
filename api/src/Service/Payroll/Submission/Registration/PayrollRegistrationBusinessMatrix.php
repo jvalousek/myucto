@@ -20,6 +20,9 @@ final class PayrollRegistrationBusinessMatrix
 
     private const SPEC_ACTIVITY_CODES = ['11', '12', '13', '14', 'M'];
 
+    /** Od akce 5 se datová věta druhem činnosti nečlení (jediná varianta OST). */
+    private const FIRST_VARIANTLESS_ACTION = 5;
+
     private const CORRECTION_STANDARD = 'standard';
     private const CORRECTION_NONSTANDARD_1 = 'nonstandard_1';
     private const CORRECTION_NONSTANDARD_2 = 'nonstandard_2';
@@ -40,6 +43,35 @@ final class PayrollRegistrationBusinessMatrix
         7 => [self::VARIANT_OST],
         8 => [self::VARIANT_OST],
     ];
+
+    /**
+     * Varianta plné registrace A1 z uloženého profilu. Jediné místo pro
+     * resolver, serializér i validátor.
+     *
+     * UI-25: bez uloženého profilu tu dřív padala hláška „druh činnosti
+     * chybí" a posílala na sjednané podmínky vztahu, kde už vyplněný byl.
+     * Ve skutečnosti chybí profil A1, ze kterého se přihláška staví.
+     */
+    public static function requireA1Variant(
+        ?PayrollRegistrationA1Snapshot $a1,
+    ): string {
+        if ($a1 === null) {
+            throw new PayrollRegistrationXmlException(
+                'registration_regzec_a1_profile_missing',
+                'Profil REGZEC A1 pro tento vztah není uložený — z něj se '
+                    . 'plná přihláška staví. Na kartě vztahu v části '
+                    . 'Registrace vztahu na ČSSZ klikněte na „Doplnit '
+                    . 'profil“, zkontrolujte předvyplněné údaje a profil '
+                    . 'uložte.',
+            );
+        }
+
+        return self::requireActionVariant(
+            1,
+            $a1->employment['activity_code'] ?? null,
+            $a1->employment['relationship_detail_code'] ?? null,
+        );
+    }
 
     public static function requireActionVariant(
         int $actionCode,
@@ -94,6 +126,21 @@ final class PayrollRegistrationBusinessMatrix
             $relationshipDetailCode,
         );
         $allowed = self::ALLOWED_VARIANTS[$actionCode] ?? null;
+        if ($actionCode >= self::FIRST_VARIANTLESS_ACTION && $allowed !== null) {
+            // EDV 1.4.0.6, list Vysvětlivky (Datové scénáře): akce 5 až 8 mají
+            // jedinou datovou variantu (OST) a o tom, zda je pro daný druh
+            // činnosti smí zaměstnavatel podat, rozhoduje jen matice povolených
+            // akcí. Druh činnosti tedy variantu větě nemění.
+            $permitted = self::actionPermittedForActivity(
+                $actionCode,
+                $variant,
+                $activityCode,
+            );
+            $variant = self::VARIANT_OST;
+            if (!$permitted) {
+                $allowed = [];
+            }
+        }
         if ($allowed === null || !in_array($variant, $allowed, true)) {
             throw new PayrollRegistrationXmlException(
                 'registration_regzec_action_variant_unsupported',
@@ -169,6 +216,22 @@ final class PayrollRegistrationBusinessMatrix
         }
     }
 
+    /**
+     * Povolené akce podle druhu činnosti (EDV 1.4.0.6, Changelog 1.4.0.4):
+     * A5 jen u plné (OST) evidence, A6 a A7 navíc u druhu M, A8 u všech druhů.
+     */
+    private static function actionPermittedForActivity(
+        int $actionCode,
+        string $evidenceVariant,
+        string $activityCode,
+    ): bool {
+        return match ($actionCode) {
+            5 => $evidenceVariant === self::VARIANT_OST,
+            6, 7 => $evidenceVariant === self::VARIANT_OST || $activityCode === 'M',
+            default => true,
+        };
+    }
+
     private static function activityCorrectionCategory(
         string $activityCode,
         ?string $relationshipDetailCode,
@@ -206,6 +269,12 @@ final class PayrollRegistrationBusinessMatrix
         }
 
         return self::VARIANT_OST;
+    }
+
+    /** EDV 1.4.0.6, ID 10064: u varianty 10 (A1-10, A3-10, A4-10) se `name/@ona` nesmí uvést. */
+    public static function allowsPreviousSurnames(string $variant): bool
+    {
+        return $variant !== self::VARIANT_10;
     }
 
     /** @return list<string> */

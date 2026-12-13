@@ -2,9 +2,10 @@
 import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
-import { assetsApi, type AssetListItem, type AssetStatus, type PurchaseCandidate } from '@/api/assets'
+import { assetsApi, type AccountSummaryCandidate, type AssetListItem, type AssetStatus, type PurchaseCandidate } from '@/api/assets'
 import { postingErrorI18nKey } from '@/api/accounting'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
 import Modal from '@/components/ui/Modal.vue'
@@ -19,9 +20,13 @@ import { useSavedFilters, savedFilterTone, type SavedFilterTone } from '@/compos
 import type { SavedFilter } from '@/api/preferences'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import TakenOverDraftsDialog from '@/components/accounting/TakenOverDraftsDialog.vue'
 
 const { t } = useI18n()
 const auth = useAuthStore()
+const supplierStore = useSupplierStore()
+// Daňová evidence: odpisy se jen potvrzují do evidence, souhrnné karty z účtů ani číselník osnovy nemá.
+const isTaxEvidence = computed(() => supplierStore.currentSupplier?.accounting_mode === 'tax_evidence')
 const toast = useToast()
 const router = useRouter()
 const route = useRoute()
@@ -36,8 +41,10 @@ const totalPages = computed(() => Math.max(1, Math.ceil(total.value / perPage.va
 const rangeFrom = computed(() => (total.value === 0 ? 0 : (page.value - 1) * perPage.value + 1))
 const rangeTo = computed(() => Math.min(page.value * perPage.value, total.value))
 
+/** `taken_over_draft` = koncepty s převzatou historií odpisů (počáteční stav z převodu). */
+type StatusFilter = AssetStatus | 'taken_over_draft' | ''
 const filters = reactive({
-  status: '' as AssetStatus | '',
+  status: '' as StatusFilter,
   q: '',
 })
 
@@ -45,7 +52,8 @@ async function load() {
   loading.value = true
   try {
     const r = await assetsApi.list({
-      status: filters.status || undefined,
+      status: filters.status && filters.status !== 'taken_over_draft' ? filters.status : undefined,
+      taken_over_draft: filters.status === 'taken_over_draft',
       q: filters.q || undefined,
       page: page.value,
       // Aktivní řazení = natáhnout celý dataset (BE cap 200), jinak by se řadila jen stránka.
@@ -83,7 +91,7 @@ function buildQuery(): Record<string, string> {
 }
 
 function applyQueryToPage(q: Record<string, string>) {
-  filters.status = (q.status as AssetStatus) || ''
+  filters.status = (q.status as StatusFilter) || ''
   filters.q = q.q ?? ''
   applyFilters()
 }
@@ -151,8 +159,19 @@ const sortedItems = computed<AssetListItem[]>(() => {
 
 const importOpen = ref(false)
 
+// Hromadné zařazení převzatých karet v konceptu. Odkaz z kontroly uzávěrky a z přiznání
+// DPPO nese rok období (`taken_over_year`) a dialog rovnou otevře.
+const showTakenOver = ref(false)
+const takenOverYear = ref<number | null>(null)
+
 onMounted(async () => {
   if (Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()) return
+  if (route.query.status === 'taken_over_draft') filters.status = 'taken_over_draft'
+  const year = Number(route.query.taken_over_year)
+  if (Number.isInteger(year) && year > 0) {
+    takenOverYear.value = year
+    showTakenOver.value = auth.canWrite('assets.write') && !isTaxEvidence.value
+  }
   await load()
 })
 
@@ -205,6 +224,41 @@ function pickCandidate(c: PurchaseCandidate) {
   router.push({ name: 'accounting-asset-new', query: { invoice_id: c.id } })
 }
 
+// ── Modal: souhrnná karta z účtu bez karet ─────────────────────────────────
+const showSummary = ref(false)
+const summaryCandidates = ref<AccountSummaryCandidate[]>([])
+const summaryLoading = ref(false)
+const summarySyncing = ref<string | null>(null)
+
+async function openSummary() {
+  showSummary.value = true
+  summaryLoading.value = true
+  try {
+    summaryCandidates.value = await assetsApi.accountSummaryCandidates()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.error?.message || t('common.error'))
+    showSummary.value = false
+  } finally {
+    summaryLoading.value = false
+  }
+}
+
+async function syncSummary(c: AccountSummaryCandidate) {
+  summarySyncing.value = c.account_code
+  try {
+    const r = await assetsApi.syncAccountSummary(c.account_code)
+    for (const w of r.warnings || []) toast.warning(w.message)
+    toast.success(t(r.created ? 'accounting.assets.account_summary.created' : 'accounting.assets.account_summary.synced',
+      { account: c.account_code, count: r.improvements }))
+    summaryCandidates.value = await assetsApi.accountSummaryCandidates()
+    await load()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.error?.message || t('common.error'))
+  } finally {
+    summarySyncing.value = null
+  }
+}
+
 // ── Modal: zaúčtování odpisů roku ──────────────────────────────────────────
 const showBook = ref(false)
 const bookYear = ref(new Date().getFullYear() - 1)
@@ -247,6 +301,7 @@ async function runBook() {
     } else {
       toast.success(t('accounting.assets.book.result', { booked: r.booked, skipped: r.skipped }))
     }
+    if (r.accounting_skipped === 'closing_taken_over') toast.info(t('accounting.assets.book.closing_taken_over'))
     await load()
   } catch (e: any) {
     toast.error(e?.response?.data?.error?.message || t('common.error'))
@@ -264,18 +319,22 @@ async function runBook() {
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.assets.subtitle') }}</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <button @click="codebookTransferApi.download('assets')" :class="btnOutline('primary')">
+        <button v-if="!isTaxEvidence" @click="codebookTransferApi.download('assets')" :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
           {{ t('codebookTransfer.export') }}
         </button>
-        <button v-if="auth.canWrite('assets.write')" @click="importOpen = true" :class="btnOutline('primary')">
+        <button v-if="auth.canWrite('assets.write') && !isTaxEvidence" @click="importOpen = true" :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
           {{ t('codebookTransfer.import') }}
         </button>
         <template v-if="auth.canWrite('assets.write')">
           <button @click="showBook = true" :class="btnOutline('neutral')">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.play" /></svg>
-            {{ t('accounting.assets.book_year') }}
+            {{ isTaxEvidence ? t('accounting.assets.book_year_de') : t('accounting.assets.book_year') }}
+          </button>
+          <button v-if="!isTaxEvidence" @click="openSummary" :class="btnOutline('neutral')" class="whitespace-nowrap">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.chart" /></svg>
+            {{ t('accounting.assets.account_summary.button') }}
           </button>
           <button @click="openCandidates" :class="btnOutline('primary')">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" /></svg>
@@ -337,6 +396,7 @@ async function runBook() {
             <option value="draft">{{ t('accounting.assets.status.draft') }}</option>
             <option value="in_use">{{ t('accounting.assets.status.in_use') }}</option>
             <option value="disposed">{{ t('accounting.assets.status.disposed') }}</option>
+            <option v-if="!isTaxEvidence" value="taken_over_draft">{{ t('accounting.assets.taken_over.filter') }}</option>
           </select>
         </div>
         <div class="sm:col-span-2">
@@ -354,6 +414,15 @@ async function runBook() {
       </div>
     </div>
 
+    <div v-if="filters.status === 'taken_over_draft' && !isTaxEvidence"
+      class="flex flex-wrap items-center justify-between gap-3 mb-4 rounded-lg border border-warning-200 bg-warning-50 p-3 text-sm">
+      <span class="text-warning-800">{{ t('accounting.assets.taken_over.banner') }}</span>
+      <button v-if="auth.canWrite('assets.write')" type="button" :class="btnFilled('primary')" class="whitespace-nowrap" @click="showTakenOver = true">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.play" /></svg>
+        {{ t('accounting.assets.taken_over.open') }}
+      </button>
+    </div>
+
     <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
     <EmptyState v-else-if="items.length === 0" boxed icon="box"
@@ -366,7 +435,7 @@ async function runBook() {
            čtyři a za okrajem zůstávaly zrovna ceny a stav, tedy to, kvůli čemu
            se na kartu majetku kouká. -->
       <div class="hidden md:block overflow-x-auto">
-        <table class="w-full text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <SortableTh v-if="tbl.isVisible('inventory_number')" :label="t('accounting.assets.col_inventory_number')" sort-key="inventory_number" :sort="tbl.sort.value" @toggle="tbl.toggleSort" />
@@ -461,6 +530,7 @@ async function runBook() {
     </div>
 
     <CodebookImportDialog v-model="importOpen" kind="assets" :title="t('codebookTransfer.title_assets')" @imported="load" />
+    <TakenOverDraftsDialog v-if="showTakenOver" :fiscal-year="takenOverYear" @close="showTakenOver = false" @done="load" />
 
     <nav v-if="!loading && total > perPage" class="mt-4 flex items-center justify-between gap-3 text-sm">
       <span class="text-neutral-500">{{ t('common.pagination_range', { from: rangeFrom, to: rangeTo, total }) }}</span>
@@ -502,9 +572,56 @@ async function runBook() {
       </table>
     </Modal>
 
+    <!-- Modal: souhrnná karta z účtu bez karet -->
+    <Modal v-if="showSummary" :title="t('accounting.assets.account_summary.title')" widthClass="max-w-3xl" @close="showSummary = false">
+      <p class="text-sm text-neutral-500 mb-3">{{ t('accounting.assets.account_summary.hint') }}</p>
+      <div v-if="summaryLoading" class="text-center text-neutral-500 py-8 text-sm">{{ t('common.loading') }}</div>
+      <EmptyState v-else-if="summaryCandidates.length === 0" dense accent="neutral" icon="chart" :title="t('accounting.assets.account_summary.empty')" />
+      <div v-else class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead class="text-xs text-neutral-500 uppercase tracking-wide">
+            <tr>
+              <th class="px-2 py-1 text-left font-medium">{{ t('accounting.assets.account_summary.col_account') }}</th>
+              <th class="px-2 py-1 text-right font-medium">{{ t('accounting.assets.account_summary.col_balance') }}</th>
+              <th class="px-2 py-1 text-right font-medium">{{ t('accounting.assets.account_summary.col_card') }}</th>
+              <th class="px-2 py-1"></th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-neutral-100">
+            <tr v-for="c in summaryCandidates" :key="c.account_code">
+              <td class="px-2 py-2">
+                <span class="font-mono">{{ c.account_code }}</span> {{ c.name }}
+                <div class="text-xs text-neutral-400">{{ t('accounting.assets.account_summary.movements', { count: c.movements }) }}</div>
+                <div v-if="!c.eligible" class="text-xs text-warning-600">{{ t('accounting.assets.account_summary.has_cards', { count: c.active_cards }) }}</div>
+              </td>
+              <td class="px-2 py-2 text-right font-mono whitespace-nowrap">{{ formatMoney(num(c.balance)) }}</td>
+              <td class="px-2 py-2 text-right font-mono whitespace-nowrap">
+                <RouterLink v-if="c.summary_asset_id" :to="{ name: 'accounting-asset-detail', params: { id: c.summary_asset_id } }"
+                  class="text-primary-600 hover:underline" :class="{ 'text-warning-600': Math.abs(num(c.summary_value) - num(c.balance)) >= 0.01 }">
+                  {{ formatMoney(num(c.summary_value)) }}
+                </RouterLink>
+                <template v-else>—</template>
+              </td>
+              <td class="px-2 py-2 text-right">
+                <button v-if="c.eligible" :disabled="summarySyncing !== null" @click="syncSummary(c)"
+                  :class="c.summary_asset_id ? btnOutline('primary') : btnFilled('primary')" class="whitespace-nowrap">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="c.summary_asset_id ? ICONS.cycle : ICONS.plus" /></svg>
+                  {{ summarySyncing === c.account_code ? t('common.loading')
+                    : t(c.summary_asset_id ? 'accounting.assets.account_summary.sync' : 'accounting.assets.account_summary.create') }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="flex justify-end mt-4">
+        <button @click="showSummary = false" :class="btnOutline('neutral')">{{ t('common.close') }}</button>
+      </div>
+    </Modal>
+
     <!-- Modal: zaúčtování odpisů roku -->
-    <Modal v-if="showBook" :title="t('accounting.assets.book.title')" widthClass="max-w-md" @close="showBook = false">
-      <p class="text-sm text-neutral-500 mb-3">{{ t('accounting.assets.book.hint') }}</p>
+    <Modal v-if="showBook" :title="isTaxEvidence ? t('accounting.assets.book_year_de') : t('accounting.assets.book.title')" widthClass="max-w-md" @close="showBook = false">
+      <p class="text-sm text-neutral-500 mb-3">{{ isTaxEvidence ? t('accounting.assets.book.hint_de') : t('accounting.assets.book.hint') }}</p>
       <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.assets.book.fiscal_year') }}</label>
       <select v-model.number="bookYear" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface mb-4">
         <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>

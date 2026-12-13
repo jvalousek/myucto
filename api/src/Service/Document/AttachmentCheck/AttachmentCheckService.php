@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Document\AttachmentCheck;
 
+use MyInvoice\Infrastructure\Database\AfterCommit;
+use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AttachmentCheckRepository;
 use MyInvoice\Service\ActivityLogger;
 
@@ -23,11 +25,11 @@ use MyInvoice\Service\ActivityLogger;
  */
 final class AttachmentCheckService
 {
-    public const MIN_REASON_LENGTH = 3;
 
     public function __construct(
         private readonly AttachmentCheckRepository $repo,
         private readonly ActivityLogger $activity,
+        private readonly Connection $db,
     ) {}
 
     public static function isEntityType(string $type): bool
@@ -107,6 +109,26 @@ final class AttachmentCheckService
     }
 
     /**
+     * {@see recheckEntity()} jako vedlejší přepočet po uložení dokladu: až po commitu
+     * transakce, ve které se doklad uložil, a bez vlivu na její výsledek. Zápis do
+     * `attachment_checks` souběží s vytěžováním příloh; uvnitř transakce uložení by
+     * odvolaný snapshot (1020) shodil i uložení dokladu.
+     */
+    public function recheckEntityAfterCommit(int $supplierId, string $entityType, int $entityId): void
+    {
+        if (!self::isEntityType($entityType)) {
+            return;
+        }
+        AfterCommit::run(
+            $this->db->pdo(),
+            'attachment_check.' . $entityType . '.' . $entityId,
+            function () use ($supplierId, $entityType, $entityId): void {
+                $this->recheckEntity($supplierId, $entityType, $entityId);
+            },
+        );
+    }
+
+    /**
      * Hromadný přepočet. Bez rozsahu projde celou firmu a zahodí i výsledky
      * dokladů, které přílohu (nebo vytěžení) už nemají.
      *
@@ -141,7 +163,7 @@ final class AttachmentCheckService
     public function acknowledge(int $supplierId, string $entityType, int $entityId, string $sha256, string $reason, ?int $userId): array
     {
         $reason = trim((string) preg_replace('/\s+/u', ' ', $reason));
-        if (mb_strlen($reason) < self::MIN_REASON_LENGTH) {
+        if ($reason === '') {
             return ['ok' => false, 'error' => 'reason_required'];
         }
         if (!self::isEntityType($entityType)) {

@@ -4,13 +4,19 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollImportedJmhzProtocolRepository;
+use MyInvoice\Repository\Payroll\PayrollRegistrationIdentityRepository;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzPartialProtocolOwnership;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolExplainer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolImportService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolSignatureVerifier;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzTransportException;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
+use MyInvoice\Tests\Support\JmhzSignedProtocolFactory;
+use MyInvoice\Tests\Unit\Payroll\Submission\JmhzTransportSample;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -20,16 +26,24 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     use IsolatedSupplierTrait;
 
     private const ENVIRONMENT = 'test';
+    private const OWN_ID_PPV = '4002787754995';
+    private const FOREIGN_ID_PPV = '4002787754996';
+    private const PROTOCOL_OIC = '1632728141';
 
     private Connection $db;
     private PayrollImportedJmhzProtocolRepository $repository;
+    private PayrollSensitiveData $sensitive;
     private int $supplierId;
+    private ?JmhzSignedProtocolFactory $factory = null;
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $db);
+        $sensitive = $container->get(PayrollSensitiveData::class);
+        self::assertInstanceOf(PayrollSensitiveData::class, $sensitive);
+        $this->sensitive = $sensitive;
         $this->db = $db;
         $this->repository = new PayrollImportedJmhzProtocolRepository($db);
         if (!$this->repository->isAvailable()) {
@@ -43,6 +57,8 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->factory?->cleanUp();
+        $this->factory = null;
         if (isset($this->db) && $this->db->pdo()->inTransaction()) {
             $this->db->pdo()->rollBack();
         }
@@ -109,10 +125,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     public function testImportServiceStoresOwnProtocolAndRefusesForeignOne(): void
     {
         $this->givenOfficeVariableSymbol('9990000001');
-        $service = new JmhzProtocolImportService(
-            $this->repository,
-            new JmhzProtocolExplainer(),
-        );
+        $service = $this->service();
 
         $result = $service->import(
             $this->supplierId,
@@ -171,10 +184,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     public function testDifferentProtocolsWithSameSubmissionGuidRemainSeparate(): void
     {
         $this->givenOfficeVariableSymbol('9990000001');
-        $service = new JmhzProtocolImportService(
-            $this->repository,
-            new JmhzProtocolExplainer(),
-        );
+        $service = $this->service();
         $firstXml = self::protocolXml('9990000001');
         $secondXml = str_replace(
             [
@@ -226,10 +236,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     public function testHistoryExplainsErrorsFromTheStoredOriginal(): void
     {
         $this->givenOfficeVariableSymbol('9990000001');
-        $service = new JmhzProtocolImportService(
-            $this->repository,
-            new JmhzProtocolExplainer(),
-        );
+        $service = $this->service();
         $service->import(
             $this->supplierId,
             self::ENVIRONMENT,
@@ -262,10 +269,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     public function testExplainRefusesProtocolOfAnotherCompany(): void
     {
         $this->givenOfficeVariableSymbol('9990000001');
-        $service = new JmhzProtocolImportService(
-            $this->repository,
-            new JmhzProtocolExplainer(),
-        );
+        $service = $this->service();
         $stored = $service->import(
             $this->supplierId,
             self::ENVIRONMENT,
@@ -287,10 +291,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
     public function testHistoryPagesThroughProtocols(): void
     {
         $this->givenOfficeVariableSymbol('9990000001');
-        $service = new JmhzProtocolImportService(
-            $this->repository,
-            new JmhzProtocolExplainer(),
-        );
+        $service = $this->service();
         for ($month = 1; $month <= 4; ++$month) {
             $service->import(
                 $this->supplierId,
@@ -319,6 +320,171 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
         // Strop je tvrdý: vyžádaný nesmysl se osekne, seznam se nezvětší.
         $greedy = $service->history($this->supplierId, self::ENVIRONMENT, 99999, 0);
         self::assertCount(4, $greedy['items']);
+    }
+
+    /**
+     * Dílčí protokol k JMHZ z datové schránky nese variabilní symbol jen
+     * v nepodepsaném komentáři a v názvu přílohy. Uloží se, když pečeť
+     * projde a všechna podepsaná ID PPV patří vztahům téhle firmy; VS
+     * a období z nápovědy se pak uloží k dokladu.
+     */
+    public function testPartialProtocolIsStoredWhenEveryFormBelongsToTheCompany(): void
+    {
+        $this->givenOfficeVariableSymbol('9990000001');
+        $this->givenEmploymentWithIdPpv(self::OWN_ID_PPV);
+
+        $result = $this->service()->import(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $this->partialProtocol(self::OWN_ID_PPV, '9990000001'),
+            'JMH-DILCI-PROTOKOL-VS9990000001-2026-01-IDCSSZ-0000AAAA.xml',
+            null,
+        );
+
+        self::assertTrue($result['created']);
+        self::assertSame('partial_submission', $result['protocol']['protocol_kind']);
+        self::assertSame('9990000001', $result['protocol']['variable_symbol']);
+        self::assertSame(1, $result['protocol']['period_month']);
+        self::assertSame(2026, $result['protocol']['period_year']);
+    }
+
+    /** ID PPV, které v evidenci firmy není, protokol neuloží. */
+    public function testPartialProtocolWithUnknownEmploymentIsRefused(): void
+    {
+        $this->givenOfficeVariableSymbol('9990000001');
+        $this->givenEmploymentWithIdPpv(self::OWN_ID_PPV);
+
+        $this->assertRefused(
+            'jmhz_protocol_tenant_unverifiable',
+            $this->partialProtocol(self::FOREIGN_ID_PPV, '9990000001'),
+            'JMH-DILCI-PROTOKOL-VS9990000001-2026-01-IDCSSZ-0000AAAA.xml',
+        );
+    }
+
+    /**
+     * Podepsaná ID PPV sedí, ale nápověda ukazuje na cizí variabilní symbol,
+     * nebo si komentář a název souboru odporují.
+     */
+    public function testPartialProtocolWithForeignOrConflictingSymbolIsRefused(): void
+    {
+        $this->givenOfficeVariableSymbol('9990000001');
+        $this->givenEmploymentWithIdPpv(self::OWN_ID_PPV);
+
+        $this->assertRefused(
+            'jmhz_protocol_tenant_mismatch',
+            $this->partialProtocol(self::OWN_ID_PPV, '9990000009'),
+            null,
+        );
+        $this->assertRefused(
+            'jmhz_protocol_variable_symbol_conflict',
+            $this->partialProtocol(self::OWN_ID_PPV, '9990000001'),
+            'JMH-DILCI-PROTOKOL-VS9990000009-2026-01-IDCSSZ-0000AAAA.xml',
+        );
+    }
+
+    /** Bez platné pečeti ČSSZ podepsaným identifikátorům nic nevěří. */
+    public function testPartialProtocolChangedAfterSigningIsRefused(): void
+    {
+        $this->givenOfficeVariableSymbol('9990000001');
+        $this->givenEmploymentWithIdPpv(self::OWN_ID_PPV);
+        $tampered = str_replace(
+            self::FOREIGN_ID_PPV,
+            self::OWN_ID_PPV,
+            $this->partialProtocol(self::FOREIGN_ID_PPV, '9990000001'),
+        );
+
+        $this->assertRefused(
+            'jmhz_protocol_digest_mismatch',
+            $tampered,
+            'JMH-DILCI-PROTOKOL-VS9990000001-2026-01-IDCSSZ-0000AAAA.xml',
+        );
+    }
+
+    private function assertRefused(string $code, string $xml, ?string $filename): void
+    {
+        try {
+            $this->service()->import($this->supplierId, self::ENVIRONMENT, $xml, $filename, null);
+            self::fail("Protokol se měl odmítnout ({$code}).");
+        } catch (JmhzTransportException $exception) {
+            self::assertSame($code, $exception->errorCode);
+        }
+        self::assertSame(0, $this->service()->history($this->supplierId, self::ENVIRONMENT)['total']);
+    }
+
+    private function service(): JmhzProtocolImportService
+    {
+        return new JmhzProtocolImportService(
+            $this->repository,
+            new JmhzProtocolExplainer(),
+            new JmhzPartialProtocolOwnership(
+                new JmhzProtocolSignatureVerifier(trustAnchorPem: $this->protocols()->anchorPem()),
+                new PayrollRegistrationIdentityRepository($this->db),
+                $this->sensitive,
+                $this->repository,
+            ),
+        );
+    }
+
+    private function partialProtocol(string $idPpv, string $commentSymbol): string
+    {
+        $signed = $this->protocols()->sign(JmhzTransportSample::partialProtocol(
+            'OK',
+            [[
+                'guid' => JmhzTransportSample::FORM_GUID,
+                'result' => 'OK',
+                'identifier' => self::PROTOCOL_OIC . ';' . $idPpv,
+            ]],
+        ));
+
+        // Komentář ČSSZ stojí před obálkou, mimo pečeť.
+        return str_replace(
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<?xml version="1.0" encoding="utf-8"?><!--' . "\n"
+                . "\tVariabilní symbol:           {$commentSymbol}\n"
+                . "\tStav podání:                 Podání bylo přijato\n-->",
+            $signed,
+        );
+    }
+
+    private function givenEmploymentWithIdPpv(string $idPpv): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, employment_type,
+                 tax_declaration_signed, tax_credit_taxpayer, child_count,
+                 monthly_gross, auto_post, is_active)
+             VALUES (?, "Jana Nováková", "employee", "hpp", 1, 1, 0, 30000, 0, 1)'
+        )->execute([$this->supplierId]);
+        $employeeId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status,
+                 start_date, is_legacy_projection)
+             VALUES (?, ?, "jmhz-dilci", "employment", "active", "2026-01-01", 0)'
+        )->execute([$this->supplierId, $employeeId]);
+        $employmentId = (int) $pdo->lastInsertId();
+        (new PayrollRegistrationIdentityService(
+            new PayrollRegistrationIdentityRepository($this->db),
+            $this->sensitive,
+            \MyInvoice\Service\Payroll\Ruleset\PayrollRulesetRegistry::defaults(),
+            new \MyInvoice\Service\ActivityLogger($this->db),
+        ))->assignEmploymentExternalId(
+            $this->supplierId,
+            $employmentId,
+            self::ENVIRONMENT,
+            $idPpv,
+            '2026-01-01',
+            'verified_manual_import',
+            'ruční opis z portálu ČSSZ',
+            null,
+            null,
+        );
+    }
+
+    private function protocols(): JmhzSignedProtocolFactory
+    {
+        return $this->factory ??= new JmhzSignedProtocolFactory();
     }
 
     private function givenOfficeVariableSymbol(string $symbol): void

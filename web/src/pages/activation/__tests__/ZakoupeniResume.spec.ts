@@ -22,6 +22,7 @@ const api = {
   completePurchase: vi.fn(),
   startPurchase: vi.fn(),
   resumePendingChanges: vi.fn(async () => []),
+  payrollPaymentRetry: vi.fn(async () => null),
   supportLink: vi.fn(),
   cancelRenewal: vi.fn(),
   resumeRenewal: vi.fn(),
@@ -160,7 +161,7 @@ describe('obnova zrušeného předplatného', () => {
     const original = Object.getOwnPropertyDescriptor(window, 'location')
     Object.defineProperty(window, 'location', {
       configurable: true,
-      value: { ...window.location, set href(url: string) { assign(url) } },
+      value: { ...window.location, assign, set href(url: string) { assign(url) } },
     })
 
     try {

@@ -17,6 +17,7 @@ use MyInvoice\Service\Pdf\PurchaseInvoicePdfRenderer;
 use MyInvoice\Service\Report\DphBookBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\VatLedgerService;
+use MyInvoice\Service\Signing\Pdf\PdfSigningService;
 use ZipArchive;
 
 /**
@@ -35,7 +36,7 @@ use ZipArchive;
  * Struktura ZIPu:
  *   Vystavene-faktury/PDF|ISDOC/…   Prijate-faktury/PDF|ISDOC/…
  *   Vypisy-z-uctu/PDF|GPC/…         Kniha-DPH/kniha-dph-YYYY-MM.pdf
- *   GoPay/PDF|XML/…                  Kontrolni-hlaseni/dphkh1-…xml
+ *   GoPay/PDF|XML|Vypisy/…           Kontrolni-hlaseni/dphkh1-…xml
  *   README.txt
  *   (kvartálně je Kniha DPH per měsíc — tři PDF.)
  */
@@ -62,14 +63,20 @@ final class MonthlyExportService
         private readonly DphBookPdfRenderer $dphBookRenderer,
         private readonly KontrolniHlaseniBuilder $vatControlStatement,
         private readonly ExportPeriodResolver $periodResolver,
+        private readonly PdfSigningService $pdfSigning,
     ) {}
 
     /** Absolutní základ úložiště ZIPů (pod data_dir, jinak repo root). */
     public function storageBaseDir(): string
     {
-        $base = ($this->config->dataDir() ?? \MyInvoice\Bootstrap::rootDir())
+        return self::storageBaseFor($this->config->dataDir());
+    }
+
+    /** Základ úložiště pro daný data_dir; volá ho i úklid cronem (RetainedExportCleaner). */
+    public static function storageBaseFor(?string $dataDir): string
+    {
+        return ($dataDir ?? \MyInvoice\Bootstrap::rootDir())
             . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'monthly-exports';
-        return $base;
     }
 
     /** Absolutní cesta k souboru z relativního result_path (sup-N/file.zip). */
@@ -207,7 +214,7 @@ final class MonthlyExportService
                 $this->ensureNotCancelled($jobId, $zip, $absPath);
                 $this->jobs->appendLog($jobId, 'Vystavené faktury: ' . count($salesIds) . ' ks');
                 foreach ($salesIds as $id) {
-                    $inv = $this->invoiceRepo->find($id);
+                    $inv = $this->invoiceRepo->find($id, includeImportedCzk: true);
                     if ($inv === null) continue;
                     $typeLabel = match ($inv['invoice_type'] ?? 'invoice') {
                         'proforma' => 'Proforma', 'credit_note' => 'Dobropis',
@@ -227,7 +234,10 @@ final class MonthlyExportService
                     }
                     if (in_array('sales_isdoc', $parts, true)) {
                         try {
-                            $zip->addFromString("Vystavene-faktury/ISDOC/{$base}.isdoc", $this->isdoc->buildXml($inv));
+                            $zip->addFromString(
+                                "Vystavene-faktury/ISDOC/{$base}.isdoc",
+                                $this->pdfSigning->signIsdocIfEnabled($this->isdoc->buildXml($inv), ['id' => $supplierId], $id, $userId),
+                            );
                             $added++; $summary['sales_isdoc'] = ($summary['sales_isdoc'] ?? 0) + 1;
                         } catch (\Throwable $e) { $warnings[] = "VF {$base} ISDOC: " . $e->getMessage(); }
                         $bump('Vystavené faktury — ISDOC');
@@ -315,8 +325,10 @@ final class MonthlyExportService
                         $bump('GoPay vyúčtování - PDF');
                     }
                     if (in_array('gopay_xml', $parts, true) && $this->hasContent($clearing['file_content'] ?? null)) {
-                        $name = $this->gopayFilename((string) ($clearing['file_name'] ?? ''), $clearingNumber, $id, 'xml');
-                        $zip->addFromString("GoPay/XML/{$name}", (string) $clearing['file_content']);
+                        $format = \MyInvoice\Service\Accounting\GoPay\GoPayService::fileFormat((string) ($clearing['file_name'] ?? ''));
+                        $name = $this->gopayFilename((string) ($clearing['file_name'] ?? ''), $clearingNumber, $id, $format);
+                        $folder = $format === 'xml' ? 'XML' : 'Vypisy';
+                        $zip->addFromString("GoPay/{$folder}/{$name}", (string) $clearing['file_content']);
                         $added++; $summary['gopay_xml'] = ($summary['gopay_xml'] ?? 0) + 1;
                         $bump('GoPay vyúčtování - XML');
                     }
@@ -469,6 +481,7 @@ final class MonthlyExportService
                    AND effective_tax_date >= ?
                    AND effective_tax_date <  ?
                    AND status IN ('issued','sent','reminded','paid')
+                   AND invoice_type NOT IN ('rent_calendar','advance_calendar')
               ORDER BY effective_tax_date, id";
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute([$sid, $period->dateFrom, $period->dateToExclusive]);

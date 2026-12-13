@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Update;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Service\PhpCliLocator;
+use MyInvoice\Service\ProcessSpawnSupport;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use RuntimeException;
@@ -16,8 +17,8 @@ use Throwable;
  * Nativní auto-update z production bundle (GitHub release asset
  * `myucto-X.Y.Z.tar.gz`).
  *
- * Bundle je kompletní deployable strom — `api/vendor/`, `web/dist/`,
- * `manual/generated/` i `manual/manual.pdf` jsou představěné, takže host
+ * Bundle je kompletní deployable strom — `api/vendor/`, `web/dist/`
+ * i `manual/generated/` jsou představěné, takže host
  * nepotřebuje Composer, Node ani pnpm. Konfigurace a uživatelská data
  * v bundlu vůbec nejsou (CI je z tarballu vylučuje) a swap je navíc přeskočí
  * podle {@see self::PROTECTED_PATHS}.
@@ -30,7 +31,9 @@ use Throwable;
  *   4. extract    — do staging dir, s validací všech cest v archivu
  *   5. backup     — soubory, které swap přepíše, se PŘESUNOU stranou (pro rollback)
  *   6. swap       — nasazení bundlu přes instalaci (bez mazání)
- *   7. migrate    — `php api/bin/migrate.php` už novým kódem
+ *   7. migrate    — `php api/bin/migrate.php` už novým kódem, včetně auto-backfillů
+ *                   (např. doplnění kurzů ČNB aktuálního a předchozího roku); selhání
+ *                   auto-backfillu migrate.php jen vypíše, aktualizaci nezastaví
  *   8. finish     — teprve teď se přepíše `VERSION`
  *
  * ⚠️ **Swap nesmí zvýšit počet souborů na svazku.** Záloha vzniká PŘESUNEM
@@ -144,7 +147,11 @@ final class NativeUpdateService
         if (!function_exists('curl_init') && !filter_var(ini_get('allow_url_fopen'), FILTER_VALIDATE_BOOLEAN)) {
             $blockers[] = 'Není dostupné ani cURL, ani allow_url_fopen — bundle nelze stáhnout.';
         }
-        if (PhpCliLocator::resolve() === null) {
+        // Zakázaný exec (disable_functions) se hlásí jako takový, ne jako chybějící
+        // binárka: CLI php na serveru obvykle je, jen ho web nesmí spustit.
+        if (ProcessSpawnSupport::isDisabled()) {
+            $blockers[] = ProcessSpawnSupport::message() . ' Bez toho nelze spustit worker ani migrace.';
+        } elseif (PhpCliLocator::resolve() === null) {
             $blockers[] = 'Nenalezena PHP CLI binárka (PHP_BINARY=' . PHP_BINARY . ') — nelze spustit worker ani migrace.';
         }
 
@@ -777,6 +784,9 @@ final class NativeUpdateService
     /** Spustí `api/bin/migrate.php` samostatným CLI procesem — už novým kódem. */
     private function runMigrations(string $log): void
     {
+        if (ProcessSpawnSupport::isDisabled()) {
+            throw new RuntimeException(ProcessSpawnSupport::message());
+        }
         $php = PhpCliLocator::resolve();
         if ($php === null) {
             throw new RuntimeException('Nenalezena PHP CLI binárka pro spuštění migrací.');

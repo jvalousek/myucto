@@ -16,7 +16,10 @@ use PDO;
  *              total_with_vat = total_without_vat + total_vat
  *  - Reverse charge: items se vat_rate_snapshot = 0 (i kdyby byl jiný)
  *  - Faktura: SUM jednotlivých položek
+ *  - Textový řádek (item_kind='text') vychází na nulu a do rekapitulace nevstupuje
  *  - amount_to_pay je generated column v DB (total_with_vat - advance_paid_amount)
+ *  - Pozastávka v procentech se přepočítá z nové celkové částky; doklad jiného typu než
+ *    faktura pozastávku nenese ({@see InvoiceRetention})
  */
 final class InvoiceCalculator
 {
@@ -32,7 +35,10 @@ final class InvoiceCalculator
         $pdo = $this->db->pdo();
 
         // Načti hlavičku (pro reverse_charge + režim cen s DPH)
-        $stmt = $pdo->prepare('SELECT reverse_charge, prices_include_vat FROM invoices WHERE id = ?');
+        $stmt = $pdo->prepare('SELECT i.reverse_charge, i.prices_include_vat, i.rounding_mode,
+                                     i.advance_paid_amount, i.payment_method, i.invoice_type, c.code AS currency,
+                                     i.retention_mode, i.retention_percent, i.retention_amount
+                                FROM invoices i JOIN currencies c ON c.id = i.currency_id WHERE i.id = ?');
         $stmt->execute([$invoiceId]);
         $header = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$header) {
@@ -43,7 +49,7 @@ final class InvoiceCalculator
 
         // Načti položky
         $stmt = $pdo->prepare(
-            'SELECT id, quantity, duration_minutes, unit_price_without_vat, vat_rate_snapshot
+            'SELECT id, quantity, duration_minutes, unit_price_without_vat, vat_rate_snapshot, item_kind
                FROM invoice_items WHERE invoice_id = ? ORDER BY order_index, id'
         );
         $stmt->execute([$invoiceId]);
@@ -61,21 +67,55 @@ final class InvoiceCalculator
             $updateItem->execute([$r['base'], $r['vat'], $r['with'], (int) $item['id']]);
         }
 
+        $rounding = InvoiceRounding::adjustment(
+            $computed['totals']['with_vat'] - (float) $header['advance_paid_amount'],
+            (string) $header['rounding_mode'],
+            (string) $header['currency'],
+            (string) $header['payment_method'],
+            (string) $header['invoice_type'],
+        );
+        $computed['totals']['rounding'] = $rounding;
+        $computed['totals']['with_vat'] = round($computed['totals']['with_vat'] + $rounding, 2);
+
         // Persist invoice totals (amount_to_pay je generated column)
         $stmt = $pdo->prepare(
-            'UPDATE invoices SET total_without_vat = ?, total_vat = ?, total_with_vat = ?, rounding = 0
+            'UPDATE invoices SET total_without_vat = ?, total_vat = ?, total_with_vat = ?, rounding = ?
              WHERE id = ?'
         );
         $stmt->execute([
             $computed['totals']['without_vat'],
             $computed['totals']['vat'],
             $computed['totals']['with_vat'],
+            $rounding,
             $invoiceId,
         ]);
+
+        $this->recomputeRetention($invoiceId, $header, (float) $computed['totals']['with_vat']);
 
         return [
             'totals'        => $computed['totals'],
             'vat_breakdown' => $computed['vat_breakdown'],
         ];
+    }
+
+    /** @param array<string,mixed> $header */
+    private function recomputeRetention(int $invoiceId, array $header, float $totalWithVat): void
+    {
+        $mode = $header['retention_mode'] ?? null;
+        if ($mode === null && abs((float) ($header['retention_amount'] ?? 0)) < 0.005) {
+            return;
+        }
+        if ($mode === null || !InvoiceRetention::supportsType((string) $header['invoice_type'])) {
+            $this->db->pdo()->prepare(
+                'UPDATE invoices SET retention_mode = NULL, retention_percent = NULL, retention_amount = 0,
+                        retention_due_date = NULL, retention_note = NULL WHERE id = ?'
+            )->execute([$invoiceId]);
+            return;
+        }
+        if ($mode !== InvoiceRetention::MODE_PERCENT) {
+            return;
+        }
+        $amount = InvoiceRetention::computeAmount($mode, (float) $header['retention_percent'], null, $totalWithVat);
+        $this->db->pdo()->prepare('UPDATE invoices SET retention_amount = ? WHERE id = ?')->execute([$amount, $invoiceId]);
     }
 }

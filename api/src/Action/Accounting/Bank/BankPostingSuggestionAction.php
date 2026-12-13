@@ -8,13 +8,17 @@ use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\BankPostingRuleRepository;
 use MyInvoice\Repository\BankPostingSuggestionRepository;
 use MyInvoice\Service\Accounting\Bank\BankPostingService;
 use MyInvoice\Service\Accounting\Learning\RulePromotionService;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Bank\BankMovementListService;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
@@ -38,6 +42,8 @@ final class BankPostingSuggestionAction
         private readonly Connection $db,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly BankMovementListService $movements,
+        private readonly DimensionService $dimensions,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -50,7 +56,8 @@ final class BankPostingSuggestionAction
         $page = max(1, (int) ($q['page'] ?? 1));
         $perPage = max(1, min(self::MAX_PER_PAGE, (int) ($q['per_page'] ?? 50)));
 
-        $res = $this->suggestions->paginate($supplierId, $status, $account, $perPage, ($page - 1) * $perPage);
+        $aiBand = in_array($q['ai_band'] ?? null, ['review', 'confident'], true) ? (string) $q['ai_band'] : null;
+        $res = $this->suggestions->paginate($supplierId, $status, $account, $perPage, ($page - 1) * $perPage, $aiBand);
         return Json::ok($response, [
             'items'    => $res['items'],
             'total'    => $res['total'],
@@ -71,60 +78,15 @@ final class BankPostingSuggestionAction
         $supplierId = $this->currentSupplierId($request);
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
         $q = $request->getQueryParams();
-        $page = max(1, (int) ($q['page'] ?? 1));
-        $perPage = max(1, min(self::MAX_PER_PAGE, (int) ($q['per_page'] ?? 50)));
-        // scope=all → záložka „Všechny pohyby" (i zaúčtované, napříč účty); jinak fronta k zaúčtování.
+        // Fronta k zaúčtování. scope=all zůstává kvůli zpětné kompatibilitě; záložka
+        // „Všechny pohyby" čte GET /api/bank-transactions, který není vázaný na režim účetnictví.
         $scope = ($q['scope'] ?? '') === 'all' ? 'all' : 'unposted';
-        $result = $this->suggestions->paginateUnposted(
-            $supplierId,
-            $perPage,
-            ($page - 1) * $perPage,
-            [
-                'scope' => $scope,
-                'year' => isset($q['year']) && (int) $q['year'] > 0 ? (int) $q['year'] : null,
-                'q' => isset($q['q']) ? mb_substr(trim((string) $q['q']), 0, 100) : null,
-                'account' => isset($q['account']) && $q['account'] !== '' ? (string) $q['account'] : null,
-            ],
-        );
-        // Stav zaúčtování počítáme STEJNOU logikou jako detail výpisu (posted i suggested,
-        // ne jen pending suggestion) — viz BankPostingService::transactionPostingInfo().
-        $postingByTx = $this->service->transactionPostingInfo($supplierId, array_column($result['items'], 'id'));
-        $items = array_map(static function (array $item) use ($postingByTx): array {
-            $item['posting'] = $postingByTx[$item['id']] ?? null;
-            return $item;
-        }, $result['items']);
-        return Json::ok($response, [
-            'items' => $this->withCzkAmounts($supplierId, $items),
-            'total' => $result['total'],
-            'page' => $page,
-            'per_page' => $perPage,
-            'scope' => $scope,
-            'years' => $this->suggestions->transactionYears($supplierId),
-            'accounts' => $this->suggestions->transactionAccounts($supplierId),
-        ]);
-    }
-
-    /**
-     * Doplní korunový ekvivalent a kurz. Počítá se tady, ne v SQL repository: kurz musí být
-     * TENTÝŽ, jakým se pohyb nakonec zaúčtuje, a to umí jen BankPostingService (pevný kurz
-     * firmy dle §24/7 → teprve pak ČNB). JOIN na `exchange_rates` by pevný kurz tiše minul a
-     * UI by uživateli předvyplnilo jinou částku, než jakou by zápis dostal.
-     *
-     * @param list<array<string,mixed>> $items
-     * @return list<array<string,mixed>>
-     */
-    private function withCzkAmounts(int $supplierId, array $items): array
-    {
-        return array_map(function (array $item) use ($supplierId): array {
-            $rate = $this->service->czkRateFor(
-                $supplierId,
-                isset($item['currency']) ? (string) $item['currency'] : null,
-                (string) $item['posted_at'],
-            );
-            $item['fx_rate'] = $rate;
-            $item['amount_czk'] = $rate === null ? null : round((float) $item['amount'] * $rate, 2);
-            return $item;
-        }, $items);
+        try {
+            $documentQuery = DocumentListQuery::fromRequest($request, DocumentListQuery::BANK, $this->dimensions);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        return Json::ok($response, $this->movements->list($supplierId, $q, $scope, false, $documentQuery));
     }
 
     public function unpostedCount(Request $request, Response $response): Response
@@ -258,10 +220,14 @@ final class BankPostingSuggestionAction
                 $approved++;
                 $approvedIds[] = $id;
             } catch (\MyInvoice\Service\Accounting\PostingException $e) {
-                if ($itemTxStarted) $this->rollbackItem($pdo, $savepoint);
+                if ($itemTxStarted) $this->rollbackItem($pdo, $savepoint, $e);
                 $failed[] = ['id' => $id, 'code' => $e->errorCode];
             } catch (\Throwable $e) {
-                if ($itemTxStarted) $this->rollbackItem($pdo, $savepoint);
+                if ($itemTxStarted) {
+                    $this->rollbackItem($pdo, $savepoint, $e);
+                } elseif ($savepoint && TransactionFailure::aborted($e)) {
+                    throw $e;
+                }
                 $failed[] = ['id' => $id, 'code' => 'error'];
             }
         }
@@ -424,7 +390,11 @@ final class BankPostingSuggestionAction
                 $pdo->exec('RELEASE SAVEPOINT bulk_undo_batch');
             }
         } catch (\Throwable $e) {
-            if ($ownTx && $pdo->inTransaction()) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                if (!$ownTx) {
+                    throw $e;
+                }
+            } elseif ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             } elseif (!$ownTx && $pdo->inTransaction()) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT bulk_undo_batch');
@@ -452,8 +422,16 @@ final class BankPostingSuggestionAction
         )));
     }
 
-    private function rollbackItem(\PDO $pdo, bool $savepoint): void
+    private function rollbackItem(\PDO $pdo, bool $savepoint, \Throwable $cause): void
     {
+        // Odvolaná transakce (1020/1213) savepoint nemá. Vlastní transakce položky je tím
+        // vrácená a dávka pokračuje; uvnitř cizí transakce ji musí dostat její vlastník.
+        if (TransactionFailure::rollbackIfAborted($pdo, $cause)) {
+            if ($savepoint) {
+                throw $cause;
+            }
+            return;
+        }
         if (!$pdo->inTransaction()) return;
         if ($savepoint) {
             $pdo->exec('ROLLBACK TO SAVEPOINT bulk_approve_item');

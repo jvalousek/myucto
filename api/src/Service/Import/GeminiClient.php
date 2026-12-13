@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Import;
 
 use GuzzleHttp\Client;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Ai\AiRedirectPolicy;
 use MyInvoice\Service\Auth\SecretEncryption;
 use Psr\Log\LoggerInterface;
 
@@ -21,7 +22,7 @@ use Psr\Log\LoggerInterface;
  * dataRegion: přímé API = us (EU jen přes Vertex regional endpoint, mimo rozsah v1).
  * Inkrement `gemini_extractions_count` vlastní klient sám (per-client counter model).
  */
-final class GeminiClient implements LlmGatewayInterface
+final class GeminiClient implements LlmGatewayInterface, PdfBundleBoundaryGateway
 {
     private const TIMEOUT = 120;
     private const MAX_PDF_BYTES = 20 * 1024 * 1024;
@@ -35,11 +36,11 @@ final class GeminiClient implements LlmGatewayInterface
         private readonly LoggerInterface $logger,
         ?Client $http = null,
     ) {
-        $this->http = $http ?? new Client(['timeout' => self::TIMEOUT, 'http_errors' => false]);
+        $this->http = $http ?? new Client(['timeout' => self::TIMEOUT, 'http_errors' => false, 'allow_redirects' => AiRedirectPolicy::options()]);
     }
 
     /**
-     * @return array{api_key:string, default_model:string}|null
+     * @return array{api_key:string, default_model:string, stored_model:string, replaced_model:?string}|null
      */
     public function getCredentials(int $supplierId): ?array
     {
@@ -57,22 +58,24 @@ final class GeminiClient implements LlmGatewayInterface
             $this->logger->error('Gemini API key decryption failed', ['supplier_id' => $supplierId]);
             return null;
         }
+        $storedModel = (string) ($row['gemini_default_model'] ?? '');
+        $model = LlmProviderCapabilities::resolveModel('gemini', $storedModel);
         return [
             'api_key'       => $key,
-            'default_model' => LlmProviderCapabilities::gemini(
-                isset($row['gemini_default_model']) ? (string) $row['gemini_default_model'] : null,
-            )->defaultModel,
+            'default_model' => $model,
+            'stored_model'  => $storedModel,
+            'replaced_model' => $storedModel !== '' && $storedModel !== $model ? $storedModel : null,
         ];
     }
 
-    public function setCredentials(int $supplierId, string $apiKey, ?string $defaultModel = null): void
+    public function setCredentials(int $supplierId, #[\SensitiveParameter] string $apiKey, ?string $defaultModel = null): void
     {
         $enc = $apiKey === '' ? null : $this->crypto->encrypt($apiKey);
         $this->db->pdo()->prepare(
             'UPDATE supplier SET gemini_api_key_enc = ?, gemini_default_model = ? WHERE id = ?'
         )->execute([
             $enc,
-            $defaultModel !== null && $defaultModel !== '' ? $defaultModel : LlmProviderCapabilities::GEMINI_DEFAULT_MODEL,
+            $defaultModel ?: null,
             $supplierId,
         ]);
     }
@@ -95,6 +98,49 @@ final class GeminiClient implements LlmGatewayInterface
         return $this->capabilities($supplierId)->strongerModel($currentModel);
     }
 
+    /** @return array{models:list<string>, error:?string} */
+    public function listModels(#[\SensitiveParameter] string $apiKey): array
+    {
+        $query = ['pageSize' => 1000];
+        $seen = [];
+        $models = [];
+        $deadline = AiModelCatalog::deadline();
+        for ($i = 0; $i < AiModelCatalog::MAX_PAGES; $i++) {
+            $page = AiModelCatalog::fetchPage(
+                $this->http, self::BASE_URL . '/models', ['x-goog-api-key' => $apiKey], $query, $deadline,
+            );
+            $data = $page['body']['models'] ?? [];
+            if ($page['error'] !== null || !is_array($data) || !array_is_list($data)) {
+                if ($models !== [] && $page['error'] !== AiModelCatalog::INVALID_KEY) {
+                    break;
+                }
+                return ['models' => [], 'error' => $page['error'] ?? AiModelCatalog::UNAVAILABLE];
+            }
+            foreach ($data as $entry) {
+                $name = $entry['name'] ?? null;
+                $methods = $entry['supportedGenerationMethods'] ?? null;
+                if (!is_string($name) || !str_starts_with($name, 'models/')
+                    || !is_array($methods) || !in_array('generateContent', $methods, true)) {
+                    continue;
+                }
+                $id = substr($name, strlen('models/'));
+                if (LlmProviderCapabilities::isGeminiPdfModel($id)) {
+                    $models[] = $id;
+                }
+            }
+            $token = $page['body']['nextPageToken'] ?? '';
+            if ($token === '') {
+                return AiModelCatalog::result($models, LlmProviderCapabilities::GEMINI_MODELS);
+            }
+            if (!is_string($token) || isset($seen[$token])) {
+                break;
+            }
+            $seen[$token] = true;
+            $query['pageToken'] = $token;
+        }
+        return AiModelCatalog::result($models, LlmProviderCapabilities::GEMINI_MODELS, incomplete: true);
+    }
+
     public function testConnection(int $supplierId): array
     {
         $creds = $this->getCredentials($supplierId);
@@ -107,18 +153,16 @@ final class GeminiClient implements LlmGatewayInterface
                 'generationConfig' => ['maxOutputTokens' => 10],
             ]);
             if ($code !== 200) {
-                $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
                 $this->logger->warning('Gemini connection test failed', [
                     'supplier_id' => $supplierId,
                     'model'       => $creds['default_model'],
                     'http_status' => $code,
-                    'api_error'   => substr((string) $msg, 0, 500),
                 ]);
-                return ['ok' => false, 'error' => $msg];
+                return ['ok' => false, 'error' => 'Poskytovatel vrátil HTTP ' . $code . '.'];
             }
             return ['ok' => true, 'model' => $creds['default_model'], 'usage' => self::mapUsage($body['usageMetadata'] ?? null)];
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => $e->getMessage()];
+        } catch (\Throwable) {
+            return ['ok' => false, 'error' => 'Spojení s poskytovatelem se nepodařilo.'];
         }
     }
 
@@ -163,6 +207,16 @@ final class GeminiClient implements LlmGatewayInterface
         return ['ok' => true, 'transactions' => array_values($data['transactions']), 'model' => $r['model'], 'usage' => $r['usage']];
     }
 
+    public function detectPdfBundle(int $supplierId, string $pdfBytes, int $pageCount): array
+    {
+        $result = $this->generate($supplierId, $pdfBytes, null, AiPdfBundleBoundaryDetector::SYSTEM_PROMPT,
+            AiPdfBundleBoundaryDetector::userPrompt($pageCount), 350, null);
+        if ($result['ok']) {
+            $this->incrementCounter($supplierId);
+        }
+        return $result;
+    }
+
     public function extractPdfTotal(int $supplierId, string $pdfBytes, ?string $modelOverride = null): array
     {
         $r = $this->generate($supplierId, $pdfBytes, $modelOverride, InvoiceExtractionPrompt::totalSystem(), 'Vrať K úhradě podle JSON schema.', 100, null);
@@ -205,7 +259,7 @@ final class GeminiClient implements LlmGatewayInterface
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Gemini API key nenastaven pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložený API klíč pro Gemini. Vytvořte si ho u poskytovatele a vložte v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -215,12 +269,8 @@ final class GeminiClient implements LlmGatewayInterface
         }
 
         $model = $modelOverride ?: $creds['default_model'];
-        $generationConfig = ['responseMimeType' => 'application/json', 'maxOutputTokens' => $maxTokens];
-        if (preg_match('/^gemini-3(?:[.-]|$)/', $model) === 1) {
-            $generationConfig['thinkingConfig'] = ['thinkingLevel' => 'low'];
-        } elseif (str_starts_with($model, 'gemini-2.5-')) {
-            $generationConfig['thinkingConfig'] = ['thinkingBudget' => 1024];
-        }
+        $generationConfig = ['responseMimeType' => 'application/json', 'maxOutputTokens' => $maxTokens]
+            + LlmProviderCapabilities::geminiThinkingPayload($model);
         // Volba tenanta rychle/přesně přebije výchozí thinkingConfig výše.
         $generationConfig = array_replace(
             $generationConfig,
@@ -245,7 +295,7 @@ final class GeminiClient implements LlmGatewayInterface
             ['code' => $code, 'body' => $body] = $this->post($model, $creds['api_key'], $payload);
         } catch (\Throwable $e) {
             $this->logger->error('Gemini extraction failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Gemini', self::TIMEOUT)];
         }
         if ($code !== 200) {
             $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
@@ -301,7 +351,7 @@ final class GeminiClient implements LlmGatewayInterface
             : LlmProviderCapabilities::EFFORT_DEFAULT;
     }
 
-    private function post(string $model, string $apiKey, array $payload): array
+    private function post(string $model, #[\SensitiveParameter] string $apiKey, array $payload): array
     {
         $url = self::BASE_URL . '/models/' . rawurlencode($model) . ':generateContent';
         $resp = $this->http->post($url, [

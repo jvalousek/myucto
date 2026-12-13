@@ -11,6 +11,7 @@ use MyInvoice\Repository\SmallAssetRepository;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\SmallAsset\SmallAssetService;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -21,6 +22,9 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  * (defense-in-depth vedle PermissionMiddleware), vše přes ATTR_CURRENT_ID. Role „client"
  * na tyhle cesty nedosáhne — nemá oprávnění `accounting`, pod které
  * /api/accounting/small-assets spadá fallbackem v RoutePermissionMap.
+ *
+ * Dostupné v podvojném účetnictví i v daňové evidenci: karta je jen evidence věci
+ * (prokázání výdaje a inventura), nic neúčtuje, výdaj nese peněžní deník při úhradě.
  */
 final class SmallAssetAction
 {
@@ -41,7 +45,7 @@ final class SmallAssetAction
     public function list(Request $request, Response $response): Response
     {
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $q = $request->getQueryParams();
         $status = self::nn($q['status'] ?? null);
         if ($status !== null && !in_array($status, self::STATUSES, true)) {
@@ -70,7 +74,7 @@ final class SmallAssetAction
     public function get(Request $request, Response $response, array $args): Response
     {
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $card = $this->cards->find($supplierId, (int) $args['id']);
         if ($card === null) {
             return Json::error($response, 'not_found', 'Karta nenalezena.', 404);
@@ -82,7 +86,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         try {
             $data = $this->normalizeCard((array) ($request->getParsedBody() ?? []));
             $id = $this->service->create($supplierId, $data, $this->userId($request));
@@ -97,7 +101,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         $existing = $this->cards->find($supplierId, $id);
         if ($existing === null) {
@@ -122,7 +126,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         $body = (array) ($request->getParsedBody() ?? []);
         try {
@@ -140,14 +144,14 @@ final class SmallAssetAction
 
     /**
      * Prodej karty — vlastní endpoint (jako dispose). Prodej drobného majetku je běžná
-     * vydaná faktura (výnos 602/604 + DPH); z karty se NIC neúčtuje (ZC=0), jen se propojí
+     * vydaná faktura (výnos 642 + DPH); z karty se NIC neúčtuje (ZC=0), jen se propojí
      * s dokladem prodeje a přejde do stavu 'sold'.
      */
     public function sell(Request $request, Response $response, array $args): Response
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         $body = (array) ($request->getParsedBody() ?? []);
         try {
@@ -171,7 +175,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         try {
             $this->service->restore($supplierId, $id);
@@ -186,7 +190,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         if (!$this->cards->delete($supplierId, $id)) {
             return Json::error($response, 'not_found', 'Karta nenalezena.', 404);
@@ -203,7 +207,7 @@ final class SmallAssetAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $invoiceId = (int) $args['id'];
         try {
             $result = $this->service->generateFromPurchaseInvoice($supplierId, $invoiceId, $this->userId($request));
@@ -239,7 +243,7 @@ final class SmallAssetAction
             throw $this->err('validation_failed', 'Datum pořízení je povinné.');
         }
         $quantity = $this->assertQuantity($body['quantity'] ?? 1);
-        $unitPrice = self::amount($body['unit_price'] ?? null) ?? 0.0;
+        $unitPrice = $this->unitPrice($body['unit_price'] ?? null) ?? 0.0;
         // Cena za kartu: buď zadaná, nebo dopočtená z ceny za kus × množství. Dopočet
         // je tu proto, aby ruční karta nešla uložit s cenou 0 jen kvůli tomu, že
         // uživatel vyplnil jen cenu za kus.
@@ -319,7 +323,7 @@ final class SmallAssetAction
             $fields['quantity'] = $this->assertQuantity($body['quantity']);
         }
         if (array_key_exists('unit_price', $body)) {
-            $fields['unit_price'] = self::amount($body['unit_price']) ?? 0.0;
+            $fields['unit_price'] = $this->unitPrice($body['unit_price']) ?? 0.0;
         }
         if (array_key_exists('price', $body)) {
             $price = self::amount($body['price']);
@@ -379,6 +383,18 @@ final class SmallAssetAction
             return null;
         }
         return round((float) $v, 2);
+    }
+
+    /** Cena za kus na šest desetinných míst (levný drobný majetek po tisících kusů), cena karty zůstává v haléřích. */
+    private function unitPrice(mixed $v): ?float
+    {
+        if ($v === null || $v === '') {
+            return null;
+        }
+        if (!is_numeric($v) || !UnitPricePrecision::isWithinPrecision($v)) {
+            throw $this->err('validation_failed', 'Cena za kus musí být číslo s nejvýše šesti desetinnými místy.');
+        }
+        return UnitPricePrecision::normalize((float) $v);
     }
 
     private function err(string $code, string $message): PostingException

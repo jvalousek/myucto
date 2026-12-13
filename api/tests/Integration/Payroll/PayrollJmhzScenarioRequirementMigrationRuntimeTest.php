@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Infrastructure\Config\Config;
+use MyInvoice\Infrastructure\Database\TriggerMetadata;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -47,7 +48,7 @@ final class PayrollJmhzScenarioRequirementMigrationRuntimeTest extends TestCase
     protected function tearDown(): void
     {
         if ($this->server !== null && $this->database !== '') {
-            $this->server->exec("DROP DATABASE IF EXISTS `{$this->database}`");
+            \MyInvoice\Service\Anonymization\DatabaseCloner::dropDatabase($this->server, $this->database);
         }
     }
 
@@ -70,9 +71,9 @@ final class PayrollJmhzScenarioRequirementMigrationRuntimeTest extends TestCase
                   'payroll_jmhz_matrix_evidence_members'
                 )",
         ));
-        self::assertSame(26, $this->scalar($db,
-            "SELECT COUNT(*) FROM information_schema.TRIGGERS
-              WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE 'trg_jmhz_scn_%'",
+        self::assertCount(26, array_filter(
+            TriggerMetadata::read($db, $this->database),
+            static fn (array $trigger): bool => str_starts_with($trigger['TRIGGER_NAME'], 'trg_jmhz_scn_'),
         ));
         self::assertSame(2, $this->matrixOwnershipForeignKeyCount($db));
 
@@ -87,9 +88,9 @@ final class PayrollJmhzScenarioRequirementMigrationRuntimeTest extends TestCase
         );
         $this->runMigrator();
 
-        self::assertSame(26, $this->scalar($db,
-            "SELECT COUNT(*) FROM information_schema.TRIGGERS
-              WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE 'trg_jmhz_scn_%'",
+        self::assertCount(26, array_filter(
+            TriggerMetadata::read($db, $this->database),
+            static fn (array $trigger): bool => str_starts_with($trigger['TRIGGER_NAME'], 'trg_jmhz_scn_'),
         ));
         self::assertSame(2, $this->matrixOwnershipForeignKeyCount($db));
     }
@@ -137,6 +138,7 @@ final class PayrollJmhzScenarioRequirementMigrationRuntimeTest extends TestCase
             PHP_BINARY,
             $this->rootDir . '/api/bin/migrate.php',
             '--no-backfills',
+            '--no-analyze',
             '--only=1334_payroll_jmhz_spec_codebooks.sql,'
                 . '1335_payroll_jmhz_spec_marker_fidelity.sql,'
                 . '1339_payroll_jmhz_scenario_requirement_catalog.sql,'
@@ -149,13 +151,14 @@ final class PayrollJmhzScenarioRequirementMigrationRuntimeTest extends TestCase
         $pipes = [];
         $process = proc_open(
             $command,
-            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             $this->rootDir,
             $environment,
             ['bypass_shell' => true],
         );
         self::assertIsResource($process);
+        fclose($pipes[0]);
         $stdout = stream_get_contents($pipes[1]);
         $stderr = stream_get_contents($pipes[2]);
         fclose($pipes[1]);

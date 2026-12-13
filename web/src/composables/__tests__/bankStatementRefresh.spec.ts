@@ -11,10 +11,12 @@ function setup() {
   const code = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const context = {
     route: { params: { id: '7' } }, statusFilter: ref('unmatched'), postingFilter: ref(''),
+    txSort: { sort: ref(null), params: ref({}) },
     txPage: ref(3), txTotal: ref(120), txPages: ref(3), loading: ref(false), loadingMore: ref(false),
     loadGeneration: 0, refreshing: ref(false), pendingLoadMore: null,
     statement: ref({ transactions: [{ id: 99 }], matched_count: 0 }),
     bankActions: { setSuggestions: vi.fn() },
+    refreshWorkMovement: vi.fn(),
     bankApi: { get: vi.fn(), matchSuggestions: vi.fn().mockResolvedValue({ suggestions: [] }) },
   }
   const functions = runInNewContext(`${code}\n({ refresh: refreshTransactions, load })`, context) as {
@@ -39,6 +41,7 @@ it('refreshes all loaded pages while keeping the list visible and server totals'
   expect(page.txTotal.value).toBe(119)
   expect(page.statement.value.matched_count).toBe(5)
   expect(page.txPage.value).toBe(3)
+  expect(page.refreshWorkMovement).toHaveBeenCalledOnce()
 })
 it('clamps loaded pages when ignoring removes the last page', async () => {
   const page = setup()
@@ -57,6 +60,7 @@ it('does not overwrite a different statement opened while refresh was pending', 
   complete({ transactions: [{ id: 1 }], transactions_meta: { total: 1, pages: 1 } })
   await pending
   expect(page.statement.value.transactions[0].id).toBe(99)
+  expect(page.refreshWorkMovement).not.toHaveBeenCalled()
 })
 it('does not append a stale load-more page after a mutation refresh included that page', async () => {
   const page = setup()
@@ -69,7 +73,7 @@ it('does not append a stale load-more page after a mutation refresh included tha
   await page.refresh()
   complete({ transactions: [{ id: 999 }], transactions_meta: { total: 190, pages: 4 } })
   await loading
-  expect(page.statement.value.transactions.map(tx => tx.id)).toEqual([1, 2, 3, 4])
+  expect(page.statement.value.transactions.map(tx => tx.id)).toEqual([1, 2, 3])
   expect(page.txTotal.value).toBe(180)
   expect(page.loadingMore.value).toBe(false)
 })
@@ -113,7 +117,7 @@ it('shares a pending load-more request between the button and linked-transaction
   const second = page.load(false).then(() => { lookupCompleted = true })
   await Promise.resolve()
   expect(page.bankApi.get).toHaveBeenCalledTimes(1)
-  expect(page.txPage.value).toBe(2)
+  expect(page.txPage.value).toBe(1)
   expect(lookupCompleted).toBe(false)
   complete({ transactions: [{ id: 2 }], transactions_meta: { total: 120, pages: 3 } })
   await Promise.all([first, second])

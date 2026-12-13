@@ -6,9 +6,16 @@ namespace MyInvoice\Action\Tax;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Repository\TaxProfileRepository;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\PermissionDenied;
+use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\Tax\TaxConstants;
+use MyInvoice\Service\Tax\TaxFamilyIdentifierService;
 use MyInvoice\Service\Tax\TaxOptimizer;
 use MyInvoice\Service\TaxEvidence\CashJournalService;
 use MyInvoice\Service\Vat\VatStatusService;
@@ -20,6 +27,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *  GET /api/tax/analysis?year=YYYY  → příjmy + srovnání režimů (retrospektiva)
  *                                     nebo projekce + limity (běžící rok)
  *  PUT /api/tax/profile             → uloží daňový profil pro rok
+ *  POST /api/tax/profile/family-reveal → auditované odhalení rodných čísel rodiny
  */
 final class TaxAction
 {
@@ -30,6 +38,8 @@ final class TaxAction
         private readonly TaxConstantsRepository $constants,
         private readonly CashJournalService $cashJournal,
         private readonly VatStatusService $vatStatus,
+        private readonly TaxFamilyIdentifierService $familyIdentifiers,
+        private readonly IpMatcher $ipMatcher,
     ) {}
 
     /** GET /api/tax/analysis */
@@ -75,9 +85,16 @@ final class TaxAction
             && in_array($flags['taxpayer_type'], ['fo', '', null], true);
 
         $c = $this->constants->forYear($year);
+        $eetOffTerms = in_array($flags['taxpayer_type'], ['fo', ''], true)
+            ? TaxConstants::eetOffTerms($year)
+            : null;
         $payload = [
             'year'            => $year,
-            'profile'         => $publicProfile,
+            // Profil nese rodná čísla jen maskovaná; API token a MCP z rodiny dostanou
+            // jen to, z čeho se počítá sleva a zvýhodnění (H28).
+            'profile'         => RequestAuthorization::actsAsSession($request)
+                ? $publicProfile
+                : TaxFamilyIdentifierService::bearerProfile($publicProfile),
             'is_vat_payer'    => $isVat,
             'supplier_band'   => $flags['flat_tax_band'],
             'constants'       => $c,
@@ -89,6 +106,9 @@ final class TaxAction
             'exempt_income'   => $this->profiles->annualExemptIncome($sid, $year, $isVat),
             'last_month'      => $this->lastMonthEstimate($sid, $flags),
         ];
+        if ($eetOffTerms !== null && !$this->vatStatus->isVatPayerAt($sid, sprintf('%04d-01-01', $year))) {
+            $payload['eet_off_terms'] = $eetOffTerms;
+        }
 
         if ($year < $currentYear) {
             // Uzavřený rok → retrospektiva (srovnání režimů na skutečném příjmu)
@@ -149,6 +169,43 @@ final class TaxAction
         return Json::ok($response, $payload);
     }
 
+    public function projectEetOff(Request $request, Response $response): Response
+    {
+        $sid = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
+        if ($sid <= 0) {
+            return Json::error($response, 'no_supplier', 'Žádný supplier scope.', 400);
+        }
+
+        $body = (array) $request->getParsedBody();
+        $year = $body['year'] ?? null;
+        $months = $body['months'] ?? null;
+        $priorIncome = $body['prior_income'] ?? null;
+        if (!is_int($year) || TaxConstants::eetOffTerms($year) === null || !is_int($months)
+            || (!is_int($priorIncome) && !is_float($priorIncome))
+        ) {
+            return Json::error($response, 'tax_eet_off_invalid', 'Pro odhad EET OFF zadejte platný rok, příjmy předchozího roku a počet měsíců přihlášení.', 422);
+        }
+
+        $flags = $this->supplierFlags($sid);
+        if (!in_array($flags['taxpayer_type'], ['fo', ''], true)) {
+            return Json::error($response, 'tax_eet_off_invalid', 'EET OFF je určeno pro podnikající fyzické osoby.', 422);
+        }
+        $profile = $this->profiles->find($sid, $year);
+        try {
+            $projection = $this->optimizer->eetOffProjection(
+                $year,
+                (string) ($profile['flat_tax_band'] ?? $flags['flat_tax_band']),
+                $this->vatStatus->isVatPayerAt($sid, sprintf('%04d-01-01', $year)),
+                $months,
+                $priorIncome,
+                $this->constants->forYear($year),
+            );
+        } catch (\InvalidArgumentException $exception) {
+            return Json::error($response, 'tax_eet_off_invalid', $exception->getMessage(), 422);
+        }
+        return Json::ok($response, $projection);
+    }
+
     /** PUT /api/tax/profile */
     public function updateProfile(Request $request, Response $response): Response
     {
@@ -164,8 +221,65 @@ final class TaxAction
             return Json::error($response, 'tax_invalid_year', 'Neplatný rok.', 422);
         }
 
-        $saved = $this->profiles->upsert($sid, $year, $body);
+        try {
+            $saved = $this->profiles->upsert($sid, $year, $body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
         return Json::ok($response, ['profile' => $saved]);
+    }
+
+    /**
+     * POST /api/tax/profile/family-reveal — otevřená rodná čísla dětí a manžela
+     * nebo manželky z daňového profilu roku. Jen přihlášená relace s právem zápisu
+     * do daní (kdo profil vyplňuje), s textovým důvodem a zápisem do auditu (H28).
+     */
+    public function revealFamily(Request $request, Response $response): Response
+    {
+        if (!RequestAuthorization::actsAsSession($request)) {
+            return Json::sessionRequired($response);
+        }
+        if (!RequestAuthorization::allows($request, TaxFamilyIdentifierService::PERMISSION, AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
+        }
+        $sid = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
+        if ($sid <= 0) {
+            return Json::error($response, 'no_supplier', 'Žádný supplier scope.', 400);
+        }
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        $actor = (int) ($user['id'] ?? 0);
+        if ($actor <= 0) {
+            return Json::error($response, 'unauthenticated', 'Nepřihlášený uživatel.', 401);
+        }
+        $body = $request->getParsedBody();
+        $body = is_array($body) ? $body : [];
+        $currentYear = (int) date('Y');
+        $year = (int) ($body['year'] ?? 0);
+        if ($year < 2018 || $year > $currentYear + 1) {
+            return Json::error($response, 'tax_invalid_year', 'Neplatný rok.', 422);
+        }
+
+        try {
+            $revealed = $this->familyIdentifiers->revealOnRequest(
+                $sid,
+                $year,
+                $actor,
+                RequestAuthorization::effectiveRole($request),
+                is_string($body['reason'] ?? null) ? $body['reason'] : '',
+                $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
+                $request->getHeaderLine('User-Agent'),
+            );
+        } catch (PermissionDenied) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        } catch (\DomainException $e) {
+            return Json::error($response, 'conflict', $e->getMessage(), 409);
+        }
+
+        return Json::ok($response, ['reveal' => $revealed])
+            ->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('Pragma', 'no-cache');
     }
 
     /**
@@ -215,6 +329,8 @@ final class TaxAction
             'disability_12_months' => (int) ($row['disability_12_months'] ?? 0),
             'disability_3_months' => (int) ($row['disability_3_months'] ?? 0),
             'ztpp_months'       => (int) ($row['ztpp_months'] ?? 0),
+            'eet_surcharge_months' => (int) ($row['eet_surcharge_months'] ?? 0),
+            'sales_evidence_credit' => (bool) ($row['sales_evidence_credit'] ?? false),
             'donations'         => (float) ($row['donations'] ?? 0),
             'activities'        => (array) ($row['activities'] ?? []),
             'children'          => (array) ($row['children'] ?? []),

@@ -21,7 +21,7 @@ RUN corepack enable && corepack prepare pnpm@latest --activate \
 COPY web/ ./
 # Image staví jen artefakt (kontroly + vite build). Typová kontrola vue-tsc potřebuje přes 3 GB
 # haldy a v Docker Desktop VM se 4 GB paměti padala na „heap out of memory"; kód typově
-# ověřuje CI (vue-tsc ve frontend jobu a plný `pnpm build` v release bundlu).
+# ověřuje CI (`pnpm type-check` ve frontend jobu, včetně testů).
 ENV NODE_OPTIONS=--max-old-space-size=3072
 RUN pnpm build:image
 
@@ -38,6 +38,8 @@ COPY api/ ./
 # install výše běží s --no-scripts (post-install-cmd z composer.json se nespustí).
 RUN composer dump-autoload --optimize --classmap-authoritative \
  && php bin/cleanup-mpdf-fonts.php
+
+FROM node:24-bookworm-slim AS mcp-node
 
 # ---------- Stage 3: runtime ----------
 FROM php:8.5-apache AS runtime
@@ -57,10 +59,12 @@ COPY --from=mlocati/php-extension-installer:latest /usr/bin/install-php-extensio
 # cesta k importu HEIC/HEIF, což je výchozí formát fotek z iPhonu
 # (ImageToPdfConverter). Bez něj obě cesty tiše odpadnou a kontrola prostředí
 # hlásí varování. Ověřené delegáty v tomto image: PDF, HEIC, SVG.
+# poppler-utils = `pdftoppm`, záložní cesta k obrázkům stránek PDF pro vision modely
+# v Ollamě (PdfPageRasterizer) — parita s Dockerfile.alpine.
 RUN install-php-extensions \
         pdo_mysql gd mbstring intl zip opcache exif bcmath redis sodium soap imagick \
  && apt-get update \
- && apt-get install -y --no-install-recommends tini cron mariadb-client \
+ && apt-get install -y --no-install-recommends tini cron mariadb-client libstdc++6 poppler-utils \
  && if [ "$INSTALL_RSVG" = "1" ]; then \
         apt-get install -y --no-install-recommends librsvg2-bin; \
     fi \
@@ -73,16 +77,33 @@ RUN install-php-extensions \
 # denní DB dump (kritická úloha). Per issue #34 bez něj fail out-of-the-box
 # na fresh deployi a uživatel nemá jak ho doinstalovat persistentně.
 
+# Restriktivní ImageMagick policy (docker/imagemagick-policy.xml): zakáže MVG, MSL,
+# URL/HTTP(S), TEXT, EPHEMERAL, PostScript apod., PDF/SVG/HEIC nechá. Adresář
+# konfigurace se liší podle verze ImageMagicku (6/7), proto se policy zapíše do
+# každého /etc/ImageMagick-*. Build selže, pokud se policy neuplatní.
+COPY docker/imagemagick-policy.xml /tmp/imagemagick-policy.xml
+RUN set -e; \
+    major="$(php -r 'preg_match("/ImageMagick (\d+)/", Imagick::getVersion()["versionString"], $m); echo $m[1] ?? "";')"; \
+    [ -n "$major" ]; \
+    mkdir -p "/etc/ImageMagick-$major"; \
+    for d in /etc/ImageMagick-*; do install -m 0644 /tmp/imagemagick-policy.xml "$d/policy.xml"; done; \
+    rm -f /tmp/imagemagick-policy.xml; \
+    printf 'viewbox 0 0 1 1\n' > /tmp/policy-probe.mvg; \
+    php -r 'try { (new Imagick())->readImage("mvg:/tmp/policy-probe.mvg"); fwrite(STDERR, "ImageMagick policy se neuplatnila\n"); exit(1); } catch (ImagickException $e) { if (!preg_match("/security policy|not authorized/i", $e->getMessage())) { fwrite(STDERR, $e->getMessage() . "\n"); exit(1); } echo "ImageMagick policy OK\n"; }'; \
+    rm -f /tmp/policy-probe.mvg
+
 # PHP runtime config
 RUN { \
-        echo 'memory_limit = 256M'; \
+        echo 'memory_limit = 512M'; \
         echo 'upload_max_filesize = 50M'; \
         echo 'post_max_size = 55M'; \
         echo 'max_execution_time = 60'; \
         echo 'date.timezone = Europe/Prague'; \
         echo 'expose_php = Off'; \
+        echo 'session.upload_progress.enabled = 0'; \
         echo 'opcache.enable = 1'; \
         echo 'opcache.memory_consumption = 128'; \
+        echo 'opcache.interned_strings_buffer = 16'; \
         echo 'opcache.max_accelerated_files = 20000'; \
         echo 'opcache.validate_timestamps = 0'; \
         echo 'opcache.enable_cli = 1'; \
@@ -114,16 +135,16 @@ RUN sed -ri \
 
 # Copy application code
 WORKDIR /var/www/html
+COPY --from=mcp-node /usr/local/bin/node /usr/local/bin/node
 COPY --chown=www-data:www-data . .
 RUN chmod +x /var/www/html/docker-entrypoint.sh
 COPY --from=web-build --chown=www-data:www-data /app/dist ./web/dist
 COPY --from=php-deps  --chown=www-data:www-data /app/vendor ./api/vendor
 
-# Generate HTML + PDF manual from manual/*.md
-# (HTML servíruje /manual route, PDF se nabízí jako "Stáhnout PDF" v sidebaru)
+# Generate HTML manual from manual/*.md (servíruje /manual route).
+# PDF manuálu v obrazu není, „Stáhnout PDF" odkazuje na myucto.cz.
 RUN php tools/generateManualHtml.php \
- && php tools/exportManualToPdf.php \
- && chown -R www-data:www-data manual/generated manual/manual.pdf
+ && chown -R www-data:www-data manual/generated
 
 # Vestavěný cron (volitelný, MYINVOICE_ENABLE_CRON=1 default). Wrapper + crontab
 # generovaný z CronCatalog (jediný zdroj pravdy — viz tools/generateDockerCrontab.php),

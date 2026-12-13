@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission\Registration;
 
 use MyInvoice\Repository\Payroll\PayrollRegistrationIdentityRepository;
+use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionCalendar;
 use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
+use MyInvoice\Service\Payroll\SocialInsurance\PayrollExpectedParticipation;
 
 final readonly class PayrollRegistrationIdentityService
 {
@@ -51,7 +55,35 @@ final readonly class PayrollRegistrationIdentityService
     public function __construct(
         private PayrollRegistrationIdentityRepository $repository,
         private PayrollSensitiveData $sensitiveData,
+        private PayrollRulesetProvider $rulesets,
+        private ActivityLogger $activity,
     ) {}
+
+    /**
+     * Zdroje návrhu A1 doplněné o rozhodný příjem k rozhodnému dni: podle
+     * něj návrh u DPČ pozná zaměstnání malého rozsahu (REGZEC `sme`).
+     *
+     * @return array<string,mixed>
+     */
+    private function a1DraftSources(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+        string $onDate,
+    ): array {
+        $sources = $this->repository->a1DraftSources(
+            $supplierId,
+            $employeeId,
+            $employmentId,
+            $onDate,
+        );
+        if (is_array($sources['terms'] ?? null)) {
+            $sources['terms']['small_scale_threshold_minor'] =
+                PayrollExpectedParticipation::smallScaleThreshold($this->rulesets, $onDate);
+        }
+
+        return $sources;
+    }
 
     /*
      * POZNÁMKA K \RuntimeException V TÉHLE TŘÍDĚ: hlášky o nesedícím otisku
@@ -84,6 +116,34 @@ final readonly class PayrollRegistrationIdentityService
             $employeeId,
             $onDate,
             false,
+        );
+    }
+
+    /**
+     * Dřívější příjmení osoby ke dni `$onDate` do atributu `name/@ona`
+     * (ID 10064). Pravidlo drží jediné místo, viz
+     * {@see PayrollRegistrationIdentityRepository::previousSurnames()}, ze
+     * kterého čte i plná věta A1.
+     */
+    public function previousSurnames(
+        int $supplierId,
+        int $employeeId,
+        string $onDate,
+    ): ?string {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employeeId, 'Osoba');
+        $this->date($onDate, 'Rozhodné datum');
+        $identity = $this->repository->identityAt($supplierId, $employeeId, $onDate);
+        $current = trim((string) ($identity['last_name'] ?? ''));
+        if ($current === '') {
+            return null;
+        }
+
+        return $this->repository->previousSurnames(
+            $supplierId,
+            $employeeId,
+            $onDate,
+            $current,
         );
     }
 
@@ -154,7 +214,7 @@ final readonly class PayrollRegistrationIdentityService
                 $identityError = $exception->getMessage();
             }
             $draft = (new PayrollRegistrationA1DraftBuilder())->build(
-                $this->repository->a1DraftSources(
+                $this->a1DraftSources(
                     $supplierId,
                     $employeeId,
                     $employmentId,
@@ -179,9 +239,139 @@ final readonly class PayrollRegistrationIdentityService
                     $employmentId,
                 ),
             );
+            // Formulář podle toho ukazuje „práce probíhá převážně" (10258).
+            $draft['protected_labor_market'] =
+                $this->repository->protectedLaborMarket($supplierId);
 
-            return ['profile' => $profile, 'draft' => $draft];
+            return [
+                'profile' => $profile,
+                'draft' => $draft,
+                'warnings' => $this->registrationWarnings($supplierId, $employmentId),
+            ];
         });
+    }
+
+    /**
+     * Kmenová data osoby a vztahu promítnutá do tvaru profilu A1 k danému dni
+     * (stejný návrh, jaký dostane formulář). Detekce změn A3 porovnává tuhle
+     * projekci ke dni posledního podání a k dnešku — obě strany vznikají
+     * TOUTÉŽ cestou, takže rozdíl ve tvaru (adresa jedním řádkem vs. ulice
+     * a číslo zvlášť) se nikdy netváří jako změna údaje.
+     *
+     * `null`, když k tomu dni projekci sestavit nejde (vztah ještě nebo už
+     * neexistuje, chybí identita) — detekce pak kmenová data nepřekrývá.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function a1MasterProjectionAt(
+        int $supplierId,
+        int $employmentId,
+        string $onDate,
+    ): ?array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $this->date($onDate, 'Rozhodné datum');
+
+        return $this->repository->transaction(function () use (
+            $supplierId,
+            $employmentId,
+            $onDate,
+        ): ?array {
+            $employment = $this->repository->lockEmployment(
+                $supplierId,
+                $employmentId,
+            );
+            if ($employment === null) {
+                return null;
+            }
+            $employeeId = $employment['employee_id'];
+            try {
+                $sensitive = $this->sensitiveIdentityAtInternal(
+                    $supplierId,
+                    $employeeId,
+                    $onDate,
+                    false,
+                );
+                $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+                    $this->a1DraftSources(
+                        $supplierId,
+                        $employeeId,
+                        $employmentId,
+                        $onDate,
+                    ),
+                    $sensitive['identity'],
+                    null,
+                    $sensitive['identifiers']['foreign_tax_identifier'],
+                    $onDate,
+                    0,
+                    null,
+                    false,
+                );
+            } catch (
+                \DomainException
+                | \InvalidArgumentException
+                | PayrollRegistrationXmlException
+            ) {
+                return null;
+            }
+            $suggested = $draft['suggested'] ?? null;
+
+            return is_array($suggested) ? $suggested : null;
+        });
+    }
+
+    /**
+     * Profil A1 tak, jak ho zmrazilo podání připravené v okamžiku
+     * `$preparedAt` (výchozí stav detekce změn A3). Verze uložené po odeslání
+     * podání se nepřepisují, takže je tahle verze pořád v evidenci.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function a1ProfileAsSubmitted(
+        int $supplierId,
+        int $employmentId,
+        string $preparedAt,
+    ): ?array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $stored = $this->repository->a1ProfileAsOf(
+            $supplierId,
+            $employmentId,
+            $preparedAt,
+        );
+
+        return $stored === null ? null : $this->publicA1Profile(
+            $stored,
+            $this->decodeA1Profile($stored),
+            false,
+        );
+    }
+
+    /**
+     * Profil A1 tak, jak s ním byl vztah přihlášen (první přihláška REGZEC
+     * A1). Podle něj se pozná, co ČSSZ o vztahu ví „od počátku".
+     *
+     * @return array<string,mixed>|null
+     */
+    public function a1ProfileAsRegistered(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+    ): ?array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $this->environment($environment);
+        $stored = $this->repository->a1ProfileAsRegistered(
+            $supplierId,
+            $environment,
+            $employmentId,
+        );
+
+        return $stored === null ? null : $this->publicA1Profile(
+            $stored,
+            $this->decodeA1Profile($stored),
+            false,
+        );
     }
 
     /**
@@ -359,6 +549,9 @@ final readonly class PayrollRegistrationIdentityService
                 ...$scope,
             ]]);
             $builder = new PayrollRegistrationA1SnapshotBuilder();
+            $protectedLaborMarket = $this->repository->protectedLaborMarket(
+                $supplierId,
+            );
             if ($identity === null) {
                 $problems = [[
                     'field' => 'identity',
@@ -374,6 +567,7 @@ final readonly class PayrollRegistrationIdentityService
                         $provisional,
                         $identity,
                         $scope,
+                        $protectedLaborMarket,
                     ));
                     $status = 'verified';
                 } catch (PayrollRegistrationIdentitySnapshotException $exception) {
@@ -381,6 +575,7 @@ final readonly class PayrollRegistrationIdentityService
                         $provisional,
                         $identity,
                         $scope,
+                        $protectedLaborMarket,
                     );
                     if ($problems === []) {
                         $problems = [[
@@ -536,12 +731,13 @@ final readonly class PayrollRegistrationIdentityService
              * identita osoby není důvod mlčet — ohlásí se jako první vada.
              */
             try {
-                $identity = $this->sensitiveIdentityAtInternal(
+                $sensitive = $this->sensitiveIdentityAtInternal(
                     $supplierId,
                     $employeeId,
                     $effectiveOn,
                     true,
-                )['identity'];
+                );
+                $identity = $sensitive['identity'];
             } catch (\DomainException $exception) {
                 return [
                     'complete' => false,
@@ -568,10 +764,75 @@ final readonly class PayrollRegistrationIdentityService
                 ]]),
                 $identity,
                 $scope,
+                $this->repository->protectedLaborMarket($supplierId),
             );
 
-            return ['complete' => $problems === [], 'problems' => $problems];
+            $warnings = $this->registrationWarnings($supplierId, $employmentId);
+            $educationWarning = PayrollRegistrationEducationRule::warning(
+                is_string($identity['citizenship_country_code'] ?? null)
+                    ? $identity['citizenship_country_code']
+                    : null,
+                is_string($input['employment']['activity_code'] ?? null)
+                    ? $input['employment']['activity_code']
+                    : null,
+                $input['facts']['highest_education_code'] ?? null,
+            );
+            if ($educationWarning !== null) {
+                $warnings[] = $educationWarning;
+            }
+            $birthNumberWarning = PayrollRegistrationSlovakBirthNumberRule::warning(
+                is_string($identity['citizenship_country_code'] ?? null)
+                    ? $identity['citizenship_country_code']
+                    : null,
+                is_string($sensitive['identifiers']['birth_number'] ?? null)
+                    ? $sensitive['identifiers']['birth_number']
+                    : null,
+                is_string($identity['birth_date'] ?? null) ? $identity['birth_date'] : null,
+                is_string($sensitive['identifiers']['ecp'] ?? null)
+                    ? $sensitive['identifiers']['ecp']
+                    : null,
+            );
+            if ($birthNumberWarning !== null) {
+                $warnings[] = $birthNumberWarning;
+            }
+
+            return [
+                'complete' => $problems === [],
+                'problems' => $problems,
+                'warnings' => $warnings,
+            ];
         });
+    }
+
+    /**
+     * Vady naposledy uloženého profilu A1 tak, jak by je ukázalo tlačítko
+     * „Kontrola" na kartě vztahu. `null`, když profil uložený není.
+     * Podklad pro hromadný přehled přihlášek, který vady ukazuje u každého
+     * vztahu bez otevírání formuláře.
+     *
+     * @return list<array{field:?string,code:string,message:string}>|null
+     */
+    public function storedA1ProfileProblems(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+    ): ?array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $stored = $this->repository->latestA1Profile(
+            $supplierId,
+            $employeeId,
+            $employmentId,
+        );
+        if ($stored === null) {
+            return null;
+        }
+
+        return $this->checkA1Profile(
+            $supplierId,
+            $employmentId,
+            $this->decodeA1Profile($stored),
+        )['problems'];
     }
 
     /**
@@ -615,141 +876,186 @@ final readonly class PayrollRegistrationIdentityService
             $environment,
             $onDate,
         ): array {
-            $employment = $this->repository->lockEmployment(
+            $this->lockSnapshotScope(
                 $supplierId,
+                $employeeId,
                 $employmentId,
+                $environment,
+                $onDate,
             );
-            if ($employment === null
-                || $employment['employee_id'] !== $employeeId
-            ) {
+            return $this->snapshotSourceLocked(
+                $supplierId,
+                $employeeId,
+                $employmentId,
+                $environment,
+                $onDate,
+            )[0];
+        });
+    }
+
+    /**
+     * Zámek vztahu a kontrola rozsahu a otevřených úkolů identity před
+     * čtením podkladů registrace.
+     */
+    private function lockSnapshotScope(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+        string $environment,
+        string $onDate,
+    ): void {
+        $employment = $this->repository->lockEmployment(
+            $supplierId,
+            $employmentId,
+        );
+        if ($employment === null
+            || $employment['employee_id'] !== $employeeId
+        ) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'registration_identity_employment_scope_mismatch',
+                self::EMPLOYMENT_FOREIGN,
+            );
+        }
+        if ($employment['start_date'] === null) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'registration_identity_employment_scope_mismatch',
+                self::fieldMessage(
+                    'contract_start_on',
+                    'chybí. Bez dne nástupu nejde určit, jaká podoba '
+                    . 'údajů se má na ČSSZ poslat.',
+                ),
+            );
+        }
+        if ($onDate < $employment['start_date']
+            || ($employment['end_date'] !== null
+                && $onDate > $employment['end_date'])
+        ) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'registration_identity_employment_scope_mismatch',
+                self::DATE_OUTSIDE_EMPLOYMENT,
+            );
+        }
+        $tasks = $this->repository->activeResolutionTaskKinds(
+            $supplierId,
+            $employmentId,
+            $environment,
+            true,
+        );
+        if ($tasks !== []) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'registration_identity_unresolved',
+                self::UNRESOLVED_IDENTITY,
+            );
+        }
+    }
+
+    /**
+     * Zbytek {@see self::sensitiveSnapshotSourceAt()} po zámku vztahu a kontrole
+     * otevřených úkolů identity; vrací i uložené ID PPV pro sdílení se čtením
+     * identifikátorů JMHZ.
+     *
+     * @return array{0:array<string,mixed>,1:array<string,mixed>|null}
+     */
+    private function snapshotSourceLocked(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+        string $environment,
+        string $onDate,
+    ): array {
+        $person = $this->sensitiveIdentityAtInternal(
+            $supplierId,
+            $employeeId,
+            $onDate,
+            true,
+        );
+        $storedExternal = $this->repository->externalIdAt(
+            $supplierId,
+            $employmentId,
+            $environment,
+            'id_ppv',
+            $onDate,
+            true,
+        );
+        $external = null;
+        if ($storedExternal !== null) {
+            if ($storedExternal['employee_id'] !== $employeeId) {
                 throw new PayrollRegistrationIdentitySnapshotException(
-                    'registration_identity_employment_scope_mismatch',
-                    self::EMPLOYMENT_FOREIGN,
-                );
-            }
-            if ($employment['start_date'] === null) {
-                throw new PayrollRegistrationIdentitySnapshotException(
-                    'registration_identity_employment_scope_mismatch',
-                    self::fieldMessage(
-                        'contract_start_on',
-                        'chybí. Bez dne nástupu nejde určit, jaká podoba '
-                        . 'údajů se má na ČSSZ poslat.',
+                    'registration_identity_id_ppv_scope_mismatch',
+                    self::fieldNote(
+                        'employment_external_identifier',
+                        'míří u téhle firmy na jinou osobu, takže by '
+                        . 'podání odešlo na cizího zaměstnance. Opravte '
+                        . 'přiřazení na kartě pracovního vztahu.',
                     ),
                 );
             }
-            if ($onDate < $employment['start_date']
-                || ($employment['end_date'] !== null
-                    && $onDate > $employment['end_date'])
-            ) {
-                throw new PayrollRegistrationIdentitySnapshotException(
-                    'registration_identity_employment_scope_mismatch',
-                    self::DATE_OUTSIDE_EMPLOYMENT,
+            $plaintext = $this->sensitiveData->reveal(
+                $storedExternal['value_ciphertext'],
+                PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+                $supplierId,
+                $storedExternal['id'],
+                PayrollRevealPurpose::SUBMISSION_CSSZ_REGISTRATION,
+            );
+            $hash = $this->sensitiveData->lookupHash(
+                $plaintext,
+                PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+                $supplierId,
+            );
+            if (!hash_equals($storedExternal['value_hash'], $hash)) {
+                throw new \RuntimeException(
+                    'Otisk ID PPV neodpovídá ciphertextu.',
                 );
             }
-            $tasks = $this->repository->activeResolutionTaskKinds(
-                $supplierId,
-                $employmentId,
-                $environment,
-                true,
-            );
-            if ($tasks !== []) {
-                throw new PayrollRegistrationIdentitySnapshotException(
-                    'registration_identity_unresolved',
-                    self::UNRESOLVED_IDENTITY,
-                );
-            }
-            $person = $this->sensitiveIdentityAtInternal(
-                $supplierId,
-                $employeeId,
-                $onDate,
-                true,
-            );
-            $storedExternal = $this->repository->externalIdAt(
-                $supplierId,
-                $employmentId,
-                $environment,
-                'id_ppv',
-                $onDate,
-                true,
-            );
-            $external = null;
-            if ($storedExternal !== null) {
-                if ($storedExternal['employee_id'] !== $employeeId) {
-                    throw new PayrollRegistrationIdentitySnapshotException(
-                        'registration_identity_id_ppv_scope_mismatch',
-                        self::fieldNote(
-                            'employment_external_identifier',
-                            'míří u téhle firmy na jinou osobu, takže by '
-                            . 'podání odešlo na cizího zaměstnance. Opravte '
-                            . 'přiřazení na kartě pracovního vztahu.',
-                        ),
-                    );
-                }
-                $plaintext = $this->sensitiveData->reveal(
-                    $storedExternal['value_ciphertext'],
-                    PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
-                    $supplierId,
-                    $storedExternal['id'],
-                    PayrollRevealPurpose::SUBMISSION_CSSZ_REGISTRATION,
-                );
-                $hash = $this->sensitiveData->lookupHash(
-                    $plaintext,
-                    PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
-                    $supplierId,
-                );
-                if (!hash_equals($storedExternal['value_hash'], $hash)) {
-                    throw new \RuntimeException(
-                        'Otisk ID PPV neodpovídá ciphertextu.',
-                    );
-                }
-                $external = [
-                    'id' => $storedExternal['id'],
-                    'employee_id' => $storedExternal['employee_id'],
-                    'employment_id' => $storedExternal['employment_id'],
-                    'environment' => $storedExternal['environment'],
-                    'identifier_type' =>
-                        $storedExternal['identifier_type'],
-                    'value' => $plaintext,
-                    'valid_from' => $storedExternal['valid_from'],
-                    'valid_to' => $storedExternal['valid_to'],
-                    'source_kind' => $storedExternal['source_kind'],
-                    'source_receipt_id' =>
-                        $storedExternal['source_receipt_id'],
-                    'source_reference_hash' =>
-                        $storedExternal['source_reference_hash'],
-                    'row_version' => $storedExternal['row_version'],
-                ];
-            }
-
-            $result = [
-                'identity' => $person['identity'],
-                'identifiers' => $person['identifiers'],
-                'identifier_sources' => $person['identifier_sources'],
-                'employment_external_identifier' => $external,
-                'resolution' => [
-                    'person_identity' => 'resolved',
-                    'employment_external_id' => $external === null
-                        ? 'not_assigned'
-                        : 'resolved',
-                ],
+            $external = [
+                'id' => $storedExternal['id'],
+                'employee_id' => $storedExternal['employee_id'],
+                'employment_id' => $storedExternal['employment_id'],
+                'environment' => $storedExternal['environment'],
+                'identifier_type' =>
+                    $storedExternal['identifier_type'],
+                'value' => $plaintext,
+                'valid_from' => $storedExternal['valid_from'],
+                'valid_to' => $storedExternal['valid_to'],
+                'source_kind' => $storedExternal['source_kind'],
+                'source_receipt_id' =>
+                    $storedExternal['source_receipt_id'],
+                'source_reference_hash' =>
+                    $storedExternal['source_reference_hash'],
+                'row_version' => $storedExternal['row_version'],
             ];
-            $a1Stored = $this->repository->latestA1Profile(
-                $supplierId,
-                $employeeId,
-                $employmentId,
-                true,
-            );
-            if ($a1Stored !== null
-                && $a1Stored['effective_on'] === $onDate
-            ) {
-                $result['regzec_a1'] = array_merge(
-                    $this->decodeA1Profile($a1Stored),
-                    ['source' => $this->a1Source($a1Stored)],
-                );
-            }
+        }
 
-            return $result;
-        });
+        $result = [
+            'identity' => $person['identity'],
+            'identifiers' => $person['identifiers'],
+            'identifier_sources' => $person['identifier_sources'],
+            'employment_external_identifier' => $external,
+            'resolution' => [
+                'person_identity' => 'resolved',
+                'employment_external_id' => $external === null
+                    ? 'not_assigned'
+                    : 'resolved',
+            ],
+        ];
+        $a1Stored = $this->repository->latestA1Profile(
+            $supplierId,
+            $employeeId,
+            $employmentId,
+            true,
+        );
+        if ($a1Stored !== null
+            && $a1Stored['effective_on'] === $onDate
+        ) {
+            $result['regzec_a1'] = array_merge(
+                $this->decodeA1Profile($a1Stored),
+                ['source' => $this->a1Source($a1Stored)],
+            );
+            $result['employer_protected_labor_market'] =
+                $this->repository->protectedLaborMarket($supplierId);
+        }
+
+        return [$result, $storedExternal];
     }
 
     /**
@@ -774,6 +1080,7 @@ final readonly class PayrollRegistrationIdentityService
         string $environment,
         string $onDate,
         bool $requireTrustedReceipt = false,
+        bool $manualIdentifiersConfirmed = false,
     ): array {
         $this->positive($supplierId, 'Firma');
         $this->positive($employeeId, 'Osoba');
@@ -788,6 +1095,7 @@ final readonly class PayrollRegistrationIdentityService
             $environment,
             $onDate,
             $requireTrustedReceipt,
+            $manualIdentifiersConfirmed,
         ): array {
             $employment = $this->repository->lockEmployment(
                 $supplierId,
@@ -828,26 +1136,125 @@ final readonly class PayrollRegistrationIdentityService
                     self::UNRESOLVED_IDENTITY,
                 );
             }
-            $person = $this->repository->personExternalIdAt(
+            return $this->jmhzIdentityLocked(
                 $supplierId,
                 $employeeId,
+                $employmentId,
                 $environment,
-                'ik_mpsv',
                 $onDate,
-                true,
+                $requireTrustedReceipt,
+                $manualIdentifiersConfirmed,
             );
-            if ($person === null) {
-                throw new PayrollRegistrationIdentitySnapshotException(
-                    'jmhz_identity_oic_missing',
-                    self::fieldNote(
-                        'person_external_identifier',
-                        'k rozhodnému dni chybí, a hlášení JMHZ bez něj ČSSZ '
-                        . 'nepřijme. Číslo najdete v protokolu o přijetí '
-                        . 'registrace zaměstnance.',
-                    ),
+        });
+    }
+
+    /**
+     * Identita vztahu pro přípravu měsíčního hlášení: totéž co
+     * {@see self::sensitiveSnapshotSourceAt()} a po něm
+     * {@see self::sensitiveJmhzIdentityAt()}, jen s jedním zámkem vztahu,
+     * jednou kontrolou úkolů identity a jedním čtením ID PPV. Chyby podkladů
+     * registrace se vyhazují jako u prvního čtení; chyba identifikátorů JMHZ
+     * se vrací v `identifier_error`, protože příprava ji posuzuje zvlášť.
+     *
+     * @return array{source:array<string,mixed>,jmhz:array<string,mixed>|null,identifier_error:\DomainException|null}
+     */
+    public function sensitivePreparationIdentityAt(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+        string $environment,
+        string $onDate,
+    ): array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employeeId, 'Osoba');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $this->environment($environment);
+        $this->date($onDate, 'Rozhodné datum');
+
+        return $this->repository->transaction(function () use (
+            $supplierId,
+            $employeeId,
+            $employmentId,
+            $environment,
+            $onDate,
+        ): array {
+            $this->lockSnapshotScope(
+                $supplierId,
+                $employeeId,
+                $employmentId,
+                $environment,
+                $onDate,
+            );
+            [$source, $storedExternal] = $this->snapshotSourceLocked(
+                $supplierId,
+                $employeeId,
+                $employmentId,
+                $environment,
+                $onDate,
+            );
+            try {
+                $jmhz = $this->jmhzIdentityLocked(
+                    $supplierId,
+                    $employeeId,
+                    $employmentId,
+                    $environment,
+                    $onDate,
+                    false,
+                    false,
+                    true,
+                    $storedExternal,
                 );
+            } catch (\DomainException $exception) {
+                return ['source' => $source, 'jmhz' => null, 'identifier_error' => $exception];
             }
-            $employmentExternal = $this->repository->externalIdAt(
+
+            return ['source' => $source, 'jmhz' => $jmhz, 'identifier_error' => null];
+        });
+    }
+
+    /**
+     * Zbytek {@see self::sensitiveJmhzIdentityAt()} po zámku vztahu a kontrole
+     * otevřených úkolů identity.
+     *
+     * @param array<string,mixed>|null $storedEmploymentExternal uložené ID PPV,
+     *        platí jen s `$knownEmploymentExternal`
+     * @return array<string,mixed>
+     */
+    private function jmhzIdentityLocked(
+        int $supplierId,
+        int $employeeId,
+        int $employmentId,
+        string $environment,
+        string $onDate,
+        bool $requireTrustedReceipt,
+        bool $manualIdentifiersConfirmed,
+        bool $knownEmploymentExternal = false,
+        ?array $storedEmploymentExternal = null,
+    ): array {
+        $person = $this->repository->personExternalIdAt(
+            $supplierId,
+            $employeeId,
+            $environment,
+            'ik_mpsv',
+            $onDate,
+            true,
+        );
+        if ($person === null) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'jmhz_identity_oic_missing',
+                self::fieldNote(
+                    'person_external_identifier',
+                    $this->missingIdentifierNote(
+                        $supplierId,
+                        $employmentId,
+                        $environment,
+                    ),
+                ),
+            );
+        }
+        $employmentExternal = $knownEmploymentExternal
+            ? $storedEmploymentExternal
+            : $this->repository->externalIdAt(
                 $supplierId,
                 $employmentId,
                 $environment,
@@ -855,31 +1262,35 @@ final readonly class PayrollRegistrationIdentityService
                 $onDate,
                 true,
             );
-            if ($employmentExternal === null) {
-                throw new PayrollRegistrationIdentitySnapshotException(
-                    'jmhz_identity_id_ppv_missing',
-                    self::fieldNote(
-                        'employment_external_identifier',
-                        'k rozhodnému dni chybí, a hlášení JMHZ bez něj ČSSZ '
-                        . 'nepřijme. Číslo najdete v protokolu o přijetí '
-                        . 'registrace zaměstnance.',
+        if ($employmentExternal === null) {
+            throw new PayrollRegistrationIdentitySnapshotException(
+                'jmhz_identity_id_ppv_missing',
+                self::fieldNote(
+                    'employment_external_identifier',
+                    $this->missingIdentifierNote(
+                        $supplierId,
+                        $employmentId,
+                        $environment,
                     ),
-                );
-            }
-            $personIdentifier = $this->revealExternalIdentifier(
-                $person,
-                PayrollSensitiveField::PERSON_EXTERNAL_IDENTIFIER,
-                $supplierId,
+                ),
             );
-            $employmentIdentifier = $this->revealExternalIdentifier(
-                $employmentExternal,
-                PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
-                $supplierId,
-            );
-            self::oic($personIdentifier['value']);
-            self::idPpv($employmentIdentifier['value']);
-            if ($requireTrustedReceipt) {
-                $this->assertTrustedReceiptSource(
+        }
+        $personIdentifier = $this->revealExternalIdentifier(
+            $person,
+            PayrollSensitiveField::PERSON_EXTERNAL_IDENTIFIER,
+            $supplierId,
+        );
+        $employmentIdentifier = $this->revealExternalIdentifier(
+            $employmentExternal,
+            PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+            $supplierId,
+        );
+        self::oic($personIdentifier['value']);
+        self::idPpv($employmentIdentifier['value']);
+        $provenance = null;
+        if ($requireTrustedReceipt) {
+            $provenance = [
+                'person' => $this->assertTrustedReceiptSource(
                     $personIdentifier,
                     $supplierId,
                     $environment,
@@ -888,8 +1299,9 @@ final readonly class PayrollRegistrationIdentityService
                     'ik_mpsv',
                     'registration_a2_oic_provenance_invalid',
                     'person_external_identifier',
-                );
-                $this->assertTrustedReceiptSource(
+                    $manualIdentifiersConfirmed,
+                ),
+                'employment' => $this->assertTrustedReceiptSource(
                     $employmentIdentifier,
                     $supplierId,
                     $environment,
@@ -898,15 +1310,88 @@ final readonly class PayrollRegistrationIdentityService
                     'id_ppv',
                     'registration_a2_id_ppv_provenance_invalid',
                     'employment_external_identifier',
-                );
-            }
-
-            return [
-                'environment' => $environment,
-                'person_external_identifier' => $personIdentifier,
-                'employment_external_identifier' => $employmentIdentifier,
+                    $manualIdentifiersConfirmed,
+                ),
             ];
-        });
+        }
+
+        return [
+            'environment' => $environment,
+            'person_external_identifier' => $personIdentifier,
+            'employment_external_identifier' => $employmentIdentifier,
+        ] + ($provenance === null ? [] : ['provenance' => $provenance]);
+    }
+
+    /**
+     * Proč identifikátor chybí a co s tím. Obecná rada „číslo najdete
+     * v protokolu" je slepá, když přihláška teprve čeká ve frontě nebo na
+     * protokol ČSSZ: tehdy číslo nikde není a opsat ho nejde.
+     */
+    private function missingIdentifierNote(
+        int $supplierId,
+        int $employmentId,
+        string $environment,
+    ): string {
+        $pending = $this->pendingRegistration(
+            $supplierId,
+            $employmentId,
+            $environment,
+        );
+        if ($pending === null) {
+            return 'k rozhodnému dni chybí, a hlášení JMHZ bez něj ČSSZ '
+                . 'nepřijme. Číslo najdete v protokolu o přijetí '
+                . 'registrace zaměstnance.';
+        }
+        if ($pending['state'] === 'queued') {
+            return "k rozhodnému dni chybí: přihláška zaměstnance (podání č. {$pending['submission_id']}) "
+                . 'je připravená, ale ještě neodešla. Odešlete ji v Mzdy → '
+                . 'Podání → K odeslání; číslo přidělí ČSSZ v protokolu '
+                . 'o přijetí a aplikace ho doplní sama.';
+        }
+
+        return 'k rozhodnému dni chybí: přihláška zaměstnance'
+            . ($pending['submitted_on'] === null
+                ? ''
+                : ' odeslaná ' . (new \DateTimeImmutable($pending['submitted_on']))->format('j. n. Y'))
+            . " (podání č. {$pending['submission_id']}) čeká na protokol ČSSZ. "
+            . 'Výsledek si aplikace stahuje automaticky a číslo se po přijetí '
+            . 'doplní samo. Ručně ho stáhnete na kartě pracovního vztahu '
+            . 'v části „Registrace vztahu na ČSSZ" tlačítkem „Zjistit výsledek".';
+    }
+
+    /**
+     * Přihláška vztahu, která je na cestě: `queued` = připravená ve frontě,
+     * `awaiting_result` = odeslaná, čeká na protokol ČSSZ.
+     *
+     * @return array{submission_id:int,state:string,submitted_on:?string}|null
+     */
+    private function pendingRegistration(
+        int $supplierId,
+        int $employmentId,
+        string $environment,
+    ): ?array {
+        $pending = $this->repository->registrationOnItsWay(
+            $supplierId,
+            $employmentId,
+            $environment,
+        );
+        if ($pending === null) {
+            return null;
+        }
+        $awaiting = in_array(
+            $pending['status'],
+            ['submitted', 'processing', 'waiting_for_identity'],
+            true,
+        );
+
+        return [
+            'submission_id' => $pending['submission_id'],
+            'state' => $awaiting ? 'awaiting_result' : 'queued',
+            // `submitted_at` je v UTC, den odeslání se čte českým kalendářem.
+            'submitted_on' => $awaiting
+                ? PayrollSubmissionCalendar::dayOfUtc($pending['submitted_at'])
+                : null,
+        ];
     }
 
     /**
@@ -925,11 +1410,12 @@ final readonly class PayrollRegistrationIdentityService
         string $identifierType,
         string $validationCode,
         string $fieldPath,
-    ): void {
+        bool $manualConfirmed = false,
+    ): string {
         $receiptId = $identifier['source_receipt_id'];
-        if ($identifier['source_kind'] !== 'trusted_receipt'
-            || $receiptId === null
-            || !$this->repository->hasAcceptedRegistrationIdentifierReceipt(
+        $fromReceipt = $identifier['source_kind'] === 'trusted_receipt'
+            && $receiptId !== null
+            && $this->repository->hasAcceptedRegistrationIdentifierReceipt(
                 $supplierId,
                 $environment,
                 $receiptId,
@@ -938,19 +1424,68 @@ final readonly class PayrollRegistrationIdentityService
                 $identifierType,
                 $identifier['value'],
                 PayrollEmployeeRegistrationDeadlinePolicy::REGISTRATION_RULESET_ID,
-            )
-        ) {
-            throw new PayrollRegistrationIdentitySnapshotException(
-                $validationCode,
-                self::fieldNote(
-                    $fieldPath,
-                    'pochází z ručního zápisu. Změnu REGZEC A2 přijme ČSSZ '
-                    . 'jen s číslem převzatým z protokolu o přijetí, který '
-                    . 'patří téhle firmě a témuž prostředí (ostré, nebo '
-                    . 'testovací). Načtěte protokol a číslo doplňte z něj.',
-                ),
             );
+        // Zaměstnanec přihlášený přes ONZ: číslo zapsané ručně, ale ČSSZ ho
+        // potvrdila přijetím dohlášení údajů (A3), které ho neslo.
+        $fromChange = !$fromReceipt
+            && $this->repository->hasAcceptedChangeConfirmingIdentifier(
+                $supplierId,
+                $environment,
+                $employmentId,
+                $identifierType,
+                $identifier['id'],
+                $identifier['row_version'],
+            );
+        if ($fromReceipt) {
+            return 'trusted_receipt';
         }
+        if ($fromChange) {
+            return 'accepted_a3';
+        }
+        /*
+         * Zaměstnanec převzatý z ONZ bez dohlášení A3 (rozhodnutí 26. 9. 2026):
+         * § 39 odst. 6 zákona č. 323/2025 Sb. — OIČ a identifikátor zaměstnání
+         * sdělila ČSSZ zaměstnavateli přes aplikaci portálu (Seznam
+         * zaměstnanců) a zaměstnavatel je podle § 20 odst. 4 a § 21 odst. 4
+         * uvádí na podáních. Pořadí A2 → A3 ČSSZ výslovně podporuje (aktualita
+         * 28. 4. 2026). Číslo z validovaného exportu zaměstnanců ČSSZ tedy
+         * stačí; ručně opsané jen s výslovným potvrzením účetní a jen když
+         * stejné ID PPV v evidenci nenese jiný vztah (jinak by odhláška
+         * ukončila cizí vztah téže osoby).
+         */
+        $origin = $identifier['source_kind'] === 'verified_manual_import'
+            ? $this->repository->externalIdentifierOrigin(
+                $supplierId,
+                $identifierType,
+                $identifier['id'],
+            )
+            : null;
+        if ($origin === 'cssz_employee_export') {
+            return 'cssz_employee_export';
+        }
+        // „Stejné ID PPV nenese jiný vztah" drží unikátní index
+        // `uq_payroll_employment_external_id_value` (firma, prostředí, typ,
+        // otisk hodnoty) napříč celou historií — zápis téhož čísla k druhému
+        // vztahu databáze odmítne, takže tu druhá kontrola nemá co chytit.
+        if ($manualConfirmed
+            && $identifier['source_kind'] === 'verified_manual_import'
+        ) {
+            return 'manual_confirmed';
+        }
+        throw new PayrollRegistrationIdentitySnapshotException(
+            $validationCode,
+            self::fieldNote(
+                $fieldPath,
+                'pochází z ručního zápisu. Odhlášku REGZEC A2 aplikace pošle '
+                . 's číslem z protokolu o přijetí registrace, z přijatého '
+                . 'dohlášení údajů (A3) nebo z importu exportu zaměstnanců '
+                . 'z ePortálu ČSSZ. U zaměstnance převzatého z ONZ bez '
+                . 'dohlášení A3 porovnejte čísla se Seznamem zaměstnanců na '
+                . 'ePortálu ČSSZ a ve formuláři odhlášky zaškrtněte, že jste '
+                . 'je ověřili; dohlášení A3 pak zůstane samostatnou '
+                . 'povinností.',
+            ),
+        );
     }
 
     /**
@@ -1003,6 +1538,20 @@ final readonly class PayrollRegistrationIdentityService
             );
         }
 
+        // Dřívější příjmení (ID 10064) se skládají z historie jména; klíč se
+        // do identity přidává jen při nalezení, ať se snímky osob bez změny
+        // příjmení nemění.
+        $previousSurnames = $this->repository->previousSurnames(
+            $supplierId,
+            $employeeId,
+            $onDate,
+            (string) $identity['last_name'],
+            $forUpdate,
+        );
+        if ($previousSurnames !== null) {
+            $identity['previous_surnames'] = $previousSurnames;
+        }
+
         $identifiers = [
             'birth_number' => null,
             'ecp' => null,
@@ -1016,6 +1565,11 @@ final readonly class PayrollRegistrationIdentityService
             $forUpdate,
         ) as $stored) {
             $type = $stored['identifier_type'];
+            // Číslo pojištěnce zdravotní pojišťovny patří jen do podání
+            // pojišťovnám; ČSSZ ho nezná a registrace ho nepotřebuje.
+            if ($type === 'health_insurance_number') {
+                continue;
+            }
             if (!array_key_exists($type, $identifiers)) {
                 /*
                  * Porušená integrita dat, ne nevyplněný vstup: v evidenci je
@@ -1075,6 +1629,9 @@ final readonly class PayrollRegistrationIdentityService
      *   employment_external_identifier:?array{
      *     id:int,value_masked:string,valid_from:string,valid_to:?string,
      *     source_kind:string,row_version:int
+     *   },
+     *   pending_registration:?array{
+     *     submission_id:int,state:string,submitted_on:?string
      *   }
      * }
      */
@@ -1136,6 +1693,114 @@ final readonly class PayrollRegistrationIdentityService
             'employment_external_identifier' => $employmentExternal === null
                 ? null
                 : $this->maskedExternalIdentifier($employmentExternal),
+            // Chybí-li číslo proto, že přihláška teprve čeká ve frontě nebo
+            // na protokol ČSSZ, karta to řekne místo holého „Chybí".
+            'pending_registration' => $person !== null && $employmentExternal !== null
+                ? null
+                : $this->pendingRegistration($supplierId, $employmentId, $environment),
+        ];
+    }
+
+    /**
+     * Plná hodnota obou identifikátorů k rozhodnému dni.
+     *
+     * Oprávnění, povinný důvod a auditní stopu drží
+     * {@see \MyInvoice\Service\Payroll\Security\PayrollJmhzIdentifierRevealService},
+     * který je jediným volajícím — tahle metoda sama nic z toho nekontroluje.
+     * Bydlí tady proto, aby odkrytí četlo TUTÉŽ evidenci a platilo pro něj
+     * stejné zúžení na dobu trvání vztahu jako pro maskovaný stav výš; druhá
+     * kopie těch pravidel by se rozešla při první změně.
+     *
+     * @return array{
+     *   employee_id:int,
+     *   person_external_identifier:?array{id:int,value:string},
+     *   employment_external_identifier:?array{id:int,value:string}
+     * }
+     */
+    public function jmhzIdentifierPlaintextAt(
+        int $supplierId,
+        int $employmentId,
+        string $environment,
+        string $onDate,
+    ): array {
+        $this->positive($supplierId, 'Firma');
+        $this->positive($employmentId, 'Pracovní vztah');
+        $this->environment($environment);
+        $this->date($onDate, 'Rozhodné datum');
+
+        $employment = $this->repository->employment(
+            $supplierId,
+            $employmentId,
+        );
+        if ($employment === null) {
+            throw new \OutOfBoundsException(self::EMPLOYMENT_NOT_FOUND);
+        }
+        if ($employment['start_date'] === null) {
+            throw new \InvalidArgumentException(self::fieldMessage(
+                'contract_start_on',
+                'chybí. Bez dne nástupu nejde určit, do jakého období '
+                . 'identifikátory od ČSSZ patří.',
+            ));
+        }
+        if ($onDate < $employment['start_date']
+            || ($employment['end_date'] !== null
+                && $onDate > $employment['end_date'])
+        ) {
+            throw new \InvalidArgumentException(self::DATE_OUTSIDE_EMPLOYMENT);
+        }
+
+        $person = $this->repository->personExternalIdAt(
+            $supplierId,
+            $employment['employee_id'],
+            $environment,
+            'ik_mpsv',
+            $onDate,
+        );
+        $employmentExternal = $this->repository->externalIdAt(
+            $supplierId,
+            $employmentId,
+            $environment,
+            'id_ppv',
+            $onDate,
+        );
+
+        return [
+            'employee_id' => $employment['employee_id'],
+            'person_external_identifier' => $person === null
+                ? null
+                : $this->plainExternalIdentifier($this->revealExternalIdentifier(
+                    $person,
+                    PayrollSensitiveField::PERSON_EXTERNAL_IDENTIFIER,
+                    $supplierId,
+                    PayrollRevealPurpose::PERSON_SENSITIVE_REVEAL,
+                )),
+            'employment_external_identifier' => $employmentExternal === null
+                ? null
+                : $this->plainExternalIdentifier($this->revealExternalIdentifier(
+                    $employmentExternal,
+                    PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+                    $supplierId,
+                    PayrollRevealPurpose::PERSON_SENSITIVE_REVEAL,
+                )),
+        ];
+    }
+
+    /**
+     * Do odpovědi jde jen identita řádku a hodnota. Původ, platnost ani otisk
+     * podkladu s odkrytím nesouvisí a maskovaný stav je už vydal.
+     *
+     * @param array{
+     *   id:int,identifier_type:string,value:string,valid_from:string,
+     *   valid_to:?string,source_kind:string,source_receipt_id:?int,
+     *   source_reference_hash:string,row_version:int
+     * } $identifier
+     * @return array{id:int,value:string}
+     */
+    private function plainExternalIdentifier(array $identifier): array
+    {
+        return [
+            'id' => $identifier['id'],
+            'value' => $identifier['value'],
         ];
     }
 
@@ -1159,12 +1824,18 @@ final readonly class PayrollRegistrationIdentityService
         bool $evidenceConfirmed,
         ?int $createdBy,
         bool $replaceExisting = false,
+        string $origin = 'manual',
     ): array {
         $this->positive($supplierId, 'Firma');
         $this->positive($employmentId, 'Pracovní vztah');
         $this->environment($environment);
         $this->date($validFrom, 'Platnost identifikátorů');
         $this->optionalPositive($createdBy, 'Uživatel');
+        $this->allowed(
+            $origin,
+            ['manual', 'cssz_employee_export', 'registration_import', 'jmhz_import'],
+            'Původ identifikátorů od ČSSZ',
+        );
         /*
          * Obojí zůstává výjimkou vědomě: tenhle formulář nic nerozepisuje,
          * je to jednorázový opis dvou čísel z protokolu ČSSZ. Uložit prázdný
@@ -1208,6 +1879,7 @@ final readonly class PayrollRegistrationIdentityService
             $reference,
             $createdBy,
             $replaceExisting,
+            $origin,
         ): array {
             $employment = $this->repository->lockEmployment(
                 $supplierId,
@@ -1215,6 +1887,65 @@ final readonly class PayrollRegistrationIdentityService
             );
             if ($employment === null) {
                 throw new \OutOfBoundsException(self::EMPLOYMENT_NOT_FOUND);
+            }
+            /*
+             * Export zaměstnanců z ePortálu ČSSZ POTVRZUJE už zapsané číslo:
+             * má-li vztah stejnou hodnotu (třeba ručně opsanou), jen se jí
+             * zapíše původ. Nový zápis by narazil na „stejná hodnota, jiný
+             * podklad" a potvrzení by se ztratilo.
+             */
+            $confirmed = ['person' => null, 'employment' => null];
+            if ($origin === 'cssz_employee_export' && !$replaceExisting) {
+                if ($personIdentifier !== null) {
+                    $active = $this->repository->activePersonExternalId(
+                        $supplierId,
+                        $employment['employee_id'],
+                        $environment,
+                        'ik_mpsv',
+                    );
+                    if ($active !== null
+                        && $this->activePersonExternalIdMatches(
+                            $supplierId,
+                            $employment['employee_id'],
+                            $environment,
+                            $personIdentifier,
+                        ) === true
+                    ) {
+                        $this->repository->setExternalIdentifierOrigin(
+                            $supplierId,
+                            'ik_mpsv',
+                            $active['id'],
+                            $origin,
+                        );
+                        $confirmed['person'] = $active;
+                        $personIdentifier = null;
+                    }
+                }
+                if ($employmentIdentifier !== null) {
+                    $active = $this->repository->activeExternalId(
+                        $supplierId,
+                        $employmentId,
+                        $environment,
+                        'id_ppv',
+                    );
+                    if ($active !== null
+                        && $this->activeEmploymentExternalIdMatches(
+                            $supplierId,
+                            $employmentId,
+                            $environment,
+                            $employmentIdentifier,
+                        ) === true
+                    ) {
+                        $this->repository->setExternalIdentifierOrigin(
+                            $supplierId,
+                            'id_ppv',
+                            $active['id'],
+                            $origin,
+                        );
+                        $confirmed['employment'] = $active;
+                        $employmentIdentifier = null;
+                    }
+                }
             }
             if ($employment['start_date'] === null) {
                 throw new \InvalidArgumentException(self::fieldMessage(
@@ -1231,6 +1962,75 @@ final readonly class PayrollRegistrationIdentityService
                     'Platnost identifikátorů leží mimo dobu trvání '
                     . 'pracovního vztahu. Zadejte den mezi nástupem '
                     . 'a skončením vztahu.',
+                );
+            }
+            /*
+             * OIČ je číslo osoby, ne vztahu. Dostane-li osoba dohodu za dřívější
+             * měsíc, než od kdy je OIČ v evidenci, karta dřívějšího vztahu ho
+             * k jeho datu nevidí a účetní ho opíše znovu — stejnou hodnotu.
+             * Dřív to skončilo na „stejná hodnota, jiný den" bez cesty ven
+             * (oprava se k vztahu bez čísla nenabízí). Stejné číslo se proto
+             * jen přesune na dřívější den, ať je opsané ručně, nebo převzaté
+             * z protokolu ČSSZ.
+             *
+             * § 20 odst. 1 a 2 zákona č. 323/2025 Sb.: „Fyzické osobě lze
+             * přidělit pouze jedno osobní identifikační číslo." a „Osobní
+             * identifikační číslo se přiděluje bez časového omezení a je
+             * neměnné." Datový slovník JMHZ ho proto vede u osoby (ID 10051,
+             * třída Základní identifikace), ne u vztahu (ID PPV, 10228).
+             * Číslo z protokolu k pozdější dohodě tedy patří i k dřívější
+             * dohodě téže osoby. Zákaz přepisu chrání HODNOTU: převzatému
+             * číslu se posune jen začátek platnosti, hodnota, původ i odkaz
+             * na protokol zůstanou a jiné číslo se odmítne.
+             */
+            $backdatePerson = false;
+            $backdateReceiptPerson = null;
+            $personCovered = false;
+            if (!$replaceExisting && $personIdentifier !== null) {
+                $active = $this->repository->activePersonExternalId(
+                    $supplierId,
+                    $employment['employee_id'],
+                    $environment,
+                    'ik_mpsv',
+                );
+                $matches = $active !== null
+                    && $this->activePersonExternalIdMatches(
+                        $supplierId,
+                        $employment['employee_id'],
+                        $environment,
+                        $personIdentifier,
+                    ) === true;
+                if ($active !== null && !$matches
+                    && $active['source_kind'] === 'trusted_receipt'
+                ) {
+                    throw new \DomainException(self::fieldNote(
+                        'person_external_identifier',
+                        'se liší od čísla, které téhle osobě přidělila ČSSZ '
+                        . 'v protokolu o přijetí přihlášky. Osoba má jediné OIČ '
+                        . 'a to se nemění, proto ho ruční zápis nepřepíše. '
+                        . 'Porovnejte opis s protokolem od ČSSZ, nejspíš jde '
+                        . 'o překlep nebo o číslo jiné osoby. Vede-li ČSSZ '
+                        . 'u osoby opravdu jiné číslo, vyžádejte si od ní '
+                        . 'opravu a doložte ji novým protokolem.',
+                    ));
+                }
+                $earlier = $matches && $active['valid_from'] > $validFrom;
+                $backdatePerson = $earlier
+                    && $active['source_kind'] === 'verified_manual_import';
+                if ($earlier && $active['source_kind'] === 'trusted_receipt') {
+                    $backdateReceiptPerson = $active;
+                }
+                // Totéž OIČ opsané k POZDĚJŠÍ dohodě (brigádník s další DPP)
+                // už osobu k jejímu dni pokrývá: nic se nepřepisuje, zapíše
+                // se jen ID PPV nového vztahu. Dřív to končilo konfliktem
+                // „stejná hodnota, jiný den".
+                $personCovered = $matches && $active['valid_from'] <= $validFrom;
+            }
+            if ($backdatePerson) {
+                $this->discardManualPersonIdentifier(
+                    $supplierId,
+                    $employment['employee_id'],
+                    $environment,
                 );
             }
             if ($replaceExisting) {
@@ -1250,35 +2050,153 @@ final readonly class PayrollRegistrationIdentityService
                 }
             }
 
+            $person = null;
+            if ($backdateReceiptPerson !== null) {
+                $person = $this->backdateReceiptPersonIdentifier(
+                    $supplierId,
+                    $employmentId,
+                    $backdateReceiptPerson,
+                    $validFrom,
+                    $createdBy,
+                );
+            } elseif ($personIdentifier !== null && !$personCovered) {
+                $person = $this->assignPersonExternalId(
+                    $supplierId,
+                    $employment['employee_id'],
+                    $environment,
+                    $personIdentifier,
+                    $validFrom,
+                    'verified_manual_import',
+                    $reference,
+                    null,
+                    $createdBy,
+                );
+            }
+            $employmentExternal = $employmentIdentifier === null
+                ? null
+                : $this->assignEmploymentExternalId(
+                    $supplierId,
+                    $employmentId,
+                    $environment,
+                    $employmentIdentifier,
+                    $validFrom,
+                    'verified_manual_import',
+                    $reference,
+                    null,
+                    $createdBy,
+                );
+            // Původ se zapisuje jen u NOVÉHO řádku — shoda s už vedenou
+            // hodnotou nesmí přepsat, odkud číslo původně přišlo.
+            if ($person !== null && $person['created']) {
+                $this->repository->setExternalIdentifierOrigin(
+                    $supplierId,
+                    'ik_mpsv',
+                    $person['id'],
+                    $origin,
+                );
+            }
+            if ($employmentExternal !== null && $employmentExternal['created']) {
+                $this->repository->setExternalIdentifierOrigin(
+                    $supplierId,
+                    'id_ppv',
+                    $employmentExternal['id'],
+                    $origin,
+                );
+            }
+            if ($person === null && $confirmed['person'] !== null) {
+                $person = [
+                    'id' => $confirmed['person']['id'],
+                    'employee_id' => $confirmed['person']['employee_id'],
+                    'environment' => $confirmed['person']['environment'],
+                    'identifier_type' => $confirmed['person']['identifier_type'],
+                    'value_masked' => $confirmed['person']['value_masked'],
+                    'valid_from' => $confirmed['person']['valid_from'],
+                    'row_version' => $confirmed['person']['row_version'],
+                    'created' => false,
+                ];
+            }
+            if ($employmentExternal === null && $confirmed['employment'] !== null) {
+                $employmentExternal = [
+                    'id' => $confirmed['employment']['id'],
+                    'employment_id' => $confirmed['employment']['employment_id'],
+                    'employee_id' => $confirmed['employment']['employee_id'],
+                    'environment' => $confirmed['employment']['environment'],
+                    'identifier_type' => $confirmed['employment']['identifier_type'],
+                    'value_masked' => $confirmed['employment']['value_masked'],
+                    'valid_from' => $confirmed['employment']['valid_from'],
+                    'row_version' => $confirmed['employment']['row_version'],
+                    'created' => false,
+                ];
+            }
+
             return [
-                'person_external_identifier' => $personIdentifier === null
-                    ? null
-                    : $this->assignPersonExternalId(
-                        $supplierId,
-                        $employment['employee_id'],
-                        $environment,
-                        $personIdentifier,
-                        $validFrom,
-                        'verified_manual_import',
-                        $reference,
-                        null,
-                        $createdBy,
-                    ),
-                'employment_external_identifier' => $employmentIdentifier === null
-                    ? null
-                    : $this->assignEmploymentExternalId(
-                        $supplierId,
-                        $employmentId,
-                        $environment,
-                        $employmentIdentifier,
-                        $validFrom,
-                        'verified_manual_import',
-                        $reference,
-                        null,
-                        $createdBy,
-                    ),
+                'person_external_identifier' => $person,
+                'employment_external_identifier' => $employmentExternal,
             ];
         });
+    }
+
+    /**
+     * Posune začátek platnosti OIČ převzatého z protokolu ČSSZ na den
+     * dřívější dohody téže osoby a zapíše o tom auditní stopu.
+     *
+     * Do stopy jde, CO se posunulo a odkud kam, ne hodnota čísla — auditní
+     * záznam nesmí být druhým místem, odkud se identifikátor dá přečíst.
+     * Zmrazená podání nesou vlastní kopii čísla a tímhle se nemění; nová
+     * příprava hlášení za dřívější měsíc už číslo k rozhodnému dni najde.
+     *
+     * @param array{
+     *   id:int,employee_id:int,environment:string,identifier_type:string,
+     *   value_masked:string,valid_from:string,source_kind:string,
+     *   source_receipt_id:?int,row_version:int
+     * } $active
+     * @return array{
+     *   id:int,employee_id:int,environment:string,identifier_type:string,
+     *   value_masked:string,valid_from:string,row_version:int,created:bool
+     * }
+     */
+    private function backdateReceiptPersonIdentifier(
+        int $supplierId,
+        int $employmentId,
+        array $active,
+        string $validFrom,
+        ?int $actorId,
+    ): array {
+        $this->repository->backdatePersonExternalId(
+            $supplierId,
+            $active['id'],
+            $active['row_version'],
+            $validFrom,
+            $actorId,
+        );
+        $this->activity->log(
+            action: 'payroll.jmhz_identity.validity_backdated',
+            userId: $actorId,
+            entityType: 'payroll_employment',
+            entityId: $employmentId,
+            payload: [
+                'identifier' => 'ik_mpsv',
+                'external_id' => $active['id'],
+                'employee_id' => $active['employee_id'],
+                'environment' => $active['environment'],
+                'source_kind' => $active['source_kind'],
+                'source_receipt_id' => $active['source_receipt_id'],
+                'valid_from_before' => $active['valid_from'],
+                'valid_from_after' => $validFrom,
+            ],
+            supplierId: $supplierId,
+        );
+
+        return [
+            'id' => $active['id'],
+            'employee_id' => $active['employee_id'],
+            'environment' => $active['environment'],
+            'identifier_type' => $active['identifier_type'],
+            'value_masked' => $active['value_masked'],
+            'valid_from' => $validFrom,
+            'row_version' => $active['row_version'] + 1,
+            'created' => false,
+        ];
     }
 
     /**
@@ -1564,6 +2482,12 @@ final readonly class PayrollRegistrationIdentityService
                 ];
             }
 
+            $this->assertPersonIdentifierFree(
+                $supplierId,
+                $environment,
+                $employeeId,
+                $normalizedValue,
+            );
             $id = $this->repository->insertPersonExternalIdPlaceholder(
                 $supplierId,
                 $employeeId,
@@ -1581,13 +2505,25 @@ final readonly class PayrollRegistrationIdentityService
                 $supplierId,
                 $id,
             );
-            $this->repository->sealPersonExternalId(
+            if (!$this->repository->sealPersonExternalId(
                 $supplierId,
                 $id,
                 $sealed->ciphertext,
                 $sealed->lookupHash,
                 $sealed->masked,
-            );
+            )) {
+                // Totéž číslo mezitím zapsal souběžný požadavek.
+                $this->assertPersonIdentifierFree(
+                    $supplierId,
+                    $environment,
+                    $employeeId,
+                    $normalizedValue,
+                );
+                throw new \DomainException(self::fieldNote(
+                    'person_external_identifier',
+                    'se mezitím zapsalo jinde. ' . self::REOPEN_FORM,
+                ));
+            }
 
             return [
                 'id' => $id,
@@ -1864,6 +2800,12 @@ final readonly class PayrollRegistrationIdentityService
                 ];
             }
 
+            $this->assertEmploymentIdentifierFree(
+                $supplierId,
+                $environment,
+                $employmentId,
+                $value,
+            );
             $id = $this->repository->insertExternalIdPlaceholder(
                 $supplierId,
                 $employment['employee_id'],
@@ -1882,13 +2824,25 @@ final readonly class PayrollRegistrationIdentityService
                 $supplierId,
                 $id,
             );
-            $this->repository->sealExternalId(
+            if (!$this->repository->sealExternalId(
                 $supplierId,
                 $id,
                 $sealed->ciphertext,
                 $sealed->lookupHash,
                 $sealed->masked,
-            );
+            )) {
+                // Totéž číslo mezitím zapsal souběžný požadavek.
+                $this->assertEmploymentIdentifierFree(
+                    $supplierId,
+                    $environment,
+                    $employmentId,
+                    $value,
+                );
+                throw new \DomainException(self::fieldNote(
+                    'employment_external_identifier',
+                    'se mezitím zapsal jinde. ' . self::REOPEN_FORM,
+                ));
+            }
 
             return [
                 'id' => $id,
@@ -1902,6 +2856,92 @@ final readonly class PayrollRegistrationIdentityService
                 'created' => true,
             ];
         });
+    }
+
+    /**
+     * ID PPV smí v jedné firmě a prostředí nést jediný záznam, a to napříč
+     * celou historií (`uq_payroll_employment_external_id_value`). Dřív se
+     * kolize poznala až na chybě databáze 1062 při zápisu hodnoty: akce
+     * skončila chybou 500 a importy hlásily surový text SQL. Typicky jde
+     * o osobu vedenou se dvěma vztahy (dvě dohody), z nichž jeden už číslo
+     * nese.
+     */
+    private function assertEmploymentIdentifierFree(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+        string $value,
+    ): void {
+        $holder = $this->repository->employmentExternalIdHolder(
+            $supplierId,
+            $environment,
+            'id_ppv',
+            $this->sensitiveData->lookupHash(
+                $value,
+                PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+                $supplierId,
+            ),
+        );
+        if ($holder === null) {
+            return;
+        }
+        throw new PayrollExternalIdentifierConflict(
+            self::fieldNote(
+                'employment_external_identifier',
+                $holder['employment_id'] === $employmentId
+                    ? 'už tenhle vztah v evidenci má jako ukončený záznam, '
+                        . 'takže ho znovu zapsat nejde. Zkontrolujte historii '
+                        . 'identifikátorů na kartě vztahu.'
+                    : 'už v evidenci patří jinému pracovnímu vztahu: '
+                        . $holder['label'] . '. Jedno číslo od ČSSZ patří '
+                        . 'jedinému vztahu. Jde-li o tentýž vztah vedený '
+                        . 'dvakrát (například dvě dohody téže osoby), sloučte '
+                        . 'je přes Další akce vztahu → Sloučit do jiného '
+                        . 'vztahu. Jinak zkontrolujte opsané číslo.',
+            ),
+            'id_ppv',
+            $holder['employee_id'],
+            $holder['employment_id'],
+        );
+    }
+
+    /** OIČ osoby, obdoba {@see assertEmploymentIdentifierFree()}. */
+    private function assertPersonIdentifierFree(
+        int $supplierId,
+        string $environment,
+        int $employeeId,
+        string $value,
+    ): void {
+        $holder = $this->repository->personExternalIdHolder(
+            $supplierId,
+            $environment,
+            'ik_mpsv',
+            $this->sensitiveData->lookupHash(
+                $value,
+                PayrollSensitiveField::PERSON_EXTERNAL_IDENTIFIER,
+                $supplierId,
+            ),
+        );
+        if ($holder === null) {
+            return;
+        }
+        throw new PayrollExternalIdentifierConflict(
+            self::fieldNote(
+                'person_external_identifier',
+                $holder['employee_id'] === $employeeId
+                    ? 'už tahle osoba v evidenci má jako ukončený záznam, '
+                        . 'takže ho znovu zapsat nejde. Zkontrolujte historii '
+                        . 'identifikátorů na kartě vztahu.'
+                    : 'už v evidenci patří jiné osobě: ' . $holder['label']
+                        . '. Osoba má jediné OIČ a dvě osoby ho sdílet '
+                        . 'nemohou. Jde-li o tutéž osobu vedenou dvakrát, '
+                        . 'ponechte jen jednu kartu osoby a vztahy převeďte '
+                        . 'pod ni. Jinak zkontrolujte opsané číslo.',
+            ),
+            'ik_mpsv',
+            $holder['employee_id'],
+            null,
+        );
     }
 
     /**
@@ -2105,13 +3145,15 @@ final readonly class PayrollRegistrationIdentityService
         array $stored,
         PayrollSensitiveField $field,
         int $supplierId,
+        PayrollRevealPurpose $purpose =
+            PayrollRevealPurpose::SUBMISSION_CSSZ_REGISTRATION,
     ): array {
         $plaintext = $this->sensitiveData->reveal(
             (string) $stored['value_ciphertext'],
             $field,
             $supplierId,
             (int) $stored['id'],
-            PayrollRevealPurpose::SUBMISSION_CSSZ_REGISTRATION,
+            $purpose,
         );
         $hash = $this->sensitiveData->lookupHash(
             $plaintext,
@@ -2166,6 +3208,44 @@ final readonly class PayrollRegistrationIdentityService
     }
 
     /**
+     * Varování před podáním přihlášky, která podání NEBLOKUJÍ.
+     *
+     * Překryv se stejným druhem činnosti a ZMR ČSSZ odmítne (603/604), jenže
+     * aplikace neví, jestli předchozí vztah už ČSSZ neodhlásila jinudy —
+     * proto varování s návodem, ne zákaz.
+     *
+     * @return list<array{code:string,field:string,message:string,employment_id:int}>
+     */
+    public function registrationWarnings(int $supplierId, int $employmentId): array
+    {
+        $warnings = [];
+        foreach ($this->repository->overlappingSameActivityEmployments(
+            $supplierId,
+            $employmentId,
+        ) as $other) {
+            $period = $other['end_on'] === null
+                ? 'od ' . $other['start_on']
+                : $other['start_on'] . ' až ' . $other['end_on'];
+            $warnings[] = [
+                'code' => 'registration_overlap_same_activity',
+                'field' => 'employment.activity_code',
+                'employment_id' => $other['employment_id'],
+                'message' => 'Zaměstnanec má u firmy další pracovní vztah „'
+                    . $other['code'] . '" (' . $period . ') se stejným druhem '
+                    . 'činnosti „' . $other['activity_code'] . '" a stejným '
+                    . 'příznakem zaměstnání malého rozsahu, který se s tímto '
+                    . 'časově překrývá. ČSSZ takovou přihlášku odmítne '
+                    . '(chyba 603 nebo 604). U navazujícího vztahu nejdřív '
+                    . 'odhlaste předchozí (REGZEC A2), jinak u tohoto vztahu '
+                    . 'zvolte jiný kód druhu činnosti (např. 2 místo 1) na '
+                    . 'kartě pracovního vztahu → sjednané podmínky.',
+            ];
+        }
+
+        return $warnings;
+    }
+
+    /**
      * @param array<string,mixed> $stored
      * @return array<string,mixed>
      */
@@ -2204,6 +3284,16 @@ final readonly class PayrollRegistrationIdentityService
         if (!is_array($profile) || array_is_list($profile)) {
             throw new \RuntimeException(
                 'Autoritativní profil REGZEC A1 nemá platný objekt.',
+            );
+        }
+        // Profil uložený 3. až 11. 11. 2026 pro nástup v roce 2027 mohl nést
+        // kód 2219 z iSMS ČSÚ; je to tisková chyba za 2119 (EDV REGZEC27
+        // 1.5.0.3). Převádí se při čtení, data se nemění.
+        if (is_array($profile['employment'] ?? null)
+            && is_string($profile['employment']['employment_status_code'] ?? null)
+        ) {
+            $profile['employment']['employment_status_code'] = PayrollRegistrationEmploymentStatusCodebook::normalize(
+                $profile['employment']['employment_status_code'],
             );
         }
 
@@ -2247,11 +3337,11 @@ final readonly class PayrollRegistrationIdentityService
             'actual_start_on' => 'text:10',
             'contract_start_on' => 'text:10',
             'small_scale' => 'bool',
-            'employment_status_code' => 'text:2',
+            'employment_status_code' => 'text:4',
             'work_mode_code' => 'text:2',
             'continuous_operation' => 'bool',
             'prevailing_workplace_code' => 'text:2',
-            'expected_workplaces' => 'text:255',
+            'expected_workplaces' => 'text:500',
             'contract_workplace' => 'text:255',
             'workplace_city' => 'text:255',
             'workplace_municipality_code' => 'text:12',
@@ -2289,6 +3379,25 @@ final readonly class PayrollRegistrationIdentityService
             'permit_from' => 'text:10',
             'permit_to' => 'text:10',
         ],
+    ];
+
+    /**
+     * Cizozemský nositel pojištění (`forin`). Do konceptu se zapisuje jen
+     * vyplněný oddíl, aby koncepty bez něj zůstaly beze změny.
+     *
+     * @var array<string,string>
+     */
+    private const A1_DRAFT_FOREIGN_INSURANCE = [
+        'current' => 'text:16',
+        'name' => 'text:255',
+        'street' => 'text:255',
+        'house_number' => 'text:32',
+        'orientation_number' => 'text:32',
+        'postal_code' => 'text:32',
+        'city' => 'text:255',
+        'country_code' => 'text:2',
+        'identifier' => 'text:64',
+        'sector' => 'text:2',
     ];
 
     /** @var array<string,string> */
@@ -2343,6 +3452,29 @@ final readonly class PayrollRegistrationIdentityService
             self::A1_DRAFT_ATTACHMENT,
             9,
         );
+        // Platnost pobytu (REGZEC27, ID 10568/10569) se do konceptu zapisuje
+        // jen vyplněná, aby koncepty bez ní zůstaly beze změny.
+        if (is_array($draft['foreign_worker'])) {
+            $stay = $this->a1DraftValue(
+                is_array($input['foreign_worker'] ?? null) ? $input['foreign_worker'] : null,
+                ['stay_valid_from' => 'text:10', 'stay_valid_to' => 'text:10'],
+            );
+            if (is_array($stay)) {
+                $draft['foreign_worker'] += array_filter(
+                    $stay,
+                    static fn (mixed $item): bool => $item !== null,
+                );
+            }
+        }
+        $foreignInsurance = $this->a1DraftValue(
+            $input['foreign_insurance'] ?? null,
+            self::A1_DRAFT_FOREIGN_INSURANCE,
+        );
+        if (is_array($foreignInsurance)
+            && array_filter($foreignInsurance, static fn (mixed $item): bool => $item !== null) !== []
+        ) {
+            $draft['foreign_insurance'] = $foreignInsurance;
+        }
 
         return $draft;
     }
@@ -2412,7 +3544,9 @@ final readonly class PayrollRegistrationIdentityService
             'czech_residence_address' => $snapshot->czechResidenceAddress,
             'contact_address' => $snapshot->contactAddress,
             'attachments' => $snapshot->attachments,
-        ];
+        ] + ($snapshot->foreignInsurance === null
+            ? []
+            : ['foreign_insurance' => $snapshot->foreignInsurance]);
     }
 
     /**
@@ -2496,9 +3630,9 @@ final readonly class PayrollRegistrationIdentityService
     }
 
     /**
-     * Normalizované OIČ / IK MPSV: přesně 10 číslic, poslední je zbytek
-     * prvních devíti po dělení 11. Veřejné, aby stejné pravidlo mohl zavolat
-     * i náhled importu, který nic nezapisuje.
+     * Normalizované OIČ / IK MPSV: přesně 10 číslic se správnou kontrolní
+     * číslicí ({@see oicChecksumValid()}). Veřejné, aby stejné pravidlo mohl
+     * zavolat i náhled importu, který nic nezapisuje.
      *
      * @throws \InvalidArgumentException s větou pro účetní
      */
@@ -2513,11 +3647,7 @@ final readonly class PayrollRegistrationIdentityService
                 'musí mít přesně 10 číslic, bez mezer, lomítek a písmen.',
             ));
         }
-        $remainder = 0;
-        for ($index = 0; $index < 9; $index++) {
-            $remainder = (($remainder * 10) + (int) $normalized[$index]) % 11;
-        }
-        if ($remainder > 9 || $remainder !== (int) $normalized[9]) {
+        if (!self::oicChecksumValid($normalized)) {
             throw new \InvalidArgumentException(self::fieldNote(
                 'person_external_identifier',
                 'má 10 číslic, ale poslední z nich nesedí na kontrolní '
@@ -2527,6 +3657,20 @@ final readonly class PayrollRegistrationIdentityService
         }
 
         return $normalized;
+    }
+
+    /**
+     * Kontrolní číslice OIČ / IK MPSV (modulo 11): zbytek prvních devíti
+     * číslic po dělení 11. Zbytek 10 se do jedné číslice nevejde a stejně jako
+     * u rodného čísla se zapisuje nulou — takové OIČ ČSSZ přiděluje i přijímá.
+     */
+    public static function oicChecksumValid(string $digits): bool
+    {
+        if (preg_match('/^[0-9]{10}$/D', $digits) !== 1) {
+            return false;
+        }
+
+        return ((int) substr($digits, 0, 9)) % 11 % 10 === (int) $digits[9];
     }
 
     private static function idPpv(string $value): string
@@ -2615,6 +3759,15 @@ final readonly class PayrollRegistrationIdentityService
             throw new \InvalidArgumentException(self::fieldMessage(
                 $key,
                 'musí být dvoupísmenný kód státu, například CZ nebo SK.',
+            ));
+        }
+        $valid = $key === 'citizenship_country_code'
+            ? PayrollRegistrationCodebooks::isCitizenship($value)
+            : PayrollRegistrationCodebooks::isCountry($value);
+        if (!$valid) {
+            throw new \InvalidArgumentException(self::fieldMessage(
+                $key,
+                'není v číselníku států, teď je „' . $value . '". Vyberte stát z nabídky.',
             ));
         }
 

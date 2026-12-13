@@ -4,12 +4,45 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll;
 
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationCodebooks;
+
 use DateTimeImmutable;
 use InvalidArgumentException;
 use MyInvoice\Service\Codebook\HealthInsurers;
+use MyInvoice\Service\Payroll\HealthInsurance\HealthMinimumReductionReason;
+use MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit;
+use MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind;
 
 final class PayrollPersonStatutoryEvidenceValidator
 {
+    /**
+     * Důvody výjimky z minima ZP. Jediný zdroj je enum, aby nový důvod
+     * nemusel nikdo dopisovat na dvě místa validátoru.
+     *
+     * @return list<string>
+     */
+    private static function healthMinimumReductionReasons(): array
+    {
+        return array_map(
+            static fn (HealthMinimumReductionReason $reason): string => $reason->value,
+            HealthMinimumReductionReason::cases(),
+        );
+    }
+
+    /**
+     * Druhy slev podle § 35ba. Jediný zdroj je enum, stejně jako u důvodů
+     * výjimky z minima ZP výše.
+     *
+     * @return list<string>
+     */
+    private static function taxCreditKinds(): array
+    {
+        return array_map(
+            static fn (TaxCreditKind $kind): string => $kind->value,
+            TaxCreditKind::cases(),
+        );
+    }
+
     /** @param array<string,mixed> $raw
      *  @return array<string,mixed>
      */
@@ -36,15 +69,7 @@ final class PayrollPersonStatutoryEvidenceValidator
             fn (array $row): string => $this->enum(
                 $row,
                 'reason',
-                [
-                    'state_insured',
-                    'ztp_or_ztp_p',
-                    'pension_age_without_pension',
-                    'sickness_care_or_quarantine',
-                    'osvc_minimum_advance',
-                    'foster_reward_only',
-                    'unverified',
-                ],
+                self::healthMinimumReductionReasons(),
             ),
         );
         $monthEvidence = $this->monthRows(
@@ -80,7 +105,7 @@ final class PayrollPersonStatutoryEvidenceValidator
             fn (array $row): string => $this->enum(
                 $row,
                 'credit_kind',
-                ['taxpayer', 'disability-basic', 'disability-extended', 'ztp-p'],
+                self::taxCreditKinds(),
             ),
         );
         $childClaims = $this->intervalRows(
@@ -198,10 +223,7 @@ final class PayrollPersonStatutoryEvidenceValidator
             'social' => [
                 'jurisdiction' => $this->single(
                     array_map(
-                        fn (array $row): array => $this->socialJurisdiction(
-                            $row,
-                            $effectiveOn,
-                        ),
+                        fn (array $row): array => $this->socialJurisdiction($row),
                         $effectiveJurisdictions,
                     ),
                     'Sociální jurisdikce',
@@ -327,20 +349,21 @@ final class PayrollPersonStatutoryEvidenceValidator
         $reason = $this->enum(
             $row,
             'reason',
-            [
-                'state_insured',
-                'ztp_or_ztp_p',
-                'pension_age_without_pension',
-                'sickness_care_or_quarantine',
-                'osvc_minimum_advance',
-                'foster_reward_only',
-                'unverified',
-            ],
+            self::healthMinimumReductionReasons(),
         );
         $evidence = $this->nullableCanonical($row, 'evidence_reference');
         $this->assertEvidenceAllowed($reason !== 'unverified', $evidence, 'redukce minima');
+        $interval = $this->baseInterval($row);
+        if ($reason === HealthMinimumReductionReason::ChildUnder7Care->value
+            && $interval['effective_from'] < HealthMinimumReductionReason::CHILD_UNDER_7_CARE_EFFECTIVE_FROM
+        ) {
+            throw new \InvalidArgumentException(
+                'Výjimku z minima pro péči o dítě do 7 let zná zákon až od 1. 1. 2026 '
+                . '(zákon č. 289/2025 Sb.). Zadejte den, od kterého ji pojišťovna potvrdila.',
+            );
+        }
 
-        return $this->baseInterval($row) + [
+        return $interval + [
             'reason' => $reason,
             'evidence_reference' => $evidence,
         ];
@@ -420,10 +443,23 @@ final class PayrollPersonStatutoryEvidenceValidator
         $status = $this->enum($row, 'status', ['signed', 'not-signed', 'unverified']);
         $evidence = $this->nullableCanonical($row, 'evidence_reference');
         $this->assertEvidenceAllowed($status !== 'unverified', $evidence, 'daňové prohlášení');
+        // Den podpisu prohlášení (JMHZ 10575 od 01/2027, IN16). Má smysl jen
+        // u podepsaného prohlášení; řádek bez něj zůstává ve snímku bajtově
+        // stejný jako dřív.
+        if (($row['signed_on'] ?? null) === '') {
+            $row['signed_on'] = null;
+        }
+        $signedOn = $this->nullableDateValue($row, 'signed_on');
+        if ($signedOn !== null && $status !== 'signed') {
+            throw new InvalidArgumentException(
+                'Den podpisu lze uvést jen u podepsaného prohlášení poplatníka.',
+            );
+        }
 
         return $this->baseInterval($row) + [
             'status' => $status,
             'evidence_reference' => $evidence,
+            ...($signedOn === null ? [] : ['signed_on' => $signedOn]),
         ];
     }
 
@@ -473,12 +509,20 @@ final class PayrollPersonStatutoryEvidenceValidator
         $evidence = $this->nullableCanonical($row, 'evidence_reference');
         $this->assertEvidenceAllowed($status === 'verified', $evidence, 'daňová sleva');
 
-        return $this->baseInterval($row) + [
-            'credit_kind' => $this->enum(
-                $row,
-                'credit_kind',
-                ['taxpayer', 'disability-basic', 'disability-extended', 'ztp-p'],
-            ),
+        $kind = $this->enum($row, 'credit_kind', self::taxCreditKinds());
+        $interval = $this->baseInterval($row);
+        // Sleva na studenta existuje až od 1. 1. 2027. Věkovou hranici (datum
+        // narození) kontroluje zápisová cesta, tady je jen to, co plyne z řádku.
+        if (StudentTaxCredit::isStudent(TaxCreditKind::from($kind))
+            && (string) $interval['effective_from'] < StudentTaxCredit::EFFECTIVE_FROM
+        ) {
+            throw new InvalidArgumentException(
+                'Slevu na studenta lze uplatnit až od 1. 1. 2027 (§ 35bc ZDP).',
+            );
+        }
+
+        return $interval + [
+            'credit_kind' => $kind,
             'evidence_status' => $status,
             'evidence_reference' => $evidence,
         ];
@@ -604,7 +648,7 @@ final class PayrollPersonStatutoryEvidenceValidator
     /** @param array<string,mixed> $row
      *  @return array<string,mixed>
      */
-    private function socialJurisdiction(array $row, string $effectiveOn): array
+    private function socialJurisdiction(array $row): array
     {
         $jurisdiction = $this->enum(
             $row,
@@ -635,9 +679,18 @@ final class PayrollPersonStatutoryEvidenceValidator
         );
         $a1Reference = $this->nullableCanonical($row, 'a1_certificate_reference');
         $a1Until = $this->nullableDateValue($row, 'a1_valid_until');
-        if ($a1Status === 'verified' && ($a1Until === null || $a1Until < $effectiveOn)) {
+        /*
+         * A1 musí platit aspoň od začátku věty příslušnosti. Dřív se musel
+         * krýt s datem snímku (u běhu poslední den měsíce), takže A1 končící
+         * uprostřed měsíce shodil snímek celé firmy výjimkou. Zda A1 pokryje
+         * celý počítaný měsíc, posuzuje výpočet po osobách
+         * (PayrollRunStatutoryInputAssembler, kód `social_a1_expired`).
+         */
+        if ($a1Status === 'verified'
+            && ($a1Until === null || $a1Until < $this->dateValue($row, 'effective_from'))
+        ) {
             throw new InvalidArgumentException(
-                'Ověřený A1 musí platit k datu snímku.',
+                'Ověřený A1 musí platit nejpozději od začátku období příslušnosti.',
             );
         }
         if ($a1Status !== 'verified' && ($a1Reference !== null || $a1Until !== null)) {
@@ -888,9 +941,7 @@ final class PayrollPersonStatutoryEvidenceValidator
     private function canonical(array $row, string $key): string
     {
         $value = $this->string($row, $key);
-        if (strlen($value) > 500
-            || preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:\/-]*$/D', $value) !== 1
-        ) {
+        if (!self::isCanonicalReference($value)) {
             // „Není kanonická reference" nikomu neřekne, co s tím. Tahle věta
             // je shodná s tou, kterou ukazuje formulář (`reference_invalid`).
             throw new InvalidArgumentException(
@@ -901,6 +952,13 @@ final class PayrollPersonStatutoryEvidenceValidator
         }
 
         return $value;
+    }
+
+    /** Kanonické označení dokladu; totéž pravidlo čte i evidence důchodových údajů. */
+    public static function isCanonicalReference(string $value): bool
+    {
+        return strlen($value) <= 500
+            && preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:\/-]*$/D', $value) === 1;
     }
 
     /** @param array<string,mixed> $row */
@@ -919,6 +977,9 @@ final class PayrollPersonStatutoryEvidenceValidator
         $value = strtoupper($value);
         if (preg_match('/^[A-Z]{2}$/D', $value) !== 1) {
             throw new InvalidArgumentException("Pole {$key} není ISO kód země.");
+        }
+        if (!PayrollRegistrationCodebooks::isCountry($value)) {
+            throw new InvalidArgumentException("Pole {$key}: kód státu „{$value}\" není v číselníku států. Vyberte stát z nabídky.");
         }
 
         return $value;

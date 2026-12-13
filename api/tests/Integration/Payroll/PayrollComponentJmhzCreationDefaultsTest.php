@@ -5,13 +5,13 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollComponentJmhzMappingsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\Payroll\PayrollComponentJmhzMappingRepository;
 use MyInvoice\Repository\Payroll\PayrollComponentRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeValue;
+use MyInvoice\Service\Payroll\Component\PayrollComponentJmhzMappingDefaults;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceProfileComponents;
 use MyInvoice\Service\Payroll\Run\PayrollRunJmhzReadinessProbe;
 use MyInvoice\Service\Payroll\Run\PayrollRunReadinessService;
@@ -36,7 +36,7 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
     use IsolatedSupplierTrait;
 
     private const PERIOD = '2026-06-01';
-    private const MIGRATION = '1839_payroll_component_jmhz_kind_default_mappings.sql';
+    private const MIGRATION = '2210_payroll_component_jmhz_catalog_1_4_2_11_package.sql';
 
     private ContainerInterface $container;
     private Connection $db;
@@ -47,7 +47,7 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         $components = $this->container->get(PayrollComponentRepository::class);
         $mappings = $this->container->get(PayrollComponentJmhzMappingRepository::class);
@@ -121,7 +121,9 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         $this->components->ensureDefaults($this->supplierId);
 
         self::assertSame('10332', $this->mappings->find($this->supplierId, $bozp)['target_attribute_id'] ?? null);
-        self::assertSame('10331', $this->mappings->find($this->supplierId, $bonus)['target_attribute_id'] ?? null);
+        // Odměna zadávaná za měsíc může být pravidelná (10330) i nepravidelná
+        // (10331); z dat to neplyne, rozhodne účetní (Pokyny MH 1.4.14 kap. 3.5.1).
+        self::assertNull($this->mappings->find($this->supplierId, $bonus));
         self::assertNull($this->mappings->find($this->supplierId, $auto));
         // Zařazení je v balíku, který snímek hlášení čte.
         self::assertSame('10332', $this->mappings->snapshot($this->supplierId, $bozp)['target_attribute_id']);
@@ -148,7 +150,8 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         $expected = [
             'MZDA_HODINOVA_DOCH' => '10329',
             'PRIPLATEK_BOZP' => '10332',
-            'ODMENA_MIMORADNA' => '10331',
+            // Pravidelnost odměny z importu neplyne; varování a rozhodnutí účetní.
+            'ODMENA_MIMORADNA' => null,
             'NAHRADA_TEST' => '10337',
             'DOCH_KONTEJNERY' => null,
         ];
@@ -163,14 +166,18 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
 
         self::assertSame(['component_jmhz_mapping_missing'], array_column($findings, 'code'));
         $finding = $findings[0];
-        self::assertSame(1, $finding['count']);
-        self::assertSame(1, $finding['entity_total']);
-        self::assertCount(1, $finding['entities']);
-        self::assertSame($ids['DOCH_KONTEJNERY'], $finding['entities'][0]['entity_id']);
+        self::assertSame(2, $finding['count']);
+        self::assertSame(2, $finding['entity_total']);
+        self::assertCount(2, $finding['entities']);
+        $entities = array_column($finding['entities'], null, 'entity_id');
+        ksort($entities);
+        $missing = [$ids['ODMENA_MIMORADNA'], $ids['DOCH_KONTEJNERY']];
+        sort($missing);
+        self::assertSame($missing, array_keys($entities));
         self::assertStringContainsString('DOCH_KONTEJNERY', $finding['message']);
         self::assertSame(
             '/payroll/components?tab=catalog&component=' . $ids['DOCH_KONTEJNERY'] . '&panel=jmhz',
-            $finding['entities'][0]['remediation_path'],
+            $entities[$ids['DOCH_KONTEJNERY']]['remediation_path'],
         );
         self::assertSame('/payroll/components?tab=catalog&jmhz=missing', $finding['remediation_path']);
 
@@ -213,6 +220,54 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         self::assertFalse($disabled['is_active'] ?? true, 'Vědomě zrušené zařazení se nesmí obnovit.');
     }
 
+    /**
+     * Zařazení odměny zadávané za měsíc do 10331, které vytvořilo dřívější
+     * výchozí pravidlo, ZŮSTÁVÁ: firmě s podanými měsíci se příprava hlášení
+     * nesmí bez zásahu zastavit. Obrazovka zařazení i kontrola před během ho
+     * jen neblokujícím upozorněním předloží k ověření pravidelnosti. Rozhodnutí
+     * účetní (i stejné 10331) a výchozí ODMENA podle kódu se nehlásí. Uložením
+     * stejného cíle účetní zařazení potvrdí a upozornění zmizí.
+     */
+    public function testExistingBonusDefaultStaysAndIsOnlyFlaggedForReview(): void
+    {
+        $this->components->ensureDefaults($this->supplierId);
+        $byDefault = $this->insertComponent('PAM_O01_PREMIE_PEVNOU_CASTKO', 'bonus');
+        $byAccountant = $this->insertComponent('ODMENA_ROCNI', 'bonus');
+        // Stav z dřívějška: výchozí pravidlo zařadilo odměnu za měsíc do 10331.
+        $this->mappings->put($this->supplierId, $byDefault, '10331', null, null);
+        $this->mappings->put($this->supplierId, $byAccountant, '10331', null, $this->userId);
+        $odmena = $this->componentId('ODMENA');
+
+        $this->components->ensureDefaults($this->supplierId);
+        self::assertSame('10331', $this->mappings->find($this->supplierId, $byDefault)['target_attribute_id'] ?? null);
+        self::assertSame('10331', $this->mappings->find($this->supplierId, $odmena)['target_attribute_id'] ?? null);
+
+        $defaults = $this->container->get(PayrollComponentJmhzMappingDefaults::class);
+        self::assertInstanceOf(PayrollComponentJmhzMappingDefaults::class, $defaults);
+        self::assertSame([$byDefault => true], $defaults->unverifiedBonusDefaults($this->supplierId));
+
+        $hints = $this->suggestions('review_hint');
+        self::assertSame('bonus_regularity_unverified', $hints[$byDefault]);
+        self::assertNull($hints[$byAccountant]);
+        self::assertNull($hints[$odmena]);
+
+        $probe = $this->container->get(PayrollRunJmhzReadinessProbe::class);
+        self::assertInstanceOf(PayrollRunJmhzReadinessProbe::class, $probe);
+        $findings = $probe->inspect($this->supplierId, self::PERIOD, $this->snapshotWith([$byDefault, $byAccountant, $odmena]));
+        self::assertSame(['component_jmhz_bonus_regularity_unverified'], array_column($findings, 'code'));
+        self::assertSame('info', $findings[0]['severity']);
+        self::assertSame('anytime', $findings[0]['impact']);
+        self::assertSame([$byDefault], array_column($findings[0]['entities'], 'entity_id'));
+        self::assertStringContainsString('PAM_O01_PREMIE_PEVNOU_CASTKO', $findings[0]['message']);
+
+        // Potvrzení stejným cílem: obsah ani verze se nemění, upozornění zmizí.
+        $before = $this->mappings->find($this->supplierId, $byDefault);
+        $confirmed = $this->mappings->put($this->supplierId, $byDefault, '10331', (int) ($before['row_version'] ?? 0), $this->userId);
+        self::assertSame($before['row_version'] ?? null, $confirmed['row_version']);
+        self::assertSame([], $defaults->unverifiedBonusDefaults($this->supplierId));
+        self::assertSame([], $probe->inspect($this->supplierId, self::PERIOD, $this->snapshotWith([$byDefault])));
+    }
+
     public function testReadinessReportsTheRealNumberOfPeopleNotTheListedOnes(): void
     {
         $insert = $this->db->pdo()->prepare(
@@ -224,12 +279,10 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         );
         for ($i = 1; $i <= 30; ++$i) {
             $insert->execute([$this->supplierId, sprintf('Syntetický Zaměstnanec %02d', $i)]);
+            $this->employmentFor((int) $this->db->pdo()->lastInsertId(), sprintf('SYN-GAP-%02d', $i), '2026-01-01', null, 'active');
         }
 
-        $service = $this->container->get(PayrollRunReadinessService::class);
-        self::assertInstanceOf(PayrollRunReadinessService::class, $service);
-        $method = new \ReflectionMethod($service, 'personDataGapFinding');
-        $finding = $method->invoke($service, $this->supplierId);
+        $finding = $this->personDataGapFinding(self::PERIOD);
 
         self::assertIsArray($finding);
         self::assertSame('person_data_gap', $finding['code']);
@@ -237,6 +290,111 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         self::assertSame(30, $finding['entity_total']);
         self::assertCount(25, $finding['entities']);
         self::assertStringContainsString('a dalších 5', $finding['message']);
+    }
+
+    /**
+     * Kontrola běhu hodnotí údaje k období běhu, ne k dnešku. Dohoda skončená
+     * v únoru s rezidencí, prohlášením i pojišťovnou zapsanými jen na únor za
+     * únor nic nedluží; u každé osoby nález jmenuje, CO chybí.
+     */
+    public function testPersonDataGapsAreEvaluatedForTheRunPeriodAndNameTheGap(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, employment_type,
+                 tax_declaration_signed, tax_credit_taxpayer, child_count,
+                 monthly_gross, auto_post, is_active)
+             VALUES (?, "Syntetická Dohoda Únor", "employee", "dpp", 0, 0, 0, 0, 0, 0)',
+        )->execute([$this->supplierId]);
+        $employeeId = (int) $pdo->lastInsertId();
+        $this->employmentFor($employeeId, 'SYN-DPP-UNOR', '2026-02-01', '2026-02-28', 'ended');
+        $pdo->prepare(
+            'INSERT INTO payroll_person_tax_residences
+                (supplier_id, employee_id, residence, country_code, effective_from, effective_to, evidence_reference)
+             VALUES (?, ?, "czech-resident", "CZ", "2026-02-01", "2026-02-28", "synthetic:residence")',
+        )->execute([$this->supplierId, $employeeId]);
+
+        $february = $this->entityFor($this->personDataGapFinding('2026-02-01'), $employeeId);
+        self::assertNotNull($february, 'Únorová dohoda patří do únorové kontroly.');
+        self::assertNotContains('tax_residence', $february['gaps'], 'Rezidence platná v únoru za únor nechybí.');
+        self::assertContains('health_insurance', $february['gaps']);
+        self::assertStringContainsString('zdravotní pojišťovna', $february['message']);
+        self::assertStringStartsWith('/payroll/people?person=' . $employeeId . '&panel=', $february['remediation_path']);
+
+        // Za červen už dohoda neběží: v kontrole červnového běhu nemá co dělat.
+        self::assertNull($this->entityFor($this->personDataGapFinding(self::PERIOD), $employeeId));
+    }
+
+    /**
+     * Nález nabízí hromadnou opravu ze seznamu zaměstnanců se skutečným
+     * počtem dotčených, ne jen s počtem vypsaných jmen.
+     */
+    public function testFindingsOfferTheExistingBulkFixWithTheRealCount(): void
+    {
+        $insert = $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, employment_type,
+                 tax_declaration_signed, tax_credit_taxpayer, child_count,
+                 monthly_gross, auto_post, is_active)
+             VALUES (?, ?, "employee", "hpp", 1, 1, 0, 42000, 0, 1)',
+        );
+        for ($i = 1; $i <= 30; ++$i) {
+            $insert->execute([$this->supplierId, sprintf('Syntetická Hromadná %02d', $i)]);
+            $this->employmentFor((int) $this->db->pdo()->lastInsertId(), sprintf('SYN-BULK-%02d', $i), '2026-01-01', null, 'active');
+        }
+        $service = $this->container->get(PayrollRunReadinessService::class);
+        self::assertInstanceOf(PayrollRunReadinessService::class, $service);
+        $bulkActions = static fn (array $finding): array => (new \ReflectionMethod(PayrollRunReadinessService::class, 'bulkActions'))->invoke(null, $finding);
+
+        $gapActions = $bulkActions($this->personDataGapFinding(self::PERIOD));
+        self::assertContains(['kind' => 'statutory_defaults', 'count' => 30], $gapActions);
+        self::assertContains(['kind' => 'health_insurer', 'count' => 30], $gapActions);
+
+        // Dohoda se sjednaným koncem v březnu, pořád aktivní: červnový běh nabídne hromadné ukončení.
+        $insert->execute([$this->supplierId, 'Syntetická Prošlá Dohoda']);
+        $this->employmentFor((int) $this->db->pdo()->lastInsertId(), 'SYN-PAST-END', '2026-01-01', '2026-03-31', 'active');
+        $pastEnd = (new \ReflectionMethod($service, 'pastAgreedEndFinding'))->invoke($service, $this->supplierId, self::PERIOD);
+        self::assertIsArray($pastEnd);
+        self::assertSame('employments_past_agreed_end', $pastEnd['code']);
+        self::assertSame(1, $pastEnd['count']);
+        self::assertSame([['kind' => 'closure', 'count' => 1]], $bulkActions($pastEnd));
+        self::assertNull((new \ReflectionMethod($service, 'pastAgreedEndFinding'))->invoke($service, $this->supplierId, '2026-03-01'));
+
+        self::assertSame(
+            [['kind' => 'declaration_signed', 'count' => 4]],
+            $bulkActions(['code' => 'tax_declaration_not_signed_summary', 'count' => 4]),
+        );
+    }
+
+    /** @return array<string,mixed>|null */
+    private function personDataGapFinding(string $periodStart): ?array
+    {
+        $service = $this->container->get(PayrollRunReadinessService::class);
+        self::assertInstanceOf(PayrollRunReadinessService::class, $service);
+
+        return (new \ReflectionMethod($service, 'personDataGapFinding'))->invoke($service, $this->supplierId, $periodStart);
+    }
+
+    /** @return array<string,mixed>|null */
+    private function entityFor(?array $finding, int $employeeId): ?array
+    {
+        foreach ($finding['entities'] ?? [] as $entity) {
+            if ($entity['entity_id'] === $employeeId) {
+                return $entity;
+            }
+        }
+
+        return null;
+    }
+
+    private function employmentFor(int $employeeId, string $code, string $start, ?string $end, string $status): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, start_date, actual_start_date, end_date, is_primary)
+             VALUES (?, ?, ?, "employment", ?, ?, ?, ?, 1)',
+        )->execute([$this->supplierId, $employeeId, $code, $status, $start, $start, $end]);
     }
 
     /**
@@ -269,7 +427,7 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
     }
 
     /** @return array<int,?string> */
-    private function suggestions(): array
+    private function suggestions(string $field = 'suggested_target_attribute_id'): array
     {
         $action = $this->container->get(PayrollComponentJmhzMappingsAction::class);
         self::assertInstanceOf(PayrollComponentJmhzMappingsAction::class, $action);
@@ -286,7 +444,7 @@ final class PayrollComponentJmhzCreationDefaultsTest extends TestCase
         $result = [];
         foreach (PayrollTimeValue::rows($body['items'] ?? null, 'items') as $item) {
             $result[PayrollTimeValue::int($item['component_id'] ?? null, 'component_id')]
-                = $item['suggested_target_attribute_id'] ?? null;
+                = $item[$field] ?? null;
         }
 
         return $result;

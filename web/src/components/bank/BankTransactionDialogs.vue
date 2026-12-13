@@ -2,16 +2,45 @@
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { useAuthStore } from '@/stores/auth'
+import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import Modal from '@/components/ui/Modal.vue'
+import { useCompanyMessageContextActions } from '@/composables/useCompanyMessageContextActions'
+import BankPayoutDialog from './BankPayoutDialog.vue'
 import { formatMoney, formatDate } from '@/composables/useFormat'
 import { formatAccountNumber } from '@/utils/bankAccount'
 import { BTN_BASE, FILLED, OUTLINE, ICONS } from '@/components/ui/buttonStyles'
-import type { BankTransactionActions } from '@/composables/useBankTransactionActions'
+import type { BankTransactionActions, BankDetailAction } from '@/composables/useBankTransactionActions'
 import type { BankTransaction } from '@/api/bank'
 const props = defineProps<{ actions: BankTransactionActions; fallbackCurrency?: string | null; ownAccount?: string | null; ownBankCode?: string | null }>()
 const { t } = useI18n()
+const auth = useAuthStore()
 const { textDetail, ignoreTarget, ignoreNote, ignoring, ignoreError, closeIgnore, confirmIgnore,
-  unmatchTarget, unmatching, unmatchError, closeUnmatch, confirmUnmatch } = props.actions
+  unmatchTarget, unmatching, unmatchError, closeUnmatch, confirmUnmatch,
+  deleteTarget, deleting, deleteError, closeDelete, confirmDelete,
+  payoutTarget, savingPayout, payoutError, closePayout, confirmPayout } = props.actions
+const messageActions = useCompanyMessageContextActions('bank_transaction', () => textDetail.value?.id, {
+  onOpened: () => { textDetail.value = null },
+})
+const detailActions = computed<ActionItem[]>(() => {
+  const tx = textDetail.value
+  if (!tx) return []
+  const action = (key: BankDetailAction, label: string, icon: ActionItem['icon'], tier: ActionItem['tier'], variant: ActionItem['variant']): ActionItem => ({
+    key, label: t(label), icon, tier, variant,
+    show: props.actions.canRunDetailAction(tx, key),
+    run: () => { void props.actions.runDetailAction(key) },
+  })
+  return [
+    action('match', 'bank.match', 'link', 'primary', 'primary'),
+    action('create', 'bank.create_purchase', 'plus', 'secondary', 'primary'),
+    action('request', 'bank.document_request.action', 'doc', 'secondary', 'warning'),
+    action('ignore', 'bank.ignore', 'x', 'overflow', 'neutral'),
+    action('unmatch', tx.match_status === 'ignored' ? 'bank.unignore' : 'bank.unmatch', 'uturn', 'overflow', 'neutral'),
+    action('payout', 'bank.payout.action', 'link', 'overflow', 'neutral'),
+    ...messageActions.value,
+  ]
+})
+
 function statusLabel(status: string) { return t(`bank.match_status.${status}`) }
 function statusBadge(status: string) {
   return status === 'unmatched' || status === 'ignored' ? 'bg-neutral-100 text-neutral-600' : 'bg-success-50 text-success-600'
@@ -35,7 +64,7 @@ const transactionDetailFields = computed(() => {
 <template>
     <Modal v-if="textDetail" :title="t('bank.show_transaction_text')" width-class="max-w-xl" @close="textDetail = null">
       <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
-        <p class="text-xl font-semibold font-mono" :class="textDetail.amount > 0 ? 'text-success-600' : 'text-danger-500'">
+        <p class="text-xl font-semibold font-mono" :class="textDetail.amount > 0 ? 'text-success-700 dark:text-success-600' : 'text-danger-500'">
           {{ textDetail.amount > 0 ? '+' : '' }}{{ formatMoney(textDetail.amount, textDetail.currency ?? fallbackCurrency ?? 'CZK') }}
         </p>
         <span class="text-xs px-2 py-0.5 rounded font-medium" :class="statusBadge(textDetail.match_status)">
@@ -52,7 +81,7 @@ const transactionDetailFields = computed(() => {
         <div v-if="textDetail.matched_invoices?.length || textDetail.matched_purchase_invoices?.length || textDetail.matched_invoice_id || textDetail.matched_purchase_invoice_id">
           <dt class="font-medium mb-1">{{ t('bank.invoice') }}</dt>
           <dd class="space-y-1 break-words">
-            <template v-if="textDetail.matched_invoices?.length">
+            <template v-if="textDetail.matched_invoices?.length && auth.canRead('invoices')">
               <div v-for="invoice in textDetail.matched_invoices" :key="invoice.invoice_id">
                 <RouterLink :to="`/invoices/${invoice.invoice_id}`" class="text-primary-600 hover:underline">
                   {{ invoice.varsymbol || `#${invoice.invoice_id}` }}
@@ -60,13 +89,13 @@ const transactionDetailFields = computed(() => {
                 <span v-if="invoice.client_name" class="text-neutral-500"> · {{ invoice.client_name }}</span>
               </div>
             </template>
-            <div v-else-if="textDetail.matched_invoice_id">
+            <div v-else-if="textDetail.matched_invoice_id && auth.canRead('invoices')">
               <RouterLink :to="`/invoices/${textDetail.matched_invoice_id}`" class="text-primary-600 hover:underline">
                 {{ textDetail.matched_varsymbol || `#${textDetail.matched_invoice_id}` }}
               </RouterLink>
               <span v-if="textDetail.matched_client_name" class="text-neutral-500"> · {{ textDetail.matched_client_name }}</span>
             </div>
-            <template v-if="textDetail.matched_purchase_invoices?.length">
+            <template v-if="textDetail.matched_purchase_invoices?.length && auth.canRead('purchase_invoices')">
               <div v-for="invoice in textDetail.matched_purchase_invoices" :key="invoice.purchase_invoice_id">
                 <RouterLink :to="`/purchase-invoices/${invoice.purchase_invoice_id}`" class="text-primary-600 hover:underline">
                   {{ invoice.ref || `#${invoice.purchase_invoice_id}` }}
@@ -74,7 +103,7 @@ const transactionDetailFields = computed(() => {
                 <span v-if="invoice.vendor_name" class="text-neutral-500"> · {{ invoice.vendor_name }}</span>
               </div>
             </template>
-            <div v-else-if="textDetail.matched_purchase_invoice_id">
+            <div v-else-if="textDetail.matched_purchase_invoice_id && auth.canRead('purchase_invoices')">
               <RouterLink :to="`/purchase-invoices/${textDetail.matched_purchase_invoice_id}`" class="text-primary-600 hover:underline">
                 {{ textDetail.matched_purchase_ref || `#${textDetail.matched_purchase_invoice_id}` }}
               </RouterLink>
@@ -92,10 +121,36 @@ const transactionDetailFields = computed(() => {
         </div>
       </dl>
       <template #footer>
-        <div class="flex flex-wrap justify-end gap-2">
+        <div class="flex flex-wrap justify-end gap-2 w-full">
+        <ActionBar :actions="detailActions" :desktop-inline="1" />
         <button type="button" @click="textDetail = null"
           :class="[BTN_BASE, OUTLINE.neutral]">
           <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>{{ t('common.close') }}</button>
+        </div>
+      </template>
+    </Modal>
+
+    <BankPayoutDialog v-if="payoutTarget" :transaction="payoutTarget" :saving="savingPayout" :error="payoutError"
+      @close="closePayout" @confirm="confirmPayout" />
+
+    <Modal v-if="deleteTarget" :title="t('bank.delete_tx')" width-class="max-w-md" @close="closeDelete">
+      <p class="text-sm mb-3">{{ t('bank.delete_tx_confirm') }}</p>
+      <p class="text-xs text-neutral-500">
+        {{ formatDate(deleteTarget.posted_at) }} · {{ formatMoney(deleteTarget.amount, deleteTarget.currency ?? fallbackCurrency ?? 'CZK') }}
+        <span v-if="deleteTarget.counterparty_name"> · {{ deleteTarget.counterparty_name }}</span>
+        <span v-if="deleteTarget.description"> · {{ deleteTarget.description }}</span>
+      </p>
+      <p v-if="deleteError" role="alert" class="text-sm text-danger-600 mt-2">{{ deleteError }}</p>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+        <button type="button" :disabled="deleting" @click="closeDelete"
+          :class="[BTN_BASE, OUTLINE.neutral]">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>{{ t('common.cancel') }}</button>
+        <button type="button" :disabled="deleting" data-test="delete-tx-confirm" @click="confirmDelete"
+          :class="[BTN_BASE, FILLED.danger]">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+          {{ deleting ? t('common.saving') : t('bank.delete_tx') }}
+        </button>
         </div>
       </template>
     </Modal>

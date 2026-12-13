@@ -19,6 +19,9 @@ const m = vi.hoisted(() => ({
   startMobileKeyOutboxBatch: vi.fn(),
   mobileKeyOutboxConfirmBatch: vi.fn(),
 }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: vi.fn().mockResolvedValue([]) } }))
+
 vi.mock('@/api/payrollHealthNotifications', () => ({
   payrollHealthNotificationApi: {
     preparePaymentOverview: m.prepareHealthOverview,
@@ -210,10 +213,70 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
     expect(m.downloadSubmissionArtifact).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ mime_type: 'application/json' }))
   })
 
+  /*
+   * Chybějící číslo plátce / platební účet pojišťovny: hláška říkala jen
+   * „Založte ho v Mzdy, Nastavení zaměstnavatele…“. Pod ní musí být proklik
+   * přímo do záložky Platební účty institucí.
+   */
+  it('chyba přípravy přehledu ZP nese proklik na platební účty institucí', async () => {
+    m.runs.mockResolvedValue([{ revision_status: 'approved', revision_id: 12 }])
+    m.healthPaymentOverviews.mockResolvedValue({
+      items: [{
+        schema_reference: 'payroll-health-payment-overview.v1',
+        document_kind: 'internal_health_payment_overview',
+        official_submission: { supported: false, reason_code: 'internal' },
+        supplier_id: 1,
+        run_id: 1,
+        revision_id: 12,
+        revision_no: 1,
+        period: '2026-03',
+        currency_code: 'CZK',
+        insurer: { code: '207' },
+        source: { statutory_result_id: 1, statutory_result_hash: 'a', ruleset_id: 'r', ruleset_hash: 'h' },
+        totals: {
+          person_count: 1,
+          assessment_base_minor_units: 3000000,
+          employee_contribution_minor_units: 135000,
+          employer_contribution_minor_units: 270000,
+          total_contribution_minor_units: 405000,
+        },
+        people: [],
+        sha256: 'x',
+        filename: 'internal.json',
+      }],
+    })
+    m.prepareHealthOverview.mockRejectedValue(Object.assign(new Error('fail'), {
+      response: { data: { error: { code: 'zp_payer_account_missing', message: 'Firma nemá platební účet pojišťovny.' } } },
+    }))
+
+    const wrapper = mount(PayrollSubmissionOverviewPanel, {
+      props: { mode: 'health' },
+      global: { stubs: { RouterLink: { props: ['to'], template: '<a :data-to="to"><slot /></a>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-test="health-overview-download"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="health-overview-error"]').text()).toContain('platební účet')
+    expect(wrapper.get('[data-test="health-overview-error-remediation"]').attributes('data-to'))
+      .toBe('/payroll/settings?tab=institutions')
+  })
+
   /**
    * Kanál `mobile_key` musí nabídnout tlačítko rovnou na kartě — ne jen
    * přesměrovat do odchozí fronty, kde by účetní musela hledat, co dál.
    */
+  // Ostré odeslání se ptá; dialog se teleportuje do <body>, ne do wrapperu.
+  async function confirmProductionSend(): Promise<void> {
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      '[data-test="production-send-confirm-yes"]',
+    )
+    const button = buttons[buttons.length - 1]
+    expect(button).toBeDefined()
+    button!.click()
+    await flushPromises()
+  }
+
   it('u kanálu mobile_key nabídne odeslání rovnou na kartě přehledu', async () => {
     m.runs.mockResolvedValue([{ revision_status: 'approved', revision_id: 12 }])
     m.healthPaymentOverviews.mockResolvedValue({
@@ -286,13 +349,12 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
     await flushPromises()
     await wrapper.get('[data-test="health-overview-send-isds"]').trigger('click')
     await flushPromises()
+    await confirmProductionSend()
 
-    // Kanál mobile_key nabídne přímo tlačítko na kartě, žádné přesměrování.
+    // Cesty odeslání se nabídnou přímo na kartě, žádné přesměrování;
+    // Mobilní klíč je předvybraný s otevřeným formulářem.
     expect(wrapper.find('[data-test="health-overview-send-isds"]').exists()).toBe(false)
-    const sendButton = wrapper.get('[data-test="mobile-key-send-action"]')
-
-    await sendButton.trigger('click')
-    await flushPromises()
+    expect(wrapper.find('[data-test="isds-send-method-sms"]').exists()).toBe(true)
     const form = wrapper.get('[data-test="mobile-key-send-form"]')
     await form.find('input[type="text"]').setValue('jan.novak')
     await form.find('input[type="password"]').setValue('kod123')
@@ -302,6 +364,71 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
     expect(m.startMobileKeyOutbox).toHaveBeenCalledWith(91, 'production', 'jan.novak', 'kod123', false)
     expect(wrapper.get('[data-test="health-overview-mobile-key-sent"]').text())
       .toContain('databox.outbox.mobileKey.sent')
+  })
+
+  /**
+   * Podaná pojišťovna už nenabízí „Podat datovkou" (druhé podání = duplicita)
+   * a nezaplacené pojistné před splatností jen čeká, nesvítí jako chyba.
+   */
+  it('u podané pojišťovny ukáže Podáno a stav úhrady podle splatnosti', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(new Date(2026, 9, 1, 9, 0, 0))
+    m.runs.mockResolvedValue([{ revision_status: 'approved', revision_id: 12 }])
+    m.submissionOverview.mockResolvedValue({
+      items: [{
+        id: 5,
+        environment: 'production',
+        agenda_code: 'PPZ_2026',
+        agenda_group: 'health',
+        subject_type: 'payroll_run',
+        subject_reference: 'payroll_run:1:111',
+        subject_label: 'VZP (111)',
+        period_start: '2026-09-01',
+        period_end: '2026-09-30',
+        obligation_kind: 'regular',
+        preferred_channel: 'health_portal',
+        status: 'fulfilled',
+        row_version: 2,
+        earliest_submission_on: '2026-10-01',
+        due_on: '2026-10-20',
+        calendar_basis: 'calendar_days',
+        deadline: { phase: 'fulfilled', days_to_due: 19, is_overdue: false },
+        settlement: null,
+        latest_submission: { id: 9, status: 'submitted', submitted_at: '2026-09-15 10:00:00' },
+      }],
+      total: 1,
+      deadline_summary: {
+        not_open: 0, open: 0, due_soon: 0, due_today: 0, overdue: 0,
+        awaiting_result: 0, fulfilled: 1, action_required: 0, cancelled: 0,
+      },
+    })
+    m.healthPaymentOverviews.mockResolvedValue({
+      items: [{
+        run_id: 1,
+        revision_id: 12,
+        revision_no: 3,
+        period: '2026-09',
+        insurer: { code: '111' },
+        totals: { person_count: 2, assessment_base_minor_units: 1, total_contribution_minor_units: 302400 },
+        payment_reconciliation: {
+          liability_ids: [1], expected_minor: 302400, liability_minor: 302400,
+          liability_difference_minor: 0, bank_settled_minor: 0,
+          outgoing_remaining_minor: 302400, incoming_remaining_minor: 0,
+          bank_remaining_minor: 302400, state: 'open', closing_blocked: true,
+          blockers: ['bank_unsettled'], due_on: '2026-10-20',
+        },
+      }],
+    })
+
+    const wrapper = mount(PayrollSubmissionOverviewPanel, { props: { mode: 'health' } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="health-overview-send-isds"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="health-overview-filed"]').text()).toContain('health_filed_on')
+    expect(wrapper.find('[data-test="health-overview-download"]').exists()).toBe(true)
+    const payment = wrapper.get('[data-test="health-payment-status"]')
+    expect(payment.text()).toContain('health_payment_awaiting')
+    expect(payment.text()).not.toContain('health_payment_blocked')
   })
 
   /**
@@ -392,10 +519,16 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
 
     await wrapper.get('[data-test="health-batch-send"]').trigger('click')
     await flushPromises()
+    expect(m.enqueueHealthIsds).not.toHaveBeenCalled()
+    await confirmProductionSend()
 
     expect(m.enqueueHealthIsds).toHaveBeenCalledTimes(2)
     expect(m.enqueueHealthIsds).toHaveBeenCalledWith(57, '205')
     expect(m.enqueueHealthIsds).toHaveBeenCalledWith(58, '207')
+    // Dávka nabízí stejné způsoby jako jedna karta, ne jen Mobilní klíč.
+    for (const method of ['mobile_key', 'password', 'sms', 'certificate']) {
+      expect(wrapper.find(`[data-test="isds-batch-method-${method}"]`).exists()).toBe(true)
+    }
 
     const batchButton = wrapper.get('[data-test="mobile-key-batch-send-action"]')
     await batchButton.trigger('click')
@@ -411,7 +544,7 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
       .toContain('payroll.submissions.overview.mobile_key_batch.sent_summary')
   })
 
-  it('ukáže v detailu lidské stavy a technický kód problému oddělí od hlavní zprávy', async () => {
+  it.each([false, true])('ukáže detail po otevření odkazem (%s) i tlačítkem a oddělí technický kód', async (fromLink) => {
     m.submissionOverview.mockResolvedValue({
       items: [{
         id: 7,
@@ -521,11 +654,23 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
     })
 
     const wrapper = mount(PayrollSubmissionOverviewPanel, {
-      props: { mode: 'other' },
+      props: { mode: 'other', submissionId: fromLink ? 56 : null },
     })
     await flushPromises()
+    if (!fromLink) {
+      await wrapper.findAll('[data-test="submission-detail-open"]')[0]!.trigger('click')
+      await flushPromises()
+    }
+    expect(wrapper.find('[data-test="submission-detail"]').exists()).toBe(true)
+
     await wrapper.findAll('[data-test="submission-detail-open"]')[0]!.trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-test="submission-detail"]').exists()).toBe(false)
+    expect(wrapper.emitted('close-submission')).toHaveLength(1)
+    await wrapper.setProps({ submissionId: null })
+    await wrapper.setProps({ submissionId: 56 })
+    await flushPromises()
+    expect(m.submissionDetail).toHaveBeenLastCalledWith(56)
 
     const detail = wrapper.get('[data-test="submission-detail"]')
     expect(detail.text()).toContain('payroll.submissions.overview.submission_kind.correction')
@@ -598,6 +743,105 @@ describe('PayrollSubmissionOverviewPanel — odvození období', () => {
     expect(wrapper.findAll('[data-test="submission-not-prepared"]').length).toBeGreaterThan(0)
     expect(wrapper.get('[data-test="submission-not-prepared"]').text())
       .toContain('payroll.submissions.overview.not_prepared_action')
+    expect(wrapper.find('[data-test="submission-bulk-external-hint"]').exists()).toBe(false)
+  })
+
+  /*
+   * Měsíční přehled nad panelem hlásil únor „Nepřipraveno", souhrn panelu
+   * „Celkem 0": povinnost bez řádku v evidenci se do souhrnu nepočítala.
+   */
+  it('souhrn započítá i povinnost období, která ještě není připravená', async () => {
+    const empty = {
+      not_open: 0, open: 0, due_soon: 0, due_today: 0, overdue: 0,
+      awaiting_result: 0, fulfilled: 0, action_required: 0, cancelled: 0,
+    }
+    m.submissionOverview.mockResolvedValue({
+      items: [],
+      total: 0,
+      deadline_summary: empty,
+      unprepared_deadline_summary: { ...empty, overdue: 1 },
+    })
+
+    const wrapper = mount(PayrollSubmissionOverviewPanel, { props: { mode: 'jmhz' } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="submission-summary-total"]').text()).toBe('1')
+    expect(wrapper.get('[data-test="submission-summary-attention"]').text()).toBe('1')
+    expect(wrapper.get('[data-test="submission-summary-open"]').text()).toBe('0')
+  })
+
+  it('u desítek povinností po termínu bez podání odkáže na hromadné vyřízení v Zákonných termínech', async () => {
+    const overdue = (id: number) => ({
+      id,
+      environment: 'production',
+      agenda_code: 'SYNTH',
+      agenda_group: 'other',
+      subject_type: 'employment',
+      subject_reference: `employment:${id}`,
+      subject_label: `Syntetická dohoda ${id}`,
+      period_start: '2026-02-01',
+      period_end: '2026-02-28',
+      obligation_kind: 'event',
+      preferred_channel: 'isds',
+      status: 'open',
+      row_version: 1,
+      earliest_submission_on: '2026-02-01',
+      due_on: '2026-02-08',
+      calendar_basis: 'calendar_days',
+      deadline: { phase: 'overdue', days_to_due: -277, is_action_required: true, is_overdue: true },
+      latest_submission: null,
+    })
+    m.submissionOverview.mockResolvedValue({
+      items: [overdue(1), overdue(2)],
+      total: 106,
+      deadline_summary: {
+        not_open: 0, open: 0, due_soon: 0, due_today: 0, overdue: 106,
+        awaiting_result: 0, fulfilled: 0, action_required: 0, cancelled: 0,
+      },
+    })
+
+    const wrapper = mount(PayrollSubmissionOverviewPanel, { props: { mode: 'other' } })
+    await flushPromises()
+
+    const hint = wrapper.get('[data-test="submission-bulk-external-hint"]')
+    expect(hint.text()).toContain('payroll.submissions.overview.bulk_external_hint')
+    expect(hint.find('[data-test="submission-bulk-external-link"]').exists()).toBe(true)
+  })
+
+  it('povinnost po termínu pozná i podle is_overdue, když fáze chybí', async () => {
+    const overdue = (id: number) => ({
+      id,
+      environment: 'production',
+      agenda_code: 'SYNTH',
+      agenda_group: 'other',
+      subject_type: 'employment',
+      subject_reference: `employment:${id}`,
+      subject_label: `Syntetická dohoda ${id}`,
+      period_start: '2026-02-01',
+      period_end: '2026-02-28',
+      obligation_kind: 'event',
+      preferred_channel: 'isds',
+      status: 'open',
+      row_version: 1,
+      earliest_submission_on: '2026-02-01',
+      due_on: '2026-02-08',
+      calendar_basis: 'calendar_days',
+      deadline: { days_to_due: -277, is_action_required: true, is_overdue: true },
+      latest_submission: null,
+    })
+    m.submissionOverview.mockResolvedValue({
+      items: [overdue(1), overdue(2), overdue(3)],
+      total: 3,
+      deadline_summary: {
+        not_open: 0, open: 0, due_soon: 0, due_today: 0, overdue: 0,
+        awaiting_result: 0, fulfilled: 0, action_required: 3, cancelled: 0,
+      },
+    })
+
+    const wrapper = mount(PayrollSubmissionOverviewPanel, { props: { mode: 'other' } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="submission-bulk-external-hint"]').exists()).toBe(true)
   })
 })
 

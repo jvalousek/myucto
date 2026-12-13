@@ -23,14 +23,18 @@ final class AccountingSupplierSettingsRepository
      *               statutory_audit: bool, manual_doc_series: bool, fx_reversal_at_open: bool,
      *               fx_rate_mode: string, small_asset_accrual_mode: string,
      *               small_asset_accrual_pct: ?float,
-     *               net_turnover_extra_rows: array{income_statement: list<string>, income_statement_purpose: list<string>}}
+     *               net_turnover_extra_rows: array{income_statement: list<string>, income_statement_purpose: list<string>},
+     *               comparative_from_prior_year: bool, tax_authority_offset: bool,
+     *               tax_authority_offset_from_year: ?int}
      */
     public function get(int $supplierId): array
     {
         $stmt = $this->db->pdo()->prepare(
             'SELECT avg_employees, statement_scope_override, statutory_audit,
                     manual_doc_series, fx_reversal_at_open, fx_rate_mode,
-                    small_asset_accrual_mode, small_asset_accrual_pct, net_turnover_extra_rows
+                    small_asset_accrual_mode, small_asset_accrual_pct, net_turnover_extra_rows,
+                    comparative_from_prior_year, tax_authority_offset,
+                    tax_authority_offset_from_year
                FROM accounting_supplier_settings
               WHERE supplier_id = ?'
         );
@@ -47,6 +51,9 @@ final class AccountingSupplierSettingsRepository
                 'small_asset_accrual_mode' => 'none',
                 'small_asset_accrual_pct'  => null,
                 'net_turnover_extra_rows'  => self::decodeTurnoverRows(null),
+                'comparative_from_prior_year' => false,
+                'tax_authority_offset'     => false,
+                'tax_authority_offset_from_year' => null,
             ];
         }
         return [
@@ -59,6 +66,9 @@ final class AccountingSupplierSettingsRepository
             'small_asset_accrual_mode' => (string) ($row['small_asset_accrual_mode'] ?? 'none'),
             'small_asset_accrual_pct'  => $row['small_asset_accrual_pct'] === null ? null : (float) $row['small_asset_accrual_pct'],
             'net_turnover_extra_rows'  => self::decodeTurnoverRows($row['net_turnover_extra_rows'] ?? null),
+            'comparative_from_prior_year' => (bool) ($row['comparative_from_prior_year'] ?? false),
+            'tax_authority_offset'     => (bool) ($row['tax_authority_offset'] ?? false),
+            'tax_authority_offset_from_year' => isset($row['tax_authority_offset_from_year']) ? (int) $row['tax_authority_offset_from_year'] : null,
         ];
     }
 
@@ -114,6 +124,62 @@ final class AccountingSupplierSettingsRepository
             }
         }
         return $out;
+    }
+
+    /**
+     * Sloupec minulého období výkazů se počítá s výjimkami mapování platnými v minulém
+     * roce (jako uzavřený výkaz minulého roku). Výchozí false = přepočet podle zařazení
+     * běžného roku. Čte {@see \MyInvoice\Service\Accounting\Reports\FinancialStatementService}.
+     */
+    public function getComparativeFromPriorYear(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT comparative_from_prior_year FROM accounting_supplier_settings WHERE supplier_id = ?'
+        );
+        $stmt->execute([$supplierId]);
+        $v = $stmt->fetchColumn();
+        return $v !== false && $v !== null && (int) $v === 1;
+    }
+
+    /** Partial upsert jen tohoto sloupce. */
+    public function setComparativeFromPriorYear(int $supplierId, bool $enabled): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO accounting_supplier_settings (supplier_id, comparative_from_prior_year)
+             VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE comparative_from_prior_year = VALUES(comparative_from_prior_year)'
+        )->execute([$supplierId, $enabled ? 1 : 0]);
+    }
+
+    /**
+     * Souhrnné vykázání daňových pohledávek a závazků vůči finančnímu úřadu v rozvaze
+     * (§ 58 odst. 2 vyhl. 500/2002 Sb.) v účetním období `$fiscalYear`. Výchozí false =
+     * nekompenzuje se; zapnuté platí od roku `tax_authority_offset_from_year` (NULL = pro
+     * všechna období). Čte {@see \MyInvoice\Service\Accounting\Reports\FinancialStatementService}.
+     */
+    public function taxAuthorityOffsetAppliesIn(int $supplierId, int $fiscalYear): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT tax_authority_offset, tax_authority_offset_from_year FROM accounting_supplier_settings WHERE supplier_id = ?'
+        );
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false || (int) $row['tax_authority_offset'] !== 1) {
+            return false;
+        }
+
+        return $row['tax_authority_offset_from_year'] === null || (int) $row['tax_authority_offset_from_year'] <= $fiscalYear;
+    }
+
+    /** Partial upsert jen těchto dvou sloupců. */
+    public function setTaxAuthorityOffset(int $supplierId, bool $enabled, ?int $fromYear = null): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO accounting_supplier_settings (supplier_id, tax_authority_offset, tax_authority_offset_from_year)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE tax_authority_offset = VALUES(tax_authority_offset),
+                                     tax_authority_offset_from_year = VALUES(tax_authority_offset_from_year)'
+        )->execute([$supplierId, $enabled ? 1 : 0, $enabled ? $fromYear : null]);
     }
 
     /**
@@ -198,10 +264,10 @@ final class AccountingSupplierSettingsRepository
     /**
      * B8 (audit 2026-07): měkký zámek účtování k datu. NULL = žádný zámek.
      */
-    public function getLockedUntil(int $supplierId): ?string
+    public function getLockedUntil(int $supplierId, bool $currentRead = false): ?string
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ?'
+            'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ?' . ($currentRead ? ' FOR UPDATE' : '')
         );
         $stmt->execute([$supplierId]);
         $v = $stmt->fetchColumn();

@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\AnnualSettlement;
 
+use MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit;
 use MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind;
 use MyInvoice\Service\Payroll\IncomeTax\TaxEvidenceStatus;
+use MyInvoice\Service\Payroll\IncomeTax\TaxpayerCreditEntitlement;
+use MyInvoice\Service\Payroll\PayrollChildReference;
 
 /**
  * Převod evidovaných intervalů nároku na POČET MĚSÍCŮ v roce.
@@ -27,7 +30,10 @@ use MyInvoice\Service\Payroll\IncomeTax\TaxEvidenceStatus;
  *
  * Testuje se tedy PRVNÍ DEN měsíce — stejně jako to dělá měsíční větev
  * (EvidenceInterval::includesMonthStart). Nárok vzniklý 20. března se do března
- * nepočítá.
+ * nepočítá. Výjimky z druhé věty § 35c odst. 10 (měsíc narození, osvojení,
+ * převzetí do péče, zahájení studia) nese u dětí už interval nároku: eviduje
+ * se po celých měsících a proti období vyživování ho staví
+ * {@see \MyInvoice\Service\Payroll\IncomeTax\ChildCreditClaimWindow}.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * Interval evidence je interval PODMÍNEK, ne trvání zaměstnání
@@ -67,16 +73,22 @@ final class AnnualSettlementClaimMonths
     /**
      * @param list<array<string,mixed>> $rows řádky payroll_person_tax_credit_claims
      * @param bool $declarationSigned je u tohoto plátce za rozhodné období
-     *        podepsané prohlášení k dani (§ 38k odst. 4)? Rozhoduje o tom, jestli
-     *        chybějící řádek slevy na poplatníka je legitimní stav, nebo mezera
-     *        v evidenci — viz {@see AnnualSettlementBlocker::TaxpayerCreditEvidenceMissing}.
+     *        podepsané prohlášení k dani (§ 38k odst. 4)? Podpis je uplatněním
+     *        slevy na poplatníka — viz {@see TaxpayerCreditEntitlement}.
+     * @param list<array<string,mixed>> $declarationRows řádky
+     *        payroll_person_tax_declarations; z nich se berou měsíce slevy na
+     *        poplatníka, když ji řádek nároku zvlášť nenese
      * @return array{
      *   credits:list<AnnualSettlementCreditMonths>,
      *   blockers:list<AnnualSettlementBlocker>
      * }
      */
-    public function credits(array $rows, int $taxYear, bool $declarationSigned): array
-    {
+    public function credits(
+        array $rows,
+        int $taxYear,
+        bool $declarationSigned,
+        array $declarationRows,
+    ): array {
         $months = [];
         $blockers = [];
         foreach ($rows as $row) {
@@ -99,6 +111,13 @@ final class AnnualSettlementClaimMonths
                 $blockers[] = AnnualSettlementBlocker::CreditEvidenceUnverified;
                 continue;
             }
+            // Věková hranice ukončí nárok na slevu na studenta vždy; otevřený
+            // interval je proto vada evidence, stejně jako v měsíční větvi
+            // (`student-credit-interval-open`).
+            if (StudentTaxCredit::isStudent($kind) && self::nullableDate($row['effective_to'] ?? null) === null) {
+                $blockers[] = AnnualSettlementBlocker::CreditEvidenceUnverified;
+                continue;
+            }
             foreach ($covered as $month) {
                 $months[$kind->value][$month] = true;
             }
@@ -112,23 +131,26 @@ final class AnnualSettlementClaimMonths
         if (array_intersect_key($basic, $extended) !== []) {
             $blockers[] = AnnualSettlementBlocker::CreditEvidenceUnverified;
         }
+        // § 35bc odst. 2: sleva na studenta je jedna, ať jde o soustavnou přípravu,
+        // nebo o doktorské studium. Souběh obou druhů v měsíci je vada evidence.
+        $student = $months[TaxCreditKind::Student->value] ?? [];
+        $doctoral = $months[TaxCreditKind::StudentDoctoral->value] ?? [];
+        if (array_intersect_key($student, $doctoral) !== []) {
+            $blockers[] = AnnualSettlementBlocker::CreditEvidenceUnverified;
+        }
 
-        // Jediné místo v modulu, které umělo skončit „nula slev, žádná
-        // překážka". Prohlášení k dani a nárok na slevu jsou dvě různé tabulky
-        // a dvě různé obrazovky, takže zaměstnanec s podepsaným prohlášením a
-        // bez řádku nároku by dostal roční zúčtování bez slevy na poplatníka —
-        // tedy o roční částku slevy vyšší daň, než jaká mu náleží, a modul by
-        // to vykázal jako „vše sedí". Chybějící řádek při podepsaném prohlášení
-        // proto NENÍ nula, ale mezera v evidenci.
-        //
-        // Rozlišení legitimního případu je právě podepsané prohlášení: bez něj
-        // plátce podle § 38h odst. 5 ke slevám nepřihlíží vůbec a zúčtování
-        // stejně padá na DeclarationNotSigned / DeclarationUnverified. Naopak
-        // sleva na poplatníka podle § 35ba odst. 1 písm. a) náleží každému
-        // poplatníkovi, který prohlášení podepsal — „nemá na ni nárok" tu žádný
-        // legitimní tvar nemá.
-        if ($declarationSigned && ($months[TaxCreditKind::Taxpayer->value] ?? []) === []) {
-            $blockers[] = AnnualSettlementBlocker::TaxpayerCreditEvidenceMissing;
+        // Sleva na poplatníka podle § 35ba odst. 1 písm. a) náleží každému
+        // poplatníkovi, který prohlášení podepsal — „nemá na ni nárok" tu
+        // žádný legitimní tvar nemá. Dřív tady chybějící řádek nároku při
+        // podepsaném prohlášení vracel překážku, zatímco měsíční výpočet slevu
+        // tiše vynechal; obě větve teď odvozují slevu z prohlášení stejně
+        // ({@see TaxpayerCreditEntitlement}). Bez podpisu plátce ke slevám
+        // nepřihlíží (§ 38h odst. 5) a zúčtování padá na DeclarationNotSigned
+        // / DeclarationUnverified, takže se tu nic neodvozuje.
+        if ($declarationSigned) {
+            foreach (TaxpayerCreditEntitlement::signedMonths($declarationRows, $taxYear) as $month) {
+                $months[TaxCreditKind::Taxpayer->value][$month] = true;
+            }
         }
 
         $credits = [];
@@ -225,7 +247,8 @@ final class AnnualSettlementClaimMonths
             }
         }
 
-        ksort($byChild);
+        // Pořadí id dítěte, ne textu odkazu (PayrollChildReference).
+        $byChild = PayrollChildReference::sortByDependantId($byChild);
         $children = [];
         $claimedByOtherChildren = [];
         $orders = [];
@@ -276,6 +299,13 @@ final class AnnualSettlementClaimMonths
         // v měsíční větvi (`tax-child-order-gap`). Mezera znamená, že se buď
         // na dítě zapomnělo, nebo je pořadí špatně; obojí mění částku. Kdo
         // žádné dítě neuplatňuje, zvýhodnění nemá a pořadí se neposuzuje.
+        // Výstup v pořadí nároku (§ 35c odst. 1), při shodě podle id dítěte. Kontroly výše
+        // procházejí děti v pořadí id, aby blokátor nezávisel na pořadí řádků.
+        usort($children, static fn (AnnualSettlementChildMonths $a, AnnualSettlementChildMonths $b): int =>
+            PayrollChildReference::compareByClaimOrder($a->order, $a->childReference, $b->order, $b->childReference));
+        usort($claimedByOtherChildren, static fn (array $a, array $b): int =>
+            PayrollChildReference::compareByClaimOrder($a['order'], $a['child_reference'], $b['order'], $b['child_reference']));
+
         ksort($orders);
         if ($children !== []
             && array_keys($orders) !== range(1, count($orders))

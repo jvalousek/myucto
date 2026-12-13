@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Posting;
 
+use MyInvoice\Service\Accounting\JournalLineAmount;
+use MyInvoice\Service\Accounting\Pair\JournalPairer;
 use MyInvoice\Service\Payroll\Accounting\PayrollAccountCode;
+use MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime;
 use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
 use MyInvoice\Service\Payroll\PayrollEmploymentAccountingClassifier;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Travel\BusinessTripMaterializer;
 
 final class PayrollPostingLineBuilder
 {
@@ -24,6 +28,9 @@ final class PayrollPostingLineBuilder
 
     /** Druh složky, který se účtuje jako cestovné, ne jako mzda. */
     private const TRAVEL_COMPONENT_KIND = 'travel_reimbursement';
+
+    /** Pořadí typů mzdových dimenzí — shodné s {@see PayrollDimensionCostAccountResolver}. */
+    private const DIMENSION_PRIORITY = ['cost_center', 'project', 'activity'];
 
     public function __construct(
         private readonly PayrollEmploymentAccountingClassifier $classifier =
@@ -76,8 +83,8 @@ final class PayrollPostingLineBuilder
         $cashByEmployee = [];
         /** @var array<int,list<string>> $relationTypesByEmployee */
         $relationTypesByEmployee = [];
-        /** @var array<int,?string> $costCenterByEmployment */
-        $costCenterByEmployment = [];
+        /** @var array<int,list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>> $partsByEmployment */
+        $partsByEmployment = [];
         /** @var array<int,list<int>> $employmentsByEmployee */
         $employmentsByEmployee = [];
         /** @var array<int,string> $liabilityAccountByEmployee */
@@ -107,14 +114,21 @@ final class PayrollPostingLineBuilder
                     $relationType,
                     $accounts,
                 );
+                // Jednatel, který není společníkem: závazek 331 místo 366, jen
+                // když snapshot předkontaci nese (jinak zápis jako dřív).
+                $relationAccounts['gross_credit'] = PayrollAccountingDefaults::relationGrossCredit(
+                    $relationType,
+                    $configuredAccounts,
+                    $accounts,
+                    $employmentSnapshot['employment'],
+                );
                 // Závazkový účet vztahu s NEJNIŽŠÍM employment_id (vztahy jsou
                 // seřazené) je náhradní protiúčet osoby pro případ, že nemá
                 // žádný peněžní příjem — viz addEmployeeCharge().
                 $liabilityAccountByEmployee[$employeeId] ??=
                     $relationAccounts['gross_credit'];
-                $dimensionDebit = $this->dimensionAccounts->resolve($employmentSnapshot);
-                $costCenter = $this->dimensionCostCenter($employmentSnapshot);
-                $costCenterByEmployment[$employmentId] = $costCenter;
+                $parts = $this->employmentParts($employmentSnapshot);
+                $partsByEmployment[$employmentId] = $parts;
                 $employmentsByEmployee[$employeeId][] = $employmentId;
                 $inputResults = $this->resultInputs($employmentResult);
                 if (array_keys($employmentSnapshot['inputs'])
@@ -187,14 +201,15 @@ final class PayrollPostingLineBuilder
                     $baseKey = "gross:employment:{$employmentId}:input:{$inputId}";
                     $description = $this->grossDescription($relationType);
                     if ($debit !== null && $credit !== null) {
+                        $explicitDebit = $debit;
                         $this->addGross(
                             $allocations,
                             $baseKey,
-                            $debit,
+                            static fn (array $part): string => $explicitDebit,
                             $credit,
                             $sourceMinor,
                             $description,
-                            $costCenter,
+                            $parts,
                             $inputSnapshot,
                             $accounts,
                             $configuredAccounts,
@@ -236,26 +251,42 @@ final class PayrollPostingLineBuilder
                         // a podobně) a náhrada výdaje mzdou není. Analytika
                         // střediska se nepotratí — nese ji sloupec
                         // `cost_center`, který se plní nezávisle na účtu.
-                        $debit = $this->travelExpenseAccount(
+                        $credit = $relationAccounts['gross_credit'];
+                        $advanceAccount = $this->travelAdvanceAccount($component, $accounts);
+                        if ($advanceAccount !== null) {
+                            // Odpočet zálohy není hrubá mzda ani náklad — klíč
+                            // mimo `gross:` ho drží mimo nákladové účty, které
+                            // reconciliace čte jako hrubou mzdu.
+                            $this->addPair(
+                                $allocations,
+                                "travel-advance:employment:{$employmentId}:input:{$inputId}",
+                                $advanceAccount,
+                                $credit,
+                                $cashMinor,
+                                'Odpočet zálohy na pracovní cestu',
+                            );
+                        } else {
+                            $travelDebit = $this->travelExpenseAccount(
                                 $component,
                                 $accounts,
                                 $configuredAccounts,
-                            )
-                            ?? $dimensionDebit
-                            ?? $relationAccounts['gross_debit'];
-                        $credit = $relationAccounts['gross_credit'];
-                        $this->addGross(
-                            $allocations,
-                            $baseKey,
-                            $debit,
-                            $credit,
-                            $cashMinor,
-                            $description,
-                            $costCenter,
-                            $inputSnapshot,
-                            $accounts,
-                            $configuredAccounts,
-                        );
+                            );
+                            $relationDebit = $relationAccounts['gross_debit'];
+                            $this->addGross(
+                                $allocations,
+                                $baseKey,
+                                static fn (array $part): string => $travelDebit
+                                    ?? $part['account']
+                                    ?? $relationDebit,
+                                $credit,
+                                $cashMinor,
+                                $description,
+                                $parts,
+                                $inputSnapshot,
+                                $accounts,
+                                $configuredAccounts,
+                            );
+                        }
                     }
                     if ($cashMinor > 0) {
                         $buckets[$employeeId][] = [
@@ -310,10 +341,16 @@ final class PayrollPostingLineBuilder
             $sets['health_insurance']['root'],
             'employer_contribution_minor_units',
         );
-        $splitEmployerInsurance = array_filter(
-            $costCenterByEmployment,
-            static fn (?string $code): bool => $code !== null,
-        ) !== [];
+        // Rozpad 524 na vztahy má smysl jen tam, kde aspoň jeden vztah nese
+        // středisko, firemní dimenzi nebo procentní rozpad. Bez toho zůstává
+        // jedna firemní dvojice přesně jako dřív.
+        // Firma, která účtuje po zaměstnancích, potřebuje náklad 524 u každé
+        // osoby, takže se rozpadá vždy (jde-li doložit z výsledků vztahů).
+        $splitEmployerInsurance = self::postsByEmployee($snapshot)
+            || array_filter(
+                $partsByEmployment,
+                fn (array $parts): bool => !$this->isPlainParts($parts),
+            ) !== [];
         $this->addEmployerInsurance(
             $allocations,
             'employer-insurance:social',
@@ -322,15 +359,9 @@ final class PayrollPostingLineBuilder
             $socialEmployer,
             'Sociální pojištění hrazené zaměstnavatelem',
             $splitEmployerInsurance
-                ? PayrollEmployerInsuranceCostAllocation::social(
-                    $sets['social_insurance']['root'],
-                    $this->flattenRelationships(
-                        $sets['social_insurance']['relationships'],
-                    ),
-                    $socialEmployer,
-                )
+                ? $this->socialEmployerShares($sets, $socialEmployer)
                 : null,
-            $costCenterByEmployment,
+            $partsByEmployment,
         );
         $this->addEmployerInsurance(
             $allocations,
@@ -340,13 +371,9 @@ final class PayrollPostingLineBuilder
             $healthEmployer,
             'Zdravotní pojištění hrazené zaměstnavatelem',
             $splitEmployerInsurance
-                ? PayrollEmployerInsuranceCostAllocation::health(
-                    $this->healthEmployerPersonTotals($sets['health_insurance']),
-                    $this->healthEmployerWeights($sets['health_insurance']),
-                    $healthEmployer,
-                )
+                ? $this->healthEmployerShares($sets, $healthEmployer)
                 : null,
-            $costCenterByEmployment,
+            $partsByEmployment,
         );
 
         $this->addRiskySavings(
@@ -354,7 +381,7 @@ final class PayrollPostingLineBuilder
             $result,
             $accounts,
             $configuredAccounts,
-            $costCenterByEmployment,
+            $partsByEmployment,
         );
 
         foreach ($resultPeople as $employeeId => $personResult) {
@@ -492,14 +519,28 @@ final class PayrollPostingLineBuilder
                 "employee:{$employeeId}:advance-tax",
                 'Zálohová daň ze závislé činnosti',
             );
-            $this->addEmployeeCharge(
-                $allocations,
-                $settlementBuckets,
-                $withholdingTax,
-                $this->withholdingTaxAccount($accounts, $configuredAccounts),
-                "employee:{$employeeId}:withholding-tax",
-                'Srážková daň ze závislé činnosti',
-            );
+            // Od roku 2027 je daň ze samostatného základu podle § 6 odst. 4
+            // ZDP zálohou (§ 38h), odvádí se jedním převodem se zálohami
+            // a patří proto na účet ZÁLOHOVÉ daně, ne na analytiku srážkové.
+            if (SeparateTaxBaseRegime::fromResultSnapshot($tax)->isAdvance()) {
+                $this->addEmployeeCharge(
+                    $allocations,
+                    $settlementBuckets,
+                    $withholdingTax,
+                    $accounts['income_tax_credit'],
+                    "employee:{$employeeId}:separate-base-advance-tax",
+                    'Záloha na daň ze samostatného základu (§ 6 odst. 4 ZDP)',
+                );
+            } else {
+                $this->addEmployeeCharge(
+                    $allocations,
+                    $settlementBuckets,
+                    $withholdingTax,
+                    $this->withholdingTaxAccount($accounts, $configuredAccounts),
+                    "employee:{$employeeId}:withholding-tax",
+                    'Srážková daň ze závislé činnosti',
+                );
+            }
             $this->addEmployeeBonus(
                 $allocations,
                 $settlementBuckets,
@@ -526,6 +567,33 @@ final class PayrollPostingLineBuilder
                 "employee:{$employeeId}:enforcement",
                 'Exekuční a insolvenční srážky',
             );
+            // Paušální náhrada nákladů plátce mzdy (§ 270 odst. 2 o. s. ř.)
+            // je v sražené částce, ale oprávněnému se neposílá — plátce si ji
+            // odečte (§ 3 nař. vlády č. 595/2006 Sb.). Bez převodu zůstávala
+            // na 379.200 a účet se žádnou platbou nevyrovnal. Převádí se jen
+            // u snapshotu, který výnosový účet nese — starší revize se
+            // zaúčtují byte-identicky jako dřív.
+            //
+            // Strana MD nese TUTÉŽ analytickou dimenzi (`MZ-EX-…`) jako
+            // závazek exekučních srážek, aby se na ní saldo vyrovnalo; výnos
+            // ji nenese (klíč bez `:enforcement:`), středisko do výnosů nepatří.
+            if (PayrollAccountingDefaults::snapshotAllowsSplit(
+                $configuredAccounts,
+                'enforcement_fee_revenue_credit',
+            )) {
+                $this->addPair(
+                    $allocations,
+                    "employee:{$employeeId}:enforcement-fee",
+                    $this->enforcementAccount($accounts, $configuredAccounts),
+                    $accounts['enforcement_fee_revenue_credit'],
+                    $this->nonNegativeInt(
+                        $enforcementResult + ['employer_flat_fee_minor_units' => 0],
+                        'employer_flat_fee_minor_units',
+                    ),
+                    'Paušální náhrada nákladů plátce mzdy (§ 270 odst. 2 o. s. ř.)',
+                    $this->deductionDimension("employee:{$employeeId}:enforcement:liability"),
+                );
+            }
 
             $expectedNet = $cashByEmployee[$employeeId];
             foreach ([
@@ -632,6 +700,21 @@ final class PayrollPostingLineBuilder
     }
 
     /**
+     * Zvolila firma zaúčtování předpisu po zaměstnancích? Rozhoduje zmrazený
+     * snapshot revize, ne aktuální nastavení, takže opakované zaúčtování revize
+     * dá vždy tentýž cílový otisk.
+     *
+     * @param array<string,mixed> $snapshot
+     */
+    public static function postsByEmployee(array $snapshot): bool
+    {
+        $employer = $snapshot['employer'] ?? null;
+
+        return is_array($employer)
+            && ($employer['posting_granularity'] ?? null) === 'employee';
+    }
+
+    /**
      * Zápis hrubé složky — s rozdělením daňově neuznatelné části benefitu.
      *
      * Jediné místo, kde se zápis složky rozpadá na dvě dvojice. Nedělí se
@@ -648,6 +731,9 @@ final class PayrollPostingLineBuilder
      *   signed_minor:int,
      *   description:string
      * }> $allocations
+     * @param \Closure(array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}):string $debitFor
+     *        nákladový účet části vztahu
+     * @param list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}> $parts
      * @param array<string,mixed> $inputSnapshot zmrazený mzdový vstup
      * @param array<string,string> $accounts doplněná sada předkontací
      * @param array<string,mixed> $configuredAccounts surová sada ze snapshotu
@@ -655,11 +741,11 @@ final class PayrollPostingLineBuilder
     private function addGross(
         array &$allocations,
         string $baseKey,
-        string $debit,
+        \Closure $debitFor,
         string $credit,
         int $amount,
         string $description,
-        ?string $costCenter,
+        array $parts,
         array $inputSnapshot,
         array $accounts,
         array $configuredAccounts,
@@ -670,36 +756,103 @@ final class PayrollPostingLineBuilder
             $configuredAccounts,
         );
         if ($nonDeductible === null) {
-            $this->addPair(
+            $this->addCostPair(
                 $allocations,
                 $baseKey,
-                $debit,
+                $debitFor,
                 $credit,
                 $amount,
                 $description,
-                $costCenter,
+                $parts,
             );
 
             return;
         }
 
-        $this->addPair(
+        $nonDeductibleDebit = $accounts['non_deductible_benefit_debit'];
+        $this->addCostPair(
             $allocations,
             "{$baseKey}:non-deductible",
-            $accounts['non_deductible_benefit_debit'],
+            static fn (array $part): string => $nonDeductibleDebit,
             $credit,
             $nonDeductible,
             $description . ' — osvobozená část (§ 25 odst. 1 písm. h) ZDP)',
-            $costCenter,
+            $parts,
         );
-        $this->addPair(
+        $this->addCostPair(
             $allocations,
             "{$baseKey}:taxable",
-            $debit,
+            $debitFor,
             $credit,
             $this->subtract($amount, $nonDeductible),
             $description . ' — nadlimitní zdanitelná část',
-            $costCenter,
+            $parts,
+        );
+    }
+
+    /**
+     * Nákladová dvojice rozdělená podle podílů pracovního vztahu.
+     *
+     * Vztah bez procentního rozpadu má jedinou část a zapíše se přesně jako
+     * dosud jednou dvojicí ({@see addPair()}), jen s firemními dimenzemi, jsou-li
+     * nastavené. S rozpadem se dělí jen NÁKLAD (strana MD) metodou největšího
+     * zbytku, takže součet částí sedí na haléř. Protiúčet zůstává jednou
+     * částkou — závazek vůči zaměstnanci ani instituci se na střediska nedělí.
+     *
+     * @param list<array{
+     *   allocation_key:string,
+     *   account_code:string,
+     *   signed_minor:int,
+     *   description:string
+     * }> $allocations
+     * @param \Closure(array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}):string $debitFor
+     * @param list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}> $parts
+     */
+    private function addCostPair(
+        array &$allocations,
+        string $baseKey,
+        \Closure $debitFor,
+        string $credit,
+        int $amount,
+        string $description,
+        array $parts,
+    ): void {
+        if ($amount === 0) {
+            return;
+        }
+        if (count($parts) === 1) {
+            $part = $parts[0];
+            $this->addPair(
+                $allocations,
+                $baseKey,
+                $debitFor($part),
+                $credit,
+                $amount,
+                $description,
+                $part['cost_center'],
+                $part['dimensions'],
+            );
+
+            return;
+        }
+        foreach ($this->splitByParts($amount, $parts) as $index => $share) {
+            $part = $parts[$index];
+            $this->addAllocation(
+                $allocations,
+                "{$baseKey}:part:{$index}:debit",
+                $debitFor($part),
+                $share,
+                $description,
+                $part['cost_center'],
+                $part['dimensions'],
+            );
+        }
+        $this->addAllocation(
+            $allocations,
+            "{$baseKey}:credit",
+            $credit,
+            -$amount,
+            $description,
         );
     }
 
@@ -760,6 +913,28 @@ final class PayrollPostingLineBuilder
         }
 
         return $exempt > 0 ? $exempt : null;
+    }
+
+    /**
+     * Protiúčet odpočtu zálohy na pracovní cestu, nebo `null`.
+     *
+     * Vstup nese zápornou částku, takže dvojice „MD tento účet / D závazek
+     * vztahu" se zapíše obráceně: MD 331 / D 335. Záloha vyplacená z pokladny
+     * visí na pohledávce za zaměstnancem a odpočtem ve výplatě se vyrovná.
+     * Náklad (512) se tím nesnižuje — ten nese nárok zaúčtovaný v plné výši.
+     *
+     * Klíč `employee_receivable_debit` je nepovinný s výchozí 335 a starší
+     * snapshot tuhle složku obsahovat nemůže, takže se zápis dřív schválených
+     * revizí nemění.
+     *
+     * @param array<string,mixed> $component zmrazená složka
+     * @param array<string,string> $accounts
+     */
+    private function travelAdvanceAccount(array $component, array $accounts): ?string
+    {
+        return ($component['code'] ?? null) === BusinessTripMaterializer::COMPONENT_ADVANCE
+            ? $accounts['employee_receivable_debit']
+            : null;
     }
 
     /**
@@ -905,6 +1080,7 @@ final class PayrollPostingLineBuilder
         int $amount,
         string $description,
         ?string $costCenter = null,
+        array $dimensions = [],
     ): void {
         if ($amount === 0) {
             return;
@@ -916,6 +1092,7 @@ final class PayrollPostingLineBuilder
             $amount,
             $description,
             $costCenter,
+            $dimensions,
         );
         $this->addAllocation(
             $allocations,
@@ -941,6 +1118,7 @@ final class PayrollPostingLineBuilder
         int $signedMinor,
         string $description,
         ?string $costCenter = null,
+        array $dimensions = [],
     ): void {
         if ($signedMinor === 0) {
             return;
@@ -956,6 +1134,12 @@ final class PayrollPostingLineBuilder
         // zaúčtované revize nezačnou hlásit jiným cílovým otiskem.
         if ($costCenter !== null) {
             $allocation['cost_center'] = $costCenter;
+        }
+        // Totéž platí pro firemní dimenze (typ → hodnota): bez vazby mzdové
+        // dimenze na firemní číselník klíč v alokaci vůbec není.
+        if ($dimensions !== []) {
+            ksort($dimensions, SORT_NUMERIC);
+            $allocation['dimensions'] = $dimensions;
         }
         $allocations[] = $allocation;
     }
@@ -1130,7 +1314,8 @@ final class PayrollPostingLineBuilder
      *   side:'debit'|'credit',
      *   amount_minor:int,
      *   description:string,
-     *   cost_center?:string
+     *   cost_center?:string,
+     *   dimensions?:array<int,int>
      * }>
      */
     private function deltaLines(array $target, array $previous): array
@@ -1142,7 +1327,7 @@ final class PayrollPostingLineBuilder
             ...array_keys($before),
         ]));
         sort($keys, SORT_STRING);
-        /** @var array<string,array{account_code:string,side:'debit'|'credit',amount_minor:int,description:string,cost_center?:string}> $grouped */
+        /** @var array<string,array{account_code:string,side:'debit'|'credit',amount_minor:int,description:string,cost_center?:string,dimensions?:array<int,int>}> $grouped */
         $grouped = [];
         foreach ($keys as $key) {
             $new = $current[$key]['signed_minor'] ?? 0;
@@ -1155,9 +1340,14 @@ final class PayrollPostingLineBuilder
             $side = $delta > 0 ? 'debit' : 'credit';
             $costCenter = $source['cost_center']
                 ?? $this->deductionDimension($source['allocation_key']);
+            $dimensions = $source['dimensions'];
+            // Klíč seskupení = účet + strana + středisko + vektor firemních
+            // dimenzí. Bez dimenzí se klíč nemění, takže se řádky seskupí
+            // i seřadí přesně jako dřív.
             $group = $source['account_code']
                 . "\0" . $side
-                . "\0" . ($costCenter ?? '');
+                . "\0" . ($costCenter ?? '')
+                . ($dimensions === [] ? '' : "\0" . self::dimensionsKey($dimensions));
             if (!isset($grouped[$group])) {
                 $grouped[$group] = [
                     'account_code' => $source['account_code'],
@@ -1167,6 +1357,9 @@ final class PayrollPostingLineBuilder
                 ];
                 if ($costCenter !== null) {
                     $grouped[$group]['cost_center'] = $costCenter;
+                }
+                if ($dimensions !== []) {
+                    $grouped[$group]['dimensions'] = $dimensions;
                 }
             }
             $grouped[$group]['amount_minor'] = $this->add(
@@ -1180,13 +1373,366 @@ final class PayrollPostingLineBuilder
     }
 
     /**
+     * Rozdílové řádky téhož předpisu pro firmu s jednoduchou (párovou) formou zápisu.
+     *
+     * {@see deltaLines()} slévá řádky podle účtu a strany, takže z dvojic předkontací
+     * (521/331, 524/336, 331/336, 331/342 …) vznikne zápis M : N, který se rozdělit nedá.
+     * Tady se rozdíl počítá zvlášť pro každou vyrovnanou jednotku alokací (jedna dvojice
+     * {@see addPair()}, jedna srážka {@see addEmployeeCharge()} s jejími podíly, jedno
+     * pojistné s nákladovými podíly …), jednotka se rozdělí na dvojice sdíleným
+     * {@see JournalPairer} a dvojice se stejnými účty MD a Dal, střediskem a dimenzemi
+     * se sečtou. Výsledek je souhrnný za firmu a středisko, ne po zaměstnancích.
+     *
+     * Každá dvojice dostane vlastní `pair_group`, takže ji párovač při zaúčtování jen
+     * převezme. Součty po účtech, stranách, střediscích a dimenzích jsou stejné jako
+     * u {@see deltaLines()} (řádky se jen jinak seskupí), takže výkazy se nezmění.
+     *
+     * Výstup {@see build()}, cílový ani rozdílový otisk se nemění: složená firma
+     * dostává dál tytéž řádky a uložená dávka tentýž `delta_hash`.
+     *
+     * Opravná revize, jejíž rozdíl v jednotce dvojicí být nemůže (přeřazení střediska
+     * nebo dimenze na stejném účtu dá MD 521 / Dal 521), se v té jednotce zaúčtuje jako
+     * storno původních dvojic (strany prohozené) a nové dvojice podle cílového stavu.
+     * Součty po účtech, stranách, střediscích a dimenzích zůstávají stejné jako
+     * u {@see deltaLines()}, jen přeřazení není jedna nerozdělitelná dvojice.
+     *
+     * S `$employees` vznikají dvojice zvlášť pro každého zaměstnance (volba firmy
+     * zaúčtovat mzdy po zaměstnancích) a obě strany nesou text řádku s osobou.
+     *
+     * @param list<array<string,mixed>> $target cílové alokace revize
+     * @param list<array<string,mixed>> $previous alokace předchozí účinné revize
+     * @return list<array{account_code:string, side:'debit'|'credit', amount_minor:int, description:string, pair_group:string, cost_center?:string, dimensions?:array<int,int>, line_text?:string}>|null
+     *         null = některou jednotku nejde rozdělit na dvojice ani stornem a novou
+     *         dvojicí (neznámý tvar klíče, nevyrovnaná jednotka)
+     */
+    public function singleEntryLines(
+        array $target,
+        array $previous,
+        ?PayrollPostingEmployees $employees = null,
+    ): ?array {
+        $current = $this->allocationVector($target, 'cílové alokace');
+        $before = $this->allocationVector($previous, 'předchozí alokace');
+        $keys = array_values(array_unique([
+            ...array_keys($current),
+            ...array_keys($before),
+        ]));
+        sort($keys, SORT_STRING);
+
+        /** @var array<string,array{delta:list<array<string,mixed>>,reverse:list<array<string,mixed>>,forward:list<array<string,mixed>>}> $units */
+        $units = [];
+        /** @var array<string,int> $unitBalance */
+        $unitBalance = [];
+        foreach ($keys as $key) {
+            $source = $current[$key] ?? $before[$key];
+            $unit = self::pairUnit($source['allocation_key']);
+            if ($unit === null) {
+                return null;
+            }
+            $units[$unit] ??= ['delta' => [], 'reverse' => [], 'forward' => []];
+            $old = $before[$key]['signed_minor'] ?? 0;
+            $new = $current[$key]['signed_minor'] ?? 0;
+            $delta = $this->subtract($new, $old);
+            $unitBalance[$unit] = $this->add($unitBalance[$unit] ?? 0, $delta);
+            if ($delta !== 0) {
+                $units[$unit]['delta'][] = $this->pairLine($source, $delta, $employees);
+            }
+            if ($old !== 0) {
+                $units[$unit]['reverse'][] = $this->pairLine($before[$key], -$old, $employees);
+            }
+            if ($new !== 0) {
+                $units[$unit]['forward'][] = $this->pairLine($current[$key], $new, $employees);
+            }
+        }
+        foreach ($unitBalance as $balance) {
+            if ($balance !== 0) {
+                return null;
+            }
+        }
+
+        /** @var array<string,array{debit:array<string,mixed>,credit:array<string,mixed>,amount_minor:int,employee:?string}> $merged */
+        $merged = [];
+        foreach ($units as $unit) {
+            if ($unit['delta'] === []) {
+                continue;
+            }
+            $pairs = self::pairsOf($unit['delta']);
+            if ($pairs === null) {
+                $reverse = self::pairsOf($unit['reverse']);
+                $forward = self::pairsOf($unit['forward']);
+                if ($reverse === null || $forward === null) {
+                    return null;
+                }
+                $pairs = [...$reverse, ...$forward];
+            }
+            foreach ($pairs as [$debit, $credit]) {
+                $employee = $debit['employee'] ?? $credit['employee'] ?? null;
+                $mergeKey = ($employee === null ? "\x7f" : $employee['sort'])
+                    . "\x02" . self::pairMergeKey($debit) . "\x01" . self::pairMergeKey($credit);
+                $amount = JournalLineAmount::cents($debit['amount']);
+                if (!isset($merged[$mergeKey])) {
+                    $merged[$mergeKey] = [
+                        'debit' => $debit,
+                        'credit' => $credit,
+                        'amount_minor' => 0,
+                        'employee' => $employee['label'] ?? null,
+                    ];
+                }
+                $merged[$mergeKey]['amount_minor'] = $this->add($merged[$mergeKey]['amount_minor'], $amount);
+            }
+        }
+        ksort($merged, SORT_STRING);
+
+        $out = [];
+        $pairNo = 0;
+        foreach ($merged as $pair) {
+            $pairNo++;
+            foreach (['debit', 'credit'] as $side) {
+                $line = [
+                    'account_code' => (string) $pair[$side]['account_code'],
+                    'side' => $side,
+                    'amount_minor' => $pair['amount_minor'],
+                    'description' => 'Mzdový předpis',
+                    'pair_group' => 'payroll:' . $pairNo,
+                ];
+                if (isset($pair[$side]['cost_center'])) {
+                    $line['cost_center'] = (string) $pair[$side]['cost_center'];
+                }
+                if (!empty($pair[$side]['dimensions'])) {
+                    $line['dimensions'] = $pair[$side]['dimensions'];
+                }
+                if ($pair['employee'] !== null) {
+                    $line['line_text'] = $pair['employee'];
+                }
+                $out[] = $line;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Rozdílové řádky předpisu složeného zápisu po zaměstnancích (volba firmy).
+     *
+     * Stejné jako {@see deltaLines()}, jen klíč seskupení nese i zaměstnance, kterému
+     * alokace patří, a řádek jeho text. Částky, které osobě nepatří (firemní závazek
+     * zaměstnavatelského pojistného, zaokrouhlení), zůstávají souhrnným řádkem.
+     *
+     * @param list<array<string,mixed>> $target cílové alokace revize
+     * @param list<array<string,mixed>> $previous alokace předchozí účinné revize
+     * @return list<array{account_code:string, side:'debit'|'credit', amount_minor:int, description:string, cost_center?:string, dimensions?:array<int,int>, line_text?:string}>
+     */
+    public function employeeDeltaLines(
+        array $target,
+        array $previous,
+        PayrollPostingEmployees $employees,
+    ): array {
+        $current = $this->allocationVector($target, 'cílové alokace');
+        $before = $this->allocationVector($previous, 'předchozí alokace');
+        $keys = array_values(array_unique([
+            ...array_keys($current),
+            ...array_keys($before),
+        ]));
+        sort($keys, SORT_STRING);
+        $grouped = [];
+        foreach ($keys as $key) {
+            $delta = $this->subtract(
+                $current[$key]['signed_minor'] ?? 0,
+                $before[$key]['signed_minor'] ?? 0,
+            );
+            if ($delta === 0) {
+                continue;
+            }
+            $source = $current[$key] ?? $before[$key];
+            $line = $this->pairLine($source, $delta, $employees);
+            $employee = $line['employee'];
+            $group = ($employee === null ? "\x7f" : $employee['sort'])
+                . "\x02" . $line['account_code'] . "\0" . $line['side']
+                . "\0" . ($line['cost_center'] ?? '')
+                . (($line['dimensions'] ?? []) === [] ? '' : "\0" . self::dimensionsKey($line['dimensions']));
+            if (!isset($grouped[$group])) {
+                $grouped[$group] = [
+                    'account_code' => $line['account_code'],
+                    'side' => $line['side'],
+                    'amount_minor' => 0,
+                    'description' => 'Mzdový předpis',
+                ];
+                if (isset($line['cost_center'])) {
+                    $grouped[$group]['cost_center'] = $line['cost_center'];
+                }
+                if (isset($line['dimensions'])) {
+                    $grouped[$group]['dimensions'] = $line['dimensions'];
+                }
+                if ($employee !== null) {
+                    $grouped[$group]['line_text'] = $employee['label'];
+                }
+            }
+            $grouped[$group]['amount_minor'] = $this->add(
+                $grouped[$group]['amount_minor'],
+                $this->absolute($delta),
+            );
+        }
+        ksort($grouped, SORT_STRING);
+
+        return array_values($grouped);
+    }
+
+    /**
+     * Řádek vstupu párovače z jedné alokace se znaménkovou částkou.
+     *
+     * @param array{account_code:string,allocation_key:string,description:string,cost_center:?string,dimensions:array<int,int>} $source
+     * @return array{account_code:string,side:'debit'|'credit',amount:string,cost_center?:string,dimensions?:array<int,int>,employee:?array{sort:string,label:string}}
+     */
+    private function pairLine(array $source, int $signedMinor, ?PayrollPostingEmployees $employees): array
+    {
+        $line = [
+            'account_code' => $source['account_code'],
+            'side' => $signedMinor > 0 ? 'debit' : 'credit',
+            'amount' => self::minorToDecimal($this->absolute($signedMinor)),
+        ];
+        $costCenter = $source['cost_center']
+            ?? $this->deductionDimension($source['allocation_key']);
+        if ($costCenter !== null) {
+            $line['cost_center'] = $costCenter;
+        }
+        if ($source['dimensions'] !== []) {
+            $line['dimensions'] = $source['dimensions'];
+        }
+        $line['employee'] = $employees?->forAllocationKey($source['allocation_key']);
+        $line['allocation_key'] = $source['allocation_key'];
+        $line['allocation_description'] = $source['description'];
+
+        return $line;
+    }
+
+    /**
+     * Dvojice cílového stavu revize pro sestavu podrobného zaúčtování mezd.
+     *
+     * Každá vyrovnaná jednotka alokací (složka mzdy, srážka, pojistné …) se rozdělí
+     * na dvojice stejným párovačem jako zaúčtování ve formě single, ale nic se
+     * neslučuje: řádek sestavy tak nese jednotku (a z ní druh mzdy) i osobu. Součet
+     * dvojic po účtech dává tentýž zůstatek jako cílové alokace, tedy jako deník
+     * všech zaúčtovaných revizí běhu. Jednotku, kterou dvojicemi rozdělit nejde,
+     * vrátí po řádcích s jedinou vyplněnou stranou.
+     *
+     * @param list<array<string,mixed>> $target cílové alokace účinné revize
+     * @return list<array{
+     *   unit:string,
+     *   amount_minor:int,
+     *   debit:?array<string,mixed>,
+     *   credit:?array<string,mixed>
+     * }>
+     */
+    public function reportPairs(array $target, PayrollPostingEmployees $employees): array
+    {
+        $current = $this->allocationVector($target, 'cílové alokace');
+        /** @var array<string,list<array<string,mixed>>> $units */
+        $units = [];
+        foreach ($current as $source) {
+            if ($source['signed_minor'] === 0) {
+                continue;
+            }
+            $unit = self::pairUnit($source['allocation_key']) ?? $source['allocation_key'];
+            $units[$unit][] = $this->pairLine($source, $source['signed_minor'], $employees);
+        }
+        ksort($units, SORT_STRING);
+
+        $rows = [];
+        foreach ($units as $unit => $lines) {
+            $pairs = self::pairsOf($lines);
+            if ($pairs === null) {
+                foreach ($lines as $line) {
+                    $rows[] = [
+                        'unit' => $unit,
+                        'amount_minor' => JournalLineAmount::cents($line['amount']),
+                        'debit' => $line['side'] === 'debit' ? $line : null,
+                        'credit' => $line['side'] === 'credit' ? $line : null,
+                    ];
+                }
+                continue;
+            }
+            foreach ($pairs as [$debit, $credit]) {
+                $rows[] = [
+                    'unit' => $unit,
+                    'amount_minor' => JournalLineAmount::cents($debit['amount']),
+                    'debit' => $debit,
+                    'credit' => $credit,
+                ];
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Dvojice vyrovnané jednotky, nebo null, když jednotka dvojicemi být nemůže
+     * (M : N, stejný účet na obou stranách).
+     *
+     * @param list<array<string,mixed>> $lines
+     * @return list<array{0:array<string,mixed>,1:array<string,mixed>}>|null
+     */
+    private static function pairsOf(array $lines): ?array
+    {
+        if ($lines === []) {
+            return [];
+        }
+        $paired = JournalPairer::pair($lines);
+        if ($paired['status'] !== JournalPairer::STATUS_PAIRED) {
+            return null;
+        }
+        $pairs = [];
+        for ($i = 0; $i < count($paired['lines']); $i += 2) {
+            $pairs[] = [$paired['lines'][$i], $paired['lines'][$i + 1]];
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * Vyrovnaná jednotka alokací, ze které vznikají dvojice: klíč alokace bez přípony
+     * strany, podílu nebo nákladové části. Neznámý tvar = null (párová forma se pak
+     * pro předpis nepoužije, zápis zůstane složený).
+     */
+    private static function pairUnit(string $allocationKey): ?string
+    {
+        $patterns = [
+            '/^(.+?):settlement:.+$/D',
+            '/^(employer-insurance:[a-z]+):employment:\d+(?::part:\d+)?:debit$/D',
+            '/^(.+):part:\d+:debit$/D',
+            '/^(.+):(?:debit|credit|liability|tax)$/D',
+        ];
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern, $allocationKey, $match) === 1) {
+                return $match[1];
+            }
+        }
+
+        return null;
+    }
+
+    /** @param array<string,mixed> $line */
+    private static function pairMergeKey(array $line): string
+    {
+        $dimensions = $line['dimensions'] ?? [];
+
+        return $line['account_code']
+            . "\0" . ($line['cost_center'] ?? '')
+            . ($dimensions === [] ? '' : "\0" . self::dimensionsKey($dimensions));
+    }
+
+    private static function minorToDecimal(int $minor): string
+    {
+        return intdiv($minor, 100) . '.' . str_pad((string) ($minor % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    /**
      * @param array<array-key,mixed> $allocations
      * @return array<string,array{
      *   account_code:string,
      *   signed_minor:int,
      *   description:string,
      *   allocation_key:string,
-     *   cost_center:?string
+     *   cost_center:?string,
+     *   dimensions:array<int,int>
      * }>
      */
     private function allocationVector(array $allocations, string $context): array
@@ -1225,6 +1771,10 @@ final class PayrollPostingLineBuilder
                     "{$context} nemají platný formát.",
                 );
             }
+            $dimensions = $this->allocationDimensions(
+                $allocation['dimensions'] ?? null,
+                $context,
+            );
             $seenKeys[$key] = true;
             // Do vektoru patří i STŘEDISKO. Opravná revize, která zaměstnance
             // jen přeřadí na jiné středisko, mění `cost_center`, ne částku ani
@@ -1234,17 +1784,57 @@ final class PayrollPostingLineBuilder
             //
             // `target_hash` se tím NEMĚNÍ: počítá se ze samotných alokací, ne
             // z tohohle vektoru, takže zaúčtované revize dál hlásí týž otisk.
-            $vectorKey = $key . "\0" . $account . "\0" . ($costCenter ?? '');
+            //
+            // Firemní dimenze ze stejného důvodu: přeřazení na jinou hodnotu
+            // odúčtuje starou a zaúčtuje novou dvojici.
+            $vectorKey = $key . "\0" . $account . "\0" . ($costCenter ?? '')
+                . ($dimensions === [] ? '' : "\0" . self::dimensionsKey($dimensions));
             $result[$vectorKey] = [
                 'account_code' => $this->account($account, $key),
                 'signed_minor' => $signed,
                 'description' => $description,
                 'allocation_key' => $key,
                 'cost_center' => $costCenter,
+                'dimensions' => $dimensions,
             ];
         }
 
         return $result;
+    }
+
+    /**
+     * @return array<int,int> typ firemní dimenze → hodnota
+     */
+    private function allocationDimensions(mixed $value, string $context): array
+    {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value) || $value === []) {
+            throw new \InvalidArgumentException("{$context} nemají platný formát.");
+        }
+        $result = [];
+        foreach ($value as $typeId => $valueId) {
+            if (!is_int($typeId) || $typeId <= 0 || !is_int($valueId) || $valueId <= 0) {
+                throw new \InvalidArgumentException("{$context} nemají platný formát.");
+            }
+            $result[$typeId] = $valueId;
+        }
+        ksort($result, SORT_NUMERIC);
+
+        return $result;
+    }
+
+    /** @param array<int,int> $dimensions */
+    private static function dimensionsKey(array $dimensions): string
+    {
+        ksort($dimensions, SORT_NUMERIC);
+        $pairs = [];
+        foreach ($dimensions as $typeId => $valueId) {
+            $pairs[] = $typeId . ':' . $valueId;
+        }
+
+        return implode(',', $pairs);
     }
 
     private function deductionDimension(string $allocationKey): ?string
@@ -1651,8 +2241,12 @@ final class PayrollPostingLineBuilder
      *   signed_minor:int,
      *   description:string
      * }> $allocations
+     * Má-li vztah procentní rozpad na střediska (dimenze), podíl vztahu se
+     * dál rozdělí mezi jeho části stejnou metodou největšího zbytku jako hrubá
+     * mzda — součet zůstává na haléř a závazek se nedělí.
+     *
      * @param array<int,int>|null $shares employment_id → částka
-     * @param array<int,?string> $costCenters employment_id → středisko
+     * @param array<int,list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>> $partsByEmployment
      */
     private function addEmployerInsurance(
         array &$allocations,
@@ -1662,7 +2256,7 @@ final class PayrollPostingLineBuilder
         int $amount,
         string $description,
         ?array $shares,
-        array $costCenters,
+        array $partsByEmployment,
     ): void {
         if ($amount === 0) {
             return;
@@ -1678,14 +2272,15 @@ final class PayrollPostingLineBuilder
             );
             return;
         }
-        foreach ($shares as $employmentId => $share) {
+        foreach ($this->employerInsuranceDebits($baseKey, $shares, $partsByEmployment) as $debit) {
             $this->addAllocation(
                 $allocations,
-                "{$baseKey}:employment:{$employmentId}:debit",
+                $debit['allocation_key'],
                 $debitAccount,
-                $share,
+                $debit['signed_minor'],
                 $description,
-                $costCenters[$employmentId] ?? null,
+                $debit['cost_center'],
+                $debit['dimensions'],
             );
         }
         $this->addAllocation(
@@ -1695,6 +2290,148 @@ final class PayrollPostingLineBuilder
             -$amount,
             $description,
         );
+    }
+
+    /**
+     * Nákladový rozpad zaměstnavatelského pojistného na pracovní vztahy a jejich
+     * části. Je to tentýž rozpad, který {@see build()} zaúčtuje na 524, když aspoň jeden vztah
+     * nese středisko nebo firemní dimenzi.
+     *
+     * Bez dimenzí se pojistné účtuje jednou firemní částkou a v alokacích po
+     * zaměstnancích chybí. Report nákladů na zaměstnance ho proto rozkládá
+     * tímhle, aby rozdělení po osobách nevzniklo podruhé jinou cestou.
+     *
+     * @param array<string,mixed> $snapshot      vstupní snapshot revize
+     * @param array<string,mixed> $statutorySets zákonné výsledky revize
+     * @return array{
+     *   social:?list<array{allocation_key:string,employment_id:int,cost_center:?string,dimensions:array<int,int>,signed_minor:int}>,
+     *   health:?list<array{allocation_key:string,employment_id:int,cost_center:?string,dimensions:array<int,int>,signed_minor:int}>
+     * } null = rozpad nelze doložit (revize bez výsledků vztahů)
+     */
+    public function employerInsuranceCostShares(array $snapshot, array $statutorySets): array
+    {
+        $snapshotPeople = $this->snapshotPeople($snapshot);
+        $partsByEmployment = $this->partsByEmployment($snapshotPeople);
+        $sets = $this->sets($statutorySets, array_keys($snapshotPeople));
+        $social = $this->socialEmployerShares(
+            $sets,
+            $this->nonNegativeInt($sets['social_insurance']['root'], 'employer_contribution_minor_units'),
+        );
+        $health = $this->healthEmployerShares(
+            $sets,
+            $this->nonNegativeInt($sets['health_insurance']['root'], 'employer_contribution_minor_units'),
+        );
+
+        return [
+            'social' => $social === null
+                ? null
+                : $this->employerInsuranceDebits('employer-insurance:social', $social, $partsByEmployment),
+            'health' => $health === null
+                ? null
+                : $this->employerInsuranceDebits('employer-insurance:health', $health, $partsByEmployment),
+        ];
+    }
+
+    /**
+     * Nákladový rozpad firemní částky, kterou si vztahy dělí už rozdělenou
+     * (employment_id → částka), na části vztahů podle jejich dimenzí ze
+     * zmrazeného snapshotu revize.
+     *
+     * Je to tentýž rozpad, kterým se dělí 524 ({@see employerInsuranceDebits()}):
+     * vztah bez dimenzí má jednu část bez střediska, vztah s procentním rozpadem
+     * se dělí metodou největšího zbytku a součet sedí na haléř. Vztah, který
+     * snapshot nezná, dostane jednu část bez dimenzí.
+     *
+     * @param array<string,mixed> $snapshot vstupní snapshot revize
+     * @param array<int,int> $shares employment_id → částka
+     * @return list<array{allocation_key:string,employment_id:int,cost_center:?string,dimensions:array<int,int>,signed_minor:int}>
+     */
+    public function employmentCostShares(array $snapshot, string $baseKey, array $shares): array
+    {
+        return $this->employerInsuranceDebits(
+            $baseKey,
+            $shares,
+            $this->partsByEmployment($this->snapshotPeople($snapshot)),
+        );
+    }
+
+    /**
+     * @param array<int,array{employments:array<int,array<string,mixed>>,payout_rules:mixed}> $snapshotPeople
+     * @return array<int,list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>>
+     */
+    private function partsByEmployment(array $snapshotPeople): array
+    {
+        $partsByEmployment = [];
+        foreach ($snapshotPeople as $person) {
+            foreach ($person['employments'] as $employmentId => $employmentSnapshot) {
+                $partsByEmployment[$employmentId] = $this->employmentParts($employmentSnapshot);
+            }
+        }
+
+        return $partsByEmployment;
+    }
+
+    /**
+     * @param array<string,array{root:array<string,mixed>,people:array<int,array<string,mixed>>,relationships:array<int,array<int,array<string,mixed>>>}> $sets
+     * @return array<int,int>|null employment_id → částka
+     */
+    private function socialEmployerShares(array $sets, int $total): ?array
+    {
+        return PayrollEmployerInsuranceCostAllocation::social(
+            $sets['social_insurance']['root'],
+            $this->flattenRelationships($sets['social_insurance']['relationships']),
+            $total,
+        );
+    }
+
+    /**
+     * @param array<string,array{root:array<string,mixed>,people:array<int,array<string,mixed>>,relationships:array<int,array<int,array<string,mixed>>>}> $sets
+     * @return array<int,int>|null employment_id → částka
+     */
+    private function healthEmployerShares(array $sets, int $total): ?array
+    {
+        return PayrollEmployerInsuranceCostAllocation::health(
+            $this->healthEmployerPersonTotals($sets['health_insurance']),
+            $this->healthEmployerWeights($sets['health_insurance']),
+            $total,
+        );
+    }
+
+    /**
+     * Nákladové alokace podílů vztahů; vztah s procentním rozpadem se dál dělí
+     * mezi své části (F3).
+     *
+     * @param array<int,int> $shares employment_id → částka
+     * @param array<int,list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>> $partsByEmployment
+     * @return list<array{allocation_key:string,employment_id:int,cost_center:?string,dimensions:array<int,int>,signed_minor:int}>
+     */
+    private function employerInsuranceDebits(string $baseKey, array $shares, array $partsByEmployment): array
+    {
+        $debits = [];
+        foreach ($shares as $employmentId => $share) {
+            $parts = $partsByEmployment[$employmentId] ?? [self::plainPart()];
+            if (count($parts) === 1) {
+                $debits[] = [
+                    'allocation_key' => "{$baseKey}:employment:{$employmentId}:debit",
+                    'employment_id' => $employmentId,
+                    'cost_center' => $parts[0]['cost_center'],
+                    'dimensions' => $parts[0]['dimensions'],
+                    'signed_minor' => $share,
+                ];
+                continue;
+            }
+            foreach ($this->splitByParts($share, $parts) as $index => $partShare) {
+                $debits[] = [
+                    'allocation_key' => "{$baseKey}:employment:{$employmentId}:part:{$index}:debit",
+                    'employment_id' => $employmentId,
+                    'cost_center' => $parts[$index]['cost_center'],
+                    'dimensions' => $parts[$index]['dimensions'],
+                    'signed_minor' => $partShare,
+                ];
+            }
+        }
+
+        return $debits;
     }
 
     /**
@@ -1728,14 +2465,14 @@ final class PayrollPostingLineBuilder
      * @param array<string,mixed> $result
      * @param array<string,string> $accounts
      * @param array<string,mixed> $configuredAccounts surová sada ze snapshotu
-     * @param array<int,?string> $costCenters employment_id → středisko
+     * @param array<int,list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>> $partsByEmployment
      */
     private function addRiskySavings(
         array &$allocations,
         array $result,
         array $accounts,
         array $configuredAccounts,
-        array $costCenters,
+        array $partsByEmployment,
     ): void {
         $statutory = $this->object($result['statutory'] ?? null, 'result.statutory');
         $rows = $statutory['risky_savings'] ?? null;
@@ -1744,7 +2481,7 @@ final class PayrollPostingLineBuilder
         }
         foreach ($this->rows($rows, 'result.statutory.risky_savings') as $row) {
             $employmentId = $this->positiveInt($row, 'employment_id');
-            if (!array_key_exists($employmentId, $costCenters)) {
+            if (!array_key_exists($employmentId, $partsByEmployment)) {
                 throw new \DomainException(
                     "Povinné spoření employment:{$employmentId} nepatří do revize.",
                 );
@@ -1757,14 +2494,15 @@ final class PayrollPostingLineBuilder
                 continue;
             }
             $contribution = $this->nonNegativeInt($row, 'contribution_minor');
-            $this->addPair(
+            $riskyDebit = $accounts['risky_savings_debit'];
+            $this->addCostPair(
                 $allocations,
                 "risky-savings:employment:{$employmentId}",
-                $accounts['risky_savings_debit'],
+                static fn (array $part): string => $riskyDebit,
                 $this->riskySavingsAccount($accounts, $configuredAccounts),
                 $contribution,
                 'Povinný příspěvek na spoření u rizikové práce',
-                $costCenters[$employmentId] ?? null,
+                $partsByEmployment[$employmentId],
             );
         }
     }
@@ -1822,30 +2560,231 @@ final class PayrollPostingLineBuilder
      * nepatří: sloupec je jeden a nacpat do něj podle nálady jednou zakázku
      * a jindy středisko by z něj udělal nečitelnou směs.
      *
-     * @param array<string,mixed> $employmentSnapshot zmrazený pracovní vztah
+     * @param array<string,mixed> $dimension zmrazená dimenze vztahu
      */
-    private function dimensionCostCenter(array $employmentSnapshot): ?string
+    private function dimensionCostCenter(array $dimension, int $index): ?string
     {
-        $dimensions = $employmentSnapshot['dimensions'] ?? null;
-        if (!is_array($dimensions) || !array_is_list($dimensions)) {
+        if (($dimension['type'] ?? null) !== 'cost_center') {
             return null;
         }
-        foreach ($dimensions as $index => $dimension) {
-            $dimension = $this->object($dimension, "employment.dimensions.{$index}");
-            if (($dimension['type'] ?? null) !== 'cost_center') {
-                continue;
-            }
-            $code = $dimension['code'] ?? null;
-            if (!is_string($code) || $code === '' || strlen($code) > 50) {
-                throw new \DomainException(
-                    "Kód střediska employment.dimensions.{$index} není platný.",
-                );
-            }
-
-            return $code;
+        $code = $dimension['code'] ?? null;
+        if (!is_string($code) || $code === '' || strlen($code) > 50) {
+            throw new \DomainException(
+                "Kód střediska employment.dimensions.{$index} není platný.",
+            );
         }
 
-        return null;
+        return $code;
+    }
+
+    /**
+     * Části pracovního vztahu, na které se rozpadá jeho náklad.
+     *
+     * Každá část nese středisko pro textový `cost_center`, firemní dimenze
+     * (typ → hodnota) pro `journal_entry_line_dimensions`, výchozí nákladový
+     * účet dimenze a celočíselnou váhu.
+     *
+     * Vztah bez procentního rozpadu má JEDNU část s tím, co dosud četly
+     * {@see PayrollDimensionCostAccountResolver} a {@see dimensionCostCenter()}:
+     * první středisko a účet podle priority typů. Zaúčtuje se tedy beze změny.
+     *
+     * Rozpad víc hodnot jednoho typu (`share_bp`, součet 10 000) se kombinuje
+     * s ostatními typy kartézským součinem — 70/30 na střediska a 50/50 na
+     * zakázky dá čtyři části s váhami 35/15/35/15. Podíly, které nedají 100 %,
+     * zaúčtování zastaví: rozpad by jinak část nákladu tiše ztratil.
+     *
+     * @param array<string,mixed> $employmentSnapshot zmrazený pracovní vztah
+     * @return list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}>
+     */
+    private function employmentParts(array $employmentSnapshot): array
+    {
+        $employmentAccount = $this->dimensionAccounts->resolve($employmentSnapshot);
+        $dimensions = $employmentSnapshot['dimensions'] ?? null;
+        if (!is_array($dimensions) || !array_is_list($dimensions)) {
+            return [self::plainPart()];
+        }
+
+        /** @var array<string,list<array{dimension:array<string,mixed>,index:int,share:int}>> $byType */
+        $byType = [];
+        foreach ($dimensions as $index => $dimension) {
+            $dimension = $this->object($dimension, "employment.dimensions.{$index}");
+            $this->dimensionCostCenter($dimension, $index);
+            $share = $dimension['share_bp'] ?? 10_000;
+            if (!is_int($share) || $share <= 0 || $share > 10_000) {
+                throw new \DomainException(
+                    "Podíl employment.dimensions.{$index}.share_bp není platný.",
+                );
+            }
+            $this->companyDimension($dimension, $index);
+            $type = $dimension['type'] ?? null;
+            $byType[is_string($type) ? $type : ''][] = [
+                'dimension' => $dimension,
+                'index' => $index,
+                'share' => $share,
+            ];
+        }
+
+        /** @var list<array{entries:list<array{dimension:array<string,mixed>,index:int,share:int}>,weight:int}> $combinations */
+        $combinations = [['entries' => [], 'weight' => 1]];
+        foreach ($byType as $type => $entries) {
+            if (count($entries) === 1 && $entries[0]['share'] === 10_000) {
+                foreach ($combinations as $i => $combination) {
+                    $combinations[$i]['entries'][] = $entries[0];
+                }
+                continue;
+            }
+            $total = 0;
+            foreach ($entries as $entry) {
+                $total = $this->add($total, $entry['share']);
+            }
+            if ($total !== 10_000) {
+                throw new \DomainException(
+                    "Podíly mzdových dimenzí typu {$type} nedávají dohromady 100 %.",
+                );
+            }
+            $next = [];
+            foreach ($combinations as $combination) {
+                foreach ($entries as $entry) {
+                    $next[] = [
+                        'entries' => [...$combination['entries'], $entry],
+                        'weight' => $this->multiply($combination['weight'], $entry['share']),
+                    ];
+                }
+            }
+            $combinations = $next;
+        }
+
+        $divisor = 0;
+        foreach ($combinations as $combination) {
+            $divisor = self::gcd($divisor, $combination['weight']);
+        }
+
+        $parts = [];
+        foreach ($combinations as $combination) {
+            $costCenter = null;
+            $companyDimensions = [];
+            foreach ($combination['entries'] as $entry) {
+                $costCenter ??= $this->dimensionCostCenter($entry['dimension'], $entry['index']);
+            }
+            // Dvě mzdové dimenze navázané na týž firemní typ: vyhrává ta podle
+            // priority účtu (středisko, zakázka, činnost), stejně jako u účtu.
+            foreach (self::DIMENSION_PRIORITY as $priorityType) {
+                foreach ($combination['entries'] as $entry) {
+                    if (($entry['dimension']['type'] ?? null) !== $priorityType) {
+                        continue;
+                    }
+                    $link = $this->companyDimension($entry['dimension'], $entry['index']);
+                    if ($link !== null) {
+                        $companyDimensions[$link[0]] ??= $link[1];
+                    }
+                }
+            }
+            ksort($companyDimensions, SORT_NUMERIC);
+            $parts[] = [
+                'cost_center' => $costCenter,
+                'dimensions' => $companyDimensions,
+                'account' => count($combinations) === 1
+                    ? $employmentAccount
+                    : $this->dimensionAccounts->resolve([
+                        'dimensions' => array_map(
+                            static fn (array $entry): array => $entry['dimension'],
+                            $combination['entries'],
+                        ),
+                    ]),
+                'weight' => intdiv($combination['weight'], max(1, $divisor)),
+            ];
+        }
+
+        return $parts;
+    }
+
+    /**
+     * Vazba zmrazené mzdové dimenze na firemní dimenzi, nebo `null`.
+     *
+     * @param array<string,mixed> $dimension
+     * @return array{int,int}|null [typ, hodnota]
+     */
+    private function companyDimension(array $dimension, int $index): ?array
+    {
+        $typeId = $dimension['dimension_type_id'] ?? null;
+        $valueId = $dimension['dimension_value_id'] ?? null;
+        if ($typeId === null && $valueId === null) {
+            return null;
+        }
+        if (!is_int($typeId) || $typeId <= 0 || !is_int($valueId) || $valueId <= 0) {
+            throw new \DomainException(
+                "Firemní dimenze employment.dimensions.{$index} není platná.",
+            );
+        }
+
+        return [$typeId, $valueId];
+    }
+
+    /** @return array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int} */
+    private static function plainPart(): array
+    {
+        return ['cost_center' => null, 'dimensions' => [], 'account' => null, 'weight' => 1];
+    }
+
+    /**
+     * @param list<array{cost_center:?string,dimensions:array<int,int>,account:?string,weight:int}> $parts
+     */
+    private function isPlainParts(array $parts): bool
+    {
+        return count($parts) === 1
+            && $parts[0]['cost_center'] === null
+            && $parts[0]['dimensions'] === [];
+    }
+
+    /**
+     * Rozdělí částku mezi části vztahu metodou největšího zbytku.
+     *
+     * Součet je vždy přesně `$amount`; haléř navíc dostane část s největším
+     * zbytkem, při shodě ta dřívější. Záporná částka (oprava) se dělí stejně
+     * jako kladná, jen se znaménkem.
+     *
+     * @param list<array{weight:int}> $parts
+     * @return array<int,int> index části → částka
+     */
+    private function splitByParts(int $amount, array $parts): array
+    {
+        $negative = $amount < 0;
+        $absolute = $this->absolute($amount);
+        $totalWeight = 0;
+        foreach ($parts as $part) {
+            if ($part['weight'] <= 0) {
+                throw new \DomainException('Část pracovního vztahu nemá kladnou váhu.');
+            }
+            $totalWeight = $this->add($totalWeight, $part['weight']);
+        }
+        $shares = [];
+        $remainders = [];
+        $allocated = 0;
+        foreach ($parts as $index => $part) {
+            $product = $this->multiply($absolute, $part['weight']);
+            $shares[$index] = intdiv($product, $totalWeight);
+            $remainders[$index] = $product % $totalWeight;
+            $allocated = $this->add($allocated, $shares[$index]);
+        }
+        $order = array_keys($parts);
+        usort($order, static fn (int $left, int $right): int =>
+            ($remainders[$right] <=> $remainders[$left]) ?: ($left <=> $right));
+        for ($i = 0, $rest = $absolute - $allocated; $i < $rest; $i++) {
+            $shares[$order[$i]]++;
+        }
+
+        return $negative
+            ? array_map(static fn (int $share): int => -$share, $shares)
+            : $shares;
+    }
+
+    private static function gcd(int $left, int $right): int
+    {
+        while ($right !== 0) {
+            [$left, $right] = [$right, $left % $right];
+        }
+
+        return abs($left);
     }
 
     /**

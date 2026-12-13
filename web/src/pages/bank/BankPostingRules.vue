@@ -10,10 +10,12 @@ import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
-import { bankPostingApi, bankPostingErrorMessage, type BankPostingRule } from '@/api/bankPosting'
+import { bankPostingApi, bankPostingErrorMessage, type BankPostingRule, type SupplierBankAccount } from '@/api/bankPosting'
+import DimensionChips from '@/components/dimensions/DimensionChips.vue'
 import RuleFormModal from '@/components/bank/RuleFormModal.vue'
 import RuleTemplatesModal from '@/components/bank/RuleTemplatesModal.vue'
 import RuleHistoryModal from '@/components/bank/RuleHistoryModal.vue'
+import { promoteConfirmMessage } from '@/components/bank/rulePromotion'
 import { ICONS, btnFilled, btnOutline, btnOutlineSm } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
@@ -56,6 +58,14 @@ function accountName(code: string): string {
   return accountByCode.value[code]?.name ?? code
 }
 
+// Vlastní účty se načítají jen pro stránku, na které je pravidlo omezené na účet.
+const ownAccounts = ref<SupplierBankAccount[]>([])
+function ownAccountLabel(id: number | null | undefined): string {
+  const a = ownAccounts.value.find(acc => acc.id === id)
+  if (!a) return t('bank.posting.rule_own_account')
+  return a.label || [a.account_number, a.bank_code].filter(Boolean).join('/')
+}
+
 async function load() {
   const supplierId = supplierStore.currentSupplierId
   const current = ++loadSequence
@@ -72,6 +82,11 @@ async function load() {
     rules.value = r.items
     total.value = r.total
     accounts.value = accs
+    const own = r.items.some(rule => rule.bank_account_id)
+      ? await bankPostingApi.listAccounts().catch(() => [])
+      : []
+    if (current !== loadSequence) return
+    ownAccounts.value = own
   } catch (e) {
     if (current === loadSequence) { rules.value = []; total.value = 0; toast.error(bankPostingErrorMessage(e, t)) }
   } finally {
@@ -128,7 +143,7 @@ async function remove(r: BankPostingRule) {
 }
 
 async function promote(r: BankPostingRule) {
-  if (busyId.value || !confirm(t('automation.rules.promote_confirm', { name: r.name }))) return
+  if (busyId.value || !confirm(promoteConfirmMessage(r, t))) return
   busyId.value = r.id
   try {
     await bankPostingApi.promoteRule(r.id)
@@ -161,6 +176,10 @@ async function backfill(r: BankPostingRule) {
   finally { busyId.value = null }
 }
 
+function canPromote(r: BankPostingRule): boolean {
+  return r.is_active && r.mode === 'suggest' && auth.canWrite('bank.rules')
+}
+
 function amountRange(r: BankPostingRule): string {
   if (r.amount_min == null && r.amount_max == null) return ''
   if (r.amount_min == null) return `≤ ${formatMoney(r.amount_max!, r.applies_currency)}`
@@ -168,6 +187,10 @@ function amountRange(r: BankPostingRule): string {
   const lo = formatMoney(r.amount_min, r.applies_currency)
   const hi = formatMoney(r.amount_max, r.applies_currency)
   return `${lo} – ${hi}`
+}
+
+function cardLabel(r: BankPostingRule): string {
+  return r.card_payment === 1 ? t('bank.posting.rule_card_payment_only') : t('bank.posting.rule_card_payment_none')
 }
 
 watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSupplier]) => {
@@ -215,7 +238,7 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
     <div v-else class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
       <!-- Desktop -->
       <div class="hidden md:block overflow-x-auto">
-        <table class="w-full text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th v-if="tbl.isVisible('state')" class="px-3 py-2 text-left font-medium w-24">{{ t('bank.posting.col_state') }}</th>
@@ -255,7 +278,13 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
                   <span v-if="r.variable_symbol" class="font-mono">VS {{ r.variable_symbol }}</span>
                   <span v-if="r.message_contains" class="italic">„{{ r.message_contains }}"</span>
                   <span v-if="amountRange(r)" class="font-mono">{{ amountRange(r) }}</span>
+                  <span v-if="r.bank_account_id" data-test="rule-own-account-label">{{ t('bank.posting.rule_own_account') }}: {{ ownAccountLabel(r.bank_account_id) }}</span>
+                  <span v-if="r.card_payment != null" data-test="rule-card-label">{{ cardLabel(r) }}</span>
+                  <span v-if="r.skip_document_matching" data-test="rule-skip-matching-label"
+                    class="inline-flex rounded bg-warning-50 px-1.5 py-0.5 text-xs font-medium text-warning-700"
+                    :title="t('bank.posting.rule_skip_matching_hint')">{{ t('bank.posting.rule_skip_matching_badge') }}</span>
                 </div>
+                <DimensionChips v-if="r.dimensions && Object.keys(r.dimensions).length" class="mt-1" :dimensions="r.dimensions" />
               </td>
               <td v-if="tbl.isVisible('accounts')" class="px-3 py-2 font-mono text-xs whitespace-nowrap"
                 :title="`${accountName(r.debit_account_code)} / ${accountName(r.credit_account_code)}`">
@@ -271,17 +300,14 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
               <td v-if="tbl.isVisible('stats')" class="px-3 py-2 text-xs text-neutral-500">
                 <span>{{ t('bank.posting.hits', { count: r.hit_count }) }}</span>
                 <span v-if="r.last_hit_at" class="ml-1">· {{ formatDate(r.last_hit_at) }}</span>
+                <span v-if="r.is_active && r.hit_count === 0" class="mt-1 inline-flex rounded bg-warning-50 px-2 py-0.5 font-medium text-warning-700" data-test="rule-never-hit">{{ t('bank.posting.rule_never_hit') }}</span>
+                <span v-if="r.origin" class="mt-1 block" data-test="rule-origin">{{ t('bank.posting.rule_origin', { origin: t(`bank.posting.rule_origin_${r.origin}`) }) }}</span>
                 <span v-if="r.auto_amount_cap != null" class="block mt-0.5">
                   {{ t('bank.posting.rule_auto_cap') }}: {{ formatMoney(r.auto_amount_cap, r.applies_currency) }}
                 </span>
                 <span v-if="r.mode === 'suggest' && r.approved_streak > 0" class="mt-1 inline-flex rounded bg-primary-50 px-2 py-0.5 font-medium text-primary-700">
                   {{ t('automation.rules.streak', { n: Math.min(r.approved_streak, 5) }) }}
                 </span>
-                <button v-if="r.promotion_candidate && auth.canWrite('bank.rules')" type="button" @click="promote(r)"
-                  :disabled="busyId === r.id" :class="`${btnOutlineSm('success')} mt-1`">
-                  <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.badgeCheck" /></svg>
-                  {{ t('automation.rules.promote') }}
-                </button>
                 <span v-if="r.rejected_streak >= 2" class="ml-1 text-warning-600" :title="t('bank.posting.rejects', { count: r.rejected_streak })">
                   ⚠ {{ r.rejected_streak }}
                 </span>
@@ -295,6 +321,13 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
                 <button type="button" @click="historyRule = r" :class="btnOutlineSm('neutral')">
                   <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" /></svg>
                   {{ t('automation.rules.history') }}
+                </button>
+                <button v-if="canPromote(r)" type="button" @click="promote(r)" :disabled="busyId === r.id"
+                  :class="btnOutlineSm(r.promotion_candidate ? 'success' : 'neutral')"
+                  :title="r.promotion_candidate ? undefined : t('automation.rules.promote_forced_title')"
+                  :data-test="r.promotion_candidate ? 'rule-promote' : 'rule-promote-forced'">
+                  <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.badgeCheck" /></svg>
+                  {{ t('automation.rules.promote') }}
                 </button>
                 <button v-if="r.mode === 'auto' && auth.canWrite('bank.rules')" type="button" @click="demote(r)" :disabled="busyId === r.id" :class="btnOutlineSm('warning')">
                   <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
@@ -336,7 +369,14 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
             <span v-if="r.counterparty_account" class="font-mono">{{ r.counterparty_account }}</span>
             <span v-if="r.variable_symbol" class="font-mono">VS {{ r.variable_symbol }}</span>
             <span v-if="r.message_contains" class="italic">„{{ r.message_contains }}"</span>
+            <span v-if="r.bank_account_id">{{ t('bank.posting.rule_own_account') }}: {{ ownAccountLabel(r.bank_account_id) }}</span>
+            <span v-if="r.card_payment != null">{{ cardLabel(r) }}</span>
+            <span v-if="r.skip_document_matching"
+              class="inline-flex rounded bg-warning-50 px-1.5 py-0.5 font-medium text-warning-700">{{ t('bank.posting.rule_skip_matching_badge') }}</span>
+            <span v-if="r.is_active && r.hit_count === 0" class="inline-flex rounded bg-warning-50 px-1.5 py-0.5 font-medium text-warning-700">{{ t('bank.posting.rule_never_hit') }}</span>
+            <span v-if="r.origin">{{ t('bank.posting.rule_origin', { origin: t(`bank.posting.rule_origin_${r.origin}`) }) }}</span>
           </div>
+          <DimensionChips v-if="r.dimensions && Object.keys(r.dimensions).length" :dimensions="r.dimensions" />
           <div class="flex items-center justify-between text-xs">
             <span class="font-mono text-neutral-500">
               {{ r.debit_account_code }} / {{ r.credit_account_code }}
@@ -346,8 +386,8 @@ watch([() => supplierStore.currentSupplierId, page], ([supplierId], [previousSup
             </span>
             <div class="flex flex-wrap justify-end gap-1">
               <button type="button" @click="historyRule = r" :class="btnOutlineSm('neutral')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" /></svg>{{ t('automation.rules.history') }}</button>
-              <button v-if="r.promotion_candidate && auth.canWrite('bank.rules')" type="button" @click="promote(r)" :class="btnOutlineSm('success')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.badgeCheck" /></svg>{{ t('automation.rules.promote') }}</button>
-              <button v-else-if="r.mode === 'auto' && auth.canWrite('bank.rules')" type="button" @click="demote(r)" :class="btnOutlineSm('warning')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>{{ t('automation.rules.demote') }}</button>
+              <button v-if="canPromote(r)" type="button" @click="promote(r)" :disabled="busyId === r.id" :class="btnOutlineSm(r.promotion_candidate ? 'success' : 'neutral')" :title="r.promotion_candidate ? undefined : t('automation.rules.promote_forced_title')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.badgeCheck" /></svg>{{ t('automation.rules.promote') }}</button>
+              <button v-else-if="r.mode === 'auto' && auth.canWrite('bank.rules')" type="button" @click="demote(r)" :disabled="busyId === r.id" :class="btnOutlineSm('warning')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>{{ t('automation.rules.demote') }}</button>
               <button v-if="r.is_active && auth.canWrite('bank.rules')" type="button" @click="backfill(r)" :disabled="busyId === r.id" :class="btnOutlineSm('primary')"><svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>{{ t('automation.rules.backfill') }}</button>
               <button v-if="auth.canWrite('bank.rules')" @click="toggleActive(r)" :disabled="busyId === r.id"
                 class="cursor-pointer text-neutral-500 disabled:opacity-50">{{ r.is_active ? t('bank.posting.inactive') : t('bank.posting.active') }}</button>

@@ -15,6 +15,9 @@ import type { DataBoxCredential, OutboxSubmission } from '@/api/dataBox'
  */
 
 const m = vi.hoisted(() => ({
+  frame: false,
+  route: { fullPath: '/admin/databox', query: {} },
+  replace: vi.fn(),
   credentials: vi.fn(),
   recipients: vi.fn(),
   outbox: vi.fn(),
@@ -36,7 +39,7 @@ vi.mock('@/api/dataBox', () => ({
     credentials: m.credentials,
     recipients: m.recipients,
     outbox: m.outbox,
-    inbox: m.inbox,
+    browseInbox: m.inbox,
     mobileKeyProfile: m.mobileKeyProfile,
     unmatchedReceipts: m.unmatchedReceipts,
     defectNotices: m.defectNotices,
@@ -47,6 +50,15 @@ vi.mock('@/api/dataBox', () => ({
   },
 }))
 
+vi.mock('vue-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-router')>()),
+  useRoute: () => m.route,
+  useRouter: () => ({ replace: m.replace }),
+}))
+vi.mock('@/workspace/supplierContext', async importOriginal => ({
+  ...await importOriginal<typeof import('@/workspace/supplierContext')>(),
+  getWindowSupplierScope: () => m.frame ? { windowId: 'window-test', supplierId: 1 } : null,
+}))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
 vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
@@ -56,6 +68,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => false, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -117,6 +131,8 @@ let replaceState: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
   vi.clearAllMocks()
+  m.frame = false
+  m.route = { fullPath: '/admin/databox', query: {} }
   m.credentials.mockResolvedValue([credential])
   m.recipients.mockResolvedValue([])
   m.outbox.mockResolvedValue({ items: [submission()], total: [submission()].length })
@@ -156,18 +172,39 @@ async function mountPage(openOutbox = true) {
   return wrapper
 }
 
+/** „Odeslat" rozbalí společný výběr cest odeslání u řádku podání. */
+async function openSend(wrapper: Awaited<ReturnType<typeof mountPage>>) {
+  await wrapper.get('[data-test="outbox-send"]').trigger('click')
+  await flushPromises()
+}
+
+function gatewayRadioDisabled(wrapper: Awaited<ReturnType<typeof mountPage>>): boolean {
+  return wrapper.get('[data-test="isds-send-method-gateway"] input').attributes('disabled') !== undefined
+}
+
 describe('odesílací brána na obrazovce datové schránky', () => {
-  it('nabídne přípravu v datové schránce, když je brána zapnutá', async () => {
+  it('po „Odeslat" nabídne přípravu v datové schránce, když je brána zapnutá', async () => {
     const wrapper = await mountPage()
 
+    expect(wrapper.find('[data-test="outbox-send-methods"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('databox.outbox.markSent')
+    await openSend(wrapper)
+
+    expect(wrapper.find('[data-test="outbox-send-methods"]').exists()).toBe(true)
+    expect(gatewayRadioDisabled(wrapper)).toBe(false)
+    for (const method of ['mobile_key', 'password', 'sms', 'certificate']) {
+      expect(wrapper.find(`[data-test="isds-send-method-${method}"]`).exists()).toBe(true)
+    }
     expect(wrapper.text()).toContain('databox.gateway.prepare')
   })
 
-  it('nenabídne ji, když je registrace vypnutá', async () => {
+  it('vypnutou registraci ukáže jako nedostupnou a ruční cestu nechá', async () => {
     m.gatewayCapabilities.mockResolvedValue([{ environment: 'production', available: false }])
 
     const wrapper = await mountPage()
+    await openSend(wrapper)
 
+    expect(gatewayRadioDisabled(wrapper)).toBe(true)
     expect(wrapper.text()).not.toContain('databox.gateway.prepare')
     // Ruční cesta zůstává — uživatel nesmí zůstat bez možnosti podat.
     expect(wrapper.text()).toContain('databox.outbox.markSent')
@@ -182,8 +219,9 @@ describe('odesílací brána na obrazovce datové schránky', () => {
     m.gatewayCapabilities.mockRejectedValue(new Error('403'))
 
     const wrapper = await mountPage()
+    await openSend(wrapper)
 
-    expect(wrapper.text()).not.toContain('databox.gateway.prepare')
+    expect(gatewayRadioDisabled(wrapper)).toBe(true)
     expect(m.toastError).not.toHaveBeenCalled()
   })
 
@@ -191,8 +229,20 @@ describe('odesílací brána na obrazovce datové schránky', () => {
     m.gatewayCapabilities.mockResolvedValue([{ environment: 'test', available: true }])
 
     const wrapper = await mountPage()
+    await openSend(wrapper)
 
-    expect(wrapper.text()).not.toContain('databox.gateway.prepare')
+    expect(gatewayRadioDisabled(wrapper)).toBe(true)
+  })
+
+  it('odkaz na konkrétní podání rovnou rozbalí jeho odeslání', async () => {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { assign, search: '?tab=outbox&outbox=10', pathname: '/admin/databox' },
+    })
+
+    const wrapper = await mountPage(false)
+
+    expect(wrapper.find('[data-test="outbox-send-methods"]').exists()).toBe(true)
   })
 
   /** Instrukce a hranice přihlašovacích údajů musí být vidět před odchodem. */
@@ -207,14 +257,14 @@ describe('odesílací brána na obrazovce datové schránky', () => {
       resumed: false,
     })
     const wrapper = await mountPage()
+    await openSend(wrapper)
 
-    const button = wrapper.findAll('button').find(b => b.text().includes('databox.gateway.prepare'))
-    await button!.trigger('click')
+    await wrapper.get('[data-test="isds-send-gateway-start"]').trigger('click')
     await flushPromises()
 
     expect(m.gatewayStart).toHaveBeenCalledWith(10)
     expect(assign).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-test="gateway-preflight"]').text()).toContain(
+    expect(wrapper.get('[data-test="isds-send-panel-gateway"]').text()).toContain(
       'Přihlásíte se přímo v ISDS.',
     )
     expect(wrapper.text()).toContain('databox.gateway.credentialsStayInIsds')
@@ -229,6 +279,22 @@ describe('odesílací brána na obrazovce datové schránky', () => {
 })
 
 describe('návrat z datové schránky', () => {
+  it('pracovní okno čte callback i vybrané podání z paměťové routy a čistí pouze tuto routu', async () => {
+    m.frame = true
+    m.route = { fullPath: '/admin/databox?tab=outbox&outbox=10&appToken=synthetic&sessionId=S-test#details', query: { tab: 'outbox' } }
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { assign, search: '?__myucto_window=window-test&__myucto_supplier=1', pathname: '/' },
+    })
+    m.gatewayComplete.mockResolvedValue({ state: 'approved', outbox_id: 10, redirect_url: null, external_message_id: 'DM-test', message: 'OK' })
+    const wrapper = await mountPage(false)
+    expect(m.gatewayComplete).toHaveBeenCalledWith('synthetic', 'S-test')
+    expect(m.replace).toHaveBeenCalledWith('/admin/databox?tab=outbox&outbox=10#details')
+    expect(replaceState).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="outbox-send-methods"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     Object.defineProperty(window, 'location', {
       configurable: true,

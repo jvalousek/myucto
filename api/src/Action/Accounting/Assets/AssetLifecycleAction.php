@@ -23,6 +23,7 @@ use Psr\Log\LoggerInterface;
  * Vše účetní|admin; byznys pravidla (stavy, zámky, období) vynucuje AssetService.
  *
  *   POST   /api/accounting/assets/{id}/put-into-use          — zařazení do užívání (MD 02x / D 042)
+ *   POST   /api/accounting/assets/{id}/put-into-use/revert   — vrácení zařazené karty bez odpisů do konceptu
  *   POST   /api/accounting/assets/{id}/improvements          — technické zhodnocení §33
  *   DELETE /api/accounting/assets/{id}/improvements/{impId}  — smazání TZ (jen nepotvrzený rok)
  *   POST   /api/accounting/assets/{id}/dispose               — vyřazení (prodej/likvidace/dar/škoda)
@@ -47,7 +48,7 @@ final class AssetLifecycleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) ($args['id'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
 
@@ -71,11 +72,32 @@ final class AssetLifecycleAction
         return Json::ok($response, $result);
     }
 
+    public function revertPutIntoUse(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requireWrite($request, $response, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
+        $id = (int) ($args['id'] ?? 0);
+
+        try {
+            $result = $this->service->revertPutIntoUse($supplierId, $id, $this->auditMeta($request));
+        } catch (AssetException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (UnbalancedEntryException | PostingException $e) {
+            return $this->mapPostingError($response, $e);
+        } catch (\Throwable $e) {
+            return $this->serverError($response, $e, 'Vrácení majetku do konceptu selhalo');
+        }
+
+        $this->logEvent($request, 'asset.put_into_use_reverted', $id, ['activation_entry_id' => $result['activation_entry_id']]);
+        return Json::ok($response, $result);
+    }
+
     public function addImprovement(Request $request, Response $response, array $args): Response
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) ($args['id'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
 
@@ -99,6 +121,8 @@ final class AssetLifecycleAction
             ]);
         } catch (AssetException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (PostingException $e) {
+            return $this->mapPostingError($response, $e);
         } catch (\Throwable $e) {
             return $this->serverError($response, $e, 'Technické zhodnocení se nepodařilo přidat');
         }
@@ -114,7 +138,7 @@ final class AssetLifecycleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) ($args['id'] ?? 0);
         $impId = (int) ($args['impId'] ?? 0);
 
@@ -122,6 +146,8 @@ final class AssetLifecycleAction
             $this->service->deleteImprovement($supplierId, $id, $impId);
         } catch (AssetException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (PostingException $e) {
+            return $this->mapPostingError($response, $e);
         } catch (\Throwable $e) {
             return $this->serverError($response, $e, 'Technické zhodnocení se nepodařilo smazat');
         }
@@ -133,7 +159,7 @@ final class AssetLifecycleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) ($args['id'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
 
@@ -166,13 +192,30 @@ final class AssetLifecycleAction
             }
         }
 
+        // book_entry=false: vyřazení už zaúčtoval deník (převod, ruční zápis): karta se
+        // vyřadí bez zaúčtování a naváže na zápis (entry_id, jinak jediný zápis ke dni).
+        $bookEntry = array_key_exists('book_entry', $body) ? (bool) $body['book_entry'] : true;
+        $entryId = null;
+        if (isset($body['entry_id']) && $body['entry_id'] !== '' && $body['entry_id'] !== null) {
+            if ($bookEntry) {
+                return Json::error($response, 'validation_failed', 'entry_id lze zadat jen u vyřazení bez zaúčtování (book_entry=false).', 422);
+            }
+            $entryId = (int) $body['entry_id'];
+            if ($entryId <= 0) {
+                return Json::error($response, 'validation_failed', 'entry_id musí být kladné číslo.', 422);
+            }
+        }
+
         try {
-            $result = $this->service->dispose($supplierId, $id, [
+            $input = [
                 'date'            => $date,
                 'type'            => $type,
                 'price'           => $price,
                 'sale_invoice_id' => $saleInvoiceId,
-            ], $this->auditMeta($request));
+            ];
+            $result = $bookEntry
+                ? $this->service->dispose($supplierId, $id, $input, $this->auditMeta($request))
+                : $this->service->disposeFromJournal($supplierId, $id, $input + ['entry_id' => $entryId], $this->auditMeta($request));
         } catch (AssetException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (UnbalancedEntryException | PostingException $e) {
@@ -181,7 +224,9 @@ final class AssetLifecycleAction
             return $this->serverError($response, $e, 'Vyřazení majetku selhalo');
         }
 
-        $this->logEvent($request, 'asset.disposed', $id, ['date' => $date, 'type' => $type]);
+        $this->logEvent($request, 'asset.disposed', $id, $bookEntry
+            ? ['date' => $date, 'type' => $type]
+            : ['date' => $date, 'type' => $type, 'book_entry' => false, 'entry_id' => $result['asset']['disposal_entry_id'] ?? null]);
         return Json::ok($response, $result);
     }
 
@@ -189,7 +234,7 @@ final class AssetLifecycleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) ($args['id'] ?? 0);
 
         try {

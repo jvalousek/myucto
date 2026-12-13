@@ -312,6 +312,9 @@ final class PayrollInputImportService
         if (preg_match('/^[A-Z0-9][A-Z0-9._-]{0,63}$/D', $componentCode) !== 1) {
             throw new \InvalidArgumentException('component_code není platný.');
         }
+        if ($this->imports->reservedForHourlyCalculation($supplierId, $employment['employment_id'], $periodStart, $componentCode)) {
+            throw new \InvalidArgumentException('U hodinového vztahu tato složka vzniká pouze výpočtem hodinové mzdy a nelze ji importovat.');
+        }
         $component = $this->imports->resolveComponent(
             $supplierId,
             $componentCode,
@@ -335,6 +338,9 @@ final class PayrollInputImportService
         if ($amount === false) {
             throw new \InvalidArgumentException('amount_minor je mimo podporovaný rozsah.');
         }
+        // Stejné pravidlo jako ruční zadání a zákonný výpočet: řádek se zápornou
+        // částkou u složky v základech by běh zastavil až po zamknutí vstupů.
+        PayrollNegativeAmountPolicy::assertAllowed($component, (int) $amount);
         $externalId = $this->rowString($row, 'external_id');
         if ($externalId === '' || mb_strlen($externalId) > 190
             || preg_match('/[\x00-\x1F\x7F]/u', $externalId) === 1

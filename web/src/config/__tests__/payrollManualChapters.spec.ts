@@ -14,15 +14,18 @@ const EXPECTED_CHAPTERS = new Map<string, string>([
   ['/payroll/travel', '78_Cestovni_nahrady'],
   ['/payroll/quick-inputs', '79_Rychly_mesicni_vstup'],
   ['/payroll/runs', '80_Mzdove_behy'],
+  ['/payroll/month-guide', '80_Mzdove_behy'],
   ['/payroll/posting-reconciliation', '81_Shoda_uctovani_mezd'],
+  ['/payroll/posting-detail', '81_Shoda_uctovani_mezd'],
   ['/payroll/payments', '82_Platby_a_uhrady'],
   ['/payroll/documents', '83_Dokumenty_a_vystupy'],
   ['/payroll/annual-settlement', '84_Rocni_zuctovani'],
   ['/payroll/submissions', '85_Podani_a_hlaseni'],
   // Záložka podání a karta člověka mají vlastní adresu, aby na ně šlo odkázat.
   // Kapitolu dědí po rodiči — je to tatáž agenda, ne nová.
-  ['/payroll/submissions/:tab([a-z_]+)', '85_Podani_a_hlaseni'],
+  ['/payroll/submissions/:tab([a-z0-9_]+)', '85_Podani_a_hlaseni'],
   ['/payroll/people', '86_Zamestnanci'],
+  ['/payroll/personnel-file', '86_Zamestnanci'],
   ['/payroll/people/:id(\\d+)', '86_Zamestnanci'],
   ['/payroll/deduction-agreements', '87_Dohody_o_srazkach'],
   ['/payroll/enforcement', '88_Srazky_a_exekuce'],
@@ -31,6 +34,8 @@ const EXPECTED_CHAPTERS = new Map<string, string>([
   ['/payroll/benefit-baskets', '89_Kose_benefitu'],
   ['/payroll/settings', '90_Nastaveni_mezd'],
   ['/payroll/imports', '90_Nastaveni_mezd'],
+  ['/payroll/migration-reconciliation', '108_Prechod_z_PAMICA'],
+  ['/payroll/posting-map', '108_Prechod_z_PAMICA'],
   ['/payroll/components', '91_Mzdove_slozky_a_vstupy'],
   ['/payroll/rulesets', '92_Legislativni_pravidla_mezd'],
   ['/payroll/retention', '93_Retencni_lhuty'],
@@ -44,7 +49,6 @@ describe('payroll contextual manual chapters', () => {
       .filter(path => path === 'payroll' || path.startsWith('payroll/'))
       .map(path => `/${path}`)
 
-    expect(payrollPaths).toHaveLength(25)
     expect([...payrollPaths].sort()).toEqual([...EXPECTED_CHAPTERS.keys()].sort())
     for (const path of payrollPaths) {
       expect(payrollManualChapter(path), path).toBe(EXPECTED_CHAPTERS.get(path))

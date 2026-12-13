@@ -15,6 +15,7 @@
  *   MYUCTO_MAX_RPS         volitelné, strop požadavků za sekundu (výchozí 8)
  *   MYUCTO_MAX_CONCURRENT  volitelné, souběžná volání (výchozí 3)
  *   MYUCTO_TIMEOUT_MS      volitelné, timeout požadavku (výchozí 30000)
+ *   MYUCTO_MAX_FILE_MB     volitelné, strop staženého i nahraného souboru v MB (výchozí 10, nejvýš 50)
  *   MYUCTO_INSECURE_TLS    volitelné, "1" = nekontrolovat HTTPS certifikát (JEN vývoj)
  */
 
@@ -27,7 +28,8 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { ApiError, MyUctoClient, ReadOnlyError } from './client.mjs';
+import { MyUctoClient } from './client.mjs';
+import { callLocalTool } from './local-call.mjs';
 import { TOOLS, TOOLS_BY_NAME } from './tools.mjs';
 import { UPDATE_TOOL, checkUpdate } from './update.mjs';
 import { VERSION } from './version.mjs';
@@ -65,6 +67,7 @@ function readConfig(env) {
     maxRps: positiveNumber(env.MYUCTO_MAX_RPS, 8),
     maxConcurrent: positiveNumber(env.MYUCTO_MAX_CONCURRENT, 3),
     timeoutMs: positiveNumber(env.MYUCTO_TIMEOUT_MS, 30_000),
+    maxFileBytes: Math.round(Math.min(positiveNumber(env.MYUCTO_MAX_FILE_MB, 10), 50) * 1024 * 1024),
     version: VERSION,
   };
 }
@@ -115,51 +118,6 @@ function trustSystemCertificates(env) {
   }
 }
 
-/** Odpověď nástroje: JSON v textovém obsahu + strojově čitelný `structuredContent`. */
-function toolResult(payload) {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload && typeof payload === 'object' && !Array.isArray(payload)
-      ? payload
-      : { result: payload },
-  };
-}
-
-/**
- * Chyba se vrací jako `isError` výsledek, ne jako výjimka protokolu: model tak
- * dostane text, na který může reagovat (doplnit chybějící parametr, přepnout
- * firmu), místo aby mu spadlo celé volání.
- */
-function toolError(message) {
-  return { content: [{ type: 'text', text: message }], isError: true };
-}
-
-/** Nápověda k 403 — kód rozliší, jestli jde o token, práva, nebo vypnutý modul. */
-const FORBIDDEN_HINTS = {
-  token_ip_forbidden: 'Token má nastavené omezení na IP adresy a tahle adresa mezi nimi není.',
-  insufficient_scope: 'Token má rozsah jen pro čtení; zápis vyžaduje token „čtení a zápis".',
-  token_endpoint_forbidden: 'Tenhle endpoint není přes API token dostupný.',
-  token_write_forbidden: 'Účetní a daňová vrstva je přes API token vždy jen ke čtení; krok dokončete v aplikaci.',
-  // Modul je volitelný a pro danou firmu vypnutý — s oprávněními to nesouvisí,
-  // takže obecná hláška „nemáte práva" by posílala uživatele špatným směrem.
-  stock_disabled: 'Skladový a e-shopový modul není pro tuto firmu zapnutý — '
-    + 'zapíná se v aplikaci v nastavení firmy. Nástroje pro zboží a zásoby do té doby nefungují.',
-};
-
-function describeApiError(e, toolName) {
-  const hints = {
-    401: 'Token je neplatný, zrušený nebo expirovaný — vygenerujte v aplikaci nový.',
-    403: FORBIDDEN_HINTS[e.code] ?? 'Uživatel tokenu nemá pro tuto operaci oprávnění.',
-    404: 'Záznam neexistuje nebo nepatří aktuální firmě.',
-    429: 'Překročen limit požadavků — zkuste to za chvíli, nebo snižte MYUCTO_MAX_RPS.',
-  };
-
-  const hint = hints[e.status];
-  const detail = e.detail ? `\nPodrobnosti: ${JSON.stringify(e.detail)}` : '';
-  return `Nástroj ${toolName} selhal (HTTP ${e.status}, ${e.code}): ${e.message}`
-    + (hint ? `\n${hint}` : '') + detail;
-}
-
 async function main() {
   // Musí proběhnout PŘED prvním requestem, ne až při chybě — jinak by první
   // volání spadlo na certifikát a agent to ohlásil jako nedostupný server.
@@ -200,7 +158,7 @@ async function main() {
     tools: exposed.map((t) => ({
       name: t.name,
       title: t.title,
-      description: t.write
+      description: t.write && t.mutatesData !== false
         ? `${t.description}\n\n⚠️ Tento nástroj MĚNÍ DATA v ostré instanci.`
           + (t.destructive
             ? ' Jde o NEVRATNOU operaci — bez `confirm: true` se neprovede a jen se '
@@ -210,11 +168,11 @@ async function main() {
       inputSchema: t.inputSchema,
       annotations: {
         title: t.title,
-        readOnlyHint: !t.write,
+        readOnlyHint: !t.write || t.mutatesData === false,
         // Mazání a storna se od běžného zápisu liší tím, že se nedají vzít
         // zpět — klient na ně umí upozornit jinak než na obyčejnou změnu.
         destructiveHint: Boolean(t.destructive),
-        idempotentHint: !t.write,
+        idempotentHint: !t.write || t.mutatesData === false,
         openWorldHint: true,
       },
     })),
@@ -222,24 +180,7 @@ async function main() {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
-    const tool = toolsByName.get(name);
-
-    if (!tool) {
-      return toolError(`Neznámý nástroj "${name}".`);
-    }
-    if (tool.write && config.readOnly) {
-      return toolError(new ReadOnlyError(name).message);
-    }
-
-    try {
-      const payload = await tool.run(client, args ?? {}, name);
-      return toolResult(payload);
-    } catch (e) {
-      if (e instanceof ApiError) {
-        return toolError(describeApiError(e, name));
-      }
-      return toolError(`Nástroj ${name} selhal: ${e.message}`);
-    }
+    return callLocalTool({ toolsByName, readOnly: config.readOnly, client }, name, args);
   });
 
   await server.connect(new StdioServerTransport());

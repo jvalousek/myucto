@@ -5,12 +5,23 @@ import { useI18n } from 'vue-i18n'
 import AppShell from '@/components/layout/AppShell.vue'
 import RecoveryCodesOnce from '@/components/security/RecoveryCodesOnce.vue'
 import { BTN_BASE, ICONS, OUTLINE } from '@/components/ui/buttonStyles'
+import TotpAppRecommendation from '@/components/security/TotpAppRecommendation.vue'
 import { authApi, type TotpSetup } from '@/api/auth'
 import { createCredential, getCredential, isWebAuthnAvailable, webAuthnErrorKey } from '@/security/webauthn'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionSecurityStore } from '@/stores/sessionSecurity'
-import { authorizePendingDomainLogin, hasPendingCanonicalDomainLogin } from '@/security/domainLogin'
+import {
+  advanceCanonicalDomainLoginSession,
+  authorizePendingDomainLogin,
+  canonicalDomainLoginSessionCsrf,
+  hasPendingCanonicalDomainLogin,
+  isDomainLoginConfirmationRequired,
+  pendingCanonicalDomainLoginQuery,
+} from '@/security/domainLogin'
 import { takeTotpEnrollment } from '@/security/totpEnrollment'
+import { testRegisteredPasskey } from '@/security/passkeyTest'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
+import { isMobileAuthorizeReturn } from '@/security/oidc'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -29,14 +40,24 @@ const totpSetup = ref<TotpSetup | null>(null)
 // ⚠️ Sada přijde ze zapnutí TOTP a jde ukázat PRÁVĚ JEDNOU — server plaintext
 // neukládá. Dokud ji uživatel nepotvrdí, setup se nedokončí.
 const recoveryCodes = ref<string[] | null>(null)
+// Klíč neprošel zkušebním ověřením a server ho odvolal. Po potvrzení kódů se
+// pak nepokračuje do aplikace, uživatel zůstane tady a zvolí faktor znovu.
+const passkeyRevoked = ref(false)
 const totpCode = ref('')
 
 async function continueAfterSetup(): Promise<void> {
   if (hasPendingCanonicalDomainLogin()) {
-    await authorizePendingDomainLogin()
+    try {
+      await authorizePendingDomainLogin()
+    } catch (e) {
+      if (!isDomainLoginConfirmationRequired(e)) throw e
+      // Potvrzení předání na vlastní doménu zobrazuje přihlašovací stránka.
+      await router.replace({ name: 'login', query: pendingCanonicalDomainLoginQuery() ?? {} })
+    }
     return
   }
-  await router.replace('/')
+  const returnTo = route.query.return_to
+  await router.replace(isMobileAuthorizeReturn(returnTo) ? returnTo : auth.isInstanceAdmin ? '/instance-admin' : '/')
 }
 
 // Vynucená varianta odsud nepustí jinam než odhlášením; nabídka ano. Rozhoduje
@@ -51,9 +72,12 @@ const passkeyAllowed = computed(() => allowed.value.includes('passkey'))
 const totpAllowed = computed(() => allowed.value.includes('totp'))
 const passkeySupported = isWebAuthnAvailable()
 const passkeyRequiresTotpStepUp = computed(() => auth.user?.totp_enabled === true)
+// Při vynuceném přihlášení přes organizaci se heslo nepoužívá: první faktor
+// zřizuje čerstvé sezení po přihlášení přes poskytovatele.
+const { passwordAllowed } = useSsoEnforcement()
 const passkeyAuthorizationReady = computed(() => passkeyRequiresTotpStepUp.value
   ? /^\d{6}$/.test(totpCode.value)
-  : currentPassword.value.length > 0)
+  : !passwordAllowed.value || currentPassword.value.length > 0)
 
 // Zrcadlo `passkeyRequiresTotpStepUp` pro opačný směr: `/auth/totp/setup` teď
 // taky vyžaduje čerstvé ověření, a má-li uživatel už passkey, ověří se jí
@@ -76,7 +100,7 @@ async function completePasskey() {
       error.value = t('mfa_setup.transition_totp_required')
       return
     }
-  } else {
+  } else if (passwordAllowed.value) {
     if (!currentPassword.value) {
       error.value = t('mfa_setup.password_required')
       return
@@ -91,20 +115,32 @@ async function completePasskey() {
     }
     const flow = await authApi.passkeyRegisterOptions(authorization)
     const credential = await createCredential(flow.public_key)
+    const previousCsrf = canonicalDomainLoginSessionCsrf()
     const result = await authApi.passkeyRegisterVerify(
       flow.flow_token,
       credential,
       passkeyLabel.value.trim() || t('mfa_setup.default_passkey_label'),
+      previousCsrf ?? undefined,
     )
-    if (result.csrf_token) auth.setSessionCsrfToken(result.csrf_token)
+    if (result.csrf_token) {
+      if (previousCsrf) advanceCanonicalDomainLoginSession(previousCsrf, result.csrf_token)
+      auth.setSessionCsrfToken(result.csrf_token)
+    }
+    // Klíč, který správce uložil, ale neumí jím ověřit, by uživatele zamkl hned
+    // při dalším přihlášení. Ověří se teď; když neprojde, server ho odvolá.
+    const revoked = await testRegisteredPasskey(result.credential?.id) === 'revoked'
     await auth.refresh()
     await sessionSecurity.refresh({ force: true })
+    passkeyRevoked.value = revoked
+    if (revoked) error.value = t('passkeys.test_revoked')
     // ⚠️ Stejně jako u TOTP: kódy PŘED dokončením setupu, jinak je odnaviguje
-    // pryč a uživatel skončí s klíčem, ale bez jediné cesty zpět.
+    // pryč a uživatel skončí s klíčem, ale bez jediné cesty zpět. Patří uživateli,
+    // ne klíči, takže se ukazují i po odvolání nefunkčního klíče.
     if (result.recovery_codes?.length) {
       recoveryCodes.value = result.recovery_codes
       return
     }
+    if (revoked) return
     await continueAfterSetup()
   } catch (e: any) {
     const ceremonyError = webAuthnErrorKey(e)
@@ -155,7 +191,7 @@ async function startTotp() {
     }
     return
   }
-  if (!enrollment.value && !currentPassword.value) {
+  if (passwordAllowed.value && !enrollment.value && !currentPassword.value) {
     error.value = t('mfa_setup.password_required')
     return
   }
@@ -163,7 +199,7 @@ async function startTotp() {
   try {
     const authorization = enrollment.value
       ? { enrollment_token: enrollment.value.token }
-      : { current_password: currentPassword.value }
+      : passwordAllowed.value ? { current_password: currentPassword.value } : {}
     enrollment.value = null
     totpSetup.value = await authApi.totpSetup(authorization)
     currentPassword.value = ''
@@ -182,8 +218,12 @@ async function completeTotp() {
   busy.value = true
   error.value = ''
   try {
-    const result = await authApi.totpEnable(totpCode.value)
-    if (result.csrf_token) auth.setSessionCsrfToken(result.csrf_token)
+    const previousCsrf = canonicalDomainLoginSessionCsrf()
+    const result = await authApi.totpEnable(totpCode.value, previousCsrf ?? undefined)
+    if (result.csrf_token) {
+      if (previousCsrf) advanceCanonicalDomainLoginSession(previousCsrf, result.csrf_token)
+      auth.setSessionCsrfToken(result.csrf_token)
+    }
     await auth.refresh()
     // ⚠️ Kódy se ukazují PŘED dokončením setupu. Kdyby se pokračovalo rovnou,
     // odnavigovalo by je pryč a uživatel by je už nikde nenašel — druhý faktor
@@ -223,9 +263,17 @@ async function completeTotp() {
 
 async function confirmRecoveryCodes() {
   if (busy.value) return
+  if (passkeyRevoked.value) {
+    recoveryCodes.value = null
+    passkeyRevoked.value = false
+    return
+  }
   busy.value = true
+  error.value = ''
   try {
     await continueAfterSetup()
+  } catch (e: any) {
+    error.value = e?.response?.data?.error?.message || t('domain_login.authorize_failed')
   } finally {
     busy.value = false
   }
@@ -325,7 +373,7 @@ onMounted(async () => {
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-lg tracking-widest text-center"
                 @keydown.enter="completePasskey" />
             </template>
-            <input v-else v-model="currentPassword" type="password" autocomplete="current-password"
+            <input v-else-if="passwordAllowed" v-model="currentPassword" type="password" autocomplete="current-password"
               :placeholder="t('auth.current_password')"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md"
               @keydown.enter="completePasskey" />
@@ -349,7 +397,7 @@ onMounted(async () => {
 
         <div v-else-if="method === 'totp' && totpAllowed" class="space-y-4">
           <template v-if="totpSetup">
-            <p class="text-sm text-neutral-700">{{ t('auth.totp_setup_step1') }}</p>
+            <TotpAppRecommendation />
             <div class="flex justify-center bg-neutral-50 rounded-md p-4">
               <img :src="totpSetup.qr_data_uri" :alt="totpSetup.uri" class="border border-neutral-200 rounded" />
             </div>
@@ -369,7 +417,7 @@ onMounted(async () => {
           <!-- Stejně jako u passkey: čerstvé ověření nejdřív, secret až potom —
                bez passkey heslem, s ní step-up ceremonií pro 'totp.enable'. -->
           <template v-else>
-            <input v-if="!totpRequiresPasskeyStepUp && !enrollment" v-model="currentPassword" type="password"
+            <input v-if="passwordAllowed && !totpRequiresPasskeyStepUp && !enrollment" v-model="currentPassword" type="password"
               autocomplete="current-password" :placeholder="t('auth.current_password')"
               data-test="totp-current-password"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md"

@@ -105,6 +105,28 @@ final class PayrollRegistrationChangeDetectorTest extends TestCase
     }
 
     /**
+     * Snímek podání drží rodné číslo číslicemi, živá karta s lomítkem. Jde
+     * o týž údaj, změna rodného čísla z toho vzniknout nesmí.
+     */
+    public function testBirthNumberWithAndWithoutSlashIsTheSameValue(): void
+    {
+        $builder = $this->builder();
+        $baseline = $builder->build(
+            self::IDENTITY,
+            ['birth_number' => '8001010006', 'ecp' => null, 'vcp' => null],
+            $this->profile(),
+        );
+        $current = $builder->build(
+            self::IDENTITY,
+            ['birth_number' => '800101/0006', 'ecp' => null, 'vcp' => null],
+            $this->profile(),
+        );
+
+        self::assertSame([], (new PayrollRegistrationChangeDetector())
+            ->compare($baseline, $current));
+    }
+
+    /**
      * Návrh musí říct KTERÝ údaj, ne jen že se něco stalo. Bez toho nemá
      * účetní jak ověřit, jestli je návrh pravda.
      */
@@ -180,8 +202,10 @@ final class PayrollRegistrationChangeDetectorTest extends TestCase
     }
 
     /**
-     * Vznik a skončení příslušnosti k cizím předpisům jde akcemi A6/A7,
-     * ne A3 — poslat je jako A3 by byla správná skutečnost ve špatné akci.
+     * Přechod mezi cizími a českými předpisy jde akcemi A6/A7, ne A3 — poslat
+     * je jako A3 by byla správná skutečnost ve špatné akci. Zásady REGZEC
+     * 1.4.6: začátek cizích předpisů je skončení příslušnosti k českým (A7),
+     * jejich konec je vznik příslušnosti k českým (A6).
      */
     public function testForeignLegislationStartAndEndUseTheirOwnActions(): void
     {
@@ -205,8 +229,8 @@ final class PayrollRegistrationChangeDetectorTest extends TestCase
             static fn ($finding): bool => $finding->path === 'foreign_legislation.applies',
         ))[0]->actionCode;
 
-        self::assertSame(6, $applies($start));
-        self::assertSame(7, $applies($end));
+        self::assertSame(7, $applies($start));
+        self::assertSame(6, $applies($end));
     }
 
     /** Hodnoty citlivých identifikátorů se z návrhu nesmí dostat ven. */
@@ -256,18 +280,74 @@ final class PayrollRegistrationChangeDetectorTest extends TestCase
         $changed = $this->profile();
         $changed['health_insurance_code'] = '201';
         $changed['permanent_address']['city'] = 'Brno';
-        $current = $builder->build(self::IDENTITY, self::IDENTIFIERS, $changed);
+        $changed['pension']['type_code'] = 'S';
+        $changed['pension']['received_from'] = '2026-01-01';
+        // Pohlaví a datum narození se přes A3 neopravují (jde o A4).
+        $identity = self::IDENTITY;
+        $identity['sex'] = 'F';
+        $current = $builder->build($identity, self::IDENTIFIERS, $changed);
 
         $findings = (new PayrollRegistrationChangeDetector())
             ->compare($baseline, $current);
         $plan = (new PayrollRegistrationChangeDeltaPlanner())
             ->plan($findings, $current, '2026-08-29');
 
-        self::assertSame(['health_insurance_code' => '201'], $plan['changes']);
-        self::assertSame([[
-            'path' => 'permanent_address.city',
-            'reason_code' => 'registration_change_field_not_in_a3_payload',
-        ]], $plan['unsupported']);
+        // Trvalý pobyt nese A3 v elementu `adr` — dřív ho plánovač odmítal
+        // a změna adresy se nedala podat jedním kliknutím.
+        self::assertSame('201', $plan['changes']['health_insurance_code']);
+        self::assertSame('Brno', $plan['changes']['permanent_address']['city']);
+        // Důchod nese A3 v elementu `pens` (REG-04), už není ruční položka.
+        self::assertSame(
+            ['received_from' => '2026-01-01', 'type_code' => 'S'],
+            $plan['changes']['pension'],
+        );
+        self::assertSame([
+            [
+                'path' => 'identity.sex',
+                'reason_code' => 'registration_change_field_not_in_a3_payload',
+            ],
+        ], $plan['unsupported']);
+    }
+
+    /**
+     * Prodloužení povolení cizince se hlásí A3 (element `nocitizen`). Nové
+     * datum „do" bez čísla nového rozhodnutí podat nejde — návrh zůstane
+     * otevřený a čeká, až účetní číslo doplní do profilu A1.
+     */
+    public function testPlannerFilesExtendedForeignPermitOnlyWithNewDecisionNumber(): void
+    {
+        $builder = $this->builder();
+        $withPermit = $this->profile();
+        $withPermit['foreign_worker'] = [
+            'free_access' => false,
+            'free_access_reason_code' => null,
+            'permit_type_code' => '1',
+            'issuing_labour_office_code' => 'HMP',
+            'permit_identifier' => 'SYN-PERMIT-1',
+            'permit_from' => '2026-01-01',
+            'permit_to' => '2026-12-31',
+        ];
+        $baseline = $builder->build(self::IDENTITY, self::IDENTIFIERS, $withPermit);
+        $extended = $withPermit;
+        $extended['foreign_worker']['permit_to'] = '2027-12-31';
+        $sameNumber = $builder->build(self::IDENTITY, self::IDENTIFIERS, $extended);
+        $planner = new PayrollRegistrationChangeDeltaPlanner();
+        $detector = new PayrollRegistrationChangeDetector();
+
+        $blocked = $planner->plan($detector->compare($baseline, $sameNumber), $sameNumber, '2026-12-01');
+        self::assertSame([], $plan = $blocked['changes'], json_encode($plan) ?: '');
+        self::assertSame(
+            'registration_change_foreign_permit_incomplete',
+            $blocked['unsupported'][0]['reason_code'],
+        );
+
+        $extended['foreign_worker']['permit_identifier'] = 'SYN-PERMIT-2';
+        $newDecision = $builder->build(self::IDENTITY, self::IDENTIFIERS, $extended);
+        $fileable = $planner->plan($detector->compare($baseline, $newDecision), $newDecision, '2026-12-01');
+        self::assertSame([], $fileable['unsupported']);
+        self::assertSame('SYN-PERMIT-2', $fileable['changes']['foreign_worker']['permit_identifier']);
+        self::assertSame('2027-12-31', $fileable['changes']['foreign_worker']['permit_to']);
+        self::assertFalse($fileable['changes']['foreign_worker']['free_access']);
     }
 
     /** Katalog nesmí mít průnik s měsíčními atributy hlášení. */

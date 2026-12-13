@@ -59,18 +59,41 @@ jobs:
   backend:
     name: Backend (PHP 8.5 + PHPUnit)
     runs-on: ubuntu-latest
+    needs: backend-tests
+    if: always()
+    steps:
+      - name: Require all backend shards
+        shell: pwsh
+        env:
+          BACKEND_TEST_RESULT: ${{ needs.backend-tests.result }}
+        run: |
+          if ($env:BACKEND_TEST_RESULT -ne 'success') {
+              throw "Backend test shards finished with result: $env:BACKEND_TEST_RESULT"
+          }
+
+  backend-tests:
+    name: Backend (PHP 8.5 + PHPUnit, shard ${{ matrix.shard }}/4)
+    # Na ubuntu-26.04 se imagick ze setup-php sestaví proti ImageMagick 6, který
+    # s Ghostscriptem 10.06 rasterizaci PDF neumí (/undefinedfilename). Produkční
+    # image má ImageMagick 7, proto zatím zůstáváme na 24.04.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     # Bez databáze se přeskočí celá Integration suita včetně testů atomicity
     # session — tedy zrovna to, co hlídá nejcitlivější garance autentizace.
     services:
       mariadb:
-        image: mariadb:11.8
+        image: mariadb:11.8.10@sha256:73c35e8483b56390cc98f8d6d9840244bd03c929aea7109490641b9389a18088
         env:
           MARIADB_ROOT_PASSWORD: ci
           MARIADB_DATABASE: myinvoice_ci
         ports:
           - 3306:3306
         options: >-
+          --tmpfs /var/lib/mysql:rw,size=8g
           --health-cmd="healthcheck.sh --connect --innodb_initialized"
           --health-interval=5s
           --health-timeout=5s
@@ -96,9 +119,44 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
-          extensions: pdo, pdo_mysql, mbstring, intl, gd, zip, opcache, bcmath, exif
+          extensions: pdo, pdo_mysql, mbstring, intl, gd, zip, opcache, bcmath, exif, imagick
           coverage: none
           tools: composer:v2
+        env:
+          fail-fast: true
+
+      - name: Prepare PDF rasterization backends
+        shell: pwsh
+        run: |
+          sudo apt-get update
+          if ($LASTEXITCODE -ne 0) { throw 'Package index update failed.' }
+          sudo apt-get install --no-install-recommends -y ghostscript poppler-utils librsvg2-bin
+          if ($LASTEXITCODE -ne 0) { throw 'PDF backend installation failed.' }
+          foreach ($file in Get-ChildItem -Path '/etc/ImageMagick-*/policy.xml') {
+              [xml]$policy = Get-Content -LiteralPath $file.FullName -Raw
+              $changed = $false
+              foreach ($rule in $policy.SelectNodes('//policy[@domain="coder" and @pattern="PDF"]')) {
+                  $rights = $rule.GetAttribute('rights')
+                  if ($rights -notmatch '\bread\b') {
+                      $rule.SetAttribute('rights', $(if ($rights -match '\bwrite\b') { 'read | write' } else { 'read' }))
+                      $changed = $true
+                  }
+              }
+              if ($changed) {
+                  $temporaryPolicy = Join-Path $env:RUNNER_TEMP ($file.Directory.Name + '-policy.xml')
+                  $policy.Save($temporaryPolicy)
+                  sudo install -m 644 $temporaryPolicy $file.FullName
+                  if ($LASTEXITCODE -ne 0) { throw 'CI PDF read policy configuration failed.' }
+              }
+          }
+          gs --version
+          if ($LASTEXITCODE -ne 0) { throw 'Ghostscript is unavailable.' }
+          pdftoppm -v
+          if ($LASTEXITCODE -ne 0) { throw 'Poppler is unavailable.' }
+          rsvg-convert --version
+          if ($LASTEXITCODE -ne 0) { throw 'rsvg-convert is unavailable.' }
+          php --ri imagick
+          if ($LASTEXITCODE -ne 0) { throw 'Imagick is unavailable.' }
 
       - name: Cache composer dependencies
         uses: actions/cache@v5
@@ -110,6 +168,22 @@ jobs:
       - name: Install composer dependencies
         working-directory: api
         run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Size isolated MariaDB test caches
+        shell: pwsh
+        run: |
+          @'
+          <?php
+          $pdo = new PDO('mysql:host=127.0.0.1;port=3306', 'root', 'ci', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $pdo->exec('SET GLOBAL table_open_cache = 32768');
+          $pdo->exec('SET GLOBAL table_definition_cache = 32768');
+          $actual = $pdo->query('SELECT @@GLOBAL.table_open_cache, @@GLOBAL.table_definition_cache')->fetch(PDO::FETCH_NUM);
+          if (array_map('intval', $actual) !== [32768, 32768]) {
+              throw new RuntimeException('Unexpected test database cache capacity.');
+          }
+          echo "Isolated MariaDB test caches: 32768 tables each\n";
+          '@ | php
+          if ($LASTEXITCODE -ne 0) { throw 'Test database cache configuration failed.' }
 
       # cfg.php je gitignored, CI si ho generuje. Píšeme ho jako soubor, ne přes
       # MYINVOICE_* proměnné — ty by prosákly i do unit testů Configu, které
@@ -179,6 +253,10 @@ jobs:
       - name: Struktura databáze proti otisku
         run: MYINVOICE_DB_NAME=myinvoice_ci_test php api/bin/check-schema.php --strict
 
+      - name: Verify PDF rasterization backends
+        working-directory: api
+        run: php vendor/bin/phpunit --filter 'test(Imagick|Pdftoppm)BackendRespectsPageLimit' --fail-on-skipped tests/Unit/Service/Import/PdfPageRasterizerTest.php
+
       # Část integračních testů mluví na běžící instanci přes HTTP (bearer auth,
       # rate-limit hlavičky, cross-tenant vazba tokenu). Bez serveru se přeskočí.
       #
@@ -216,7 +294,15 @@ jobs:
         working-directory: api
         env:
           MYINVOICE_TEST_URL: http://localhost:8080
-        run: php bin/test-parallel.php --processes=4 --application
+        run: php bin/test-parallel.php --processes=8 --application --shard=${{ matrix.shard }}/4 --timings=test-results/timings.json --log-junit=test-results/phpunit.xml
+
+      - name: Backend test results and timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-test-results-${{ matrix.shard }}
+          path: api/test-results/
+          if-no-files-found: ignore
 
   frontend:
     name: Frontend (Vue + TypeScript)
@@ -245,9 +331,28 @@ jobs:
         working-directory: web
         run: pnpm install --frozen-lockfile
 
+      - name: Frontend cache toolchain
+        id: frontend-toolchain
+        shell: pwsh
+        run: |
+          $nodeVersion = node --version
+          if ($LASTEXITCODE -ne 0) { throw 'Node version is unavailable.' }
+          $pnpmVersion = pnpm --version
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm version is unavailable.' }
+          "versions=$nodeVersion-$pnpmVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache frontend compilation
+        uses: actions/cache@v5
+        with:
+          path: |
+            web/node_modules/.cache/tsbuildinfo*
+            web/node_modules/.vite/vitest
+          key: frontend-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.frontend-toolchain.outputs.versions }}-${{ hashFiles('web/pnpm-lock.yaml', 'web/package.json') }}-${{ hashFiles('web/tsconfig*.json', 'web/vitest.config.ts', 'web/vite.config.ts', 'web/tests/setup-dom.ts', 'web/scripts/run-vitest.mjs') }}-${{ github.sha }}
+          restore-keys: frontend-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.frontend-toolchain.outputs.versions }}-${{ hashFiles('web/pnpm-lock.yaml', 'web/package.json') }}-${{ hashFiles('web/tsconfig*.json', 'web/vitest.config.ts', 'web/vite.config.ts', 'web/tests/setup-dom.ts', 'web/scripts/run-vitest.mjs') }}-
+
       - name: TypeScript check
         working-directory: web
-        run: pnpm exec vue-tsc --noEmit
+        run: pnpm type-check
 
       - name: PWA service worker tests
         working-directory: web
@@ -258,8 +363,17 @@ jobs:
       # ležely nepovšimnuté od 6.6.0. Sada běží ~3 minuty, což za to stojí.
       - name: Unit and component tests
         working-directory: web
-        run: pnpm test
+        run: pnpm test -- --reporter=default --reporter=json --outputFile=test-results/vitest.json
 
+      - name: Frontend test results and timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-test-results
+          path: web/test-results/
+          if-no-files-found: ignore
+
+      # Typy už zkontroloval krok TypeScript check; build:image je build bez druhé kontroly.
       - name: Production build
         working-directory: web
-        run: pnpm build
+        run: pnpm build:image

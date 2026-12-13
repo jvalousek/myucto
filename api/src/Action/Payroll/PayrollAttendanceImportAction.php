@@ -11,10 +11,16 @@ use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\Payroll\Component\PayrollWholeCrowns;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceImportService;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceMyUctoTemplate;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendancePamicaTemplate;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceSampleProfiles;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceSourceConfirmationRequired;
 use MyInvoice\Service\Payroll\Import\ImportFiles;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\Time\PayrollTimeImportApprovalService;
+use MyInvoice\Service\Payroll\Time\PayrollTimeImportHourlyAgreementService;
 use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -27,6 +33,9 @@ final class PayrollAttendanceImportAction
 {
     use PayrollActionSupport;
 
+    /** XLSX a CSV z docházkových systémů, XML jen export docházky pro PAMICA. */
+    private const FILE_EXTENSIONS = ['xlsx', 'csv', 'xml'];
+
     public function __construct(
         private readonly AttendanceImportService $imports,
         private readonly PayrollModuleAccess $access,
@@ -34,6 +43,9 @@ final class PayrollAttendanceImportAction
         private readonly IpMatcher $ipMatcher,
         private readonly SupplierAccessResolver $supplierAccess,
         private readonly PayrollTimeImportApprovalService $timeApprovals,
+        private readonly PayrollTimeImportHourlyAgreementService $hourlyAgreementHours,
+        private readonly AttendanceMyUctoTemplate $template,
+        private readonly AttendancePamicaTemplate $pamicaTemplate,
     ) {
     }
 
@@ -47,10 +59,11 @@ final class PayrollAttendanceImportAction
             $preview = $this->imports->preview(
                 $this->currentSupplierId($request),
                 $this->string($body, 'period'),
-                ImportFiles::fromRequest($body['files'] ?? null, ['xlsx', 'csv']),
+                ImportFiles::fromRequest($body['files'] ?? null, self::FILE_EXTENSIONS),
                 $body['rules'] ?? null,
                 $this->profileId($body),
                 $body['components'] ?? null,
+                $this->roundWholeCrowns($body),
             );
         } catch (\InvalidArgumentException|\UnexpectedValueException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
@@ -66,17 +79,30 @@ final class PayrollAttendanceImportAction
         }
         try {
             $body = $this->input($request);
+            $adoptHourlyAgreementHours = ($body['adopt_hourly_agreement_hours'] ?? false) === true;
+            $confirmOrdinaryAgreementMonths = ($body['confirm_ordinary_agreement_months'] ?? false) === true;
+            if ($adoptHourlyAgreementHours
+                && ($error = $this->authorize($request, $response, 'payroll.time.write')) !== null
+            ) {
+                return $error;
+            }
             // Hromadné schválení měsíců při použití dávky je totéž jako
             // dodatečné schválení (approveTimeMonths) — stejné právo.
-            if (($body['approve_clean_time_months'] ?? false) === true
+            if ((($body['approve_clean_time_months'] ?? false) === true || $confirmOrdinaryAgreementMonths)
                 && ($error = $this->authorize($request, $response, 'payroll.approve')) !== null
+            ) {
+                return $error;
+            }
+            // Údaje pro registraci se zapisují na kartu osoby, vztahu a do zákonné evidence.
+            if (($body['fill_registration_data'] ?? false) === true
+                && ($error = $this->authorize($request, $response, 'payroll.person.write')) !== null
             ) {
                 return $error;
             }
             $result = $this->imports->apply(
                 $this->currentSupplierId($request),
                 $this->string($body, 'period'),
-                ImportFiles::fromRequest($body['files'] ?? null, ['xlsx', 'csv']),
+                ImportFiles::fromRequest($body['files'] ?? null, self::FILE_EXTENSIONS),
                 $body['rules'] ?? null,
                 $body['links'] ?? null,
                 ($body['save_links'] ?? false) === true,
@@ -91,7 +117,15 @@ final class PayrollAttendanceImportAction
                 ($body['approve_clean_time_months'] ?? false) === true,
                 ($body['materialize_absence_compensations'] ?? false) === true,
                 ($body['create_deductions'] ?? false) === true,
+                ($body['confirm_source_checks'] ?? false) === true,
+                ($body['fill_registration_data'] ?? false) === true,
+                ($body['adopt_probable_earnings'] ?? false) === true,
+                $this->roundWholeCrowns($body),
+                $adoptHourlyAgreementHours,
+                $confirmOrdinaryAgreementMonths,
             );
+        } catch (AttendanceSourceConfirmationRequired $e) {
+            return Json::error($response, 'source_confirmation_required', $e->getMessage(), 409, ['source_checks' => $e->checks]);
         } catch (\InvalidArgumentException|\UnexpectedValueException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
@@ -118,6 +152,9 @@ final class PayrollAttendanceImportAction
                 'time_summary_exceptions' => count(is_array($timeSummary['exceptions'] ?? null) ? $timeSummary['exceptions'] : []),
                 'time_months_approved' => $timeApproval['approved'] ?? 0,
                 'time_approval_exceptions' => self::exceptionCodes($timeApproval),
+                'hourly_agreement_hours_adopted' => $result['hourly_agreement_hours']['adopted'] ?? 0,
+                'hourly_agreement_months_approved' => $result['hourly_agreement_hours']['approved'] ?? 0,
+                'hourly_agreement_exceptions' => self::exceptionCodes($result['hourly_agreement_hours'] ?? null),
                 'absence_compensations_created' => is_array($result['absence_compensation'] ?? null)
                     ? ($result['absence_compensation']['created'] ?? 0)
                     : null,
@@ -131,6 +168,47 @@ final class PayrollAttendanceImportAction
         );
 
         return Json::ok($response, $result, 201);
+    }
+
+    /** @param array{id:string} $args */
+    public function adoptHourlyAgreementHours(Request $request, Response $response, array $args): Response
+    {
+        if (($error = $this->authorize($request, $response, 'payroll.time.write')) !== null) {
+            return $error;
+        }
+        $supplierId = $this->currentSupplierId($request);
+        $importId = (int) $args['id'];
+        try {
+            $body = $this->input($request);
+            $confirmOrdinaryMonths = ($body['confirm_ordinary_agreement_months'] ?? false) === true;
+            if ($confirmOrdinaryMonths && ($error = $this->authorize($request, $response, 'payroll.approve')) !== null) {
+                return $error;
+            }
+            $result = $this->hourlyAgreementHours->adopt($supplierId, $importId, $this->userId($request), $confirmOrdinaryMonths);
+        } catch (\OutOfBoundsException $e) {
+            return Json::error($response, 'not_found', $e->getMessage(), 404);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        unset($result['employment_ids'], $result['already_adopted_ids']);
+        $this->logger->log(
+            'payroll.attendance_import.hourly_agreement_hours_adopted',
+            $this->userId($request),
+            'payroll_attendance_import',
+            $importId,
+            [
+                'adopted' => $result['adopted'],
+                'already_adopted' => $result['already_adopted'],
+                'approved' => $result['approved'],
+                'already_approved' => $result['already_approved'],
+                'exceptions' => self::exceptionCodes($result),
+            ],
+            $this->ipMatcher->clientIpFromRequest($this->serverParams($request)),
+            $request->getHeaderLine('User-Agent'),
+            $supplierId,
+        );
+
+        return Json::ok($response, ['hourly_agreement_hours' => $result]);
     }
 
     /**
@@ -209,7 +287,7 @@ final class PayrollAttendanceImportAction
                 $this->userId($request),
                 $this->ipMatcher->clientIpFromRequest($this->serverParams($request)),
                 $request->getHeaderLine('User-Agent'),
-                isset($body['files']) ? ImportFiles::fromRequest($body['files'], ['xlsx', 'csv']) : null,
+                isset($body['files']) ? ImportFiles::fromRequest($body['files'], self::FILE_EXTENSIONS) : null,
                 $body['rules'] ?? null,
                 $this->profileId($body),
                 $body['components'] ?? null,
@@ -311,15 +389,59 @@ final class PayrollAttendanceImportAction
         return Json::ok($response, ['deleted' => true]);
     }
 
-    /** Obnoví vzorový profil GIRITON (třeba po omylem smazaném). */
+    /**
+     * Obnoví vestavěný vzor (třeba po omylem smazaném). `sample_key` vybírá
+     * vzor; bez něj GIRITON, jako dřív.
+     */
     public function restoreSampleProfile(Request $request, Response $response): Response
     {
         if (($error = $this->authorize($request, $response, 'payroll.settings')) !== null) {
             return $error;
         }
-        $result = $this->imports->restoreSampleProfile($this->currentSupplierId($request), $this->userId($request));
+        $key = $this->input($request)['sample_key'] ?? AttendanceSampleProfiles::GIRITON;
+        if (!AttendanceSampleProfiles::isKey($key)) {
+            return Json::error($response, 'validation_failed', 'Neznámý vzor profilu mapování.', 422);
+        }
+        $result = $this->imports->restoreSampleProfile($this->currentSupplierId($request), $this->userId($request), $key);
 
         return Json::ok($response, $result, $result['restored'] ? 201 : 200);
+    }
+
+    /**
+     * Šablona ke vzoru: XLSX pro Vzor MyÚčto (s ukázkovými řádky a návodem),
+     * `?sample=pamica` ukázkový XML export pro PAMICA za `?period=RRRR-MM`
+     * (výchozí minulý měsíc). Jen smyšlené osoby, žádná data firmy; právo
+     * stejné jako načtení profilů a náhled.
+     */
+    public function template(Request $request, Response $response): Response
+    {
+        if (($error = $this->authorize($request, $response, 'payroll.inputs.write')) !== null) {
+            return $error;
+        }
+        $query = $request->getQueryParams();
+        $sample = $query['sample'] ?? AttendanceSampleProfiles::MYUCTO;
+        if ($sample === AttendanceSampleProfiles::PAMICA) {
+            $period = $query['period'] ?? null;
+            try {
+                $file = $this->pamicaTemplate->build(
+                    is_string($period) && $period !== '' ? $period : (new \DateTimeImmutable('first day of last month'))->format('Y-m'),
+                );
+            } catch (\InvalidArgumentException $e) {
+                return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+            }
+        } elseif ($sample === AttendanceSampleProfiles::MYUCTO) {
+            $file = $this->template->build();
+        } else {
+            return Json::error($response, 'validation_failed', 'Ke vzoru není šablona ke stažení.', 422);
+        }
+        $response->getBody()->write($file['bytes']);
+
+        return $response
+            ->withHeader('Content-Type', $file['mime'])
+            ->withHeader('Content-Disposition', 'attachment; filename="' . $file['filename'] . '"')
+            ->withHeader('X-Content-Type-Options', 'nosniff')
+            ->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('Content-Length', (string) strlen($file['bytes']));
     }
 
     /**
@@ -404,7 +526,7 @@ final class PayrollAttendanceImportAction
 
     private function authorize(Request $request, Response $response, string $permission): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -427,6 +549,25 @@ final class PayrollAttendanceImportAction
         }
 
         return $profileId;
+    }
+
+    /**
+     * Zaokrouhlení částek na celé koruny: výslovná volba, jinak zapnuté za
+     * měsíce vykazované přes JMHZ ({@see PayrollWholeCrowns::jmhzPeriod()}).
+     *
+     * @param array<string,mixed> $body
+     */
+    private function roundWholeCrowns(array $body): bool
+    {
+        $value = $body['round_whole_crowns'] ?? null;
+        if (is_bool($value)) {
+            return $value;
+        }
+        $period = $body['period'] ?? null;
+
+        return is_string($period)
+            && preg_match('/^\d{4}-\d{2}$/D', $period) === 1
+            && PayrollWholeCrowns::jmhzPeriod($period . '-01');
     }
 
     /** @return array<string,mixed> */

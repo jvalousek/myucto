@@ -9,6 +9,26 @@ use PHPUnit\Framework\TestCase;
 
 final class PayslipDocumentSnapshotMapperTest extends TestCase
 {
+    public function testHourlySnapshotRoundTripsWithoutChangingMonthlySnapshotShape(): void
+    {
+        $mapper = new PayslipDocumentSnapshotMapper();
+        $monthly = $mapper->attach($this->inputSnapshot(), $this->calculatedResult())['people'][0]['payslip_document'];
+        self::assertArrayNotHasKey('hourly_claims', $monthly);
+        $input = $this->inputSnapshot();
+        $source = \MyInvoice\Tests\Fixtures\Payroll\SyntheticHourlyPayslipFixture::source(480000, 30000);
+        $input['people'][0]['employments'][0]['inputs'][0]['hourly_calculation'] = $source;
+        $input['people'][0]['employments'][0]['hourly_wage_claims'] = [$source];
+        $result = $mapper->attach($input, $this->calculatedResult())['people'][0]['payslip_document'];
+        self::assertSame('payroll-payslip-document.v3', $result['schema_version']);
+        self::assertSame('160 h', $result['income_lines'][0]['hourly_detail']['quantity_text']);
+        self::assertSame(30000, $result['hourly_claims'][0]['segments'][0]['rate_minor']);
+        $hydrated = (new \MyInvoice\Service\Payroll\Document\PayslipDocumentSnapshotHydrator())->hydrate($result, 'rev-synthetic', str_repeat('a', 64), '2026-07');
+        self::assertSame($result['hourly_claims'], $hydrated->hourlyClaims);
+        unset($result['hourly_claims'], $result['income_lines'][0]['hourly_detail']);
+        $result['schema_version'] = 'payroll-payslip-document.v2';
+        self::assertSame($monthly, $result);
+    }
+
     public function testAttachesCompleteValidatedSnapshotForCalculatedPerson(): void
     {
         $result = (new PayslipDocumentSnapshotMapper())->attach(
@@ -16,6 +36,7 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
             $this->calculatedResult(),
         );
 
+        self::assertSame('79bbf40cb52321e781882ef86eb4ea4203788a017d046955e0d89df63541c642', hash('sha256', json_encode($result, JSON_THROW_ON_ERROR)));
         $document = $result['people'][0]['payslip_document'];
         self::assertSame('payroll-payslip-document.v2', $document['schema_version']);
         self::assertSame('Syntetická společnost s.r.o.', $document['employer_name']);
@@ -60,6 +81,42 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
         self::assertSame('331', $document['gross_liability_account']);
         self::assertSame('524', $document['insurance_expense_account']);
         self::assertSame('336', $document['insurance_liability_account']);
+    }
+
+    /**
+     * Od roku 2027 není daň ze samostatného základu podle § 6 odst. 4 ZDP
+     * srážkovou daní, ale zálohou (zák. č. 360/2025 Sb.) — páska ji tak musí
+     * pojmenovat. Rok 2026 zůstává „Srážková daň".
+     */
+    public function testSeparateBaseTaxIsLabelledByTheRegime(): void
+    {
+        $labels = [];
+        foreach ([null, 'separate-advance'] as $regime) {
+            $result = $this->calculatedResult();
+            $person = &$result['people'][0];
+            $person['statutory']['income_tax']['withholding_tax_minor_units'] = 10_000;
+            $person['statutory']['net_pay']['withholding_tax_minor_units'] = 10_000;
+            $person['statutory']['net_pay']['net_payable_minor_units'] = 4_266_300;
+            $person['statutory']['net_payable_minor_units'] = 4_266_300;
+            $person['payable_after_enforcement_minor'] = 4_266_300;
+            if ($regime !== null) {
+                $person['statutory']['income_tax']['calculation_date'] = '2027-01-31';
+                $person['statutory']['income_tax']['separate_base_regime'] = $regime;
+            }
+            unset($person);
+
+            $document = (new PayslipDocumentSnapshotMapper())->attach(
+                $this->inputSnapshot(),
+                $result,
+            )['people'][0]['payslip_document'];
+            $labels[] = $document['other_deduction_lines'][0]['label'];
+            self::assertSame(10_000, $document['other_deduction_lines'][0]['amount_minor_units']);
+        }
+
+        self::assertSame([
+            'Srážková daň',
+            'Záloha na daň ze samostatného základu (§ 6 odst. 4 ZDP)',
+        ], $labels);
     }
 
     /** Účtová osnova běžně používá analytiky s tečkou (např. 522.100). */

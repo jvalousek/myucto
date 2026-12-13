@@ -8,7 +8,9 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Support\CompanyIdNormalizer;
+use MyInvoice\Support\PohodaPaymentType;
 
 /**
  * Stormware Pohoda XML data package exporter.
@@ -131,7 +133,7 @@ final class PohodaXmlExporter
     {
         $invoices = [];
         foreach ($invoiceIds as $id) {
-            $inv = $this->repo->find((int) $id);
+            $inv = $this->repo->find((int) $id, includeImportedCzk: true);
             if ($inv !== null && $inv['invoice_type'] !== 'cancellation') {
                 $invoices[] = $inv;
             }
@@ -230,7 +232,10 @@ final class PohodaXmlExporter
             // Variabilní symbol je platební pole Pohody → musí být číselný (max 10). `varsymbol`
             // může nést nečíselné znaky (číslo dokladu dodavatele i naše řada `2026-00001`),
             // proto normalizujeme stejně jako pro banku/QR. Prázdný symVar neemitujeme.
-            $symVar = VariableSymbolNormalizer::forPayment($vs);
+            // Vydaná faktura může nést samostatný platební VS (payment_variable_symbol).
+            $symVar = $isPurchase
+                ? VariableSymbolNormalizer::forPayment($vs)
+                : VariableSymbolNormalizer::forInvoicePayment($invoice);
             if ($symVar !== '') {
                 $this->el($dom, $hdr, self::NS_INV, 'inv:symVar', $symVar);
             }
@@ -284,6 +289,13 @@ final class PohodaXmlExporter
                 $this->el($dom, $hdr, self::NS_INV, 'inv:numberOrder', mb_substr($orderNumber, 0, self::DOCUMENT_NUMBER_LIMIT));
             }
 
+            $paymentType = PohodaPaymentType::toPohoda($invoice['payment_method'] ?? null);
+            if ($paymentType !== null) {
+                $payment = $dom->createElementNS(self::NS_INV, 'inv:paymentType');
+                $this->el($dom, $payment, self::NS_TYP, 'typ:paymentType', $paymentType);
+                $hdr->appendChild($payment);
+            }
+
             // Účet / středisko / činnost / zakázka (per-supplier)
             if (!empty($cfg['pohoda_account_code'])) {
                 $this->codeRef($dom, $hdr, 'inv:account', (string) $cfg['pohoda_account_code']);
@@ -326,9 +338,8 @@ final class PohodaXmlExporter
 
             $inv->appendChild($hdr);
 
-            // Foreign currency? Pak summary musí mít jak homeCurrency (CZK z czk_recap),
-            // tak foreignCurrency (EUR + kurz). Položky pro foreign-currency fakturu jdou
-            // do inv:foreignCurrency (Pohoda si CZK dopočítá z global kurzu).
+            // Cizoměnový doklad nese v rekapitulaci měnu i Kč. Má-li převzaté Kč
+            // i na položkách, zapíší se vedle částek v měně dokladu.
             $invCurrency = (string) ($invoice['currency'] ?? 'CZK');
             $isForeign = $invCurrency !== 'CZK';
             $exchangeRate = $isForeign ? (float) ($invoice['exchange_rate'] ?? 1.0) : 1.0;
@@ -336,6 +347,17 @@ final class PohodaXmlExporter
             // Detail (položky)
             $detail = $dom->createElementNS(self::NS_INV, 'inv:invoiceDetail');
             foreach ($invoice['items'] ?? [] as $item) {
+                // Textový řádek (InvoiceItemKind::TEXT) = textová položka Pohody: jen
+                // <inv:text> bez množství, sazby a cen (invoiceItemType má vše minOccurs=0).
+                // Delší text se rozdělí na víc položek, ať ho limit 90 znaků neusekne.
+                if (InvoiceItemKind::isText($item)) {
+                    foreach (self::textChunks((string) ($item['description'] ?? ''), 90) as $chunk) {
+                        $row = $dom->createElementNS(self::NS_INV, 'inv:invoiceItem');
+                        $this->el($dom, $row, self::NS_INV, 'inv:text', $chunk);
+                        $detail->appendChild($row);
+                    }
+                    continue;
+                }
                 $row = $dom->createElementNS(self::NS_INV, 'inv:invoiceItem');
                 // Pohoda invoice.xsd omezuje text položky na 90 znaků (facet maxLength) —
                 // delší popisy ořízneme, jinak XSD validace spadne (mb_substr kvůli diakritice).
@@ -371,13 +393,23 @@ final class PohodaXmlExporter
                 $block = $dom->createElementNS(self::NS_INV, $blockName);
                 // payVAT=false → unitPrice musí být BEZ DPH. V režimu „ceny s DPH" nese
                 // unit_price_without_vat brutto, proto dopočítáme netto z řádkového základu.
-                $preciseTimeRate = TimeBillingExport::usesPreciseHourlyRate($item);
+                $preciseUnitPrice = TimeBillingExport::usesPreciseUnitPrice($item);
                 $unitPriceNet = (!empty($invoice['prices_include_vat']) && $qtyItem != 0.0)
-                    ? round(((float) ($item['total_without_vat'] ?? 0)) / $qtyItem, $preciseTimeRate ? 6 : 2)
+                    ? round(((float) ($item['total_without_vat'] ?? 0)) / $qtyItem, $preciseUnitPrice ? 6 : 2)
                     : (float) $item['unit_price_without_vat'];
-                $unitPrice = TimeBillingExport::usesPreciseHourlyRate($item)
+                $unitPrice = TimeBillingExport::usesPreciseUnitPrice($item)
                     ? TimeBillingExport::formatRate($unitPriceNet)
                     : $this->fmt($unitPriceNet);
+                if ($isForeign && isset($item['import_tax_base_czk'], $item['import_tax_vat_czk'])) {
+                    $baseCzk = (float) $item['import_tax_base_czk'];
+                    $vatCzk = (float) $item['import_tax_vat_czk'];
+                    $home = $dom->createElementNS(self::NS_INV, 'inv:homeCurrency');
+                    $this->el($dom, $home, self::NS_TYP, 'typ:unitPrice', $this->fmt($qtyItem != 0.0 ? $baseCzk / $qtyItem : 0.0));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:price', $this->fmt($baseCzk));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:priceVAT', $this->fmt($vatCzk));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:priceSum', $this->fmt($baseCzk + $vatCzk));
+                    $row->appendChild($home);
+                }
                 $this->el($dom, $block, self::NS_TYP, 'typ:unitPrice', $unitPrice);
                 $this->el($dom, $block, self::NS_TYP, 'typ:price',     $this->fmt((float) ($item['total_without_vat'] ?? 0)));
                 $this->el($dom, $block, self::NS_TYP, 'typ:priceVAT',  $this->fmt((float) ($item['total_vat'] ?? 0)));
@@ -397,7 +429,7 @@ final class PohodaXmlExporter
             $bd = $invoice['vat_breakdown'] ?? [];
 
             // homeCurrency = VŽDY v CZK. Pro CZK fakturu z totals/vat_breakdown, pro
-            // foreign fakturu primárně z czk_recap (přepočet ČNB kurzem po sazbách).
+            // cizoměnovou fakturu primárně z czk_recap.
             // Když czk_recap chybí (typicky přijaté faktury), přepočteme buckety z měny
             // dokladu na CZK kurzem — jinak by homeCurrency nesla cizoměnové částky
             // označené jako CZK. (Pohoda u cizoměnového dokladu CZK stranu sice ignoruje
@@ -428,11 +460,15 @@ final class PohodaXmlExporter
             $this->el($dom, $homeCurrency, self::NS_TYP, 'typ:price3VAT', $this->fmt($homeBuckets['thirdVat']));
             $this->el($dom, $homeCurrency, self::NS_TYP, 'typ:price3Sum', $this->fmt($homeBuckets['third'] + $homeBuckets['thirdVat']));
             // `round` je typ:typeRound = xsd:choice → musí obalit <typ:priceRound>, ne nést
-            // prostou hodnotu. Emitujeme jen u CZK dokladu s reálným zaokrouhlením.
+            // prostou hodnotu.
             // POZOR: `typeCurrencyHome` NEMÁ `priceSum` — celkovou částku si Pohoda dopočítá
             // z bucketů + round (dřív tu byl neplatný <typ:priceSum>).
-            $rounding = (float) ($totals['rounding'] ?? 0);
-            if (!$isForeign && $rounding !== 0.0) {
+            $rounding = $isForeign ? 0.0 : (float) ($totals['rounding'] ?? 0);
+            if ($isForeign && isset($invoice['import_total_with_vat_czk'], $invoice['import_total_without_vat_czk'], $invoice['import_total_vat_czk'])) {
+                $rounding = round((float) $invoice['import_total_with_vat_czk']
+                    - (float) $invoice['import_total_without_vat_czk'] - (float) $invoice['import_total_vat_czk'], 2);
+            }
+            if ($rounding !== 0.0) {
                 $roundWrap = $dom->createElementNS(self::NS_TYP, 'typ:round');
                 $this->el($dom, $roundWrap, self::NS_TYP, 'typ:priceRound', $this->fmt($rounding));
                 $homeCurrency->appendChild($roundWrap);
@@ -460,6 +496,40 @@ final class PohodaXmlExporter
         }
 
         return (string) $dom->saveXML();
+    }
+
+    /**
+     * Rozdělí text na kusy do $limit znaků, po slovech (slovo delší než limit natvrdo).
+     * Konce řádků se slijí do mezer, prázdný text nedá žádný kus.
+     *
+     * @return list<string>
+     */
+    private static function textChunks(string $text, int $limit): array
+    {
+        $words = preg_split('/\s+/u', trim($text), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $chunks = [];
+        $current = '';
+        foreach ($words as $word) {
+            while (mb_strlen($word) > $limit) {
+                if ($current !== '') {
+                    $chunks[] = $current;
+                    $current = '';
+                }
+                $chunks[] = mb_substr($word, 0, $limit);
+                $word = mb_substr($word, $limit);
+            }
+            $candidate = $current === '' ? $word : $current . ' ' . $word;
+            if (mb_strlen($candidate) > $limit) {
+                $chunks[] = $current;
+                $current = $word;
+            } else {
+                $current = $candidate;
+            }
+        }
+        if ($current !== '') {
+            $chunks[] = $current;
+        }
+        return $chunks;
     }
 
     /** <inv:account><typ:ids>CODE</typ:ids></inv:account> */

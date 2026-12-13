@@ -76,7 +76,7 @@ final class TrackingAllocationService
         return json_encode($normalized, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     }
 
-    public function postLine(int $supplierId, string $docType, int $warehouseId, ?int $warehouseToId, array $line): void
+    public function postLine(int $supplierId, string $docType, int $warehouseId, ?int $warehouseToId, array $line, ?string $docDate = null): void
     {
         $mode = (string) ($line['tracking_mode'] ?? 'none');
         $allocations = $line['tracking_allocations'] ?? [];
@@ -118,7 +118,7 @@ final class TrackingAllocationService
                 $this->tracking->insertAllocation($supplierId, (int) $line['id'], $unit['id'], $warehouseId, $fromLocation, 'in', (string) $entry['quantity']);
                 continue;
             }
-            $this->assertAvailable($supplierId, $unit, $warehouseId, $fromLocation, $qtyT);
+            $this->assertAvailable($supplierId, $unit, $warehouseId, $fromLocation, $qtyT, $mode === 'serial' ? $docDate : null);
             $this->tracking->insertAllocation($supplierId, (int) $line['id'], $unit['id'], $warehouseId, $fromLocation, 'out', (string) $entry['quantity']);
             if ($docType === 'transfer') {
                 if ($warehouseToId === null) throw new StockException('invalid_document', 'Převodka nemá cílový sklad.', 422);
@@ -166,8 +166,34 @@ final class TrackingAllocationService
         if ($direction !== null && !in_array($direction, ['in', 'out'], true)) {
             throw new \InvalidArgumentException('Neplatný směr skladové alokace.');
         }
+        return self::canonicalAllocations($this->tracking->allocationsForLine($supplierId, $lineId), $direction);
+    }
+
+    /**
+     * Stejné jako {@see canonicalAllocationsForLine()} pro více řádků jedním dotazem.
+     *
+     * @param list<int> $lineIds
+     * @return array<int,list<array<string,mixed>>> řádek => alokace (řádek bez alokací chybí)
+     */
+    public function canonicalAllocationsForLines(int $supplierId, array $lineIds, ?string $direction = null): array
+    {
+        if ($direction !== null && !in_array($direction, ['in', 'out'], true)) {
+            throw new \InvalidArgumentException('Neplatný směr skladové alokace.');
+        }
         $result = [];
-        foreach ($this->tracking->allocationsForLine($supplierId, $lineId) as $allocation) {
+        foreach ($this->tracking->allocationsForLines($supplierId, $lineIds) as $lineId => $allocations) {
+            $canonical = self::canonicalAllocations($allocations, $direction);
+            if ($canonical !== []) {
+                $result[$lineId] = $canonical;
+            }
+        }
+        return $result;
+    }
+
+    private static function canonicalAllocations(array $allocations, ?string $direction): array
+    {
+        $result = [];
+        foreach ($allocations as $allocation) {
             if ($direction !== null && $allocation['direction'] !== $direction) continue;
             $result[] = [
                 'stock_tracking_unit_id' => (int) $allocation['stock_tracking_unit_id'],
@@ -183,6 +209,18 @@ final class TrackingAllocationService
         return $result;
     }
 
+    /**
+     * Identitní klíč sledované jednotky (`stock_tracking_units.tracking_key`): sériové číslo,
+     * jinak kód šarže s datem expirace. Jediné místo, které klíč skládá při zakládání
+     * i opravě šarže ({@see TrackingUnitRenameService}).
+     */
+    public static function trackingKey(?string $serial, ?string $lot, ?string $expiresOn): string
+    {
+        return $serial !== null
+            ? 'serial:' . $serial
+            : 'lot:' . (string) $lot . '|' . (string) ($expiresOn ?? '');
+    }
+
     private function resolveUnit(int $supplierId, int $itemId, string $mode, array $entry, bool $allowCreate): array
     {
         $id = (int) ($entry['stock_tracking_unit_id'] ?? 0);
@@ -191,9 +229,7 @@ final class TrackingAllocationService
             if ($unit === null || $unit['tracking_type'] !== $mode) throw new StockException('tracking_not_found', 'Sledovaná jednotka nenalezena pro tuto kartu.', 422);
             return $unit;
         }
-        $key = $mode === 'serial'
-            ? 'serial:' . (string) $entry['serial_number']
-            : 'lot:' . (string) $entry['lot_code'] . '|' . (string) ($entry['expires_on'] ?? '');
+        $key = self::trackingKey($entry['serial_number'] ?? null, $entry['lot_code'] ?? null, $entry['expires_on'] ?? null);
         $unit = $this->tracking->findUnitByKey($supplierId, $itemId, $key, true);
         if ($unit !== null) return $unit;
         if (!$allowCreate) throw new StockException('tracking_not_found', 'Sériové číslo nebo šarže nejsou na kartě evidovány.', 422);
@@ -219,9 +255,10 @@ final class TrackingAllocationService
         return (int) $location['id'];
     }
 
-    private function assertAvailable(int $supplierId, array $unit, int $warehouseId, ?int $locationId, int $requestedT): void
+    private function assertAvailable(int $supplierId, array $unit, int $warehouseId, ?int $locationId, int $requestedT, ?string $assignmentAsOf = null): void
     {
-        $availableT = $this->tracking->balance($supplierId, (int) $unit['id'], $warehouseId, $locationId);
+        $assignmentDate = $assignmentAsOf !== null && $assignmentAsOf < date('Y-m-d') ? $assignmentAsOf : null;
+        $availableT = $this->tracking->balance($supplierId, (int) $unit['id'], $warehouseId, $locationId, assignmentAsOf: $assignmentDate);
         if ($availableT < $requestedT) {
             throw new StockException('tracking_insufficient_stock', 'Na zvolené šarži, sériovém čísle nebo lokaci není dostatečný stav.', 409, [
                 'stock_tracking_unit_id' => (int) $unit['id'],

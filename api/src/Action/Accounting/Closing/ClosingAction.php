@@ -8,8 +8,12 @@ use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingFrameworkRepository;
+use MyInvoice\Service\Accounting\AccountingFrameworkService;
 use MyInvoice\Service\Accounting\Closing\ClosingException;
 use MyInvoice\Service\Accounting\Closing\ClosingService;
+use MyInvoice\Service\Accounting\Closing\ClosingSteps;
+use MyInvoice\Service\Accounting\Closing\MisclassifiedClosingEntries;
 use MyInvoice\Service\Accounting\FindingRemedyService;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Bank\Match\PaymentMatchAuditChecker;
@@ -50,10 +54,8 @@ final class ClosingAction
     use AccountingActionSupport;
     use GuardsAccountingMode;
 
-    private const RUNNABLE_STEPS  = ['precheck', 'depreciation', 'fx_revaluation', 'estimates', 'deferrals', 'provisions', 'income_tax', 'deferred_tax', 'stock'];
-    private const REVERTIBLE_STEPS = ['precheck', 'depreciation', 'fx_revaluation', 'estimates', 'deferrals', 'provisions', 'income_tax', 'deferred_tax', 'stock', 'close_books', 'open_next'];
-    private const ASSIST_STEPS = ['estimates', 'deferrals'];
     private const ASSIST_RULE_KEYS = [
+        'provisions' => ['reserve.repairs.create', 'reserve.repairs.release'],
         'estimates' => ['estimate.asset', 'estimate.liability'],
         'deferrals' => ['accrual.prepaid.expense', 'accrual.accrued.expense', 'accrual.deferred.revenue', 'accrual.accrued.revenue', 'accrual.small_asset.defer'],
     ];
@@ -123,6 +125,27 @@ final class ClosingAction
         return Json::ok($response, $data);
     }
 
+    public function fxCasePreview(Request $request, Response $response, array $args): Response
+    {
+        if (!RequestAuthorization::actsAsSession($request)) return Json::error($response, 'fx_case_session_only', 'Posouzení kurzových případů je dostupné pouze v přihlášené relaci.', 403);
+        if (!$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $body = $request->getParsedBody();
+        if (!is_array($body) || array_diff(array_keys($body), ['account_decisions', 'case_decisions', 'securities_evidence']) !== []
+            || !is_array($body['account_decisions'] ?? null) || !is_array($body['case_decisions'] ?? null)
+            || ($body['account_decisions'] !== [] && array_is_list($body['account_decisions'])) || !array_is_list($body['case_decisions'])
+            || (array_key_exists('securities_evidence', $body) && (!is_array($body['securities_evidence']) || array_is_list($body['securities_evidence'])))) {
+            return Json::error($response, 'validation_failed', 'Zadejte strukturované posouzení účtů a úplný seznam doložených účetních případů.', 422);
+        }
+        try {
+            $data = $this->closing->fxPreview($supplierId, (int) ($args['id'] ?? 0), [], $body['account_decisions'], $body['case_decisions'], $body['securities_evidence'] ?? null);
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Náhled kurzových případů selhal');
+        }
+        return Json::ok($response, $data);
+    }
+
     /**
      * Náhled kurzových rozdílů k rozvahovému dni (R10) — bez zápisu. Volitelný
      * query param bank_rows (JSON pole {account_code, currency_code, foreign_balance});
@@ -145,13 +168,68 @@ final class ClosingAction
         $bankRows = $this->parseBankRows($raw, $response, $err);
         if ($bankRows === null) return $err;
 
+        $accountDecisions = null;
+        if (array_key_exists('account_decisions', $request->getQueryParams())) {
+            $rawDecisions = $request->getQueryParams()['account_decisions'];
+            $accountDecisions = is_string($rawDecisions) ? json_decode($rawDecisions, true) : null;
+            if (!is_array($accountDecisions) || ($accountDecisions !== [] && array_is_list($accountDecisions))) {
+                return Json::error($response, 'validation_failed', 'Posouzení účtů musí být platný JSON objekt.', 422);
+            }
+        }
         try {
-            $data = $this->closing->fxPreview($supplierId, $periodId, $bankRows);
+            $data = $this->closing->fxPreview($supplierId, $periodId, $bankRows, $accountDecisions);
         } catch (\Throwable $e) {
             return $this->mapError($response, $e, 'Náhled kurzových rozdílů selhal');
         }
 
         return Json::ok($response, $data);
+    }
+
+    /** Rozhodnutí účetní o dokladech bez doloženého zůstatku v cizí měně (krok Kurzové rozdíly). */
+    public function fxDecisions(Request $request, Response $response, array $args): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        try {
+            $data = $this->closing->fxSettlementDecisions($supplierId, (int) ($args['id'] ?? 0));
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Načtení rozhodnutí o kurzových rozdílech selhalo');
+        }
+        return Json::ok($response, ['items' => $data]);
+    }
+
+    /**
+     * Uloží rozhodnutí pro dávku dokladů: `decision` ledger|home, povinné `reason`,
+     * `documents` [{doc_type, doc_id, account_id, currency_code}]. Dávka se přijme celá, nebo vůbec.
+     */
+    public function fxDecide(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requireClose($request, $response, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $body = $request->getParsedBody();
+        if (!is_array($body) || !is_string($body['decision'] ?? null) || !is_string($body['reason'] ?? null) || !is_array($body['documents'] ?? null)) {
+            return Json::error($response, 'validation_failed', 'Zadejte rozhodnutí, odůvodnění a seznam dokladů.', 422);
+        }
+        try {
+            $data = $this->closing->decideFxSettlement($supplierId, (int) ($args['id'] ?? 0), $body['decision'], $body['reason'], $body['documents'], $this->auditMeta($request));
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Uložení rozhodnutí o kurzových rozdílech selhalo');
+        }
+        return Json::ok($response, $data, 201);
+    }
+
+    public function fxRevokeDecision(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requireClose($request, $response, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        try {
+            $this->closing->revokeFxSettlementDecision($supplierId, (int) ($args['id'] ?? 0), (int) ($args['decisionId'] ?? 0), $this->auditMeta($request));
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Zrušení rozhodnutí o kurzových rozdílech selhalo');
+        }
+        return Json::ok($response, ['revoked' => true]);
     }
 
     /**
@@ -365,6 +443,70 @@ final class ClosingAction
      * Náhled OP k pohledávkám k rozvahovému dni (D9) — aging 311 + návrh §8a/§8c.
      *   GET /api/accounting/periods/{id}/closing/provisions-preview
      */
+    public function legalProvisionsWorkspace(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        try {
+            return Json::ok($response, (new \MyInvoice\Service\Accounting\Closing\AssetReserveWorkspace($this->db, $this->closing))->read($supplierId, (int) $args['id'], $request->getQueryParams(), false));
+        } catch (\Throwable $e) { return $this->mapError($response, $e, 'Podklady rezervy se nepodařilo načíst'); }
+    }
+
+    public function assetReserveWorkspace(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        if (!$this->requirePermission($request, $response, 'assets', AccessLevel::READ, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        try {
+            return Json::ok($response, (new \MyInvoice\Service\Accounting\Closing\AssetReserveWorkspace($this->db, $this->closing))->read($supplierId, (int) $args['id'], $request->getQueryParams()));
+        } catch (\Throwable $e) { return $this->mapError($response, $e, 'Podklady rezervy se nepodařilo načíst'); }
+    }
+
+    public function assetReservePreview(Request $request, Response $response, array $args): Response
+    {
+        return $this->assetReserveRequest($request, $response, $args, 'preview');
+    }
+
+    public function assetReserveCorrectionPreview(Request $request, Response $response, array $args): Response
+    {
+        return $this->assetReserveRequest($request, $response, $args, 'correction-preview');
+    }
+
+    public function assetReserveCorrect(Request $request, Response $response, array $args): Response
+    {
+        return $this->assetReserveRequest($request, $response, $args, 'correct');
+    }
+
+    private function assetReserveRequest(Request $request, Response $response, array $args, string $operation): Response
+    {
+        if ($operation === 'correct') {
+            if (!$this->requireClose($request, $response, $err)) return $err;
+        } elseif (!$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        if (!$this->requirePermission($request, $response, 'assets', AccessLevel::READ, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $body = (array) ($request->getParsedBody() ?? []);
+        if ($operation !== 'preview' && !in_array($body['mode'] ?? null, ['same_period', 'prospective_closed_history'], true)) {
+            return Json::error($response, 'validation_failed', 'Vyberte způsob opravy zdroje.', 422);
+        }
+        if ($operation === 'correct') {
+            $version = $this->rowVersion($request, $response, $err, $body);
+            if ($version === null) return $err;
+            $body['row_version'] = $version;
+        }
+        try {
+            $id = (int) $args['id'];
+            $data = match ($operation) {
+                'preview' => $this->closing->assetReservePreview($supplierId, $id, is_array($body['reserve_source'] ?? null) ? $body['reserve_source'] : [], $body['amount'] ?? null),
+                'correction-preview' => $this->closing->assetReserveCorrectionPreview($supplierId, $id, $body),
+                'correct' => $this->closing->correctAssetReserveSource($supplierId, $id, $body, $this->auditMeta($request)),
+            };
+            return Json::ok($response, $data);
+        } catch (\Throwable $e) { return $this->mapError($response, $e, 'Doložený zdroj rezervy se nepodařilo zpracovat'); }
+    }
+
     public function provisionsPreview(Request $request, Response $response, array $args): Response
     {
         $supplierId = $this->currentSupplierId($request);
@@ -432,6 +574,26 @@ final class ClosingAction
     }
 
     /**
+     * Náhled časového rozlišení výnosů příštích období — návrh 6xx/384 z řádků vydaných
+     * faktur označených obdobím od–do (accrual_from/accrual_to).
+     *   GET /api/accounting/periods/{id}/closing/deferred-revenue-accrual-preview
+     */
+    public function deferredRevenueAccrualPreview(Request $request, Response $response, array $args): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $periodId = (int) ($args['id'] ?? 0);
+
+        try {
+            $data = $this->closing->deferredRevenueAccrualPreview($supplierId, $periodId);
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Náhled časového rozlišení výnosů příštích období selhal');
+        }
+
+        return Json::ok($response, $data);
+    }
+
+    /**
      * Heuristický návrh dohadných položek pasivních (389) — opakující se náklad, jehož
      * faktura za poslední měsíc roku k rozvahovému dni nedorazila. Read-only, žádný zápis.
      *   GET /api/accounting/periods/{id}/closing/estimates-suggest
@@ -471,12 +633,52 @@ final class ClosingAction
     }
 
     /**
+     * Náhled převodu podílu na výsledku hospodaření společníkům (v.o.s., k.s.) — výsledek,
+     * podíl, rozpis po společnících a předpis. Tělo `partners` (volitelné) = rozpracovaný
+     * seznam z formuláře; bez něj uložený seznam kroku nebo minulého roku.
+     *   POST /api/accounting/periods/{id}/closing/partner-share-preview
+     */
+    public function partnerSharePreview(Request $request, Response $response, array $args): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $body = (array) ($request->getParsedBody() ?? []);
+        try {
+            $partners = array_key_exists('partners', $body)
+                ? \MyInvoice\Service\Accounting\Closing\PartnerProfitShare::normalizePartners($body['partners'])
+                : null;
+            $data = $this->closing->partnerSharePreview($supplierId, (int) ($args['id'] ?? 0), $partners);
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Náhled převodu podílu společníkům selhal');
+        }
+        return Json::ok($response, $data);
+    }
+
+    /**
      * Náhled odložené daně (ČÚS 003) — přechodné rozdíly, sazba a zůstatky 481/592.
      *   GET /api/accounting/periods/{id}/closing/deferred-tax-preview
      *
      * Ruční tituly (opravné položky, rezervy nad rámec ZoR) jdou v query jako
      * `manual[popis]=částka` — systém je z dat spolehlivě neodliší, proto se zadávají.
      */
+    public function deferredTax504Preview(Request $request, Response $response, array $args): Response
+    {
+        if (!RequestAuthorization::actsAsSession($request) || !RequestAuthorization::allows($request, 'accounting', AccessLevel::READ)) {
+            return Json::error($response, 'forbidden', 'Náhled vyžaduje přihlášenou relaci s oprávněním číst účetnictví.', 403);
+        }
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $body = $request->getParsedBody();
+        if (!is_array($body) || !is_array($body['method'] ?? null) || !is_array($body['titles'] ?? null) || ($body['method']['enabled'] ?? false) !== true) {
+            return Json::error($response, 'deferred_tax_method_required', 'Doplňte výslovné rozhodnutí o vlastní metodě a strukturované daňové tituly.', 422);
+        }
+        try {
+            $data = $this->closing->deferredTax504Preview($supplierId, (int) ($args['id'] ?? 0), $body);
+        } catch (\Throwable $e) { return $this->mapError($response, $e, 'Náhled vlastní metody odložené daně selhal'); }
+        return Json::ok($response, $data);
+    }
+
+
     public function deferredTaxPreview(Request $request, Response $response, array $args): Response
     {
         $supplierId = $this->currentSupplierId($request);
@@ -530,7 +732,8 @@ final class ClosingAction
         $periodId = (int) ($args['id'] ?? 0);
 
         try {
-            $data = $this->closing->profitDistributionPreview($supplierId, $periodId);
+            $date = $this->nullableString($request->getQueryParams()['decision_date'] ?? null);
+            $data = $this->closing->profitDistributionPreview($supplierId, $periodId, $date);
         } catch (\Throwable $e) {
             return $this->mapError($response, $e, 'Náhled rozdělení výsledku hospodaření selhal');
         }
@@ -664,7 +867,7 @@ final class ClosingAction
         $periodId = (int) ($args['id'] ?? 0);
         $step = (string) ($args['step'] ?? '');
 
-        if (!in_array($step, self::RUNNABLE_STEPS, true)) {
+        if (!in_array($step, ClosingSteps::RUNNABLE, true)) {
             return Json::error($response, 'validation_failed',
                 "Krok '{$step}' nelze spustit tímto endpointem — close_books = POST /close, open_next = POST /open-next.", 422);
         }
@@ -677,10 +880,13 @@ final class ClosingAction
         try {
             if ($step === 'precheck') {
                 $data = $this->closing->runPrecheck($supplierId, $periodId, $rowVersion, $meta);
+            } elseif (in_array($step, ['fx_revaluation', 'stock'], true) && ($body['status'] ?? null) === 'skipped') {
+                // Jen rok s uzávěrkou převzatou z původního systému (ověří služba).
+                $data = $this->closing->confirmStep($supplierId, $periodId, $step, 'skipped', $this->nullableString($body['note'] ?? null), $rowVersion, $meta);
             } elseif ($step === 'fx_revaluation') {
                 $bankRows = $this->parseBankRows($body['bank_rows'] ?? [], $response, $err);
                 if ($bankRows === null) return $err;
-                $data = $this->closing->runFxRevaluation($supplierId, $periodId, $bankRows, $rowVersion, $meta);
+                $data = $this->closing->runFxRevaluation($supplierId, $periodId, $bankRows, $rowVersion, $meta, $body);
             } elseif ($step === 'stock') {
                 // SKLAD §3.4 (způsob B) — konečný stav 112/501+132/504, manko 549,
                 // přebytek 648; otevření roku (501/112) se poste v open_next.
@@ -700,6 +906,10 @@ final class ClosingAction
                 $status = trim((string) ($body['status'] ?? ''));
                 if ($status === 'skipped') {
                     $data = $this->closing->confirmStep($supplierId, $periodId, 'income_tax', 'skipped', $this->nullableString($body['note'] ?? null), $rowVersion, $meta);
+                } elseif ($status === 'done' && !array_key_exists('amount', $body)) {
+                    // Potvrzení zaúčtované daně beze změny (zruší příznak přepočtu po vrácení kroku),
+                    // i daně zaúčtované mimo průvodce (ruční zápis, převzatá uzávěrka).
+                    $data = $this->closing->reconfirmIncomeTax($supplierId, $periodId, $this->nullableString($body['note'] ?? null), $rowVersion, $meta);
                 } elseif (!is_numeric($body['amount'] ?? null)) {
                     return Json::error($response, 'validation_failed', 'amount (splatná daň) musí být číslo.', 422);
                 } else {
@@ -709,13 +919,19 @@ final class ClosingAction
                     if ($reason !== null && mb_strlen($reason) > 500) {
                         return Json::error($response, 'validation_failed', 'reason může mít nejvýše 500 znaků.', 422);
                     }
-                    $data = $this->closing->runIncomeTax($supplierId, $periodId, (float) $body['amount'], $rowVersion, $meta, $reason);
+                    $activity = isset($body['activity']) && is_string($body['activity']) ? $body['activity'] : null;
+                    // Zápisy na 591 mimo průvodce jsou daň minulých let: předpis roku se zaúčtuje vedle nich.
+                    $priorYear = filter_var($body['prior_year_outside'] ?? false, FILTER_VALIDATE_BOOL);
+                    $data = $this->closing->runIncomeTax($supplierId, $periodId, (float) $body['amount'], $rowVersion, $meta, $reason, $activity, $priorYear);
                 }
             } elseif ($step === 'deferred_tax') {
                 // ČÚS 003 — odložená daň (592/481 závazek, 481/592 pohledávka).
                 $status = trim((string) ($body['status'] ?? ''));
                 if ($status === 'skipped') {
                     $data = $this->closing->confirmStep($supplierId, $periodId, 'deferred_tax', 'skipped', $this->nullableString($body['note'] ?? null), $rowVersion, $meta);
+                } elseif (array_key_exists('decision_504', $body)) {
+                    if (!is_array($body['decision_504'])) return Json::error($response, 'validation_failed', 'Rozhodnutí odložené daně musí být objekt.', 422);
+                    $data = $this->closing->runDeferredTax504($supplierId, $periodId, $body['decision_504'], $rowVersion, $meta);
                 } elseif (!is_numeric($body['amount'] ?? null)) {
                     return Json::error($response, 'validation_failed', 'amount (odložená daň) musí být číslo; záporná = pohledávka.', 422);
                 } else {
@@ -736,6 +952,9 @@ final class ClosingAction
                         self::manualTitles($body['manual'] ?? null),
                     );
                 }
+            } elseif ($step === 'partner_share') {
+                // v.o.s. a k.s. — převod podílu na VH společníkům (596/364, ztráta 355/596).
+                $data = $this->closing->runPartnerShare($supplierId, $periodId, $body['partners'] ?? null, $rowVersion, $meta);
             } elseif ($step === 'deferrals' && is_array($body['small_asset_accrual'] ?? null)) {
                 // §DM / Task 11 — zaúčtování časového rozlišení drobného majetku (381/501)
                 // v rámci kroku deferrals. Režim (none/pro_rata/flat_pct) + volitelné pct.
@@ -750,6 +969,9 @@ final class ClosingAction
                 // §DČR / Task 12 — zaúčtování časového rozlišení nákladů příštích období (381/5xx)
                 // v rámci kroku deferrals. Bez parametrů — částky jsou dané z označených faktur.
                 $data = $this->closing->runPrepaidExpenseAccrual($supplierId, $periodId, $rowVersion, $meta);
+            } elseif ($step === 'deferrals' && array_key_exists('deferred_revenue_accrual', $body)) {
+                // Zaúčtování časového rozlišení výnosů příštích období (6xx/384) v kroku deferrals.
+                $data = $this->closing->runDeferredRevenueAccrual($supplierId, $periodId, $rowVersion, $meta);
             } else {
                 $status = trim((string) ($body['status'] ?? ''));
                 if (!in_array($status, ['done', 'skipped'], true)) {
@@ -806,7 +1028,7 @@ final class ClosingAction
         $periodId = (int) ($args['id'] ?? 0);
         $step = (string) ($args['step'] ?? '');
 
-        if (!in_array($step, self::REVERTIBLE_STEPS, true)) {
+        if (!in_array($step, ClosingSteps::REVERTIBLE, true)) {
             return Json::error($response, 'validation_failed', "Neznámý krok uzávěrky '{$step}'.", 422);
         }
         $rowVersion = $this->rowVersion($request, $response, $err);
@@ -836,14 +1058,16 @@ final class ClosingAction
         if ($rowVersion === null) return $err;
 
         $step = trim((string) ($body['step'] ?? ''));
-        if (!in_array($step, self::ASSIST_STEPS, true)) {
-            return Json::error($response, 'validation_failed', "step musí být 'estimates' nebo 'deferrals'.", 422);
+        if (!in_array($step, ClosingSteps::ASSIST, true)
+            || ($step === 'provisions' && !$this->periodUsesFramework504($supplierId, $periodId))) {
+            return Json::error($response, 'validation_failed', 'Nepodporovaný krok asistovaného zápisu.', 422);
         }
         $ruleKey = trim((string) ($body['rule_key'] ?? ''));
         if (!in_array($ruleKey, self::ASSIST_RULE_KEYS[$step], true)) {
             return Json::error($response, 'validation_failed',
                 "rule_key pro krok '{$step}' musí být jeden z: " . implode(', ', self::ASSIST_RULE_KEYS[$step]) . '.', 422);
         }
+        if (isset($body['legal_decision']['reserve_source']) && !$this->requirePermission($request, $response, 'assets', AccessLevel::READ, $err)) return $err;
         $amount = (float) ($body['amount'] ?? 0);
         if (!is_numeric($body['amount'] ?? null) || $amount <= 0) {
             return Json::error($response, 'validation_failed', 'amount musí být kladné číslo.', 422);
@@ -857,7 +1081,8 @@ final class ClosingAction
         try {
             $data = $this->closing->createAssistedEntry($supplierId, $periodId, $step, [
                 'rule_key'        => $ruleKey,
-                'amount'          => round($amount, 2),
+                'amount'          => $step === 'provisions' ? $body['amount'] : round($amount, 2),
+                'legal_decision'  => $body['legal_decision'] ?? null,
                 'description'     => $description,
                 'counter_account' => $counterAccount,
                 'row_version'     => $rowVersion,
@@ -867,6 +1092,23 @@ final class ClosingAction
         }
 
         return Json::ok($response, $data, 201);
+    }
+
+    /**
+     * Asistovaná zákonná rezerva přes API patří uzávěrce podle vyhlášky 504; u rámce 500
+     * vede krok rezerv průvodce opravných položek a jeho payload by zápis přepsal.
+     * Neexistující období propustí, chybu 404 vrátí služba.
+     */
+    private function periodUsesFramework504(int $supplierId, int $periodId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT ends_on FROM accounting_periods WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$supplierId, $periodId]);
+        $endsOn = $stmt->fetchColumn();
+        if ($endsOn === false) {
+            return true;
+        }
+        $frameworks = new AccountingFrameworkService($this->db, new AccountingFrameworkRepository($this->db));
+        return $frameworks->forDate($supplierId, (string) $endsOn) === AccountingFrameworkService::CZ_504;
     }
 
     public function reverseEntry(Request $request, Response $response, array $args): Response
@@ -888,6 +1130,42 @@ final class ClosingAction
         return Json::ok($response, $data);
     }
 
+    /**
+     * Přeznačení ručních uzávěrkových zápisů na převzatou uzávěrku a zpět (`revert`).
+     * Body: {entry_ids: int[], reason: string, revert?: bool}. Kontrolu a pravidla drží
+     * {@see MisclassifiedClosingEntries}.
+     */
+    public function relabelTakenOverClosing(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requireClose($request, $response, $err)) return $err;
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        $periodId = (int) ($args['id'] ?? 0);
+        $body = (array) ($request->getParsedBody() ?? []);
+        $ids = $body['entry_ids'] ?? null;
+        if (!is_array($ids) || $ids === [] || array_filter($ids, static fn (mixed $id): bool => filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) !== []) {
+            return Json::error($response, 'validation_failed', 'entry_ids musí být neprázdný seznam id zápisů.', 422);
+        }
+        $reason = $this->nullableString($body['reason'] ?? null);
+        if ($reason === null) {
+            return Json::error($response, 'validation_failed', 'Důvod přeznačení (reason) je povinný.', 422);
+        }
+        if (mb_strlen($reason) > 500) {
+            return Json::error($response, 'validation_failed', 'Důvod může mít nejvýše 500 znaků.', 422);
+        }
+
+        try {
+            $data = (new MisclassifiedClosingEntries($this->db, $this->logger))->relabel(
+                $supplierId, $periodId, array_map('intval', $ids), $reason,
+                filter_var($body['revert'] ?? false, FILTER_VALIDATE_BOOL), $this->auditMeta($request),
+            );
+        } catch (\Throwable $e) {
+            return $this->mapError($response, $e, 'Přeznačení uzávěrkových zápisů selhalo');
+        }
+
+        return Json::ok($response, $data);
+    }
+
     /** Krok 6 — uzavření účetních knih (ČÚS 002, R8): zápis closing + status closed. */
     public function close(Request $request, Response $response, array $args): Response
     {
@@ -904,8 +1182,8 @@ final class ClosingAction
         $overrideReason = $this->nullableString($body['override_reason'] ?? null);
         if ($overrideUnposted) {
             if (!$this->requirePermission($request, $response, 'accounting.periods.close_override', AccessLevel::WRITE, $err)) return $err;
-            if ($overrideReason === null || mb_strlen($overrideReason) < 3) {
-                return Json::error($response, 'validation_failed', 'override_reason (důvod override) je povinný a musí mít alespoň 3 znaky.', 422);
+            if ($overrideReason === null || mb_trim($overrideReason) === '') {
+                return Json::error($response, 'validation_failed', 'override_reason (důvod override) je povinný.', 422);
             }
             if (mb_strlen($overrideReason) > 500) {
                 return Json::error($response, 'validation_failed', 'override_reason může mít nejvýše 500 znaků.', 422);
@@ -940,8 +1218,8 @@ final class ClosingAction
         $replaceReason = null;
         if (filter_var($body['replace_taken_over_opening'] ?? false, FILTER_VALIDATE_BOOL)) {
             $replaceReason = $this->nullableString($body['replace_reason'] ?? null);
-            if ($replaceReason === null || mb_strlen($replaceReason) < 3) {
-                return Json::error($response, 'validation_failed', 'replace_reason (důvod náhrady převzatých počátečních stavů) je povinný a musí mít alespoň 3 znaky.', 422);
+            if ($replaceReason === null || mb_trim($replaceReason) === '') {
+                return Json::error($response, 'validation_failed', 'replace_reason (důvod náhrady převzatých počátečních stavů) je povinný.', 422);
             }
             if (mb_strlen($replaceReason) > 500) {
                 return Json::error($response, 'validation_failed', 'replace_reason může mít nejvýše 500 znaků.', 422);
@@ -1000,7 +1278,9 @@ final class ClosingAction
             $code = trim((string) ($r['account_code'] ?? ''));
             $currency = strtoupper(trim((string) ($r['currency_code'] ?? '')));
             $balance = $r['foreign_balance'] ?? null;
-            if ($code === '' || !preg_match('/^[0-9]{3,10}$/', $code)) {
+            // Syntetický účet s analytikou (`221.100`, `211.200`): přesně tak ho vrací náhled
+            // v `proposals` a průvodce ho posílá zpět. Délka odpovídá chart_of_accounts.account_code.
+            if ($code === '' || !preg_match('/^[0-9]{3}[.A-Za-z0-9]{0,7}$/D', $code)) {
                 $err = Json::error($response, 'validation_failed', "bank_rows[{$i}].account_code musí být kód účtu osnovy.", 422);
                 return null;
             }
@@ -1046,10 +1326,14 @@ final class ClosingAction
     private function mapError(Response $response, \Throwable $e, string $logPrefix): Response
     {
         if ($e instanceof ClosingException) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details === [] ? [] : ['details' => $e->details]);
         }
         if ($e instanceof UnbalancedEntryException || $e instanceof PostingException) {
             return $this->mapPostingError($response, $e);
+        }
+        // Souběh, který nevyřešilo ani opakování transakce: není to chyba aplikace.
+        if (\MyInvoice\Infrastructure\Database\TransactionFailure::lockConflict($e)) {
+            return Json::error($response, 'closing_busy', 'Účetnictví firmy právě mění jiná operace. Zkuste krok za chvíli znovu.', 409);
         }
         $this->log->error($logPrefix . ': ' . $e->getMessage(), ['exception' => $e]);
         return Json::error($response, 'operation_failed', 'Operaci se nepodařilo dokončit.', 500);

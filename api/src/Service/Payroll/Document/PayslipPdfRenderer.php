@@ -28,16 +28,29 @@ final class PayslipPdfRenderer
      *
      * v2: páska tiskne podklad nezdanění (osvobozeno / není předmětem daně)
      * a dva podsoučty.
+     *
+     * v3: patička a auditní řádek tisknou číslo revize běhu (revize č. 2),
+     * ne ID řádku databáze. Pásky archivované ve v2 se vydávají dál ze
+     * souboru beze změny.
+     *
+     * v4: hutná sazba na jednu stranu A4 podle toho, co zaměstnance zajímá —
+     * docházka, dovolená, rozpad mzdy, pojistné, daň a výplata. Účetní
+     * a výpočtová stopa (kontace, otisky) z pásky zmizela; revize zůstává
+     * v patičce, otisky v metadatech PDF.
      */
-    public const VERSION = 'mz-16-payslip-v2';
+    public const VERSION = 'mz-16-payslip-v4';
+    public const HOURLY_VERSION = 'mz-16-payslip-v5';
+
+    public static function versionFor(PayslipDocumentData $data): string
+    {
+        return $data->hourlyClaims === [] ? self::VERSION : self::HOURLY_VERSION;
+    }
 
     private ?Environment $twig = null;
 
     public function render(PayslipDocumentData $data): RenderedPayslipDocument
     {
-        $templateData = $data->toTemplateData();
-        $templateData['renderer_version'] = self::VERSION;
-        $body = $this->twig()->render('payslip.twig', $templateData);
+        $body = $this->renderHtml($data);
 
         $tmpDir = RuntimePaths::storage('cache/mpdf');
         if (!is_dir($tmpDir)) {
@@ -48,38 +61,68 @@ final class PayslipPdfRenderer
             'mode' => 'utf-8',
             'format' => 'A4',
             'orientation' => 'P',
-            'margin_left' => 13,
-            'margin_right' => 13,
-            'margin_top' => 12,
-            'margin_bottom' => 15,
+            'margin_left' => 11,
+            'margin_right' => 11,
+            'margin_top' => 10,
+            'margin_bottom' => 13,
             'tempDir' => $tmpDir,
             'autoPageBreak' => true,
             ...MpdfFontConfig::options(),
         ]);
         $mpdf->SetTitle('Výplatní páska ' . $data->period);
-        $mpdf->SetSubject('Výplatní páska, revize ' . $data->revisionId);
-        $mpdf->SetKeywords('mzdy, výplatní páska, ' . self::VERSION);
+        $mpdf->SetSubject('Výplatní páska, revize ' . $data->revisionLabel());
+        $mpdf->SetKeywords('mzdy, výplatní páska, ' . self::versionFor($data));
         $mpdf->SetCreator('MyÚčto.cz');
         $mpdf->AddCustomProperty('PayrollRevision', $data->revisionId);
+        if ($data->revisionNumber !== null) {
+            $mpdf->AddCustomProperty('PayrollRevisionNumber', (string) $data->revisionNumber);
+        }
         $mpdf->AddCustomProperty('PayrollSourceSnapshotSHA256', $data->sourceSnapshotSha256);
-        $mpdf->AddCustomProperty('PayrollRendererVersion', self::VERSION);
-        $footerPeriod = htmlspecialchars($data->period, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $footerRevision = htmlspecialchars($data->revisionId, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $mpdf->SetHTMLFooter(
-            '<table style="width:100%; border-collapse:collapse; border-top:0.3pt solid #DEC8D4;'
-            . ' font-family:montserrat,dejavusans,sans-serif; font-size:7pt; color:#6B5C66;">'
-            . '<tr><td style="padding-top:1.5mm; text-align:left;">Výplatní páska ' . $footerPeriod
-            . ' | revize ' . $footerRevision . '</td>'
-            . '<td style="padding-top:1.5mm; text-align:center;">Strana {PAGENO} / {nbpg}</td>'
-            . '<td style="padding-top:1.5mm; text-align:right;">MyÚčto.cz</td></tr></table>',
-        );
+        $mpdf->AddCustomProperty('PayrollRendererVersion', self::versionFor($data));
+        $mpdf->SetHTMLFooter(self::footerHtml($data));
         $mpdf->WriteHTML($body);
         $pdfBytes = $mpdf->Output('', 'S');
         if (!is_string($pdfBytes)) {
             throw new \UnexpectedValueException('mPDF did not return payslip bytes.');
         }
 
-        return RenderedPayslipDocument::fromPdf($pdfBytes, $data, self::VERSION);
+        return RenderedPayslipDocument::fromPdf($pdfBytes, $data, self::versionFor($data));
+    }
+
+    public static function footerHtml(PayslipDocumentData $data): string
+    {
+        $footerPeriod = htmlspecialchars($data->period, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $footerRevision = htmlspecialchars($data->revisionLabel(), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+        return '<table style="width:100%; border-collapse:collapse; border-top:0.3pt solid #DEC8D4;'
+            . ' font-family:montserrat,dejavusans,sans-serif; font-size:7pt; color:#6B5C66;">'
+            . '<tr><td style="padding-top:1.5mm; text-align:left;">Výplatní páska ' . $footerPeriod
+            . ' | revize ' . $footerRevision . '</td>'
+            . '<td style="padding-top:1.5mm; text-align:center;">Strana {PAGENO} / {nbpg}</td>'
+            . '<td style="padding-top:1.5mm; text-align:right;">MyÚčto.cz</td></tr></table>';
+    }
+
+    /**
+     * Vysázené tělo pásky před tiskem do PDF — aby šlo v testu ověřit, co na
+     * dokladu stojí (z PDF to kvůli podsazeným fontům spolehlivě nejde).
+     */
+    public function renderHtml(PayslipDocumentData $data): string
+    {
+        $templateData = $data->toTemplateData();
+        $templateData['renderer_version'] = self::versionFor($data);
+
+        return $this->twig()->render('payslip.twig', $templateData);
+    }
+
+    /** Tisíciny hodiny jako hodiny s nejvýš dvěma desetinnými místy („7,5"). */
+    public static function formatMillihours(?int $millihours): string
+    {
+        if ($millihours === null) {
+            return '—';
+        }
+        $formatted = number_format($millihours / 1000, 2, ',', ' ');
+
+        return rtrim(rtrim($formatted, '0'), ',');
     }
 
     private function twig(): Environment
@@ -92,6 +135,20 @@ final class PayslipPdfRenderer
                     'strict_variables' => true,
                 ] + TwigCache::options('payroll'),
             );
+            $this->twig->addFilter(new \Twig\TwigFilter(
+                'hours',
+                static fn (?int $millihours): string => self::formatMillihours($millihours),
+            ));
+            $this->twig->addFilter(new \Twig\TwigFilter(
+                'minutes_hours',
+                static fn (?int $minutes): string => self::formatMillihours(
+                    $minutes === null ? null : (int) round($minutes * 1000 / 60),
+                ),
+            ));
+            $this->twig->addFilter(new \Twig\TwigFilter(
+                'payslip_date',
+                static fn (string $date): string => (new \DateTimeImmutable($date))->format('j. n. Y'),
+            ));
             $this->twig->addFilter(new \Twig\TwigFilter(
                 'minor_money',
                 static function (int $minorUnits): string {

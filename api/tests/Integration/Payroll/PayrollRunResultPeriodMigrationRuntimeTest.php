@@ -49,7 +49,7 @@ final class PayrollRunResultPeriodMigrationRuntimeTest extends TestCase
         if ($this->server !== null
             && preg_match('/^myucto_payroll_result_period_[0-9a-f]{12}$/D', $this->database) === 1
         ) {
-            $this->server->exec("DROP DATABASE IF EXISTS `{$this->database}`");
+            \MyInvoice\Service\Anonymization\DatabaseCloner::dropDatabase($this->server, $this->database);
         }
     }
 
@@ -289,13 +289,14 @@ final class PayrollRunResultPeriodMigrationRuntimeTest extends TestCase
         $pipes = [];
         $process = proc_open(
             $command,
-            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             $this->rootDir,
             $environment,
             ['bypass_shell' => true],
         );
         self::assertIsResource($process);
+        fclose($pipes[0]);
         $stdout = stream_get_contents($pipes[1]);
         $stderr = stream_get_contents($pipes[2]);
         fclose($pipes[1]);

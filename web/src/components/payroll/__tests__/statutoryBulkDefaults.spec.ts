@@ -6,6 +6,7 @@ import {
   discountObstacleCounts,
   effectiveBasisCounts,
   evidenceRefreshCommand,
+  firstHealthCoverageReviewId,
   firstStatutoryReviewId,
   statutoryReviewEmployeeIds,
 } from '../statutoryBulkDefaults'
@@ -58,6 +59,18 @@ describe('bulkApplyEmployeeIds', () => {
 
   it('s potvrzením přidá osoby bez prohlášení, každou jednou', () => {
     expect(bulkApplyEmployeeIds(preview, true)).toEqual([3, 1, 7])
+  })
+
+  it('cizince s pobytem bez A1 přidá jen s výslovným potvrzením', () => {
+    const withForeign = {
+      ...preview,
+      excluded: [
+        { employee_id: 9, full_name: 'UA', reasons: ['foreign_element'], foreign_elements: ['foreign_permit'], foreign_confirmable: true },
+        { employee_id: 10, full_name: 'SK', reasons: ['foreign_element'], foreign_elements: ['address_abroad'], foreign_confirmable: false },
+      ],
+    }
+    expect(bulkApplyEmployeeIds(withForeign, false)).toEqual([3, 1])
+    expect(bulkApplyEmployeeIds(withForeign, false, true)).toEqual([3, 1, 9])
   })
 })
 
@@ -127,6 +140,52 @@ describe('validace běhu', () => {
   it('akci kreslí u první validace skupiny', () => {
     expect(firstStatutoryReviewId(validations)).toBe(6)
     expect(firstStatutoryReviewId([validations[0]])).toBeNull()
+  })
+
+  it('chybějící mzdovou složku k doplnění zákonné evidence nepočítá', () => {
+    const componentMissing = [
+      validation({ id: 20, entity_id: 30, remediation_path: '/payroll/quick-inputs?employment=31' }),
+      validation({ id: 21, entity_id: 32, remediation_path: '/payroll/quick-inputs?employment=33' }),
+    ]
+    expect(statutoryReviewEmployeeIds(componentMissing)).toEqual([])
+    expect(firstStatutoryReviewId(componentMissing)).toBeNull()
+    const mixed = [
+      ...componentMissing,
+      validation({ id: 22, entity_id: 34, remediation_path: '/payroll/people?person=34&panel=statutory_evidence&field=statutory.social_jurisdictions' }),
+    ]
+    expect(statutoryReviewEmployeeIds(mixed)).toEqual([34])
+    expect(firstStatutoryReviewId(mixed)).toBe(22)
+  })
+
+  it('nabízí doplnění jen u sekcí, které výchozí údaje opravdu doplní', () => {
+    const deadEnds = [
+      // Zdravotní pojištění výchozí údaje nedoplní.
+      validation({ id: 30, entity_id: 40, remediation_path: '/payroll/people?person=40&panel=statutory_evidence' }),
+      // Počáteční úhrny se zadávají na kartě vztahu, ne v zákonné evidenci.
+      validation({ id: 31, entity_id: 41, remediation_path: '/payroll/people?person=41&panel=opening_balances' }),
+    ]
+    expect(statutoryReviewEmployeeIds(deadEnds)).toEqual([])
+    expect(firstStatutoryReviewId(deadEnds)).toBeNull()
+
+    const fixable = [
+      ...deadEnds,
+      validation({ id: 32, entity_id: 42, remediation_path: '/payroll/people?person=42&panel=statutory_evidence&field=statutory.tax_residences' }),
+      validation({ id: 33, entity_id: 43, remediation_path: '/payroll/people?person=43&panel=statutory_evidence&field=statutory.tax_declarations' }),
+      validation({ id: 34, entity_id: 44, remediation_path: '/payroll/people?person=44&panel=statutory_evidence&field=statutory.social_discount_claims' }),
+    ]
+    expect(statutoryReviewEmployeeIds(fixable)).toEqual([42, 43, 44])
+    expect(firstStatutoryReviewId(fixable)).toBe(32)
+  })
+
+  it('u nálezu zdravotního pojištění nabízí hromadné zadání pojišťoven, ne výchozí údaje', () => {
+    const health = [
+      validation({ id: 50, entity_id: 60, remediation_path: '/payroll/people?person=60&panel=statutory_evidence&field=statutory.tax_residences' }),
+      validation({ id: 51, entity_id: 61, remediation_path: '/payroll/people?person=61&panel=statutory_evidence&field=statutory.health_coverages' }),
+      validation({ id: 52, entity_id: 62, remediation_path: '/payroll/people?person=62&panel=statutory_evidence&field=statutory.health_coverages' }),
+    ]
+    expect(firstHealthCoverageReviewId(health)).toBe(51)
+    expect(statutoryReviewEmployeeIds(health)).toEqual([60])
+    expect(firstHealthCoverageReviewId(health.slice(0, 1))).toBeNull()
   })
 })
 

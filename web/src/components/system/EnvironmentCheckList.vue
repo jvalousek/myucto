@@ -44,12 +44,21 @@ function variantKey(check: DiagnosticCheck, part: string): string | null {
   return te(key) ? key : null
 }
 
+/** Jednoduché hodnoty z `meta` jako parametry textu (příkaz k nápravě, počet dnů). */
+function textParams(check: DiagnosticCheck): Record<string, string | number> {
+  const params: Record<string, string | number> = {}
+  for (const [name, value] of Object.entries(check.meta ?? {})) {
+    if (typeof value === 'string' || typeof value === 'number') params[name] = value
+  }
+  return params
+}
+
 /** Popisek kontroly z i18n; když klíč chybí, ukáže se aspoň `id`. */
 function checkText(check: DiagnosticCheck, part: 'label' | 'impact' | 'fix'): string {
   const variant = variantKey(check, part)
-  if (variant) return t(variant)
+  if (variant) return t(variant, textParams(check))
   const key = `diagnostics.checks.${check.id}.${part}`
-  return te(key) ? t(key) : part === 'label' ? check.id : ''
+  return te(key) ? t(key, textParams(check)) : part === 'label' ? check.id : ''
 }
 
 /** Popisek hodnoty — kontrola i její varianta si ho smí přebít vlastním klíčem. */
@@ -73,6 +82,11 @@ function affectedOf(check: DiagnosticCheck): string[] {
   return check.variant && Array.isArray(list) ? list.map(String) : []
 }
 
+function failingOf(check: DiagnosticCheck): string[] {
+  const list = check.meta?.failing
+  return check.variant !== 'failing' && Array.isArray(list) ? list.map(String) : []
+}
+
 /** Neaktivní plánované úlohy i s důvodem — jen u kontrol, které je v `meta.inactive` nesou. */
 function inactiveOf(check: DiagnosticCheck): CronInactiveJob[] {
   return cronInactiveEntries(check.meta?.inactive)
@@ -90,7 +104,7 @@ interface CheckFinding {
   actual: string
 }
 
-/** Jednotlivé nálezy kontroly, která je nese v `meta.findings` (struktura databáze). */
+/** Jednotlivé nálezy kontroly, která je nese v `meta.findings` (struktura databáze, role účtů). */
 function findingsOf(check: DiagnosticCheck): CheckFinding[] {
   const list = check.meta?.findings
   return Array.isArray(list) ? (list as CheckFinding[]) : []
@@ -101,7 +115,10 @@ function moreFindings(check: DiagnosticCheck): number {
   return Math.max(0, Number(check.meta?.total ?? 0) - findingsOf(check).length)
 }
 
-function findingLabel(code: string): string {
+/** Popisek nálezu: kontrola si ho smí dát vlastní (role účtů), jinak nálezy struktury databáze. */
+function findingLabel(check: DiagnosticCheck, code: string): string {
+  const own = `diagnostics.checks.${check.id}.findings.${code}`
+  if (te(own)) return t(own)
   const key = `diagnostics.schema_findings.${code}`
   return te(key) ? t(key) : code
 }
@@ -181,11 +198,15 @@ function statusPill(status: string): string {
           <dt class="text-neutral-500 shrink-0">{{ valueLabel(check, 'affected') }}:</dt>
           <dd class="font-mono break-all">{{ affectedOf(check).join(', ') }}</dd>
         </div>
+        <div v-if="failingOf(check).length" class="flex gap-1.5 sm:col-span-2">
+          <dt class="text-neutral-500 shrink-0">{{ t('diagnostics.checks.cron_health.failing_label') }}:</dt>
+          <dd class="font-mono break-all text-danger-600 font-semibold">{{ failingOf(check).join(', ') }}</dd>
+        </div>
         <!-- `info` je informace, ne nález — zůstává šedá i u kontroly ve stavu fail,
              ať se nepřičte k tomu, co má uživatel opravovat. -->
         <div v-if="check.info" class="flex gap-1.5 sm:col-span-2">
           <dt class="text-neutral-500 shrink-0">{{ valueLabel(check, 'info') }}:</dt>
-          <dd v-if="inactiveOf(check).length" class="flex flex-col gap-0.5">
+          <dd v-if="inactiveOf(check).length" class="flex flex-col gap-0.5 min-w-0 max-md:break-all">
             <span v-for="job in inactiveOf(check)" :key="job.script">
               <span class="font-mono">{{ job.script }}</span> · {{ inactiveText(job) }}
             </span>
@@ -204,7 +225,7 @@ function statusPill(status: string): string {
           :title="findingTitle(finding)"
         >
           <span :class="findingClass(finding.severity)">
-            {{ findingLabel(finding.code) }}
+            {{ findingLabel(check, finding.code) }}
           </span>
           <span class="font-mono break-all text-neutral-700">{{ finding.object }}</span>
         </li>

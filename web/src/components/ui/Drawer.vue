@@ -2,6 +2,8 @@
 import { onMounted, onBeforeUnmount, watch } from 'vue'
 import { usePaneActivity, usePaneId } from '@/workspace/paneActivity'
 import { lockBodyScroll, unlockBodyScroll } from '@/utils/bodyScrollLock'
+import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
+import { closesOnEscape, pushModal, removeModal } from './modalStack'
 
 /**
  * Generic right-anchored drawer — sourozenec Modal.vue se stejným kontraktem
@@ -26,6 +28,9 @@ const emit = defineEmits<{
 const paneActive = usePaneActivity()
 const paneId = usePaneId()
 let scrollLocked = false
+/** Drawer je v pořadí oken jako Modal: Escape zavře jen nejvrchnější a ne, když ho spotřeboval prvek uvnitř. */
+const stackId = Symbol('drawer')
+pushModal(stackId, () => paneId.value, () => paneActive.value)
 
 function syncBodyScrollLock(active: boolean): void {
   if (active && !scrollLocked) {
@@ -38,7 +43,9 @@ function syncBodyScrollLock(active: boolean): void {
 }
 
 function onKey(e: KeyboardEvent) {
-  if (paneActive.value && e.key === 'Escape') emit('close')
+  if (!paneActive.value || e.key !== 'Escape' || !closesOnEscape(stackId, e)) return
+  e.preventDefault()
+  emit('close')
 }
 
 onMounted(() => {
@@ -47,6 +54,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKey)
+  removeModal(stackId)
   syncBodyScrollLock(false)
 })
 watch(paneActive, syncBodyScrollLock)
@@ -55,7 +63,7 @@ void props
 </script>
 
 <template>
-  <Teleport to="body">
+  <WorkspaceTeleport>
     <div v-show="paneActive" class="fixed inset-0 z-50 bg-neutral-900/45 backdrop-blur-[3px]"
       :aria-hidden="paneActive ? undefined : true" :data-workspace-pane="paneId ?? undefined" @click.self="emit('close')">
       <!-- Vjezd spring křivkou (--ease-spring): panel dojede a nepatrně dosedne,
@@ -100,5 +108,5 @@ void props
         </aside>
       </transition>
     </div>
-  </Teleport>
+  </WorkspaceTeleport>
 </template>

@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission\Registration;
 
+use MyInvoice\Service\Payroll\Import\Registration\RegistrationXmlReader;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationA1SnapshotBuilder;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationProfileCompletion;
+use MyInvoice\Tests\Unit\Payroll\Import\Registration\RegistrationXmlFixtures;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationEducationRule;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityRequirements;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentitySnapshot;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentitySnapshotBuilder;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentitySnapshotException;
@@ -39,6 +44,128 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
             );
             self::assertSame($snapshot->toArray(), $snapshot->toArray());
         }
+    }
+
+    /**
+     * REGZEC25-fact.highedu-07 (Zásady REGZEC 1.4.6, ID 10091): občan ČR
+     * s DPČ (A až J) nebo DPP (T až ZC) má vzdělání „Z" (nerelevantní).
+     * U pracovního poměru a u cizince s dohodou se vzdělání uvádí.
+     *
+     * Je to pokyn k vyplnění, ne logická kontrola EDV, a ČSSZ jiný kód přijímá.
+     * Jiná hodnota proto sestavení neblokuje, jen se na ni upozorní.
+     */
+    public function testCzechCitizenWithAgreementMustHaveEducationNotRelevant(): void
+    {
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        foreach (['A', 'J', 'T', 'ZC'] as $activity) {
+            $source = self::source($activity, null);
+            $source['facts']['highest_education_code'] = 'T';
+            self::assertNull(self::educationProblem($builder->problems(
+                $source,
+                self::identity(),
+                self::scope(),
+            )), $activity);
+            $warning = PayrollRegistrationEducationRule::warning('CZ', $activity, 'T');
+            self::assertNotNull($warning, $activity);
+            self::assertSame('registration_education_not_relevant', $warning['code']);
+            self::assertSame('facts.highest_education_code', $warning['field']);
+            self::assertStringContainsString('„T"', $warning['message']);
+
+            $source['facts']['highest_education_code'] = 'Z';
+            self::assertNull(self::educationProblem($builder->problems(
+                $source,
+                self::identity(),
+                self::scope(),
+            )), $activity);
+            self::assertNull(PayrollRegistrationEducationRule::warning('CZ', $activity, 'Z'));
+        }
+
+        $employment = self::source('1', '1');
+        $employment['facts']['highest_education_code'] = 'T';
+        self::assertNull(self::educationProblem($builder->problems(
+            $employment,
+            self::identity(),
+            self::scope(),
+        )));
+        self::assertNull(PayrollRegistrationEducationRule::warning('CZ', '1', 'T'));
+
+        $foreigner = self::source('A', null);
+        $foreigner['facts']['highest_education_code'] = 'T';
+        $identity = self::identity();
+        $identity['citizenship_country_code'] = 'SK';
+        self::assertNull(self::educationProblem($builder->problems(
+            $foreigner,
+            $identity,
+            self::scope(),
+        )));
+        self::assertNull(PayrollRegistrationEducationRule::warning('SK', 'A', 'T'));
+    }
+
+    /**
+     * Převzatá A1 dohodáře, kterou ČSSZ přijala se skutečným vzděláním (C):
+     * profil z ní musí jít sestavit pro přihlášku A1 i pro dohlášení A3.
+     * Blokace snižovala na reálných datech počet sestavitelných vět.
+     */
+    public function testImportedAcceptedAgreementWithRealEducationStillBuilds(): void
+    {
+        $read = (new RegistrationXmlReader(new PayrollRegistrationSchemaCatalog()))->read(
+            RegistrationXmlFixtures::regzecA1(['rel' => 'A', 'detail' => '1', 'highedu' => 'C']),
+        );
+        $imported = $read['records'][0]->a1Profile;
+        self::assertSame('C', $imported['facts']['highest_education_code']);
+        // Import přepíše návrh profilu údaji z věty (RegistrationImportWriter::overlay).
+        $profile = self::overlay(self::source('A', null), $imported);
+        self::assertSame('C', $profile['facts']['highest_education_code']);
+
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        self::assertNull(self::educationProblem($builder->problems(
+            $profile,
+            self::identity(),
+            self::scope(),
+        )));
+        $a1 = $builder->build($profile, self::identity(), self::scope());
+        self::assertSame('C', $a1->facts['highest_education_code']);
+        $a3 = $builder->build(
+            $profile,
+            self::identity(),
+            self::scope(),
+            false,
+            PayrollRegistrationIdentityRequirements::completionIdentityFields(
+                PayrollRegistrationProfileCompletion::FULL,
+            ),
+        );
+        self::assertSame('C', $a3->facts['highest_education_code']);
+    }
+
+    /**
+     * @param array<string,mixed> $base
+     * @param array<string,mixed> $overlay
+     * @return array<string,mixed>
+     */
+    private static function overlay(array $base, array $overlay): array
+    {
+        foreach ($overlay as $key => $value) {
+            $base[$key] = is_array($value) && !array_is_list($value) && is_array($base[$key] ?? null)
+                ? self::overlay($base[$key], $value)
+                : $value;
+        }
+
+        return $base;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $problems
+     * @return array<string,mixed>|null
+     */
+    private static function educationProblem(array $problems): ?array
+    {
+        foreach ($problems as $problem) {
+            if (($problem['field'] ?? null) === 'facts.highest_education_code') {
+                return $problem;
+            }
+        }
+
+        return null;
     }
 
     public function testMissingVariantFieldFailsClosed(): void
@@ -154,6 +281,43 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
         );
     }
 
+    /**
+     * V anglickém UI se ukazovala česká věta serveru. Každá hláška pole
+     * proto nese jazykově nezávislý klíč a parametry, podle kterých ji
+     * frontend přeloží.
+     */
+    public function testProblemsCarryATranslatableKeyAndParameters(): void
+    {
+        $source = self::source('1', '1');
+        $source['permanent_address']['country_code'] = 'CZE';
+        $source['health_insurance_code'] = '11';
+        $source['employment']['actual_start_on'] = '2026-13-45';
+        $source['employment']['position_name'] = str_repeat('a', 300);
+        $source['facts']['highest_education_code'] = null;
+
+        $problems = (new PayrollRegistrationA1SnapshotBuilder())->problems(
+            $source,
+            self::identity(),
+            self::scope(),
+        );
+        $byField = [];
+        foreach ($problems as $problem) {
+            $byField[(string) $problem['field']] = $problem;
+        }
+
+        self::assertSame('country', $byField['permanent_address.country_code']['message_key']);
+        self::assertSame('digits', $byField['health_insurance_code']['message_key']);
+        self::assertSame(['length' => 3], $byField['health_insurance_code']['params']);
+        self::assertSame('date', $byField['employment.actual_start_on']['message_key']);
+        self::assertSame('too_long', $byField['employment.position_name']['message_key']);
+        self::assertSame(
+            ['max' => 255, 'length' => 300],
+            $byField['employment.position_name']['params'],
+        );
+        self::assertSame('missing', $byField['facts.highest_education_code']['message_key']);
+        self::assertSame([], $byField['facts.highest_education_code']['params']);
+    }
+
     /** Přísný režim nemá kam dát `field`, takže cesta jde do závorky. */
     public function testStrictModeKeepsTheTechnicalPathInBrackets(): void
     {
@@ -230,7 +394,7 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
                 preparedOn: '2026-08-04',
                 expectedStartOn: null,
                 actualStartOn: '2026-08-05',
-                employerVariableSymbol: '1234567890',
+                employerVariableSymbol: '1100000007',
                 employerName: 'Syntetický zaměstnavatel s.r.o.',
                 csszWorkplaceCode: '110',
             );
@@ -251,6 +415,191 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
                 self::assertStringNotContainsString('<insh', $xml);
             }
         }
+    }
+
+    /**
+     * EDV REGZEC 1.4.0.6, ID 10249: „musí jít o 4místný kód, kratší nejsou
+     * akceptovány". Všech 39 přijatých A1 z cizích programů nese 1111–1222;
+     * dřív se do pole vešly jen dva znaky.
+     */
+    /**
+     * EDV 1.4.0.6, R91 (job/prof/@clas): z CZ-ISCO jen kódy o pěti znacích.
+     * Čtyřmístnou podskupinu (přípustnou v JMHZ) registrace neodešle.
+     */
+    public function testProfessionCodeMustBeFiveDigitCategory(): void
+    {
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        foreach (['2411' => true, '24111' => false] as $code => $rejected) {
+            $source = self::source('1', '1');
+            $source['employment']['profession_code'] = (string) $code;
+            $problems = array_column(
+                $builder->problems($source, self::identity(), self::scope()),
+                'message',
+                'field',
+            );
+            if ($rejected) {
+                self::assertStringContainsString('pětimístný kód CZ-ISCO', $problems['employment.profession_code'] ?? '');
+            } else {
+                self::assertArrayNotHasKey('employment.profession_code', $problems);
+            }
+        }
+    }
+
+    public function testEmploymentStatusMustBeFourDigitCodebookCode(): void
+    {
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        foreach (['11' => 'čtyřmístný', '9999' => 'není v číselníku'] as $code => $expected) {
+            $source = self::source('1', '1');
+            $source['employment']['employment_status_code'] = (string) $code;
+            $problems = array_column(
+                $builder->problems($source, self::identity(), self::scope()),
+                'message',
+                'field',
+            );
+            self::assertArrayHasKey('employment.employment_status_code', $problems, (string) $code);
+            self::assertStringContainsString(
+                $expected,
+                $problems['employment.employment_status_code'],
+            );
+        }
+
+        $customs = self::source('15', null);
+        $customs['employment']['employment_status_code'] = '1111';
+        $problems = array_column(
+            $builder->problems($customs, self::identity(), self::scope()),
+            'message',
+            'field',
+        );
+        self::assertStringContainsString(
+            '1341 nebo 1342',
+            $problems['employment.employment_status_code'] ?? '',
+        );
+    }
+
+    /**
+     * Oba ročníky berou výčet EDV s listem 2119. Uložený kód 2219 (tisková
+     * chyba sdělení ČSÚ č. 401/2024 Sb. převzatá do iSMS) se při čtení
+     * převede na 2119, takže vadou není ani v jednom ročníku; neznámý kód ano.
+     */
+    public function testEmploymentStatusCodebookFollowsVintage(): void
+    {
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        $scope2027 = ['effective_on' => '2027-01-15'] + self::scope();
+        foreach ([
+            ['2219', self::scope(), false],
+            ['2119', self::scope(), false],
+            ['2219', $scope2027, false],
+            ['2119', $scope2027, false],
+            ['2229', self::scope(), true],
+            ['2229', $scope2027, true],
+        ] as [$code, $scope, $problem]) {
+            $source = self::source('1', '1');
+            $source['employment']['employment_status_code'] = $code;
+            $problems = array_column($builder->problems($source, self::identity(), $scope), 'message', 'field');
+            self::assertSame(
+                $problem,
+                array_key_exists('employment.employment_status_code', $problems),
+                $code . ' k ' . $scope['effective_on'],
+            );
+        }
+    }
+
+    public function testFourDigitEmploymentStatusReachesXmlAndPassesXsd(): void
+    {
+        $source = self::source('1', '1');
+        $source['employment']['employment_status_code'] = '1112';
+        $xml = self::serialize((new PayrollRegistrationA1SnapshotBuilder())->build(
+            $source,
+            self::identity(),
+            self::scope(),
+        ));
+
+        self::assertStringContainsString(' relat="1112"', $xml);
+    }
+
+    /**
+     * 10258 „práce probíhá převážně" je podle EDV povinná jen na chráněném
+     * trhu práce u zaměstnance se zdravotním omezením, jinde je zakázaná.
+     */
+    public function testPrevailingWorkplaceOnlyOnProtectedLabourMarket(): void
+    {
+        $builder = new PayrollRegistrationA1SnapshotBuilder();
+        $plain = self::source('1', '1');
+        $plain['employment']['prevailing_workplace_code'] = null;
+        self::assertSame([], $builder->problems($plain, self::identity(), self::scope()));
+        $xml = self::serialize($builder->build(self::source('1', '1'), self::identity(), self::scope()));
+        self::assertStringNotContainsString(' place=', $xml);
+
+        $restricted = self::source('1', '1');
+        $restricted['facts']['health_restrictions'] = [
+            ['type_code' => '1', 'from' => '2025-01-01', 'to' => null],
+        ];
+        $restricted['employment']['prevailing_workplace_code'] = null;
+        self::assertSame([], $builder->problems($restricted, self::identity(), self::scope()));
+        self::assertContains(
+            'employment.prevailing_workplace_code',
+            array_column(
+                $builder->problems($restricted, self::identity(), self::scope(), true),
+                'field',
+            ),
+        );
+
+        $restricted['employment']['prevailing_workplace_code'] = '2';
+        $xml = self::serialize($builder->build($restricted, self::identity(), self::scope(), true));
+        self::assertStringContainsString(' place="2"', $xml);
+    }
+
+    /**
+     * Chybějící místo narození vracela ČSSZ cizímu programu už u ONZ; u nás
+     * na něj přišla až výjimka při přípravě. Kontrola profilu ho musí hlásit
+     * i s cestou na kartu osoby.
+     */
+    public function testMissingBirthDataIsReportedByTheProfileCheck(): void
+    {
+        $identity = self::identity();
+        $identity['birth_place'] = null;
+        $identity['birth_surname'] = ' ';
+
+        $problems = array_column(
+            (new PayrollRegistrationA1SnapshotBuilder())->problems(
+                self::source('1', '1'),
+                $identity,
+                self::scope(),
+            ),
+            'message',
+            'field',
+        );
+
+        self::assertArrayHasKey('identity.birth_place', $problems);
+        self::assertArrayHasKey('identity.birth_surname', $problems);
+        self::assertStringStartsWith('Místo narození', $problems['identity.birth_place']);
+    }
+
+    private static function serialize(
+        \MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationA1Snapshot $a1,
+    ): string {
+        $payload = new PayrollRegistrationXmlPayload(
+            identity: self::snapshot($a1),
+            interaction: new PayrollRegistrationInteraction(
+                'REGZEC25',
+                'direct_full_registration',
+                1,
+            ),
+            sequenceNumber: 1,
+            formGuid: '12345678-1234-1234-1234-123456789ABC',
+            preparedOn: '2026-08-04',
+            expectedStartOn: null,
+            actualStartOn: '2026-08-05',
+            employerVariableSymbol: '1100000007',
+            employerName: 'Syntetický zaměstnavatel s.r.o.',
+            csszWorkplaceCode: '110',
+        );
+        $xml = (new PayrollRegistrationXmlSerializer())->serialize($payload);
+        (new PayrollRegistrationXmlValidator(
+            new PayrollRegistrationSchemaCatalog(),
+        ))->validate($payload, $xml);
+
+        return $xml;
     }
 
     public function testForeignIdentityRequiresProofAndLabourMarketDecision(): void
@@ -331,6 +680,77 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
         );
     }
 
+    /**
+     * `fdr` (czAdrType) atribut `cnt` nemá a serializér stát nepíše; adresa
+     * pobytu v ČR přenesená z cizí věty (import) proto nese stát jen,
+     * pokud ho někdo doplnil. Bez státu se nesmí A1/A3 odmítnout.
+     */
+    public function testCzechResidenceAddressDoesNotRequireCountry(): void
+    {
+        $source = self::source('1', '1');
+        $source['permanent_address']['country_code'] = 'SK';
+        $source['czech_residence_address'] = [
+            'street' => 'Testovací',
+            'house_number' => '7',
+            'city' => 'Testov',
+            'postal_code' => '602 00',
+        ];
+
+        $snapshot = (new PayrollRegistrationA1SnapshotBuilder())->build(
+            $source,
+            self::identity(),
+            self::scope(),
+        );
+
+        self::assertSame('CZ', $snapshot->czechResidenceAddress['country_code']);
+        self::assertSame('60200', $snapshot->czechResidenceAddress['postal_code']);
+    }
+
+    public function testPermanentAddressStillRequiresCountry(): void
+    {
+        $source = self::source('1', '1');
+        unset($source['permanent_address']['country_code']);
+
+        $this->expectCode(
+            'registration_regzec_a1_required_field_missing',
+            static fn () => (new PayrollRegistrationA1SnapshotBuilder())->build(
+                $source,
+                self::identity(),
+                self::scope(),
+            ),
+        );
+    }
+
+    /**
+     * Dohlášení A3 nenese rodné příjmení, místo ani stát narození, takže
+     * snímek pro A3 je nesmí vyžadovat; přihláška A1 je vyžaduje dál.
+     */
+    public function testCompletionIdentityKeysDoNotRequireBirthPlaceAndSurname(): void
+    {
+        $identity = self::identity();
+        $identity['birth_surname'] = null;
+        $identity['birth_place'] = null;
+        $identity['birth_country_code'] = null;
+
+        $snapshot = (new PayrollRegistrationA1SnapshotBuilder())->build(
+            self::source('1', '1'),
+            $identity,
+            self::scope(),
+            false,
+            PayrollRegistrationIdentityRequirements::completionIdentityFields('full'),
+        );
+        self::assertSame('OST', $snapshot->variant);
+
+        $this->expectCode(
+            'registration_regzec_a1_required_field_missing',
+            static fn () => (new PayrollRegistrationA1SnapshotBuilder())->build(
+                self::source('1', '1'),
+                $identity,
+                self::scope(),
+            ),
+        );
+    }
+
     /** @return array<string,mixed> */
     public static function source(
         string $activityCode = '1',
@@ -368,7 +788,7 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
                 'actual_start_on' => '2026-08-05',
                 'contract_start_on' => '2026-08-05',
                 'small_scale' => false,
-                'employment_status_code' => '1',
+                'employment_status_code' => '1111',
                 'work_mode_code' => '1',
                 'continuous_operation' => false,
                 'prevailing_workplace_code' => '1',
@@ -376,7 +796,7 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
                 'contract_workplace' => 'Testov',
                 'workplace_city' => 'Testov',
                 'workplace_municipality_code' => '554782',
-                'profession_code' => '24110',
+                'profession_code' => '24111',
                 'required_education_code' => 'T',
                 'position_name' => 'Účetní',
                 'leadership' => false,
@@ -389,7 +809,10 @@ final class PayrollRegistrationA1SnapshotBuilderTest extends TestCase
             ],
             'health_insurance_code' => '111',
             'facts' => [
-                'highest_education_code' => 'T',
+                // Fixture je občan ČR: u dohody se vzdělání nesleduje (Z).
+                'highest_education_code' => PayrollRegistrationEducationRule::mustBeNotRelevant('CZ', $activityCode)
+                    ? 'Z'
+                    : 'T',
                 'disability_card' => false,
                 'health_restrictions' => [],
             ],

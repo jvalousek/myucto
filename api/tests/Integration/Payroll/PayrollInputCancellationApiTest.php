@@ -6,7 +6,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollComponentsAction;
 use MyInvoice\Action\Payroll\PayrollInputsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -49,7 +48,7 @@ final class PayrollInputCancellationApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('DI kontejner není dostupný.');
         }
@@ -154,12 +153,51 @@ final class PayrollInputCancellationApiTest extends TestCase
         );
     }
 
-    public function testApprovedInputCannotBeCancelled(): void
+    /**
+     * Schválený vstup, který ještě nevstoupil do běhu, zruší uživatel s právem
+     * schvalovat. Kontrola před během u vstupu na skončeném vztahu radí „vstup
+     * zrušte" a odkazuje na výpis vstupů — ten dřív u schváleného vstupu žádnou
+     * akci neměl a server ho odmítl.
+     */
+    public function testApprovedInputOutsideRunIsCancelledByApprover(): void
     {
         $input = $this->createInput('approved-one', 45_000);
         $id = PayrollTimeValue::int($input['id'] ?? null, 'id');
-        $version = PayrollTimeValue::int($input['row_version'] ?? null, 'row_version');
+        $approvedInput = $this->approveInput($id, PayrollTimeValue::int($input['row_version'] ?? null, 'row_version'));
 
+        $response = $this->cancel(
+            $id,
+            PayrollTimeValue::int($approvedInput['row_version'] ?? null, 'row_version'),
+        );
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertSame(
+            'cancelled',
+            PayrollTimeValue::row($this->json($response)['input'] ?? null, 'input')['status'],
+        );
+        self::assertSame([], $this->listedInputIds());
+    }
+
+    public function testApprovedInputFrozenInRunRevisionStaysLocked(): void
+    {
+        $input = $this->createInput('approved-frozen', 45_000);
+        $id = PayrollTimeValue::int($input['id'] ?? null, 'id');
+        $approvedInput = $this->approveInput($id, PayrollTimeValue::int($input['row_version'] ?? null, 'row_version'));
+        $this->freezeInRunRevision($id);
+
+        $response = $this->cancel(
+            $id,
+            PayrollTimeValue::int($approvedInput['row_version'] ?? null, 'row_version'),
+        );
+        self::assertSame(409, $response->getStatusCode());
+        self::assertSame('input_has_movement', $this->errorCode($response));
+        $status = $this->db->pdo()->prepare('SELECT status FROM payroll_inputs WHERE id = ?');
+        $status->execute([$id]);
+        self::assertSame('approved', $status->fetchColumn(), 'Odmítnuté zrušení nesmí vstup vrátit do konceptu.');
+    }
+
+    /** @return array<string,mixed> */
+    private function approveInput(int $id, int $version): array
+    {
         $approved = $this->inputs->approve(
             $this->request('POST', "/api/payroll/inputs/{$id}/approve")
                 ->withParsedBody(['row_version' => $version]),
@@ -167,22 +205,16 @@ final class PayrollInputCancellationApiTest extends TestCase
             ['id' => (string) $id],
         );
         self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
-        $approvedInput = PayrollTimeValue::row($this->json($approved)['input'] ?? null, 'input');
 
-        $response = $this->cancel(
-            $id,
-            PayrollTimeValue::int($approvedInput['row_version'] ?? null, 'row_version'),
-        );
-        self::assertSame(409, $response->getStatusCode());
-        self::assertSame('input_state_conflict', $this->errorCode($response));
+        return PayrollTimeValue::row($this->json($approved)['input'] ?? null, 'input');
     }
 
     /**
-     * Roční akumulátor benefitu zakládá teprve schválení, a schválený vstup
-     * zrušit nejde. Kontrola akumulátoru ve `assertNoMovement()` proto neměla
-     * co chytit — zrušení stojí o stav dřív, na `input_state_conflict`.
+     * Roční akumulátor benefitu zakládá teprve schválení. Zrušení schváleného
+     * vstupu jde přes návrat do konceptu, který benefit s akumulátorem odmítá
+     * (uvolňuje ho jen storno benefitu) — u běžné složky akumulátor nevzniká.
      */
-    public function testBenefitAccumulatorExistsOnlyForApprovedInputsThatCancelRefusesAnyway(): void
+    public function testBenefitAccumulatorExistsOnlyForApprovedInputs(): void
     {
         $input = $this->createInput('benefit-one', 1_000);
         $id = PayrollTimeValue::int($input['id'] ?? null, 'id');
@@ -211,12 +243,12 @@ final class PayrollInputCancellationApiTest extends TestCase
         self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
         $approvedInput = PayrollTimeValue::row($this->json($approved)['input'] ?? null, 'input');
 
-        $blocked = $this->cancel(
+        self::assertSame(0, $this->accumulatorCount($secondId));
+        $cancelledApproved = $this->cancel(
             $secondId,
             PayrollTimeValue::int($approvedInput['row_version'] ?? null, 'row_version'),
         );
-        self::assertSame(409, $blocked->getStatusCode());
-        self::assertSame('input_state_conflict', $this->errorCode($blocked));
+        self::assertSame(200, $cancelledApproved->getStatusCode(), (string) $cancelledApproved->getBody());
     }
 
     private function accumulatorCount(int $inputId): int
@@ -293,6 +325,30 @@ final class PayrollInputCancellationApiTest extends TestCase
         );
         self::assertSame(409, $response->getStatusCode());
         self::assertSame('input_has_movement', $this->errorCode($response));
+    }
+
+    /**
+     * Rozpracovaná opravná revize vstupy opravit pouští: schválený výsledek drží
+     * vlastní snímek, takže zrušený vstup se od něj neutrhne. Bez otevřené opravy
+     * zůstává vstup ze schválené revize zamčený.
+     */
+    public function testInputFrozenInApprovedRevisionCanBeCancelledOnlyDuringOpenCorrection(): void
+    {
+        $input = $this->createInput('correction-one', 4_200);
+        $id = PayrollTimeValue::int($input['id'] ?? null, 'id');
+        $runId = $this->freezeInRunRevision($id, 'approved', 'approved');
+
+        $blocked = $this->cancel($id, PayrollTimeValue::int($input['row_version'] ?? null, 'row_version'));
+        self::assertSame(409, $blocked->getStatusCode());
+        self::assertSame('input_has_movement', $this->errorCode($blocked));
+
+        $this->openCorrection($runId, $id);
+        $cancelled = $this->cancel($id, PayrollTimeValue::int($input['row_version'] ?? null, 'row_version'));
+        self::assertSame(200, $cancelled->getStatusCode(), (string) $cancelled->getBody());
+        self::assertSame(
+            'cancelled',
+            PayrollTimeValue::row($this->json($cancelled)['input'] ?? null, 'input')['status'],
+        );
     }
 
     public function testStaleRowVersionConflicts(): void
@@ -424,15 +480,39 @@ final class PayrollInputCancellationApiTest extends TestCase
         )->execute([$this->supplierId, $importId, $inputId]);
     }
 
-    private function freezeInRunRevision(int $inputId): void
-    {
+    private function freezeInRunRevision(
+        int $inputId,
+        string $runStatus = 'calculated',
+        string $revisionStatus = 'calculated',
+    ): int {
         $pdo = $this->db->pdo();
         $pdo->prepare(
             'INSERT INTO payroll_runs
                 (supplier_id, period_start, payment_date, status, current_revision_no)
-             VALUES (?, ?, "2026-07-10", "calculated", 1)'
-        )->execute([$this->supplierId, self::PERIOD_START]);
+             VALUES (?, ?, "2026-07-10", ?, 1)'
+        )->execute([$this->supplierId, self::PERIOD_START, $runStatus]);
         $runId = (int) $pdo->lastInsertId();
+        $this->insertRevision($runId, 1, 'regular', $revisionStatus, $inputId);
+
+        return $runId;
+    }
+
+    private function openCorrection(int $runId, int $inputId): void
+    {
+        $this->insertRevision($runId, 2, 'correction', 'snapshot', $inputId);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_runs SET status = "reopened", current_revision_no = 2
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $runId]);
+    }
+
+    private function insertRevision(
+        int $runId,
+        int $revisionNo,
+        string $kind,
+        string $status,
+        int $inputId,
+    ): void {
         $snapshot = CanonicalJson::encode([
             'schema_version' => 'payroll-run-input.v2',
             'people' => [[
@@ -441,20 +521,23 @@ final class PayrollInputCancellationApiTest extends TestCase
                 ]],
             ]],
         ]);
-        $pdo->prepare(
+        $this->db->pdo()->prepare(
             'INSERT INTO payroll_run_revisions
                 (supplier_id, run_id, revision_no, revision_kind, status,
                  schema_version, ruleset_manifest_hash, input_snapshot_json,
                  input_snapshot_hash, idempotency_key_hash)
-             VALUES (?, ?, 1, "regular", "calculated", "payroll-run-input.v2",
+             VALUES (?, ?, ?, ?, ?, "payroll-run-input.v2",
                      SHA2(?, 256), ?, SHA2(?, 256), UNHEX(SHA2(?, 256)))'
         )->execute([
             $this->supplierId,
             $runId,
+            $revisionNo,
+            $kind,
+            $status,
             'manifest-' . $inputId,
             $snapshot,
             $snapshot,
-            'idempotency-' . $inputId,
+            'idempotency-' . $inputId . '-' . $revisionNo,
         ]);
     }
 

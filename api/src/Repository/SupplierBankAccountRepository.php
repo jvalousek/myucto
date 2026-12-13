@@ -11,7 +11,7 @@ use PDO;
 final class SupplierBankAccountRepository
 {
     private const COLUMNS = 'id, supplier_id, currency_id, label, account_number, bank_code, iban,
-        currency, account_canonical, kind, analytic_suffix, source, is_active, created_at, updated_at';
+        currency, account_canonical, kind, analytic_suffix, document_series, source, is_active, created_at, updated_at';
 
     public function __construct(
         private readonly Connection $db,
@@ -48,24 +48,30 @@ final class SupplierBankAccountRepository
         return $row === false ? null : $this->cast($row);
     }
 
-    public function matchCounterparty(int $supplierId, string $counterpartyAccount, ?string $counterpartyBank): ?array
+    public function matchCounterparty(int $supplierId, string $counterpartyAccount, ?string $counterpartyBank, bool $includeInactive = false, bool $currentRead = false): ?array
     {
+        if ($currentRead && !$this->db->pdo()->inTransaction()) {
+            throw new \LogicException('Current bank account reads require a transaction.');
+        }
         $canonical = AccountNumberNormalizer::canonical($counterpartyAccount);
         if ($canonical === null) {
             return null;
         }
         $bank = AccountNumberNormalizer::canonicalBankCode($counterpartyBank, $counterpartyAccount);
-        $sql = 'SELECT ' . self::COLUMNS . ' FROM supplier_bank_accounts
-                 WHERE supplier_id = ? AND is_active = 1 AND account_canonical = ?';
+        // Úvěrový účet kreditní karty se najde i neaktivní: bez něj by vlastní noha pohybu
+        // spadla na holé 221 a dluh vůči bance by se v účetnictví tvářil jako peníze.
+        $sql = "SELECT " . self::COLUMNS . " FROM supplier_bank_accounts
+                 WHERE supplier_id = ? AND " . ($includeInactive ? '1 = 1' : "(is_active = 1 OR kind = 'credit_card')") . " AND account_canonical = ?";
         $params = [$supplierId, $canonical];
+        $activeFirst = $includeInactive ? 'is_active DESC, ' : '';
         if ($bank !== null) {
-            $sql .= " AND bank_code_norm IN ('', ?) ORDER BY (bank_code_norm = ?) DESC, id ASC";
+            $sql .= " AND bank_code_norm IN ('', ?) ORDER BY (bank_code_norm = ?) DESC, {$activeFirst}id ASC";
             $params[] = $bank;
             $params[] = $bank;
         } else {
-            $sql .= ' ORDER BY id ASC';
+            $sql .= " ORDER BY {$activeFirst}id ASC";
         }
-        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt = $this->db->pdo()->prepare($sql . ($currentRead ? ' FOR UPDATE' : ''));
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         if ($rows === []) {
@@ -181,6 +187,7 @@ final class SupplierBankAccountRepository
             return null;
         }
         $bank = AccountNumberNormalizer::canonicalBankCode($bankCode);
+        if ($bank !== null) $this->promoteImportedBankCode($supplierId, $canonical, strtoupper($currency), $bank);
         $pdo = $this->db->pdo();
         $pdo->prepare(
             'INSERT INTO supplier_bank_accounts
@@ -213,6 +220,46 @@ final class SupplierBankAccountRepository
         }
         $id = (int) $row['id'];
         if ($suffix !== null && preg_match('/^[0-9]{1,6}$/', $suffix) === 1
+            && ($row['analytic_suffix'] ?? '') === '' && $this->findBySuffix($supplierId, $suffix) === null) {
+            $this->assignSuffix($supplierId, $id, $suffix);
+        }
+        return $id;
+    }
+
+    private function promoteImportedBankCode(int $supplierId, string $canonical, string $currency, string $bank): void
+    {
+        $pdo = $this->db->pdo();
+        $stmt = $pdo->prepare('SELECT id, currency, source FROM supplier_bank_accounts
+            WHERE supplier_id = ? AND account_canonical = ? AND bank_code_norm = ""');
+        $stmt->execute([$supplierId, $canonical]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false || $row['source'] !== 'statement'
+            || !in_array($row['currency'], [null, $currency], true)) return;
+        try {
+            $pdo->prepare('UPDATE supplier_bank_accounts SET bank_code = ?, bank_code_norm = ?
+                WHERE id = ? AND supplier_id = ? AND bank_code_norm = ""')
+                ->execute([$bank, $bank, (int) $row['id'], $supplierId]);
+        } catch (\PDOException $error) {
+            if ((string) $error->getCode() !== '23000') throw $error;
+        }
+    }
+
+    public function registerImportedVirtual(int $supplierId, string $identity, string $currency, string $label, ?string $suffix): int
+    {
+        $canonical = 'V' . substr(hash('sha256', $identity), 0, 19);
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO supplier_bank_accounts
+            (supplier_id, label, account_number, bank_code_norm, currency, account_canonical, kind, source, is_active)
+            VALUES (?, ?, NULL, "", ?, ?, "current", "manual", 1)
+            ON DUPLICATE KEY UPDATE is_active = 1')->execute([
+                $supplierId, mb_substr($label, 0, 100), strtoupper($currency), $canonical,
+            ]);
+        $stmt = $pdo->prepare('SELECT id, analytic_suffix FROM supplier_bank_accounts
+            WHERE supplier_id = ? AND account_canonical = ? AND bank_code_norm = ""');
+        $stmt->execute([$supplierId, $canonical]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $id = (int) $row['id'];
+        if ($suffix !== null && preg_match('/^[0-9]{1,6}$/D', $suffix) === 1
             && ($row['analytic_suffix'] ?? '') === '' && $this->findBySuffix($supplierId, $suffix) === null) {
             $this->assignSuffix($supplierId, $id, $suffix);
         }
@@ -288,12 +335,60 @@ final class SupplierBankAccountRepository
         }
     }
 
-    /** @param array{kind?:string,label?:?string,is_active?:bool,analytic_suffix?:?string} $patch */
+    /**
+     * Dokladové řady, které už drží nějaký účet firmy (i neaktivní — jeho zápisy řadu nesou dál).
+     *
+     * @return array<string,true>
+     */
+    public function usedDocumentSeries(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT document_series FROM supplier_bank_accounts
+              WHERE supplier_id = ? AND document_series IS NOT NULL'
+        );
+        $stmt->execute([$supplierId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $series) {
+            $out[(string) $series] = true;
+        }
+        return $out;
+    }
+
+    public function findByDocumentSeries(int $supplierId, string $series): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT ' . self::COLUMNS . ' FROM supplier_bank_accounts
+              WHERE supplier_id = ? AND document_series = ? LIMIT 1'
+        );
+        $stmt->execute([$supplierId, $series]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : $this->cast($row);
+    }
+
+    /**
+     * Přidělí řadu účtu, který ji ještě NEMÁ. False při souběhu (unique index
+     * uq_sba_document_series) i když ji účet mezitím dostal; volající si ji přečte znovu.
+     */
+    public function assignDocumentSeries(int $supplierId, int $id, string $series): bool
+    {
+        try {
+            $stmt = $this->db->pdo()->prepare(
+                'UPDATE supplier_bank_accounts SET document_series = ?
+                  WHERE supplier_id = ? AND id = ? AND document_series IS NULL'
+            );
+            $stmt->execute([$series, $supplierId, $id]);
+            return $stmt->rowCount() > 0;
+        } catch (\PDOException) {
+            return false;
+        }
+    }
+
+    /** @param array{kind?:string,label?:?string,is_active?:bool,analytic_suffix?:?string,document_series?:string} $patch */
     public function update(int $supplierId, int $id, array $patch): bool
     {
         $sets = [];
         $params = [];
-        foreach (['kind', 'label', 'analytic_suffix'] as $field) {
+        foreach (['kind', 'label', 'analytic_suffix', 'document_series'] as $field) {
             if (array_key_exists($field, $patch)) {
                 $sets[] = $field . ' = ?';
                 $params[] = $patch[$field];

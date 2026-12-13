@@ -13,7 +13,9 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Submission\Channel\ChannelContext;
 use MyInvoice\Service\Submission\Channel\ChannelCredentials;
 use MyInvoice\Service\Submission\Channel\Isds\MobileKeyIsdsAuthenticator;
+use MyInvoice\Service\Submission\Channel\Isds\SmsIsdsAuthenticator;
 use MyInvoice\Service\Submission\Channel\SensitiveValue;
+use MyInvoice\Service\Submission\IsdsAccessService;
 use MyInvoice\Service\Submission\Channel\SubmissionChannelException;
 use MyInvoice\Service\Submission\IsdsMobileCredentialService;
 use MyInvoice\Service\Submission\SubmissionCredentialService;
@@ -21,6 +23,8 @@ use MyInvoice\Service\Submission\SubmissionOutboxService;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use MyInvoice\Repository\Submission\SubmissionOutboxRepository;
+use MyInvoice\Service\Payroll\Submission\PayrollDispatchCapabilityCatalog;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionSettlementPolicy;
 use MyInvoice\Support\PeriodFilter;
 
 /**
@@ -38,6 +42,8 @@ final class SubmissionOutboxAction
         private readonly ActivityLogger $logger,
         private readonly MobileKeyIsdsAuthenticator $mobileKey,
         private readonly IsdsMobileCredentialService $mobileCredentials,
+        private readonly SmsIsdsAuthenticator $sms,
+        private readonly IsdsAccessService $access,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -69,8 +75,17 @@ final class SubmissionOutboxAction
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         }
 
+        $settlement = new PayrollSubmissionSettlementPolicy(new PayrollDispatchCapabilityCatalog());
+
         return Json::ok($response, [
-            'items' => $page['items'],
+            // Řádek musí poznat agendu, na kterou úřad výsledek neposílá:
+            // „zatím nevíme" by tam slibovalo odpověď, která nikdy nepřijde.
+            'items' => array_map(
+                static fn (array $row): array => $row + [
+                    'settles_on_delivery' => $settlement->settlesOnDelivery((string) $row['agenda_code']),
+                ],
+                $page['items'],
+            ),
             'total' => $page['total'],
             'years' => $page['years'],
             'limit' => $limit,
@@ -209,18 +224,6 @@ final class SubmissionOutboxAction
     }
 
     /**
-     * Zahájí přihlášení Mobilním klíčem pro ODESLÁNÍ konkrétního podání.
-     *
-     * Proč vlastní cesta, a ne `confirm()` s uloženým certifikátem: přímý
-     * transport odesílá výhradně v relaci, kterou člověk právě potvrdil
-     * ({@see \MyInvoice\Service\Submission\Channel\Isds\DirectIsdsInboxTransport::hasConfirmedSession()}).
-     * Uložený certifikát ani heslo takovou relaci nepředstavují — u nich by
-     * u odeslání nestál nikdo — takže `SessionAwareIsdsTransport` sáhne po
-     * náhradní cestě a podání skončí větou „odešlete si to sami".
-     *
-     * @param array<string,string> $args
-     */
-    /**
      * Odeslání jménem a heslem k datové schránce.
      *
      * Why: čtení nabízelo čtyři způsoby přihlášení, odesílání jediný. Nebylo
@@ -244,6 +247,16 @@ final class SubmissionOutboxAction
             return Json::error($response, 'submission_not_found', 'Podání neexistuje.', 404);
         }
         $body = (array) ($request->getParsedBody() ?? []);
+        if (array_key_exists('access_id', $body)) {
+            $supplierId = SupplierGuard::currentId($request);
+            $actor = $this->userId($request);
+            try {
+                $selected = $this->access->useSelected($request, $supplierId, $actor, 'send', $body);
+                return $this->sendWithContext($response, $supplierId, $id, $actor, $selected['context']);
+            } catch (SubmissionChannelException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
+        }
         $environment = (string) ($body['environment'] ?? 'production');
         $username = trim((string) ($body['username'] ?? ''));
         $password = (string) ($body['password'] ?? '');
@@ -338,6 +351,95 @@ final class SubmissionOutboxAction
         return Json::ok($response, ['result' => $result]);
     }
 
+    /**
+     * Vyžádá SMS kód pro ODESLÁNÍ konkrétního podání.
+     *
+     * Jméno a heslo jdou do ISDS hned (ISDS na ně pošle kód) a do druhého
+     * kroku přežijí jen šifrovaně v jednorázovém flow s pětiminutovou
+     * platností — stejně jako u čtení schránky ({@see SmsIsdsAuthenticator}).
+     *
+     * @param array<string,string> $args
+     */
+    public function smsStart(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        if ((int) ($args['id'] ?? 0) <= 0) {
+            return Json::error($response, 'submission_not_found', 'Podání neexistuje.', 404);
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        try {
+            $result = $this->sms->start(
+                SupplierGuard::currentId($request),
+                $this->userId($request),
+                (string) ($body['environment'] ?? 'production'),
+                (string) ($body['username'] ?? ''),
+                (string) ($body['password'] ?? ''),
+            );
+        } catch (SubmissionChannelException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+
+        return Json::ok($response, $result);
+    }
+
+    /**
+     * Ověří SMS kód a v takto potvrzené relaci podání odešle.
+     *
+     * Relace vzniká jen pro tohle jedno odeslání, proto se po něm v `finally`
+     * odhlašuje, ať odeslání skončí jakkoli.
+     *
+     * @param array<string,string> $args
+     */
+    public function smsComplete(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        $id = (int) ($args['id'] ?? 0);
+        if ($id <= 0) {
+            return Json::error($response, 'submission_not_found', 'Podání neexistuje.', 404);
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        $flowToken = (string) ($body['flow_token'] ?? '');
+        if ($flowToken === '' || strlen($flowToken) > 8192) {
+            return Json::error($response, 'isds_sms_flow_invalid', 'Přihlášení pomocí SMS není platné. Vyžádejte nový kód.', 400);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        $userId = $this->userId($request);
+
+        try {
+            $context = $this->sms->complete(
+                $flowToken,
+                (string) ($body['sms_code'] ?? ''),
+                $supplierId,
+                $userId,
+                (string) ($body['environment'] ?? 'production'),
+            );
+        } catch (SubmissionChannelException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+
+        try {
+            return $this->sendWithContext($response, $supplierId, $id, $userId, $context);
+        } finally {
+            $this->sms->logout($context);
+        }
+    }
+
+    /**
+     * Zahájí přihlášení Mobilním klíčem pro ODESLÁNÍ konkrétního podání.
+     *
+     * Proč vlastní cesta, a ne `confirm()` s uloženým certifikátem: přímý
+     * transport odesílá výhradně v relaci, kterou člověk právě potvrdil
+     * ({@see \MyInvoice\Service\Submission\Channel\Isds\DirectIsdsInboxTransport::hasConfirmedSession()}).
+     * Uložený certifikát ani heslo takovou relaci nepředstavují — u nich by
+     * u odeslání nestál nikdo — takže `SessionAwareIsdsTransport` sáhne po
+     * náhradní cestě a podání skončí větou „odešlete si to sami".
+     *
+     * @param array<string,string> $args
+     */
     public function mobileKeyStart(Request $request, Response $response, array $args): Response
     {
         if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
@@ -540,10 +642,22 @@ final class SubmissionOutboxAction
             ]);
         }
 
+        $followUp = null;
         try {
             $results = $this->outbox->confirmAndSendBatch($supplierId, $ids, $userId, $context);
+            // Když něco odešlo, zůstane relace krátce otevřená, aby si klient
+            // v ní sám dotáhl doručenky — účetní už nic nepotvrzuje znovu.
+            if ($userId > 0 && in_array(true, array_column($results, 'dispatched'), true)) {
+                try {
+                    $followUp = $this->mobileKey->retainSession($context, $userId);
+                } catch (\Throwable) {
+                    $followUp = null;
+                }
+            }
         } finally {
-            $this->mobileKey->logout($context);
+            if ($followUp === null) {
+                $this->mobileKey->logout($context);
+            }
         }
 
         foreach ($results as $item) {
@@ -556,7 +670,209 @@ final class SubmissionOutboxAction
             'state' => $result['state'],
             'description' => $result['description'],
             'results' => $results,
+            'receipt_session' => $followUp,
         ]);
+    }
+
+    /**
+     * Hromadné odeslání jménem a heslem: jedno zadání údajů pro všechna
+     * vybraná podání. Heslo se stejně jako u {@see passwordSend()} neukládá
+     * a autentizuje každý požadavek do ISDS zvlášť, takže dávka nedrží žádnou
+     * relaci navíc.
+     */
+    public function passwordSendBatch(Request $request, Response $response): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        if (($ids = $this->batchIds($body, $response)) instanceof Response) {
+            return $ids;
+        }
+        if (array_key_exists('access_id', $body)) {
+            $supplierId = SupplierGuard::currentId($request);
+            $actor = $this->userId($request);
+            try {
+                $selected = $this->access->useSelected($request, $supplierId, $actor, 'send', $body);
+                return $this->sendBatchWithContext($response, $supplierId, $ids, $actor, $selected['context']);
+            } catch (SubmissionChannelException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
+        }
+        $environment = (string) ($body['environment'] ?? 'production');
+        $username = trim((string) ($body['username'] ?? ''));
+        $password = (string) ($body['password'] ?? '');
+        if (!in_array($environment, ['production', 'test'], true)) {
+            return Json::error($response, 'invalid_environment', 'Neznámé prostředí.', 400);
+        }
+        if ($username === '' || strlen($username) > 128 || preg_match('/[\x00-\x20:\x7f]/', $username) === 1) {
+            return Json::error($response, 'isds_username_invalid', 'Vyplňte platné uživatelské jméno k datové schránce.', 400);
+        }
+        if ($password === '' || strlen($password) > 512 || preg_match('/[\x00-\x1f\x7f]/', $password) === 1) {
+            return Json::error($response, 'isds_password_invalid', 'Vyplňte heslo k datové schránce.', 400);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        $context = new ChannelContext(
+            $supplierId,
+            $environment,
+            new ChannelCredentials(
+                boxId: '',
+                authMode: 'password',
+                username: SensitiveValue::fromProducer(static fn (): string => $username),
+                password: SensitiveValue::fromProducer(static fn (): string => $password),
+            ),
+        );
+
+        return $this->sendBatchWithContext($response, $supplierId, $ids, $this->userId($request), $context);
+    }
+
+    /**
+     * Hromadné odeslání systémovým certifikátem firmy. Potvrzení `authorized`
+     * platí pro celou dávku — účetní vidí, kolik zpráv odesílá.
+     */
+    public function certificateSendBatch(Request $request, Response $response): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        if (($ids = $this->batchIds($body, $response)) instanceof Response) {
+            return $ids;
+        }
+        if (($body['authorized'] ?? null) !== true) {
+            return Json::error(
+                $response,
+                'isds_certificate_send_unauthorized',
+                'Odeslání systémovým certifikátem potvrďte — za certifikátem nestojí člověk.',
+                400,
+            );
+        }
+        $environment = (string) ($body['environment'] ?? 'production');
+        if (!in_array($environment, ['production', 'test'], true)) {
+            return Json::error($response, 'invalid_environment', 'Neznámé prostředí.', 400);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        try {
+            $context = $this->credentials->unlock($supplierId, $environment);
+        } catch (SubmissionChannelException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+
+        return $this->sendBatchWithContext($response, $supplierId, $ids, $this->userId($request), $context);
+    }
+
+    /**
+     * Vyžádá SMS kód pro HROMADNÉ odeslání. Bez `{id}` ze stejného důvodu
+     * jako {@see mobileKeyStartBatch()}: přihlášení není vázané na podání.
+     */
+    public function smsStartBatch(Request $request, Response $response): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        try {
+            $result = $this->sms->start(
+                SupplierGuard::currentId($request),
+                $this->userId($request),
+                (string) ($body['environment'] ?? 'production'),
+                (string) ($body['username'] ?? ''),
+                (string) ($body['password'] ?? ''),
+            );
+        } catch (SubmissionChannelException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+
+        return Json::ok($response, $result);
+    }
+
+    /**
+     * Ověří SMS kód a v té JEDNÉ relaci odešle všechna vybraná podání. Relace
+     * se po dávce odhlásí, ať odeslání skončí jakkoli.
+     */
+    public function smsCompleteBatch(Request $request, Response $response): Response
+    {
+        if (($denied = $this->guard($request, $response, AccessLevel::WRITE)) !== null) {
+            return $denied;
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        if (($ids = $this->batchIds($body, $response)) instanceof Response) {
+            return $ids;
+        }
+        $flowToken = (string) ($body['flow_token'] ?? '');
+        if ($flowToken === '' || strlen($flowToken) > 8192) {
+            return Json::error($response, 'isds_sms_flow_invalid', 'Přihlášení pomocí SMS není platné. Vyžádejte nový kód.', 400);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        $userId = $this->userId($request);
+        try {
+            $context = $this->sms->complete(
+                $flowToken,
+                (string) ($body['sms_code'] ?? ''),
+                $supplierId,
+                $userId,
+                (string) ($body['environment'] ?? 'production'),
+            );
+        } catch (SubmissionChannelException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+
+        try {
+            return $this->sendBatchWithContext($response, $supplierId, $ids, $userId, $context);
+        } finally {
+            $this->sms->logout($context);
+        }
+    }
+
+    /**
+     * Seznam podání dávky: kladná ID bez opakování, nejvýš 50 jako
+     * u {@see mobileKeyConfirmBatch()}.
+     *
+     * @param array<string,mixed> $body
+     * @return list<int>|Response
+     */
+    private function batchIds(array $body, Response $response): array|Response
+    {
+        $ids = [];
+        foreach ((array) ($body['outbox_ids'] ?? []) as $raw) {
+            $id = (int) $raw;
+            if ($id > 0) {
+                $ids[] = $id;
+            }
+        }
+        $ids = array_values(array_unique($ids));
+        if ($ids === []) {
+            return Json::error($response, 'submission_not_found', 'Nevybrali jste žádné podání k odeslání.', 400);
+        }
+        if (count($ids) > 50) {
+            return Json::error($response, 'validation_failed', 'Najednou lze odeslat nejvýš 50 podání.', 422);
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Společný závěr hromadných cest: každé podání má vlastní výsledek
+     * ({@see SubmissionOutboxService::confirmAndSendBatch()}), pád jednoho
+     * nezastaví ostatní.
+     *
+     * @param list<int> $ids
+     */
+    private function sendBatchWithContext(
+        Response $response,
+        int $supplierId,
+        array $ids,
+        int $userId,
+        ChannelContext $context,
+    ): Response {
+        $results = $this->outbox->confirmAndSendBatch($supplierId, $ids, $userId, $context);
+        foreach ($results as $item) {
+            if ($item['dispatched']) {
+                $this->logger->log('submission_outbox_sent', $userId, 'submission_outbox', $item['id'], null, null, null, $supplierId);
+            }
+        }
+
+        return Json::ok($response, ['results' => $results]);
     }
 
     /**
@@ -573,7 +889,12 @@ final class SubmissionOutboxAction
         $body = (array) ($request->getParsedBody() ?? []);
 
         try {
-            $context = $this->credentials->unlock($supplierId, (string) ($body['environment'] ?? 'production'));
+            $environment = IsdsAccessService::environment($body['environment'] ?? 'production');
+            if (array_key_exists('access_id', $body)) {
+                $context = $this->access->useSelected($request, $supplierId, $this->userId($request), 'send', $body)['context'];
+            } else {
+                $context = $this->credentials->unlock($supplierId, $environment);
+            }
             $row = $this->outbox->resolveUncertain($supplierId, (int) ($args['id'] ?? 0), $context);
         } catch (SubmissionChannelException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
@@ -670,7 +991,7 @@ final class SubmissionOutboxAction
         if ($this->userId($request) <= 0) {
             return Json::error($response, 'unauthenticated', 'Nepřihlášený uživatel.', 401);
         }
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Podání se odesílá jen z webového rozhraní.');
         }
 

@@ -137,10 +137,10 @@ final class PayrollRegistrationFieldVocabulary
         ],
         'employment.contract_start_on' => ['sjednaný den nástupu', null],
         'employment.small_scale' => ['příznak zaměstnání malého rozsahu', null],
-        'employment.employment_status_code' => ['postavení zaměstnance', null],
+        'employment.employment_status_code' => ['postavení v zaměstnání', null],
         'employment.work_mode_code' => ['režim práce', null],
         'employment.continuous_operation' => ['nepřetržitý provoz', null],
-        'employment.prevailing_workplace_code' => ['převažující pracoviště', null],
+        'employment.prevailing_workplace_code' => ['práce probíhá převážně', null],
         'employment.expected_workplaces' => ['předpokládaná pracoviště', null],
         'employment.contract_workplace' => ['sjednané místo výkonu práce', null],
         'employment.workplace_city' => ['obec pracoviště', null],
@@ -218,6 +218,13 @@ final class PayrollRegistrationFieldVocabulary
             'kód úřadu práce, který povolení vydal',
             null,
         ],
+        // REGZEC27 (EDV 1.5), ID 10568 a 10569.
+        'foreign_worker.stay_valid_from' => ['platnost pobytu od', null],
+        'foreign_worker.stay_valid_to' => ['platnost pobytu do', null],
+        'foreign_worker.citizenship' => [
+            'státní občanství',
+            'kartě osoby (Osobní údaje)',
+        ],
 
         // Adresní bloky, které se vyplňují přímo tady.
         'czech_residence_address' => ['adresa pobytu v ČR', null],
@@ -259,11 +266,20 @@ final class PayrollRegistrationFieldVocabulary
         'source_submission_id' => ['číslo původního přijatého podání', null],
         'source_filing_on' => ['datum původního přijatého podání', null],
         'discovered_on' => ['datum zjištění chyby', null],
+        'learned_on' => ['datum, kdy se zaměstnavatel o změně dozvěděl', null],
+        'previous_surnames' => ['dřívější příjmení', self::WHERE_NAMES],
         'planned_start_on' => [
             'původní plánovaný den nástupu',
             self::WHERE_RELATIONSHIP,
         ],
         'not_started' => ['potvrzení, že zaměstnanec vůbec nenastoupil', null],
+        'explanation_attachment' => ['písemné zdůvodnění storna', null],
+        'explanation_attachment.name' => ['název souboru se zdůvodněním storna', null],
+        'explanation_attachment.data_base64' => ['obsah souboru se zdůvodněním storna', null],
+        'identifiers_verified_in_cssz_list' => [
+            'potvrzení, že OIČ a ID PPV odpovídají Seznamu zaměstnanců na ePortálu ČSSZ',
+            null,
+        ],
         'ended_by_death' => ['ukončení pracovního vztahu úmrtím', null],
         'changes' => ['seznam měněných údajů', null],
         'corrections' => ['seznam opravovaných údajů', null],
@@ -339,9 +355,20 @@ final class PayrollRegistrationFieldVocabulary
         ],
         'foreign_insurance.identifier' => ['číslo zahraničního pojištění', null],
         'foreign_insurance.sector' => [
-            'část obce nebo správní oblast zahraničního nositele',
+            'sektor (účel) zahraničního pojištění',
             null,
         ],
+        'foreign_insurance.street' => ['ulice zahraničního nositele pojištění', null],
+        'foreign_insurance.house_number' => [
+            'číslo popisné zahraničního nositele pojištění',
+            null,
+        ],
+        'foreign_insurance.orientation_number' => [
+            'číslo orientační zahraničního nositele pojištění',
+            null,
+        ],
+        'foreign_insurance.postal_code' => ['PSČ zahraničního nositele pojištění', null],
+        'foreign_insurance.city' => ['obec zahraničního nositele pojištění', null],
     ];
 
     /**

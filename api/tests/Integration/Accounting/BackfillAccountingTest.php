@@ -12,6 +12,7 @@ use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Service\Accounting\Activation\DocumentBackfill;
 use MyInvoice\Service\Accounting\Activation\PendingBackfillCounter;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use MyInvoice\Service\Accounting\PostingBackfillJobService;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
@@ -55,7 +56,7 @@ final class BackfillAccountingTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container     = Bootstrap::buildApp()->getContainer();
+            $container     = Bootstrap::buildContainer();
             $this->db      = $container->get(Connection::class);
             $this->posting = $container->get(PostingService::class);
             $this->periods = $container->get(AccountingPeriodRepository::class);
@@ -86,7 +87,7 @@ final class BackfillAccountingTest extends TestCase
         $pdo->prepare('DELETE FROM journal_entries WHERE supplier_id = ?')->execute([$this->supplierId]);
 
         $seeder->seedForSupplier($this->supplierId);
-        $this->periods->ensureOpenPeriodFor($this->supplierId, self::YEAR . '-06-15');
+        $this->periods->ensureOpenPeriodFor($this->supplierId, self::YEAR . '-06-15', forPosting: false);
     }
 
     protected function tearDown(): void
@@ -187,9 +188,10 @@ final class BackfillAccountingTest extends TestCase
             self::assertSame(1, $this->sourceEntryCount('invoice', $id));
         }
         self::assertSame($before, $this->pending->count($this->supplierId, self::YEAR . '-01-01')['invoices']);
-        self::assertStringStartsWith('Vydaný dobropis', $this->sourceDescription('invoice', $ids[0]));
-        self::assertStringStartsWith('Daňový doklad k přijaté platbě', $this->sourceDescription('invoice', $ids[1]));
-        self::assertStringStartsWith('Penalizační faktura', $this->sourceDescription('invoice', $ids[2]));
+        // Popis skládá JournalDescriptionBuilder: „zkratka a číslo dokladu — protistrana — obsah".
+        self::assertStringStartsWith('Dobropis FV DB-BF-2098-1 — ', $this->sourceDescription('invoice', $ids[0]));
+        self::assertStringStartsWith('DD k platbě DD-BF-2098-1 — ', $this->sourceDescription('invoice', $ids[1]));
+        self::assertStringStartsWith('Penalizační FV PN-BF-2098-1 — ', $this->sourceDescription('invoice', $ids[2]));
 
         $this->backfill->run($this->supplierId, null, self::YEAR, false);
         foreach ($ids as $id) {
@@ -229,7 +231,7 @@ final class BackfillAccountingTest extends TestCase
         $vendorId = $this->client('Dodavatel nepodporované kombinace s.r.o.');
         $purchaseId = $this->purchase('ERR-BF-2098-1', $vendorId, 1000.00, 210.00, 21.00);
         $this->db->pdo()->prepare(
-            "UPDATE purchase_invoices SET reverse_charge = 1, vat_deduction = 'proportional' WHERE id = ?"
+            "UPDATE purchase_invoices SET document_kind = 'tax_document', reverse_charge = 1 WHERE id = ?"
         )->execute([$purchaseId]);
 
         $report = $this->backfill->run($this->supplierId, null, self::YEAR, true);
@@ -242,7 +244,7 @@ final class BackfillAccountingTest extends TestCase
         self::assertGreaterThanOrEqual(1, $report['purchase_invoice']['failed']);
         self::assertCount(1, $issues);
         self::assertSame('failed', $issues[0]['severity']);
-        self::assertSame('rc_partial_deduction_unsupported', $issues[0]['error_code']);
+        self::assertSame('ddkp_reverse_charge_unsupported', $issues[0]['error_code']);
         self::assertSame('ERR-BF-2098-1', $issues[0]['document_no']);
     }
 
@@ -333,6 +335,122 @@ final class BackfillAccountingTest extends TestCase
         self::assertSame($before, $this->entryHeader($entryId), 'Doúčtování nesmí přepsat už zaúčtovaný doklad.');
         self::assertSame(1, $this->sourceEntryCount('invoice', $unpostedId), 'Nezaúčtovaný doklad se zaúčtuje.');
         self::assertSame(1, (int) $this->jobs->findById($jobId)['created_count']);
+    }
+
+    public function testUnpostedBackfillTakenOverCountExcludesRemainingOwnedPosting(): void
+    {
+        $client = $this->client('Syntetická skupina převzatého předpisu');
+        $docs = [
+            'invoice' => $this->sale('SYN-GROUP-FV', $client, 1000, 210, 21),
+            'purchase_invoice' => $this->purchase('SYN-GROUP-PF', $client, 1000, 210, 21),
+        ];
+        foreach ($docs as $type => $id) {
+            $lines = [['account_code' => '518', 'side' => 'debit', 'amount' => 1000],
+                ['account_code' => '321', 'side' => 'credit', 'amount' => 1000]];
+            $base = $this->posting->postDocument($this->supplierId, $type, $id, $lines, ['entry_date' => self::YEAR . '-06-15']);
+            $owned = $this->posting->postDocument($this->supplierId, 'manual', null, $lines, ['entry_date' => self::YEAR . '-06-15']);
+            (new DocumentPostingGroup($this->db))->attach($this->supplierId, $type, $id, [$base, $owned]);
+            $this->posting->reverse($this->supplierId, $base);
+        }
+        $preview = $this->backfill->run($this->supplierId, null, self::YEAR, true);
+        foreach ($docs as $type => $id) {
+            self::assertSame(1, $preview[$type]['updated'], 'Náhled rozpozná existující vlastněný předpis.');
+            self::assertSame(0, $preview[$type]['posted']);
+            $this->db->pdo()->prepare('INSERT INTO money_s3_import_map (supplier_id, kind, money_key, target_id) VALUES (?, ?, ?, ?)')
+                ->execute([$this->supplierId, $type, 'synth|GROUP-' . $type, $id]);
+        }
+        $unposted = $this->backfill->run($this->supplierId, null, self::YEAR, true, onlyUnposted: true);
+        self::assertSame(['invoice' => 0, 'purchase_invoice' => 0], $unposted['taken_over']);
+        $all = $this->backfill->run($this->supplierId, null, self::YEAR, true);
+        self::assertSame(['invoice' => 1, 'purchase_invoice' => 1], $all['taken_over']);
+    }
+
+    /**
+     * N4: doklad převzatý z jiného programu bez vlastního zápisu má předpis v převzatém
+     * deníku (jen na doklad není navázaný). Doúčtování ho nenabízí ani nezaúčtuje, jinak
+     * by výnos, náklad i DPH byly v deníku dvakrát. Nativní doklad se doúčtuje dál.
+     */
+    public function testDocumentBackfillSkipsTakenOverDocumentsWithoutEntry(): void
+    {
+        $clientId = $this->client('Převzatá protistrana s.r.o.');
+        $before = $this->pending->count($this->supplierId, self::YEAR . '-01-01');
+        $takenInvoice = $this->sale('FV-BF-2098-T', $clientId, 1000.00, 210.00, 21.00);
+        $takenPurchase = $this->purchase('PF-BF-2098-T', $clientId, 500.00, 105.00, 21.00);
+        $native = $this->sale('FV-BF-2098-V', $clientId, 300.00, 63.00, 21.00);
+        $map = $this->db->pdo()->prepare('INSERT INTO money_s3_import_map (supplier_id, kind, money_key, target_id) VALUES (?, ?, ?, ?)');
+        $map->execute([$this->supplierId, 'invoice', 'synth|FV-T', $takenInvoice]);
+        $this->db->pdo()->prepare(
+            "INSERT INTO stereo_nx_import_map (supplier_id, source_ico, source_company_index, kind, source_key, source_hash, target_id)
+             VALUES (?, '00000019', 1, 'purchase', 'synth|PF-T', ?, ?)"
+        )->execute([$this->supplierId, str_repeat('0', 64), $takenPurchase]);
+
+        $pending = $this->pending->count($this->supplierId, self::YEAR . '-01-01');
+        self::assertSame($before['invoices'] + 1, $pending['invoices'], 'převzatá FV se nehlásí jako čekající');
+        self::assertSame($before['purchase_invoices'], $pending['purchase_invoices'], 'převzatá PF se nehlásí jako čekající');
+
+        $report = $this->backfill->run($this->supplierId, null, self::YEAR, false, onlyUnposted: true);
+
+        self::assertSame(0, $this->sourceEntryCount('invoice', $takenInvoice));
+        self::assertSame(0, $this->sourceEntryCount('purchase_invoice', $takenPurchase));
+        self::assertSame(1, $this->sourceEntryCount('invoice', $native));
+        self::assertSame(['invoice' => 1, 'purchase_invoice' => 1], $report['taken_over']);
+    }
+
+    /**
+     * N6: průvodce aktivací jede bez `onlyUnposted` a existující zápis přepisuje. Převzatý
+     * zápis dokladu ale nese kontaci zdroje; zůstane beze změny (hlavička i řádky).
+     */
+    public function testActivationRunDoesNotRewriteTakenOverDocumentEntry(): void
+    {
+        $clientId = $this->client('Převzatý odběratel s.r.o.');
+        $invoiceId = $this->sale('FV-BF-2098-A', $clientId, 1000.00, 210.00, 21.00);
+        $entryId = $this->posting->postDocument($this->supplierId, 'invoice', $invoiceId, [
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 1210.00],
+            ['account_code' => '604', 'side' => 'credit', 'amount' => 1000.00],
+            ['account_code' => '343', 'side' => 'credit', 'amount' => 210.00],
+        ], ['entry_date' => self::YEAR . '-06-15', 'description' => 'Kontace zdroje']);
+        $this->db->pdo()->prepare("INSERT INTO pohoda_import_map (supplier_id, kind, pohoda_key, target_id) VALUES (?, 'invoice', 'synth|FV-A', ?)")
+            ->execute([$this->supplierId, $invoiceId]);
+        $this->db->pdo()->prepare("INSERT INTO pohoda_import_map (supplier_id, kind, pohoda_key, target_id) VALUES (?, 'journal_entry', 'synth|ZAP-A', ?)")
+            ->execute([$this->supplierId, $entryId]);
+        $before = $this->entryHeader($entryId);
+
+        $this->backfill->run($this->supplierId, null, self::YEAR, false);
+
+        self::assertSame($before, $this->entryHeader($entryId));
+        self::assertSame(1000.0, $this->sourceAccountAmount('invoice', $invoiceId, '604', 'credit'), 'kontace zdroje zůstává');
+        self::assertSame(0.0, $this->sourceAccountAmount('invoice', $invoiceId, '602', 'credit'));
+    }
+
+    /**
+     * Doúčtování jen zajišťuje zaúčtování. Doklad, jehož předpis tvoří vlastněná skupina
+     * (zbylý samostatný zápis DPH), ponechá beze změny a nehlásí jako chybu.
+     */
+    public function testUnpostedBackfillKeepsOwnedPostingGroup(): void
+    {
+        $clientId = $this->client('Dodavatel vlastněné skupiny s.r.o.');
+        $purchaseId = $this->purchase('PF-BF-2098-G', $clientId, 500.00, 105.00, 21.00);
+        $base = $this->posting->postDocument($this->supplierId, 'purchase_invoice', $purchaseId, [
+            ['account_code' => '518', 'side' => 'debit', 'amount' => 500.00],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 500.00],
+        ], ['entry_date' => self::YEAR . '-06-15']);
+        $vat = $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '343', 'side' => 'debit', 'amount' => 105.00],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 105.00],
+        ], ['entry_date' => self::YEAR . '-06-15']);
+        (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(
+            fn () => (new \MyInvoice\Service\Accounting\DocumentPostingGroup($this->db))
+                ->attach($this->supplierId, 'purchase_invoice', $purchaseId, [$base, $vat]),
+        );
+        $this->posting->reverse($this->supplierId, $base);
+        $vatBefore = $this->entryHeader($vat);
+
+        $report = $this->backfill->run($this->supplierId, null, self::YEAR, false, onlyUnposted: true);
+
+        self::assertSame([], array_values(array_filter($report['document_issues'],
+            static fn (array $issue): bool => $issue['source_id'] === $purchaseId)));
+        self::assertSame(1, $this->sourceEntryCount('purchase_invoice', $purchaseId), 'Nevznikl druhý předpis vedle DPH.');
+        self::assertSame($vatBefore, $this->entryHeader($vat));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

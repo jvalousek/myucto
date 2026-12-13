@@ -6,7 +6,11 @@ namespace MyInvoice\Service\Mail;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\SupplierPaymentQrSettingsRepository;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\InvoicePaidState;
 use MyInvoice\Service\Invoice\InvoicePublicLinkService;
+use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Qr\PaymentQrDueDate;
 use MyInvoice\Service\Qr\QrPaymentGenerator;
 
@@ -33,6 +37,7 @@ final class InvoiceEmailVarsBuilder
         $varsymbol = (string) ($invoice['varsymbol'] ?? '');
         $supplier = $this->resolveSupplierName($invoice, false);
         $isProforma = ($invoice['invoice_type'] ?? '') === 'proforma';
+        $isPaid = InvoicePaidState::isEffectivelyPaid($invoice);
 
         if ($locale === 'en') {
             $subject = $isProforma
@@ -51,17 +56,16 @@ final class InvoiceEmailVarsBuilder
         return [
             'invoice'        => $invoice,
             'client_name'    => $invoice['client_company_name'] ?? '',
-            // Upomínka po částečné úhradě (#89) chce jen zbývající dluh.
-            'amount_to_pay'  => round(
-                (float) ($invoice['amount_to_pay'] ?? $invoice['total_with_vat']) - (float) ($invoice['paid_total'] ?? 0),
-                2,
-            ),
+            // Upomínka po částečné úhradě (#89) chce jen zbývající dluh. Je-li faktura
+            // "paid" (InvoicePaymentService::TOLERANCE), zůstatek do 0,05 Kč se nezobrazuje.
+            'amount_to_pay'  => InvoicePaidState::amountDue($invoice),
             'days_overdue'   => $daysOverdue,
+            'payment_varsymbol' => VariableSymbolNormalizer::forInvoicePayment($invoice),
             'subject'        => $subject,
             'qr_data_uri'    => $this->paymentQrDataUri($invoice),
             'supplier'       => $this->loadSupplierFooter($invoice),
             'is_test'        => false,
-            'is_paid'        => ($invoice['status'] ?? '') === 'paid',
+            'is_paid'        => $isPaid,
             'payment_method' => (string) ($invoice['payment_method'] ?? 'bank_transfer'),
         ];
     }
@@ -70,12 +74,14 @@ final class InvoiceEmailVarsBuilder
     {
         $type = (string) $invoice['invoice_type'];
         $varsymbol = (string) ($invoice['varsymbol'] ?? '');
+        // "paid" pro e-mail/QR = InvoicePaidState, ne holý invoice['status'] — viz
+        // docblock tam, proč se status a skutečný zůstatek mohou rozejít.
+        $isPaid = InvoicePaidState::isEffectivelyPaid($invoice);
         // Částka k úhradě v e-mailu = zbývající dluh — částečné úhrady (#89) se odečítají
-        // (upomínka po částečné platbě musí chtít jen zbytek).
-        $amount = round(
-            (float) ($invoice['amount_to_pay'] ?? $invoice['total_with_vat']) - (float) ($invoice['paid_total'] ?? 0),
-            2,
-        );
+        // (upomínka po částečné platbě musí chtít jen zbytek). Je-li faktura efektivně
+        // zaplacená, zůstatek se nezobrazuje — e-mail by jinak vedle "Faktura již byla
+        // uhrazena" žádal o doplatek.
+        $amount = InvoicePaidState::amountDue($invoice);
 
         $typeLabel = match ($type) {
             'proforma'     => $locale === 'en' ? 'proforma invoice' : 'zálohovou fakturu',
@@ -105,6 +111,16 @@ final class InvoiceEmailVarsBuilder
         // escapovaný text. Nikdy nepoužívat `{{ intro|raw }}` v nových šablonách.
         $intro = $intro_plain;
 
+        // Předmět podle klienta (#277) má přednost před výchozím i před předmětem
+        // e-mailové šablony z administrace — Mailer ho bere z `client_subject`.
+        $clientSubject = ClientEmailFormat::subject(
+            $this->clientFormats($invoice)['subject'],
+            $this->formatValues($invoice, $locale),
+        );
+        if ($clientSubject !== null && $isTest) {
+            $clientSubject = '[TEST] ' . $clientSubject;
+        }
+
         return [
             'greeting'       => $greeting,
             'intro'          => $intro,
@@ -113,16 +129,42 @@ final class InvoiceEmailVarsBuilder
             'invoice'        => $invoice,
             'client_name'    => $invoice['client_company_name'] ?? '',
             'amount_to_pay'  => $amount,
+            // Zaplacená faktura ukazuje „Uhrazeno" se zaplacenou částkou, ne „K úhradě 0,00".
+            'paid_amount'    => InvoicePaidState::paidAmount($invoice),
+            'payment_varsymbol' => VariableSymbolNormalizer::forInvoicePayment($invoice),
             'is_test'        => $isTest,
-            'subject'        => $this->buildSubject($invoice, $isTest, $locale),
+            'subject'        => $clientSubject ?? $this->buildSubject($invoice, $isTest, $locale),
+            'client_subject' => $clientSubject,
             'qr_data_uri'    => $this->paymentQrDataUri($invoice),
             'supplier'       => $this->loadSupplierFooter($invoice),
-            'is_paid'        => ($invoice['status'] ?? '') === 'paid',
+            'is_paid'        => $isPaid,
             'payment_method' => (string) ($invoice['payment_method'] ?? 'bank_transfer'),
+            // Vyúčtování s výsledkem k vyplacení: šablona místo „K úhradě" tiskne
+            // „K vrácení" s kladnou částkou (stejné pravidlo jako PDF).
+            'refund_amount'  => InvoicePdfRenderer::refundInvoiceAmount($invoice),
             // Trvalý odkaz na web fakturu do e-mailu; token vzniká lazy při
-            // prvním odeslání. Null pro draft (test e-mail) a bez app.url.
+            // prvním odeslání. Null pro draft (test e-mail), bez app.url a při
+            // vypnuté web faktuře (InvoicePublicLinkFeature).
             'public_url'     => $this->publicLinks->ensureUrl($invoice),
         ];
+    }
+
+    /**
+     * Příloha s PDF dokladu pro e-mail klientovi. Název podle klienta (#277), jinak
+     * název vygenerovaného souboru (Faktura-{VS}.pdf). Jediné místo, kde se název
+     * přílohy faktury určuje — používají ho všechny e-maily s PDF faktury
+     * (odeslání, test, automatické odeslání, upomínky, poděkování za úhradu).
+     *
+     * @return array{path: string, name: string, contentType: string}
+     */
+    public function pdfAttachment(array $invoice, string $pdfPath): array
+    {
+        $name = ClientEmailFormat::attachmentName(
+            $this->clientFormats($invoice)['attachment'],
+            $this->formatValues($invoice, (string) ($invoice['language'] ?? 'cs')),
+        );
+
+        return ['path' => $pdfPath, 'name' => $name ?? basename($pdfPath), 'contentType' => 'application/pdf'];
     }
 
     /**
@@ -134,9 +176,14 @@ final class InvoiceEmailVarsBuilder
     {
         // QR na zbývající částku — po částečné úhradě (#89) se platí jen zbytek.
         $remaining = round((float) ($invoice['amount_to_pay'] ?? 0) - (float) ($invoice['paid_total'] ?? 0), 2);
-        if (empty($invoice['varsymbol'])) return null;
+        // Pozastávka (migrace 2409): jen splatná část, stejně jako QR v PDF.
+        $hasRetention = InvoiceRetention::has($invoice);
+        if ($hasRetention) {
+            $remaining = InvoiceRetention::payableNow($invoice);
+        }
+        if (VariableSymbolNormalizer::forInvoicePayment($invoice) === '') return null;
         if ($remaining <= 0) return null;
-        if (($invoice['status'] ?? '') === 'paid') return null;
+        if (InvoicePaidState::isEffectivelyPaid($invoice)) return null;
         if (($invoice['payment_method'] ?? 'bank_transfer') !== 'bank_transfer') return null;
 
         // Bank z snapshot (issued+) nebo live z currencies
@@ -161,10 +208,14 @@ final class InvoiceEmailVarsBuilder
         return $this->qr->generate(
             (string) $invoice['currency'],
             $remaining,
-            (string) $invoice['varsymbol'],
+            VariableSymbolNormalizer::forInvoicePayment($invoice),
             $bank,
             (string) ($supplierName ?: 'MyÚčto.cz'),
-            PaymentQrDueDate::parse($invoice['due_date'] ?? null),
+            PaymentQrDueDate::parse($hasRetention ? InvoiceRetention::payableDueDate($invoice) : ($invoice['due_date'] ?? null)),
+            message: QrPaymentGenerator::invoiceMessage(
+                VariableSymbolNormalizer::forInvoicePayment($invoice),
+                $invoice['language'] ?? null,
+            ),
             includeDueDate: (bool) ($qrSettings[SupplierPaymentQrSettingsRepository::INVOICE_FIELD] ?? false),
         );
     }
@@ -174,25 +225,80 @@ final class InvoiceEmailVarsBuilder
         $varsymbol = $invoice['varsymbol'] ?? '';
         $supplier = $this->resolveSupplierName($invoice, false);
         $prefix = $isTest ? '[TEST] ' : '';
-        $type = (string) ($invoice['invoice_type'] ?? 'invoice');
+        $label = $this->documentLabel((string) ($invoice['invoice_type'] ?? 'invoice'), $locale);
 
-        // Předmět odpovídá typu dokladu (stejně jako text v těle e-mailu) —
-        // zálohová faktura ani opravný daňový doklad nejsou „Faktura".
+        return "{$prefix}{$label} {$varsymbol}" . ($supplier ? " — {$supplier}" : '');
+    }
+
+    /**
+     * Název typu dokladu pro předmět i pro {TYP} ve formátu klienta — zálohová
+     * faktura ani opravný daňový doklad nejsou „Faktura" (stejně jako text v těle).
+     */
+    private function documentLabel(string $type, string $locale): string
+    {
         if ($locale === 'en') {
-            $label = match ($type) {
+            return match ($type) {
                 'proforma'    => 'Proforma invoice',
                 'credit_note' => 'Credit note',
                 default       => 'Invoice',
             };
-        } else {
-            $label = match ($type) {
-                'proforma'    => 'Zálohová faktura',
-                'credit_note' => 'Opravný daňový doklad',
-                default       => 'Faktura',
-            };
         }
+        return match ($type) {
+            'proforma'    => 'Zálohová faktura',
+            'credit_note' => 'Opravný daňový doklad',
+            default       => 'Faktura',
+        };
+    }
 
-        return "{$prefix}{$label} {$varsymbol}" . ($supplier ? " — {$supplier}" : '');
+    /** @return array<string,string> */
+    private function formatValues(array $invoice, string $locale): array
+    {
+        return ClientEmailFormat::values(
+            $invoice,
+            (string) ($invoice['client_company_name'] ?? ''),
+            $this->resolveSupplierName($invoice, false),
+            $this->formatTypeLabel((string) ($invoice['invoice_type'] ?? 'invoice'), $locale),
+        );
+    }
+
+    /**
+     * {TYP} ve formátu klienta pojmenuje doklad jako PDF a tělo e-mailu. Výchozí předmět
+     * (documentLabel) vede daňový doklad k platbě i platební kalendář jako „Faktura" —
+     * ten se měnit nesmí, změna by se dotkla předmětu všech instalací. Formát klienta
+     * je nový, tak pro něj platí správný název od začátku.
+     */
+    private function formatTypeLabel(string $type, string $locale): string
+    {
+        return match ($type) {
+            'tax_document'     => $locale === 'en' ? 'Tax document for payment received' : 'Daňový doklad k přijaté platbě',
+            'payment_calendar', 'advance_calendar' => $locale === 'en' ? 'Payment calendar' : 'Platební kalendář',
+            'rent_calendar' => $locale === 'en' ? 'Rent instalment calendar' : 'Splátkový kalendář',
+            default            => $this->documentLabel($type, $locale),
+        };
+    }
+
+    /**
+     * Formáty předmětu a názvu přílohy z karty klienta — živá hodnota, ne snapshot:
+     * jde o pokyn příjemce, jak doklady doručovat, ne o obsah dokladu.
+     *
+     * @return array{subject: ?string, attachment: ?string}
+     */
+    private function clientFormats(array $invoice): array
+    {
+        $clientId = (int) ($invoice['client_id'] ?? 0);
+        if ($clientId <= 0) {
+            return ['subject' => null, 'attachment' => null];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT email_subject_format, email_attachment_name_format FROM clients WHERE id = ?'
+        );
+        $stmt->execute([$clientId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+
+        return [
+            'subject'    => ClientEmailFormat::normalize($row['email_subject_format'] ?? null),
+            'attachment' => ClientEmailFormat::normalize($row['email_attachment_name_format'] ?? null),
+        ];
     }
 
     /**

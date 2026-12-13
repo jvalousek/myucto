@@ -6,6 +6,7 @@ namespace MyInvoice\Action\Payroll;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\DocumentRepository;
 use MyInvoice\Repository\DocumentViewerContext;
@@ -404,6 +405,10 @@ final class PayrollEnforcementAction
                     'Tento přechod nepřijímá rozhodnutí z dokumentů.',
                 );
             }
+            $administratorAccountId = $this->optionalPositiveInt(
+                $body['administrator_account_id'] ?? null,
+                'administrator_account_id',
+            );
             $reason = $this->optionalString($body['reason'] ?? null);
             if ($reason !== null && mb_strlen($reason) > 500) {
                 throw new \InvalidArgumentException('Důvod může mít nejvýše 500 znaků.');
@@ -421,7 +426,7 @@ final class PayrollEnforcementAction
                 return $error ?? Json::error(
                     $response,
                     'forbidden',
-                    'Pro tuto akci nemáš oprávnění.',
+                    'Pro tuto akci nemáte oprávnění.',
                     403,
                 );
             }
@@ -433,6 +438,7 @@ final class PayrollEnforcementAction
                     $command,
                     $decisionDocumentId,
                     $reason,
+                    $administratorAccountId,
                 ): array {
                     $decisionDocument = null;
                     if ($decisionDocumentId !== null) {
@@ -460,6 +466,7 @@ final class PayrollEnforcementAction
                         $decisionDocument,
                         $this->userId($request),
                         $this->lifecycle,
+                        $administratorAccountId,
                     );
                     $this->audit(
                         $request,
@@ -615,7 +622,7 @@ final class PayrollEnforcementAction
                 return $error ?? Json::error(
                     $response,
                     'forbidden',
-                    'Pro výběr rozhodnutí oddlužení nemáš oprávnění k dokumentům.',
+                    'Pro výběr rozhodnutí oddlužení nemáte oprávnění k dokumentům.',
                     403,
                 );
             }
@@ -908,7 +915,7 @@ final class PayrollEnforcementAction
             return $error ?? Json::error(
                 $response,
                 'forbidden',
-                'Pro tuto akci nemáš oprávnění.',
+                'Pro tuto akci nemáte oprávnění.',
                 403,
             );
         }
@@ -933,7 +940,7 @@ final class PayrollEnforcementAction
         Response $response,
         AccessLevel $level,
     ): ?Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -1054,6 +1061,9 @@ final class PayrollEnforcementAction
             }
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($nested && $pdo->inTransaction()) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . self::SAVEPOINT);
                 $pdo->exec('RELEASE SAVEPOINT ' . self::SAVEPOINT);

@@ -9,6 +9,28 @@ use PHPUnit\Framework\TestCase;
 
 final class InvoiceValidationTest extends TestCase
 {
+    public function testAccrualPeriodNeedsBothValidDatesInOrder(): void
+    {
+        $base = [
+            'invoice_type' => 'invoice',
+            'client_id'    => 1,
+            'currency_id'  => 1,
+            'issue_date'   => '2026-09-28',
+            'due_date'     => '2026-10-12',
+            'tax_date'     => '2026-09-28',
+        ];
+        $item = ['description' => 'Roční předplatné', 'quantity' => 1, 'unit_price_without_vat' => 12900, 'vat_rate_id' => 1];
+
+        $ok = $base + ['items' => [$item + ['accrual_from' => '2026-09-28', 'accrual_to' => '2027-09-28']]];
+        self::assertSame([], InvoiceValidation::invoice($ok));
+
+        $half = $base + ['items' => [$item + ['accrual_from' => '2026-09-28']]];
+        self::assertArrayHasKey('items.0.accrual_from', InvoiceValidation::invoice($half));
+
+        $reversed = $base + ['items' => [$item + ['accrual_from' => '2027-09-28', 'accrual_to' => '2026-09-28']]];
+        self::assertArrayHasKey('items.0.accrual_to', InvoiceValidation::invoice($reversed));
+    }
+
     public function testValidInvoicePasses(): void
     {
         $data = [
@@ -304,5 +326,31 @@ final class InvoiceValidationTest extends TestCase
                 'oss_original_period' => '2026Q2',
             ]],
         ];
+    }
+    /**
+     * Textový řádek nese jen popis: množství, cenu ani sazbu nepotřebuje a zahraniční
+     * sazba na něm nevadí (nic nevykazuje). Bez popisu ale nedává smysl.
+     */
+    public function testTextRowNeedsOnlyDescription(): void
+    {
+        $base = [
+            'invoice_type' => 'invoice',
+            'client_id'    => 1,
+            'currency_id'  => 1,
+            'issue_date'   => '2026-04-15',
+            'due_date'     => '2026-04-30',
+            'tax_date'     => '2026-04-15',
+        ];
+        $item = ['description' => 'Konzultace', 'quantity' => 2, 'unit_price_without_vat' => 1500, 'vat_rate_id' => 1];
+
+        $ok = $base + ['items' => [$item, ['item_kind' => 'text', 'description' => 'Oddíl B: montáž', 'vat_rate_id' => 9]]];
+        self::assertSame([], InvoiceValidation::invoice($ok, [1 => 21.0, 9 => 19.0], [1 => 'CZ', 9 => 'DE'], 'CZ'));
+
+        $empty = $base + ['items' => [$item, ['item_kind' => 'text', 'description' => '  ']]];
+        $errors = InvoiceValidation::invoice($empty);
+        self::assertArrayHasKey('items.1.description', $errors);
+        self::assertArrayNotHasKey('items.1.quantity', $errors);
+        self::assertArrayNotHasKey('items.1.unit_price_without_vat', $errors);
+        self::assertArrayNotHasKey('items.1.vat_rate_id', $errors);
     }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
 import {
@@ -23,6 +23,7 @@ import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 import DateInput from '@/components/ui/DateInput.vue'
+import { usePersonCardSaveSection } from './personCardSave'
 
 const props = defineProps<{ personId: number; canWrite: boolean }>()
 
@@ -43,9 +44,12 @@ const CLAIM_REASONS: PayrollDependantClaimReason[] = [
   'shared_custody',
   'adoption',
   'foster_care',
+  'study_start',
   'study_continues',
   'other',
 ]
+/** Důvody, které otevírají už měsíc začátku vyživování (§ 35c odst. 10 ZDP), pár k ChildCreditClaimWindow. */
+const START_EVENT_REASONS: PayrollDependantClaimReason[] = ['adoption', 'foster_care', 'study_start']
 const CREDIT_STATUSES: PayrollDependantCreditStatus[] = ['claimed', 'claimed_by_other']
 
 const loading = ref(true)
@@ -54,6 +58,7 @@ const errorMessage = ref('')
 const data = ref<PayrollDependantsResponse | null>(null)
 const expandedId = ref<number | null>(null)
 const editor = ref<'dependant' | 'claim' | null>(null)
+const editorSection = ref<HTMLElement | null>(null)
 const editingDependantId = ref<number | null>(null)
 const editingClaimId = ref<number | null>(null)
 
@@ -65,6 +70,7 @@ const dependantForm = reactive({
   birth_date: '',
   birth_number: '',
   ztp_p: false,
+  ztp_p_granted_on: '',
   student: false,
   existence_from: '',
   existence_to: '',
@@ -84,6 +90,8 @@ const claimForm = reactive({
   other_caregiver_given_name: '',
   other_caregiver_family_name: '',
   other_caregiver_birth_date: '',
+  other_caregiver_birth_number: '',
+  other_caregiver_birth_number_masked: '',
   ztp_p: false,
   effective_from: '',
   effective_to: '',
@@ -112,6 +120,35 @@ const caregiverOptions = computed<{ value: PayrollDependantCaregiverStatus; labe
 const editingDependant = computed(() =>
   dependants.value.find(item => item.id === editingDependantId.value) ?? null)
 const claimedByOther = computed(() => claimForm.credit_status === 'claimed_by_other')
+const claimEarliestFrom = computed(() => editingDependant.value === null
+  ? null
+  : earliestClaimFrom(editingDependant.value, claimForm.claim_reason))
+const claimLatestTo = computed(() => editingDependant.value === null
+  ? null
+  : latestClaimTo(editingDependant.value))
+const claimFromTooEarly = computed(() => claimEarliestFrom.value !== null
+  && claimForm.effective_from !== ''
+  && claimForm.effective_from < claimEarliestFrom.value)
+const claimToTooLate = computed(() => claimLatestTo.value !== null
+  && (claimForm.effective_to === '' || claimForm.effective_to > claimLatestTo.value))
+/*
+ * Dvojnásobek ZTP/P náleží od prvního měsíce, na jehož počátku průkaz platil.
+ * Server nárok zadaný dřív při založení sám rozdělí; formulář to jen předem
+ * říká, aby účetní nebyla překvapená dvěma řádky.
+ */
+const claimZtpPDoubleFrom = computed(() => editingDependant.value?.ztp_p_double_from ?? null)
+const claimZtpPSplits = computed(() => claimForm.ztp_p
+  && claimZtpPDoubleFrom.value !== null
+  && claimForm.effective_from !== ''
+  && claimForm.effective_from < claimZtpPDoubleFrom.value)
+/*
+ * Den přiznání je povinný u nově označeného držitele průkazu. U staršího
+ * záznamu, který ZTP/P nesl už dřív, se jen doporučí — jinak by nešlo opravit
+ * ani jméno dítěte, dokud někdo nedohledá rozhodnutí.
+ */
+const ztpPGrantMissing = computed(() => dependantForm.ztp_p
+  && dependantForm.ztp_p_granted_on === ''
+  && !(editingDependant.value?.ztp_p ?? false))
 
 const listActions = computed<ActionItem[]>(() => [{
   key: 'add-dependant',
@@ -171,6 +208,10 @@ function toggleDetail(id: number): void {
   expandedId.value = expandedId.value === id ? null : id
 }
 
+function scrollEditorIntoView(): void {
+  void nextTick(() => editorSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
+}
+
 function openDependantEditor(dependant: PayrollDependant | null): void {
   errorMessage.value = ''
   editor.value = 'dependant'
@@ -183,11 +224,14 @@ function openDependantEditor(dependant: PayrollDependant | null): void {
   dependantForm.birth_date = dependant?.birth_date ?? ''
   dependantForm.birth_number = ''
   dependantForm.ztp_p = dependant?.ztp_p ?? false
+  dependantForm.ztp_p_granted_on = dependant?.ztp_p_granted_on ?? ''
   dependantForm.student = dependant?.student ?? false
   dependantForm.existence_from = dependant?.existence_from ?? ''
   dependantForm.existence_to = dependant?.existence_to ?? ''
   dependantForm.note = dependant?.note ?? ''
   dependantForm.row_version = dependant?.row_version ?? 0
+  editorBaseline.value = editorFingerprint()
+  scrollEditorIntoView()
 }
 
 function openClaimEditor(dependant: PayrollDependant, claim: PayrollDependantClaim | null): void {
@@ -197,7 +241,7 @@ function openClaimEditor(dependant: PayrollDependant, claim: PayrollDependantCla
   editingClaimId.value = claim?.id ?? null
   claimForm.child_order = claim?.child_order ?? nextOrder()
   claimForm.credit_status = claim?.credit_status ?? 'claimed'
-  claimForm.claim_reason = claim?.claim_reason ?? 'own_household'
+  claimForm.claim_reason = claim?.claim_reason ?? defaultReason(dependant)
   claimForm.evidence_status = claim?.evidence_status ?? 'verified'
   claimForm.evidence_reference = claim?.evidence_reference ?? ''
   claimForm.shared_household_confirmed = claim?.shared_household_confirmed ?? true
@@ -206,10 +250,14 @@ function openClaimEditor(dependant: PayrollDependant, claim: PayrollDependantCla
   claimForm.other_caregiver_given_name = claim?.other_caregiver_given_name ?? ''
   claimForm.other_caregiver_family_name = claim?.other_caregiver_family_name ?? ''
   claimForm.other_caregiver_birth_date = claim?.other_caregiver_birth_date ?? ''
+  claimForm.other_caregiver_birth_number = ''
+  claimForm.other_caregiver_birth_number_masked = claim?.other_caregiver_birth_number_masked ?? ''
   claimForm.ztp_p = claim?.ztp_p ?? dependant.ztp_p
-  claimForm.effective_from = claim?.effective_from ?? monthStart(dependant.existence_from)
-  claimForm.effective_to = claim?.effective_to ?? ''
+  claimForm.effective_from = claim?.effective_from ?? earliestClaimFrom(dependant, claimForm.claim_reason)
+  claimForm.effective_to = claim?.effective_to ?? latestClaimTo(dependant) ?? ''
   claimForm.row_version = claim?.row_version ?? 0
+  editorBaseline.value = editorFingerprint()
+  scrollEditorIntoView()
 }
 
 /*
@@ -230,6 +278,29 @@ function setCreditStatus(status: PayrollDependantCreditStatus): void {
     claimForm.other_claimant_excluded = true
   }
 }
+
+/*
+ * Rozepsaná vyživovaná osoba nebo nárok se na kartě osoby ukládá společnou
+ * lištou; otisk formuláře se bere při otevření editoru.
+ */
+const editorBaseline = ref('')
+function editorFingerprint(): string {
+  return JSON.stringify(editor.value === 'claim' ? claimForm : dependantForm)
+}
+const { managed } = usePersonCardSaveSection({
+  key: 'advanced_profile',
+  label: () => t(editor.value === 'claim'
+    ? 'payroll.people.card_save.dependant_claim'
+    : 'payroll.people.card_save.dependant'),
+  // Nový záznam je rozdělaná práce hned: nárok přichází předvyplněný a často
+  // se jen potvrdí, takže „nic se nezměnilo" by ho nešlo uložit.
+  dirty: () => editor.value !== null && (
+    (editor.value === 'claim' ? editingClaimId.value : editingDependantId.value) === null
+    || editorFingerprint() !== editorBaseline.value
+  ),
+  save,
+  discard: closeEditor,
+})
 
 function closeEditor(): void {
   editor.value = null
@@ -256,6 +327,45 @@ function monthStart(date: string): string {
   return date === '' ? '' : `${date.slice(0, 7)}-01`
 }
 
+function monthEnd(date: string): string {
+  const [year, month] = date.slice(0, 7).split('-').map(Number)
+  const day = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  return `${date.slice(0, 7)}-${String(day).padStart(2, '0')}`
+}
+
+function nextMonthStart(date: string): string {
+  const [year, month] = date.slice(0, 7).split('-').map(Number)
+  return month === 12
+    ? `${year + 1}-01-01`
+    : `${year}-${String(month + 1).padStart(2, '0')}-01`
+}
+
+/*
+ * § 35c odst. 10 ZDP: měsíc patří do nároku, když na jeho počátku byly splněny
+ * podmínky, a už v měsíci narození, osvojení, převzetí do péče nebo zahájení
+ * studia. Měsíc, ve kterém vyživování skončí, patří do nároku celý. Server drží
+ * totéž pravidlo (ChildCreditClaimWindow); tady slouží k předvyplnění a nápovědě.
+ */
+function earliestClaimFrom(dependant: PayrollDependant, reason: PayrollDependantClaimReason): string {
+  const start = monthStart(dependant.existence_from)
+  if (dependant.existence_from === start
+    || dependant.existence_from.slice(0, 7) === dependant.birth_date.slice(0, 7)
+    || START_EVENT_REASONS.includes(reason)) {
+    return start
+  }
+  return nextMonthStart(start)
+}
+
+function latestClaimTo(dependant: PayrollDependant): string | null {
+  return dependant.existence_to === null ? null : monthEnd(dependant.existence_to)
+}
+
+function defaultReason(dependant: PayrollDependant): PayrollDependantClaimReason {
+  if (dependant.relation === 'child_adopted') return 'adoption'
+  if (dependant.relation === 'child_in_care') return 'foster_care'
+  return 'own_household'
+}
+
 function dependantPayload(): PayrollDependantPayload {
   const payload: PayrollDependantPayload = {
     relation: dependantForm.relation,
@@ -264,6 +374,9 @@ function dependantPayload(): PayrollDependantPayload {
     family_name: dependantForm.family_name.trim() || null,
     birth_date: dependantForm.birth_date,
     ztp_p: dependantForm.ztp_p,
+    ztp_p_granted_on: dependantForm.ztp_p && dependantForm.ztp_p_granted_on !== ''
+      ? dependantForm.ztp_p_granted_on
+      : null,
     student: dependantForm.student,
     existence_from: dependantForm.existence_from,
     existence_to: dependantForm.existence_to === '' ? null : dependantForm.existence_to,
@@ -299,6 +412,9 @@ function claimPayload(): PayrollDependantClaimPayload {
     other_caregiver_birth_date: claimForm.other_household_caregiver_status === 'present'
       ? claimForm.other_caregiver_birth_date || null
       : null,
+    other_caregiver_birth_number: claimForm.other_household_caregiver_status === 'present'
+      ? claimForm.other_caregiver_birth_number.trim() || null
+      : null,
     // U dítěte „N" se dvojnásobek neuplatňuje; ZTP/P se jen převezme z karty
     // dítěte, protože ho měsíční hlášení u každého dítěte uvádí (10439).
     ztp_p: claimedByOther.value ? (editingDependant.value?.ztp_p ?? false) : claimForm.ztp_p,
@@ -311,8 +427,12 @@ function claimPayload(): PayrollDependantClaimPayload {
   return payload
 }
 
-async function save(): Promise<void> {
-  if (!props.canWrite || saving.value) return
+async function save(): Promise<boolean> {
+  if (!props.canWrite || saving.value) return false
+  if (editor.value === 'dependant' && ztpPGrantMissing.value) {
+    errorMessage.value = t('payroll.people.dependants.ztp_p_grant.required')
+    return false
+  }
   saving.value = true
   errorMessage.value = ''
   try {
@@ -340,8 +460,10 @@ async function save(): Promise<void> {
     }
     toast.success(t('payroll.people.dependants.saved'))
     closeEditor()
+    return true
   } catch (error) {
     errorMessage.value = apiErrorMessage(error, t('payroll.people.dependants.save_failed'))
+    return false
   } finally {
     saving.value = false
   }
@@ -401,6 +523,17 @@ function relationLabel(relation: PayrollDependantRelation): string {
 
 function blockerLabel(blocker: string): string {
   return t(`payroll.people.dependants.blockers.${blocker}`)
+}
+
+/**
+ * Uplatňovaný nárok bez odpovědi, zda tytéž děti vyživuje i jiná osoba.
+ * Uložit ho jde (odpověď nemusí být hned známá), ale měsíční hlášení se bez
+ * ní nesestaví a po schválení mzdy stojí doplnění opravnou revizi běhu.
+ */
+function caregiverUndecided(claim: PayrollDependantClaim): boolean {
+  return claim.credit_status !== 'claimed_by_other'
+    && claim.superseded_by_id === null
+    && claim.other_household_caregiver_status === 'unknown'
 }
 
 function periodLabel(from: string, to: string | null): string {
@@ -463,7 +596,7 @@ function creditLabel(claim: PayrollDependantClaim): string {
           <DensityToggle :ctrl="tbl" />
         </div>
         <div class="overflow-x-auto">
-          <table class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+          <table v-column-labels="tbl" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
             <thead>
               <tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
                 <th v-if="tbl.isVisible('person')" class="px-4 py-3">{{ t('payroll.people.dependants.columns.person') }}</th>
@@ -541,6 +674,13 @@ function creditLabel(claim: PayrollDependantClaim): string {
                           </button>
                         </div>
                       </div>
+                      <p
+                        v-if="caregiverUndecided(claim)"
+                        class="mt-2 rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+                        :data-test="`claim-caregiver-undecided-${claim.id}`"
+                      >
+                        {{ t('payroll.people.dependants.form.other_household_caregiver_undecided') }}
+                      </p>
                       <ul v-if="claim.blockers.length > 0" class="mt-2 space-y-1" :data-test="`claim-blockers-${claim.id}`">
                         <li v-for="blocker in claim.blockers" :key="blocker" class="rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700">
                           {{ blockerLabel(blocker) }}
@@ -611,6 +751,9 @@ function creditLabel(claim: PayrollDependantClaim): string {
               </p>
               <p class="mt-0.5 break-words text-xs text-neutral-500">{{ periodLabel(claim.effective_from, claim.effective_to) }}</p>
               <p class="mt-0.5 break-words text-xs text-neutral-600">{{ creditLabel(claim) }}</p>
+              <p v-if="caregiverUndecided(claim)" class="mt-2 break-words rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700">
+                {{ t('payroll.people.dependants.form.other_household_caregiver_undecided') }}
+              </p>
               <ul v-if="claim.blockers.length > 0" class="mt-2 space-y-1">
                 <li v-for="blocker in claim.blockers" :key="blocker" class="break-words rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700">
                   {{ blockerLabel(blocker) }}
@@ -631,7 +774,8 @@ function creditLabel(claim: PayrollDependantClaim): string {
 
     <form
       v-if="editor !== null"
-      class="border-t border-neutral-200 p-4 sm:p-6"
+      ref="editorSection"
+      class="scroll-mt-24 border-t border-neutral-200 p-4 sm:p-6"
       data-test="dependant-editor"
       @submit.prevent="save"
     >
@@ -671,14 +815,26 @@ function creditLabel(claim: PayrollDependantClaim): string {
         <label :class="labelClass">
           {{ t('payroll.people.dependants.form.existence_from') }} <RequiredMark />
           <DateInput v-model="dependantForm.existence_from" required :class="inputClass" />
+          <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.event_month.existence_from_hint') }}</span>
         </label>
         <label :class="labelClass">
           {{ t('payroll.people.dependants.form.existence_to') }}
           <DateInput v-model="dependantForm.existence_to" :class="inputClass" />
+          <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.event_month.existence_to_hint') }}</span>
         </label>
         <label class="flex items-center gap-2 text-sm text-neutral-700">
-          <input v-model="dependantForm.ztp_p" type="checkbox" class="rounded border-neutral-300 text-payroll-600">
+          <input v-model="dependantForm.ztp_p" type="checkbox" class="rounded border-neutral-300 text-payroll-600" data-test="dependant-ztp-p">
           {{ t('payroll.people.dependants.form.ztp_p') }}
+        </label>
+        <label v-if="dependantForm.ztp_p" :class="labelClass" data-test="dependant-ztp-p-granted">
+          {{ t('payroll.people.dependants.ztp_p_grant.label') }} <RequiredMark v-if="!(editingDependant?.ztp_p ?? false)" />
+          <DateInput v-model="dependantForm.ztp_p_granted_on" :class="inputClass" data-test="dependant-ztp-p-granted-on" />
+          <span
+            v-if="ztpPGrantMissing"
+            class="mt-1 block rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+            data-test="dependant-ztp-p-granted-missing"
+          >{{ t('payroll.people.dependants.ztp_p_grant.required') }}</span>
+          <span v-else class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.ztp_p_grant.hint') }}</span>
         </label>
         <label class="flex items-center gap-2 text-sm text-neutral-700">
           <input v-model="dependantForm.student" type="checkbox" class="rounded border-neutral-300 text-payroll-600">
@@ -736,15 +892,45 @@ function creditLabel(claim: PayrollDependantClaim): string {
         <label :class="labelClass">
           {{ t('payroll.people.dependants.form.effective_from') }} <RequiredMark />
           <DateInput v-model="claimForm.effective_from" required :class="inputClass" data-test="claim-effective-from" />
+          <span
+            v-if="claimFromTooEarly"
+            class="mt-1 block rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+            data-test="claim-from-too-early"
+          >{{ t('payroll.people.dependants.event_month.effective_from_too_early', { date: claimEarliestFrom }) }}</span>
+          <span v-else-if="claimEarliestFrom" class="mt-1 block text-xs text-neutral-500" data-test="claim-from-hint">
+            {{ t('payroll.people.dependants.event_month.effective_from_hint', { date: claimEarliestFrom }) }}
+          </span>
         </label>
         <label :class="labelClass">
           {{ t('payroll.people.dependants.form.effective_to') }}
           <DateInput v-model="claimForm.effective_to" :class="inputClass" data-test="claim-effective-to" />
-          <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.form.effective_to_hint') }}</span>
+          <span
+            v-if="claimToTooLate"
+            class="mt-1 block rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+            data-test="claim-to-too-late"
+          >{{ t('payroll.people.dependants.event_month.effective_to_too_late', { date: claimLatestTo }) }}</span>
+          <span v-else-if="claimLatestTo" class="mt-1 block text-xs text-neutral-500">
+            {{ t('payroll.people.dependants.event_month.effective_to_hint', { date: claimLatestTo }) }}
+          </span>
+          <span v-else class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.form.effective_to_hint') }}</span>
         </label>
-        <label v-if="!claimedByOther" class="flex items-center gap-2 text-sm text-neutral-700">
-          <input v-model="claimForm.ztp_p" type="checkbox" class="rounded border-neutral-300 text-payroll-600">
-          {{ t('payroll.people.dependants.form.claim_ztp_p') }}
+        <label v-if="!claimedByOther" :class="labelClass">
+          <span class="flex items-center gap-2 text-sm text-neutral-700">
+            <input v-model="claimForm.ztp_p" type="checkbox" class="rounded border-neutral-300 text-payroll-600" data-test="claim-ztp-p">
+            {{ t('payroll.people.dependants.form.claim_ztp_p') }}
+          </span>
+          <span
+            v-if="claimZtpPSplits && editingClaimId === null"
+            class="mt-1 block rounded-md bg-info-50 px-2 py-1 text-xs text-info-700"
+            data-test="claim-ztp-p-split"
+          >{{ t('payroll.people.dependants.ztp_p_grant.split', { date: claimZtpPDoubleFrom }) }}</span>
+          <span
+            v-else-if="claimZtpPSplits"
+            class="mt-1 block rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+            data-test="claim-ztp-p-too-early"
+          >{{ t('payroll.people.dependants.ztp_p_grant.too_early', { date: claimZtpPDoubleFrom }) }}</span>
+          <span v-else-if="claimZtpPDoubleFrom" class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.ztp_p_grant.double_from', { date: claimZtpPDoubleFrom }) }}</span>
+          <span v-else class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.event_month.ztp_p_hint') }}</span>
         </label>
         <label class="flex items-center gap-2 text-sm text-neutral-700">
           <input v-model="claimForm.shared_household_confirmed" type="checkbox" class="rounded border-neutral-300 text-payroll-600">
@@ -758,6 +944,15 @@ function creditLabel(claim: PayrollDependantClaim): string {
           {{ t('payroll.people.dependants.form.other_household_caregiver') }}<RequiredMark />
           <SearchableSelect v-model="claimForm.other_household_caregiver_status" class="mt-1" :options="caregiverOptions" :clearable="false" accent="payroll" />
           <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.form.other_household_caregiver_hint') }}</span>
+          <!--
+            „Zatím nerozhodnuto" uložit jde, pole je ale povinné pro hlášení:
+            bez upozornění se na to přišlo až u přípravy JMHZ po schválení mzdy.
+          -->
+          <span
+            v-if="claimForm.other_household_caregiver_status === 'unknown'"
+            class="mt-1 block rounded-md bg-warning-50 px-2 py-1 text-xs text-warning-700"
+            data-test="claim-caregiver-undecided"
+          >{{ t('payroll.people.dependants.form.other_household_caregiver_undecided') }}</span>
         </label>
         <p v-else class="text-xs text-neutral-500 sm:col-span-2 lg:col-span-3" data-test="claim-other-caregiver-required">
           {{ t('payroll.people.dependants.form.other_caregiver_required_hint') }}
@@ -775,6 +970,16 @@ function creditLabel(claim: PayrollDependantClaim): string {
             {{ t('payroll.people.dependants.form.other_caregiver_birth_date') }}<RequiredMark />
             <DateInput v-model="claimForm.other_caregiver_birth_date" required :class="inputClass" data-test="claim-caregiver-birth-date" />
           </label>
+          <label :class="labelClass">
+            {{ t('payroll.people.dependants.form.other_caregiver_birth_number') }}
+            <input
+              v-model="claimForm.other_caregiver_birth_number"
+              :class="inputClass"
+              :placeholder="claimForm.other_caregiver_birth_number_masked || t('payroll.people.dependants.form.birth_number_placeholder')"
+              data-test="claim-caregiver-birth-number"
+            >
+            <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.people.dependants.form.other_caregiver_birth_number_hint') }}</span>
+          </label>
         </template>
         <p class="text-xs text-neutral-500 sm:col-span-2 lg:col-span-3">
           {{ t('payroll.people.dependants.form.supersede_hint') }}
@@ -790,12 +995,15 @@ function creditLabel(claim: PayrollDependantClaim): string {
         {{ errorMessage }}
       </p>
 
-      <div class="sticky bottom-0 -mx-4 mt-4 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 px-4 py-3 sm:-mx-6 sm:px-6">
+      <div
+        class="-mx-4 mt-4 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 px-4 py-3 sm:-mx-6 sm:px-6"
+        :class="managed ? '' : 'sticky bottom-[var(--app-footer-height,0px)]'"
+      >
         <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" @click="closeEditor">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
           {{ t('common.cancel') }}
         </button>
-        <button type="submit" :class="btnFilled('primary')" class="whitespace-nowrap" :disabled="saving || !canWrite" data-test="save-dependant">
+        <button v-if="!managed" type="submit" :class="btnFilled('primary')" class="whitespace-nowrap" :disabled="saving || !canWrite" data-test="save-dependant">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
           {{ t('common.save') }}
         </button>

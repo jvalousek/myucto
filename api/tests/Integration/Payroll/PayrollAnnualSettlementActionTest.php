@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollAnnualSettlementAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -30,7 +29,7 @@ final class PayrollAnnualSettlementActionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('Aplikační kontejner není dostupný.');
         }
@@ -74,6 +73,80 @@ final class PayrollAnnualSettlementActionTest extends TestCase
                 $this->db->pdo()->rollBack();
             }
             $this->db->close();
+        }
+    }
+
+    /** Q8-43: seznam nese začátek vedení mezd, podle něj stránka volí výchozí rok. */
+    public function testListCarriesThePayrollStartPeriod(): void
+    {
+        if (!$this->db->hasTable('payroll_module_state')) {
+            self::markTestSkipped('Chybí tabulka payroll_module_state.');
+        }
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_module_state (supplier_id, status, start_period) VALUES (?, 'setup', ?)
+             ON DUPLICATE KEY UPDATE status = 'setup', start_period = VALUES(start_period)"
+        )->execute([$this->supplierId, '2026-06-01']);
+        $request = (new ServerRequestFactory())
+            ->createServerRequest('GET', '/api/payroll/annual-settlements/2025')
+            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'accountant'])
+            ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
+            ->withAttribute('auth.effective_role', new EffectiveRole(
+                1,
+                'Syntetická mzdová role',
+                'staff',
+                true,
+                ['payroll.documents' => AccessLevel::WRITE->value, 'payroll' => AccessLevel::WRITE->value],
+            ));
+
+        $response = $this->action->list($request, new Response(), ['year' => '2025']);
+
+        self::assertSame(200, $response->getStatusCode());
+        $response->getBody()->rewind();
+        $body = json_decode((string) $response->getBody(), true);
+        self::assertIsArray($body);
+        self::assertSame('2026-06', substr((string) ($body['payroll_start_period'] ?? ''), 0, 7));
+    }
+
+    /**
+     * Odkaz z kontroly před během zúží seznam na osoby hlášení (`employees`).
+     * Neplatný výčet je validační chyba, ne chyba databáze.
+     */
+    public function testListNarrowsToEmployeesFromLinkAndRejectsInvalidList(): void
+    {
+        $list = function (string $employees): Response {
+            $request = (new ServerRequestFactory())
+                ->createServerRequest('GET', '/api/payroll/annual-settlements/2025')
+                ->withQueryParams(['employees' => $employees])
+                ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+                ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'accountant'])
+                ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
+                ->withAttribute('auth.effective_role', new EffectiveRole(
+                    1,
+                    'Syntetická mzdová role',
+                    'staff',
+                    true,
+                    ['payroll.documents' => AccessLevel::WRITE->value, 'payroll' => AccessLevel::WRITE->value],
+                ));
+
+            return $this->action->list($request, new Response(), ['year' => '2025']);
+        };
+
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, is_active)
+             VALUES (?, "Syntetická jiná osoba", "employee", 1)',
+        )->execute([$this->supplierId]);
+        self::assertSame(2, $this->body($list(''))['total']);
+
+        $response = $list((string) $this->employeeId);
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertSame([$this->employeeId], $body['employees']);
+        self::assertSame([$this->employeeId], array_map('intval', array_column($body['items'], 'employee_id')));
+
+        foreach (['abc', '1,,2', '0', '-1', implode(',', range(1, 1001))] as $invalid) {
+            self::assertSame(422, $list($invalid)->getStatusCode(), $invalid);
         }
     }
 
@@ -268,7 +341,142 @@ final class PayrollAnnualSettlementActionTest extends TestCase
         self::assertCount(1, $warnings);
     }
 
+    /**
+     * Regrese: náhled osoby bez založené žádosti vracel `row_version` 1. Klient
+     * ji poslal zpět a první uložení skončilo 409 „mezitím zanikla", takže
+     * stav žádosti nešel u nikoho poprvé zapsat a JMHZ zůstalo zablokované.
+     */
+    public function testFirstSaveWithVersionFromPreviewSucceeds(): void
+    {
+        $previewRequest = $this->saveRequestFor([])
+            ->withMethod('GET')
+            ->withAttribute('auth.effective_role', new EffectiveRole(
+                1,
+                'Syntetická mzdová role',
+                'staff',
+                true,
+                ['payroll.documents' => AccessLevel::WRITE->value, 'payroll' => AccessLevel::WRITE->value],
+            ));
+        $preview = $this->action->preview(
+            $previewRequest,
+            new Response(),
+            ['year' => '2025', 'employeeId' => (string) $this->employeeId],
+        );
+        self::assertSame(200, $preview->getStatusCode());
+        $loaded = $this->body($preview)['request'] ?? null;
+        self::assertIsArray($loaded);
+        self::assertSame('unknown', $loaded['request_status'] ?? null);
+
+        $body = [
+            'request_status' => 'not_requested',
+            'prior_employers' => 'unknown',
+            'filing_obligation' => 'unknown',
+            'annual_claims' => 'unknown',
+        ];
+        // Klient posílá verzi stejně jako PayrollAnnualSettlement.vue: jen kladnou.
+        if ((int) ($loaded['row_version'] ?? 0) > 0) {
+            $body['row_version'] = $loaded['row_version'];
+        }
+        $response = $this->action->saveRequest(
+            $this->saveRequestFor($body),
+            new Response(),
+            ['year' => '2025', 'employeeId' => (string) $this->employeeId],
+        );
+
+        self::assertSame(200, $response->getStatusCode());
+        $saved = $this->body($response)['request'] ?? null;
+        self::assertIsArray($saved);
+        self::assertSame('not_requested', $saved['request_status'] ?? null);
+    }
+
     /** @param array<string,mixed> $body */
+    /** Hromadné nastavení: založí chybějící řádky, existující jen přepíše stav a zvýší verzi. */
+    public function testBulkSetsRequestStatusCreatesAndUpdatesOnlyTheStatus(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, is_active)
+             VALUES (?, "Druhá syntetická osoba", "employee", 1)',
+        )->execute([$this->supplierId]);
+        $secondId = (int) $pdo->lastInsertId();
+
+        $existing = $this->action->saveRequest(
+            $this->saveRequestFor([
+                'request_status' => 'unknown',
+                'prior_employers' => 'none',
+                'filing_obligation' => 'none',
+                'annual_claims' => 'none',
+                'note' => 'Zůstane beze změny.',
+            ]),
+            new Response(),
+            ['year' => '2026', 'employeeId' => (string) $this->employeeId],
+        );
+        self::assertSame(200, $existing->getStatusCode());
+        $before = $this->body($existing)['request'];
+
+        $response = $this->action->saveRequestsBulk(
+            $this->saveRequestFor([
+                'employee_ids' => [$this->employeeId, $secondId, $secondId],
+                'request_status' => 'not_requested',
+            ]),
+            new Response(),
+            ['year' => '2026'],
+        );
+
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertSame(1, $body['created'] ?? null);
+        self::assertSame(1, $body['updated'] ?? null);
+
+        $repository = new \MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository($this->db);
+        $after = $repository->findRequest($this->supplierId, $this->employeeId, 2026);
+        self::assertIsArray($after);
+        self::assertSame('not_requested', $after['request_status']);
+        self::assertSame($before['row_version'] + 1, $after['row_version']);
+        self::assertSame('Zůstane beze změny.', $after['note']);
+        self::assertSame('none', $after['prior_employers']);
+
+        $created = $repository->findRequest($this->supplierId, $secondId, 2026);
+        self::assertIsArray($created);
+        self::assertSame('not_requested', $created['request_status']);
+        self::assertSame('unknown', $created['prior_employers']);
+        self::assertSame(1, $created['row_version']);
+    }
+
+    /** Cizí ID celou dávku odmítne a nic nezapíše. */
+    public function testBulkRejectsForeignEmployeeIdWithoutWritingAnything(): void
+    {
+        $response = $this->action->saveRequestsBulk(
+            $this->saveRequestFor([
+                'employee_ids' => [$this->employeeId, 999999999],
+                'request_status' => 'requested',
+            ]),
+            new Response(),
+            ['year' => '2026'],
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        $repository = new \MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository($this->db);
+        self::assertNull($repository->findRequest($this->supplierId, $this->employeeId, 2026));
+    }
+
+    public function testBulkRejectsInvalidInput(): void
+    {
+        foreach ([
+            ['employee_ids' => [], 'request_status' => 'requested'],
+            ['employee_ids' => ['x'], 'request_status' => 'requested'],
+            ['employee_ids' => [$this->employeeId], 'request_status' => 'withdrawn'],
+        ] as $body) {
+            $response = $this->action->saveRequestsBulk(
+                $this->saveRequestFor($body),
+                new Response(),
+                ['year' => '2026'],
+            );
+            self::assertSame(422, $response->getStatusCode());
+        }
+    }
+
     private function saveRequestFor(array $body): \Psr\Http\Message\ServerRequestInterface
     {
         return (new ServerRequestFactory())

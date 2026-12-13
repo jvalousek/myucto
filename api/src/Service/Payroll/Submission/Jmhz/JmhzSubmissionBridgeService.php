@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
+use MyInvoice\Repository\Payroll\JmhzDeferralRepository;
+use MyInvoice\Repository\Payroll\PayrollPeopleRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
+use MyInvoice\Service\Payroll\Import\Jmhz\JmhzExternalSubmissionStore;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionCalendar;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationChangeSettlement;
 use MyInvoice\Service\Report\EpoEnvelope;
 use Psr\Clock\ClockInterface;
 
@@ -39,6 +44,36 @@ final readonly class JmhzSubmissionBridgeService
     private const PRODUCT_NAME = 'MyÚčto.cz';
     private const SUBJECT_TYPE = 'payroll_run';
 
+    /**
+     * Kontrola 290 je propustná, ale u hlášení po splatnosti pojistného se
+     * slevou může ČSSZ slevu neuznat a dopočítat pojistné. Zmrazit takové
+     * hlášení jde jen s výslovným potvrzením účetní; bez něj skončí tímhle
+     * kódem, podle kterého obrazovka nabídne potvrzení.
+     */
+    public const LATE_DISCOUNT_CONFIRMATION_CODE = 'jmhz_submission_late_discount_confirmation_required';
+    private const LATE_DISCOUNT_CONTROL_ID = 290;
+
+    /** Měsíc, za který řádné hlášení už podal předchozí mzdový program. */
+    public const EXTERNAL_SUBMISSION_CODE = 'jmhz_period_submitted_externally';
+
+    /** Do 48 h po přijaté změně údajů (REGZEC A3): odeslat i tak, nebo odložit dotčené. */
+    public const REGISTRATION_SETTLING_CODE = 'jmhz_registration_change_settling';
+
+    /**
+     * Kód chyby 409 pro obrazovku. Potvrzení slevy po lhůtě a měsíc podaný
+     * předchozím programem nesou vlastní kód (obrazovka nabídne potvrzení,
+     * resp. odkaz na historii převzatých podání); ostatní je obecný konflikt.
+     * Sdílí ho zmrazení hlášení i příprava z měsíčního přehledu.
+     */
+    public static function clientErrorCode(JmhzXmlException $exception): string
+    {
+        return in_array(
+            $exception->validationCode,
+            [self::LATE_DISCOUNT_CONFIRMATION_CODE, self::EXTERNAL_SUBMISSION_CODE, self::REGISTRATION_SETTLING_CODE],
+            true,
+        ) ? $exception->validationCode : 'conflict';
+    }
+
     public function __construct(
         private JmhzScenario1DocumentService $documents,
         private JmhzScenario1XmlValidator $validator,
@@ -49,7 +84,115 @@ final readonly class JmhzSubmissionBridgeService
         private ClockInterface $clock,
         private PayrollObligationService $obligations,
         private JmhzDeadlinePolicy $deadlines,
+        private JmhzDeferralRepository $deferrals,
+        /**
+         * Historie podání předchozím programem. Volitelná jako ostatní rozšíření
+         * platformy: testy mostu ji stavět nemusí a bez ní se nic nekontroluje.
+         */
+        private ?JmhzExternalSubmissionStore $external = null,
+        /**
+         * Odstup 48 hodin po přijaté změně údajů zaměstnance (REGZEC A3).
+         * Volitelný stejně jako historie podání předchozím programem.
+         */
+        private ?PayrollRegistrationChangeSettlement $registrationSettlement = null,
+        /** Jména dotčených osob v hlášce o blokaci; bez něj zůstane jen počet. */
+        private ?PayrollPeopleRepository $people = null,
+        /**
+         * Rozliší u nálezu čteného ze schváleného běhu, jestli je údaj už
+         * opravený a zbývá jen opravná revize. Volitelný jako ostatní rozšíření.
+         */
+        private ?JmhzFrozenSourceAdvisor $frozenSource = null,
     ) {}
+
+    /**
+     * Řádné hlášení za měsíc, za který řádné (nebo opravné) hlášení už podal předchozí
+     * mzdový program, ČSSZ zamítne jako duplicitní (kontrola č. 22 katalogu kontrol).
+     * Proto se takové podání nezmrazí vůbec; hláška říká, kde se to dá ověřit a opravit.
+     */
+    private function assertNotSubmittedExternally(int $supplierId, string $environment, string $periodStart): void
+    {
+        if ($this->external === null) {
+            return;
+        }
+        $period = substr($periodStart, 0, 7);
+        $sent = $this->external->sentMonthly($supplierId, $environment, $period);
+        if ($sent === null) {
+            return;
+        }
+        $when = $sent['submitted_at'] !== null
+            ? ', odesláno ' . (new \DateTimeImmutable((string) $sent['submitted_at']))->format('j. n. Y')
+            : '';
+        throw new JmhzXmlException(
+            self::EXTERNAL_SUBMISSION_CODE,
+            sprintf(
+                'Za období %s už %s měsíční hlášení podal předchozí mzdový program (%s%s). Druhé řádné hlášení za stejný '
+                . 'měsíc ČSSZ zamítne (kontrola č. 22 katalogu kontrol), proto se nepřipraví. Opravné hlášení za tento měsíc '
+                . 'navážete v Mzdy → Podání → JMHZ, oddíl Oprava měsíce podaného předchozím programem (původní XML nebo '
+                . 'GUID podání a formulářů). Pokud záznam neodpovídá (hlášení ve skutečnosti '
+                . 'neodešlo), odeberte ho v Mzdy → Podání → JMHZ, oddíl Podání předchozím programem, a přípravu zopakujte.',
+                substr($period, 5, 2) . '/' . substr($period, 0, 4),
+                $sent['submission_type'] === 'O' ? 'opravné' : 'řádné',
+                $sent['program'] ?? ($sent['source'] === JmhzExternalSubmissionStore::SOURCE_PAMICA ? 'PAMICA' : 'nahrané XML hlášení'),
+                $when,
+            ),
+        );
+    }
+
+    /**
+     * Hlášení odeslané dřív než 48 hodin po přijaté změně údajů zaměstnance
+     * (REGZEC A3) ČSSZ může zamítnout (FAQ ČSSZ, chyba 243), proto se
+     * nezmrazí; hláška říká, od kdy to jde.
+     */
+    private function assertRegistrationChangesSettled(
+        int $supplierId,
+        string $environment,
+        JmhzScenario1NormalizedDocument $document,
+        bool $confirmed,
+        int $preparationId,
+        ?int $officeId,
+    ): void {
+        if ($this->registrationSettlement === null || $confirmed) {
+            return;
+        }
+        $employmentIds = [];
+        foreach ((array) ($document->payload['people'] ?? []) as $person) {
+            foreach ((array) (is_array($person) ? ($person['employments'] ?? []) : []) as $employment) {
+                $id = is_array($employment) ? ($employment['employment_id'] ?? null) : null;
+                if (is_int($id) && $id > 0) {
+                    $employmentIds[] = $id;
+                }
+            }
+        }
+        $pending = $this->registrationSettlement->pendingUntil(
+            $supplierId,
+            $environment,
+            $employmentIds,
+            \DateTimeImmutable::createFromInterface($this->clock->now()),
+        );
+        if ($pending !== null) {
+            throw new JmhzXmlException(
+                self::REGISTRATION_SETTLING_CODE,
+                PayrollRegistrationChangeSettlement::message(
+                    $pending['until'],
+                    count($pending['employment_ids']),
+                ),
+                [],
+                [
+                    'settling' => [
+                        'until' => $pending['until']->format(\DateTimeInterface::ATOM),
+                        'employment_ids' => $pending['employment_ids'],
+                    ],
+                    'deferral' => [
+                        'preparation_id' => $preparationId,
+                        'environment' => $environment,
+                        'office_id' => $officeId,
+                        'employment_ids' => $pending['employment_ids'],
+                        'count' => count($pending['employment_ids']),
+                    ],
+                ],
+            );
+        }
+    }
 
     /**
      * @return array{
@@ -66,6 +209,8 @@ final readonly class JmhzSubmissionBridgeService
         string $environment,
         ?int $createdBy = null,
         ?int $officeId = null,
+        bool $lateDiscountConfirmed = false,
+        bool $registrationSettlingConfirmed = false,
     ): array {
         if ($supplierId <= 0
             || $preparationId <= 0
@@ -87,14 +232,48 @@ final readonly class JmhzSubmissionBridgeService
             $preparationId,
             $officeId,
         );
+        // Ročník hlášení určuje vykazované období, ne den odeslání. Verze bez
+        // připnuté specifikace se nezmrazí a nezaloží ani povinnost. Brána
+        // běží před výčtem blokací přípravy: za 01/2027 má účetní slyšet, že
+        // verze 2027 ještě není, ne nálezy, po jejichž opravě by skončila tady.
+        $candidatePeriod = $resolution->candidate?->payload['scope']['period_start'] ?? null;
+        if (is_string($candidatePeriod) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $candidatePeriod) === 1) {
+            // Totéž platí pro období, které ještě neskončilo: katalog kontrol by
+            // ho zastavil až po zaevidování povinnosti a výčtem kontrol 43, 44
+            // a 90. Závora to řekne jednou větou a nic nezaloží.
+            (new JmhzPreparationGate($this->deadlines, $this->clock))->assertOpen($candidatePeriod);
+        }
         if ($resolution->status() !== 'resolved') {
+            $payload = JmhzBlockerRemediationPath::payload(
+                $resolution->blockers,
+                $this->people,
+                $supplierId,
+                is_string($candidatePeriod) ? $candidatePeriod : null,
+            );
+            $candidateRun = $resolution->candidate?->payload['scope']['run_id'] ?? null;
+            if ($this->frozenSource !== null && is_int($candidateRun) && $candidateRun > 0) {
+                $payload = $this->frozenSource->annotate($supplierId, $candidateRun, $payload);
+            }
             throw new JmhzXmlException(
                 'jmhz_submission_preparation_blocked',
                 'Příprava JMHZ není úplná, podání se nezakládá: '
-                    . JmhzBlockerExplainer::describe($resolution->blockers),
+                    . ($this->people === null
+                        ? JmhzBlockerExplainer::describe($resolution->blockers)
+                        : JmhzBlockerExplainer::describeNamed($resolution->blockers, $this->people, $supplierId))
+                    . self::alreadyFixedSentence($payload),
+                $payload,
+                self::deferralContext($resolution, $preparationId, $environment, $officeId),
             );
         }
         $document = $resolution->requireResolvedDocument();
+        /*
+         * Nad 1500 formulářů se hlášení dělí do dílčích balíků
+         * ({@see JmhzScenario1XmlSerializer::serializePackages()}). Všechny
+         * nesou tentýž GUID podání i datum vyplnění, proto se zmrazují naráz:
+         * jedno podání, jedna součást a jeden artefakt na balík. Každý balík
+         * se pak odesílá jako samostatné dílčí podání s vlastním protokolem.
+         */
+        $split = self::formCount($document) > $this->validator->packageFormLimit();
         $snapshotHash = self::snapshotHash($document);
         $runId = self::runId($document);
         $periodStart = self::periodStart($document);
@@ -129,6 +308,9 @@ final readonly class JmhzSubmissionBridgeService
             $runId,
             $periodStart,
             $keys,
+            $lateDiscountConfirmed,
+            $registrationSettlingConfirmed,
+            $split,
         ): array {
             if (!$this->submissionRepository->lockSupplier($supplierId)) {
                 throw new \DomainException(
@@ -167,18 +349,46 @@ final readonly class JmhzSubmissionBridgeService
                     $keys['artifact'],
                 );
             }
+            // Až za opakováním: už zmrazené podání se vrací beze změny, nové řádné
+            // za měsíc podaný předchozím programem nevznikne (výjimka vrátí transakci).
+            $this->assertNotSubmittedExternally($supplierId, $environment, $periodStart);
+            $this->assertRegistrationChangesSettled(
+                $supplierId,
+                $environment,
+                $document,
+                $registrationSettlingConfirmed,
+                $preparationId,
+                $officeId,
+            );
 
             // Odsud dál se mrazí. GUIDy vznikají právě tady a nikde jinde.
-            $result = $this->validator->dryRun(
-                $resolution,
-                JmhzSubmissionEnvelope::create(
-                    $this->guids->next(),
-                    $this->formGuids($document),
-                    $this->filledAt(),
-                    self::PRODUCT_NAME,
-                    EpoEnvelope::appVersion() ?? '0',
-                ),
+            $envelope = JmhzSubmissionEnvelope::create(
+                $this->guids->next(),
+                $this->formGuids($document),
+                $this->filledAt(),
+                self::PRODUCT_NAME,
+                EpoEnvelope::appVersion() ?? '0',
             );
+            if ($split) {
+                $frozen = $this->freezePackages(
+                    $supplierId,
+                    $environment,
+                    $preparationId,
+                    $officeId,
+                    $createdBy,
+                    $resolution,
+                    $envelope,
+                    $submission,
+                    $snapshotHash,
+                    $runId,
+                    $keys['artifact'],
+                    $lateDiscountConfirmed,
+                );
+                $this->bindDeferrals($supplierId, $environment, $resolution, $submission['id']);
+
+                return $frozen;
+            }
+            $result = $this->validator->dryRun($resolution, $envelope);
             // XSD hlídá tvar, katalog kontrol obsah. Nepropustná vada nebo
             // nepokrytá kontrola znamená, že by podání ČSSZ neprošlo — a pak
             // se nesmí založit vůbec nic; výjimka vrátí transakci zpět.
@@ -193,6 +403,7 @@ final readonly class JmhzSubmissionBridgeService
                         . self::describeControls($controls),
                 );
             }
+            self::assertLateDiscountConfirmed($controls, $lateDiscountConfirmed);
             $identity = self::frozenIdentity($result['xml']);
 
             $part = $this->submissions->addPart(
@@ -242,6 +453,7 @@ final readonly class JmhzSubmissionBridgeService
                 $validated['row_version'],
                 'ready',
             );
+            $this->bindDeferrals($supplierId, $environment, $resolution, $submission['id']);
 
             return [
                 'submission_id' => $submission['id'],
@@ -257,6 +469,250 @@ final readonly class JmhzSubmissionBridgeService
                 'variable_symbol' => $identity['variable_symbol'],
             ];
         });
+    }
+
+    /**
+     * Odložené vztahy se k řádnému hlášení váží v TÉŽE transakci jako jeho
+     * zmrazení: formulář, který hlášení vynechalo, musí mít dohledatelnou
+     * povinnost doplnit ho opravou. Bez vazby by odložení vypadalo jako
+     * vyřízené, jakmile se revize změní.
+     */
+    private function bindDeferrals(
+        int $supplierId,
+        string $environment,
+        JmhzScenario1Resolution $resolution,
+        int $submissionId,
+    ): void {
+        if ($resolution->exclusion?->purpose !== JmhzFormExclusion::PURPOSE_DEFERRAL) {
+            return;
+        }
+        foreach ($resolution->exclusion->deferralIds as $deferralId) {
+            $this->deferrals->insertBinding($supplierId, $deferralId, $environment, $submissionId);
+        }
+    }
+
+    /**
+     * Zmrazení hlášení rozděleného do dílčích balíků.
+     *
+     * Balíky se staví z jedné obálky (tentýž GUID podání a datum vyplnění,
+     * pravidla ČSSZ pro dílčí podání), každý projde XSD i katalogem kontrol
+     * a dostane vlastní součást podání (`…:package:N`) s vlastním artefaktem.
+     * Stačí jediný nepropustný nález v kterémkoli balíku a nezmrazí se nic.
+     *
+     * @param array<string,mixed> $submission
+     * @return array{
+     *   submission_id:int,part_id:int,artifact_id:int,
+     *   status:string,row_version:int,environment:string,
+     *   source_snapshot_hash:string,artifact_sha256:string,created:bool,
+     *   submission_guid:string,variable_symbol:string,
+     *   packages:list<array{ordinal:int,part_id:int,artifact_id:int,artifact_sha256:string}>
+     * }
+     */
+    private function freezePackages(
+        int $supplierId,
+        string $environment,
+        int $preparationId,
+        ?int $officeId,
+        ?int $createdBy,
+        JmhzScenario1Resolution $resolution,
+        JmhzSubmissionEnvelope $envelope,
+        array $submission,
+        string $snapshotHash,
+        int $runId,
+        string $artifactKey,
+        bool $lateDiscountConfirmed,
+    ): array {
+        $built = $this->validator->dryRunPackages($resolution, $envelope);
+        $count = count($built['packages']);
+        foreach ($built['packages'] as $package) {
+            $controls = $this->controls->validate(
+                $package['xml'],
+                new JmhzControlContext($this->localDate(), schemaValidated: true),
+            );
+            if (!$controls->submittable()) {
+                throw new JmhzXmlException(
+                    'jmhz_submission_controls_failed',
+                    sprintf(
+                        'Dílčí balík %d z %d neprošel katalogem kontrol, podání se nezakládá: %s',
+                        $package['ordinal'],
+                        $count,
+                        self::describeControls($controls),
+                    ),
+                );
+            }
+            self::assertLateDiscountConfirmed($controls, $lateDiscountConfirmed);
+        }
+        $identity = self::frozenIdentity($built['packages'][0]['xml']);
+        $rowVersion = (int) $submission['row_version'];
+        $packages = [];
+        foreach ($built['packages'] as $package) {
+            $part = $this->submissions->addPart(
+                $supplierId,
+                (int) $submission['id'],
+                $rowVersion,
+                self::packagePartReference($preparationId, $officeId, $package['ordinal']),
+                self::AGENDA_CODE,
+                self::runReference($runId, $officeId),
+                'jmhz_preparation',
+                self::sourceEventReference($preparationId),
+                $snapshotHash,
+            );
+            $artifact = $this->submissions->storeArtifact(
+                $supplierId,
+                (int) $submission['id'],
+                $part['submission_row_version'],
+                $part['id'],
+                'outbound_xml',
+                'outbound',
+                'application/xml',
+                $package['xml'],
+                $built['schema']['package_key'],
+                JmhzControlSourceCatalog::CATALOG_KEY,
+                self::CHANNEL,
+                self::packageArtifactKey($artifactKey, $package['ordinal']),
+                $createdBy,
+            );
+            if (!hash_equals($package['sha256'], $artifact['artifact_sha256'])) {
+                throw new JmhzXmlException(
+                    'jmhz_submission_artifact_mismatch',
+                    'Otisk uloženého artefaktu neodpovídá zmrazenému XML JMHZ.',
+                );
+            }
+            $rowVersion = (int) $artifact['submission_row_version'];
+            $packages[] = [
+                'ordinal' => $package['ordinal'],
+                'part_id' => (int) $part['id'],
+                'artifact_id' => (int) $artifact['id'],
+                'artifact_sha256' => $artifact['artifact_sha256'],
+            ];
+        }
+        $validated = $this->submissions->transition($supplierId, (int) $submission['id'], $rowVersion, 'validated');
+        $ready = $this->submissions->transition(
+            $supplierId,
+            (int) $submission['id'],
+            $validated['row_version'],
+            'ready',
+        );
+
+        return [
+            'submission_id' => (int) $submission['id'],
+            'part_id' => $packages[0]['part_id'],
+            'artifact_id' => $packages[0]['artifact_id'],
+            'status' => $ready['status'],
+            'row_version' => $ready['row_version'],
+            'environment' => $environment,
+            'source_snapshot_hash' => $snapshotHash,
+            'artifact_sha256' => $packages[0]['artifact_sha256'],
+            'created' => true,
+            'submission_guid' => $identity['submission_guid'],
+            'variable_symbol' => $identity['variable_symbol'],
+            'packages' => $packages,
+        ];
+    }
+
+    public static function packagePartReference(int $preparationId, ?int $officeId, int $ordinal): string
+    {
+        if ($ordinal <= 0) {
+            throw new \InvalidArgumentException('Pořadí dílčího balíku musí být kladné.');
+        }
+
+        return self::partReference($preparationId, $officeId) . ":package:{$ordinal}";
+    }
+
+    /**
+     * Klíč artefaktu a odkaz součásti dílčího balíku. Podle přípony
+     * `:package:N` hledá balíky odeslání ({@see JmhzFrozenPayloadReader::packages()}),
+     * takže ji musí nést každé rozdělené podání, řádné i opravné.
+     */
+    public static function packageArtifactKey(string $artifactKey, int $ordinal): string
+    {
+        return "{$artifactKey}:package:{$ordinal}";
+    }
+
+    /**
+     * Kolik osob s nálezem lze z řádného hlášení odložit; podle toho obrazovka
+     * nabídne „Odložit všechny dotčené".
+     *
+     * @return array<string,mixed>
+     */
+    private static function deferralContext(
+        JmhzScenario1Resolution $resolution,
+        int $preparationId,
+        string $environment,
+        ?int $officeId,
+    ): array {
+        $employees = [];
+        $employmentEmployee = [];
+        $people = $resolution->candidate?->payload['people'] ?? [];
+        foreach (is_array($people) ? $people : [] as $person) {
+            $employeeId = is_array($person) ? ($person['employee_id'] ?? null) : null;
+            foreach ((is_array($person) && is_array($person['employments'] ?? null) ? $person['employments'] : []) as $employment) {
+                if (is_int($employeeId) && is_array($employment) && is_int($employment['employment_id'] ?? null)) {
+                    $employmentEmployee[$employment['employment_id']] = $employeeId;
+                }
+            }
+        }
+        $firm = 0;
+        foreach ($resolution->blockers as $blocker) {
+            if (!$blocker->deferrable()) {
+                $firm++;
+                continue;
+            }
+            $employee = $blocker->entityType === 'employment'
+                ? ($employmentEmployee[(int) $blocker->entityId] ?? 'employment:' . $blocker->entityId)
+                : $blocker->entityId;
+            $employees[(string) $employee] = true;
+        }
+        if ($employees === []) {
+            return [];
+        }
+
+        return [
+            'deferral' => [
+                'preparation_id' => $preparationId,
+                'environment' => $environment,
+                'office_id' => $officeId,
+                'employment_ids' => null,
+                'count' => count($employees),
+                'firm_blocker_count' => $firm,
+            ],
+        ];
+    }
+
+    private static function formCount(JmhzScenario1NormalizedDocument $document): int
+    {
+        $declared = $document->payload['header']['individual_form_count'] ?? null;
+        if (is_int($declared)) {
+            return $declared;
+        }
+        $count = 0;
+        foreach ((array) ($document->payload['people'] ?? []) as $person) {
+            $count += is_array($person) ? count((array) ($person['employments'] ?? [])) : 0;
+        }
+
+        return $count;
+    }
+
+    /**
+     * Varování kontroly 290 (sleva po lhůtě) se musí potvrdit dřív, než se
+     * hlášení zmrazí. Bez potvrzení skončí zmrazení kódem
+     * {@see self::LATE_DISCOUNT_CONFIRMATION_CODE} a nevznikne nic.
+     */
+    public static function assertLateDiscountConfirmed(
+        JmhzControlEvaluationReport $controls,
+        bool $confirmed,
+    ): void {
+        if ($confirmed) {
+            return;
+        }
+        foreach ($controls->warnings() as $finding) {
+            if ($finding->controlId === self::LATE_DISCOUNT_CONTROL_ID) {
+                throw new JmhzXmlException(
+                    self::LATE_DISCOUNT_CONFIRMATION_CODE,
+                    $finding->message,
+                );
+            }
+        }
     }
 
     public static function sourceEventReference(int $preparationId): string
@@ -297,6 +753,20 @@ final readonly class JmhzSubmissionBridgeService
                 'jmhz_submission_period_missing',
                 'Dokument JMHZ nenese platné vykazované období.',
             );
+        }
+        // Povinnost z dřívější přípravy, která se nezmrazila (podání k ní
+        // nevzniklo): nová příprava za totéž období ji převezme. Jinak by ji
+        // pojistka jediného řádného hlášení odmítla jako druhé řádné, přestože
+        // se za období nic nepodalo.
+        $unfiled = $this->submissionRepository->findUnfiledRegularObligationId(
+            $supplierId,
+            $environment,
+            self::AGENDA_CODE,
+            self::runReference($runId, $officeId),
+            $periodStart,
+        );
+        if ($unfiled !== null) {
+            return $unfiled;
         }
         $window = $this->deadlines->forPeriod($periodStart);
         $officeKey = $officeId === null ? 'all' : (string) $officeId;
@@ -406,6 +876,19 @@ final readonly class JmhzSubmissionBridgeService
                 hash('sha256', $artifactKey, true),
                 $environment,
             );
+        // Rozdělené hlášení má artefakt za každý balík; podání zastupuje první.
+        $packages = $this->submissionRepository->listPackageOutboundXmlArtifacts(
+            $supplierId,
+            $environment,
+            $submission['id'],
+        );
+        if ($artifact === null && $packages !== []) {
+            $artifact = $this->submissionRepository->findArtifactByIdempotencyForUpdate(
+                $supplierId,
+                hash('sha256', self::packageArtifactKey($artifactKey, 1), true),
+                $environment,
+            );
+        }
         if ($artifact === null
             || $artifact['submission_id'] !== $submission['id']
             || $artifact['part_id'] === null
@@ -428,7 +911,7 @@ final readonly class JmhzSubmissionBridgeService
             $this->submissions->artifactBytes($supplierId, $artifact['id']),
         );
 
-        return [
+        $result = [
             'submission_id' => $submission['id'],
             'part_id' => $artifact['part_id'],
             'artifact_id' => $artifact['id'],
@@ -441,6 +924,11 @@ final readonly class JmhzSubmissionBridgeService
             'submission_guid' => $identity['submission_guid'],
             'variable_symbol' => $identity['variable_symbol'],
         ];
+        if ($packages !== []) {
+            $result['packages'] = $packages;
+        }
+
+        return $result;
     }
 
     /**
@@ -525,16 +1013,12 @@ final readonly class JmhzSubmissionBridgeService
 
     private function filledAt(): string
     {
-        return \DateTimeImmutable::createFromInterface($this->clock->now())
-            ->setTimezone(new \DateTimeZone('UTC'))
-            ->format('Y-m-d\TH:i:s\Z');
+        return PayrollSubmissionCalendar::filledAt($this->clock->now());
     }
 
     private function localDate(): string
     {
-        return \DateTimeImmutable::createFromInterface($this->clock->now())
-            ->setTimezone(new \DateTimeZone('Europe/Prague'))
-            ->format('Y-m-d');
+        return PayrollSubmissionCalendar::today($this->clock->now());
     }
 
     private static function snapshotHash(
@@ -640,6 +1124,36 @@ final readonly class JmhzSubmissionBridgeService
             'submission' => "jmhz25-submission:{$fingerprint}",
             'artifact' => "jmhz25-artifact:{$fingerprint}",
         ];
+    }
+
+    /**
+     * Věta pro případ, kdy účetní údaj už opravila a hlášení se přesto
+     * zastavilo: bez ní nepozná, jestli se oprava neuložila, nebo jen chybí
+     * opravná revize běhu.
+     *
+     * @param list<array<string,mixed>> $payload
+     */
+    private static function alreadyFixedSentence(array $payload): string
+    {
+        $fixed = 0;
+        $open = 0;
+        foreach ($payload as $row) {
+            if (($row['needs_revision'] ?? false) !== true) {
+                continue;
+            }
+            if (($row['fixed_in_source'] ?? null) === true) {
+                ++$fixed;
+            } elseif (($row['fixed_in_source'] ?? null) === false) {
+                ++$open;
+            }
+        }
+        if ($fixed === 0) {
+            return '';
+        }
+
+        return $open === 0
+            ? ' Údaj je v evidenci už opravený, schválený mzdový běh ale nese původní hodnotu: zbývá jen opravná revize běhu.'
+            : ' Část údajů je v evidenci už opravená, schválený mzdový běh ale nese původní hodnoty.';
     }
 
     private static function describeControls(

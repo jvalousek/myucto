@@ -9,6 +9,9 @@
  *
  * Stránka je proto postavená tak, aby chybějící přiřazení nebyla slepá ulička: backend
  * vrátí seznam účtů s obratem, kterým přiřazení chybí, a ty jdou přiřadit rovnou tady.
+ *
+ * Pod výkazem je tentýž blok odhadu do konce roku jako u výsledovky po účtech (můstek od
+ * data výkazu); u uzavřeného období nebo bez práva k odhadu se blok neukáže.
  */
 import { ref, onMounted, reactive, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -26,10 +29,22 @@ import { formatMoney } from '@/composables/useFormat'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import AccrualSpreadToggle from '@/components/accounting/AccrualSpreadToggle.vue'
+import AccrualSpreadNote from '@/components/accounting/AccrualSpreadNote.vue'
+import StatementChecksNote from '@/components/accounting/StatementChecksNote.vue'
+import YearEndTaxEstimate from '@/components/accounting/YearEndTaxEstimate.vue'
+import { useAccrualSpread } from '@/composables/useAccrualSpread'
 
 const { t } = useI18n()
 const toast = useToast()
 const auth = useAuthStore()
+const accrualSpread = useAccrualSpread()
+const accrualSpreadOn = accrualSpread.enabled
+
+function onAccrualSpread(value: boolean) {
+  accrualSpread.set(value)
+  void load()
+}
 
 const periods = ref<AccountingPeriod[]>([])
 const report = ref<IncomeStatementReport | null>(null)
@@ -49,9 +64,18 @@ const hasUnassigned = computed(() => unassigned.value.length > 0)
 
 const FUNCTIONS: StatementFunctionCode[] = ['cost_of_sales', 'distribution', 'administration']
 
+function fmt(value: number | null | undefined): string {
+  return formatMoney(value)
+}
+
 async function loadMap() {
   if (!filters.period_id) return
   functionMap.value = await accountingApi.getStatementFunctionMap(Number(filters.period_id))
+}
+
+function showAsOf(date: string) {
+  filters.as_of = date
+  void load()
 }
 
 async function load() {
@@ -64,6 +88,7 @@ async function load() {
       period_id: Number(filters.period_id),
       as_of: filters.as_of || undefined,
       scope: filters.scope,
+      ...accrualSpread.param(),
     })
   } catch (e: any) {
     // `function_map_incomplete` NENÍ technická chyba — je to sdělení, že chybí vstup.
@@ -108,6 +133,7 @@ async function exportFile(format: 'pdf' | 'xlsx'): Promise<void> {
       period_id: Number(filters.period_id),
       as_of: filters.as_of || undefined,
       scope: filters.scope,
+      ...accrualSpread.param(),
       format,
     })
     downloadBlob(r.data as unknown as Blob, `vysledovka-ucelova-${report.value.as_of}.${format}`)
@@ -149,6 +175,7 @@ const actions = computed<ActionItem[]>(() => [
 ])
 
 onMounted(async () => {
+  await accrualSpread.restore()
   try {
     periods.value = await accountingApi.listPeriods()
     if (periods.value.length > 0) {
@@ -169,9 +196,10 @@ onMounted(async () => {
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.statements.byFunction.subtitle') }}</p>
       </div>
       <div class="flex items-center gap-2 flex-wrap">
-        <select v-model.number="filters.period_id" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+        <select v-model.number="filters.period_id" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm" @change="filters.as_of = ''">
           <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.fiscal_year }}</option>
         </select>
+        <AccrualSpreadToggle :model-value="accrualSpreadOn" @update:model-value="onAccrualSpread" />
       </div>
     </div>
 
@@ -247,6 +275,9 @@ onMounted(async () => {
     </div>
 
     <!-- Výkaz -->
+    <AccrualSpreadNote v-if="!loading && report?.accrual_spread" :spread="report.accrual_spread" :format="formatMoney" />
+    <StatementChecksNote v-if="!loading && report" :checks="report.checks" :as-of="report.as_of" :period-id="report.period.id"
+      statement-type="income_statement_purpose" :format="formatMoney" @show-period-end="showAsOf" />
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-8 text-center text-neutral-400">
       {{ t('common.loading') }}…
     </div>
@@ -273,5 +304,6 @@ onMounted(async () => {
         </table>
       </div>
     </div>
+    <YearEndTaxEstimate v-if="!loading && report && !report.dimension" class="mt-4" :period-id="report.period.id" :as-of="report.as_of" :format="fmt" />
   </div>
 </template>

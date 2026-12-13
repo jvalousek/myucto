@@ -2,12 +2,16 @@
 import { ref, onMounted, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, RouterLink } from 'vue-router'
-import { accountingApi, type AccountDetailReport, type AccountDetailChild, type AccountingPeriod } from '@/api/accounting'
+import { accountingApi, type AccountDetailReport, type AccountDetailChild, type AccountingPeriod, type AccountStatementItem } from '@/api/accounting'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
+import { useAccountBalance } from '@/composables/useAccountBalance'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DateInput from '@/components/ui/DateInput.vue'
+import JournalSourceDrawer from '@/components/accounting/JournalSourceDrawer.vue'
+import { journalSourceLink, journalEntryLink } from '@/utils/journalSourceLink'
+import { ICONS, BTN_ICON_SM_BASE, OUTLINE } from '@/components/ui/buttonStyles'
 
 /**
  * Karta účtu — rozcestník drill-through nad osnovou.
@@ -18,10 +22,12 @@ import DateInput from '@/components/ui/DateInput.vue'
  */
 
 const { t } = useI18n()
+const { balanceLabel, formatBalance, formatBalanceAmount } = useAccountBalance()
 const route = useRoute()
 const toast = useToast()
 
 const accountId = computed(() => Number(route.params.accountId))
+const isClosingAccount = computed(() => /^7(01|02|10)/.test(report.value?.account.code ?? ''))
 
 const report = ref<AccountDetailReport | null>(null)
 const periods = ref<AccountingPeriod[]>([])
@@ -44,6 +50,7 @@ async function load() {
   notFound.value = false
   try {
     report.value = await accountingApi.getAccountDetail(accountId.value, { from: filters.from, to: filters.to })
+    void loadMovements()
   } catch (e: any) {
     if (e?.response?.status === 404) {
       notFound.value = true
@@ -96,10 +103,9 @@ const ledgerLink = computed(() => {
 })
 
 /**
- * Deník filtrovaný na tenhle účet. Deník nezná account_id, filtruje textovým
- * ROZSAHEM kódů — u syntetiky je proto horní mez `kód + 999999`, aby se do rozsahu
- * vešly i její analytiky (`221` … `221999999` chytí `221.100` i `221100`, ale už
- * ne `222`). Analytika je list, tam stačí rozsah sama na sebe.
+ * Deník filtrovaný na tenhle účet. Deník nezná account_id, filtruje prefixovým
+ * ROZSAHEM kódů včetně krajů — `221` až `221` zahrne syntetiku i všechny její
+ * analytiky (`221.100`, `221100`), ne už `222`.
  */
 const journalLink = computed(() => {
   const r = report.value
@@ -108,7 +114,7 @@ const journalLink = computed(() => {
     name: 'accounting-journal',
     query: {
       account_from: code,
-      account_to: r?.account.is_synthetic ? code + '999999' : code,
+      account_to: code,
       date_from: filters.from,
       date_to: filters.to,
     },
@@ -117,6 +123,40 @@ const journalLink = computed(() => {
 
 function childLink(c: AccountDetailChild) {
   return { name: 'accounting-account-detail', params: { accountId: c.id }, query: { from: filters.from, to: filters.to } }
+}
+
+// ── Pohyby účtu přímo na kartě ─────────────────────────────────────────────
+// Karta byla čistý rozcestník: čísla ano, ale „co ta čísla tvoří" až po dvou
+// proklicích (opis účtu / deník filtrovaný rozsahem kódů). Pohyby proto visí
+// rovnou tady, se stejnou nabídkou jako v opisu — doklad, zápis v deníku, náhled.
+// Data bere TÝŽ endpoint jako opis účtu, aby se definice pohybu nerozdvojila.
+const MOVEMENT_LIMIT = 25
+
+const movements = ref<AccountStatementItem[]>([])
+const movementsTotal = ref(0)
+const movementsLoading = ref(false)
+const previewEntryId = ref<number | null>(null)
+
+async function loadMovements() {
+  if (!accountId.value) return
+  movementsLoading.value = true
+  try {
+    const r = await accountingApi.getAccountStatement(accountId.value, {
+      from: filters.from, to: filters.to, page: 1, per_page: MOVEMENT_LIMIT,
+    })
+    movements.value = r.items
+    movementsTotal.value = r.total
+  } catch {
+    movements.value = []
+    movementsTotal.value = 0
+  } finally {
+    movementsLoading.value = false
+  }
+}
+
+/** Prvotní doklad zápisu; bez rozpoznaného zdroje se jde na zápis v deníku. */
+function movementLink(it: AccountStatementItem) {
+  return journalSourceLink(it) ?? journalEntryLink(it.entry_id)
 }
 
 const actions = computed<ActionItem[]>(() => {
@@ -156,11 +196,6 @@ const actions = computed<ActionItem[]>(() => {
     },
   ]
 })
-
-/** Zůstatek na „správné" straně účtu — kladné = MD, záporné = Dal. */
-function balanceSide(v: number): string {
-  return v >= 0 ? t('accounting.journal.side.debit') : t('accounting.journal.side.credit')
-}
 
 watch(accountId, () => { void load() })
 
@@ -210,6 +245,19 @@ onMounted(async () => {
     </div>
 
     <template v-else>
+      <div v-if="isClosingAccount"
+        class="bg-primary-50 border border-primary-200 text-primary-800 rounded-lg p-3 mb-4 text-sm flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span>{{ t('accounting.accounts.detail.closing_account_hint') }}</span>
+        <RouterLink :to="{ name: 'accounting-balance-sheet', query: { view: 'accounts' } }"
+          class="font-medium text-primary-700 hover:underline whitespace-nowrap">
+          {{ t('accounting.accounts.detail.closing_account_balance_link') }}
+        </RouterLink>
+        <RouterLink :to="{ name: 'accounting-income-statement', query: { view: 'accounts' } }"
+          class="font-medium text-primary-700 hover:underline whitespace-nowrap">
+          {{ t('accounting.accounts.detail.closing_account_income_link') }}
+        </RouterLink>
+      </div>
+
       <!-- Rozsah -->
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3 mb-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -244,8 +292,8 @@ onMounted(async () => {
         <!-- Souhrn účtu -->
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
-            <div class="text-xs text-neutral-500">{{ t('accounting.account_statement.opening') }}</div>
-            <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.opening_balance) }}</div>
+            <div class="text-xs text-neutral-500" data-testid="opening-label">{{ balanceLabel(t('accounting.account_statement.opening'), report.totals.opening_balance) }}</div>
+            <div class="text-lg font-semibold font-mono" data-testid="opening-amount">{{ formatBalanceAmount(report.totals.opening_balance) }}</div>
           </div>
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
             <div class="text-xs text-neutral-500">{{ t('accounting.account_statement.turnover_md') }}</div>
@@ -256,10 +304,8 @@ onMounted(async () => {
             <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.turnover_d) }}</div>
           </div>
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
-            <div class="text-xs text-neutral-500">
-              {{ t('accounting.account_statement.closing') }} · {{ balanceSide(report.totals.closing_balance) }}
-            </div>
-            <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.closing_balance) }}</div>
+            <div class="text-xs text-neutral-500" data-testid="closing-label">{{ balanceLabel(t('accounting.account_statement.closing'), report.totals.closing_balance) }}</div>
+            <div class="text-lg font-semibold font-mono" data-testid="closing-amount">{{ formatBalanceAmount(report.totals.closing_balance) }}</div>
           </div>
         </div>
 
@@ -302,6 +348,75 @@ onMounted(async () => {
           </dl>
         </div>
 
+        <!-- Pohyby účtu — co ta čísla nahoře tvoří, bez opuštění karty. -->
+        <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden mb-4">
+          <div class="px-3 py-2 bg-neutral-50 border-b border-neutral-100 flex flex-wrap items-baseline justify-between gap-2">
+            <span class="text-xs font-bold uppercase tracking-wide text-neutral-500">
+              {{ t('accounting.accounts.detail.movements') }}
+            </span>
+            <RouterLink v-if="movementsTotal > movements.length" :to="statementLink"
+              class="text-xs text-primary-600 hover:underline">
+              {{ t('accounting.accounts.detail.movements_all', { shown: movements.length, total: movementsTotal }) }}
+            </RouterLink>
+          </div>
+
+          <div v-if="movementsLoading" class="px-3 py-6 text-center text-sm text-neutral-500">{{ t('common.loading') }}</div>
+          <EmptyState v-else-if="movements.length === 0" accent="neutral" icon="doc"
+            :title="t('accounting.accounts.detail.movements_empty')" />
+
+          <div v-else class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
+                <tr>
+                  <th class="px-3 py-2 text-left font-medium w-28">{{ t('accounting.account_statement.col_date') }}</th>
+                  <th class="px-3 py-2 text-left font-medium w-36">{{ t('accounting.account_statement.col_document') }}</th>
+                  <th class="px-3 py-2 text-left font-medium w-24">{{ t('accounting.account_statement.col_line_account') }}</th>
+                  <th class="px-3 py-2 text-left font-medium">{{ t('accounting.account_statement.col_description') }}</th>
+                  <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.account_statement.col_md') }}</th>
+                  <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.account_statement.col_d') }}</th>
+                  <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.account_statement.col_balance') }}</th>
+                  <th class="px-3 py-2 w-20"></th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-neutral-100">
+                <tr v-for="(it, idx) in movements" :key="`${it.entry_id}-${idx}`" class="hover:bg-neutral-50">
+                  <td class="px-3 py-2 whitespace-nowrap">{{ formatDate(it.entry_date) }}</td>
+                  <td class="px-3 py-2">
+                    <RouterLink :to="movementLink(it)" class="font-mono text-xs text-primary-600 hover:text-primary-700 hover:underline">
+                      {{ it.document_no || t('accounting.account_statement.journal_link', { id: it.entry_id }) }}
+                    </RouterLink>
+                    <div v-if="it.source_bank_ref && it.source_bank_ref !== it.document_no"
+                         class="font-mono text-[10px] text-neutral-400 whitespace-nowrap"
+                         :title="t('accounting.journal.bank_ref_hint', { ref: it.source_bank_ref })">{{ it.source_bank_ref }}</div>
+                  </td>
+                  <td class="px-3 py-2 font-mono text-xs text-neutral-500">{{ it.account_code }}</td>
+                  <td class="px-3 py-2">{{ it.description || '—' }}</td>
+                  <td class="px-3 py-2 text-right font-mono">
+                    <template v-if="it.side === 'debit'">{{ formatMoney(it.amount) }}</template>
+                  </td>
+                  <td class="px-3 py-2 text-right font-mono">
+                    <template v-if="it.side === 'credit'">{{ formatMoney(it.amount) }}</template>
+                  </td>
+                  <td class="px-3 py-2 text-right font-mono">{{ formatBalance(it.balance) }}</td>
+                  <td class="px-3 py-2 text-right whitespace-nowrap">
+                    <button type="button" :class="[BTN_ICON_SM_BASE, OUTLINE.neutral]"
+                      :title="t('accounting.account_statement.preview_source')" @click="previewEntryId = it.entry_id">
+                      <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" /></svg>
+                    </button>
+                    <RouterLink :to="journalEntryLink(it.entry_id)" :class="[BTN_ICON_SM_BASE, OUTLINE.neutral, 'ml-1']"
+                      :title="t('accounting.account_statement.open_journal')">
+                      <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.clipboardCheck" /></svg>
+                    </RouterLink>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <JournalSourceDrawer v-if="previewEntryId" :entry-id="previewEntryId"
+          @close="previewEntryId = null" @focus-entry="(id) => { previewEntryId = null; $router.push(journalEntryLink(id)) }" />
+
         <!-- Analytiky -->
         <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
           <div class="px-3 py-2 bg-neutral-50 border-b border-neutral-100 flex flex-wrap items-baseline justify-between gap-2">
@@ -338,10 +453,10 @@ onMounted(async () => {
                       </RouterLink>
                     </td>
                     <td class="px-3 py-2">{{ c.name }}</td>
-                    <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.opening_balance) }}</td>
+                    <td class="px-3 py-2 text-right font-mono">{{ formatBalance(c.opening_balance) }}</td>
                     <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.turnover_md) }}</td>
                     <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.turnover_d) }}</td>
-                    <td class="px-3 py-2 text-right font-mono font-medium">{{ formatMoney(c.closing_balance) }}</td>
+                    <td class="px-3 py-2 text-right font-mono font-medium">{{ formatBalance(c.closing_balance) }}</td>
                     <td class="px-3 py-2 text-right text-neutral-500">
                       <span v-if="c.line_count">{{ c.line_count }}</span>
                       <span v-else class="text-neutral-300" :title="t('accounting.accounts.detail.no_movement')">—</span>
@@ -357,7 +472,7 @@ onMounted(async () => {
                 class="block p-3 space-y-1 hover:bg-neutral-50" :class="{ 'opacity-50': !c.is_active }">
                 <div class="flex items-baseline justify-between gap-2">
                   <span class="font-mono text-primary-600">{{ c.code }}</span>
-                  <span class="font-mono font-medium">{{ formatMoney(c.closing_balance) }}</span>
+                  <span class="font-mono font-medium">{{ formatBalance(c.closing_balance) }}</span>
                 </div>
                 <div class="text-neutral-900">{{ c.name }}</div>
                 <div class="text-xs text-neutral-500 font-mono">

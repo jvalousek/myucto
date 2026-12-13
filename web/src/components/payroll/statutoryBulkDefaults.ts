@@ -49,12 +49,19 @@ export function bulkCodeKey(group: BulkCodeGroup, code: string): string | null {
  * Pořadí drží náhled, duplicity se vynechají.
  */
 export function bulkApplyEmployeeIds(
-  preview: Pick<PayrollStatutoryBulkPreview, 'ready_employee_ids' | 'declaration_missing_employee_ids'>,
+  preview: Pick<PayrollStatutoryBulkPreview, 'ready_employee_ids' | 'declaration_missing_employee_ids'>
+    & Partial<Pick<PayrollStatutoryBulkPreview, 'excluded'>>,
   recordUnsignedDeclaration: boolean,
+  confirmForeignCitizens = false,
 ): number[] {
   const ids = new Set(preview.ready_employee_ids)
   if (recordUnsignedDeclaration) {
     for (const id of preview.declaration_missing_employee_ids) ids.add(id)
+  }
+  if (confirmForeignCitizens) {
+    for (const person of preview.excluded ?? []) {
+      if (person.foreign_confirmable) ids.add(person.employee_id)
+    }
   }
   return [...ids]
 }
@@ -90,11 +97,37 @@ export function effectiveBasisCounts(
   return [...counts].map(([basis, count]) => ({ basis, count }))
 }
 
+/*
+ * Nedokončený zákonný výpočet, který výchozí evidence opravdu řeší.
+ *
+ * Tentýž kód nese i „chybí schválená mzdová složka" (proklik na rychlé zadání)
+ * a další příčiny mimo zákonnou evidenci. Dialog doplnění rezidence,
+ * příslušnosti a slevy s nimi nic neudělá, a když se nabízel u 182 lidí bez
+ * mzdové složky, vedl do slepé uličky „0 osob k doplnění". Totéž platilo pro
+ * chybějící zdravotní pojištění nebo počáteční úhrny: vedou do zákonné
+ * evidence či na kartu vztahu, ale výchozí údaje je nedoplní. Rozhoduje proto
+ * sekce, na kterou proklik míří (`field=statutory.<sekce>`), nebo nic
+ * konkrétního (starší záznam bez prokliku).
+ */
+const BULK_FIXABLE_FIELDS = [
+  'statutory.tax_declarations',
+  ...BULK_DEFAULT_SECTIONS.map(section => `statutory.${section}`),
+]
+
+function isStatutoryEvidenceReview(validation: PayrollRunValidation): boolean {
+  if (validation.code !== STATUTORY_REVIEW_CODE) return false
+  const path = validation.remediation_path
+  if (path === null || path === undefined || path === '') return true
+  const query = path.includes('?') ? path.slice(path.indexOf('?') + 1) : ''
+  const field = new URLSearchParams(query).get('field')
+  return field !== null && BULK_FIXABLE_FIELDS.includes(field)
+}
+
 /** Osoby, u kterých běh hlásí nedokončený zákonný výpočet (jen záznamy vázané na osobu). */
 export function statutoryReviewEmployeeIds(validations: PayrollRunValidation[]): number[] {
   const ids = new Set<number>()
   for (const validation of validations) {
-    if (validation.code !== STATUTORY_REVIEW_CODE) continue
+    if (!isStatutoryEvidenceReview(validation)) continue
     if (validation.entity_type === 'employee' && validation.entity_id !== null) {
       ids.add(validation.entity_id)
     }
@@ -102,9 +135,26 @@ export function statutoryReviewEmployeeIds(validations: PayrollRunValidation[]):
   return [...ids]
 }
 
+/*
+ * Nález zdravotního pojištění (proklik na sekci `statutory.health_coverages`).
+ * Chybějící pojišťovnu doplní hromadné zadání pojišťoven pro všechny osoby
+ * najednou, ne karta po kartě.
+ */
+function isHealthCoverageReview(validation: PayrollRunValidation): boolean {
+  if (validation.code !== STATUTORY_REVIEW_CODE) return false
+  const path = validation.remediation_path ?? ''
+  const query = path.includes('?') ? path.slice(path.indexOf('?') + 1) : ''
+  return new URLSearchParams(query).get('field') === 'statutory.health_coverages'
+}
+
+/** První nález zdravotního pojištění: odkaz na hromadné zadání se kreslí jednou. */
+export function firstHealthCoverageReviewId(validations: PayrollRunValidation[]): number | null {
+  return validations.find(isHealthCoverageReview)?.id ?? null
+}
+
 /** První validace skupiny: akce se u běhu kreslí jednou, ne u každé osoby. */
 export function firstStatutoryReviewId(validations: PayrollRunValidation[]): number | null {
-  return validations.find(validation => validation.code === STATUTORY_REVIEW_CODE)?.id ?? null
+  return validations.find(isStatutoryEvidenceReview)?.id ?? null
 }
 
 /*

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Component;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\Payroll\PayrollComponentJmhzMappingRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeValue;
 use PDO;
@@ -61,6 +62,9 @@ final class PayrollComponentJmhzMappingDefaults
         // Tarifní mzdy — základ mzdy bez ohledu na způsob odměňování.
         'MZDA_MESICNI' => '10329',
         'MZDA_HODINOVA' => '10329',
+        'MZDA_HODINOVA_ZAKLAD' => '10329',
+        'MZDA_DOSAZENA_PRESCAS' => '10329',
+        'DOPLATEK_MINIMALNI_MZDA' => '10329',
         'MZDA_UKOLOVA' => '10329',
         // Prémie a odměny nepravidelné.
         'ODMENA' => '10331',
@@ -72,12 +76,32 @@ final class PayrollComponentJmhzMappingDefaults
         'PRIPLATEK_NOCNI' => '10334',
         'PRIPLATEK_VIKEND' => '10335',
         'PRIPLATEK_SVATEK' => '10336',
+        'NAHRADA_MZDY_VOLNO_ZA_SVATEK' => '10339',
         // Příplatek za ztížené pracovní prostředí vlastní detailní uzel v JMHZ
         // nemá, zůstává tedy na sběrném součtu příplatků.
         'PRIPLATEK_ZTIZENE_PROSTREDI' => '10332',
+        // Odměna za pracovní pohotovost (§ 140 ZP) má v hlášení vlastní blok
+        // `odmeny/pohotovost` mimo mzdu zúčtovanou.
+        'ODMENA_POHOTOVOST' => '10343',
+        /*
+         * Zdanitelná část stravování: nepeněžní plnění, které je součástí hrubé mzdy
+         * a vstupuje do vyměřovacích základů na sociální i zdravotní pojištění, takže
+         * do úhrnu zúčtované mzdy patří. Detailní uzel pod 10328 pro ně katalog cílů
+         * nemá (10329 jsou tarifní mzdy, 10330 a 10331 odměny, 10332 příplatky), proto
+         * sběrný součet. Prázdné zařazení tu není možné nechat: složka chodí z importu
+         * docházky každý měsíc a bez zařazení nejde zmrazit měsíční hlášení.
+         */
+        'STRAVOVANI_ZDANITELNE' => '10328',
+        // Peněžitý příspěvek na stravování nad limit: totéž zdanitelné plnění, jen
+        // vyplacené v penězích, takže stejné zařazení.
+        'PRISPEVEK_STRAVOVANI_ZDANITELNY' => '10328',
         // Náhrady mzdy zúčtované; náhrada při DPN má vlastní detailní uzel.
         'NAHRADA_MZDY' => '10337',
         'NAHRADA_MZDY_DOVOLENA' => '10338',
+        'NAHRADA_MZDY_DOVOLENA_VYROVNANI' => '10338',
+        'NAHRADA_MZDY_SVATEK' => '10339',
+        'NAHRADA_MZDY_PREKAZKY_ZAMESTNAVATEL' => '10340',
+        'NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC' => '10341',
         'NAHRADA_MZDY_DPN' => '10342',
         // Jediné jednoznačné zařazení z rozpadu příspěvku zaměstnavatele:
         // příspěvek na dlouhodobou péči má vlastní detailní uzel a žádný jiný
@@ -105,7 +129,7 @@ final class PayrollComponentJmhzMappingDefaults
      *    ({@see PayrollComponentJmhzTargetCatalog}), takže ji druh sám neurčí.
      *
      * `bonus` řeší {@see self::bonusTarget()}: rozdělení 10330/10331 je podle
-     * pravidelnosti, a tu nese četnost složky, ne její druh.
+     * pravidelnosti; doložit ji umí jen opakující se složka (`regular`).
      *
      * Ostatní druhy (`commission`, `allowance`, `severance`, `backpay`,
      * `other`, benefity, …) záměrně nemají nic — z druhu jejich zařazení
@@ -158,7 +182,8 @@ final class PayrollComponentJmhzMappingDefaults
         }
         try {
             $this->mappings->adoptLegacy($supplierId);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->rethrowAbortedOuterTransaction($e);
         }
         $existing = $this->mappings->listForSupplier($supplierId);
         $applied = [];
@@ -181,12 +206,30 @@ final class PayrollComponentJmhzMappingDefaults
             }
             try {
                 $applied[] = $this->mappings->put($supplierId, $componentId, $target, null, null);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                $this->rethrowAbortedOuterTransaction($e);
                 continue;
             }
         }
 
         return $applied;
+    }
+
+    /**
+     * Fail-soft předvyplnění nesmí spolknout odvolanou transakci volajícího.
+     *
+     * Deadlock (1213) nebo 1020 MariaDB vrátí CELOU cizí transakci, ve které se
+     * předvyplnění volá (materializace absencí, převod mezd…), a
+     * `inTransaction()` přitom dál hlásí true. Spolknutá chyba by nechala
+     * další zápisy volajícího běžet v autocommitu. Opakování patří vlastníkovi
+     * transakce, proto se mu chyba vrací; bez cizí transakce zůstává
+     * předvyplnění fail-soft jako dosud.
+     */
+    public function rethrowAbortedOuterTransaction(\Throwable $failure): void
+    {
+        if (TransactionFailure::aborted($failure) && $this->db->pdo()->inTransaction()) {
+            throw $failure;
+        }
     }
 
     /**
@@ -209,7 +252,8 @@ final class PayrollComponentJmhzMappingDefaults
      * Nejdřív se do něj převezmou zařazení ze staršího balíku
      * ({@see PayrollComponentJmhzMappingRepository::adoptLegacy()}), aby firma
      * po přechodu na nový balík nepřišla o rozhodnutí účetní. V ustáleném stavu
-     * jsou to vždy čtyři příkazy: dohledání balíku, převzetí (dva) a zápis.
+     * jsou to vždy tři příkazy: dohledání balíku, kontrola převzetí (bez zámků)
+     * a zápis.
      *
      * @return int počet nově založených zařazení
      */
@@ -261,7 +305,12 @@ final class PayrollComponentJmhzMappingDefaults
         $params = [$packageId];
         $byCode = [];
         foreach ($table['codes'] as $code => $target) {
-            $byCode[] = 'WHEN ? THEN ?';
+            if (\MyInvoice\Service\Payroll\PayrollHourlyWageComponents::isReserved($code)) {
+                $byCode[] = 'WHEN definition.code = ? AND definition.component_kind = ? THEN ?';
+                array_push($params, $code, PayrollComponentDefaults::template($code)['component_kind'], $target);
+                continue;
+            }
+            $byCode[] = 'WHEN definition.code = ? THEN ?';
             array_push($params, $code, $target);
         }
         $byKind = [];
@@ -284,7 +333,7 @@ final class PayrollComponentJmhzMappingDefaults
                   JOIN payroll_jmhz_dictionary_attributes attribute
                     ON attribute.package_id = ?
                    AND attribute.attribute_id = COALESCE(
-                         CASE definition.code ' . implode(' ', $byCode) . ' END,
+                         CASE ' . implode(' ', $byCode) . ' END,
                          CASE ' . implode(' ', $byKind) . ' END
                        )
                  WHERE definition.supplier_id = ?
@@ -310,7 +359,7 @@ final class PayrollComponentJmhzMappingDefaults
         string $taxTreatment,
     ): ?string {
         $byCode = self::DEFAULTS[$code] ?? null;
-        if ($byCode !== null) {
+        if ($byCode !== null && self::codeTargetApplies($code, $componentKind)) {
             return $byCode;
         }
         if ($componentKind === 'bonus') {
@@ -324,18 +373,103 @@ final class PayrollComponentJmhzMappingDefaults
     }
 
     /**
+     * Kód, který si nově vyhradil hodinový výpočet, mohla firma dřív použít pro
+     * vlastní složku jiného druhu. Té zůstává výchozí zařazení podle druhu.
+     */
+    private static function codeTargetApplies(string $code, string $componentKind): bool
+    {
+        if (!\MyInvoice\Service\Payroll\PayrollHourlyWageComponents::isReserved($code)) {
+            return true;
+        }
+
+        return PayrollComponentDefaults::template($code)['component_kind'] === $componentKind;
+    }
+
+    /**
      * Prémie a odměny se v hlášení dělí na PRAVIDELNÉ (10330) a NEPRAVIDELNÉ
-     * (10331). Druh `bonus` to nerozliší, četnost složky ano: jednorázová
-     * složka je nepravidelná (tak je zařazená i výchozí ODMENA), opakující se
-     * složka z podmínek vztahu je pravidelná.
+     * (10331). Datový slovník 1.4.1.6 a Pokyny MH 1.4.14 kap. 3.5.1: do 10330
+     * „prémie a odměny pravidelně měsíčně zúčtované se mzdou … zahrnou se
+     * i pohyblivé složky mzdy", do 10331 „prémie a odměny nepravidelně
+     * zúčtované". Druh `bonus` to nerozliší, četnost složky jen zčásti:
+     *
+     *  - `regular` je opakující se složka z podmínek vztahu, tedy pravidelně
+     *    měsíčně zúčtovaná → 10330;
+     *  - `one_off` znamená jen to, že se částka zadává za měsíc (tak vznikají
+     *    i všechny složky z importu docházky a z převodu mezd, které jinou
+     *    četnost mít nesmějí). O pravidelnosti nic neříká: měsíční prémie
+     *    pevnou částkou je `one_off` stejně jako mimořádná odměna. Výchozí
+     *    10331 tu bylo hádání, které tiše přesunulo pravidelné prémie do
+     *    nepravidelných (převod PAMICA, vada A10). U NOVĚ zakládané složky proto
+     *    rozhodne účetní; obrazovka zařazení ho hlásí jako chybějící a převod ho
+     *    vypíše. Zařazení, která dřívější pravidlo už vytvořilo, zůstávají a jen
+     *    se neblokujícím upozorněním předloží k ověření
+     *    ({@see self::unverifiedBonusDefaults()}).
+     *    Výchozí ODMENA má zařazení podle kódu (nepravidelná odměna číselníku).
      */
     private static function bonusTarget(string $frequencyKind): ?string
     {
         return match ($frequencyKind) {
-            'one_off' => '10331',
             'regular' => '10330',
             default => null,
         };
+    }
+
+    /**
+     * Složky, jejichž zařazení do 10331 vytvořilo DŘÍVĚJŠÍ výchozí pravidlo
+     * (odměna `one_off` → nepravidelné) a účetní ho zatím nepotvrdila.
+     *
+     * Pravidlo se změnilo jen pro nově zakládané složky ({@see self::bonusTarget()}).
+     * Existující zařazení zůstávají, jinak by se firmám s podanými měsíci bez
+     * zásahu zastavila příprava hlášení. Účetní je jen upozorněna, ať pravidelnost
+     * ověří; upozornění nic neblokuje a zmizí, jakmile zařazení uloží sama
+     * (i se stejným cílem, viz {@see PayrollComponentJmhzMappingRepository::put()}).
+     * Jediné místo té podmínky pro obrazovku zařazení i kontrolu před během.
+     *
+     * Rozhodnutí účetní (autor nebo úprava) se nehlásí, výchozí ODMENA podle
+     * kódu také ne: o ní pravidlo rozhoduje dál.
+     *
+     * @param list<int>|null $componentIds jen tyto složky; `null` = celá firma
+     * @return array<int,true> id složky => true
+     */
+    public function unverifiedBonusDefaults(int $supplierId, ?array $componentIds = null): array
+    {
+        if ($componentIds === []) {
+            return [];
+        }
+        $sql = "SELECT definition.id, definition.code, definition.component_kind,
+                       definition.frequency_kind, definition.tax_treatment
+                  FROM payroll_component_jmhz_mappings mapping
+                  JOIN payroll_component_definitions definition
+                    ON definition.supplier_id = mapping.supplier_id
+                   AND definition.id = mapping.component_definition_id
+                 WHERE mapping.supplier_id = ?
+                   AND mapping.is_active = 1
+                   AND mapping.target_attribute_id = '10331'
+                   AND mapping.created_by IS NULL
+                   AND mapping.updated_by IS NULL
+                   AND definition.component_kind = 'bonus'
+                   AND definition.jmhz_treatment = 'included'";
+        $params = [$supplierId];
+        if ($componentIds !== null) {
+            $sql .= ' AND definition.id IN (' . implode(',', array_fill(0, count($componentIds), '?')) . ')';
+            array_push($params, ...$componentIds);
+        }
+        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt->execute($params);
+        $result = [];
+        foreach (PayrollTimeValue::rows($stmt->fetchAll(PDO::FETCH_ASSOC), 'payroll_component_definitions') as $row) {
+            $target = self::targetFor(
+                PayrollTimeValue::string($row['code'] ?? null, 'code'),
+                PayrollTimeValue::string($row['component_kind'] ?? null, 'component_kind'),
+                PayrollTimeValue::string($row['frequency_kind'] ?? null, 'frequency_kind'),
+                PayrollTimeValue::string($row['tax_treatment'] ?? null, 'tax_treatment'),
+            );
+            if ($target === null) {
+                $result[PayrollTimeValue::int($row['id'] ?? null, 'component_id')] = true;
+            }
+        }
+
+        return $result;
     }
 
     /**

@@ -23,16 +23,23 @@ final class PaymentMatchAuditBatchTest extends TestCase
         $this->pdo->createFunction('CONCAT', static fn (...$parts): string => implode('', $parts));
         foreach ([
             'bank_statements (id INTEGER PRIMARY KEY, currency TEXT)',
-            'bank_transactions (id INTEGER PRIMARY KEY, statement_id INTEGER, posted_at TEXT, amount NUMERIC, currency TEXT, counterparty_name TEXT, matched_invoice_id INTEGER, match_status TEXT)',
-            'invoices (id INTEGER PRIMARY KEY, supplier_id INTEGER, varsymbol TEXT, exchange_rate NUMERIC, amount_to_pay NUMERIC, status TEXT, currency_id INTEGER, client_id INTEGER)',
+            'bank_transactions (id INTEGER PRIMARY KEY, statement_id INTEGER, posted_at TEXT, amount NUMERIC, currency TEXT, counterparty_name TEXT, matched_invoice_id INTEGER, match_status TEXT, card_last4 TEXT)',
+            'invoices (id INTEGER PRIMARY KEY, supplier_id INTEGER, varsymbol TEXT, exchange_rate NUMERIC, amount_to_pay NUMERIC, status TEXT, currency_id INTEGER, client_id INTEGER, import_amount_to_pay_czk NUMERIC)',
             'purchase_invoices (id INTEGER PRIMARY KEY, supplier_id INTEGER, varsymbol TEXT, vendor_invoice_number TEXT, exchange_rate NUMERIC, amount_to_pay NUMERIC, status TEXT, currency_id INTEGER, vendor_id INTEGER)',
             'currencies (id INTEGER PRIMARY KEY, code TEXT)',
             'clients (id INTEGER PRIMARY KEY, company_name TEXT)',
             'invoice_payments (invoice_id INTEGER, bank_transaction_id INTEGER, amount NUMERIC)',
             'payment_matches (purchase_invoice_id INTEGER, bank_transaction_id INTEGER, amount NUMERIC, supplier_id INTEGER)',
             'journal_entries (id INTEGER PRIMARY KEY, supplier_id INTEGER, source_type TEXT, source_id INTEGER, posted_at TEXT, reversed_by INTEGER)',
-            'journal_entry_lines (entry_id INTEGER, supplier_id INTEGER, account_id INTEGER, amount NUMERIC)',
+            'journal_entry_lines (entry_id INTEGER, supplier_id INTEGER, account_id INTEGER, amount NUMERIC, signed_amount NUMERIC GENERATED ALWAYS AS (amount) VIRTUAL)',
             'chart_of_accounts (id INTEGER PRIMARY KEY, account_code TEXT, parent_id INTEGER)',
+            // Mapy převodu z jiných programů (převzatý bankovní zápis, TakenOverRecord).
+            'abra_flexi_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
+            'helios_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
+            'money_s3_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
+            'pohoda_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
+            'premier_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
+            'stereo_nx_import_map (supplier_id INTEGER, kind TEXT, target_id INTEGER)',
         ] as $schema) {
             $this->pdo->exec('CREATE TABLE ' . $schema);
         }
@@ -117,8 +124,8 @@ final class PaymentMatchAuditBatchTest extends TestCase
 
     private function addIssued(int $id, int $supplierId): void
     {
-        $this->pdo->prepare("INSERT INTO invoices VALUES (?, ?, ?, 1, 100, 'paid', 1, 1)")->execute([$id, $supplierId, 'TEST-I' . $id]);
-        $this->pdo->prepare("INSERT INTO bank_transactions VALUES (?, 1, '2099-01-01', 100, 'CZK', '', ?, 'manual')")->execute([$id, $id]);
+        $this->pdo->prepare("INSERT INTO invoices VALUES (?, ?, ?, 1, 100, 'paid', 1, 1, NULL)")->execute([$id, $supplierId, 'TEST-I' . $id]);
+        $this->pdo->prepare("INSERT INTO bank_transactions VALUES (?, 1, '2099-01-01', 100, 'CZK', '', ?, 'manual', NULL)")->execute([$id, $id]);
     }
 }
 
@@ -128,7 +135,7 @@ final class PaymentAuditCountingPdo extends \Pdo\Sqlite
 
     public function prepare(string $query, array $options = []): PDOStatement|false
     {
-        if (str_contains($query, 'SUM(l.amount) AS total')) {
+        if (str_contains($query, 'SUM(l.signed_amount) AS total')) {
             $this->fxQueries[] = $query;
         }
         return parent::prepare($query, $options);

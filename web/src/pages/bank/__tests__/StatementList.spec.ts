@@ -51,7 +51,7 @@ vi.mock('@/api/bank', () => ({
   bankApi: {
     list: m.list,
     upload: m.upload,
-    importPdf: vi.fn(),
+    importPdf: m.upload,
     scan: vi.fn(),
     delete: vi.fn(),
     downloadUrl: (id: number) => `/download/${id}`,
@@ -105,6 +105,7 @@ import StatementList from '@/pages/bank/StatementList.vue'
 
 
 const stubs = {
+  Teleport: true,
   FilterBar: true,
   SavedFiltersMenu: true,
   EmptyState: true,
@@ -170,6 +171,7 @@ async function selectFiles(wrapper: ReturnType<typeof mount>, files: File[]) {
 describe('StatementList.vue — varování z importu bankovního výpisu (#19)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    m.upload.mockReset()
     m.list.mockResolvedValue(emptyPage())
   })
 
@@ -285,6 +287,29 @@ describe('StatementList.vue — varování z importu bankovního výpisu (#19)',
     expect(m.push).toHaveBeenCalledWith('/bank/42')
   })
 
+  it('výpis v PDF s pohyby z převzatého období → toast.warning s obdobím převzetí', async () => {
+    const result: ImportResult = {
+      statement_id: 44,
+      transactions: 1,
+      matched: 0,
+      duplicate: false,
+      parsed_transactions: 3,
+      skipped_duplicates: 0,
+      warnings: [{ code: 'transactions_skipped_as_migrated', parsed: 3, inserted: 1, skipped: 2, since: '2099-03-01', until: '2099-03-10' }],
+    }
+    m.upload.mockResolvedValue(result)
+
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+
+    await selectFiles(wrapper, [gpcFile('vypis.pdf')])
+
+    expect(m.toastWarning).toHaveBeenCalledWith(
+      'bank.warning.transactions_skipped_as_migrated:' + JSON.stringify({ skipped: 2, since: '01. 03. 2099', until: '10. 03. 2099' }),
+    )
+    expect(m.push).toHaveBeenCalledWith('/bank/44')
+  })
+
   it('znovunahraný TÝŽ výpis (duplicate=true) → žádné toast.warning navíc, jen klidný souhrn', async () => {
     const result: ImportResult = {
       statement_id: 42,
@@ -361,9 +386,9 @@ describe('StatementList.vue — varování z importu bankovního výpisu (#19)',
     await wrapper.get('[data-testid="confirm-reconciliation"]').trigger('click')
     await selection
 
-    expect(m.upload).toHaveBeenNthCalledWith(1, file, undefined, [])
-    expect(m.upload).toHaveBeenNthCalledWith(2, file, undefined, [candidate.confirmation_key])
-    expect(m.upload).toHaveBeenNthCalledWith(3, file, undefined, [candidate.confirmation_key, nextCandidate.confirmation_key])
+    expect(m.upload).toHaveBeenNthCalledWith(1, file, undefined, [], undefined)
+    expect(m.upload).toHaveBeenNthCalledWith(2, file, undefined, [candidate.confirmation_key], undefined)
+    expect(m.upload).toHaveBeenNthCalledWith(3, file, undefined, [candidate.confirmation_key, nextCandidate.confirmation_key], undefined)
     await flushPromises()
     expect(m.push).toHaveBeenCalledWith('/bank/42')
   })
@@ -396,8 +421,50 @@ describe('StatementList.vue — varování z importu bankovního výpisu (#19)',
     await wrapper.get('[data-testid="confirm-reconciliation"]').trigger('click')
     await selection
 
-    expect(m.upload).toHaveBeenNthCalledWith(2, file, 7, [])
-    expect(m.upload).toHaveBeenNthCalledWith(3, file, 7, [candidate.confirmation_key])
+    expect(m.upload).toHaveBeenNthCalledWith(2, file, 7, [], undefined)
+    expect(m.upload).toHaveBeenNthCalledWith(3, file, 7, [candidate.confirmation_key], undefined)
+  })
+
+  it('výpis s nezpracovanými pohyby: štítek u výpisu a souhrnné upozornění nad seznamem', async () => {
+    m.list.mockResolvedValue({ ...emptyPage(), total: 1, processing_failed_statements: 3, items: [{
+      id: 45, source: 'gpc', file_name: 'synthetic-failed.gpc',
+      account_number: '1000000005', bank_code: '0100', currency: 'CZK',
+      statement_date: '2026-09-30', curr_balance: 10, prev_balance: 5,
+      transaction_count: 2, matched_count: 0, unposted_count: 0, has_file: true, has_pdf: false,
+      unprocessed_count: 2, processing_failed: true,
+    }] })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="statements-processing-failed"]').text())
+      .toBe('bank.processing_failed_summary:' + JSON.stringify({ count: 3 }))
+    const badge = wrapper.get('[data-testid="statement-processing-failed-badge"]')
+    expect(badge.text()).toBe('bank.processing_failed_badge')
+    expect(badge.attributes('title')).toBe('bank.processing_failed_badge_hint:' + JSON.stringify({ count: 2 }))
+    wrapper.unmount()
+  })
+
+  it('bez nezpracovaných výpisů se upozornění nevykreslí', async () => {
+    m.list.mockResolvedValue({ ...emptyPage(), processing_failed_statements: 0 })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="statements-processing-failed"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('nahraný výpis s neúspěšným zpracováním pohybů → toast.warning a přesměrování na detail', async () => {
+    m.upload.mockResolvedValue({
+      ...importedResult(),
+      transactions: 2,
+      skipped_duplicates: 0,
+      processing_failed: true,
+      warnings: [{ code: 'processing_failed', error: 'Synthetic failure' }],
+    })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    await selectFiles(wrapper, [gpcFile()])
+    expect(m.toastWarning).toHaveBeenCalledWith('bank.warning.processing_failed')
+    expect(m.push).toHaveBeenCalledWith('/bank/42')
+    wrapper.unmount()
   })
 
   it('zrušení review neodesílá potvrzení ani další upload', async () => {
@@ -418,6 +485,7 @@ describe('StatementList.vue — varování z importu bankovního výpisu (#19)',
 describe('StatementList counterparty lookup', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    m.upload.mockReset()
     m.query = {}
     m.list.mockResolvedValue(emptyPage())
     m.clientsList.mockReset().mockResolvedValue({ data: [], meta: { pages: 10, total: 500 } })
@@ -479,6 +547,126 @@ describe('StatementList counterparty lookup', () => {
     await flushPromises()
     expect(select.props('options')).toEqual([{ value: 22, label: 'Synthetic current' }])
     expect(select.props('selectedOption')).toEqual({ value: 22, label: 'Synthetic current' })
+    wrapper.unmount()
+  })
+  function ignoreConflict(fingerprint = 'preview') {
+    return { response: { data: { error: {
+      code: 'ignored_notices_confirmation', fingerprint,
+      candidates: [2, 5].map(index => ({ index, notice_id: index + 10, posted_at: '2026-09-16', notice_date: '2026-09-15',
+        amount: -101, currency: 'CZK', counterparty: 'Synthetic party', reason: 'variable_symbol', variable_symbol: '123', ignore_note: 'Synthetic note' })),
+    } } } }
+  }
+
+  it('přenese hromadný výběr a zachová předchozí potvrzení deduplikace', async () => {
+    const candidate = reconciliationCandidate()
+    m.upload.mockRejectedValueOnce(reconciliationConflict(candidate)).mockRejectedValueOnce(ignoreConflict())
+      .mockResolvedValueOnce({ ...importedResult(), ignored_transferred: 2 })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    const file = gpcFile()
+    await selectFiles(wrapper, [file])
+    await wrapper.get('[data-testid="confirm-reconciliation"]').trigger('click')
+    await flushPromises()
+    const checks = () => wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')
+    expect(checks()).toHaveLength(3)
+    expect(checks().every(c => !c.element.checked)).toBe(true)
+    await checks()[1]!.setValue(true)
+    await flushPromises()
+    expect(wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')[0]!.element.indeterminate).toBe(true)
+    await checks()[0]!.setValue(true)
+    expect(checks().every(c => c.element.checked)).toBe(true)
+    await checks()[0]!.setValue(false)
+    expect(checks().every(c => !c.element.checked)).toBe(true)
+    await checks()[0]!.setValue(true)
+    await wrapper.findAll('button').find(b => b.text().startsWith('bank.ignore_transfer.confirm'))!.trigger('click')
+    await flushPromises()
+    expect(m.upload).toHaveBeenLastCalledWith(file, undefined, [candidate.confirmation_key], { fingerprint: 'preview', selected: [2, 5] })
+    expect(m.toastSuccess).toHaveBeenCalledWith('bank.ignore_transfer.done:{"count":2}')
+    wrapper.unmount()
+  })
+
+  it('PDF předá vybrané ignorování jako třetí argument', async () => {
+    m.upload.mockRejectedValueOnce(ignoreConflict()).mockResolvedValueOnce({ ...importedResult(), ignored_transferred: 2 })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    const file = gpcFile('synthetic.pdf')
+    await selectFiles(wrapper, [file])
+    await wrapper.findAll('input[type="checkbox"]')[0]!.setValue(true)
+    await wrapper.findAll('button').find(b => b.text().startsWith('bank.ignore_transfer.confirm'))!.trigger('click')
+    await flushPromises()
+    expect(m.upload).toHaveBeenLastCalledWith(file, undefined, { fingerprint: 'preview', selected: [2, 5] })
+    wrapper.unmount()
+  })
+
+  it.each(['cancel', 'skip', 'unmount'])('přenos ignorování: %s', async mode => {
+    m.upload.mockRejectedValueOnce(ignoreConflict()).mockResolvedValueOnce(importedResult())
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    const file = gpcFile()
+    await selectFiles(wrapper, [file])
+    if (mode === 'unmount') wrapper.unmount()
+    else await wrapper.findAll('button').find(b => b.text() === (mode === 'cancel' ? 'common.cancel' : 'bank.ignore_transfer.skip'))!.trigger('click')
+    await flushPromises()
+    if (mode === 'skip') expect(m.upload).toHaveBeenLastCalledWith(file, undefined, [], { skip: true })
+    else expect(m.upload).toHaveBeenCalledTimes(1)
+    if (mode !== 'unmount') wrapper.unmount()
+    m.upload.mockReset()
+  })
+
+  it('změněný náhled vyžaduje nový výběr', async () => {
+    m.upload.mockRejectedValueOnce(ignoreConflict()).mockRejectedValueOnce(ignoreConflict('changed'))
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    await selectFiles(wrapper, [gpcFile()])
+    await wrapper.findAll('input[type="checkbox"]')[0]!.setValue(true)
+    await wrapper.findAll('button').find(b => b.text().startsWith('bank.ignore_transfer.confirm'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll<HTMLInputElement>('input[type="checkbox"]').every(c => !c.element.checked)).toBe(true)
+    wrapper.unmount()
+  })
+
+})
+
+describe('StatementList.vue — avíza převzatá výpisem a jejich mazání', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  function noticeStatement(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 50, source: 'email_notice', file_name: 'avizo-2026-03',
+      account_number: '1000000005', bank_code: '0100', currency: 'CZK',
+      statement_date: '2026-03-01', curr_balance: null, prev_balance: null,
+      transaction_count: 3, matched_count: 0, superseded_count: 3, ignored_count: 0,
+      unposted_count: 0, has_file: false, has_pdf: false,
+      ...overrides,
+    }
+  }
+
+  it('převzatá avíza počítá badge jako vyřešená', async () => {
+    m.list.mockResolvedValue({ ...emptyPage(), total: 1, items: [noticeStatement({ matched_count: 1, superseded_count: 2 })] })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    const badge = wrapper.findAll('span').find(s => s.text() === '3 / 3')
+    expect(badge).toBeTruthy()
+    expect(badge!.classes()).toContain('bg-success-50')
+    wrapper.unmount()
+  })
+
+  it('avízový výpis smaže i ne-admin s bankou k zápisu; se spárovanou položkou je tlačítko neaktivní', async () => {
+    m.list.mockResolvedValue({ ...emptyPage(), total: 3, items: [
+      noticeStatement({ id: 51 }),
+      noticeStatement({ id: 52, matched_count: 1, superseded_count: 2 }),
+      { ...noticeStatement({ id: 53, source: 'gpc', file_name: 'vypis.gpc', superseded_count: 0 }) },
+    ] })
+    const wrapper = mount(StatementList, { global: { stubs } })
+    await flushPromises()
+    const buttons = wrapper.findAll('[data-testid="statement-delete"]')
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0]!.attributes('disabled')).toBeUndefined()
+    expect(buttons[1]!.attributes('disabled')).toBeDefined()
+    expect(buttons[1]!.attributes('title')).toBe('bank.statement_delete_has_matches')
+    expect(wrapper.findAll('[data-testid="statement-delete-mobile"]')).toHaveLength(2)
     wrapper.unmount()
   })
 })

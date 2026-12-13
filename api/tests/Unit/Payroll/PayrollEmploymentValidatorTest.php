@@ -7,12 +7,90 @@ namespace MyInvoice\Tests\Unit\Payroll;
 use MyInvoice\Service\Payroll\CzIscoCodebook;
 use MyInvoice\Service\Payroll\PayrollEmploymentValidator;
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzEvidenceCatalog;
+use MyInvoice\Service\Payroll\PayrollEmploymentTermsBody;
+use MyInvoice\Service\Payroll\PayrollFieldValidationException;
+use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportWriter;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecPackageCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzExternalCodebookCatalog;
 use PHPUnit\Framework\TestCase;
 
 final class PayrollEmploymentValidatorTest extends TestCase
 {
+    public function testHourlyTermsRequireRateBasisAndSupportedRelationship(): void
+    {
+        $input = $this->terms();
+        $input['remuneration_type'] = 'hourly';
+        $input['hourly_rate_minor'] = 18750;
+        $input['remuneration_basis_kind'] = 'wage_statement';
+        $input['remuneration_basis'] = '  Mzdový výměr 1  ';
+        $result = $this->validator()->terms($input, relationType: 'employment');
+        self::assertSame('hourly', $result['remuneration_type']);
+        self::assertSame(18750, $result['hourly_rate_minor']);
+        self::assertSame('Mzdový výměr 1', $result['remuneration_basis']);
+        self::assertNull($result['monthly_gross_minor']);
+
+        $input['activity_code'] = null;
+        $input['jmhz_relationship_detail_code'] = null;
+        foreach (['dpp', 'dpc', 'small_scale_employment'] as $type) {
+            self::assertSame('hourly', $this->validator()->terms($input, relationType: $type)['remuneration_type']);
+        }
+    }
+
+    public function testHourlyValidationRejectsInvalidCombinations(): void
+    {
+        $valid = $this->terms() + ['remuneration_type' => 'hourly', 'hourly_rate_minor' => 20000, 'remuneration_basis_kind' => 'agreement', 'remuneration_basis' => 'Dohoda'];
+        foreach ([
+            ['hourly_rate_minor' => 0], ['hourly_rate_minor' => 1.5],
+            ['hourly_rate_minor' => '20000'], ['hourly_rate_minor' => PHP_INT_MAX], ['remuneration_basis' => ' '],
+            ['remuneration_basis' => 123],
+            ['remuneration_basis' => str_repeat('x', 256)], ['monthly_gross_minor' => 1],
+            ['remuneration_type' => 'monthly'], ['remuneration_type' => 'other'], ['remuneration_type' => null],
+            ['remuneration_basis_kind' => null], ['remuneration_basis_kind' => 'unknown'],
+        ] as $changes) {
+            try {
+                $this->validator()->terms(array_replace($valid, $changes), relationType: 'employment');
+                self::fail('Neplatná kombinace byla přijata: ' . json_encode($changes));
+            } catch (\InvalidArgumentException) {
+                self::assertTrue(true);
+            }
+        }
+        $valid['activity_code'] = null;
+        $valid['jmhz_relationship_detail_code'] = null;
+        $this->expectException(\InvalidArgumentException::class);
+        $this->validator()->terms($valid, relationType: 'statutory_body');
+    }
+
+    public function testLegacyTermsRemainUnspecified(): void
+    {
+        $terms = $this->validator()->terms($this->terms());
+        self::assertNull($terms['remuneration_type']);
+        self::assertNull($terms['hourly_rate_minor']);
+        self::assertNull($terms['remuneration_basis_kind']);
+        self::assertNull($terms['remuneration_basis']);
+        $explicit = $this->terms();
+        $explicit['remuneration_type'] = null;
+        self::assertNull($this->validator()->terms($explicit)['remuneration_type']);
+    }
+
+    public function testInternalCorrectionBodiesPreserveHourlyTerms(): void
+    {
+        $current = [
+            'remuneration_type' => 'hourly',
+            'hourly_rate_minor' => 18750,
+            'remuneration_basis_kind' => 'agreement',
+            'remuneration_basis' => 'Syntetická dohoda',
+        ];
+        foreach ([
+            PayrollEmploymentTermsBody::fromCurrent($current, 'Oprava'),
+            RegistrationImportWriter::termsBody($current),
+        ] as $body) {
+            self::assertSame('hourly', $body['remuneration_type']);
+            self::assertSame(18750, $body['hourly_rate_minor']);
+            self::assertSame('agreement', $body['remuneration_basis_kind']);
+            self::assertSame('Syntetická dohoda', $body['remuneration_basis']);
+        }
+    }
+
     public function testAcceptsSmallScaleEmploymentAndHistoricalInputs(): void
     {
         $result = $this->validator()->create([
@@ -26,6 +104,27 @@ final class PayrollEmploymentValidatorTest extends TestCase
         self::assertSame('20.00', $result['terms']['weekly_hours']);
         self::assertSame('CZ', $result['terms']['foreign_legislation_country_code']);
         self::assertTrue($result['terms']['is_primary']);
+    }
+
+    /**
+     * Příznak člena družstva nebo SVJ (§ 5 písm. a) body 4 a 5 zákona
+     * č. 48/1997 Sb.) se uloží u pracovního vztahu i u člena orgánu; dohody
+     * mají vlastní hranici příjmu a příznak u nich nedává smysl.
+     */
+    public function testAssociationMemberFlagIsStoredButNotForAgreements(): void
+    {
+        $terms = $this->terms();
+        self::assertFalse($this->validator()->terms($terms)['health_association_member']);
+        $terms['activity_code'] = null;
+        $terms['jmhz_relationship_detail_code'] = null;
+        $terms['health_association_member'] = true;
+        self::assertTrue(
+            $this->validator()->terms($terms, relationType: 'statutory_body')['health_association_member'],
+        );
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('DPP a DPČ');
+        $this->validator()->terms($terms, relationType: 'dpc');
     }
 
     public function testLeaveAllowanceOverrideIsOptionalAndMustRespectStatutoryMinimum(): void
@@ -138,6 +237,21 @@ final class PayrollEmploymentValidatorTest extends TestCase
         $this->validator()->terms($terms);
     }
 
+    public function testInitialTermsDeriveWorkloadFromAgreedHoursOnlyWithoutAnExplicitOverride(): void
+    {
+        $terms = $this->terms();
+        unset($terms['workload_basis_points']);
+        $terms['weekly_hours'] = '12.50';
+        $terms['activity_code'] = null;
+        $terms['jmhz_relationship_detail_code'] = null;
+        $payload = ['code' => 'DPC-1', 'relation_type' => 'dpc'];
+        $validator = $this->validator();
+        $result = $validator->create($payload + ['terms' => $terms]);
+        self::assertSame(3125, $result['terms']['workload_basis_points']);
+        $terms['workload_basis_points'] = 2500;
+        self::assertSame(2500, $validator->create($payload + ['terms' => $terms])['terms']['workload_basis_points']);
+    }
+
     public function testInitialCreateCannotBypassActualStartTransition(): void
     {
         $terms = $this->terms();
@@ -174,6 +288,196 @@ final class PayrollEmploymentValidatorTest extends TestCase
             JmhzExternalCodebookCatalog::AUGUST_2026_MANIFEST_SHA256,
             $result['jmhz_external_codebook_manifest_sha256'],
         );
+    }
+
+    /**
+     * Zdroj pravdy je kód obce. Volný text „Praha" (import, generátor ukázek)
+     * uložení nezastaví; vrátí varování s úředním názvem a provenience CISOB
+     * se nezapíše, takže příprava JMHZ nesoulad dál hlídá.
+     */
+    public function testWorkplaceNameMismatchIsAWarningWithoutProvenance(): void
+    {
+        $terms = $this->terms();
+        $terms['effective_from'] = '2026-09-01';
+        $terms['work_place'] = 'Praha';
+        $terms['jmhz_workplace_municipality_code'] = '554782';
+        $terms['jmhz_workplace_country_code'] = 'CZ';
+
+        $warnings = null;
+        $result = $this->validator()->terms($terms, warnings: $warnings);
+
+        self::assertSame('Praha', $result['work_place']);
+        self::assertSame('554782', $result['jmhz_workplace_municipality_code']);
+        self::assertNull($result['jmhz_external_codebook_manifest_sha256']);
+        self::assertNull($result['jmhz_external_codebook_overlay_key']);
+        self::assertCount(1, $warnings);
+        self::assertSame('work_place', $warnings[0]['field']);
+        self::assertSame('workplace_name_mismatch', $warnings[0]['code']);
+        self::assertStringContainsString('Místo výkonu práce „Praha"', $warnings[0]['message']);
+        self::assertStringContainsString('„Hlavní město Praha"', $warnings[0]['message']);
+    }
+
+    public function testEmptyWorkplaceIsFilledWithOfficialMunicipalityName(): void
+    {
+        $terms = $this->terms();
+        $terms['effective_from'] = '2026-09-01';
+        $terms['work_place'] = null;
+        $terms['jmhz_workplace_municipality_code'] = '554782';
+        $terms['jmhz_workplace_country_code'] = 'CZ';
+
+        $warnings = null;
+        $result = $this->validator()->terms($terms, warnings: $warnings);
+
+        self::assertSame('Hlavní město Praha', $result['work_place']);
+        self::assertSame(JmhzExternalCodebookCatalog::DEFAULT_MANIFEST_SHA256, $result['jmhz_external_codebook_manifest_sha256']);
+        self::assertSame([], $warnings);
+    }
+
+    /**
+     * Nový nebo změněný kód obce se ověřuje tvrdě a chyba nese pole; stejný
+     * kód, který už je uložený, uložení jiného pole nezablokuje.
+     */
+    public function testUnknownMunicipalityCodeIsHardOnlyWhenChanged(): void
+    {
+        $terms = $this->terms();
+        $terms['effective_from'] = '2026-09-01';
+        $terms['work_place'] = 'Neznámá obec';
+        $terms['jmhz_workplace_municipality_code'] = '999999';
+        $terms['jmhz_workplace_country_code'] = 'CZ';
+
+        try {
+            $this->validator()->terms($terms);
+            self::fail('Neznámý nový kód obce musí neprojít.');
+        } catch (PayrollFieldValidationException $e) {
+            self::assertSame('jmhz_workplace_municipality_code', $e->field);
+        }
+
+        $stored = $terms;
+        $terms['weekly_hours'] = '30';
+        $warnings = null;
+        $result = $this->validator()->terms($terms, stored: $stored, warnings: $warnings);
+        self::assertSame('999999', $result['jmhz_workplace_municipality_code']);
+        self::assertNull($result['jmhz_external_codebook_manifest_sha256']);
+        self::assertSame(['jmhz_workplace_municipality_code'], array_column($warnings, 'field'));
+    }
+
+    public function testUnchangedCodebookFieldsWarnButChangedOnesFailWithField(): void
+    {
+        $terms = $this->terms();
+        $terms['activity_code'] = 'ZZ';
+        $terms['jmhz_temporary_assignment_status'] = 'yes';
+        $terms['jmhz_assignment_user_kind'] = 'ico';
+        $terms['jmhz_assignment_user_ico'] = '12345678';
+        $terms['cz_isco_code'] = '12345';
+
+        try {
+            $this->validator()->terms(['activity_code' => 'ZZ'] + $this->terms());
+            self::fail('Neznámý nový druh činnosti musí neprojít.');
+        } catch (PayrollFieldValidationException $e) {
+            self::assertSame('activity_code', $e->field);
+        }
+
+        $warnings = null;
+        $result = $this->validator()->terms($terms, stored: $terms, warnings: $warnings);
+        self::assertSame('ZZ', $result['activity_code']);
+        self::assertSame('12345678', $result['jmhz_assignment_user_ico']);
+        self::assertSame('12345', $result['cz_isco_code']);
+        self::assertEqualsCanonicalizing(
+            ['activity_code', 'jmhz_assignment_user_ico', 'cz_isco_code'],
+            array_column($warnings, 'field'),
+        );
+
+        $changedIco = $terms;
+        $changedIco['jmhz_assignment_user_ico'] = '87654321';
+        try {
+            $this->validator()->terms($changedIco, stored: $terms);
+            self::fail('Změněné IČO uživatele musí projít kontrolním součtem.');
+        } catch (PayrollFieldValidationException $e) {
+            self::assertSame('jmhz_assignment_user_ico', $e->field);
+        }
+    }
+
+    public function testForeignRegimeWithoutCountryIsSoftOnlyWhenUnchanged(): void
+    {
+        $terms = $this->terms();
+        $terms['foreign_legislation_country_code'] = null;
+
+        $warnings = null;
+        $result = $this->validator()->terms($terms, stored: $terms, warnings: $warnings);
+        self::assertSame('foreign', $result['tax_regime']);
+        self::assertSame(['foreign_legislation_country_code'], array_column($warnings, 'field'));
+
+        $this->expectException(PayrollFieldValidationException::class);
+        $this->validator()->terms($terms, stored: ['tax_regime' => 'advance'] + $terms);
+    }
+
+    /** Podklad odměňování chybí u hodinového vztahu: chyba ukáže na konkrétní pole. */
+    public function testHourlyBasisErrorsNameTheField(): void
+    {
+        $valid = $this->terms() + ['remuneration_type' => 'hourly', 'hourly_rate_minor' => 20000, 'remuneration_basis_kind' => 'agreement', 'remuneration_basis' => 'Dohoda'];
+        foreach ([
+            'remuneration_basis' => ['remuneration_basis' => null],
+            'remuneration_basis_kind' => ['remuneration_basis_kind' => null],
+            'hourly_rate_minor' => ['hourly_rate_minor' => 0],
+            'monthly_gross_minor' => ['monthly_gross_minor' => 100],
+        ] as $field => $changes) {
+            try {
+                $this->validator()->terms(array_replace($valid, $changes), stored: $valid, relationType: 'employment');
+                self::fail("Hodinové odměňování bez {$field} bylo přijato.");
+            } catch (PayrollFieldValidationException $e) {
+                self::assertSame($field, $e->field);
+                self::assertSame(['details' => ['field' => $field]], PayrollFieldValidationException::responseExtra($e));
+            }
+        }
+    }
+
+    /**
+     * Plná adresa místa výkonu (JMHZ 2027, 10550 až 10554) ve tvaru XSD 1.5.0.3;
+     * bez kódu obce v ČR se uvést nesmí. Státní zástupce (10587) je ano/ne/neuvedeno.
+     */
+    public function testWorkplaceAddressAndStateProsecutorFollowTheDataSentence(): void
+    {
+        $terms = $this->terms();
+        $terms['work_place'] = 'Hlavní město Praha';
+        $terms['jmhz_workplace_municipality_code'] = '554782';
+        $terms['jmhz_workplace_country_code'] = 'CZ';
+        $terms['jmhz_workplace_street'] = ' Na Příkopě ';
+        $terms['jmhz_workplace_house_number'] = '858';
+        $terms['jmhz_workplace_orientation_number'] = '20';
+        $terms['jmhz_workplace_postal_code'] = '110 00';
+        $terms['jmhz_state_prosecutor'] = 1;
+
+        $result = $this->validator()->terms($terms);
+
+        self::assertSame('Na Příkopě', $result['jmhz_workplace_street']);
+        self::assertSame('858', $result['jmhz_workplace_house_number']);
+        self::assertSame('11000', $result['jmhz_workplace_postal_code']);
+        self::assertNull($result['jmhz_workplace_address_point_code']);
+        self::assertTrue($result['jmhz_state_prosecutor']);
+        self::assertNull($this->validator()->terms($this->terms())['jmhz_state_prosecutor']);
+
+        // Místo bez čísla popisného i evidenčního: 10552 = 9999 (ČSSZ, Otázky
+        // a odpovědi k NV2027, odpověď 23 z 23. 11. 2026).
+        $withoutNumber = $terms;
+        $withoutNumber['jmhz_workplace_house_number'] = '9999';
+        self::assertSame('9999', $this->validator()->terms($withoutNumber)['jmhz_workplace_house_number']);
+
+        foreach ([
+            ['jmhz_workplace_postal_code', '1100'],
+            ['jmhz_workplace_house_number', '0'],
+        ] as [$key, $value]) {
+            $invalid = $terms;
+            $invalid[$key] = $value;
+            try {
+                $this->validator()->terms($invalid);
+                self::fail("{$key} = {$value} neměl projít.");
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        $withoutMunicipality = $this->terms();
+        $withoutMunicipality['jmhz_workplace_postal_code'] = '11000';
+        $this->expectException(\InvalidArgumentException::class);
+        $this->validator()->terms($withoutMunicipality);
     }
 
     public function testFutureJmhzEvidenceCanBePlannedButPredatesOverlayCannot(): void
@@ -287,8 +591,12 @@ final class PayrollEmploymentValidatorTest extends TestCase
         }
     }
 
-    /** Kód, který platil ve starším vydání CZ-ISCO, je legitimní historická hodnota. */
-    public function testCzIscoAcceptsRetiredCodeFromOlderClassificationVersion(): void
+    /**
+     * Kód, který platil ve starším vydání CZ-ISCO, zůstane jako uložená
+     * historická hodnota. Nově zadat ho nejde: ČSSZ ho v přihlášce A1 ani
+     * v dohlášení nepřijme.
+     */
+    public function testCzIscoKeepsStoredRetiredCodeButRejectsNewlyEnteredOne(): void
     {
         $codebook = new CzIscoCodebook();
         self::assertSame(CzIscoCodebook::STATUS_RETIRED, $codebook->status('32114'));
@@ -296,7 +604,14 @@ final class PayrollEmploymentValidatorTest extends TestCase
         $terms = $this->terms();
         $terms['cz_isco_code'] = '32114';
 
-        self::assertSame('32114', $this->validator()->terms($terms)['cz_isco_code']);
+        self::assertSame('32114', $this->validator()->terms($terms, '32114')['cz_isco_code']);
+        try {
+            $this->validator()->terms($terms);
+            self::fail('Nově zadaný vyřazený kód měl být odmítnut.');
+        } catch (\InvalidArgumentException $e) {
+            self::assertStringContainsString('vyřazený', $e->getMessage());
+            self::assertStringContainsString('našeptávače', $e->getMessage());
+        }
     }
 
     /**
@@ -419,6 +734,69 @@ final class PayrollEmploymentValidatorTest extends TestCase
         $validated = $this->validator()->terms($input);
 
         self::assertNull($validated['social_employer_rate_category_evidence']);
+    }
+
+    /**
+     * Záchranář a HZS podniku (písm. b) se v JMHZ 10274 rozlišují kódem 6 a 7.
+     * U jiné kategorie kód nemá co dělat a zahodí se.
+     */
+    public function testRiskCategorizationCodeBelongsOnlyToRescueCategory(): void
+    {
+        $input = $this->terms();
+        unset($input['risky_work']);
+        $input['social_employer_rate_category'] = 'rescue_and_company_fire_service';
+        $input['jmhz_risk_categorization_code'] = '6';
+        self::assertSame('6', $this->validator()->terms($input)['jmhz_risk_categorization_code']);
+
+        $input['jmhz_risk_categorization_code'] = '';
+        self::assertNull($this->validator()->terms($input)['jmhz_risk_categorization_code']);
+
+        $input['social_employer_rate_category'] = 'risk_employment';
+        $input['jmhz_risk_categorization_code'] = '7';
+        self::assertNull($this->validator()->terms($input)['jmhz_risk_categorization_code']);
+
+        $input['social_employer_rate_category'] = 'rescue_and_company_fire_service';
+        $input['jmhz_risk_categorization_code'] = '1';
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Kategorizace rizika');
+        $this->validator()->terms($input);
+    }
+
+    /**
+     * Uživatel dočasného přidělení (JMHZ 10252 / 10492–10494) se ukládá jen
+     * u přidělení „ano"; IČO musí projít kontrolním součtem.
+     */
+    public function testTemporaryAssignmentUserIsValidatedAndClearedWithoutAssignment(): void
+    {
+        $input = $this->terms();
+        $input['jmhz_temporary_assignment_status'] = 'yes';
+        $input['jmhz_assignment_user_kind'] = 'ico';
+        $input['jmhz_assignment_user_ico'] = '0000 0027';
+        $validated = $this->validator()->terms($input);
+        self::assertSame('ico', $validated['jmhz_assignment_user_kind']);
+        self::assertSame('00000027', $validated['jmhz_assignment_user_ico']);
+        self::assertNull($validated['jmhz_assignment_user_name']);
+
+        $foreign = $this->terms();
+        $foreign['jmhz_temporary_assignment_status'] = 'yes';
+        $foreign['jmhz_assignment_user_kind'] = 'foreign';
+        $foreign['jmhz_assignment_user_country_code'] = 'de';
+        $foreign['jmhz_assignment_user_foreign_id'] = '12345678';
+        $foreign['jmhz_assignment_user_name'] = 'Synthetische Nutzer GmbH';
+        $validated = $this->validator()->terms($foreign);
+        self::assertSame('DE', $validated['jmhz_assignment_user_country_code']);
+        self::assertNull($validated['jmhz_assignment_user_ico']);
+
+        $input['jmhz_temporary_assignment_status'] = 'no';
+        $cleared = $this->validator()->terms($input);
+        self::assertNull($cleared['jmhz_assignment_user_kind']);
+        self::assertNull($cleared['jmhz_assignment_user_ico']);
+
+        $input['jmhz_temporary_assignment_status'] = 'yes';
+        $input['jmhz_assignment_user_ico'] = '00000028';
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('kontrolní součet');
+        $this->validator()->terms($input);
     }
 
     public function testUnknownRateCategoryIsRejected(): void

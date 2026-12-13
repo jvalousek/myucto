@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll\Import\Registration;
 
 use MyInvoice\Action\Payroll\PayrollRegistrationImportAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -15,6 +14,7 @@ use MyInvoice\Repository\Payroll\PayrollPersonStatutoryEvidenceRepository;
 use MyInvoice\Repository\Payroll\PayrollRegistrationIdentityRepository;
 use MyInvoice\Service\Payroll\Import\Jmhz\JmhzReportLookup;
 use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportService;
+use MyInvoice\Service\Payroll\PayrollDependantValidator;
 use MyInvoice\Service\Payroll\PayrollOpeningBalanceService;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
@@ -52,7 +52,7 @@ final class JmhzReportImportServiceTest extends TestCase
         if (!is_file(dirname(__DIR__, 6) . '/cfg.php')) {
             self::markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $this->container->get(Connection::class);
         $this->imports = $this->container->get(RegistrationImportService::class);
         if (!$this->db->hasTable('payroll_person_external_ids')) {
@@ -140,7 +140,7 @@ final class JmhzReportImportServiceTest extends TestCase
             'gross_minor' => 4_000_000,
             'tax_base_minor' => 4_000_000,
             'advance_tax_minor' => 216_300,
-            'bonus_minor' => 0,
+            'bonus_minor' => null,
             'social_base_minor' => 4_000_000,
             'worked_hours' => '168.000',
             'average_hourly_minor' => 23_810,
@@ -284,11 +284,12 @@ final class JmhzReportImportServiceTest extends TestCase
         self::assertContains('applied', array_column($applied['results'], 'status'), $this->dump($applied['results']));
         $terms = $this->container->get(JmhzReportLookup::class)->termVersions($this->supplierId, $employmentId);
         self::assertCount(2, $terms, 'Únorová změna pracoviště musí založit novou verzi podmínek.');
+        // Změna z převzatého měsíce vyřídil předchozí program (PayrollPredecessorObligationScope):
+        // povinnost ke změně se nezakládá, takže nemá co zůstat nesplněné ani co odškrtávat.
         $statuses = $this->checklistStatuses($employmentId);
         self::assertArrayNotHasKey('pending', $statuses['change'] ?? [], $this->dump($statuses));
-        self::assertGreaterThan(0, $statuses['change']['completed'] ?? 0, $this->dump($statuses));
         self::assertSame(
-            ['completed' => $statuses['change']['completed'], 'failed' => []],
+            ['completed' => $statuses['change']['completed'] ?? 0, 'failed' => []],
             $applied['change_checklist'],
         );
         self::assertSame($onboardingBefore, $statuses['onboarding'] ?? [], 'Nástupní povinnosti import nemění.');
@@ -321,6 +322,99 @@ final class JmhzReportImportServiceTest extends TestCase
         self::assertCount(1, $openings, $this->dump($openings));
         self::assertSame('blocked', $openings[0]['status']);
         self::assertStringContainsString('Začátek vedení mezd v MyÚčtu je nastavený na 2026-01', (string) $openings[0]['reason']);
+    }
+
+    /**
+     * IMP-12 (W2): druh činnosti z hlášení (zde první pozice kódu ELDP) se
+     * s evidencí jen ověří. Rozdíl je varování, shoda mlčí.
+     */
+    public function testActivityCodeDifferingFromEvidenceIsAWarning(): void
+    {
+        $this->registerEmployee(withIdentifiers: true);
+        $xml = JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'oic' => $this->oic,
+            'id_ppv' => $this->idPpv,
+        ])], 2026, 2);
+
+        $same = $this->imports->preview($this->supplierId, 'test', [$this->file('same.xml', $xml)])['records'][0];
+        self::assertStringNotContainsString('Druh činnosti ve vztahu', implode("\n", $same['warnings']));
+
+        $changed = str_replace('<form:kod>1++</form:kod>', '<form:kod>2++</form:kod>', $xml);
+        self::assertNotSame($xml, $changed);
+        $record = $this->imports->preview($this->supplierId, 'test', [$this->file('changed.xml', $changed)])['records'][0];
+
+        self::assertStringContainsString('Druh činnosti ve vztahu', implode("\n", $record['warnings']), $this->dump($record));
+        self::assertStringContainsString('(2)', implode("\n", $record['warnings']));
+    }
+
+    /**
+     * Hlášení vězně (formulář `vezen`, datový scénář 4) import převezme,
+     * neodmítne ani nezahodí. Vztah evidovaný bez bližšího určení „výkon
+     * trestu" by ale další hlášení podal formulářem bez příznaku, a na to
+     * import upozorní.
+     */
+    public function testPrisonerFormIsImportedAndDifferingRelationshipDetailWarns(): void
+    {
+        $this->registerEmployee(withIdentifiers: true);
+        $xml = JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'oic' => $this->oic,
+            'id_ppv' => $this->idPpv,
+            'selector' => ['scenario_key' => 'scenario_4', 'activity_code' => '1', 'relationship_detail_code' => '2'],
+        ])], 2026, 2);
+        self::assertStringContainsString('<form:vezen', $xml);
+
+        $record = $this->imports->preview($this->supplierId, 'test', [$this->file('vezen.xml', $xml)])['records'][0];
+
+        self::assertNull($record['blocker'], $this->dump($record));
+        self::assertStringContainsString('formulářem vezen', implode("\n", $record['warnings']), $this->dump($record));
+        self::assertStringContainsString('formulář bezPriznaku', implode("\n", $record['warnings']));
+
+        $ordinary = JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'oic' => $this->oic,
+            'id_ppv' => $this->idPpv,
+        ])], 2026, 2);
+        $same = $this->imports->preview($this->supplierId, 'test', [$this->file('same.xml', $ordinary)])['records'][0];
+        self::assertStringNotContainsString('formulářem', implode("\n", $same['warnings']));
+    }
+
+    /**
+     * PRE-03 (W2): předchozí program vedl slevu zaměstnavatele (10372), ale
+     * v evidenci není přijatý záměr OZUSPOJ. Převzetí na to upozorní; se
+     * záměrem v evidenci mlčí.
+     */
+    public function testEmployerDiscountWithoutIntentInEvidenceWarns(): void
+    {
+        [$employeeId, $employmentId] = $this->registerEmployee(withIdentifiers: true);
+        $xml = str_replace(
+            '<form:slevaZamestnavateleEvidovana>false</form:slevaZamestnavateleEvidovana>',
+            '<form:slevaZamestnavateleEvidovana>true</form:slevaZamestnavateleEvidovana>',
+            JmhzReportFixtures::report([JmhzReportFixtures::person([
+                'oic' => $this->oic,
+                'id_ppv' => $this->idPpv,
+            ])], 2026, 2),
+        );
+        $files = [$this->file('discount.xml', $xml)];
+
+        $record = $this->imports->preview($this->supplierId, 'test', $files)['records'][0];
+        self::assertStringContainsString('záměr slevy (OZUSPOJ)', implode("\n", $record['warnings']), $this->dump($record));
+
+        $repository = $this->container->get(\MyInvoice\Repository\Payroll\PayrollDiscountIntentRepository::class);
+        $repository->insertPredecessorAccepted(
+            $this->supplierId,
+            'test',
+            $employeeId,
+            $employmentId,
+            'age_55_plus',
+            '2026-01-01',
+            115,
+            '2026-01-05',
+            'ozuspoj_xml',
+            str_repeat('a', 64),
+            $this->userId,
+        );
+
+        $covered = $this->imports->preview($this->supplierId, 'test', $files)['records'][0];
+        self::assertStringNotContainsString('záměr slevy (OZUSPOJ)', implode("\n", $covered['warnings']));
     }
 
     public function testUnpairedFormIsAssignedManually(): void
@@ -405,6 +499,43 @@ final class JmhzReportImportServiceTest extends TestCase
         self::assertSame('Ostrava', $terms[0]['work_place']);
     }
 
+    /**
+     * Nahraná hlášení jdou do téže historie podání předchozím programem jako hlášení
+     * z PAMICA (zdroj `jmhz_xml`): opakované použití nezdvojí, platný formulář nese vztah
+     * a příprava vlastního řádného hlášení za měsíc pak ví, že už odešlo.
+     */
+    public function testUploadedReportsLandInExternalSubmissionHistory(): void
+    {
+        [, $employmentId] = $this->registerEmployee(withIdentifiers: true);
+        $person = ['oic' => $this->oic, 'id_ppv' => $this->idPpv];
+        $files = [
+            $this->file('radne.xml', JmhzReportFixtures::report([JmhzReportFixtures::person($person)], 2026, 1)),
+            $this->file('opravne.xml', JmhzReportFixtures::report([JmhzReportFixtures::person($person)], 2026, 1,
+                ['type' => 'O', 'filled_at' => '2026-02-20T08:00:00Z'])),
+        ];
+        $keys = array_column($this->imports->preview($this->supplierId, 'test', $files)['records'], 'key');
+
+        $this->apply($files, $keys);
+        $this->apply($files, $keys);
+
+        $rows = $this->db->pdo()->prepare(
+            "SELECT s.environment, s.period, s.submission_type, s.status, s.file_name, s.form_count,
+                    (SELECT COUNT(*) FROM payroll_external_jmhz_submission_forms f
+                      WHERE f.supplier_id = s.supplier_id AND f.submission_id = s.id AND f.employment_id = ?) AS linked
+               FROM payroll_external_jmhz_submissions s
+              WHERE s.supplier_id = ? AND s.source = 'jmhz_xml' ORDER BY s.file_name"
+        );
+        $rows->execute([$employmentId, $this->supplierId]);
+        self::assertSame([
+            ['environment' => 'test', 'period' => '2026-01', 'submission_type' => 'O', 'status' => 'sent', 'file_name' => 'opravne.xml', 'form_count' => 1, 'linked' => 1],
+            ['environment' => 'test', 'period' => '2026-01', 'submission_type' => 'R', 'status' => 'sent', 'file_name' => 'radne.xml', 'form_count' => 1, 'linked' => 0],
+        ], array_map(static fn (array $r): array => array_merge($r, ['form_count' => (int) $r['form_count'], 'linked' => (int) $r['linked']]),
+            $rows->fetchAll(\PDO::FETCH_ASSOC)));
+        $store = $this->container->get(\MyInvoice\Service\Payroll\Import\Jmhz\JmhzExternalSubmissionStore::class);
+        self::assertSame('O', $store->sentMonthly($this->supplierId, 'test', '2026-01')['submission_type'] ?? null);
+        self::assertNull($store->sentMonthly($this->supplierId, 'production', '2026-01'));
+    }
+
     public function testCancelledFormImportsNothing(): void
     {
         [$employeeId] = $this->registerEmployee(withIdentifiers: true);
@@ -432,7 +563,12 @@ final class JmhzReportImportServiceTest extends TestCase
             ->current($this->supplierId, $employeeId, 2026)['months']);
     }
 
-    public function testOpeningBalancesAreBlockedWhenTheYearHasApprovedPayroll(): void
+    /**
+     * PAM-14: schválená mzda roku převzetí počátečních stavů NEBLOKUJE —
+     * u firmy, která přešla v průběhu roku, se převzatá čísla dolaďují.
+     * Blokuje až to, co odešlo ven; tady vydaný roční doklad zaměstnance.
+     */
+    public function testOpeningBalancesAreBlockedOnlyAfterTheYearIsReported(): void
     {
         [$employeeId] = $this->registerEmployee(withIdentifiers: true);
         $files = [];
@@ -456,13 +592,32 @@ final class JmhzReportImportServiceTest extends TestCase
         }
 
         $opening = $this->imports->preview($this->supplierId, 'test', $files)['opening_balances'][0];
-        self::assertSame('blocked', $opening['status']);
-        self::assertStringContainsString('schválenou mzdu', (string) $opening['reason']);
+        self::assertSame('ready', $opening['status'], 'Schválená mzda sama převzetí neblokuje.');
         self::assertCount(3, $opening['months']);
+
+        $manifest = '{"sources":[]}';
+        $pdo->prepare(
+            'INSERT INTO payroll_annual_document_revisions
+                (supplier_id, employee_id, tax_year, purpose, revision_no,
+                 snapshot_ciphertext, snapshot_hash, source_manifest_json,
+                 source_manifest_hash, approved_at)
+             VALUES (?, ?, 2026, "taxable_income_advance_certificate", 1, ?, ?, ?, ?, NOW())'
+        )->execute([
+            $this->supplierId,
+            $employeeId,
+            'synteticky-sifrovany-snapshot',
+            hash('sha256', 'snapshot2026'),
+            $manifest,
+            hash('sha256', $manifest),
+        ]);
+
+        $opening = $this->imports->preview($this->supplierId, 'test', $files)['opening_balances'][0];
+        self::assertSame('blocked', $opening['status']);
+        self::assertStringContainsString('roční doklad', (string) $opening['reason']);
 
         $applied = $this->apply($files, [], openings: true);
         self::assertSame(0, $applied['opening_balances']['saved']);
-        self::assertStringContainsString('schválenou mzdu', (string) $applied['opening_balances']['skipped'][0]['reason']);
+        self::assertStringContainsString('roční doklad', (string) $applied['opening_balances']['skipped'][0]['reason']);
     }
 
     public function testMissingMonthBlocksOpeningBalances(): void
@@ -503,7 +658,11 @@ final class JmhzReportImportServiceTest extends TestCase
         self::assertStringContainsString('ani měsíční hlášení JMHZ', (string) $preview['files'][2]['error']);
         self::assertNull($preview['files'][3]['error']);
         self::assertStringContainsString('převzal s varováním', implode(' ', $preview['files'][3]['warnings']));
-        self::assertCount(2, $preview['records']);
+        self::assertCount(3, $preview['records']);
+        // Osoba z hlášení v evidenci není: dávka ji dokládá odvozenou větou.
+        $derived = $preview['records'][2];
+        self::assertSame('JMHZ_DERIVED', $derived['document_type'], $this->dump($derived));
+        self::assertSame('create_person', $derived['operation']);
     }
 
     public function testActionPassesPairsAndFlagsThrough(): void
@@ -588,6 +747,156 @@ final class JmhzReportImportServiceTest extends TestCase
             'Adam' => [2, 'claimed_by_other', false, 'present', 'Petr', '1988-03-03'],
             'Bára' => [1, 'claimed', true, 'present', 'Petr', '1988-03-03'],
         ], $claims);
+    }
+
+    /**
+     * Dítě narozené v průběhu měsíce hlášení: měsíc narození do nároku patří
+     * (§ 35c odst. 10 ZDP), import ho proto nesmí odsunout na další měsíc.
+     */
+    public function testChildBornDuringTheReportedMonthIsClaimedForThatMonth(): void
+    {
+        [$employeeId] = $this->registerEmployee(withIdentifiers: true);
+        $files = [$this->file('jmhz-5.xml', JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'oic' => $this->oic,
+            'id_ppv' => $this->idPpv,
+            'children' => [[
+                'identity' => ['given_name' => 'Cyril', 'family_name' => 'Testovací', 'birth_date' => '2026-05-15'],
+                'ztp_p' => false,
+                'order' => '1',
+            ]],
+            'other_caregivers' => [],
+        ])], 2026, 5))];
+
+        $key = $this->imports->preview($this->supplierId, 'test', $files)['records'][0]['key'];
+        $result = $this->apply($files, [$key])['results'][0];
+        self::assertSame('applied', $result['status'], (string) $result['message']);
+
+        $dependants = $this->container->get(PayrollDependantRepository::class)
+            ->overview($this->supplierId, $employeeId, '2026-05-01')['dependants'];
+        self::assertCount(1, $dependants);
+        self::assertSame('2026-05-15', $dependants[0]['existence_from']);
+        self::assertCount(1, $dependants[0]['claims'], (string) $result['message']);
+        self::assertSame('2026-05-01', $dependants[0]['claims'][0]['effective_from']);
+        self::assertSame([], $dependants[0]['claims'][0]['blockers']);
+    }
+
+    /**
+     * DAN-6: dítě osvojené (nebo převzaté do péče) v průběhu měsíce hlášení.
+     * Měsíc osvojení do nároku patří (§ 35c odst. 10 ZDP), vztah k dítěti je
+     * v evidenci. Import dřív posílal důvod nároku `null`, nárok nezapsal
+     * a skončil varováním „zapište ručně".
+     */
+    public function testChildAdoptedDuringTheReportedMonthIsClaimedForThatMonth(): void
+    {
+        [$employeeId] = $this->registerEmployee(withIdentifiers: true);
+        foreach ([['Dita', 'child_adopted', '2026-05-12'], ['Emil', 'child_in_care', '2026-05-20']] as [$name, $relation, $from]) {
+            $this->container->get(PayrollDependantRepository::class)->createDependant(
+                $this->supplierId,
+                $employeeId,
+                $this->container->get(PayrollDependantValidator::class)->validateDependant([
+                    'relation' => $relation,
+                    'full_name' => "{$name} Testovací",
+                    'given_name' => $name,
+                    'family_name' => 'Testovací',
+                    'birth_date' => '2020-03-03',
+                    'birth_number' => null,
+                    'ztp_p' => false,
+                    'student' => false,
+                    'existence_from' => $from,
+                    'existence_to' => null,
+                    'note' => null,
+                ]),
+                '2026-05-01',
+                $this->userId,
+                null,
+                null,
+            );
+        }
+        $files = [$this->file('jmhz-5.xml', JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'oic' => $this->oic,
+            'id_ppv' => $this->idPpv,
+            'children' => [
+                [
+                    'identity' => ['given_name' => 'Dita', 'family_name' => 'Testovací', 'birth_date' => '2020-03-03'],
+                    'ztp_p' => false,
+                    'order' => '1',
+                ],
+                [
+                    'identity' => ['given_name' => 'Emil', 'family_name' => 'Testovací', 'birth_date' => '2020-03-03'],
+                    'ztp_p' => false,
+                    'order' => '2',
+                ],
+            ],
+            'other_caregivers' => [],
+        ])], 2026, 5))];
+
+        $key = $this->imports->preview($this->supplierId, 'test', $files)['records'][0]['key'];
+        $result = $this->apply($files, [$key])['results'][0];
+        self::assertSame('applied', $result['status'], (string) $result['message']);
+        self::assertStringNotContainsString('zapište ručně', (string) $result['message']);
+
+        $claims = [];
+        foreach ($this->container->get(PayrollDependantRepository::class)
+            ->overview($this->supplierId, $employeeId, '2026-05-01')['dependants'] as $dependant) {
+            self::assertCount(1, $dependant['claims'], (string) $result['message']);
+            $claims[$dependant['given_name']] = [
+                $dependant['claims'][0]['effective_from'],
+                $dependant['claims'][0]['claim_reason'],
+                $dependant['claims'][0]['blockers'],
+            ];
+        }
+        ksort($claims);
+        self::assertSame([
+            'Dita' => ['2026-05-01', 'adoption', []],
+            'Emil' => ['2026-05-01', 'foster_care', []],
+        ], $claims);
+    }
+
+    /**
+     * Výkon: import dávky hlášení nesmí formuláře plánovat znovu a znovu nad
+     * nezměněnou evidencí ani pro každý formulář téže osoby číst tytéž údaje.
+     * Měří se počet dotazů SELECT v relaci, ne čas.
+     */
+    public function testBatchPlanningDoesNotRepeatLookups(): void
+    {
+        $this->registerEmployee(withIdentifiers: true);
+        $files = [];
+        foreach ([1, 2, 3] as $month) {
+            $files[] = $this->file("jmhz-{$month}.xml", JmhzReportFixtures::report([JmhzReportFixtures::person([
+                'oic' => $this->oic,
+                'id_ppv' => $this->idPpv,
+            ])], 2026, $month));
+        }
+
+        $before = $this->selects();
+        $preview = $this->imports->preview($this->supplierId, 'test', $files);
+        $previewSelects = $this->selects() - $before;
+        $keys = array_column($preview['records'], 'key');
+
+        $before = $this->selects();
+        $first = $this->apply($files, $keys, openings: true, averages: true);
+        $applySelects = $this->selects() - $before;
+        self::assertSame('applied', $first['results'][0]['status'], (string) $first['results'][0]['message']);
+
+        $before = $this->selects();
+        $again = $this->apply($files, $keys, openings: true, averages: true);
+        $repeatSelects = $this->selects() - $before;
+        self::assertSame(['skipped', 'skipped', 'skipped'], array_column($again['results'], 'status'));
+        self::assertSame('complete', $again['outcome']);
+
+        // Před opravou: náhled 150, první použití 827, opakované použití 583
+        // (každý formulář naplánovaný 5–6× a pro každý měsíc znovu tytéž vztahy).
+        self::assertLessThan(120, $previewSelects);
+        self::assertLessThan(600, $applySelects);
+        // Opakované použití nemá co zapsat: nesmí stát víc než dva náhledy.
+        self::assertLessThanOrEqual(2 * $previewSelects, $repeatSelects, "náhled {$previewSelects}, opakované použití {$repeatSelects}");
+    }
+
+    private function selects(): int
+    {
+        $row = $this->db->pdo()->query("SHOW SESSION STATUS LIKE 'Com_select'")?->fetch(\PDO::FETCH_NUM);
+
+        return (int) ($row[1] ?? 0);
     }
 
     /** @return array{0:int,1:int} [employee_id, employment_id] */

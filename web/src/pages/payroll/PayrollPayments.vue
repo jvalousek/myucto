@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import PayrollBankPaymentSubmission from '@/components/bank/PayrollBankPaymentSubmission.vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { payrollApi, type PayrollRun } from '@/api/payroll'
 import {
   payrollPaymentsApi,
@@ -10,6 +11,8 @@ import {
   type PayrollPayerOption,
   type PayrollPaymentAllocation,
   type PayrollPaymentBatch,
+  type PayrollPaymentBatchDiscardResult,
+  type PayrollPaymentBatchRescheduleResult,
   type PayrollPaymentEvidence,
   type PayrollPaymentExport,
   type PayrollPaymentExportFormat,
@@ -31,6 +34,7 @@ import {
 } from '@/components/ui/buttonStyles'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import Modal from '@/components/ui/Modal.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
@@ -39,15 +43,30 @@ import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 // data od zbytku aplikace, viz komentář u `formatMoneyMinor`.
 import { formatDate, formatDateTime, formatMoneyMinor as formatMoney } from '@/composables/useFormat'
 import { payrollWorkingPeriod } from './payrollComponentsUi'
+import PayrollPaymentDateChoice from '@/components/payroll/PayrollPaymentDateChoice.vue'
+import PayrollPaymentBatchChangeDialog from '@/components/payroll/PayrollPaymentBatchChangeDialog.vue'
+import {
+  effectivePaymentDate,
+  isLatePaymentDate,
+  requestedPaymentDate,
+  selectionDefaultPaymentDate,
+  todayIso,
+  type PaymentDateChoice,
+} from '@/components/payroll/payrollPaymentDate'
 
+const tabIcons = {
+  liabilities: 'coin',
+  batches: 'paperPlane',
+  settlements: 'checkCircle',
+} as const
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const toast = useToast()
-const requestedPeriod = typeof route.query.period === 'string'
-  && /^(20|21)\d{2}-(0[1-9]|1[0-2])$/.test(route.query.period)
-  ? route.query.period
-  : null
+function validPaymentPeriod(value: unknown): string | null {
+  return typeof value === 'string' && /^(20|21)\d{2}-(0[1-9]|1[0-2])$/.test(value) ? value : null
+}
 const parsedRequestedRunId = typeof route.query.run === 'string'
   && /^[1-9]\d*$/.test(route.query.run)
   ? Number(route.query.run)
@@ -60,8 +79,15 @@ const runShortcutRequested = route.query.focus === 'bank-order'
   && requestedRunId !== null
 const runShortcutApplied = ref(false)
 const runShortcutState = ref<'ready' | 'empty' | null>(null)
-const period = ref(requestedPeriod ?? payrollWorkingPeriod())
-const activeTab = ref<'liabilities' | 'batches' | 'settlements'>('liabilities')
+const period = ref(validPaymentPeriod(route.query.period) ?? payrollWorkingPeriod())
+// Návrat z podpisu v bance (?bank_batch=ID) otevře dávky s vybranou dávkou.
+const returnedBankBatchId = (() => {
+  const raw = route.query.bank_batch
+  const id = typeof raw === 'string' && /^[1-9][0-9]{0,18}$/.test(raw) ? Number(raw) : null
+  return id !== null && Number.isSafeInteger(id) ? id : null
+})()
+const activeTab = ref<'liabilities' | 'batches' | 'settlements'>(returnedBankBatchId !== null ? 'batches' : 'liabilities')
+const batchEditorOpen = ref(false)
 const loading = ref(true)
 /*
  * Selhalo načtení? Pak o závazcích nevíme NIC — a to je něco jiného než „za
@@ -88,6 +114,7 @@ interface MaterializeFailure {
   technicalDetail: string | null
 }
 const materializeFailures = ref<MaterializeFailure[]>([])
+const materializeWarnings = ref<MaterializeFailure[]>([])
 const creatingBatch = ref(false)
 const generatingBatchId = ref<number | null>(null)
 /*
@@ -99,6 +126,12 @@ const generatingFormat = ref<PayrollPaymentExportFormat | null>(null)
 const downloadingExportId = ref<number | null>(null)
 const hidingExportId = ref<number | null>(null)
 const items = ref<PayrollPaymentLiability[]>([])
+/*
+ * Závazky celého období pro výběr do dávky. Tabulka stránkuje po 50, ale mzdový
+ * příkaz má nést všechny platby se stejnou splatností, ne jen tu padesátku, která
+ * je zrovna vidět.
+ */
+const selectionPool = ref<PayrollPaymentLiability[]>([])
 const periodTotals = ref({ amount_minor: 0, allocated_minor: 0, settled_minor: 0 })
 const runs = ref<PayrollRun[]>([])
 const payerOptions = ref<PayrollPayerOption[]>([])
@@ -178,6 +211,8 @@ const COLUMNS: ColumnDef[] = [
 const tbl = useTablePrefs('payroll-payments', COLUMNS)
 
 const pageSize = 50
+// Strop stránky API závazků (PayrollPaymentQueryService::LIST_MAX_LIMIT).
+const POOL_PAGE_SIZE = 200
 const total = ref(0)
 const offset = ref(0)
 const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
@@ -205,6 +240,18 @@ function reload(): void {
   matchOffset.value = 0
   void load()
 }
+
+function changePeriod(): void {
+  void router.replace({ query: { ...route.query, period: period.value, remember: undefined } })
+  reload()
+}
+
+watch(() => route.query.period, value => {
+  const next = validPaymentPeriod(value) ?? payrollWorkingPeriod()
+  if (next === period.value) return
+  period.value = next
+  reload()
+})
 
 const materializableRevisions = computed(() => {
   const seen = new Set<number>()
@@ -243,13 +290,19 @@ const totals = computed(() => ({
 }))
 const selectedItems = computed(() => {
   const ids = new Set(selectedIds.value)
-  return items.value.filter(item => ids.has(item.id))
+  const known = new Map(selectionPool.value.map(item => [item.id, item]))
+  for (const item of items.value) known.set(item.id, item)
+  return [...known.values()].filter(item => ids.has(item.id))
 })
 const selectionAnchor = computed(() => selectedItems.value[0] ?? null)
 const selectedTotalMinor = computed(() => selectedItems.value.reduce(
   (sum, item) => sum + remainingMinor(item),
   0,
 ))
+const paymentSelectionSummary = computed(() => t('payroll.payments.batch.selection_summary', {
+  count: selectedItems.value.length,
+  amount: formatMoney(selectedTotalMinor.value, selectionAnchor.value?.currency_code || 'CZK'),
+}))
 const payerSelectOptions = computed(() => {
   const anchor = selectionAnchor.value
   if (!anchor) return []
@@ -296,11 +349,39 @@ const formatSelectOptions = computed(() => {
   }
   return []
 })
+/*
+ * Datum úhrady nové dávky. Výchozí „podle splatnosti" se serveru neposílá,
+ * takže dávka vznikne přesně jako dřív. Zvolený režim (např. „Dnes") zůstává
+ * i pro další dávku - účetní, která platí vše hned, ho nastaví jednou pro
+ * mzdy i pro všechny skupiny odvodů. Potvrzení pozdní platby se ale u každé
+ * dávky zadává znovu.
+ */
+const today = todayIso()
+const paymentDateChoice = ref<PaymentDateChoice>({ mode: 'statutory', customDate: '' })
+const latePaymentConfirmed = ref(false)
+const selectionDefaultDate = computed(() => selectionDefaultPaymentDate(selectedItems.value))
+const selectionPaymentDate = computed(() => effectivePaymentDate(
+  paymentDateChoice.value,
+  selectionDefaultDate.value,
+  today,
+))
+const selectionPaymentLate = computed(() => isLatePaymentDate(
+  selectionPaymentDate.value,
+  selectionDefaultDate.value,
+))
+const paymentDateReady = computed(() => {
+  const requested = requestedPaymentDate(paymentDateChoice.value, today)
+  if (paymentDateChoice.value.mode === 'custom' && requested === null) return false
+  if (requested !== null && requested < today) return false
+  return !selectionPaymentLate.value || latePaymentConfirmed.value
+})
+watch(selectionDefaultDate, () => { latePaymentConfirmed.value = false })
 const canCreateBatch = computed(() =>
   auth.canWrite('payroll.payments')
   && selectedItems.value.length > 0
   && exportFormat.value !== null
-  && payerReference.value !== null,
+  && payerReference.value !== null
+  && paymentDateReady.value,
 )
 const allocationPool = computed(() => {
   const pool = new Map<number, PayrollPaymentAllocation>()
@@ -574,7 +655,10 @@ function selectionBlockedReason(item: PayrollPaymentLiability): string | null {
  * (další běh, oprava, částečná úhrada), sloupec se vrátí sám.
  */
 const hasSelectableItems = computed(
-  () => items.value.some(item => isSelected(item.id) || isSelectable(item)),
+  () => items.value.some(item => isSelected(item.id) || isSelectable(item))
+    // Nezařazené platby mohou ležet na jiné straně; „vybrat vše“ je posbírá ze všech.
+    || (total.value > items.value.length
+      && periodTotals.value.amount_minor > periodTotals.value.allocated_minor),
 )
 
 /** Proč není co vybírat - stejné důvody jako u jednotlivého řádku. */
@@ -615,16 +699,30 @@ function toggleSelection(item: PayrollPaymentLiability): void {
     : [...selectedIds.value, item.id]
 }
 
-function toggleAll(): void {
+/** Všechny závazky období, po stránkách v rozsahu, který API dovolí. */
+async function periodLiabilities(requestedPeriod: string): Promise<PayrollPaymentLiability[]> {
+  const all: PayrollPaymentLiability[] = []
+  for (let pageOffset = 0; ; pageOffset += POOL_PAGE_SIZE) {
+    const page = await payrollPaymentsApi.liabilities(requestedPeriod, { limit: POOL_PAGE_SIZE, offset: pageOffset })
+    all.push(...page.items)
+    if (page.items.length < POOL_PAGE_SIZE || all.length >= page.total) return all
+  }
+}
+
+/** Zaškrtne všechny závazky období, které se hodí do jedné dávky s prvním z nich. */
+async function toggleAll(): Promise<void> {
   if (selectedIds.value.length > 0) {
     selectedIds.value = []
     return
   }
-  const first = items.value.find(item => isSelectable(item))
+  const requestedPeriod = period.value
+  const pool = await periodLiabilities(requestedPeriod)
+  if (requestedPeriod !== period.value) return
+  selectionPool.value = pool
+  const first = items.value.find(item => isOpenBatchable(item)) ?? pool.find(item => isOpenBatchable(item))
   if (!first) return
-  selectedIds.value = [first.id]
-  selectedIds.value = items.value
-    .filter(item => isSelectable(item))
+  selectedIds.value = pool
+    .filter(item => isOpenBatchable(item) && (item.id === first.id || isSameBatchGroup(first, item)))
     .map(item => item.id)
 }
 
@@ -952,11 +1050,19 @@ async function load(): Promise<void> {
         selectedIncomingLiabilityId.value = null
         pickedIncomingLiability.value = null
       }
+      const crossPage = selectedIds.value.some(id => !liabilityList.items.some(item => item.id === id))
+      if ((runShortcutRequested && !runShortcutApplied.value) || crossPage) {
+        const pool = await periodLiabilities(requestedPeriod)
+        if (sequence !== loadSequence || requestedPeriod !== period.value) return
+        selectionPool.value = pool
+      } else {
+        selectionPool.value = []
+      }
       selectedIds.value = selectedIds.value.filter(id =>
-        liabilityList.items.some(item => item.id === id),
+        [...liabilityList.items, ...selectionPool.value].some(item => item.id === id && isOpenBatchable(item)),
       )
       if (runShortcutRequested && !runShortcutApplied.value) {
-        const candidates = liabilityList.items.filter(item =>
+        const candidates = selectionPool.value.filter(item =>
           item.run_id === requestedRunId && isOpenBatchable(item),
         )
         const anchor = candidates[0]
@@ -969,6 +1075,7 @@ async function load(): Promise<void> {
           ? 'ready'
           : 'empty'
         runShortcutApplied.value = true
+        if (activeTab.value === 'liabilities' && runShortcutState.value === 'ready') batchEditorOpen.value = true
       }
     }
   } catch (error) {
@@ -1057,6 +1164,7 @@ async function recognizeSettlements(): Promise<void> {
 async function createBatch(): Promise<void> {
   if (!canCreateBatch.value || creatingBatch.value) return
   creatingBatch.value = true
+  const paymentDate = requestedPaymentDate(paymentDateChoice.value, today)
   try {
     const result = await payrollPaymentsApi.createBatch({
       export_format: exportFormat.value!,
@@ -1065,7 +1173,14 @@ async function createBatch(): Promise<void> {
         liability_id: item.id,
         amount_minor: remainingMinor(item),
       })),
+      ...(paymentDate === null
+        ? {}
+        : {
+            payment_date: paymentDate,
+            accept_late_payment: selectionPaymentLate.value && latePaymentConfirmed.value,
+          }),
     })
+    latePaymentConfirmed.value = false
     toast.success(t(
       result.replayed
         ? 'payroll.payments.batch.replayed'
@@ -1073,7 +1188,10 @@ async function createBatch(): Promise<void> {
       { count: result.declared_item_count },
     ))
     selectedIds.value = []
+    batchEditorOpen.value = false
     activeTab.value = 'batches'
+    // Další skupina plateb běhu (jiná splatnost, typicky odvody) se předvybere hned.
+    if (runShortcutRequested) runShortcutApplied.value = false
     await load()
     /*
      * Dávka bez souboru pro banku je půl kroku. Účetní ji zakládá právě proto,
@@ -1096,6 +1214,45 @@ async function createBatch(): Promise<void> {
     ))
   } finally {
     creatingBatch.value = false
+  }
+}
+
+/*
+ * Zahození dávky a změna data úhrady. Obojí běží přes dialog, který u stažené
+ * nebo bance předané dávky chce potvrzení zrušení v bankovnictví. Dávku
+ * s doloženou úhradou měnit nejde - tlačítka se u ní vůbec neukážou.
+ */
+const batchChange = ref<{ batch: PayrollPaymentBatch; mode: 'discard' | 'reschedule' } | null>(null)
+
+function canChangeBatch(batch: PayrollPaymentBatch): boolean {
+  return auth.canWrite('payroll.payments')
+    && !batch.discarded
+    && batch.settled_minor === 0
+}
+
+function openBatchChange(batch: PayrollPaymentBatch, mode: 'discard' | 'reschedule'): void {
+  if (!canChangeBatch(batch)) return
+  batchChange.value = { batch, mode }
+}
+
+async function onBatchDiscarded(result: PayrollPaymentBatchDiscardResult): Promise<void> {
+  batchChange.value = null
+  if (result.discarded || result.replayed) {
+    toast.success(t('payroll.payments.batch.discarded'))
+  }
+  await load()
+}
+
+async function onBatchRescheduled(result: PayrollPaymentBatchRescheduleResult): Promise<void> {
+  batchChange.value = null
+  toast.success(t('payroll.payments.batch.rescheduled', {
+    date: formatDate(result.batch.planned_payment_date),
+  }))
+  await load()
+  // Stejně jako u nové dávky: soubor pro banku se rovnou vyrobí k novému datu.
+  const created = batches.value.find(batch => batch.id === result.batch.batch_id)
+  if (created !== undefined && created.export_format !== 'manual') {
+    await generateExport(created)
   }
 }
 
@@ -1190,6 +1347,7 @@ async function generateExport(
   if (
     !auth.canWrite('payroll.payments')
     || batch.export_format === 'manual'
+    || batch.discarded
     || generatingBatchId.value !== null
   ) return
   generatingBatchId.value = batch.id
@@ -1207,7 +1365,7 @@ async function generateExport(
       ))
     pendingExportKeys.delete(`${batch.id}:${format ?? 'batch'}`)
     toast.success(t(
-      format === 'pdf'
+      (format === 'pdf' || format === 'pdf_qr')
         ? 'payroll.payments.batch.pdf_created'
         : 'payroll.payments.batch.export_created',
     ))
@@ -1216,7 +1374,7 @@ async function generateExport(
     toast.error(apiErrorMessage(
       error,
       t(
-        format === 'pdf'
+        (format === 'pdf' || format === 'pdf_qr')
           ? 'payroll.payments.batch.pdf_failed'
           : 'payroll.payments.batch.export_failed',
       ),
@@ -1225,6 +1383,12 @@ async function generateExport(
     generatingBatchId.value = null
     generatingFormat.value = null
   }
+}
+
+function exportFileLabel(file: PayrollPaymentExport): string {
+  if (file.export_format === 'pdf_qr') return t('payroll.payments.batch.generate_pdf_qr')
+  if (file.export_format === 'pdf') return t('payroll.payments.batch.export_document')
+  return t('payroll.payments.batch.export_bank_file')
 }
 
 async function downloadExport(file: PayrollPaymentExport): Promise<void> {
@@ -1253,9 +1417,11 @@ async function materialize(): Promise<void> {
   if (!canMaterialize.value || materializing.value) return
   materializing.value = true
   materializeFailures.value = []
+  materializeWarnings.value = []
   let created = 0
   let succeeded = 0
   const failures: MaterializeFailure[] = []
+  const warnings: MaterializeFailure[] = []
   for (const run of materializableRevisions.value) {
     if (run.revision_id === null) continue
     try {
@@ -1276,6 +1442,16 @@ async function materialize(): Promise<void> {
         remediationAction: issue.remediation_action ?? 'contact_support',
         technicalDetail: issue.technical_detail ?? (issue.remediation_action ? null : issue.message),
       })))
+      warnings.push(...(result.preparation_warnings ?? []).map((issue, index) => ({
+        key: `${run.revision_id}-warning-${index}`,
+        revisionNo: run.revision_no,
+        liabilityKind: issue.liability_kind ?? null,
+        reason: issue.reason,
+        message: issue.message,
+        remediationPath: issue.remediation_path ?? null,
+        remediationAction: issue.remediation_action ?? 'contact_support',
+        technicalDetail: null,
+      })))
     } catch (error) {
       failures.push({
         key: `${run.revision_id}-error`,
@@ -1291,6 +1467,7 @@ async function materialize(): Promise<void> {
   }
   try {
     materializeFailures.value = failures
+    materializeWarnings.value = warnings
     if (succeeded > 0) {
       toast.success(t(
         created > 0
@@ -1413,6 +1590,7 @@ async function reversePayment(): Promise<void> {
 watch(selectedIds, () => {
   const anchor = selectionAnchor.value
   if (!anchor) {
+    batchEditorOpen.value = false
     exportFormat.value = null
     payerReference.value = null
     return
@@ -1581,7 +1759,7 @@ onMounted(load)
             type="month"
             min="2024-01"
             class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm focus:border-payroll-500 focus:ring-payroll-500/20"
-            @change="reload"
+            @change="changePeriod"
           >
         </label>
         <button type="button" :class="btnOutline('neutral')" :disabled="loading" @click="load">
@@ -1698,7 +1876,46 @@ onMounted(load)
     </section>
 
     <section
-      v-if="runShortcutRequested"
+      v-if="materializeWarnings.length"
+      class="rounded-xl border border-warning-500/40 bg-warning-50 p-4 text-sm text-warning-800"
+      data-test="materialize-warning"
+    >
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <p class="font-semibold">
+          {{ t('payroll.payments.materialize_warnings', { count: materializeWarnings.length }) }}
+        </p>
+        <button :class="btnOutline('neutral')" class="whitespace-nowrap" @click="materializeWarnings = []">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+          {{ t('common.close') }}
+        </button>
+      </div>
+      <ul class="mt-2 space-y-2">
+        <li
+          v-for="warning in materializeWarnings"
+          :key="warning.key"
+          data-test="materialize-warning-row"
+          class="border-t border-warning-500/20 pt-2 first:border-t-0 first:pt-0"
+        >
+          <p v-if="warning.revisionNo !== null" class="font-medium">
+            {{ t('payroll.payments.batch.revision', { revision: warning.revisionNo }) }}
+          </p>
+          <p class="font-medium">{{ kindLabel(warning.liabilityKind ?? '') }}</p>
+          <p class="mt-0.5 max-w-prose leading-snug">{{ warning.message }}</p>
+          <RouterLink
+            v-if="warning.remediationPath"
+            :to="warning.remediationPath"
+            :class="[btnOutline('warning'), 'mt-2 whitespace-nowrap']"
+            data-test="materialize-warning-remediation"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.link" /></svg>
+            {{ t(`payroll.payments.preparation.${warning.remediationAction}`) }}
+          </RouterLink>
+        </li>
+      </ul>
+    </section>
+
+    <section
+      v-if="runShortcutRequested && activeTab === 'liabilities' && runShortcutState !== 'ready'"
       data-test="run-payment-shortcut"
       class="flex items-start gap-3 rounded-xl border border-payroll-200 bg-payroll-50/50 p-4 text-sm text-neutral-700"
     >
@@ -1710,9 +1927,7 @@ onMounted(load)
           {{ t(`payroll.payments.run_shortcut.${runShortcutState ?? 'loading'}`) }}
         </p>
         <p class="mt-1 leading-snug">
-          {{ runShortcutState === 'ready'
-            ? t('payroll.payments.run_shortcut.ready_hint', { count: selectedItems.length })
-            : runShortcutState === 'empty'
+          {{ runShortcutState === 'empty'
               ? t('payroll.payments.run_shortcut.empty_hint')
               : t('payroll.payments.run_shortcut.loading_hint') }}
         </p>
@@ -1724,12 +1939,13 @@ onMounted(load)
         v-for="tab in (['liabilities', 'batches', 'settlements'] as const)"
         :key="tab"
         type="button"
-        class="cursor-pointer whitespace-nowrap border-b-2 px-4 py-3 text-sm font-medium transition-colors"
+        class="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-3 text-sm font-medium transition-colors"
         :class="activeTab === tab
           ? 'border-payroll-500 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
         @click="activeTab = tab"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.payments.tabs.${tab}`) }}
       </button>
     </nav>
@@ -1758,34 +1974,33 @@ onMounted(load)
       </section>
 
       <section
-        v-if="selectedItems.length > 0"
-        class="rounded-xl border border-payroll-200 bg-payroll-50/40 p-5 shadow-sm"
+        v-if="auth.canWrite('payroll.payments') && hasSelectableItems"
+        class="sticky top-0 z-10 flex min-h-12 flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-200 bg-surface px-3 py-2 shadow-sm"
+        data-test="payment-selection-bar"
       >
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 class="font-semibold text-neutral-900">
-              {{ t('payroll.payments.batch.new_title') }}
-            </h2>
-            <p class="mt-1 text-sm text-neutral-600">
-              <span data-test="batch-selection-summary">
-                {{ t('payroll.payments.batch.selection_summary', {
-                  count: selectedItems.length,
-                  amount: formatMoney(
-                    selectedTotalMinor,
-                    selectionAnchor?.currency_code || 'CZK',
-                  ),
-                }) }}
-              </span>
-            </p>
-          </div>
-          <button type="button" :class="btnOutline('neutral')" @click="selectedIds = []">
-            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path :d="ICONS.x" />
-            </svg>
+        <p class="text-sm text-neutral-700 tabular-nums" aria-live="polite" data-test="batch-selection-summary">
+          {{ paymentSelectionSummary }}
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" :class="btnOutlineSm('neutral')" :disabled="selectedItems.length === 0" @click="selectedIds = []">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
             {{ t('payroll.payments.batch.clear_selection') }}
           </button>
+          <button type="button" :class="btnFilledSm('primary')" :disabled="selectedItems.length === 0 || loading" data-test="open-payment-batch-editor" @click="batchEditorOpen = true">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>
+            {{ t('payroll.payments.batch.new_title') }}
+          </button>
         </div>
-        <div class="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto] lg:items-end">
+      </section>
+
+      <Modal
+        v-if="batchEditorOpen && selectedItems.length > 0 && auth.canWrite('payroll.payments')"
+        :title="t('payroll.payments.batch.new_title')"
+        width-class="max-w-2xl"
+        @close="!creatingBatch && (batchEditorOpen = false)"
+      >
+        <p class="mb-4 text-sm font-medium text-neutral-800">{{ paymentSelectionSummary }}</p>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2" data-test="payment-batch-editor">
           <label class="block">
             <span class="mb-1 block text-sm font-medium text-neutral-700">
               {{ t('payroll.payments.batch.export_format') }}
@@ -1811,27 +2026,30 @@ onMounted(load)
               :no-results-label="t('payroll.payments.batch.no_payer')"
             />
           </label>
-          <button
-            type="button"
-            :class="btnFilled('primary')"
-            :disabled="!canCreateBatch || creatingBatch"
-            @click="createBatch"
-          >
-            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path :d="ICONS.plus" />
-            </svg>
-            {{ creatingBatch
-              ? t('payroll.payments.batch.creating')
-              : t('payroll.payments.batch.create') }}
-          </button>
         </div>
+        <PayrollPaymentDateChoice
+          v-model="paymentDateChoice"
+          v-model:late-confirmed="latePaymentConfirmed"
+          class="mt-4"
+          :default-date="selectionDefaultDate"
+          :today="today"
+          :disabled="creatingBatch"
+          test-id="batch-payment-date"
+        />
         <p
           v-if="payerSelectOptions.length === 0"
           class="mt-3 text-sm text-warning-700"
         >
           {{ t('payroll.payments.batch.no_payer_hint') }}
         </p>
-      </section>
+        <template #footer>
+          <button type="button" :class="btnOutline('neutral')" :disabled="creatingBatch" @click="batchEditorOpen = false">{{ t('common.close') }}</button>
+          <button type="button" :class="btnFilled('primary')" :disabled="!canCreateBatch || creatingBatch" data-test="create-payroll-payment-batch" @click="createBatch">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>
+            {{ t(creatingBatch ? 'payroll.payments.batch.creating' : 'payroll.payments.batch.create') }}
+          </button>
+        </template>
+      </Modal>
 
       <!-- Pořadí stavů: načítá se → selhalo → prázdno → data. -->
       <div v-if="loading" class="space-y-3">
@@ -1862,7 +2080,7 @@ onMounted(load)
             <DensityToggle class="hidden md:block" :ctrl="tbl" />
           </div>
           <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+            <table v-column-labels="tbl" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
               <thead class="bg-neutral-50 text-left text-xs uppercase tracking-wide text-neutral-500">
                 <tr>
                   <th v-if="auth.canWrite('payroll.payments') && hasSelectableItems" class="w-12 px-4 py-3">
@@ -2088,7 +2306,7 @@ onMounted(load)
     </template>
 
     <template v-else-if="activeTab === 'batches'">
-      <PayrollBankPaymentSubmission :batches="batches" :can-write="auth.canWrite('payroll.payments')" />
+      <PayrollBankPaymentSubmission :batches="batches" :can-write="auth.canWrite('payroll.payments')" :initial-batch-id="returnedBankBatchId" />
       <div v-if="loading" class="space-y-3">
         <div v-for="index in 3" :key="index" class="h-24 animate-pulse rounded-xl bg-neutral-100" />
       </div>
@@ -2121,16 +2339,44 @@ onMounted(load)
                 </tr>
               </thead>
               <tbody class="divide-y divide-neutral-100">
-                <tr v-for="batch in batches" :key="batch.id" class="align-top">
+                <tr
+                  v-for="batch in batches"
+                  :key="batch.id"
+                  class="align-top"
+                  :class="batch.discarded ? 'bg-neutral-50 text-neutral-500' : ''"
+                  :data-test="batch.discarded ? 'batch-discarded' : 'batch-live'"
+                >
                   <td class="px-4 py-3 text-neutral-700">
-                    <span class="whitespace-nowrap">{{ formatDate(batch.planned_payment_date) }}</span>
+                    <span class="whitespace-nowrap" :class="batch.discarded ? 'line-through' : ''">{{ formatDate(batch.planned_payment_date) }}</span>
+                    <span
+                      v-if="batch.discarded"
+                      class="mt-1 block w-fit rounded-full bg-neutral-200 px-2 py-0.5 text-xs font-medium text-neutral-700"
+                      :title="t('payroll.payments.batch.discarded_hint')"
+                      data-test="batch-discarded-badge"
+                    >
+                      {{ t('payroll.payments.batch.discarded_badge', { date: formatDate(batch.discarded_at) }) }}
+                    </span>
+                    <span
+                      v-else-if="batch.payment_date_mode === 'earlier' && batch.default_payment_date"
+                      class="mt-0.5 block text-xs text-neutral-500"
+                      data-test="batch-date-earlier"
+                    >
+                      {{ t('payroll.payments.batch.mode_earlier', { date: formatDate(batch.default_payment_date) }) }}
+                    </span>
+                    <span
+                      v-else-if="batch.payment_date_mode === 'later' && batch.default_payment_date"
+                      class="mt-0.5 block text-xs font-medium text-danger-700"
+                      data-test="batch-date-later"
+                    >
+                      {{ t('payroll.payments.batch.mode_later', { date: formatDate(batch.default_payment_date) }) }}
+                    </span>
                     <!--
                       Datum příkazu není zákonný termín: u odvodů se posílá dřív,
                       aby částka stihla být PŘIPSÁNA. Bez téhle věty vypadá dřívější
                       datum jako chyba a účetní ho „opraví" na zákonný termín.
                     -->
                     <span
-                      v-if="batch.is_shifted && batch.statutory_due_on"
+                      v-else-if="batch.is_shifted && batch.statutory_due_on"
                       class="mt-0.5 block text-xs text-neutral-500"
                       data-test="batch-statutory-due"
                     >
@@ -2157,9 +2403,7 @@ onMounted(load)
                     <div v-if="batch.exports.length" class="space-y-2">
                       <div v-for="file in batch.exports" :key="file.id" class="flex flex-wrap items-center gap-2">
                         <span class="text-neutral-700">
-                          {{ file.export_format === 'pdf'
-                            ? t('payroll.payments.batch.export_document')
-                            : t('payroll.payments.batch.export_bank_file') }}
+                          {{ exportFileLabel(file) }}
                           ·
                           {{ t('payroll.payments.batch.revision', { revision: file.revision_no }) }}
                         </span>
@@ -2167,7 +2411,7 @@ onMounted(load)
                           {{ formatFileSize(file.size_bytes) }} · {{ formatDateTime(file.created_at) }}
                         </span>
                         <button
-                          v-if="auth.canWrite('payroll.payments')"
+                          v-if="auth.canWrite('payroll.payments') && !batch.discarded"
                           type="button"
                           :class="btnOutlineSm('neutral')"
                           :disabled="downloadingExportId !== null"
@@ -2182,7 +2426,7 @@ onMounted(load)
                         </button>
                         <!-- Nahrazenou revizi jde odklidit ze seznamu; platná zůstává vždy. -->
                         <button
-                          v-if="auth.canWrite('payroll.payments') && isOutdatedExport(batch, file)"
+                          v-if="auth.canWrite('payroll.payments') && !batch.discarded && isOutdatedExport(batch, file)"
                           type="button"
                           class="cursor-pointer rounded-md border border-danger-200 px-1.5 py-1 text-danger-600 hover:bg-danger-50 disabled:cursor-default disabled:opacity-50"
                           :disabled="hidingExportId !== null"
@@ -2205,10 +2449,11 @@ onMounted(load)
                   </td>
                   <td class="px-4 py-3 text-right">
                     <div
-                      v-if="batch.export_format !== 'manual' && auth.canWrite('payroll.payments')"
+                      v-if="auth.canWrite('payroll.payments') && !batch.discarded"
                       class="flex flex-wrap justify-end gap-2"
                     >
                       <button
+                        v-if="batch.export_format !== 'manual'"
                         type="button"
                         :class="btnFilledSm('primary')"
                         :disabled="generatingBatchId !== null"
@@ -2228,6 +2473,7 @@ onMounted(load)
                         jeho náhrada: vzniká z týchž zmrazených instrukcí dávky.
                       -->
                       <button
+                        v-if="batch.export_format !== 'manual'"
                         type="button"
                         data-test="batch-generate-pdf"
                         :class="btnOutlineSm('neutral')"
@@ -2241,6 +2487,52 @@ onMounted(load)
                           ? t('payroll.payments.batch.generating')
                           : t('payroll.payments.batch.generate_pdf') }}
                       </button>
+                      <button
+                        v-if="batch.export_format === 'abo' && batch.currency_code === 'CZK'"
+                        type="button" class="whitespace-nowrap"
+                        data-test="batch-generate-pdf-qr"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="generatingBatchId !== null"
+                        @click="generateExport(batch, 'pdf_qr')"
+                      >
+                        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                          <path :d="ICONS.qr" />
+                        </svg>
+                        {{ generatingBatchId === batch.id && generatingFormat === 'pdf_qr'
+                          ? t('payroll.payments.batch.generating')
+                          : t('payroll.payments.batch.generate_pdf_qr') }}
+                      </button>
+                      <template v-if="canChangeBatch(batch)">
+                        <button
+                          type="button"
+                          class="whitespace-nowrap"
+                          :class="btnOutlineSm('neutral')"
+                          data-test="batch-change-date"
+                          @click="openBatchChange(batch, 'reschedule')"
+                        >
+                          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <path :d="ICONS.calendar" />
+                          </svg>
+                          {{ t('payroll.payments.batch.change_date') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="whitespace-nowrap"
+                          :class="btnOutlineSm('danger')"
+                          data-test="batch-discard"
+                          @click="openBatchChange(batch, 'discard')"
+                        >
+                          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <path :d="ICONS.trash" />
+                          </svg>
+                          {{ t('payroll.payments.batch.discard') }}
+                        </button>
+                      </template>
+                      <span
+                        v-else-if="batch.settled_minor > 0"
+                        class="text-xs text-neutral-500"
+                        data-test="batch-settled-locked"
+                      >{{ t('payroll.payments.batch.settled_locked') }}</span>
                     </div>
                   </td>
                 </tr>
@@ -2250,7 +2542,12 @@ onMounted(load)
         </section>
 
         <section data-layout="batch-mobile" class="grid grid-cols-1 gap-3 md:hidden">
-          <article v-for="batch in batches" :key="batch.id" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
+          <article
+            v-for="batch in batches"
+            :key="batch.id"
+            class="rounded-xl border border-neutral-200 p-4 shadow-sm"
+            :class="batch.discarded ? 'bg-neutral-50 text-neutral-500' : 'bg-surface'"
+          >
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h2 class="font-semibold text-neutral-900">
@@ -2261,7 +2558,25 @@ onMounted(load)
                   {{ t('payroll.payments.batch.item_count', { count: batch.declared_item_count }) }}
                 </p>
                 <p
-                  v-if="batch.is_shifted && batch.statutory_due_on"
+                  v-if="batch.discarded"
+                  class="mt-1 w-fit rounded-full bg-neutral-200 px-2 py-0.5 text-xs font-medium text-neutral-700"
+                >
+                  {{ t('payroll.payments.batch.discarded_badge', { date: formatDate(batch.discarded_at) }) }}
+                </p>
+                <p
+                  v-else-if="batch.payment_date_mode === 'earlier' && batch.default_payment_date"
+                  class="mt-0.5 text-xs text-neutral-500"
+                >
+                  {{ t('payroll.payments.batch.mode_earlier', { date: formatDate(batch.default_payment_date) }) }}
+                </p>
+                <p
+                  v-else-if="batch.payment_date_mode === 'later' && batch.default_payment_date"
+                  class="mt-0.5 text-xs font-medium text-danger-700"
+                >
+                  {{ t('payroll.payments.batch.mode_later', { date: formatDate(batch.default_payment_date) }) }}
+                </p>
+                <p
+                  v-else-if="batch.is_shifted && batch.statutory_due_on"
                   class="mt-0.5 text-xs text-neutral-500"
                 >
                   {{ t('payroll.payments.batch.shifted_from_statutory', {
@@ -2281,9 +2596,7 @@ onMounted(load)
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p class="text-sm font-medium text-neutral-800">
-                      {{ file.export_format === 'pdf'
-                        ? t('payroll.payments.batch.export_document')
-                        : t('payroll.payments.batch.export_bank_file') }}
+                      {{ exportFileLabel(file) }}
                       ·
                       {{ t('payroll.payments.batch.revision', { revision: file.revision_no }) }}
                     </p>
@@ -2292,7 +2605,7 @@ onMounted(load)
                     </p>
                   </div>
                   <button
-                    v-if="auth.canWrite('payroll.payments')"
+                    v-if="auth.canWrite('payroll.payments') && !batch.discarded"
                     type="button"
                     :class="btnOutlineSm('neutral')"
                     :disabled="downloadingExportId !== null"
@@ -2304,7 +2617,7 @@ onMounted(load)
                     {{ t('payroll.payments.batch.download') }}
                   </button>
                   <button
-                    v-if="auth.canWrite('payroll.payments') && isOutdatedExport(batch, file)"
+                    v-if="auth.canWrite('payroll.payments') && !batch.discarded && isOutdatedExport(batch, file)"
                     type="button"
                     class="cursor-pointer rounded-md border border-danger-200 px-1.5 py-1 text-danger-600 hover:bg-danger-50 disabled:cursor-default disabled:opacity-50"
                     :disabled="hidingExportId !== null"
@@ -2325,10 +2638,11 @@ onMounted(load)
                 : t('payroll.payments.batch.no_export') }}
             </p>
             <div
-              v-if="batch.export_format !== 'manual' && auth.canWrite('payroll.payments')"
+              v-if="auth.canWrite('payroll.payments') && !batch.discarded"
               class="mt-4 flex flex-col gap-2"
             >
               <button
+                v-if="batch.export_format !== 'manual'"
                 type="button"
                 class="cursor-pointer"
                 :class="btnFilled('primary')"
@@ -2345,6 +2659,7 @@ onMounted(load)
                   }) }}
               </button>
               <button
+                v-if="batch.export_format !== 'manual'"
                 type="button"
                 class="cursor-pointer"
                 :class="btnOutline('neutral')"
@@ -2358,9 +2673,58 @@ onMounted(load)
                   ? t('payroll.payments.batch.generating')
                   : t('payroll.payments.batch.generate_pdf') }}
               </button>
+              <button
+                v-if="batch.export_format === 'abo' && batch.currency_code === 'CZK'"
+                type="button"
+                class="cursor-pointer whitespace-nowrap"
+                :class="btnOutline('neutral')"
+                :disabled="generatingBatchId !== null"
+                @click="generateExport(batch, 'pdf_qr')"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.qr" />
+                </svg>
+                {{ generatingBatchId === batch.id && generatingFormat === 'pdf_qr'
+                  ? t('payroll.payments.batch.generating')
+                  : t('payroll.payments.batch.generate_pdf_qr') }}
+              </button>
+              <template v-if="canChangeBatch(batch)">
+                <button
+                  type="button"
+                  :class="btnOutline('neutral')"
+                  @click="openBatchChange(batch, 'reschedule')"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.calendar" />
+                  </svg>
+                  {{ t('payroll.payments.batch.change_date') }}
+                </button>
+                <button
+                  type="button"
+                  :class="btnOutline('danger')"
+                  @click="openBatchChange(batch, 'discard')"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.trash" />
+                  </svg>
+                  {{ t('payroll.payments.batch.discard') }}
+                </button>
+              </template>
+              <p
+                v-else-if="batch.settled_minor > 0"
+                class="text-xs text-neutral-500"
+              >{{ t('payroll.payments.batch.settled_locked') }}</p>
             </div>
           </article>
         </section>
+        <PayrollPaymentBatchChangeDialog
+          v-if="batchChange"
+          :batch="batchChange.batch"
+          :mode="batchChange.mode"
+          @close="batchChange = null"
+          @discarded="onBatchDiscarded"
+          @rescheduled="onBatchRescheduled"
+        />
       </template>
     </template>
 

@@ -31,6 +31,23 @@ export interface DiagnosticsReport {
   summary: DiagnosticsSummary
   checks: DiagnosticCheck[]
   facts: Record<string, any>
+  imported_posting_ambiguities: ImportedPostingAmbiguities
+}
+
+export interface ImportedPostingAmbiguities {
+  available: boolean
+  supplier_id: number
+  total: number | null
+  per_page: number
+  candidate_limit: number
+  next_after: number | null
+  entries: {
+    entry_id: number
+    entry_date: string
+    description: string
+    owner_count: number
+    candidates: { doc_type: 'invoice' | 'purchase_invoice'; doc_id: number; document_number: string | null }[]
+  }[]
 }
 
 /**
@@ -94,7 +111,52 @@ export interface LogPreview {
   truncated: boolean
 }
 
+/** Volby přešifrování mzdového archivu. Zápis vyžaduje `confirm`. */
+export interface PayrollArchiveReencryptOptions {
+  dry_run?: boolean
+  include_orphans?: boolean
+  purge_erased?: boolean
+  confirm?: boolean
+  confirm_purge?: boolean
+}
+
+/** Výsledek jedné dávky přešifrování (server zpracuje nejvýš ~200 souborů). */
+export interface PayrollArchiveReencryptResult {
+  dry_run: boolean
+  processed: number
+  remaining: number
+  counts: Record<string, number>
+  problems: { supplier_id: number; storage_key: string; status: string }[]
+}
+
+/** Výsledek jedné dávky přebalení na aktuální klíč. */
+export interface PayrollKeyRewrapResult {
+  dry_run: boolean
+  rewrapped: number
+  would_rewrap: number
+  failed: number
+  remaining: number
+  unknown: number
+}
+
 export const diagnosticsApi = {
+  /** Přešifruje dávku nešifrovaných mzdových dokumentů (Diagnostika). */
+  payrollArchiveReencrypt: (payload: PayrollArchiveReencryptOptions) =>
+    api
+      .post<PayrollArchiveReencryptResult>('/admin/diagnostics/payroll-archive/reencrypt', payload)
+      .then((r) => r.data),
+
+  /** Přebalí dávku mzdových šifrovaných hodnot na aktuální klíč. */
+  payrollKeyRewrap: (payload: { dry_run?: boolean; confirm?: boolean }) =>
+    api
+      .post<PayrollKeyRewrapResult>('/admin/diagnostics/payroll-archive/rewrap', payload)
+      .then((r) => r.data),
+  /** Úplné měření klíčů mzdových dat; výsledek jde do cache Diagnostiky. */
+  payrollKeyMeasure: () =>
+    api
+      .post<{ check: DiagnosticCheck }>('/admin/diagnostics/payroll-archive/measure', {})
+      .then((r) => r.data.check),
+
   /**
    * Kontrola prostředí před prvním setupem. Veřejná, ale jen dokud instalace
    * nemá admina — po setupu vrací 409 a platí `report()`.
@@ -103,8 +165,8 @@ export const diagnosticsApi = {
     api.get<PreflightReport>('/auth/setup-preflight', { signal }).then((r) => r.data),
 
   /** Systém → Diagnostika: audit prostředí s verdiktem. */
-  report: (signal?: AbortSignal) =>
-    api.get<DiagnosticsReport>('/admin/diagnostics', { signal }).then((r) => r.data),
+  report: (signal?: AbortSignal, postingAfter = 0) =>
+    api.get<DiagnosticsReport>('/admin/diagnostics', { signal, params: { posting_after: postingAfter } }).then((r) => r.data),
 
   /** Co přesně bude v balíčku, položku po položce, včetně velikostí. */
   preview: (params: BundleOptions, signal?: AbortSignal) =>

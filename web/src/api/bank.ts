@@ -1,6 +1,38 @@
 import { api } from './client'
+import { requestSupplierId } from '@/workspace/supplierContext'
 
 export type { BankReconciliationCandidate } from '@/types/bankReconciliation'
+
+export interface BankPaymentCandidate {
+  id: number
+  statement_id: number
+  posted_at: string
+  amount: number
+  currency: string
+  counterparty_name: string | null
+  variable_symbol: string | null
+  description: string | null
+  bank_ref: string | null
+  account_number: string
+  bank_code: string | null
+}
+
+export type BankBatchMatchTarget = { type: 'invoice' | 'purchase_invoice'; id: number; ref: string | null }
+export const BANK_BATCH_MATCH_LIMIT = 100
+
+export interface BankBatchMatchPreview {
+  currency: string
+  paid_cents: number
+  remaining_cents: number
+  selected_cents: number | null
+  blocked: 'currency' | 'overpayment' | null
+  items: BankPaymentCandidate[]
+  version: string
+}
+
+export interface BankBatchMatchResult {
+  items: Array<{ id: number; posting: MatchPostingResult | null }>
+}
 
 export interface BankStatement {
   id: number
@@ -24,8 +56,11 @@ export interface BankStatement {
     opening?: number | null
     closing?: number | null
     confirmed_closing?: number | null
+    fio_month_verified?: boolean
     bank_statement_id?: number | null
     difference?: number | null
+    /** Rozdíl mezi zůstatkem hlášeným bankou (avízo) a zůstatkem dopočteným z evidovaných pohybů — nenačtený nebo přebývající pohyb. */
+    unexplained_difference?: number | null
     credit?: number
     debit?: number
     transaction_count?: number
@@ -34,9 +69,16 @@ export interface BankStatement {
   matched_count: number
   /** Nespárované pohyby, u kterých se faktura nečeká (vlastní převod, mzda). */
   non_invoice_count?: number
+  /** Ignorované pohyby kromě avíz převzatých výpisem (ta nese superseded_count). */
   ignored_count?: number
+  /** Avíza, jejichž pohyb převzal oficiální výpis — vyřešená, nepárují se znovu. */
+  superseded_count?: number
   /** Počet skutečných pohybů bez aktivního účetního zápisu (ignorované položky se nepočítají). */
   unposted_count: number
+  /** Pohyby, které import uložil, ale jejich zpracování (párování, zaúčtování) selhalo. */
+  unprocessed_count?: number
+  /** Výpis má nezpracované pohyby — dokončí je „Znovu spárovat". */
+  processing_failed?: boolean
   imported_at: string
   has_file: boolean
   /** Je k výpisu přiložené PDF (bank_statements.pdf_content)? */
@@ -54,6 +96,17 @@ export interface BankStatement {
 
 export type MatchStatus = 'unmatched' | 'auto_exact' | 'auto_partial' | 'manual' | 'ignored'
 export type PostingFilter = 'unposted' | 'posted'
+
+/** Sloupce, podle kterých server řadí pohyby (whitelist BankTransactionSort). */
+export type BankTransactionSortKey =
+  | 'posted_at' | 'amount' | 'variable_symbol' | 'counterparty' | 'invoice' | 'status' | 'posting' | 'account'
+
+/** Zkrácená poznámka účetního zápisu v řádku pohybu (plná verze = JournalNote). */
+export interface BankTransactionJournalNote {
+  id: number
+  body: string
+  pinned: boolean
+}
 
 export interface BankTransaction {
   id: number
@@ -77,10 +130,14 @@ export interface BankTransaction {
   counterparty_name: string | null
   /** Poslední čtyři číslice platební karty (celé číslo aplikace nezná). */
   card_last4?: string | null
+  /** Původní částka platby v cizí měně (karta 5,00 USD z korunového účtu), se znaménkem pohybu. */
+  original_amount?: number | string | null
+  original_currency?: string | null
   /** Karta firmy podle koncovky a data pohybu — jen v detailu výpisu. */
   card?: import('./paymentCards').PaymentCardSummary | null
   description: string | null
   bank_ref: string | null
+  end_to_end_reference?: string | null
   matched_invoice_id: number | null
   matched_purchase_invoice_id?: number | null
   matched_varsymbol?: string | null
@@ -93,20 +150,38 @@ export interface BankTransaction {
   /** Seznam vystavených faktur uhrazených touto transakcí (sloučená úhrada → víc než 1). */
   matched_invoices?: MatchedInvoice[]
   matched_purchase_invoices?: MatchedPurchaseInvoice[]
+  /** Ostatní pohledávky a závazky, kterým je pohyb přiřazen (match_status zůstává unmatched). */
+  matched_other_items?: MatchedOtherItem[]
+  matched_membership_claims?: Array<{ claim_id: number; member_id: number; member_number: string; title_key: string; amount_cents: string }>
+  ignore_origin?: string | null
   ignore_note?: string | null
+  /** Avízo, jehož pohyb převzal oficiální výpis (jen detail výpisu). */
+  notice_superseded?: boolean
+  resolution?: 'payroll' | 'transfer' | 'outside_saldo' | 'membership' | null
+  match_available?: boolean
+  ignore_available?: boolean
   match_status: MatchStatus
   /** Kód důvodu posledního neúspěšného automatického párování (#46), např. `no_invoice_with_vs`. */
   match_reason?: string | null
   matched_at: string | null
   /** Datum pohybu nemá otevřené účetní období nebo spadá do účetního zámku. */
   period_closed?: boolean
+  /** Dimenze pohybu (typ → hodnota); jen u firmy se zapnutými dimenzemi. */
+  dimensions?: import('./dimensions').DimensionMap
+  /** Typy z `dimensions`, které pohybu zapsalo pravidlo účtování (ostatní jsou zadané ručně). */
+  rule_dimension_types?: number[]
   /** Stav zaúčtování transakce (Epic AUTOMATIZACE) — jen u double_entry firmy, jinak null. */
   posting?: {
-    status: 'posted' | 'suggested' | null
+    status?: 'posted' | 'suggested' | null
+    counter_account_codes?: string[]
     payroll_matched?: boolean
+    /** Zaúčtováno mimo saldokontní účty (daň, odvod, poplatek, splátka) — pohyb doklad nečeká. */
+    outside_saldo?: boolean
     payroll_posting_blocked?: boolean
     journal_entry_id?: number
     document_no?: string
+    /** Poznámky zápisu `journal_entry_id` (připnuté první) — žijí v deníku, pohyb je jen ukazuje. */
+    journal_notes?: BankTransactionJournalNote[]
     automated?: boolean
     automation_source?: 'rule' | 'learned' | 'payment_match' | 'transfer' | 'detector' | 'schedule' | 'knn' | 'llm'
     suggestion_id?: number
@@ -116,10 +191,18 @@ export interface BankTransaction {
     debit_account_code?: string
     credit_account_code?: string
     note?: string
+    /** Zdůvodnění čekajícího AI návrhu (LLM text, u KNN „looks_like:#id"). */
+    ai_reasoning?: string | null
+    ai_confidence_band?: 'suggest' | 'review' | null
+    /** AI pohyb neklasifikovala: zúčtovací případ, patří spárovat nebo k němu vytvořit doklad. */
+    ai_hint?: 'settlement_case'
+    ai_hint_reason?: 'history' | 'institution' | 'known_partner' | string
     transfer?: {
       direction: 'out' | 'in'
       own_account_label: string | null
       pair: { tx_id: number; statement_id: number; posted_at: string; entry_id: number | null } | null
+      /** Převod mezi účty v různých měnách: automatika ho jen označí, zaúčtuje se ručně. */
+      cross_currency?: boolean
     }
   } | null
 }
@@ -130,6 +213,11 @@ export interface MatchPostingResult {
   reason?: string
 }
 
+export interface PayoutAllocation {
+  invoice_id: number
+  amount_cents: number
+}
+
 /** Jedna vystavená faktura uhrazená bankovní transakcí (z invoice_payments). */
 export interface MatchedInvoice {
   invoice_id: number
@@ -137,6 +225,18 @@ export interface MatchedInvoice {
   invoice_type: string
   amount: number
   client_name: string | null
+}
+
+export interface MatchedOtherItem {
+  other_item_id: number
+  document_no: string | null
+  side: 'receivable' | 'payable'
+  partner_name: string | null
+  amount: number
+  /** Měna úhrady položky (EUR položka může být hrazená korunovým pohybem). */
+  currency?: string
+  /** EUR úhrada zaúčtovala celý pohyb, žádná jeho část nezbývá pro další přiřazení. */
+  whole_movement?: boolean
 }
 
 export interface MatchedPurchaseInvoice {
@@ -149,8 +249,20 @@ export interface MatchedPurchaseInvoice {
 
 /** Kandidát na spárování dle částky + data (±14 dní, fallback ±90 dní) — vystavená i přijatá faktura. */
 export interface MatchCandidate {
-  type: 'invoice' | 'purchase_invoice'
+  /** `other_item` = ostatní pohledávka/závazek (kandidáti z /accounting/other-items/bank-candidates). */
+  type: 'invoice' | 'purchase_invoice' | 'other_item'
   id: number
+  /** Jen u `other_item`: strana položky. */
+  side?: 'receivable' | 'payable'
+  /** Jen u `other_item`: síla shody 0 až 100, důvody a splátka, jejíž zbytek odpovídá platbě. */
+  requires_payment_components?: boolean
+  /** Jen u EUR `other_item`: úhradu jde rozdělit na jistinu, úrok a poplatek (bez kalendáře splátek). */
+  allows_payment_components?: boolean
+  /** Jen u EUR `other_item` a korunového pohybu: banka měnu převedla, zadává se částka v EUR. */
+  requires_foreign_amount?: boolean
+  match_score?: number
+  match_reasons?: Array<'variable_symbol' | 'counterparty_account' | 'installment_amount' | 'installment_due' | 'remaining_amount'>
+  installment?: { id: number; position: number; due_on: string; remaining_amount: number } | null
   ref: string | null
   amount: number
   currency: string
@@ -197,6 +309,10 @@ export interface MatchSignalMap { [signal: string]: number }
 
 export interface MatchSuggestionCandidate {
   type: 'invoice' | 'purchase_invoice' | 'split'
+  /** Pořadí kandidáta v uloženém návrhu (pro potvrzení); chybí u starší odpovědi. */
+  index?: number
+  /** Po vyřazení uhrazených kandidátů zbyl jediný — doporučené párování. */
+  recommended?: boolean
   invoice_id: number | null
   invoice_ids: number[] | null
   purchase_invoice_id: number | null
@@ -212,6 +328,8 @@ export interface MatchSuggestionCandidate {
     currency: string
     due_date: string | null
     paid: boolean
+    /** Faktura s pozastávkou: část k úhradě nyní (k úhradě − pozastávka). */
+    amount_now?: number | null
   }
 }
 
@@ -254,6 +372,8 @@ export interface BankStatementDetail extends BankStatement {
   /** Počet transakcí VÝPISU (ne jen načtené stránky) čekajících na návrh zaúčtování. */
   pending_posting_count: number
   notice_summary: BankStatementNoticeSummary | null
+  /** Text chyby, kterou skončilo zpracování pohybů po importu. */
+  processing_error?: string | null
 }
 
 export interface BankTransactionsParams {
@@ -261,24 +381,64 @@ export interface BankTransactionsParams {
   per_page?: number
   status?: MatchStatus | ''
   posting_status?: PostingFilter | ''
+  sort?: BankTransactionSortKey
+  direction?: 'asc' | 'desc'
 }
 
 /**
- * Varování z importu výpisu — dnes jen jeden kód: soubor obsahoval pohyby, které
- * se shodují (fingerprint) s už evidovanými, takže se nezaložily. `parsed/inserted/
- * skipped` jsou přesná čísla ze StatementImporter, FE si z nich sám poskládá hlášku
- * (viz `bank.warning.transactions_skipped_as_duplicate` v i18n) — `message` je
- * jen český text pro activity_log, na UI se nepoužívá (chybí EN varianta).
+ * Varování z importu výpisu:
+ * - `transactions_skipped_as_duplicate`: soubor obsahoval pohyby, které se shodují
+ *   (fingerprint) s už evidovanými, takže se nezaložily. `parsed/inserted/skipped`
+ *   jsou přesná čísla ze StatementImporter.
+ * - `processing_failed`: výpis je uložený, ale párování a zaúčtování pohybů selhalo
+ *   (`error` = text chyby). Dokončí ho „Znovu spárovat".
+ * - `imported_balances_rebased`: první výpis banky na účtu dorovnal stavy výpisů převzatých
+ *   z jiného programu (`shift`, `statements`, `opening` = vypočtený počáteční stav, `currency` = měna účtu).
+ * - `imported_balances_rebase_held`: posun převzatých výpisů je příliš velký, bez potvrzení se neprovedl.
+ * - `imported_balances_rebase_mixed`: převzaté výpisy se stejným číslem účtu pocházejí z různých
+ *   účtů původního programu (`sources`), stavy se neposunuly.
+ * - `transactions_skipped_as_migrated`: výpis v PDF nezaložil pohyby z období `since`–`until`,
+ *   které na účet převzal převod z jiného programu (`skipped` = počet přeskočených).
+ * FE si hlášku skládá z i18n — `message` je jen český text pro activity_log.
  */
 export interface ImportWarning {
-  code: 'transactions_skipped_as_duplicate'
+  code: 'transactions_skipped_as_duplicate' | 'transactions_skipped_as_migrated' | 'processing_failed' | 'imported_balances_rebased'
+    | 'imported_balances_rebase_held' | 'imported_balances_rebase_mixed'
   message?: string
+  error?: string
   parsed?: number
   inserted?: number
   skipped?: number
+  shift?: number
+  statements?: number
+  currency?: string
+  sources?: string[]
+  opening?: number
+  since?: string
+  until?: string
 }
 
+export interface IgnoreNoticeCandidate {
+  index: number
+  notice_id: number
+  posted_at: string
+  notice_date: string
+  amount: number
+  currency: string
+  variable_symbol: string | null
+  counterparty: string | null
+  counterparty_account: string
+  reason: 'variable_symbol' | 'counterparty_account'
+  ignore_note: string | null
+}
+export interface IgnoreNoticePreview {
+  fingerprint: string
+  candidates: IgnoreNoticeCandidate[]
+}
+export type IgnoreNoticeDecision = { skip: true } | { fingerprint: string; selected: number[] }
+
 export interface ImportResult {
+  ignored_transferred?: number
   statement_id: number
   transactions: number
   matched: number
@@ -295,6 +455,11 @@ export interface ImportResult {
   /** Neprázdné jen když `skipped_duplicates > 0` a výpis NENÍ celý duplicitní —
    *  to je podezřelé (přeskočené pohyby v jinak novém souboru), ne očekávaná duplicita. */
   warnings?: ImportWarning[]
+  /** Pohyby jsou uložené, ale jejich zpracování selhalo (viz `warnings`). */
+  processing_failed?: boolean
+  /** Účet výpisu patří jiné firmě uživatele: výpis se naimportoval do ní. */
+  target_supplier_id?: number
+  target_supplier_name?: string | null
 }
 
 /** Kandidát účtu při shodném čísle ve více měnách nebo bankách (#167/#206). */
@@ -324,6 +489,8 @@ export interface BankStatementPage {
   accounts: BankAccountOption[]
   /** Je v cfg.php nastavené adresářové skenování (bank_import.scan_root)? Řídí tlačítko „Skenovat adresář". */
   scan_configured: boolean
+  /** Počet výpisů s nezpracovanými pohyby přes celý scope (bez filtrů a stránkování). */
+  processing_failed_statements?: number
 }
 
 export interface BankListParams {
@@ -385,6 +552,26 @@ export interface AccountBalancesResponse {
   missing_rates: string[]
 }
 
+/** Shodné s BankStatementAction::MATCH_SUGGESTIONS_BATCH_LIMIT. */
+export const MATCH_SUGGESTIONS_BATCH_LIMIT = 200
+
+const pendingMatchSuggestionChunks = new Map<string, Promise<{ suggestions: MatchSuggestion[] }>>()
+
+/** Souběžné dotazy na tytéž návrhy párování (téže firmy) sdílí jeden rozběhnutý požadavek. */
+function shareMatchSuggestionRequest(scope: string, run: () => Promise<{ suggestions: MatchSuggestion[] }>): Promise<{ suggestions: MatchSuggestion[] }> {
+  const key = `${requestSupplierId() ?? ''}:${scope}`
+  const pending = pendingMatchSuggestionChunks.get(key)
+  if (pending) return pending
+  const request = run().finally(() => { pendingMatchSuggestionChunks.delete(key) })
+  pendingMatchSuggestionChunks.set(key, request)
+  return request
+}
+
+function fetchMatchSuggestionChunk(ids: number[]): Promise<{ suggestions: MatchSuggestion[] }> {
+  return shareMatchSuggestionRequest(`batch:${ids.join(',')}`, () =>
+    api.get<{ suggestions: MatchSuggestion[] }>('/bank-match-suggestions', { params: { statement_ids: ids.join(',') } }).then(r => r.data))
+}
+
 export const bankApi = {
   list: (params: BankListParams = {}) =>
     api.get<BankStatementPage>('/bank-statements', { params: {
@@ -405,6 +592,7 @@ export const bankApi = {
       ...(params.per_page ? { per_page: params.per_page } : {}),
       ...(params.status ? { status: params.status } : {}),
       ...(params.posting_status ? { posting_status: params.posting_status } : {}),
+      ...(params.sort ? { sort: params.sort, direction: params.direction ?? 'asc' } : {}),
     } }).then(r => r.data),
   /** Přehled zůstatků na účtech dle GPC výpisů (tabulka + měsíční vývoj + CZK součet). */
   accountBalances: () =>
@@ -414,9 +602,10 @@ export const bankApi = {
    * u víceměnového účtu se sdíleným číslem účtu, kdy server vrátí 409
    * `ambiguous_account_currency` se seznamem kandidátů (#167).
    */
-  upload: (file: File, accountId?: number, reconciliationConfirmations: string[] = []) => {
+  upload: (file: File, accountId?: number, reconciliationConfirmations: string[] = [], ignoreDecision?: IgnoreNoticeDecision) => {
     const fd = new FormData()
     fd.append('file', file)
+    if (ignoreDecision !== undefined) fd.append('ignore_decision', JSON.stringify(ignoreDecision))
     if (accountId !== undefined) fd.append('account_id', String(accountId))
     if (reconciliationConfirmations.length > 0) {
       fd.append('reconciliation_confirmations', JSON.stringify(reconciliationConfirmations))
@@ -429,28 +618,63 @@ export const bankApi = {
    * Nahraje a rozparsuje PDF výpis banky bez GPC/ABO exportu (Creditas jako první,
    * rozšiřitelné). Stejná 409 `ambiguous_account_currency` volba účtu jako `upload()`.
    */
-  importPdf: (file: File, accountId?: number) => {
+  importPdf: (file: File, accountId?: number, ignoreDecision?: IgnoreNoticeDecision) => {
     const fd = new FormData()
     fd.append('file', file)
+    if (ignoreDecision !== undefined) fd.append('ignore_decision', JSON.stringify(ignoreDecision))
     if (accountId !== undefined) fd.append('account_id', String(accountId))
     return api.post<ImportResult>('/bank-statements/upload-pdf', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     }).then(r => r.data)
   },
   /** `fallback=true` = v ±14 dnech nic nesedělo, vráceny širší (±90 dní) a/nebo cross-currency návrhy. */
-  matchCandidates: (txId: number) =>
-    api.get<{ candidates: MatchCandidate[]; fallback: boolean }>(`/bank-transactions/${txId}/match-candidates`)
+  matchCandidates: (txId: number, search?: string, batch?: boolean) =>
+    api.get<{ candidates: MatchCandidate[]; fallback: boolean }>(`/bank-transactions/${txId}/match-candidates`, { params: { search, batch: batch ? '1' : undefined } })
       .then(r => r.data),
-  matchManual: (txId: number, ref: { invoiceId?: number; purchaseInvoiceId?: number; varsymbol?: string }) =>
-    api.post<{ matched: true; paid_at?: string; purchase_invoice_id?: number; posting?: MatchPostingResult | null }>(`/bank-transactions/${txId}/match`, {
+  paymentCandidates: (params: { invoiceId?: number; purchaseInvoiceId?: number; search?: string; page?: number; batch?: boolean }) =>
+    api.get<{ items: BankPaymentCandidate[]; total: number; page: number; pages: number; limit: number }>('/bank-transactions/payment-candidates', {
+      params: { invoice_id: params.invoiceId, purchase_invoice_id: params.purchaseInvoiceId, search: params.search, page: params.page, batch: params.batch ? '1' : undefined },
+    }).then(r => r.data),
+  previewBatchMatch: (target: BankBatchMatchTarget, ids: number[]) =>
+    api.post<BankBatchMatchPreview>('/bank-transactions/match-document-batch', {
+      [target.type === 'invoice' ? 'invoice_id' : 'purchase_invoice_id']: target.id,
+      transaction_ids: ids,
+    }).then(r => r.data),
+  confirmBatchMatch: (target: BankBatchMatchTarget, ids: number[], version: string) =>
+    api.post<BankBatchMatchResult>('/bank-transactions/match-document-batch', {
+      [target.type === 'invoice' ? 'invoice_id' : 'purchase_invoice_id']: target.id,
+      transaction_ids: ids,
+      confirm_version: version,
+    }).then(r => r.data),
+  matchDocument: (txId: number, ref: { invoiceId?: number; purchaseInvoiceId?: number; forceAdvanceFinal?: boolean }) =>
+    api.post<{
+      matched: true; paid_at?: string; purchase_invoice_id?: number; posting?: MatchPostingResult | null
+      partial_payment?: boolean; remaining?: number; currency?: string
+    }>(`/bank-transactions/${txId}/match-document`, {
+      ...(ref.invoiceId ? { invoice_id: ref.invoiceId } : {}),
+      ...(ref.purchaseInvoiceId ? { purchase_invoice_id: ref.purchaseInvoiceId } : {}),
+      ...(ref.forceAdvanceFinal ? { force_advance_final: true } : {}),
+    }).then(r => r.data),
+  /** `forceAdvanceFinal` = vědomé párování platby neuhrazené zálohy s konečnou fakturou (po potvrzení). */
+  matchManual: (txId: number, ref: { invoiceId?: number; purchaseInvoiceId?: number; varsymbol?: string; forceAdvanceFinal?: boolean }) =>
+    api.post<{
+      matched: true; paid_at?: string; purchase_invoice_id?: number; posting?: MatchPostingResult | null
+      /** Přijatá faktura: platba nepokryla zbytek, doklad zůstal částečně uhrazený. */
+      partial_payment?: boolean; remaining?: number; currency?: string
+    }>(`/bank-transactions/${txId}/match`, {
       ...(ref.invoiceId ? { invoice_id: ref.invoiceId } : {}),
       ...(ref.purchaseInvoiceId ? { purchase_invoice_id: ref.purchaseInvoiceId } : {}),
       ...(ref.varsymbol ? { varsymbol: ref.varsymbol } : {}),
+      ...(ref.forceAdvanceFinal ? { force_advance_final: true } : {}),
     }).then(r => r.data),
   /** Sloučená úhrada: jedna příchozí platba → více vystavených faktur (téhož klienta). */
   matchMultiple: (txId: number, invoiceIds: number[]) =>
     api.post<{ matched: true; split: true; paid_at?: string; invoice_ids: number[]; final_draft_ids?: number[]; posting?: MatchPostingResult | null }>(
       `/bank-transactions/${txId}/match`, { invoice_ids: invoiceIds },
+    ).then(r => r.data),
+  matchPayout: (txId: number, allocations: PayoutAllocation[]) =>
+    api.post<{ matched: true; posting?: MatchPostingResult | null }>(
+      `/bank-transactions/${txId}/match`, { payout_allocations: allocations },
     ).then(r => r.data),
   matchMultiplePurchases: (txId: number, purchaseInvoiceIds: number[]) =>
     api.post<{ matched: true; split: true; purchase_invoice_ids: number[]; posting?: MatchPostingResult | null }>(
@@ -469,7 +693,21 @@ export const bankApi = {
       } },
     ).then(r => r.data),
   matchSuggestions: (statementId: number) =>
-    api.get<{ suggestions: MatchSuggestion[] }>(`/bank-statements/${statementId}/match-suggestions`).then(r => r.data),
+    shareMatchSuggestionRequest(`statement:${statementId}`, () =>
+      api.get<{ suggestions: MatchSuggestion[] }>(`/bank-statements/${statementId}/match-suggestions`).then(r => r.data)),
+  /**
+   * Návrhy párování pro více výpisů najednou (stránka „Všechny pohyby"). Jeden
+   * požadavek na dávku až {@link MATCH_SUGGESTIONS_BATCH_LIMIT} výpisů; souběžný dotaz
+   * na tutéž sadu výpisů sdílí rozběhnutý požadavek místo nového.
+   */
+  matchSuggestionsBatch: (statementIds: number[]) => {
+    const ids = [...new Set(statementIds.filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b)
+    if (ids.length === 0) return Promise.resolve({ suggestions: [] as MatchSuggestion[] })
+    const chunks: number[][] = []
+    for (let i = 0; i < ids.length; i += MATCH_SUGGESTIONS_BATCH_LIMIT) chunks.push(ids.slice(i, i + MATCH_SUGGESTIONS_BATCH_LIMIT))
+    return Promise.all(chunks.map(fetchMatchSuggestionChunk))
+      .then(parts => ({ suggestions: parts.flatMap(part => part.suggestions) }))
+  },
   acceptMatchSuggestion: (id: number, candidate: number) =>
     api.post<{ matched: true; posting?: MatchPostingResult | null }>(
       `/bank-match-suggestions/${id}/accept`, { candidate_index: candidate },
@@ -478,17 +716,27 @@ export const bankApi = {
     api.post<{ rejected: true }>(
       `/bank-match-suggestions/${id}/reject`, reason ? { reason } : {},
     ).then(r => r.data),
+  unignore: (txId: number) => api.post<{ unmatched: true }>(`/bank-transactions/${txId}/unignore`).then(r => r.data),
+  /** Ruční zadání (nebo smazání: obě hodnoty null) původní částky pohybu v cizí měně. */
+  setOriginalAmount: (txId: number, amount: string | null, currency: string | null) =>
+    api.put<{ original_amount: number | null; original_currency: string | null; posting: MatchPostingResult | { action: string; reason?: string; message?: string } | null }>(
+      `/bank-transactions/${txId}/original-amount`, { amount, currency },
+    ).then(r => r.data),
   ignore: (txId: number, note: string | null = null) =>
     api.post<{ ignored: true; ignore_note: string | null }>(`/bank-transactions/${txId}/ignore`, { note }).then(r => r.data),
   unmatch: (txId: number) =>
     api.post<{ unmatched: true }>(`/bank-transactions/${txId}/unmatch`, {}).then(r => r.data),
+  deleteTransaction: (txId: number) =>
+    api.delete<{ deleted: true; statement_id: number }>(`/bank-transactions/${txId}`).then(r => r.data),
   createPurchaseInvoice: (txId: number, vendorId: number) =>
     api.post<{ purchase_invoice_id: number; vendor_id: number; currency: string }>(
       `/bank-transactions/${txId}/create-purchase-invoice`, { vendor_id: vendorId },
     ).then(r => r.data),
   rematch: (statementId: number) =>
-    api.post<{ considered: number; newly_matched: number; newly_partial: number; still_unmatched: number }>(
-      `/bank-statements/${statementId}/rematch`, {}).then(r => r.data),
+    api.post<{
+      considered: number; newly_matched: number; newly_partial: number
+      still_unmatched: number; taken_over: number; superseded: number
+    }>(`/bank-statements/${statementId}/rematch`, {}).then(r => r.data),
   scan: () => api.post<{ scanned: number; imported: number; duplicate: number; errors: number }>(
     '/bank-statements/scan', {},
   ).then(r => r.data),
@@ -502,6 +750,18 @@ export const bankApi = {
     const base = api.defaults.baseURL ?? ''
     return `${base.replace(/\/$/, '')}/bank-statements/${id}/export-gpc`
   },
+  unmatchedAllExportUrl: (params: { year?: number; q?: string; account?: string; posting_status?: PostingFilter; sort?: BankTransactionSortKey; direction?: 'asc' | 'desc' }) => {
+    const query = new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))
+    return `/api/bank-statements/export-unmatched?${query}`
+  },
+  unmatchedExportUrl: (id: number): string => {
+    const base = api.defaults.baseURL ?? ''
+    return `${base.replace(/\/$/, '')}/bank-statements/${id}/export-unmatched`
+  },
+  unmatchedRecipients: (id: number) =>
+    api.get<{ to: string[]; count: number; account: string }>(`/bank-statements/${id}/unmatched-recipients`).then(r => r.data),
+  sendUnmatched: (id: number) =>
+    api.post<{ sent_to: string[]; count: number; deferred: boolean }>(`/bank-statements/${id}/send-unmatched`, { confirmed: true }).then(r => r.data),
   downloadUrl: (id: number): string => {
     const base = api.defaults.baseURL ?? ''
     return `${base.replace(/\/$/, '')}/bank-statements/${id}/download`

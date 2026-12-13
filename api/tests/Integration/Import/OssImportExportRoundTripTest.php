@@ -90,7 +90,7 @@ final class OssImportExportRoundTripTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db       = $c->get(Connection::class);
             $this->import   = $c->get(InvoiceImportService::class);
             $this->exporter = $c->get(PohodaXmlExporter::class);
@@ -574,7 +574,7 @@ final class OssImportExportRoundTripTest extends TestCase
     {
         $numeric = (string) preg_replace('/\D+/', '', $varsymbol);
         $xml = (string) preg_replace(
-            '~(<inv:number>\s*<typ:numberRequested>)[^<]*(</typ:numberRequested>)~',
+            '~(<inv:number[^>]*>\s*<typ:numberRequested[^>]*>)[^<]*(</typ:numberRequested>)~',
             '${1}' . $varsymbol . '${2}',
             $xml,
         );

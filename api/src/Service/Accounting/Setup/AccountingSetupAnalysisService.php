@@ -19,6 +19,21 @@ use PDO;
 
 final class AccountingSetupAnalysisService
 {
+    /** Pravidlo z historie předbíhá katalog (100) i AI (90); nižší číslo = dřív. */
+    private const HISTORY_RULE_PRIORITY = 40;
+    /** Katalogové pravidlo vznikne až z tolika položek (stejně jako pravidlo z historie). */
+    private const CATALOG_MIN_OCCURRENCES = 3;
+    /** Bezpečný návrh (předvybraný a připomínaný): shoda, počet dokladů a stáří posledního. */
+    public const SAFE_MIN_SHARE = 0.95;
+    public const SAFE_MIN_DOCUMENTS = 5;
+    public const SAFE_MAX_AGE_MONTHS = 12;
+    /** Kolik nezařazených položek a dodavatelů nese kontrola dat jako podklad k opravě. */
+    private const UNCLASSIFIED_SAMPLE_LIMIT = 100;
+
+    /** @var array<string,true> zamítnuté otisky firmy (`typ|otisk`) pro právě běžící analýzu */
+    private array $rejected = [];
+    private int $rejectedSkipped = 0;
+
     public function __construct(
         private readonly Connection $db,
         private readonly ImportJobRepository $jobs,
@@ -48,12 +63,18 @@ final class AccountingSetupAnalysisService
             : (int) $run['id'];
 
         try {
+            $this->rejected = $this->setup->rejectedSignatures($supplierId);
+            $this->rejectedSkipped = 0;
+            $asOf = !empty($params['date_to']) ? (string) $params['date_to'] : date('Y-m-d');
             $rows = $this->items($supplierId, $params);
             $this->jobs->updateProgress($jobId, ['total_items' => count($rows), 'current_step' => 'purchase_invoices']);
             $catalog = $this->catalog->active($catalogVersion);
             $activeExpenseRules = $this->expenseRules->activeFor($supplierId);
             $chart = $this->chartState($supplierId);
-            $fixedAssetAnalytic = $this->analyticForGroup($chart, 'fixed_asset', 'fixed_asset');
+            $posted = $this->postedCostAccounts($supplierId, $params);
+            $accountUsage = self::accountUsage($chart, $posted);
+            $fixedAssetAnalytic = $this->analyticForGroup($chart, 'fixed_asset', 'fixed_asset')
+                ?? self::mostUsedAnalytic($accountUsage, '042');
             $fixedAssetCount = 0;
             $fixedAssetAmount = 0.0;
             $groups = [];
@@ -66,11 +87,22 @@ final class AccountingSetupAnalysisService
             $created = 0;
             $unclassifiedRows = [];
 
+            $this->jobs->updateProgress($jobId, ['current_step' => 'posting_history']);
+            $history = $this->historyRules($runId, $supplierId, $posted, $rows, $chart, $activeExpenseRules, $asOf);
+            $created += $history['created'];
+            $historyCovered = $history['covered_item_ids'];
+            $historyVendors = $history['vendor_ids'];
+            $this->jobs->updateProgress($jobId, ['current_step' => 'purchase_invoices']);
+
             foreach ($rows as $index => $row) {
                 if ($this->jobs->isCancelRequested($jobId)) {
                     $this->jobs->markCancelled($jobId);
                     return;
                 }
+                $coveredByHistory = isset($historyCovered[(int) $row['id']]);
+                // Dodavatel s pravidlem z historie: jeho položky řídí historie, katalog by
+                // jí jen konkuroval jiným účtem.
+                $historyVendor = $row['vendor_id'] !== null && isset($historyVendors[(int) $row['vendor_id']]);
                 $description = (string) $row['description'];
                 $normalized = BankMessageNormalizer::normalizeKeepDigits($description);
                 $matched = self::matchCatalog($normalized, $catalog);
@@ -85,7 +117,7 @@ final class AccountingSetupAnalysisService
                     $year,
                 );
 
-                if ($suggestion === null) {
+                if ($suggestion === null && !$coveredByHistory) {
                     $unclassified++;
                     $unclassifiedRows[] = $row;
                 }
@@ -103,7 +135,10 @@ final class AccountingSetupAnalysisService
                     }
                 }
 
-                if ($matched !== null && $suggestion !== null) {
+                // Položku pokrývá pravidlo ze zaúčtované historie: katalogový odhad by mu
+                // jen konkuroval (a kandidát na majetek u něčeho, co se roky účtovalo do
+                // nákladů, je šum).
+                if ($matched !== null && $suggestion !== null && !$coveredByHistory && !$historyVendor) {
                     $ruleKind = self::baseRuleKind($matched, $suggestion->kind->value);
                     $groupVendorId = self::groupingVendorId($ruleKind, $row['vendor_id']);
                     $key = implode('|', [
@@ -140,7 +175,7 @@ final class AccountingSetupAnalysisService
                     if ($suggestion->kind->value === 'fixed_asset') {
                         $limit = $this->classification->assetLimitForYear($year);
                         $signature = hash('sha256', 'asset|' . $row['id'] . '|' . $year . '|' . $limit);
-                        $this->setup->addProposal(
+                        $this->propose(
                             $runId, $supplierId, 'asset_candidate', $signature,
                             'Kandidát na dlouhodobý majetek', $suggestion->confidence, 1,
                             abs((float) $row['total_without_vat']) * self::fxRate($row['exchange_rate']),
@@ -171,14 +206,12 @@ final class AccountingSetupAnalysisService
 
             $chartProposals = [];
             foreach ($groups as &$group) {
-                if ($group['count'] < 2) {
+                if ($group['count'] < self::CATALOG_MIN_OCCURRENCES) {
                     continue;
                 }
                 $analytic = $this->analyticForGroup($chart, (string) $group['concept'], (string) $group['kind']);
                 if ($analytic === null) {
-                    if (!$this->isAnalyticAccount($chart, $group['account'])) {
-                        $group['account'] = null;
-                    }
+                    $group['account'] = $this->catalogTargetFromHistory($chart, $accountUsage, $group);
                     continue;
                 }
                 $group['account'] = $analytic['account_code'];
@@ -199,15 +232,16 @@ final class AccountingSetupAnalysisService
             }
 
             foreach ($chartProposals as $proposal) {
-                $signature = hash('sha256', self::canonicalJson($proposal));
-                $this->setup->addProposal(
-                    $runId, $supplierId, 'chart_account', $signature,
+                $payload = array_diff_key($proposal, ['occurrence_count' => true, 'affected_amount' => true, 'create' => true]);
+                if ($this->propose(
+                    $runId, $supplierId, 'chart_account', AccountingSetupProposalSignature::chartAccount($payload),
                     'Nová analytika ' . $proposal['account_code'] . ' - ' . $proposal['name'],
                     0.88, (int) ($proposal['occurrence_count'] ?? 0), (float) ($proposal['affected_amount'] ?? 0),
-                    array_diff_key($proposal, ['occurrence_count' => true, 'affected_amount' => true, 'create' => true]),
+                    $payload,
                     ['reason' => 'flat_chart', 'parent_account_code' => $proposal['parent_account_code'], 'source' => 'catalog'],
-                );
-                $created++;
+                )) {
+                    $created++;
+                }
             }
 
             $aiSummary = [
@@ -233,6 +267,7 @@ final class AccountingSetupAnalysisService
                         (array) ($aiResult['recommendations'] ?? []),
                         $sampleSet['rows_by_sample'],
                         $chart,
+                        $accountUsage,
                         self::reservedAnalyticCodes($chartProposals),
                         $activeExpenseRules,
                         isset($chartProposals['042.100']),
@@ -266,7 +301,7 @@ final class AccountingSetupAnalysisService
             }
 
             foreach ($groups as $group) {
-                if ($group['count'] < 2) {
+                if ($group['count'] < self::CATALOG_MIN_OCCURRENCES) {
                     continue;
                 }
                 if (!$this->isAnalyticAccount($chart, $group['account'])
@@ -288,14 +323,14 @@ final class AccountingSetupAnalysisService
                 if ($this->hasEquivalentExpenseRule($activeExpenseRules, $proposal)) {
                     continue;
                 }
-                $signature = hash('sha256', self::canonicalJson($proposal));
-                $this->setup->addProposal(
-                    $runId, $supplierId, 'expense_rule', $signature,
+                if ($this->propose(
+                    $runId, $supplierId, 'expense_rule', AccountingSetupProposalSignature::expense($proposal),
                     $proposal['name'], $group['confidence'], $group['count'], $group['amount'],
                     $proposal,
                     ['samples' => $group['samples'], 'concept' => $group['concept'], 'source' => 'catalog'],
-                );
-                $created++;
+                )) {
+                    $created++;
+                }
             }
 
             $postingTargets = $this->postingTargets($chart, $groups);
@@ -317,41 +352,70 @@ final class AccountingSetupAnalysisService
                     'debit_account_code' => $targetAccount,
                     'credit_account_code' => '321',
                 ];
-                $this->setup->addProposal(
-                    $runId, $supplierId, 'posting_rule', hash('sha256', self::canonicalJson($proposal)),
+                if ($this->propose(
+                    $runId, $supplierId, 'posting_rule', AccountingSetupProposalSignature::postingRule($proposal),
                     'Předkontace pro ' . self::expenseKindLabel($kindValue) . ' na ' . $targetAccount . '/321',
                     0.88, 0, 0.0, $proposal,
-                    ['reason' => 'analytic_default', 'expense_kind' => $kindValue, 'source' => 'catalog'],
-                );
-                $created++;
+                    [
+                        'reason' => 'analytic_default', 'expense_kind' => $kindValue, 'source' => 'catalog',
+                        'current_debit_account_code' => $current['debit_account_code'] ?? null,
+                        'current_credit_account_code' => $current['credit_account_code'] ?? null,
+                    ],
+                )) {
+                    $created++;
+                }
             }
 
             $this->jobs->updateProgress($jobId, ['current_step' => 'bank_rules']);
-            $bank = $this->bankProposals->analyze($supplierId, (int) ($params['months_back'] ?? 60), true);
+            $bank = $this->bankProposals->analyze($supplierId, (int) ($params['months_back'] ?? 60), true, true);
+            $bankCreated = 0;
             foreach ((array) ($bank['clusters'] ?? []) as $cluster) {
                 $proposal = (array) ($cluster['proposal'] ?? []);
                 if (($proposal['debit_account_code'] ?? null) === null || ($proposal['credit_account_code'] ?? null) === null) {
                     continue;
                 }
-                $signature = hash('sha256', self::canonicalJson($proposal));
-                $this->setup->addProposal(
-                    $runId, $supplierId, 'bank_rule', $signature,
-                    (string) ($proposal['name'] ?? 'Bankovní pravidlo'), 0.9,
-                    (int) ($cluster['tx_count'] ?? 0), 0.0, $proposal,
-                    ['first_seen' => $cluster['first_seen'] ?? null, 'last_seen' => $cluster['last_seen'] ?? null, 'source' => 'history'],
-                );
-                $created++;
+                $confidence = (float) ($cluster['confidence'] ?? 0.0);
+                $agreeing = (int) ($cluster['agreeing_count'] ?? 0);
+                if ($this->propose(
+                    $runId, $supplierId, 'bank_rule', AccountingSetupProposalSignature::bank($proposal),
+                    (string) ($proposal['name'] ?? 'Bankovní pravidlo'), $confidence,
+                    (int) ($cluster['tx_count'] ?? 0), (float) ($cluster['amount_total'] ?? 0.0), $proposal,
+                    [
+                        'source' => 'history',
+                        'first_seen' => $cluster['first_seen'] ?? null,
+                        'last_seen' => $cluster['last_seen'] ?? null,
+                        'counterparty_name' => $cluster['counterparty_name'] ?? null,
+                        'counterparty_account' => $cluster['counterparty_account'] ?? null,
+                        'counterparty_bank' => $cluster['counterparty_bank'] ?? null,
+                        'variable_symbol' => $cluster['variable_symbol'] ?? null,
+                        'message_prefix' => $cluster['message_prefix'] ?? null,
+                        'amount_min' => $cluster['amount_min'] ?? null,
+                        'amount_max' => $cluster['amount_max'] ?? null,
+                        'posted' => (int) ($cluster['posted_count'] ?? 0),
+                        'agreeing' => $agreeing,
+                        'paired' => (int) ($cluster['paired_count'] ?? 0),
+                        'open_recent' => (int) ($cluster['open_recent_count'] ?? 0),
+                        'samples' => $cluster['recent_samples'] ?? [],
+                    ],
+                    self::isSafe($confidence, $agreeing, (string) ($cluster['last_seen'] ?? ''), $asOf),
+                )) {
+                    $created++;
+                    $bankCreated++;
+                }
             }
 
             if ($unclassified > 0) {
-                $this->setup->addProposal(
+                if ($this->propose(
                     $runId, $supplierId, 'data_quality', hash('sha256', 'unclassified|' . $unclassified),
-                    'Položky bez spolehlivé klasifikace', 0.0, $unclassified, 0.0,
-                    ['code' => 'unclassified_items'], ['count' => $unclassified, 'source' => 'history'],
-                );
-                $created++;
+                    'Položky bez spolehlivé klasifikace', 0.0, $unclassified, self::rowsAmount($unclassifiedRows),
+                    ['code' => 'unclassified_items'],
+                    ['count' => $unclassified, 'source' => 'history'] + self::unclassifiedEvidence($unclassifiedRows),
+                )) {
+                    $created++;
+                }
             }
 
+            $locked = $this->lockedDocumentCount($supplierId, $params);
             $summary = [
                 'documents' => count(array_unique(array_column($rows, 'purchase_invoice_id'))),
                 'items' => count($rows),
@@ -360,6 +424,7 @@ final class AccountingSetupAnalysisService
                 'classification_coverage_pct' => self::coveragePct(count($rows), $unclassified),
                 'catalog_version' => $catalogVersion,
                 'catalog_locales' => ['cs', 'sk', 'de', 'en'],
+                'history' => $history['summary'],
                 'ai' => $aiSummary,
                 'validation' => [
                     'kind_scorable' => $storedScorable,
@@ -367,7 +432,15 @@ final class AccountingSetupAnalysisService
                     'account_scorable' => $accountScorable,
                     'account_agreement_pct' => $accountScorable === 0 ? null : round(100 * $accountAgreement / $accountScorable, 1),
                 ],
-                'locked_period_documents' => $this->lockedDocumentCount($supplierId, $params),
+                'locked_period_documents' => $locked['locked'],
+                'period_documents_total' => $locked['total'],
+                'bank' => [
+                    'analyzed_tx' => (int) ($bank['analyzed_tx'] ?? 0),
+                    'proposals' => $bankCreated,
+                    'skipped' => (array) ($bank['skipped'] ?? []),
+                ],
+                'rejected_skipped' => $this->rejectedSkipped,
+                'as_of' => $asOf,
             ];
             $this->setup->completeRun(
                 $runId,
@@ -399,7 +472,7 @@ final class AccountingSetupAnalysisService
         }
         $stmt = $this->db->pdo()->prepare(
             "SELECT pii.id, pii.purchase_invoice_id, pii.description, pii.unit_price_without_vat,
-                    pii.total_without_vat, pii.expense_kind, pi.updated_at,
+                    pii.total_without_vat, pii.expense_kind, pii.expense_account_code, pi.updated_at,
                     pi.vendor_id, pi.exchange_rate, c.company_name vendor_name,
                     YEAR(COALESCE(pi.tax_date, pi.issue_date)) acq_year,
                     (SELECT CASE WHEN COUNT(DISTINCT coa.account_code) = 1 THEN MIN(coa.account_code) END
@@ -419,15 +492,381 @@ final class AccountingSetupAnalysisService
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    private function lockedDocumentCount(int $supplierId, array $params): int
+    /**
+     * Návrhy pravidel ze zaúčtované historie ({@see AccountingHistoryRuleLearner}).
+     *
+     * Historie má přednost před katalogem i před stávajícími pravidly: když dnešní
+     * pravidlo posílá doklady dodavatele jinam, než kam se roky účtovaly, dostane
+     * návrh prioritu těsně nad ním. Kde stávající pravidla už vedou na stejný účet,
+     * návrh nevznikne, jen se položky započítají jako pokryté.
+     *
+     * @param list<array<string,mixed>> $rows položky z items()
+     * @param list<array<string,mixed>> $activeExpenseRules
+     * @param array<int,array<string,mixed>> $posted výstup postedCostAccounts()
+     * @return array{created:int,covered_item_ids:array<int,bool>,vendor_ids:array<int,true>,summary:array<string,int>}
+     */
+    private function historyRules(
+        int $runId,
+        int $supplierId,
+        array $posted,
+        array $rows,
+        array $chart,
+        array $activeExpenseRules,
+        string $asOf,
+    ): array {
+        $itemsByInvoice = [];
+        foreach ($rows as $row) {
+            $itemsByInvoice[(int) $row['purchase_invoice_id']][] = $row;
+        }
+        $documents = [];
+        foreach ($posted as $invoiceId => $document) {
+            if (!isset($itemsByInvoice[$invoiceId])) {
+                continue;
+            }
+            $document['descriptions'] = array_map(
+                static fn (array $row): string => (string) $row['description'],
+                $itemsByInvoice[$invoiceId],
+            );
+            $documents[] = $document;
+        }
+        $learned = AccountingHistoryRuleLearner::learn($documents, $asOf);
+        $vendorIds = [];
+        foreach ($learned['rules'] as $candidate) {
+            $vendorIds[(int) $candidate['vendor_id']] = true;
+        }
+
+        $kindsByAccount = $this->postingRuleKindsByAccount($supplierId);
+        $kindDefaults = [];
+        $rulesById = [];
+        foreach ($activeExpenseRules as $rule) {
+            $rulesById[(int) $rule['id']] = $rule;
+        }
+        $created = 0;
+        $covered = [];
+        $summary = [
+            'documents' => count($documents),
+            'documents_learned' => $learned['documents'],
+            'rules' => 0,
+            'already_covered' => 0,
+            'default_posting' => 0,
+            'overrides' => 0,
+            'not_postable' => 0,
+            'ambiguous_vendors' => count($learned['ambiguous']),
+            'covered_items' => 0,
+        ];
+
+        foreach ($learned['rules'] as $candidate) {
+            $account = (string) $candidate['account'];
+            $kind = $this->historyKind($chart, $account, $kindsByAccount);
+            if ($kind === null) {
+                $summary['not_postable']++;
+                continue;
+            }
+            $keyword = $candidate['keyword'] !== null ? (string) $candidate['keyword'] : null;
+            $items = [];
+            foreach ($candidate['invoice_ids'] as $invoiceId) {
+                foreach ($itemsByInvoice[$invoiceId] ?? [] as $row) {
+                    if ($keyword === null
+                        || str_contains(BankMessageNormalizer::normalizeKeepDigits((string) $row['description']), $keyword)) {
+                        $items[(int) $row['id']] = $row;
+                    }
+                }
+            }
+
+            $current = $this->currentRuleOutcome($supplierId, $items, $activeExpenseRules, $rulesById, $account, $kind);
+            foreach ($items as $itemId => $_) {
+                $covered[$itemId] = true;
+            }
+            if ($current['covered']) {
+                $summary['already_covered']++;
+                continue;
+            }
+            $kindDefaults[$kind->value] ??= $this->kindDefaultAccount($supplierId, $kind);
+            $kindDefaults[ExpenseKind::Service->value] ??= $this->kindDefaultAccount($supplierId, ExpenseKind::Service);
+            if ($current['overrides'] === [] && self::repeatsDefaultPosting(
+                $items, $account, $kind, $kindDefaults[$kind->value], $kindDefaults[ExpenseKind::Service->value],
+            )) {
+                $summary['already_covered']++;
+                $summary['default_posting']++;
+                continue;
+            }
+
+            $strong = AccountingHistoryRuleLearner::autoApplicable($candidate);
+            $proposal = [
+                'name' => trim((string) ($candidate['vendor_name'] ?? ('#' . $candidate['vendor_id']))
+                    . ($keyword !== null ? ' - ' . $keyword : '')) . ' → ' . $account,
+                'vendor_client_id' => (int) $candidate['vendor_id'],
+                'vendor_name_contains' => null,
+                'description_contains' => $keyword,
+                'expense_kind' => $kind->value,
+                'target_account_code' => $account,
+                'application_mode' => $strong ? 'auto' : 'suggest',
+                'priority' => $current['overrides'] === []
+                    ? self::HISTORY_RULE_PRIORITY
+                    : max(1, min(array_column($current['overrides'], 'priority')) - 1),
+                'is_active' => true,
+                'learned_from' => 'history',
+            ];
+            if ($this->hasEquivalentExpenseRule($activeExpenseRules, $proposal)) {
+                $summary['already_covered']++;
+                continue;
+            }
+            $added = $this->propose(
+                $runId, $supplierId, 'expense_rule',
+                AccountingSetupProposalSignature::expense($proposal),
+                $proposal['name'], (float) $candidate['share'], (int) $candidate['agreeing'], (float) $candidate['amount'],
+                $proposal,
+                [
+                    'source' => 'history',
+                    'documents' => (int) $candidate['documents'],
+                    'agreeing' => (int) $candidate['agreeing'],
+                    'share' => (float) $candidate['share'],
+                    'window' => (string) $candidate['window'],
+                    'first_seen' => $candidate['first_seen'],
+                    'last_seen' => $candidate['last_seen'],
+                    'other_accounts' => $candidate['other_accounts'],
+                    'recent_documents' => (int) ($candidate['recent_documents'] ?? 0),
+                    'recent_share' => (float) ($candidate['recent_share'] ?? 0.0),
+                    'overrides' => $current['overrides'],
+                    'samples' => $candidate['samples'],
+                ],
+                self::isSafe((float) $candidate['share'], (int) $candidate['agreeing'], (string) $candidate['last_seen'], $asOf),
+            );
+            if (!$added) {
+                continue;
+            }
+            if ($current['overrides'] !== []) {
+                $summary['overrides']++;
+            }
+            $summary['rules']++;
+            $created++;
+        }
+
+        if ($learned['ambiguous'] !== []) {
+            $ambiguous = $learned['ambiguous'];
+            usort($ambiguous, static fn (array $a, array $b): int => $b['documents'] <=> $a['documents']);
+            $this->propose(
+                $runId, $supplierId, 'data_quality',
+                hash('sha256', 'history_ambiguous|' . count($ambiguous)),
+                'Dodavatelé účtovaní na různé účty', 0.0, count($ambiguous), 0.0,
+                ['code' => 'history_ambiguous_vendors'],
+                ['source' => 'history', 'vendors' => array_slice($ambiguous, 0, 30)],
+            );
+            $created++;
+        }
+
+        $summary['covered_items'] = count($covered);
+        return ['created' => $created, 'covered_item_ids' => $covered, 'vendor_ids' => $vendorIds, 'summary' => $summary];
+    }
+
+    /**
+     * Nákladové účty aktivního zaúčtování každé přijaté faktury (storno má source_id
+     * NULL a stornovaný originál active_source_id NULL, takže se nepočítá ani jedno).
+     * Obě strany: dobropis nese náklad na Dal.
+     *
+     * @return array<int,array{invoice_id:int,vendor_id:int,vendor_name:?string,date:string,accounts:array<string,float>}>
+     */
+    private function postedCostAccounts(int $supplierId, array $params): array
     {
-        $sql = "SELECT COUNT(DISTINCT pi.id)
+        $where = [
+            'pi.supplier_id = ?', "pi.status NOT IN ('draft','cancelled')",
+            "pi.document_kind NOT IN ('advance','tax_document')", 'pi.vendor_id IS NOT NULL',
+        ];
+        $bind = [$supplierId];
+        if (!empty($params['date_from'])) {
+            $where[] = 'COALESCE(pi.tax_date, pi.issue_date) >= ?';
+            $bind[] = $params['date_from'];
+        }
+        if (!empty($params['date_to'])) {
+            $where[] = 'COALESCE(pi.tax_date, pi.issue_date) <= ?';
+            $bind[] = $params['date_to'];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pi.id invoice_id, pi.vendor_id, c.company_name vendor_name,
+                    COALESCE(pi.tax_date, pi.issue_date) doc_date, coa.account_code, SUM(jel.signed_amount) amount
+               FROM purchase_invoices pi
+               JOIN journal_entries je ON je.supplier_id = pi.supplier_id
+                AND je.source_type = 'purchase_invoice' AND je.active_source_id = pi.id
+               JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.supplier_id = je.supplier_id
+               JOIN chart_of_accounts coa ON coa.id = jel.account_id AND coa.supplier_id = je.supplier_id
+               LEFT JOIN clients c ON c.id = pi.vendor_id AND c.supplier_id = pi.supplier_id
+              WHERE " . implode(' AND ', $where) . "
+                AND (coa.account_code LIKE '0%' OR coa.account_code LIKE '1%' OR coa.account_code LIKE '5%')
+              GROUP BY pi.id, pi.vendor_id, c.company_name, doc_date, coa.account_code
+             HAVING SUM(jel.signed_amount) <> 0
+              ORDER BY pi.id"
+        );
+        $stmt->execute($bind);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $invoiceId = (int) $row['invoice_id'];
+            $out[$invoiceId] ??= [
+                'invoice_id' => $invoiceId,
+                'vendor_id' => (int) $row['vendor_id'],
+                'vendor_name' => $row['vendor_name'] !== null ? (string) $row['vendor_name'] : null,
+                'date' => (string) $row['doc_date'],
+                'accounts' => [],
+            ];
+            $code = (string) $row['account_code'];
+            $out[$invoiceId]['accounts'][$code] = ($out[$invoiceId]['accounts'][$code] ?? 0.0) + (float) $row['amount'];
+        }
+        return $out;
+    }
+
+    /** @return array<string,ExpenseKind> účet z předkontace => druh výdaje */
+    private function postingRuleKindsByAccount(int $supplierId): array
+    {
+        $out = [];
+        foreach (ExpenseKind::cases() as $kind) {
+            $debit = trim((string) ($this->postingRules->resolve($supplierId, $kind->ruleKey())['debit_account_code'] ?? ''));
+            if ($debit !== '' && !isset($out[$debit])) {
+                $out[$debit] = $kind;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Druh výdaje pro účet, na který se historicky účtovalo. Majetek (0xx) se z historie
+     * neučí: pořízení je jednorázové a pravidlo „dodavatel → 042" by z každé další
+     * faktury udělalo kartu majetku. Cílem pravidla musí být aktivní analytika, stejně
+     * jako u ostatních návrhů (schválení to vynucuje).
+     *
+     * @param array<string,ExpenseKind> $kindsByAccount
+     */
+    private function historyKind(array $chart, string $account, array $kindsByAccount): ?ExpenseKind
+    {
+        if (!$this->isAnalyticAccount($chart, $account) || preg_match('/^[15]/', $account) !== 1) {
+            return null;
+        }
+        $mapped = $kindsByAccount[$account] ?? null;
+        if ($mapped !== null && $mapped !== ExpenseKind::FixedAsset) {
+            return $mapped;
+        }
+        $name = BankMessageNormalizer::normalizeKeepDigits((string) ($chart['by_code'][$account]['name'] ?? ''));
+        if (str_contains($name, 'drobn')) {
+            return str_starts_with($account, '518') || str_contains($name, 'nehmot')
+                ? ExpenseKind::SmallIntangible
+                : ExpenseKind::SmallAsset;
+        }
+        return str_starts_with($account, '50') || str_starts_with($account, '1')
+            ? ExpenseKind::Material
+            : ExpenseKind::Service;
+    }
+
+    /**
+     * Pravidlo, které jen zopakuje výchozí zaúčtování, účetní práci neušetří: položky
+     * dodavatele už nesou navrhovaný druh (nebo žádný, a pak doklad jde na výchozí účet
+     * služeb), nemají vlastní účet a předkontace druhu vede na tentýž účet. Takový doklad
+     * se na navržený účet zaúčtuje automaticky i bez pravidla.
+     *
+     * @param array<int,array<string,mixed>> $items
+     */
+    private static function repeatsDefaultPosting(array $items, string $account, ExpenseKind $kind, ?string $kindDefault, ?string $servicesDefault): bool
+    {
+        if ($items === [] || $kindDefault !== $account) {
+            return false;
+        }
+        foreach ($items as $row) {
+            $itemAccount = trim((string) ($row['expense_account_code'] ?? ''));
+            if ($itemAccount !== '' && $itemAccount !== $account) {
+                return false;
+            }
+            $stored = trim((string) ($row['expense_kind'] ?? ''));
+            if ($stored === $kind->value || ($stored === '' && $servicesDefault === $account)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /** Účet, na který předkontace druhu účtuje položku bez vlastního účtu. */
+    private function kindDefaultAccount(int $supplierId, ExpenseKind $kind): ?string
+    {
+        $debit = trim((string) ($this->postingRules->resolve($supplierId, $kind->ruleKey())['debit_account_code'] ?? ''));
+        return $debit !== '' ? $debit : null;
+    }
+
+    /**
+     * Co s položkami udělají DNEŠNÍ pravidla. `covered` = všechny vyhodnocené položky
+     * už pravidlo vede na stejný účet i druh; `overrides` = pravidla, která je posílají
+     * jinam a historie je má přebít.
+     *
+     * @param array<int,array<string,mixed>> $items
+     * @param list<array<string,mixed>> $activeExpenseRules
+     * @param array<int,array<string,mixed>> $rulesById
+     * @return array{covered:bool,overrides:list<array{id:int,name:string,priority:int,account:?string}>}
+     */
+    private function currentRuleOutcome(
+        int $supplierId,
+        array $items,
+        array $activeExpenseRules,
+        array $rulesById,
+        string $account,
+        ExpenseKind $kind,
+    ): array {
+        if ($activeExpenseRules === [] || $items === []) {
+            return ['covered' => false, 'overrides' => []];
+        }
+        $agree = 0;
+        $evaluated = 0;
+        $overrides = [];
+        foreach (array_slice($items, 0, 50, true) as $row) {
+            $evaluated++;
+            $suggestion = $this->classification->suggestFromRules(
+                $supplierId,
+                (string) $row['description'],
+                $row['vendor_name'] !== null ? (string) $row['vendor_name'] : null,
+                $row['vendor_id'] !== null ? (int) $row['vendor_id'] : null,
+                abs((float) $row['unit_price_without_vat']) * self::fxRate($row['exchange_rate']),
+                (int) $row['acq_year'],
+                $activeExpenseRules,
+            );
+            if ($suggestion === null || $suggestion->ruleId === null) {
+                continue;
+            }
+            $rule = $rulesById[$suggestion->ruleId] ?? null;
+            // Účet null u pravidla = klasifikátor ho záměrně odložil na účetní (pojistka
+            // PHM u řádku, který palivem není). Shodu tedy posuzuje cíl pravidla, ne
+            // odložený výsledek; pojistka pak stejně platí i pro pravidlo z historie.
+            $suggested = $suggestion->accountCode
+                ?? (trim((string) ($rule['target_account_code'] ?? '')) ?: $suggestion->kind->fallbackAccount());
+            if ($suggested === $account && $suggestion->kind === $kind) {
+                $agree++;
+                continue;
+            }
+            if ($rule !== null) {
+                $overrides[(int) $rule['id']] = [
+                    'id' => (int) $rule['id'],
+                    'name' => (string) $rule['name'],
+                    'priority' => (int) $rule['priority'],
+                    'account' => $suggestion->accountCode,
+                ];
+            }
+        }
+        return ['covered' => $evaluated > 0 && $agree === $evaluated, 'overrides' => array_values($overrides)];
+    }
+
+    /**
+     * Kolik přijatých dokladů rozsahu analýzy leží v uzavřeném nebo uzamčeném období.
+     * Přeúčtování historie je nezmění, proto to krok 3 ukáže předem. Filtr dokladů je
+     * stejný jako u položek analýzy.
+     *
+     * @return array{locked:int,total:int}
+     */
+    private function lockedDocumentCount(int $supplierId, array $params): array
+    {
+        $sql = "SELECT COUNT(*) total, COALESCE(SUM(locked), 0) locked FROM (
+                SELECT pi.id, MAX(CASE WHEN ap.status <> 'open'
+                                        OR COALESCE(pi.tax_date, pi.issue_date) <= aset.locked_until
+                                       THEN 1 ELSE 0 END) locked
                   FROM purchase_invoices pi
-                  JOIN accounting_periods ap ON ap.supplier_id = pi.supplier_id
+                  LEFT JOIN accounting_periods ap ON ap.supplier_id = pi.supplier_id
                    AND COALESCE(pi.tax_date, pi.issue_date) BETWEEN ap.starts_on AND ap.ends_on
                   LEFT JOIN accounting_supplier_settings aset ON aset.supplier_id = pi.supplier_id
-                 WHERE pi.supplier_id = ?
-                   AND (ap.status <> 'open' OR COALESCE(pi.tax_date, pi.issue_date) <= aset.locked_until)";
+                 WHERE pi.supplier_id = ? AND pi.status NOT IN ('draft','cancelled')
+                   AND pi.document_kind NOT IN ('advance','tax_document')";
         $bind = [$supplierId];
         if (!empty($params['date_from'])) {
             $sql .= ' AND COALESCE(pi.tax_date, pi.issue_date) >= ?';
@@ -437,9 +876,10 @@ final class AccountingSetupAnalysisService
             $sql .= ' AND COALESCE(pi.tax_date, pi.issue_date) <= ?';
             $bind[] = $params['date_to'];
         }
-        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt = $this->db->pdo()->prepare($sql . ' GROUP BY pi.id) docs');
         $stmt->execute($bind);
-        return (int) $stmt->fetchColumn();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        return ['locked' => (int) ($row['locked'] ?? 0), 'total' => (int) ($row['total'] ?? 0)];
     }
 
     private function tableHash(int $supplierId, string $table, array $columns): string
@@ -452,6 +892,7 @@ final class AccountingSetupAnalysisService
     /**
      * @param list<array<string,mixed>> $recommendations
      * @param array<string,list<array<string,mixed>>> $rowsBySample
+     * @param array<string,int> $accountUsage
      * @param array<string,bool> $reservedCodes
      * @return array{created:int,classified:int,kind_scorable:int,kind_agreement:int,account_scorable:int,account_agreement:int}
      */
@@ -461,6 +902,7 @@ final class AccountingSetupAnalysisService
         array $recommendations,
         array $rowsBySample,
         array $chart,
+        array $accountUsage,
         array $reservedCodes,
         array $activeExpenseRules,
         bool $fixedAssetAnalyticAlreadyProposed,
@@ -502,15 +944,15 @@ final class AccountingSetupAnalysisService
             $analyticKey = $parentCode . '|' . mb_strtolower($analyticName);
             $analytic = $analytics[$analyticKey] ?? null;
             if (!array_key_exists($analyticKey, $analytics)) {
-                $analytic = $this->nextAiAnalytic($chart, $parentCode, $analyticName, $reservedCodes);
+                $analytic = $this->nextAiAnalytic($chart, $accountUsage, $parentCode, $analyticName, $reservedCodes);
                 $analytics[$analyticKey] = $analytic;
                 if ($analytic !== null && !empty($analytic['create'])) {
                     $analyticProposal = array_diff_key($analytic, ['create' => true]);
-                    $this->setup->addProposal(
+                    $this->propose(
                         $runId,
                         $supplierId,
                         'chart_account',
-                        hash('sha256', self::canonicalJson($analyticProposal)),
+                        AccountingSetupProposalSignature::chartAccount($analyticProposal),
                         'Nová analytika ' . $analytic['account_code'] . ' - ' . $analytic['name'],
                         (float) $recommendation['confidence'],
                         count($rows),
@@ -542,18 +984,21 @@ final class AccountingSetupAnalysisService
             if ($this->hasEquivalentExpenseRule($activeExpenseRules, $proposal)) {
                 continue;
             }
-            $this->setup->addProposal(
+            if (!$this->propose(
                 $runId,
                 $supplierId,
                 'expense_rule',
-                hash('sha256', self::canonicalJson($proposal)),
+                AccountingSetupProposalSignature::expense($proposal),
                 $proposal['name'],
                 (float) $recommendation['confidence'],
                 count($rows),
                 self::rowsAmount($rows),
                 $proposal,
-                ['source' => 'ai', 'nature' => $nature, 'sample_count' => count($recommendation['sample_ids'])],
-            );
+                ['source' => 'ai', 'nature' => $nature, 'sample_count' => count($recommendation['sample_ids'])]
+                    + self::aiGroupLabel($recommendation),
+            )) {
+                continue;
+            }
             $created++;
 
             foreach ($rows as $row) {
@@ -579,7 +1024,7 @@ final class AccountingSetupAnalysisService
                         'fixed_asset_limit' => $limit,
                         'requires_asset_card' => true,
                     ];
-                    $this->setup->addProposal(
+                    $this->propose(
                         $runId,
                         $supplierId,
                         'asset_candidate',
@@ -617,11 +1062,11 @@ final class AccountingSetupAnalysisService
                 'affected_amount' => true,
                 'create' => true,
             ]);
-            $this->setup->addProposal(
+            $this->propose(
                 $runId,
                 $supplierId,
                 'chart_account',
-                hash('sha256', self::canonicalJson($analyticProposal)),
+                AccountingSetupProposalSignature::chartAccount($analyticProposal),
                 'Nová analytika ' . $fixedAssetAnalytic['account_code'] . ' - ' . $fixedAssetAnalytic['name'],
                 $fixedAssetConfidence,
                 $fixedAssetCount,
@@ -653,12 +1098,22 @@ final class AccountingSetupAnalysisService
         return false;
     }
 
-    /** @param array<string,bool> $reservedCodes */
-    private function nextAiAnalytic(array $chart, string $parentCode, string $name, array &$reservedCodes): ?array
+    /**
+     * Cílová analytika AI návrhu. Osnovu s analytikami asistent nepřepisuje: pod takovou
+     * syntetikou míří na analytiku, kterou firma používá nejčastěji, a novou zakládá jen
+     * pod syntetikou bez analytik.
+     *
+     * @param array<string,int> $accountUsage
+     * @param array<string,bool> $reservedCodes
+     */
+    private function nextAiAnalytic(array $chart, array $accountUsage, string $parentCode, string $name, array &$reservedCodes): ?array
     {
         $parent = $chart['by_code'][$parentCode] ?? null;
         if ($parent === null || empty($parent['is_active']) || empty($parent['is_synthetic']) || $name === '') {
             return null;
+        }
+        if (self::hasActiveAnalytics($chart, $parent)) {
+            return self::mostUsedAnalytic($accountUsage, $parentCode);
         }
         $normalizedName = BankMessageNormalizer::normalizeKeepDigits($name);
         foreach ($chart['by_code'] as $account) {
@@ -798,6 +1253,11 @@ final class AccountingSetupAnalysisService
         if ($parent === null || empty($parent['is_active']) || empty($parent['is_synthetic'])) {
             return null;
         }
+        // Syntetika s analytikami je osnova, kterou si firma postavila: novou analytiku
+        // ani předkontaci na ni asistent nenavrhuje (cíl pak určí historie).
+        if (self::hasActiveAnalytics($chart, $parent)) {
+            return null;
+        }
         $existing = $chart['by_code'][$code] ?? null;
         if ($existing !== null) {
             return !empty($existing['is_active']) && empty($existing['is_synthetic'])
@@ -836,6 +1296,183 @@ final class AccountingSetupAnalysisService
         ];
     }
 
+    /** @param array<string,mixed> $parent */
+    private static function hasActiveAnalytics(array $chart, array $parent): bool
+    {
+        return (int) ($chart['children'][(int) ($parent['id'] ?? 0)] ?? 0) > 0;
+    }
+
+    /**
+     * Na kolika dokladech nesla která aktivní analytika převažující náklad.
+     *
+     * @param array<int,array<string,mixed>> $posted
+     * @return array<string,int>
+     */
+    private static function accountUsage(array $chart, array $posted): array
+    {
+        $usage = [];
+        foreach ($posted as $document) {
+            $account = AccountingHistoryRuleLearner::dominantAccount((array) $document['accounts']);
+            $row = $account === null ? null : ($chart['by_code'][$account] ?? null);
+            if ($row !== null && !empty($row['is_active']) && empty($row['is_synthetic'])) {
+                $usage[$account] = ($usage[$account] ?? 0) + 1;
+            }
+        }
+        return $usage;
+    }
+
+    /**
+     * @param array<string,int> $accountUsage
+     * @return array{account_code:string,create:false}|null
+     */
+    private static function mostUsedAnalytic(array $accountUsage, string $synthetic): ?array
+    {
+        $bestCode = null;
+        $bestCount = 0;
+        foreach ($accountUsage as $code => $count) {
+            $code = (string) $code;
+            if (self::syntheticOf($code) !== $synthetic) {
+                continue;
+            }
+            if ($bestCode === null || $count > $bestCount || ($count === $bestCount && strcmp($code, $bestCode) < 0)) {
+                $bestCode = $code;
+                $bestCount = $count;
+            }
+        }
+        return $bestCode === null ? null : ['account_code' => $bestCode, 'create' => false];
+    }
+
+    /**
+     * Cíl katalogového pravidla pod syntetikou, která už analytiky má: přednostně
+     * analytika šablony, pokud ji firma používá, jinak nejpoužívanější analytika té
+     * syntetiky. Bez historie pravidlo nevznikne: katalog hádá a osnova firmy má přednost.
+     *
+     * @param array<string,int> $accountUsage
+     * @param array<string,mixed> $group
+     */
+    private function catalogTargetFromHistory(array $chart, array $accountUsage, array $group): ?string
+    {
+        $templates = self::analyticTemplates();
+        $template = $templates[(string) $group['concept']] ?? ($templates[(string) $group['kind']] ?? null);
+        $synthetic = $template !== null
+            ? $template[1]
+            : self::syntheticOf((string) ($group['account'] ?? ''));
+        if ($synthetic === '') {
+            return null;
+        }
+        if ($template !== null && ($accountUsage[$template[0]] ?? 0) > 0 && $this->isAnalyticAccount($chart, $template[0])) {
+            return $template[0];
+        }
+        return self::mostUsedAnalytic($accountUsage, $synthetic)['account_code'] ?? null;
+    }
+
+    /**
+     * Čitelný název skupiny od AI (obecný název analytiky a klíčové slovo). Jen popisek
+     * pro obrazovku, na účet ani na výběr nemá vliv.
+     *
+     * @param array<string,mixed> $recommendation
+     * @return array<string,string>
+     */
+    private static function aiGroupLabel(array $recommendation): array
+    {
+        $label = trim((string) ($recommendation['analytic_name'] ?? ''));
+        if ($label === '') {
+            return [];
+        }
+        $keyword = trim((string) ($recommendation['keyword'] ?? ''));
+        return [
+            'ai_group_label' => mb_substr($label, 0, 80),
+            'ai_group_reason' => $keyword !== '' ? mb_substr('Položky obsahují „' . $keyword . '"', 0, 160) : '',
+        ];
+    }
+
+    private static function syntheticOf(string $accountCode): string
+    {
+        $digits = preg_replace('/[^0-9]/', '', $accountCode) ?? '';
+        return strlen($digits) >= 3 ? substr($digits, 0, 3) : '';
+    }
+
+    /**
+     * Bezpečný návrh se smí předvybrat a připomenout: vychází z historie, má drtivou
+     * shodu, dost dokladů a poslední z nich je nedávný.
+     */
+    public static function isSafe(float $share, int $agreeing, string $lastSeen, string $asOf): bool
+    {
+        $limit = (new \DateTimeImmutable($asOf))->modify('-' . self::SAFE_MAX_AGE_MONTHS . ' months')->format('Y-m-d');
+        return $share >= self::SAFE_MIN_SHARE && $agreeing >= self::SAFE_MIN_DOCUMENTS
+            && $lastSeen !== '' && substr($lastSeen, 0, 10) >= $limit;
+    }
+
+    /**
+     * Návrh, který účetní u firmy už zamítla, se znovu nenabízí.
+     *
+     * @param array<string,mixed> $proposal
+     * @param array<string,mixed> $evidence
+     */
+    private function propose(
+        int $runId,
+        int $supplierId,
+        string $type,
+        string $signature,
+        string $title,
+        float $confidence,
+        int $count,
+        float $amount,
+        array $proposal,
+        array $evidence,
+        bool $isSafe = false,
+    ): bool {
+        if (isset($this->rejected[$type . '|' . $signature])) {
+            $this->rejectedSkipped++;
+            return false;
+        }
+        $this->setup->addProposal($runId, $supplierId, $type, $signature, $title, $confidence, $count, $amount, $proposal, $evidence, $isSafe);
+        return true;
+    }
+
+    /**
+     * Podklad kontroly dat: nezařazené položky a jejich dodavatelé, aby šlo rovnou
+     * otevřít doklad nebo založit pravidlo pro dodavatele.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return array{items:list<array<string,mixed>>,vendors:list<array<string,mixed>>}
+     */
+    private static function unclassifiedEvidence(array $rows): array
+    {
+        $vendors = [];
+        foreach ($rows as $row) {
+            $vendorId = $row['vendor_id'] !== null ? (int) $row['vendor_id'] : 0;
+            $vendors[$vendorId] ??= [
+                'vendor_id' => $vendorId > 0 ? $vendorId : null,
+                'vendor_name' => $row['vendor_name'] !== null ? (string) $row['vendor_name'] : null,
+                'items' => 0,
+                'amount' => 0.0,
+                'sample' => mb_substr((string) $row['description'], 0, 120),
+            ];
+            $vendors[$vendorId]['items']++;
+            $vendors[$vendorId]['amount'] += abs((float) $row['total_without_vat']) * self::fxRate($row['exchange_rate']);
+        }
+        usort($vendors, static fn (array $a, array $b): int => [$b['items'], $b['amount']] <=> [$a['items'], $a['amount']]);
+        $items = [];
+        foreach (array_slice(array_reverse($rows), 0, self::UNCLASSIFIED_SAMPLE_LIMIT) as $row) {
+            $items[] = [
+                'purchase_invoice_id' => (int) $row['purchase_invoice_id'],
+                'item_id' => (int) $row['id'],
+                'description' => mb_substr((string) $row['description'], 0, 160),
+                'vendor_id' => $row['vendor_id'] !== null ? (int) $row['vendor_id'] : null,
+                'vendor_name' => $row['vendor_name'] !== null ? (string) $row['vendor_name'] : null,
+                'amount' => round(abs((float) $row['total_without_vat']) * self::fxRate($row['exchange_rate']), 2),
+            ];
+        }
+        return [
+            'items' => $items,
+            'vendors' => array_map(
+                static fn (array $v): array => ['amount' => round($v['amount'], 2)] + $v,
+                array_slice($vendors, 0, 30),
+            ),
+        ];
+    }
+
     private function isAnalyticAccount(array $chart, mixed $accountCode): bool
     {
         $code = trim((string) $accountCode);
@@ -864,7 +1501,7 @@ final class AccountingSetupAnalysisService
         ];
         $observedConcepts = [];
         foreach ($groups as $group) {
-            if ((int) $group['count'] >= 2) {
+            if ((int) $group['count'] >= self::CATALOG_MIN_OCCURRENCES) {
                 $observedConcepts[(string) $group['concept']] = true;
             }
         }

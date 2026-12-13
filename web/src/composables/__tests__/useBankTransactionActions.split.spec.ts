@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   bank: { matchCandidates: vi.fn(), splitSuggestions: vi.fn(), matchMultiple: vi.fn(), matchMultiplePurchases: vi.fn() },
   purchases: vi.fn(), invoices: vi.fn(), reload: vi.fn(), toast: vi.fn(),
 }))
+vi.mock('@/api/membershipBank', () => ({ membershipBankApi: { candidates: vi.fn().mockResolvedValue({ candidates: [], next_after_id: null }) } }))
 vi.mock('@/api/bank', () => ({ bankApi: mocks.bank }))
 vi.mock('@/api/purchaseInvoices', () => ({ purchaseInvoicesApi: { listGrouped: mocks.purchases } }))
 vi.mock('@/api/invoices', () => ({ invoicesApi: { searchMatchable: mocks.invoices } }))
@@ -17,8 +18,18 @@ vi.mock('@/api/gopay', () => ({ gopayApi: { payoutCandidate: vi.fn().mockResolve
 vi.mock('@/api/documentRequests', () => ({ documentRequestsApi: {} }))
 vi.mock('vue-router', () => ({ useRouter: () => ({}), RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => params ? `${key}:${JSON.stringify(params)}` : key }) }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: () => true }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true, canWrite: () => true }) }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
+// Dimenze (Firma → Dimenze) jsou u firmy vypnuté — řádek pohybu je nevykreslí.
+vi.mock('@/composables/useDimensions', () => ({
+  useDimensions: () => ({
+    enabled: { value: false }, canEdit: { value: false }, documentTypes: { value: [] },
+    valueById: { value: new Map() }, typeById: { value: new Map() },
+    load: () => Promise.resolve(), valueLabel: () => '', pathOf: () => [],
+  }),
+}))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ success: mocks.toast, error: mocks.toast, info: mocks.toast }) }))
+vi.mock('@/composables/useWorkspaceNavigation', () => ({ useWorkspaceNavigation: () => ({ openBeside: vi.fn() }) }))
 vi.mock('@/composables/useHotkey', () => ({ useHotkey: () => {} }))
 vi.mock('@/composables/useFormat', () => ({ formatDate: (v: string) => v, formatMoney: (v: number, currency: string) => `${v} ${currency}` }))
 
@@ -124,7 +135,7 @@ describe('sloučené bankovní úhrady', () => {
       matched_purchase_invoices: suggestion.invoices.map(invoice => ({ purchase_invoice_id: invoice.id, ref: invoice.ref,
         vendor_name: `Test vendor ${invoice.id}`, amount: invoice.amount, currency: invoice.currency })) }
     const wrapper = mount(BankTransactionRow, { props: { tx, actions, layout, isDoubleEntry: false }, global: {
-      stubs: { RowActionsMenu: true, PostingStatusBadge: true, WhyChip: true, PostingRowActions: true, MatchSuggestionPanel: true },
+      stubs: { BankTransactionJournalLink: true, RowActionsMenu: true, PostingStatusBadge: true, WhyChip: true, PostingRowActions: true, MatchSuggestionPanel: true },
     } })
     expect(wrapper.findAll('a').map(a => a.attributes('href'))).toEqual(expect.arrayContaining(['/purchase-invoices/21', '/purchase-invoices/22']))
     expect(wrapper.text()).toContain('Test vendor 22')

@@ -7,7 +7,7 @@ import type {
   PayrollDeadlineSource,
 } from '@/api/payroll'
 import { usePayrollLabels } from '@/composables/usePayrollLabels'
-import { formatMoneyMinor } from '@/composables/useFormat'
+import { formatDate, formatMoneyMinor } from '@/composables/useFormat'
 
 /**
  * Popisky a prokliky přehledu termínů. Sdílí je panel na přehledu mezd
@@ -81,7 +81,11 @@ export function usePayrollDeadlineLabels() {
         ? `payroll.people.registration.changes.duty_short.${title}`
         : source === 'tax_statement'
           ? `payroll.dashboard.deadlines.tax_statement.form.${title}`
-          : `payroll.people.checklist.${title}`
+          : source === 'annual_settlement' || source === 'foreign_permit'
+            || source === 'taxable_income_request' || source === 'pension_request'
+            || source === 'business_trip'
+            ? `payroll.dashboard.deadlines.kind.${title}`
+            : `payroll.people.checklist.${title}`
     return te(path) ? t(path) : title
   }
 
@@ -96,6 +100,21 @@ export function usePayrollDeadlineLabels() {
         year: item.statement_year,
       })
     }
+    if (item.source === 'annual_settlement' && item.undecided_count !== undefined) {
+      return t('payroll.dashboard.deadlines.annual_settlement_undecided', {
+        count: item.undecided_count,
+        year: item.statement_year ?? '',
+      })
+    }
+    if (item.source === 'foreign_permit' && item.permit_label) {
+      return `${item.subject} · ${item.permit_label}`
+    }
+    if (item.source === 'business_trip' && item.trip_label) {
+      return `${item.subject} · ${item.trip_label}`
+    }
+    if ((item.source === 'taxable_income_request' || item.source === 'pension_request') && item.period) {
+      return `${item.subject} · ${item.period}`
+    }
     return item.subject
   }
 
@@ -104,13 +123,48 @@ export function usePayrollDeadlineLabels() {
    * přesun cesty a stránka lidí umí rovnou konečný tvar s dotazem.
    */
   function itemLink(item: PayrollDeadlineItem): RouteLocationRaw {
-    if (item.source === 'levy') return { name: 'payroll-payments' }
+    if (item.source === 'levy') return {
+      name: 'payroll-payments',
+      query: item.period ? { period: item.period, remember: '0' } : {},
+    }
+    if (item.source === 'submission' && item.reference.startsWith('awaiting_run:') && item.period) {
+      return { name: 'payroll-runs', query: { period: item.period } }
+    }
     if ((item.source === 'checklist' || item.source === 'registration_change')
       && item.employee_id !== undefined
     ) {
       return { name: 'payroll-people', query: { person: String(item.employee_id) } }
     }
     if (item.source === 'checklist') return { name: 'payroll-people' }
+    if (item.source === 'foreign_permit' && item.employee_id !== undefined) {
+      return { name: 'payroll-people', query: { person: String(item.employee_id) } }
+    }
+    if ((item.source === 'taxable_income_request' || item.source === 'pension_request')
+      && item.employee_id !== undefined
+    ) {
+      const query: Record<string, string> = {
+        person: String(item.employee_id),
+        panel: item.source === 'pension_request' ? 'pension_requests' : 'taxable_income_requests',
+      }
+      if (item.employment_id !== undefined && item.employment_id !== null) {
+        query.employment = String(item.employment_id)
+      }
+      return { name: 'payroll-people', query }
+    }
+    if (item.source === 'business_trip') {
+      const query: Record<string, string> = {}
+      if (item.trip_period) query.period = item.trip_period
+      if (item.trip_id !== undefined) query.trip = String(item.trip_id)
+      return { name: 'payroll-travel', query }
+    }
+    if (item.source === 'annual_settlement') {
+      const query: Record<string, string> = {}
+      if (item.statement_year !== undefined) query.year = String(item.statement_year)
+      if (item.employee_id !== undefined && item.employee_id !== null) {
+        query.person = String(item.employee_id)
+      }
+      return { name: 'payroll-annual-settlement', query }
+    }
     if (item.source === 'tax_statement') {
       return {
         name: 'payroll-dashboard',
@@ -134,11 +188,30 @@ export function usePayrollDeadlineLabels() {
     return t('payroll.dashboard.deadlines.due_in', days)
   }
 
+  /**
+   * Odeslané podání čeká na výsledek i po lhůtě; „po termínu o N dnů" by ho
+   * vydávalo za nesplněné. Že odešlo pozdě, říká text, ne fáze.
+   */
   function dueLabel(item: PayrollDeadlineItem): string {
+    // Lhůta uplynula dřív, než firma mzdy v aplikaci aktivovala: zmeškat
+    // ji tu nikdo nemohl, ale datum pomůže dohledat, o co šlo.
+    if (item.lapsed_due_on) {
+      return t('payroll.dashboard.deadlines.lapsed_before_activation_label', { date: formatDate(item.lapsed_due_on) })
+    }
     if (isUndatedPhase(item.phase) || item.days_to_due === null) {
       return t('payroll.dashboard.deadlines.undated_label')
     }
+    if (item.phase === 'awaiting_result') {
+      return item.submitted_late
+        ? t('payroll.dashboard.deadlines.submitted_late_label')
+        : t('payroll.dashboard.deadlines.awaiting_label')
+    }
     return daysLabel(item.days_to_due)
+  }
+
+  /** Odpověď na podání odeslané datovou schránkou se tam vyzvedává ručně. */
+  function awaitsIsdsReply(item: PayrollDeadlineItem): boolean {
+    return item.phase === 'awaiting_result' && item.dispatched_via_isds === true
   }
 
   function amountLabel(item: PayrollDeadlineItem): string {
@@ -152,6 +225,9 @@ export function usePayrollDeadlineLabels() {
   function groupDueLabel(group: PayrollDeadlineGroup): string {
     if (isUndatedPhase(group.phase) || group.min_days_to_due === null) {
       return t('payroll.dashboard.deadlines.undated_label')
+    }
+    if (group.phase === 'awaiting_result') {
+      return t('payroll.dashboard.deadlines.awaiting_label')
     }
     const label = daysLabel(group.min_days_to_due)
     return group.min_days_to_due === group.max_days_to_due
@@ -172,6 +248,7 @@ export function usePayrollDeadlineLabels() {
     itemLink,
     daysLabel,
     dueLabel,
+    awaitsIsdsReply,
     amountLabel,
     groupDueLabel,
     groupCountLabel,

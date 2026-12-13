@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\TaxEvidence;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Stock\StockException;
 use MyInvoice\Service\Stock\StockReportService;
 use MyInvoice\Repository\TaxConstantsRepository;
@@ -117,20 +118,21 @@ final class TransitionReportService
         ";
         $sql = "
             SELECT t.id, t.doc_no, t.partner, t.currency, t.exchange_rate, t.issue_date, t.due_date,
+                   t.amount_to_pay, t.paid_before, t.import_amount_to_pay_czk,
                    (t.amount_to_pay - t.paid_before) AS amount
               FROM (
                 SELECT i.id, COALESCE(i.varsymbol, '') AS doc_no, COALESCE(cl.company_name, '') AS partner,
                        COALESCE(cur.code, 'CZK') AS currency,
                        COALESCE(i.amount_to_pay, 0) AS amount_to_pay,
                        {$paidBefore} AS paid_before,
-                       i.exchange_rate,
+                       i.exchange_rate, i.import_amount_to_pay_czk,
                        i.issue_date, i.due_date, i.invoice_type
                   FROM invoices i
              LEFT JOIN currencies cur ON cur.id = i.currency_id
              LEFT JOIN clients cl    ON cl.id = i.client_id
                  WHERE i.supplier_id = ?
                    AND i.status IN ('issued', 'sent', 'reminded', 'paid')
-                   AND i.invoice_type <> 'proforma'
+                   AND i.invoice_type NOT IN ('proforma','rent_calendar','advance_calendar')
                    AND i.issue_date <= ?
               ) t
              WHERE t.invoice_type NOT IN ('invoice', 'proforma', 'tax_document')
@@ -155,7 +157,7 @@ final class TransitionReportService
         $sql = "
             SELECT pi.id, COALESCE(pi.vendor_invoice_number, '') AS doc_no, COALESCE(v.company_name, '') AS partner,
                    COALESCE(cur.code, 'CZK') AS currency,
-                   GREATEST(COALESCE(pi.amount_to_pay, pi.total_with_vat, 0) -
+                   GREATEST(COALESCE(pi.amount_to_pay, pi.total_with_vat, 0) - pi.settled_outside_amount -
                      COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
                                 JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
                                WHERE pm.purchase_invoice_id = pi.id AND bt.posted_at <= ?), 0), 0) AS amount,
@@ -186,14 +188,16 @@ final class TransitionReportService
             $currency = (string) $r['currency'];
             $amount   = round((float) $r['amount'], 2);
             $fallback = $r['exchange_rate'] === null ? null : (float) $r['exchange_rate'];
-            $rate     = $currency === 'CZK' ? 1.0 : $this->rateAt($currency, $asOf, $fallback);
+            $amountCzk = ($r['import_amount_to_pay_czk'] ?? null) === null
+                ? round($amount * ($currency === 'CZK' ? 1.0 : $this->rateAt($currency, $asOf, $fallback)), 2)
+                : IssuedCzkAmounts::allocated($r, $amount, $fallback ?? 1.0, (float) ($r['paid_before'] ?? 0.0));
             return [
                 'id'         => (int) $r['id'],
                 'doc_no'     => (string) $r['doc_no'],
                 'partner'    => (string) $r['partner'],
                 'currency'   => $currency,
                 'amount'     => $amount,
-                'amount_czk' => round($amount * $rate, 2),
+                'amount_czk' => $amountCzk,
                 'issue_date' => (string) $r['issue_date'],
                 'due_date'   => (string) $r['due_date'],
             ];
@@ -230,6 +234,10 @@ final class TransitionReportService
           LEFT JOIN bank_transactions bt ON bt.id=pm.bank_transaction_id AND bt.posted_at <= ?
               WHERE pi.supplier_id=? AND pi.document_kind='advance' AND pi.is_fixed_asset=0
                 AND pi.issue_date<=? AND NOT EXISTS (SELECT 1 FROM purchase_invoices f WHERE f.advance_purchase_invoice_id=pi.id)
+                -- Záloha vyúčtovaná fakturou s víc zálohami (PurchaseAdvanceLinks) taky není otevřená.
+                AND NOT EXISTS (SELECT 1 FROM purchase_advance_deductions lnk
+                                 WHERE lnk.supplier_id=pi.supplier_id AND lnk.advance_invoice_id=pi.id
+                                   AND lnk.source='" . \MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks::SOURCE . "')
            GROUP BY pi.id HAVING amount > 0"
         );
         $stmt->execute([$asOf, $asOf, $supplierId, $asOf]);
@@ -240,7 +248,7 @@ final class TransitionReportService
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT i.id, COALESCE(i.varsymbol,'') doc_no, COALESCE(cl.company_name,'') partner,
-                    COALESCE(c.code,'CZK') currency, i.exchange_rate,
+                    COALESCE(c.code,'CZK') currency, i.exchange_rate, i.amount_to_pay, i.import_amount_to_pay_czk,
                     i.issue_date, i.due_date, COALESCE(SUM(ip.amount),0) amount
                FROM invoices i JOIN invoice_payments ip ON ip.invoice_id=i.id AND ip.paid_on<=?
           LEFT JOIN clients cl ON cl.id=i.client_id LEFT JOIN currencies c ON c.id=i.currency_id

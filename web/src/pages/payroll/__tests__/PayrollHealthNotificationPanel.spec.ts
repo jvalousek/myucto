@@ -19,6 +19,9 @@ const m = vi.hoisted(() => ({
   downloadBulk: vi.fn(),
 }))
 
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: vi.fn().mockResolvedValue([]) } }))
+
 vi.mock('@/api/dataBox', () => ({
   dataBoxApi: {
     gatewayStartPayroll: m.gatewayStart,
@@ -52,6 +55,7 @@ vi.mock('@/api/payroll', () => ({
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
     canWrite: (permission: string) => permission === 'payroll.submissions',
+    submissionTestEnvironmentAllowed: true,
   }),
 }))
 
@@ -79,6 +83,7 @@ vi.mock('@/composables/useUserPrefs', async () => {
 import PayrollHealthNotificationPanel
   from '@/pages/payroll/PayrollHealthNotificationPanel.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
+import { routeLocationKey } from 'vue-router'
 import { payrollWorkingPeriod } from '@/pages/payroll/payrollComponentsUi'
 
 /**
@@ -290,6 +295,23 @@ describe('PayrollHealthNotificationPanel', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0].text()).toContain('Syntetická osoba')
     expect(rows[0].text()).toContain('P')
+    // Q15-30: u termínu je vidět pramen lhůty (8 dnů vs. 20. den u dohod).
+    expect(rows[0].get('[data-test="health-notification-deadline-source"]').text())
+      .toBe('§ 10 zákona č. 48/1997 Sb.')
+  })
+
+  it('oznámení z doby před MyÚčtem ukáže jako vyřízené předchozím programem, ne po lhůtě', async () => {
+    m.duties.mockResolvedValue(dutyPage({
+      items: [dutyItem({ handled_by_predecessor: true, deadline: { ...dutyItem().deadline, due_on: '2026-03-11' } })],
+      summary: { ...dutyPage().summary, overdue: 0, handled_by_predecessor: 1 },
+    }))
+    const wrapper = mount(PayrollHealthNotificationPanel)
+    await flushPromises()
+
+    const badge = wrapper.get('[data-test="health-notification-deadline"]')
+    expect(badge.text()).toContain('payroll.health_notifications.deadline.predecessor')
+    expect(badge.classes()).not.toContain('bg-danger-50')
+    expect(wrapper.find('[data-test="health-notifications-summary-predecessor"]').exists()).toBe(true)
   })
 
   /**
@@ -330,6 +352,43 @@ describe('PayrollHealthNotificationPanel', () => {
   })
 
   /**
+   * Přestup: odhláška u dosavadní pojišťovny (O) k poslednímu dni u ní
+   * a přihláška u nové (P). Řádek musí říct, která z obou vět to je.
+   */
+  it('u přestupu pojmenuje odhlášku a přihlášku i s kódem', async () => {
+    m.duties.mockResolvedValue(dutyPage({
+      items: [
+        dutyItem({
+          id: 'payroll_health_notification:12:insurer_change:2026-07-01:outgoing',
+          kind: 'insurer_change',
+          insurer_direction: 'outgoing',
+          reported_change_on: '2026-06-30',
+          occurred_on: '2026-07-01',
+          change_code: { documented: true, code: 'O', reason: null },
+        }),
+        dutyItem({
+          id: 'payroll_health_notification:12:insurer_change:2026-07-01',
+          kind: 'insurer_change',
+          insurer_code: '205',
+          insurer_direction: 'incoming',
+          reported_change_on: '2026-07-01',
+          occurred_on: '2026-07-01',
+          change_code: { documented: true, code: 'P', reason: null },
+        }),
+      ],
+    }))
+    const wrapper = mount(PayrollHealthNotificationPanel)
+    await flushPromises()
+
+    const directions = wrapper.findAll('[data-test="health-notification-direction"]')
+      .map(node => node.text())
+    expect(directions).toHaveLength(2)
+    expect(directions[0]).toContain('insurer_direction.outgoing')
+    expect(directions[1]).toContain('insurer_direction.incoming')
+    expect(wrapper.find('[data-test="health-notification-code-undocumented"]').exists()).toBe(false)
+  })
+
+  /**
    * Selhání načtení nesmí vypadat jako prázdná agenda — u osmidenní lhůty je
    * to nejdražší možná lež.
    */
@@ -340,6 +399,15 @@ describe('PayrollHealthNotificationPanel', () => {
 
     expect(wrapper.find('[data-test="health-notifications-failed"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="health-notifications-empty"]').exists()).toBe(false)
+  })
+
+  it('sdílené období ze záložky použije a jeho změnu pošle zpátky', async () => {
+    const wrapper = mount(PayrollHealthNotificationPanel, { props: { period: '2026-10' } })
+    await flushPromises()
+
+    expect(m.duties.mock.calls[0]?.[0]).toBe('2026-10')
+    await wrapper.find('[data-test="health-notifications-period"]').setValue('2026-11')
+    expect(wrapper.emitted('update:period')?.at(-1)).toEqual(['2026-11'])
   })
 
   it('při selhání dalšího načtení nevynuluje už zobrazená data', async () => {
@@ -463,7 +531,7 @@ describe('PayrollHealthNotificationPanel', () => {
     await prepareButton!.trigger('click')
     await flushPromises()
 
-    expect(m.prepare).toHaveBeenCalledWith(12, '111')
+    expect(m.prepare).toHaveBeenCalledWith(12, '111', 'production')
 
     const result = wrapper.find('[data-test="health-prepare-result"]')
     expect(result.exists()).toBe(true)
@@ -573,6 +641,17 @@ describe('PayrollHealthNotificationPanel', () => {
     )
   })
 
+  // Ostré odeslání se ptá; dialog se teleportuje do <body>, ne do wrapperu.
+  async function confirmProductionSend(): Promise<void> {
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      '[data-test="production-send-confirm-yes"]',
+    )
+    const button = buttons[buttons.length - 1]
+    expect(button).toBeDefined()
+    button!.click()
+    await flushPromises()
+  }
+
   it('platnou větu připraví do ISDS, ale netvrdí, že byla odeslána', async () => {
     m.prepare.mockResolvedValue({
       submission_id: 57,
@@ -642,6 +721,8 @@ describe('PayrollHealthNotificationPanel', () => {
     expect(isdsButton.attributes('disabled')).toBeUndefined()
     await isdsButton.trigger('click')
     await flushPromises()
+    expect(m.enqueueIsds).not.toHaveBeenCalled()
+    await confirmProductionSend()
 
     expect(m.enqueueIsds).toHaveBeenCalledWith(57, '205')
     const result = wrapper.get('[data-test="health-prepare-isds-result"]')
@@ -726,13 +807,14 @@ describe('PayrollHealthNotificationPanel', () => {
     await flushPromises()
     await wrapper.get('[data-test="health-prepare-isds"]').trigger('click')
     await flushPromises()
+    await confirmProductionSend()
 
-    // Kanál mobile_key nabídne přímo tlačítko — ne odkaz do fronty.
-    expect(wrapper.find('a[href="/admin/databox?tab=outbox"]').exists()).toBe(false)
-    const sendButton = wrapper.get('[data-test="mobile-key-send-action"]')
-
-    await sendButton.trigger('click')
-    await flushPromises()
+    // Nabídne rovnou všechny cesty odeslání z aplikace, ne jen odkaz do fronty;
+    // Mobilní klíč je předvybraný s otevřeným formulářem.
+    const methods = wrapper.get('[data-test="health-prepare-isds-result"] [data-test="isds-send-methods"]')
+    for (const method of ['mobile_key', 'password', 'sms']) {
+      expect(methods.find(`[data-test="isds-send-method-${method}"]`).exists()).toBe(true)
+    }
     const form = wrapper.get('[data-test="mobile-key-send-form"]')
     await form.find('input[type="text"]').setValue('jan.novak')
     await form.find('input[type="password"]').setValue('kod123')
@@ -805,6 +887,7 @@ describe('PayrollHealthNotificationPanel', () => {
     await flushPromises()
     await wrapper.get('[data-test="health-prepare-isds"]').trigger('click')
     await flushPromises()
+    await confirmProductionSend()
 
     expect(m.gatewayStart).toHaveBeenCalledWith(91)
     expect(assign).not.toHaveBeenCalled()
@@ -947,7 +1030,7 @@ describe('PayrollHealthNotificationPanel', () => {
     await wrapper.get('[data-test="health-prepare-bulk-action"]').trigger('click')
     await flushPromises()
 
-    expect(m.prepareBulk).toHaveBeenCalledWith(payrollWorkingPeriod(), '111')
+    expect(m.prepareBulk).toHaveBeenCalledWith(payrollWorkingPeriod(), '111', 'production', false)
 
     const result = wrapper.find('[data-test="health-prepare-bulk-result"]')
     expect(result.exists()).toBe(true)
@@ -1062,6 +1145,8 @@ describe('PayrollHealthNotificationPanel', () => {
     expect(isdsButton.attributes('disabled')).toBeUndefined()
     await isdsButton.trigger('click')
     await flushPromises()
+    expect(m.enqueueBulkIsds).not.toHaveBeenCalled()
+    await confirmProductionSend()
 
     expect(m.enqueueBulkIsds).toHaveBeenCalledWith(62, '205')
     const result = wrapper.get('[data-test="health-prepare-bulk-isds-result"]')
@@ -1091,5 +1176,92 @@ describe('PayrollHealthNotificationPanel', () => {
     expect(box.exists()).toBe(true)
     expect(box.text()).toContain('rodné číslo ani EČP')
     expect(box.text()).not.toContain('payroll.health_notifications.prepare_bulk.failed')
+  })
+
+  it('po odeslaném HOZ s jiným číslem pojištěnce nabídne opravné HOZ (X + P)', async () => {
+    m.prepareBulk.mockRejectedValueOnce({
+      response: {
+        data: {
+          error: {
+            code: 'zp_bulk_notification_correction_x_available',
+            message: 'Pojišťovna už dostala hromadné oznámení s jiným číslem pojištěnce.',
+          },
+        },
+      },
+    })
+
+    const wrapper = mount(PayrollHealthNotificationPanel)
+    await flushPromises()
+    pick(wrapper, 'health-prepare-bulk-insurer', '111')
+    await flushPromises()
+    expect(wrapper.find('[data-test="health-prepare-bulk-correction"]').exists()).toBe(false)
+    await wrapper.get('[data-test="health-prepare-bulk-action"]').trigger('click')
+    await flushPromises()
+
+    const correction = wrapper.get('[data-test="health-prepare-bulk-correction"]')
+    await correction.trigger('click')
+    await flushPromises()
+    expect(m.prepareBulk).toHaveBeenLastCalledWith(payrollWorkingPeriod(), '111', 'production', true)
+  })
+})
+
+describe('PayrollHealthNotificationPanel — oznámení přímo z karty zaměstnance', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setup()
+    m.prepareBulk.mockResolvedValue({
+      submission_id: 61,
+      obligation_id: 9,
+      part_id: 3,
+      artifact_id: 14,
+      status: 'draft',
+      row_version: 2,
+      insurer_code: '111',
+      period: '2026-10',
+      agenda_code: 'HOZ_2026',
+      artifact_sha256: 'a1'.repeat(32),
+      changes_count: 1,
+      created: true,
+      deadline: { earliest_submission_on: '2026-10-01', due_on: '2026-10-09', calendar_basis: 'calendar_days', ruleset_id: 'cz-health-insurance-notification-deadlines.v1', ruleset_hash: 'a'.repeat(64), source: 'synthetic', source_status: 'statute_verified' },
+      schema_validated: false,
+    })
+  })
+
+  function mountWithQuery(query: Record<string, string>) {
+    return mount(PayrollHealthNotificationPanel, {
+      global: { provide: { [routeLocationKey as symbol]: { query } } },
+    })
+  }
+
+  it('s ?insurer a hoz=1 synchronizuje povinnosti a sestaví HOZ bez dalšího klikání', async () => {
+    mountWithQuery({ period: '2026-10', insurer: '111', hoz: '1' })
+    await flushPromises()
+
+    expect(m.registerPeriod).toHaveBeenCalledWith('2026-10')
+    expect(m.prepareBulk).toHaveBeenCalledWith('2026-10', '111', 'production', false)
+    expect(m.duties).toHaveBeenLastCalledWith('2026-10', expect.objectContaining({ insurer_code: '111' }))
+  })
+
+  /*
+   * Na vývojové instalaci s přepnutým Testem se HOZ sestavovalo do ostrého
+   * provozu a ve frontě čekalo s aktivním „Odeslat" (C-15).
+   */
+  it('HOZ sestaví v prostředí zvoleném na stránce podání', async () => {
+    mount(PayrollHealthNotificationPanel, {
+      props: { environment: 'test' },
+      global: { provide: { [routeLocationKey as symbol]: { query: { period: '2026-10', insurer: '111', hoz: '1' } } } },
+    })
+    await flushPromises()
+
+    expect(m.prepareBulk).toHaveBeenCalledWith('2026-10', '111', 'test', false)
+  })
+
+  it('bez hoz=1 pojišťovnu jen předvybere a nic nesestavuje', async () => {
+    mountWithQuery({ period: '2026-10', insurer: '111' })
+    await flushPromises()
+
+    expect(m.registerPeriod).not.toHaveBeenCalled()
+    expect(m.prepareBulk).not.toHaveBeenCalled()
+    expect(m.duties).toHaveBeenLastCalledWith('2026-10', expect.objectContaining({ insurer_code: '111' }))
   })
 })

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission\Ozuspoj;
 
 use MyInvoice\Repository\Payroll\PayrollDiscountIntentRepository;
+use MyInvoice\Repository\Payroll\PayrollEmployerIdentifierSql;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzSoftwareIdentification;
@@ -258,10 +259,13 @@ final readonly class OzuspojSubmissionService
             && $row['intent_to'] !== ''
                 ? (string) $row['intent_to']
                 : null;
-        $context = $this->intentService->requireContext(
-            $supplierId,
-            $employmentId,
-            $intentFrom,
+        $context = PayrollEmployerIdentifierSql::resolveVariableSymbol(
+            $this->intentService->requireContext(
+                $supplierId,
+                $employmentId,
+                $intentFrom,
+            ),
+            $environment,
         );
         $identity = $this->identities->sensitiveIdentityAt(
             $supplierId,
@@ -281,8 +285,10 @@ final readonly class OzuspojSubmissionService
             employeeFirstName: $this->requiredIdentity($identity, 'first_name'),
             employeeLastName: $this->requiredIdentity($identity, 'last_name'),
             employeeBirthDate: $this->requiredIdentity($identity, 'birth_date'),
-            employeeBirthNumber: $identity['identifiers']['birth_number']
-                ?? $identity['identifiers']['ecp'],
+            employeeBirthNumber: \MyInvoice\Service\Payroll\CzechBirthNumber::forSubmission(
+                $identity['identifiers']['birth_number']
+                    ?? $identity['identifiers']['ecp'],
+            ),
             productName: $this->software->productName,
             productVersion: $this->software->productVersion,
         );
@@ -290,7 +296,14 @@ final readonly class OzuspojSubmissionService
         $this->validator->validate($payload, $xml);
         $window = $kind === OzuspojSubmissionKind::End
             ? $this->deadlines->forIntentEnd((string) $intentTo)
-            : $this->deadlines->forIntentStart($intentFrom);
+            : $this->deadlines->forIntentStart(
+                $intentFrom,
+                $this->intentService->registrationSubmittedOn(
+                    $supplierId,
+                    $environment,
+                    $employmentId,
+                ),
+            );
 
         return [
             'xml' => $xml,
@@ -424,7 +437,7 @@ final readonly class OzuspojSubmissionService
         if ($digits === '') {
             throw new OzuspojException(
                 'ozuspoj_variable_symbol_missing',
-                'Firma nemá vyplněný variabilní symbol ČSSZ. Doplňte ho v Nastavení → Firma a oznámení připravte znovu.',
+                'Mzdová účtárna pracovního vztahu nemá vyplněný variabilní symbol ČSSZ. Doplňte ho v Nastavení mezd → Zaměstnavatel u účtárny vztahu a oznámení připravte znovu.',
             );
         }
 

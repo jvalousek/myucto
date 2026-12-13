@@ -6,28 +6,28 @@ namespace MyInvoice\Service\Import;
 
 use GuzzleHttp\Client;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Ai\AiRedirectPolicy;
 use MyInvoice\Service\Auth\SecretEncryption;
 use Psr\Log\LoggerInterface;
 
 /**
  * Anthropic Claude API client pro AI extraction z PDF faktur.
  *
- * BYOK — per-tenant API klíč (uživatel platí sám). Default model:
- * claude-haiku-4-5 (~$0.001/faktura), pro lepší kvalitu lze přepnout
- * na Sonnet 4.6 (~$0.005/faktura).
- *
- * Cena za extrakci PDF s ~5 řádkami:
- *   Haiku 4.5:  ~3000 input tokens (PDF base64) + ~500 output tokens
- *               = $0.0006 input + $0.0025 output = ~$0.003
- *   Sonnet 4.6: ~$0.012 (4× dráž)
+ * BYOK — per-tenant API klíč (uživatel platí sám). Výchozí model určuje
+ * {@see LlmProviderCapabilities::ANTHROPIC_DEFAULT_MODEL}.
+ * Generace 5 přemýšlí i bez vyžádání a odmítá temperature — pravidla drží
+ * {@see LlmProviderCapabilities}.
  *
  * Strict JSON output přes structured response — anti-hallucination.
  */
-final class AnthropicClient implements LlmGatewayInterface
+final class AnthropicClient implements LlmGatewayInterface, PdfBundleBoundaryGateway
 {
     private const API_URL = 'https://api.anthropic.com/v1/messages';
     private const API_VERSION = '2023-06-01';
-    private const TIMEOUT = 120; // PDF extraction trvá 10-30s typicky
+    public const WORKSPACE_ID_MAX = 128;
+    private const TIMEOUT = 300; // PDF extraction trvá 10-30s typicky, doklad s desítkami položek i přes 2 minuty
+    // Stejný strop jako OpenAI/Gemini/Azure. S 4096 se faktura s ~40+ položkami usekla uprostřed JSON.
+    private const INVOICE_MAX_TOKENS = 16384;
     private const MAX_PDF_BYTES = 32 * 1024 * 1024; // 32 MiB hard limit (Anthropic limit)
     private const MAX_RETRIES = 3;
     private const MAX_RETRY_SLEEP = 65; // seconds — pokrývá 1-minute token bucket reset
@@ -38,6 +38,9 @@ final class AnthropicClient implements LlmGatewayInterface
 
     private Client $http;
 
+    /** @var array<int,string> */
+    private array $storedModels = [];
+
     /** @var array{remaining_input:int, reset_at:int}|null */
     private ?array $rateLimitState = null;
 
@@ -45,23 +48,60 @@ final class AnthropicClient implements LlmGatewayInterface
         private readonly Connection $db,
         private readonly SecretEncryption $crypto,
         private readonly LoggerInterface $logger,
+        ?Client $http = null,
     ) {
-        $this->http = new Client([
+        $this->http = $http ?? new Client([
             'timeout' => self::TIMEOUT,
             'http_errors' => false,
+            'allow_redirects' => AiRedirectPolicy::options(),
         ]);
     }
 
     /**
-     * @return array{api_key:string, default_model:string}|null
+     * Hlavičky požadavku na Anthropic API — jediné místo pro všechny klienty, které
+     * volají api.anthropic.com. ID workspace jde jen u klíče bez přiřazeného
+     * workspace; bez něj zůstávají hlavičky beze změny.
+     *
+     * @return array<string,string>
+     */
+    public static function requestHeaders(#[\SensitiveParameter] string $apiKey, ?string $workspaceId = null): array
+    {
+        $headers = [
+            'x-api-key'         => $apiKey,
+            'anthropic-version' => self::API_VERSION,
+            'content-type'      => 'application/json',
+        ];
+        if ($workspaceId !== null && $workspaceId !== '') {
+            $headers['anthropic-workspace-id'] = $workspaceId;
+        }
+        return $headers;
+    }
+
+    /**
+     * Ověří ID workspace po oříznutí mezer. Prázdné je platné a znamená „bez workspace".
+     * Povolené jsou jen znaky, které bezpečně projdou hlavičkou HTTP.
+     *
+     * @return string|null chybová hláška, nebo null při platné hodnotě
+     */
+    public static function workspaceIdError(string $workspaceId): ?string
+    {
+        if ($workspaceId === '' || preg_match('/^[A-Za-z0-9_-]{1,' . self::WORKSPACE_ID_MAX . '}$/', $workspaceId) === 1) {
+            return null;
+        }
+        return 'ID workspace smí obsahovat jen písmena, číslice, podtržítko a pomlčku (nejvýš ' . self::WORKSPACE_ID_MAX . ' znaků).';
+    }
+
+    /**
+     * @return array{api_key:string, default_model:string, stored_model:string, replaced_model:?string, workspace_id:?string}|null
      */
     public function getCredentials(int $supplierId): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT anthropic_api_key_enc, anthropic_default_model FROM supplier WHERE id = ?'
+            'SELECT anthropic_api_key_enc, anthropic_default_model, anthropic_workspace_id FROM supplier WHERE id = ?'
         );
         $stmt->execute([$supplierId]);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        $storedModel = $this->storedModels[$supplierId] = (string) ($row['anthropic_default_model'] ?? '');
         if (!$row || empty($row['anthropic_api_key_enc'])) return null;
         try {
             $key = $this->crypto->decrypt((string) $row['anthropic_api_key_enc']);
@@ -69,27 +109,51 @@ final class AnthropicClient implements LlmGatewayInterface
             $this->logger->error('Anthropic API key decryption failed', ['supplier_id' => $supplierId]);
             return null;
         }
+        $model = LlmProviderCapabilities::resolveModel('anthropic', $storedModel);
         return [
             'api_key'       => $key,
-            'default_model' => (string) ($row['anthropic_default_model'] ?? LlmProviderCapabilities::ANTHROPIC_DEFAULT_MODEL),
+            'default_model' => $model,
+            'stored_model'  => $storedModel,
+            'replaced_model' => $storedModel !== '' && $storedModel !== $model ? $storedModel : null,
+            'workspace_id'  => ($row['anthropic_workspace_id'] ?? '') !== '' ? (string) $row['anthropic_workspace_id'] : null,
         ];
     }
 
-    public function setCredentials(int $supplierId, string $apiKey, ?string $defaultModel = null): void
+    /**
+     * @param string|null $workspaceId null = ponechat uložené ID workspace, '' = smazat
+     */
+    public function setCredentials(int $supplierId, #[\SensitiveParameter] string $apiKey, ?string $defaultModel = null, ?string $workspaceId = null): void
     {
         $enc = $apiKey === '' ? null : $this->crypto->encrypt($apiKey);
-        $model = $defaultModel ?: LlmProviderCapabilities::ANTHROPIC_DEFAULT_MODEL;
+        $model = $defaultModel ?: null;
+        unset($this->storedModels[$supplierId]);
+        if ($workspaceId === null) {
+            $this->db->pdo()->prepare(
+                'UPDATE supplier SET anthropic_api_key_enc = ?, anthropic_default_model = ?
+                  WHERE id = ?'
+            )->execute([$enc, $model, $supplierId]);
+            return;
+        }
         $this->db->pdo()->prepare(
-            'UPDATE supplier SET anthropic_api_key_enc = ?, anthropic_default_model = ?
+            'UPDATE supplier SET anthropic_api_key_enc = ?, anthropic_default_model = ?, anthropic_workspace_id = ?
               WHERE id = ?'
-        )->execute([$enc, $model, $supplierId]);
+        )->execute([$enc, $model, $workspaceId !== '' ? $workspaceId : null, $supplierId]);
     }
 
-    public function updateDefaultModel(int $supplierId, string $defaultModel): void
+    /** @param string $workspaceId '' = smazat */
+    public function updateWorkspaceId(int $supplierId, string $workspaceId): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE supplier SET anthropic_workspace_id = ? WHERE id = ?'
+        )->execute([$workspaceId !== '' ? $workspaceId : null, $supplierId]);
+    }
+
+    public function updateDefaultModel(int $supplierId, ?string $defaultModel): void
     {
         $this->db->pdo()->prepare(
             'UPDATE supplier SET anthropic_default_model = ? WHERE id = ?'
-        )->execute([$defaultModel, $supplierId]);
+        )->execute([$defaultModel ?: null, $supplierId]);
+        unset($this->storedModels[$supplierId]);
     }
 
     /**
@@ -106,15 +170,52 @@ final class AnthropicClient implements LlmGatewayInterface
                 'model' => $creds['default_model'],
                 'max_tokens' => 10,
                 'messages' => [['role' => 'user', 'content' => 'Reply OK']],
-            ], $creds['api_key']);
+            ], $creds);
             if ($code !== 200) {
-                $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
-                return ['ok' => false, 'error' => $msg];
+                return ['ok' => false, 'error' => 'Poskytovatel vrátil HTTP ' . $code . '.'];
             }
-            return ['ok' => true, 'model' => $body['model'] ?? null, 'usage' => $body['usage'] ?? null];
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => true, 'model' => $creds['default_model'], 'usage' => $body['usage'] ?? null];
+        } catch (\Throwable) {
+            return ['ok' => false, 'error' => 'Spojení s poskytovatelem se nepodařilo.'];
         }
+    }
+
+    /** @return array{models:list<string>, error:?string} */
+    public function listModels(#[\SensitiveParameter] string $apiKey, ?string $workspaceId = null): array
+    {
+        $query = ['limit' => 1000];
+        $seen = [];
+        $models = [];
+        $deadline = AiModelCatalog::deadline();
+        for ($i = 0; $i < AiModelCatalog::MAX_PAGES; $i++) {
+            $page = AiModelCatalog::fetchPage(
+                $this->http, 'https://api.anthropic.com/v1/models',
+                self::requestHeaders($apiKey, $workspaceId), $query, $deadline,
+            );
+            $data = $page['body']['data'] ?? null;
+            if (!is_array($data) || !array_is_list($data)) {
+                if ($models !== [] && $page['error'] !== AiModelCatalog::INVALID_KEY) {
+                    break;
+                }
+                return ['models' => [], 'error' => $page['error'] ?? AiModelCatalog::UNAVAILABLE];
+            }
+            foreach ($data as $entry) {
+                $id = $entry['id'] ?? null;
+                if (is_string($id) && LlmProviderCapabilities::isAnthropicPdfModel($id)) {
+                    $models[] = $id;
+                }
+            }
+            if (!(bool) ($page['body']['has_more'] ?? false)) {
+                return AiModelCatalog::result($models, LlmProviderCapabilities::ANTHROPIC_MODELS);
+            }
+            $cursor = $page['body']['last_id'] ?? null;
+            if (!is_string($cursor) || $cursor === '' || isset($seen[$cursor])) {
+                break;
+            }
+            $seen[$cursor] = true;
+            $query['after_id'] = $cursor;
+        }
+        return AiModelCatalog::result($models, LlmProviderCapabilities::ANTHROPIC_MODELS, incomplete: true);
     }
 
     /**
@@ -133,7 +234,12 @@ final class AnthropicClient implements LlmGatewayInterface
      */
     public function capabilities(int $supplierId): LlmProviderCapabilities
     {
-        return LlmProviderCapabilities::anthropic('us');
+        if (!isset($this->storedModels[$supplierId])) {
+            $stmt = $this->db->pdo()->prepare('SELECT anthropic_default_model FROM supplier WHERE id = ?');
+            $stmt->execute([$supplierId]);
+            $this->storedModels[$supplierId] = (string) $stmt->fetchColumn();
+        }
+        return LlmProviderCapabilities::anthropic(defaultModel: $this->storedModels[$supplierId]);
     }
 
     /**
@@ -152,7 +258,7 @@ final class AnthropicClient implements LlmGatewayInterface
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Anthropic API key nenastaven pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložený API klíč pro Anthropic. Vytvořte si ho u poskytovatele a vložte v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -188,6 +294,7 @@ JSON schema:
     "ic": string|null,
     "dic": string|null,
     "vat_dic": string|null,
+    "vat_ids": string[],
     "street": string|null,
     "city": string|null,
     "zip": string|null,
@@ -218,9 +325,14 @@ JSON schema:
   "delivery_date": "YYYY-MM-DD"|null,
   "due_date": "YYYY-MM-DD"|null,
   "currency": "CZK"|"EUR"|"USD"|...,
+  "exchange_rate": number|null,
   "items": [
     {
       "description": string,
+      "seller_item_code": string|null,
+      "item_ean": string|null,
+      "intrastat_cn8_code": string|null,
+      "intrastat_country_of_origin": string|null,
       "quantity": number,
       "unit": string,
       "unit_price_without_vat": number,
@@ -228,7 +340,9 @@ JSON schema:
       "vat_rate": number,
       "expense_kind": "service"|"material"|"small_asset"|"fixed_asset"|null,
       "expense_kind_confidence": number,
-      "expense_kind_reasoning": string|null
+      "expense_kind_reasoning": string|null,
+      "accrual_from": "YYYY-MM-DD"|null,
+      "accrual_to": "YYYY-MM-DD"|null
     }
   ],
   "unit_prices_include_vat": boolean,
@@ -251,6 +365,9 @@ JSON schema:
 DŮLEŽITÉ k DATŮM (`issue_date`, `tax_date`, `due_date`) — NEJDŮLEŽITĚJŠÍ, ČTI POZORNĚ:
 - Na faktuře jsou typicky TŘI různá data. Přiřaď je VÝHRADNĚ podle POPISKU u data,
   NIKDY podle pořadí/pozice na stránce. Stejné datum se může opakovat u více popisků.
+- Datum může být rozdělené mezi řádky, i uprostřed roku. Pokud je to možné, spoj
+  části data u jeho popisku a dej přednost čitelnému čtyřmístnému roku u data
+  se stejným dnem a měsícem na jiném místě dokladu, například na dokladu z terminálu.
 - `issue_date` = DATUM VYSTAVENÍ dokladu. Popisky: „Datum vystavení", „Vystaveno",
   „Datum vystavení dokladu", „Vystavená dňa" / „Dátum vystavenia" (SK), „Date of issue",
   „Invoice date", „Issued".
@@ -406,10 +523,18 @@ DŮLEŽITÉ k polím `vendor.dic` a `vendor.vat_dic` (doklad může nést DVĚ R
   registrací mateřské firmy) → `dic` = DIČ subjektu, `vat_dic` = DIČ k DPH.
   NEVYBÍREJ jen jedno z nich a NEZAMĚŇUJ je; skupinové DIČ do `dic` NIKDY nepatří.
 - Když jsou obě uvedená a jsou STEJNÁ, vrať tutéž hodnotu v obou polích.
+- `vat_ids` = VŠECHNA DIČ / VAT ID dodavatele, která doklad uvádí, každé zvlášť a tak,
+  jak jsou vytištěná (včetně `dic` a `vat_dic`). Zahraniční firma registrovaná k DPH
+  v ČR uvádí DIČ svého státu (DE…, AT…) i české DIČ (CZ…): vrať OBĚ, nevybírej jen jedno.
+  Žádné DIČ → prázdné pole `[]`.
 
 DŮLEŽITÉ k poli `vendor_invoice_number` (číslo dokladu):
 - Vrať číslo dokladu/faktury/účtenky tak, jak je vytištěné (např. "3266011131",
   "2025/0042", u paragonu pořadové číslo účtenky / číslo dokladu pokud existuje).
+- Je to VLASTNÍ číslo dokladu u nadpisu („Faktura 20940012", „Faktura č."), NIKDY číslo
+  dokladu, na který se odkazuje („Daňový doklad k proformě 1-20940077", „k záloze č.",
+  „k objednávce č."). Odkaz na proformu/zálohu patří do `advance_reference`.
+- NEPŘEBÍREJ číslo z variabilního symbolu — VS se od čísla dokladu může lišit.
 - Účtenka / paragon NEMUSÍ mít žádné jednoznačné číslo dokladu. Pokud na dokladu
   ŽÁDNÉ použitelné číslo NENÍ → vrať `null`. NEVYMÝŠLEJ ho a NEPOUŽÍVEJ náhražky
   jako číslo pokladny, IČO, DIČ, datum nebo telefon — to číslo dokladu není.
@@ -430,7 +555,8 @@ DŮLEŽITÉ k poli `payment` (platební údaje DODAVATELE pro QR platbu):
   „19-2000145399/0800"). Hledej u textu „Bankovní spojení", „Číslo účtu", „Účet",
   „Account", „Bank account".
 - `iban` = IBAN dodavatele pokud je uveden (např. „CZ65 0800 0000 1920 0014 5399").
-- `variable_symbol` = variabilní symbol platby (VS), typicky shodný s číslem faktury.
+- `variable_symbol` = variabilní symbol platby (VS) opsaný z pole „Variabilní symbol".
+  Nedoplňuj ho z čísla dokladu — u dokladu k proformě nese VS proformy.
 - VŽDY jde o účet PŘÍJEMCE PLATBY = DODAVATELE (vendor), NIKDY odběratele/tenanta.
 - Pokud údaj na dokladu NENÍ → null. Nevymýšlej.
 
@@ -489,10 +615,12 @@ DŮLEŽITÉ k poli `payment.method` (FORMA ÚHRADY) — ČTI POZORNĚ:
 
 DŮLEŽITÉ k poli `advance_reference`:
 - Pokud doklad odkazuje na zaplacenou zálohu / proformu (typicky "Odečet zálohy",
-  "Zaplaceno zálohou č. ...", "Uhrazeno zálohovou fakturou ...", "k zálohové
+  "Odpočet zálohy", "Zaplaceno zálohou č. ...", "Uhrazeno zálohovou fakturou ...", "k zálohové
   faktuře č. ...", "Hradí se ze zálohy ...", "paid by advance ...", "proforma
-  no. ...") → vrať identifikátor té zálohy/proformy jak je uveden na dokladu
-  (číslo faktury / variabilní symbol), např. `"2026/0042"` nebo `"PF2026001"`.
+  no. ...", "uhrazeno na základě výzvy k úhradě #...", "výzva k platbě č. ...")
+  → vrať identifikátor té zálohy/proformy jak je uveden na dokladu (číslo faktury /
+  variabilní symbol, bez znaku #), např. `"2026/0042"` nebo `"PF2026001"`.
+  Výzva k úhradě / k platbě je proforma.
 - U daňového dokladu k přijaté platbě (`document_kind="tax_document"`) sem VŽDY dej
   číslo zálohové faktury / proformy, ke které se doklad váže (číslo té zálohy / VS).
 - Pokud žádný odkaz na zálohu není → vrať `null`. Nevymýšlej hodnoty.
@@ -536,6 +664,11 @@ DŮLEŽITÉ k řádkům faktury (`items`):
   "Celkem ", "Mezisoučet", "Subtotal", "Σ ", "Součet ", "Total " (pokud
   je to subtotal sekce, ne celková K úhradě), "Cena celkem za skupinu",
   "Cena celkem za sekci".
+- Řádek ODPOČTU / ÚHRADY ZÁLOHY ("Odpočet zálohy", "Odečet zálohy", "Uhrazeno
+  zálohou", "Zaplaceno zálohou"), který NEMÁ vlastní sazbu ani DPH, NENÍ položka
+  a do `items` NEPATŘÍ — jde jen o úhradu. Jeho číslo zálohy dej do `advance_reference`.
+- Když řádek odpočtu zálohy MÁ sazbu a částku DPH (záloha už byla zdaněna daňovým
+  dokladem k přijaté platbě), vrať ho jako položku se ZÁPORNOU cenou a jeho sazbou.
 - U faktur s vícestupňovou strukturou (typicky autoservis — např. NC Auto
   s.r.o. / BMW Service: skupina práce → jednotlivé úkony → "Celkem Práce" →
   "Celkem <název skupiny>") vrať POUZE jednotlivé úkony s reálnými qty
@@ -603,12 +736,12 @@ Příklad — faktura NC Auto s.r.o. (BMW Service), struktura:
   DPH 21 %                     483.00 Kč
   K úhradě                   2 783.00 Kč      →  total_with_vat = 2783.00
 Výsledek: items = 4 řádky (NE 6 a NE 7); total_with_vat = 2783.00.
-EOT . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
+EOT . "\n\n" . InvoiceExtractionPrompt::exchangeRateFieldRules() . "\n\n" . InvoiceExtractionPrompt::accrualFieldRules() . "\n\n" . InvoiceExtractionPrompt::itemCodeFieldRules() . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
 
         try {
             ['code' => $code, 'body' => $body] = $this->postWithRetry([
                 'model' => $model,
-                'max_tokens' => 4096,
+                'max_tokens' => self::INVOICE_MAX_TOKENS,
                 'system' => $systemPrompt,
                 'messages' => [[
                     'role' => 'user',
@@ -627,14 +760,14 @@ EOT . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
                         ],
                     ],
                 ]],
-            ], $creds['api_key'], $supplierId);
+            ], $creds, $supplierId);
             if ($code !== 200) {
                 $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
                 return ['ok' => false, 'error' => $msg];
             }
 
             // Parse Claude's text response
-            $text = (string) ($body['content'][0]['text'] ?? '');
+            $text = self::responseText($body);
             if ($text === '') {
                 return ['ok' => false, 'error' => 'Prázdná odpověď od Claude'];
             }
@@ -642,6 +775,10 @@ EOT . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
             $text = preg_replace('/^```(?:json)?\s*|\s*```\s*$/m', '', $text);
             $data = json_decode((string) $text, true);
             if (!is_array($data)) {
+                if (($body['stop_reason'] ?? null) === 'max_tokens') {
+                    return ['ok' => false, 'error' => 'Claude nestihl vrátit celý doklad (limit ' . self::INVOICE_MAX_TOKENS
+                        . ' výstupních tokenů), doklad má nejspíš příliš mnoho položek.'];
+                }
                 return ['ok' => false, 'error' => 'Claude vrátil invalid JSON: ' . substr($text, 0, 200)];
             }
 
@@ -658,7 +795,7 @@ EOT . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
             ];
         } catch (\Throwable $e) {
             $this->logger->error('Anthropic extractInvoice failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Anthropic', self::TIMEOUT)];
         }
     }
 
@@ -673,7 +810,7 @@ EOT . "\n\n" . InvoiceExtractionPrompt::scanFieldRules();
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Anthropic API key nenastaven pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložený API klíč pro Anthropic. Vytvořte si ho u poskytovatele a vložte v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -726,12 +863,12 @@ EOT;
                         ['type' => 'text', 'text' => 'Vytáhni jednotlivé transakce tankování z detailního výpisu podle JSON schema. Odpověz JEN JSON.'],
                     ],
                 ]],
-            ], $creds['api_key'], $supplierId);
+            ], $creds, $supplierId);
             if ($code !== 200) {
                 $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
                 return ['ok' => false, 'error' => $msg];
             }
-            $text = (string) ($body['content'][0]['text'] ?? '');
+            $text = self::responseText($body);
             if ($text === '') return ['ok' => false, 'error' => 'Prázdná odpověď od Claude'];
             $text = preg_replace('/^```(?:json)?\s*|\s*```\s*$/m', '', $text);
             $data = json_decode((string) $text, true);
@@ -749,7 +886,7 @@ EOT;
             ];
         } catch (\Throwable $e) {
             $this->logger->error('Anthropic extractFuelTransactions failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Anthropic', self::TIMEOUT)];
         }
     }
 
@@ -772,7 +909,7 @@ EOT;
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Anthropic API key nenastaven pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložený API klíč pro Anthropic. Vytvořte si ho u poskytovatele a vložte v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -819,13 +956,13 @@ EOT;
                         ],
                     ],
                 ]],
-            ], $creds['api_key'], $supplierId);
+            ], $creds, $supplierId);
             if ($code !== 200) {
                 $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
                 return ['ok' => false, 'error' => $msg];
             }
 
-            $text = (string) ($body['content'][0]['text'] ?? '');
+            $text = self::responseText($body);
             $text = preg_replace('/^```(?:json)?\s*|\s*```\s*$/m', '', $text) ?? $text;
             $data = json_decode(trim($text), true);
             if (!is_array($data) || !array_key_exists('total_with_vat', $data)) {
@@ -848,7 +985,34 @@ EOT;
             ];
         } catch (\Throwable $e) {
             $this->logger->error('Anthropic extractPdfTotal failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Anthropic', self::TIMEOUT)];
+        }
+    }
+
+    public function detectPdfBundle(int $supplierId, string $pdfBytes, int $pageCount): array
+    {
+        $creds = $this->getCredentials($supplierId);
+        if ($creds === null || strlen($pdfBytes) > self::MAX_PDF_BYTES || !str_starts_with($pdfBytes, '%PDF')) {
+            return ['ok' => false, 'error' => 'pdf_bundle_unavailable'];
+        }
+        try {
+            ['code' => $code, 'body' => $body] = $this->postWithRetry([
+                'model' => $creds['default_model'],
+                'max_tokens' => 350,
+                'system' => AiPdfBundleBoundaryDetector::SYSTEM_PROMPT,
+                'messages' => [['role' => 'user', 'content' => [
+                    ['type' => 'document', 'source' => ['type' => 'base64', 'media_type' => 'application/pdf', 'data' => base64_encode($pdfBytes)]],
+                    ['type' => 'text', 'text' => AiPdfBundleBoundaryDetector::userPrompt($pageCount)],
+                ]]],
+            ], $creds, $supplierId);
+            if ($code !== 200) {
+                return ['ok' => false, 'error' => 'pdf_bundle_unavailable'];
+            }
+            $this->db->pdo()->prepare('UPDATE supplier SET anthropic_extractions_count = anthropic_extractions_count + 1 WHERE id = ?')
+                ->execute([$supplierId]);
+            return ['ok' => true, 'text' => self::responseText($body)];
+        } catch (\Throwable) {
+            return ['ok' => false, 'error' => 'pdf_bundle_unavailable'];
         }
     }
 
@@ -864,7 +1028,7 @@ EOT;
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Anthropic API key nenastaven pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložený API klíč pro Anthropic. Vytvořte si ho u poskytovatele a vložte v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -885,7 +1049,8 @@ Schema: {"bank_account": string|null, "iban": string|null, "variable_symbol": st
   TAK JAK JE NA DOKLADU (např. „2900123456/2010", „19-2000145399/0800"). Hledej
   u textu „Bankovní spojení", „Číslo účtu", „Účet", „Account".
 - `iban` = IBAN dodavatele pokud je uveden (např. „CZ6508000000192000145399").
-- `variable_symbol` = variabilní symbol platby (VS), typicky shodný s číslem faktury.
+- `variable_symbol` = variabilní symbol platby (VS) opsaný z pole „Variabilní symbol".
+  Nedoplňuj ho z čísla dokladu — u dokladu k proformě nese VS proformy.
 - VŽDY jde o účet PŘÍJEMCE PLATBY = DODAVATELE, NIKDY odběratele.
 - Pokud údaj na dokladu NENÍ → null. NEVYMÝŠLEJ.
 EOT;
@@ -912,13 +1077,13 @@ EOT;
                         ],
                     ],
                 ]],
-            ], $creds['api_key'], $supplierId);
+            ], $creds, $supplierId);
             if ($code !== 200) {
                 $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
                 return ['ok' => false, 'error' => $msg];
             }
 
-            $text = (string) ($body['content'][0]['text'] ?? '');
+            $text = self::responseText($body);
             $text = preg_replace('/^```(?:json)?\s*|\s*```\s*$/m', '', $text) ?? $text;
             $data = json_decode(trim($text), true);
             if (!is_array($data)) {
@@ -940,7 +1105,7 @@ EOT;
             ];
         } catch (\Throwable $e) {
             $this->logger->error('Anthropic extractPaymentAccount failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Anthropic', self::TIMEOUT)];
         }
     }
 
@@ -956,7 +1121,7 @@ EOT;
      */
     private function buildTenantContextBlock(int $supplierId, string $tenantRole = self::TENANT_ROLE_BUYER): string
     {
-        if ($tenantRole === self::TENANT_ROLE_ANY) {
+        if ($tenantRole !== self::TENANT_ROLE_BUYER) {
             return InvoiceExtractionPrompt::tenantContext($this->db, $supplierId, $tenantRole);
         }
         try {
@@ -1019,13 +1184,10 @@ EOT;
             : LlmProviderCapabilities::EFFORT_DEFAULT;
     }
 
-    private function authHeaders(string $apiKey): array
+    /** @param array{api_key:string, workspace_id?:?string} $creds */
+    private function authHeaders(#[\SensitiveParameter] array $creds): array
     {
-        return [
-            'x-api-key'         => $apiKey,
-            'anthropic-version' => self::API_VERSION,
-            'content-type'      => 'application/json',
-        ];
+        return self::requestHeaders($creds['api_key'], $creds['workspace_id'] ?? null);
     }
 
     /**
@@ -1036,25 +1198,35 @@ EOT;
      *      max `MAX_RETRIES`-krát s exponenciálním fallbackem.
      *
      * @param array<string,mixed> $payload
+     * @param array{api_key:string, workspace_id?:?string} $creds
      * @return array{code:int, body:array<string,mixed>|null}
      */
-    private function postWithRetry(array $payload, string $apiKey, ?int $supplierId = null): array
+    private function postWithRetry(array $payload, #[\SensitiveParameter] array $creds, ?int $supplierId = null): array
     {
+        $model = (string) ($payload['model'] ?? '');
         if ($supplierId !== null) {
-            $payload += LlmProviderCapabilities::anthropic()
-                ->effortPayload((string) ($payload['model'] ?? ''), $this->tenantEffort($supplierId));
+            $payload += LlmProviderCapabilities::anthropic()->effortPayload($model, $this->tenantEffort($supplierId));
+        }
+        // Generace 5 přemýšlí i bez vyžádání a přemýšlení se počítá do max_tokens: krátké
+        // dotazy (test spojení, součet, účet) by skončily na limitu dřív, než napíší odpověď.
+        if (LlmProviderCapabilities::anthropicThinksByDefault($model) && (int) ($payload['max_tokens'] ?? 0) < 4000) {
+            $payload['max_tokens'] = 4000;
+            $payload['output_config']['effort'] ??= 'low';
         }
         $this->applyThrottle();
         $attempt = 0;
         while (true) {
             $resp = $this->http->post(self::API_URL, [
-                'headers' => $this->authHeaders($apiKey),
+                'headers' => $this->authHeaders($creds),
                 'json'    => $payload,
             ]);
             $code = $resp->getStatusCode();
             $body = json_decode((string) $resp->getBody(), true);
             $this->captureRateLimit($resp);
 
+            if ($code === 200 && is_array($body) && ($body['stop_reason'] ?? null) === 'refusal') {
+                return ['code' => 422, 'body' => ['error' => ['message' => 'Claude požadavek odmítl (bezpečnostní filtr poskytovatele).']]];
+            }
             if ($code !== 429 || $attempt >= self::MAX_RETRIES) {
                 return ['code' => $code, 'body' => is_array($body) ? $body : null];
             }
@@ -1067,6 +1239,22 @@ EOT;
             sleep($sleep);
             $attempt++;
         }
+    }
+
+    /**
+     * Text odpovědi. Generace 5 může začít blokem `thinking`, proto se bere první
+     * textový blok, ne `content[0]`.
+     *
+     * @param array<string,mixed>|null $body
+     */
+    private static function responseText(?array $body): string
+    {
+        foreach (($body['content'] ?? []) as $part) {
+            if (($part['type'] ?? null) === 'text' && is_string($part['text'] ?? null)) {
+                return $part['text'];
+            }
+        }
+        return '';
     }
 
     /**

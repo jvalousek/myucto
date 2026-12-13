@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Accounting;
 
+use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Accounting\Expense\ExpenseClassificationService;
 use MyInvoice\Tests\Integration\Accounting\Bank\BankPostingTestCase;
 use PHPUnit\Framework\Attributes\Group;
 
@@ -168,6 +170,9 @@ final class ExpenseKindPostingTest extends BankPostingTestCase
      * „Sleva na dopravné" −37,19 a „Služba Sleva" −100,00 dají na 518 dohromady −100,00.
      * Slepé abs() z toho udělalo 518 MD 100,00 místo D → zápis rozvážený o 200,00
      * a assertBalanced doklad odmítl zaúčtovat.
+     *
+     * Slevové řádky se dnes rozpouští do zlevněných položek (PurchaseDiscountAllocation),
+     * proto zápornou skupinu drží řádek, který slevou není (vratka obalu).
      */
     public function testNegativeGroupGoesToOppositeSideAndEntryStaysBalanced(): void
     {
@@ -175,7 +180,7 @@ final class ExpenseKindPostingTest extends BankPostingTestCase
             ['Monitor 40" Dell', 34919.26, 7333.04, 'small_asset'],
             ['Doručení na prodejnu', 37.19, 7.81, 'service'],
             ['Sleva na dopravné', -37.19, -7.81, 'service'],
-            ['Služba Sleva', -100.00, 0.00, 'service'],
+            ['Vratka obalu', -100.00, 0.00, 'service'],
         ]);
 
         $byAcc = $this->postAndGetLines($pf);
@@ -194,7 +199,7 @@ final class ExpenseKindPostingTest extends BankPostingTestCase
             ['Monitor 40" Dell', -34919.26, -7333.04, 'small_asset'],
             ['Doručení na prodejnu', -37.19, -7.81, 'service'],
             ['Sleva na dopravné', 37.19, 7.81, 'service'],
-            ['Služba Sleva', 100.00, 0.00, 'service'],
+            ['Vratka obalu', 100.00, 0.00, 'service'],
         ], 'credit_note');
 
         $byAcc = $this->postAndGetLines($pf);
@@ -203,6 +208,139 @@ final class ExpenseKindPostingTest extends BankPostingTestCase
         self::assertEqualsWithDelta(100.00, $byAcc['518']['debit'], 0.001,
             'U dobropisu je to zrcadlově — kladná skupina jde na MD.');
         $this->assertEntryBalanced($byAcc);
+    }
+
+    /**
+     * Slevový řádek bez vlastního účtu jde do ceny zlevněného zboží, ne na 518 zvlášť.
+     * Vzor Amazon: adaptér 197,39 (drobný majetek), doprava 5,59, „Aktionsrabatt" −7,24
+     * s druhem služba. Dřív: 501 = 197,39, 518 = 5,59 − 7,24 = −1,65 (záporně na D),
+     * karta drobného majetku v ceně před slevou.
+     */
+    public function testDiscountLineFollowsDiscountedGoods(): void
+    {
+        $pf = $this->purchaseWithItems('PF-RABATT', [
+            ['Thunderbolt 10G adaptér', 197.39, 41.45, 'small_asset'],
+            ['Versandkosten', 5.59, 1.17, 'service'],
+            ['Aktionsrabatt', -7.24, -1.52, 'service'],
+        ]);
+
+        $byAcc = $this->postAndGetLines($pf);
+
+        self::assertEqualsWithDelta(190.15, $byAcc[$this->materialAccount]['debit'], 0.001, 'Sleva snižuje zboží.');
+        self::assertEqualsWithDelta(5.59, $byAcc['518']['debit'], 0.001, 'Doprava slevu nenese.');
+        self::assertEqualsWithDelta(0.0, $byAcc['518']['credit'], 0.001);
+        self::assertEqualsWithDelta(41.10, $byAcc['343.100']['debit'], 0.001, 'DPH beze změny.');
+        self::assertEqualsWithDelta(236.84, $byAcc['321']['credit'], 0.001, 'Závazek beze změny.');
+
+        $cards = $this->container->get(\MyInvoice\Service\Accounting\SmallAsset\SmallAssetService::class)
+            ->generateFromPurchaseInvoice($this->supplierId, $pf, $this->userId);
+        self::assertCount(1, $cards['created']);
+        $price = (float) $this->db->pdo()->query('SELECT price FROM small_assets WHERE id = ' . $cards['created'][0])->fetchColumn();
+        self::assertEqualsWithDelta(190.15, $price, 0.001, 'Karta drobného majetku je v ceně po slevě.');
+    }
+
+    /**
+     * N7: přijatá faktura převzatá z jiného účetního programu nese kontaci zdroje (sleva
+     * samostatně na D 518). Přeúčtování slev ji jen vypíše jako `taken_over`, zápis ani
+     * druh výdaje slevového řádku nemění.
+     */
+    public function testDiscountReclassLeavesTakenOverPurchaseAsTheSourceBookedIt(): void
+    {
+        $pf = $this->purchaseWithItems('PF-RABATT-PREVZATA', [
+            ['Thunderbolt 10G adaptér', 197.39, 41.45, 'small_asset'],
+            ['Versandkosten', 5.59, 1.17, 'service'],
+            ['Aktionsrabatt', -7.24, -1.52, 'service'],
+        ]);
+        $entryId = $this->posting->postDocument($this->supplierId, 'purchase_invoice', $pf, [
+            ['account_code' => $this->materialAccount, 'side' => 'debit', 'amount' => 197.39],
+            ['account_code' => '518', 'side' => 'debit', 'amount' => 5.59],
+            ['account_code' => '518', 'side' => 'credit', 'amount' => 7.24],
+            ['account_code' => '343.100', 'side' => 'debit', 'amount' => 41.10],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 236.84],
+        ], ['entry_date' => self::YEAR . '-06-10']);
+        $this->db->pdo()->prepare(
+            "INSERT INTO stereo_nx_import_map (supplier_id, source_ico, source_company_index, kind, source_key, source_hash, target_id)
+             VALUES (?, '00000019', 1, 'purchase', 'synth|PF-RABATT', ?, ?)"
+        )->execute([$this->supplierId, str_repeat('0', 64), $pf]);
+
+        $reclass = $this->container->get(\MyInvoice\Service\Accounting\Expense\PurchaseDiscountReclass::class);
+        $report = $reclass->run($this->supplierId, $pf, true, $this->userId);
+
+        self::assertSame('taken_over', $report['state']);
+        self::assertFalse($report['applied']);
+        $byAcc = $this->linesByAccountCode($entryId);
+        self::assertEqualsWithDelta(7.24, $byAcc['518']['credit'], 0.001, 'Sleva zůstává, jak ji zaúčtoval zdroj.');
+        self::assertEqualsWithDelta(197.39, $byAcc[$this->materialAccount]['debit'], 0.001);
+        self::assertSame('service', (string) $this->db->pdo()->query(
+            "SELECT expense_kind FROM purchase_invoice_items WHERE purchase_invoice_id = {$pf} AND description = 'Aktionsrabatt'"
+        )->fetchColumn());
+        self::assertContains($pf, array_column($reclass->candidates($this->supplierId), 'purchase_invoice_id'), 'převzatý doklad se vypíše');
+    }
+
+    /** Sleva přesně ve výši dopravy je doprava zdarma: jde na dopravu, zboží zůstává celé. */
+    public function testDiscountEqualToShippingGoesToShipping(): void
+    {
+        $pf = $this->purchaseWithItems('PF-FREESHIP', [
+            ['Bluetooth klávesnice', 33.61, 7.06, 'small_asset'],
+            ['Versandkosten', 3.69, 0.77, null],
+            ['Aktionsrabatt', -3.69, -0.77, null],
+        ]);
+
+        $byAcc = $this->postAndGetLines($pf);
+
+        self::assertEqualsWithDelta(33.61, $byAcc[$this->materialAccount]['debit'], 0.001);
+        self::assertArrayNotHasKey('518', $byAcc, 'Doprava a její sleva se vyruší.');
+        $this->assertEntryBalanced($byAcc);
+    }
+
+    /** Sleva, která jmenuje položku, patří k ní — ne poměrně ke všemu zboží. */
+    public function testNamedDiscountGoesToNamedItem(): void
+    {
+        $pf = $this->purchaseWithItems('PF-NAMED', [
+            ['WiFi router', 10000.00, 2100.00, 'small_asset'],
+            ['Členství AlzaPlus+ na rok', 146.28, 30.72, 'service'],
+            ['Sleva AlzaPlus+ (SL835)', -145.45, -30.54, 'service'],
+        ]);
+
+        $byAcc = $this->postAndGetLines($pf);
+
+        self::assertEqualsWithDelta(10000.00, $byAcc[$this->materialAccount]['debit'], 0.001);
+        self::assertEqualsWithDelta(0.83, $byAcc['518']['debit'], 0.001);
+    }
+
+    /**
+     * Zboží vrácené dobropisem slevu na zboží nenese. Vzor Alza: switch vrácen dobropisem
+     * v plné ceně, router ponechán, dárkový šek −82,64 patří celý routeru. Dřív se
+     * rozpočítal i na switch, a karta switche by po přepočtu dostala jinou cenu než ta,
+     * kterou dobropis vyřadil — vznikla by nová aktivní karta vráceného zboží.
+     */
+    public function testReturnedGoodsDoNotCarryGoodsDiscount(): void
+    {
+        $pf = $this->purchaseWithItems('PF-VRACENO', [
+            ['Switch 10G', 3680.32, 772.87, 'small_asset'],
+            ['Členství AlzaPlus+', 146.28, 30.72, 'service'],
+            ['WiFi router', 10623.85, 2231.01, 'small_asset'],
+            ['Doručení na prodejnu', 37.19, 7.81, 'service'],
+            ['Sleva na dopravné', -37.19, -7.81, 'service'],
+            ['Sleva na zboží - dárkový šek', -82.64, -17.36, 'service'],
+            ['Sleva AlzaPlus+ (SL835)', -145.45, -30.54, 'service'],
+        ]);
+        $cn = $this->purchaseWithItems('PF-VRACENO-DOBROPIS', [
+            ['Switch 10G', -3680.32, -772.87, 'small_asset'],
+        ], 'credit_note');
+        $this->db->pdo()->prepare('UPDATE purchase_invoices SET parent_purchase_invoice_id = ? WHERE id = ?')->execute([$pf, $cn]);
+
+        $byAcc = $this->postAndGetLines($pf);
+
+        self::assertEqualsWithDelta(3680.32 + 10623.85 - 82.64, $byAcc[$this->materialAccount]['debit'], 0.001);
+        self::assertEqualsWithDelta(0.83, $byAcc['518']['debit'], 0.001);
+
+        $service = $this->container->get(\MyInvoice\Service\Accounting\SmallAsset\SmallAssetService::class);
+        $service->generateFromPurchaseInvoice($this->supplierId, $pf, $this->userId);
+        $prices = $this->db->pdo()->query('SELECT name, price FROM small_assets WHERE purchase_invoice_id = ' . $pf . ' ORDER BY name')
+            ->fetchAll(\PDO::FETCH_KEY_PAIR);
+        self::assertEqualsWithDelta(3680.32, (float) $prices['Switch 10G'], 0.001, 'Vrácený switch v plné ceně.');
+        self::assertEqualsWithDelta(10541.21, (float) $prices['WiFi router'], 0.001, 'Šek zlevňuje router.');
     }
 
     /** @param array<string,array{debit:float,credit:float}> $byAcc */
@@ -264,6 +402,68 @@ final class ExpenseKindPostingTest extends BankPostingTestCase
 
         $this->expectException(\MyInvoice\Service\Accounting\PostingException::class);
         $this->posting->buildFromPurchaseInvoice($this->supplierId, $pf);
+    }
+
+    public function testAmbiguousServiceAnalyticsKeepSyntheticFallback(): void
+    {
+        $this->isolatedServiceAnalytics();
+        $invoiceId = $this->purchaseWithItems('PF-AMBIGUOUS-SERVICE', [
+            ['Obecná služba bez účtu', 1000.0, 210.0, 'service'],
+            ['Obecná služba se syntetikou', 500.0, 105.0, 'service', '518'],
+        ]);
+        $lines = $this->postAndGetLines($invoiceId);
+
+        self::assertEqualsWithDelta(1500.0, $lines['518']['debit'] ?? 0, 0.001);
+        self::assertArrayNotHasKey('518.100', $lines);
+        self::assertArrayNotHasKey('518.200', $lines);
+        self::assertSame('518', $this->container->get(ExpenseClassificationService::class)
+            ->analyticForExpenseAccount($this->supplierId, '518'));
+    }
+
+    public function testExplicitServiceAnalyticsRemainDistinctWithMultipleChildren(): void
+    {
+        $this->isolatedServiceAnalytics();
+        $invoiceId = $this->purchaseWithItems('PF-EXPLICIT-SERVICE', [
+            ['Služba první analytiky', 1000.0, 210.0, 'service', '518.100'],
+            ['Služba druhé analytiky', 500.0, 105.0, 'service', '518.200'],
+        ]);
+        $lines = $this->postAndGetLines($invoiceId);
+
+        self::assertEqualsWithDelta(1000.0, $lines['518.100']['debit'] ?? 0, 0.001);
+        self::assertEqualsWithDelta(500.0, $lines['518.200']['debit'] ?? 0, 0.001);
+        self::assertArrayNotHasKey('518', $lines);
+    }
+
+    public function testOnlyActiveDeductibleServiceAnalyticStillRedirects(): void
+    {
+        $this->isolatedServiceAnalytics();
+        $this->db->pdo()->prepare("UPDATE chart_of_accounts SET is_active = 0 WHERE supplier_id = ? AND account_code = '518.200'")
+            ->execute([$this->supplierId]);
+        $invoiceId = $this->purchaseWithItems('PF-SOLE-SERVICE', [
+            ['Obecná služba se syntetikou', 1000.0, 210.0, 'service', '518'],
+        ]);
+        $lines = $this->postAndGetLines($invoiceId);
+
+        self::assertEqualsWithDelta(1000.0, $lines['518.100']['debit'] ?? 0, 0.001);
+        self::assertArrayNotHasKey('518', $lines);
+        self::assertSame('518.100', $this->container->get(ExpenseClassificationService::class)
+            ->analyticForExpenseAccount($this->supplierId, '518'));
+    }
+
+    private function isolatedServiceAnalytics(): void
+    {
+        $this->supplierId = $this->cloneSupplier('double_entry');
+        $this->currencyId = $this->currencyRow($this->supplierId, 'CZK');
+        $this->container->get(ChartOfAccountsSeeder::class)->seedForSupplier($this->supplierId);
+        $this->periods->create($this->supplierId, self::YEAR, self::YEAR . '-01-01', self::YEAR . '-12-31');
+        $parent = $this->accounts->findByCode($this->supplierId, '518');
+        self::assertNotNull($parent);
+        foreach (['518.100', '518.200'] as $code) {
+            $this->accounts->insert($this->supplierId, [
+                'account_code' => $code, 'name' => 'TEST service analytic', 'account_type' => 'expense',
+                'normal_side' => 'debit', 'is_synthetic' => false, 'parent_id' => $parent['id'], 'is_active' => true,
+            ]);
+        }
     }
 
     // ── fixtury ──────────────────────────────────────────────────────────────

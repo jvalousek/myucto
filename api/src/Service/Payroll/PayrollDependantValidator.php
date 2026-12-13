@@ -17,6 +17,7 @@ use InvalidArgumentException;
  *   birth_number_present:bool,
  *   birth_number:?string,
  *   ztp_p:bool,
+ *   ztp_p_granted_on:?string,
  *   student:bool,
  *   existence_from:string,
  *   existence_to:?string,
@@ -36,7 +37,8 @@ use InvalidArgumentException;
  *   other_household_caregiver_status:string,
  *   other_caregiver_given_name:?string,
  *   other_caregiver_family_name:?string,
- *   other_caregiver_birth_date:?string
+ *   other_caregiver_birth_date:?string,
+ *   other_caregiver_birth_number:?string
  * }
  */
 final class PayrollDependantValidator
@@ -74,13 +76,19 @@ final class PayrollDependantValidator
         'other_caregiver_given_name',
         'other_caregiver_family_name',
         'other_caregiver_birth_date',
+        'other_caregiver_birth_number',
     ];
 
+    /**
+     * `adoption`, `foster_care` a `study_start` otevírají už měsíc, ve kterém
+     * vyživování začalo (§ 35c odst. 10 věta druhá), viz ChildCreditClaimWindow.
+     */
     public const CLAIM_REASONS = [
         'own_household',
         'shared_custody',
         'adoption',
         'foster_care',
+        'study_start',
         'study_continues',
         'other',
     ];
@@ -102,6 +110,7 @@ final class PayrollDependantValidator
         'existence_to' => 'Vyživovaná do',
         'note' => 'Poznámka',
         'ztp_p' => 'Držitel průkazu ZTP/P',
+        'ztp_p_granted_on' => 'Průkaz ZTP/P přiznán od',
         'student' => 'Studium',
         'child_order' => 'Pořadí dítěte',
         'credit_status' => 'Zvýhodnění uplatňuje',
@@ -114,6 +123,7 @@ final class PayrollDependantValidator
         'other_caregiver_given_name' => 'Jméno jiné vyživující osoby',
         'other_caregiver_family_name' => 'Příjmení jiné vyživující osoby',
         'other_caregiver_birth_date' => 'Datum narození jiné vyživující osoby',
+        'other_caregiver_birth_number' => 'Rodné číslo jiné vyživující osoby',
         'effective_from' => 'Nárok od',
         'effective_to' => 'Nárok do',
     ];
@@ -157,15 +167,32 @@ final class PayrollDependantValidator
             }
         }
 
+        // Den přiznání průkazu ZTP/P: od něj se odvíjí první měsíc dvojnásobného
+        // zvýhodnění (ChildCreditClaimWindow::ztpPEarliestFrom). Nevyplněný
+        // zůstává u starších záznamů a u dítěte založeného importem hlášení.
+        $ztpP = $this->bool($input, 'ztp_p');
+        $ztpPGrantedOn = $this->nullableDate($input, 'ztp_p_granted_on');
+        if ($ztpPGrantedOn !== null && !$ztpP) {
+            throw new InvalidArgumentException(
+                'Den přiznání průkazu ZTP/P lze vyplnit jen u držitele průkazu.',
+            );
+        }
+        if ($ztpPGrantedOn !== null && $ztpPGrantedOn < $birthDate) {
+            throw new InvalidArgumentException(
+                'Průkaz ZTP/P nemůže být přiznán před datem narození.',
+            );
+        }
+
         return [
             'relation' => $relation,
             'full_name' => $this->text($input, 'full_name', 191),
-            'given_name' => $this->nullableText($input, 'given_name', 100),
-            'family_name' => $this->nullableText($input, 'family_name', 100),
+            'given_name' => $this->nullableName($input, 'given_name'),
+            'family_name' => $this->nullableName($input, 'family_name'),
             'birth_date' => $birthDate,
             'birth_number_present' => $present,
             'birth_number' => $birthNumber,
-            'ztp_p' => $this->bool($input, 'ztp_p'),
+            'ztp_p' => $ztpP,
+            'ztp_p_granted_on' => $ztpPGrantedOn,
             'student' => $this->bool($input, 'student'),
             'existence_from' => $existenceFrom,
             'existence_to' => $existenceTo,
@@ -291,7 +318,8 @@ final class PayrollDependantValidator
      *   other_household_caregiver_status:string,
      *   other_caregiver_given_name:?string,
      *   other_caregiver_family_name:?string,
-     *   other_caregiver_birth_date:?string
+     *   other_caregiver_birth_date:?string,
+     *   other_caregiver_birth_number:?string
      * }
      */
     private function otherCaregiver(array $input): array
@@ -317,25 +345,35 @@ final class PayrollDependantValidator
                 'other_caregiver_given_name' => null,
                 'other_caregiver_family_name' => null,
                 'other_caregiver_birth_date' => null,
+                'other_caregiver_birth_number' => null,
             ];
+        }
+
+        $birthDate = $this->date($input, 'other_caregiver_birth_date');
+        // Rodné číslo (10434) je nepovinné, kontrole 127 stačí datum narození.
+        // Prázdné pole při úpravě uložené rodné číslo nemění, jako u vyživované osoby.
+        $birthNumber = null;
+        $raw = $input['other_caregiver_birth_number'] ?? null;
+        if ($raw !== null) {
+            if (!is_string($raw) || trim($raw) === '') {
+                throw new InvalidArgumentException(
+                    'Rodné číslo jiné vyživující osoby nesmí být prázdné. Když ho nemáte, nechte pole prázdné.',
+                );
+            }
+            $birthNumber = CzechBirthNumber::normalize($raw);
+            if (CzechBirthNumber::birthDate($birthNumber) !== $birthDate) {
+                throw new InvalidArgumentException(
+                    'Rodné číslo jiné vyživující osoby neodpovídá jejímu datu narození.',
+                );
+            }
         }
 
         return [
             'other_household_caregiver_status' => $status,
-            'other_caregiver_given_name' => $this->text(
-                $input,
-                'other_caregiver_given_name',
-                100,
-            ),
-            'other_caregiver_family_name' => $this->text(
-                $input,
-                'other_caregiver_family_name',
-                100,
-            ),
-            'other_caregiver_birth_date' => $this->date(
-                $input,
-                'other_caregiver_birth_date',
-            ),
+            'other_caregiver_given_name' => $this->name($input, 'other_caregiver_given_name'),
+            'other_caregiver_family_name' => $this->name($input, 'other_caregiver_family_name'),
+            'other_caregiver_birth_date' => $birthDate,
+            'other_caregiver_birth_number' => $birthNumber,
         ];
     }
 
@@ -396,6 +434,31 @@ final class PayrollDependantValidator
         }
 
         return $this->text($input, $key, $maximum);
+    }
+
+    /**
+     * Jméno, které jde do měsíčního hlášení (10431, 10432, 10435, 10436): vzor
+     * `simpleA_ZX_SP_Type` z XSD JMHZ, viz {@see PayrollSubmissionPersonName}.
+     *
+     * @param array<string,mixed> $input
+     */
+    private function name(array $input, string $key): string
+    {
+        $value = $this->text($input, $key, 100);
+        PayrollSubmissionPersonName::assertAllowed($value, self::label($key));
+
+        return $value;
+    }
+
+    /** @param array<string,mixed> $input */
+    private function nullableName(array $input, string $key): ?string
+    {
+        $value = $input[$key] ?? null;
+        if ($value === null || (is_string($value) && trim($value) === '')) {
+            return null;
+        }
+
+        return $this->name($input, $key);
     }
 
     /** @param array<string,mixed> $input */

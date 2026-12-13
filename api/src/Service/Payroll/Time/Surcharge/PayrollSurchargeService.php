@@ -93,6 +93,41 @@ final class PayrollSurchargeService
     }
 
     /**
+     * Minuty práce přesčas v měsíci, za které náleží dosažená mzda.
+     *
+     * § 114 odst. 1 ZP ji přiznává vedle příplatku i vedle náhradního volna;
+     * nenáleží jen tehdy, je-li mzda sjednána už s přihlédnutím k práci přesčas
+     * (§ 114 odst. 3).
+     */
+    public function achievedOvertimeMinutes(
+        int $supplierId,
+        int $employmentId,
+        string $periodStart,
+    ): int {
+        if (preg_match('/^\d{4}-\d{2}-01$/D', $periodStart) !== 1) {
+            throw PayrollSurchargeException::of(
+                'invalid_period',
+                'Období příplatků musí být první den měsíce.',
+            );
+        }
+        $ruleset = PayrollSurchargeRuleset::forDate($this->rulesets, $periodStart);
+        $policy = $this->policy($supplierId, $employmentId, $periodStart, $ruleset);
+        if ($policy->mode(PayrollSurchargeKind::Overtime) === PayrollSurchargeCompensationMode::IncludedInWage) {
+            return 0;
+        }
+        // Stejné okno jako ve forPeriod(): zápis patří do měsíce podle místního začátku.
+        $start = new DateTimeImmutable($periodStart . ' 00:00:00', new DateTimeZone('UTC'));
+        $entries = $this->repository->entries(
+            $supplierId,
+            $employmentId,
+            $start->modify('-2 days')->format('Y-m-d H:i:s'),
+            $start->modify('+1 month')->modify('+2 days')->format('Y-m-d H:i:s'),
+        );
+
+        return $this->evidence->overtimeMinutes($entries, $periodStart);
+    }
+
+    /**
      * Sjednaná zásada příplatků účinná k danému dni.
      *
      * Veřejná proto, že zásadu potřebuje i rychlé zadání mzdy: přesčas zadaný
@@ -110,6 +145,21 @@ final class PayrollSurchargeService
         return $this->policy($supplierId, $employmentId, $effectiveOn, $ruleset);
     }
 
+    /**
+     * Firemní výchozí zásada příplatků k danému dni.
+     *
+     * Veřejná kvůli rychlému měsíčnímu vstupu: ten čte zásady pro celou stránku
+     * jedním dotazem a firemní výchozí potřebuje jednou, ne u každého řádku.
+     * Bez toho by týž vztah dostal na dvou obrazovkách jinou sazbu.
+     */
+    public function policyForEmployer(
+        int $supplierId,
+        string $effectiveOn,
+        PayrollSurchargeRuleset $ruleset,
+    ): PayrollSurchargePolicy {
+        return $this->employerDefault($supplierId, $effectiveOn, $ruleset);
+    }
+
     private function policy(
         int $supplierId,
         int $employmentId,
@@ -118,7 +168,9 @@ final class PayrollSurchargeService
     ): PayrollSurchargePolicy {
         $row = $this->repository->policy($supplierId, $employmentId, $effectiveOn);
         if ($row === null) {
-            return PayrollSurchargePolicy::statutoryDefault();
+            // Vztah nemá vlastní sjednání — platí firemní výchozí sazby
+            // (migrace 1846) a teprve pod nimi zákonné minimum.
+            return $this->employerDefault($supplierId, $effectiveOn, $ruleset);
         }
 
         $overtime = PayrollSurchargeCompensationMode::tryFrom(
@@ -147,7 +199,52 @@ final class PayrollSurchargeService
                     $this->nullableInt($row, 'difficult_environment_rate_bp'),
             ],
             $ruleset,
+            // Pevná částka za hodinu (migrace 1845). Starší řádky ji mají NULL,
+            // takže se u nich nezmění vůbec nic.
+            [
+                PayrollSurchargeKind::Overtime->value =>
+                    $this->nullableInt($row, 'overtime_fixed_hourly_minor'),
+                PayrollSurchargeKind::Holiday->value =>
+                    $this->nullableInt($row, 'holiday_fixed_hourly_minor'),
+                PayrollSurchargeKind::Night->value =>
+                    $this->nullableInt($row, 'night_fixed_hourly_minor'),
+                PayrollSurchargeKind::Weekend->value =>
+                    $this->nullableInt($row, 'weekend_fixed_hourly_minor'),
+                PayrollSurchargeKind::DifficultEnvironment->value =>
+                    $this->nullableInt($row, 'difficult_environment_fixed_hourly_minor'),
+            ],
         );
+    }
+
+    /**
+     * Firemní výchozí sazby, nebo zákonné minimum, když je firma nesjednala.
+     *
+     * Vrací se VŽDY platná zásada, ne `null`: chybějící firemní sazba není
+     * chyba, jen znamená, že se použije zákon.
+     */
+    private function employerDefault(
+        int $supplierId,
+        string $effectiveOn,
+        PayrollSurchargeRuleset $ruleset,
+    ): PayrollSurchargePolicy {
+        $row = $this->repository->employerSurchargeDefaults($supplierId, $effectiveOn);
+        if ($row === null) {
+            return PayrollSurchargePolicy::statutoryDefault();
+        }
+        $rates = [];
+        $fixed = [];
+        foreach (PayrollSurchargeKind::all() as $kind) {
+            $rates[$kind->value] = $this->nullableInt($row, "{$kind->value}_rate_bp");
+            $fixed[$kind->value] = $this->nullableInt($row, "{$kind->value}_fixed_hourly_minor");
+        }
+
+        $policy = PayrollSurchargePolicy::employerDefault($rates, $fixed, $ruleset);
+
+        // Firemní politika bez jediné sazby je totéž co žádná: ať se na pásce
+        // neobjeví „firemní zásada" tam, kde ve skutečnosti platí zákon.
+        return $policy->hasAnyAgreedRate()
+            ? $policy
+            : PayrollSurchargePolicy::statutoryDefault();
     }
 
     /** @param array<string,mixed> $row */

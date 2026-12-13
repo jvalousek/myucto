@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Invoice;
 
 use DateTimeImmutable;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Stock\StockInstanceAvailability;
 
 final class RecurringPriceListService
 {
@@ -15,6 +17,7 @@ final class RecurringPriceListService
     public function __construct(
         private readonly PriceListItemResolver $resolver,
         private readonly Connection $db,
+        private readonly Config $config,
     ) {}
 
     /**
@@ -196,7 +199,7 @@ final class RecurringPriceListService
     {
         $changed = (string) ($snapshot['catalog_price_source'] ?? '') !== (string) $current['catalog_price_source']
             || (string) ($snapshot['catalog_source_currency_code'] ?? '') !== (string) $current['catalog_source_currency_code']
-            || !$this->sameMoney($snapshot['catalog_source_unit_price'] ?? null, $current['catalog_source_unit_price'])
+            || !$this->sameUnitPrice($snapshot['catalog_source_unit_price'] ?? null, $current['catalog_source_unit_price'])
             || (string) $snapshot['unit'] !== (string) $current['unit']
             || (int) $snapshot['vat_rate_id'] !== (int) $current['vat_rate_id'];
 
@@ -212,14 +215,15 @@ final class RecurringPriceListService
         }
     }
 
-    private function sameMoney(mixed $left, mixed $right): bool
+    private function sameUnitPrice(mixed $left, mixed $right): bool
     {
         if ($left === null || $right === null) return $left === $right;
-        return abs((float) $left - (float) $right) < 0.005;
+        return UnitPricePrecision::normalize((float) $left) === UnitPricePrecision::normalize((float) $right);
     }
 
     private function isAvailable(int $supplierId): bool
     {
+        if (!StockInstanceAvailability::allows($this->config)) return true;
         $stmt = $this->db->pdo()->prepare('SELECT stock_enabled FROM supplier WHERE id = ?');
         $stmt->execute([$supplierId]);
         $stockEnabled = $stmt->fetchColumn();

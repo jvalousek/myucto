@@ -8,6 +8,8 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\MoneyS3ImportRepository;
 use MyInvoice\Service\Geo\CountryNameMatcher;
+use MyInvoice\Service\Migration\Shared\PartnerCountry;
+use MyInvoice\Service\Migration\Shared\PartnerIdentityMatcher;
 use PDO;
 
 /**
@@ -15,7 +17,9 @@ use PDO;
  * (`UcPrKont`).
  *
  * Partner se stejným IČO, který už ve firmě je, se použije — převod nezakládá druhého.
- * Vlastní firma (Money ji má v adresáři jako záznam č. 1) se přeskakuje.
+ * Vlastní firma (Money ji má v adresáři jako záznam č. 1) se přeskakuje. Normalizace
+ * IČO/DIČ a párování na existující kontakt jsou společné všem převodům
+ * ({@see PartnerIdentityMatcher}).
  *
  * Předkontace se přenáší jako `posting_rules` s klíčem = zkratka z Money. Pokladní
  * doklad si ji nese v `rule_key`, takže je na čem stavět automatické účtování dalších
@@ -30,6 +34,9 @@ final class CodebookImporter
         private readonly Connection $db,
         private readonly ClientBankAccountRepository $bankAccounts,
         private readonly MoneyS3ImportRepository $map,
+        private readonly PartnerIdentityMatcher $identity,
+        private readonly MoneyS3VatRateAccounts $vatRateAccounts,
+        private readonly MoneyS3AdvanceAccounts $advanceAccounts,
     ) {}
 
     public function importPartners(ImportContext $ctx): void
@@ -56,6 +63,9 @@ final class CodebookImporter
                     $p->count(self::STEP_PARTNERS, 'existing');
                     continue;
                 }
+                if ($ctx->skipsNew(self::STEP_PARTNERS)) {
+                    continue;
+                }
                 $data = [
                     'name' => $name,
                     'ico' => $ico,
@@ -70,7 +80,7 @@ final class CodebookImporter
                 ];
                 if ($ico !== '' && isset($ctx->clientsByIco[$ico])) {
                     $clientId = $ctx->clientsByIco[$ico];
-                    $this->fillMissing($ctx->supplierId, $clientId, $data);
+                    $this->identity->fillMissing($ctx->supplierId, $clientId, $data);
                     $p->count(self::STEP_PARTNERS, 'matched');
                 } else {
                     $clientId = $this->insertClient($ctx, $data, $defaults);
@@ -83,6 +93,12 @@ final class CodebookImporter
                 }
             }
         }
+        if ($ctx->options->relinkOnly) {
+            // Opravný převod karty partnerů ani jejich bankovní spojení nemění.
+            $p->finish(self::STEP_PARTNERS);
+            return;
+        }
+        $this->markExistingRelatedParties($ctx);
 
         // Bankovní spojení jde přes repozitář aplikace: normalizace čísla účtu a odvozené
         // klíče, na kterých stojí párování plateb a hlídání změny účtu dodavatele, patří
@@ -122,20 +138,17 @@ final class CodebookImporter
             return $ctx->clientsByIco[$ico];
         }
         $name = trim($snapshot['name']) !== '' ? trim($snapshot['name']) : 'Neznámý partner z Money S3';
-        $key = $ico !== '' ? 'ico:' . $ico : 'name:' . mb_strtolower($name);
+        $key = PartnerIdentityMatcher::documentKey($ico, $name);
         $mapped = $this->map->get($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key);
         if ($mapped !== null) {
             return $mapped;
         }
         if ($ico === '') {
-            $stmt = $this->db->pdo()->prepare(
-                'SELECT id FROM clients WHERE supplier_id = ? AND company_name = ? AND archived_at IS NULL ORDER BY id LIMIT 1'
-            );
-            $stmt->execute([$ctx->supplierId, $name]);
-            $found = $stmt->fetchColumn();
-            if ($found !== false) {
-                $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key, (int) $found, $ctx->runId);
-                return (int) $found;
+            // Název se na rozdíl od Pohody a PREMIER nezkracuje na délku sloupce (190).
+            $found = $this->identity->clientByName($ctx->supplierId, $name);
+            if ($found !== null) {
+                $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key, $found, $ctx->runId);
+                return $found;
             }
         }
         $clientId = $this->insertClient($ctx, $snapshot + ['email' => '', 'phone' => '', 'note' => 'Převzato z Money S3 (podle dokladu)'], $this->defaults($ctx->supplierId));
@@ -155,8 +168,9 @@ final class CodebookImporter
         $insert = $pdo->prepare(
             'INSERT INTO posting_rules
                 (supplier_id, rule_key, description, debit_account_code, credit_account_code, priority, is_active)
-             VALUES (?, ?, ?, ?, ?, 100, 1)'
+             VALUES (?, ?, ?, ?, ?, 100, ?)'
         );
+        $recent = $this->recentlyUsedKeys($ctx);
         $seen = [];
         foreach ($ctx->backup->rowsAcrossYears('UcPrKont') as $r) {
             $key = mb_substr(trim((string) ($r['Zkrat'] ?? '')), 0, 64);
@@ -183,11 +197,68 @@ final class CodebookImporter
                 mb_substr($desc, 0, 255),
                 $this->knownAccount($ctx, (string) ($r['UcMD'] ?? '')),
                 $this->knownAccount($ctx, (string) ($r['UcD'] ?? '')),
+                $recent === null || isset($recent[$key]) ? 1 : 0,
             ]);
             $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_POSTING_RULE, $key, (int) $pdo->lastInsertId(), $ctx->runId);
             $p->count(self::STEP_POSTING_RULES, 'created');
+            if ($recent !== null && !isset($recent[$key])) {
+                $p->count(self::STEP_POSTING_RULES, 'inactive');
+            }
+        }
+        $vatRules = $this->vatRateAccounts->prefill(
+            $ctx->backup, $ctx->supplierId, !$ctx->options->isDryRun(), array_keys($ctx->dirYears),
+        );
+        if ($vatRules !== []) {
+            $p->count(self::STEP_POSTING_RULES, 'vat_accounts', count($vatRules));
+        }
+        if ($ctx->advanceAccounts !== []) {
+            $advance = $this->advanceAccounts->prefill($ctx->advanceAccounts, $ctx->supplierId, !$ctx->options->isDryRun());
+            if ($advance['rules'] !== []) {
+                $p->count(self::STEP_POSTING_RULES, 'advance_accounts', count($advance['rules']));
+            }
+            foreach ($advance['warnings'] as $warning) {
+                $p->warn(self::STEP_POSTING_RULES, $warning['code'], $warning['text'], $warning['context']);
+            }
         }
         $p->finish(self::STEP_POSTING_RULES);
+    }
+
+    /**
+     * Zkratky předkontací, které doklady Money použily v posledních dvou převáděných
+     * letech. Číselník Money se za roky nabalí stovkami starých variant — aktivní
+     * zůstanou jen tyto, ostatní se převedou vypnuté. Bez známých let (null) aktivní všechny.
+     *
+     * @return array<string,true>|null
+     */
+    private function recentlyUsedKeys(ImportContext $ctx): ?array
+    {
+        if ($ctx->dirYears === []) {
+            return null;
+        }
+        $from = max($ctx->dirYears) - 1;
+        $used = [];
+        foreach ($ctx->backup->yearDirs() as $dir) {
+            if (($ctx->dirYears[basename($dir)] ?? 0) < $from) {
+                continue;
+            }
+            foreach (glob($dir . DIRECTORY_SEPARATOR . '*.[Dd][Aa][Tt]') ?: [] as $path) {
+                $name = pathinfo($path, PATHINFO_FILENAME);
+                if (preg_match('/^(BankKnih|IntDokl|KnihPohl|KnihZav|PoklKnih|PolUcD\w*)$/i', $name) !== 1) {
+                    continue;
+                }
+                $table = $ctx->backup->table($name, $dir);
+                if ($table === null || !$table->hasData()) {
+                    continue;
+                }
+                foreach ($table->rows() as $row) {
+                    $key = mb_substr(trim((string) ($row['PrKont'] ?? '')), 0, 64);
+                    if ($key !== '') {
+                        $used[$key] = true;
+                    }
+                }
+            }
+        }
+        return $used;
     }
 
     /** Účet předkontace jen tehdy, když je v osnově — `xxxxxx` (nedosazeno) a neznámý kód jsou NULL. */
@@ -197,15 +268,39 @@ final class CodebookImporter
         return $code !== null && isset($ctx->accountIds[$code]) ? $code : null;
     }
 
+    /**
+     * Spřízněné osoby mezi partnery, které převod nezaložil, ale spároval (kontakt už ve
+     * firmě byl, nebo ho založil dřívější běh). `insertClient()` příznak dává jen nově
+     * zakládaným, takže partner s existující kartou ze sestavy spojených osob vypadl.
+     * Karta už označená si svůj typ vztahu i doložení ponechá.
+     */
+    private function markExistingRelatedParties(ImportContext $ctx): void
+    {
+        $ids = [];
+        foreach ($ctx->options->relatedPartyIcos as $ico) {
+            $clientId = $ctx->clientsByIco[self::ico($ico)] ?? null;
+            if ($clientId !== null) {
+                $ids[$clientId] = $clientId;
+            }
+        }
+        if ($ids === []) {
+            return;
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE clients SET related_party = 1, related_party_type = COALESCE(related_party_type, 'capital')
+              WHERE supplier_id = ? AND related_party = 0 AND id IN ({$marks})"
+        );
+        $stmt->execute([$ctx->supplierId, ...array_values($ids)]);
+        if ($stmt->rowCount() > 0) {
+            $ctx->protocol->count(self::STEP_PARTNERS, 'related_marked', $stmt->rowCount());
+        }
+    }
+
     private function loadClientIndex(ImportContext $ctx): void
     {
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT id, ic FROM clients WHERE supplier_id = ? AND ic IS NOT NULL AND ic <> '' AND archived_at IS NULL ORDER BY id"
-        );
-        $stmt->execute([$ctx->supplierId]);
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $ico = self::ico((string) $row['ic']);
-            $ctx->clientsByIco[$ico] ??= (int) $row['id'];
+        foreach ($this->identity->clientsByIco($ctx->supplierId) as $ico => $clientId) {
+            $ctx->clientsByIco[$ico] ??= $clientId;
         }
     }
 
@@ -242,8 +337,8 @@ final class CodebookImporter
             'INSERT INTO clients
                 (supplier_id, company_name, ic, dic, street, city, zip, country_id,
                  main_email, phone, currency_default_id, is_customer, is_vendor,
-                 is_vat_payer, related_party, related_party_type, note)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)'
+                 is_vat_payer, related_party, related_party_type, note, auto_send_reminders)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, 0)'
         )->execute([
             $ctx->supplierId,
             mb_substr($data['name'], 0, 190),
@@ -271,10 +366,8 @@ final class CodebookImporter
     /** Země partnera podle předpony DIČ (EL = Řecko); tuzemské, chybějící nebo neznámé → null. */
     private function countryFromVatId(string $dic): ?int
     {
-        if (preg_match('/^([A-Z]{2})[0-9A-Z]/', $dic, $m) !== 1 || $m[1] === 'CZ') {
-            return null;
-        }
-        return $this->countryMatcher()->idOf($m[1] === 'EL' ? 'GR' : $m[1]);
+        $iso = PartnerCountry::fromVatId($dic);
+        return $iso === null || $iso === 'CZ' ? null : $this->countryMatcher()->idOf($iso);
     }
 
     /** Země podle státu z adresy Money ({@see CountryNameMatcher}); tuzemsko a neznámý stát → null. */
@@ -314,7 +407,7 @@ final class CodebookImporter
     /** IČO v kanonickém tvaru (8 číslic): Money vede tentýž subjekt jednou s vodicí nulou a jednou bez ní. */
     public static function ico(string $ico): string
     {
-        return \MyInvoice\Support\CompanyIdNormalizer::ic($ico) ?? '';
+        return PartnerIdentityMatcher::ico($ico);
     }
 
     /**
@@ -323,40 +416,6 @@ final class CodebookImporter
      */
     private static function vatId(string $dic): string
     {
-        $clean = \MyInvoice\Support\CompanyIdNormalizer::dic($dic) ?? '';
-        return preg_match('/^[A-Z]{2}(?=[0-9A-Z]*\d)[0-9A-Z]{2,13}$/', $clean) === 1 ? $clean : '';
-    }
-
-    /**
-     * Druhý záznam adresáře Money se stejným IČO: karta už existuje, doplní se jen
-     * údaje, které na ní chybějí (DIČ, adresa, e-mail, telefon). Nic se nepřepisuje.
-     *
-     * @param array{dic:string,street:string,city:string,zip:string,email:string,phone:string} $data
-     */
-    private function fillMissing(int $supplierId, int $clientId, array $data): void
-    {
-        $dic = self::vatId($data['dic']);
-        $zip = str_replace(' ', '', $data['zip']);
-        $this->db->pdo()->prepare(
-            "UPDATE clients SET
-                dic = COALESCE(NULLIF(dic, ''), ?),
-                is_vat_payer = IF(? IS NOT NULL, 1, is_vat_payer),
-                street = IF(street IS NULL OR street IN ('', '-'), COALESCE(?, street), street),
-                city = IF(city IS NULL OR city IN ('', '-'), COALESCE(?, city), city),
-                zip = IF(zip IS NULL OR zip IN ('', '-'), COALESCE(?, zip), zip),
-                main_email = COALESCE(NULLIF(main_email, ''), ?),
-                phone = COALESCE(NULLIF(phone, ''), ?)
-              WHERE id = ? AND supplier_id = ?"
-        )->execute([
-            $dic !== '' ? mb_substr($dic, 0, 20) : null,
-            $dic !== '' ? $dic : null,
-            $data['street'] !== '' ? mb_substr($data['street'], 0, 190) : null,
-            $data['city'] !== '' ? mb_substr($data['city'], 0, 120) : null,
-            $zip !== '' ? mb_substr($zip, 0, 10) : null,
-            $data['email'] !== '' ? mb_substr($data['email'], 0, 190) : null,
-            $data['phone'] !== '' ? mb_substr($data['phone'], 0, 40) : null,
-            $clientId,
-            $supplierId,
-        ]);
+        return PartnerIdentityMatcher::vatId($dic);
     }
 }

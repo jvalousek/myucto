@@ -8,6 +8,7 @@ vi.mock('@/i18n', () => ({
 
 import routePolicy from '@shared/client-route-policy.json'
 import appLayoutSourceRaw from '@/components/layout/AppLayout.vue?raw'
+import userMenuSource from '@/components/layout/AppUserMenu.vue?raw'
 import routerSourceRaw from '@/router/index.ts?raw'
 import { router } from '@/router'
 import {
@@ -125,9 +126,9 @@ function deriveClientRouteParity(): ClientRouteParitySnapshot {
   const errors: string[] = []
   const clientPermissionRoutes = routes
     .filter(route => typeof route.name === 'string'
-      && typeof route.meta.permission === 'string'
-      && isClientPermission(route.meta.permission as PermissionKey)
-      && route.meta.superadminOnly !== true)
+      && ((typeof route.meta.permission === 'string' && isClientPermission(route.meta.permission as PermissionKey))
+        || route.meta.permissionAny?.some(isClientPermission))
+      && route.meta.superadminOnly !== true && route.meta.staffOnly !== true && route.meta.canonicalOnly !== true)
     .map(route => String(route.name))
 
   const explicitSelfService = explicitSelfServiceRouteNames()
@@ -144,7 +145,7 @@ function deriveClientRouteParity(): ClientRouteParitySnapshot {
 
   const allRedirects = new Map(
     routes
-      .filter(route => typeof route.name === 'string' && route.redirect)
+      .filter(route => typeof route.name === 'string' && route.redirect && route.meta.staffOnly !== true)
       .map(route => [String(route.name), redirectDestinationNames(route)]),
   )
   const covered = new Set([...clientPermissionRoutes, ...directSelfServiceRoutes])
@@ -222,7 +223,7 @@ function clientRouteParityErrors(manifestRoutes: readonly ManifestRoute[]): stri
     .filter(route => route.kind === 'client_redirect')
     .map(route => route.name)
   const manifestPermissionRoutes = manifestRoutes
-    .filter(route => 'permission' in route && typeof route.permission === 'string')
+    .filter(route => ('permission' in route && typeof route.permission === 'string') || ('permission_any' in route && Array.isArray(route.permission_any)))
     .map(route => route.name)
 
   errors.push(...setParityErrors(
@@ -286,8 +287,10 @@ function clientRouteParityErrors(manifestRoutes: readonly ManifestRoute[]): stri
 
 describe('sdílená klientská plocha vlastní domény', () => {
   it('obsahuje auditovanou klientskou plochu včetně nastavení firmy a legacy aliasů', () => {
-    expect(clientDomainRoutes).toHaveLength(40)
-    expect(new Set(clientDomainRoutes.map(route => route.name)).size).toBe(40)
+    // Archiv podání a klientské MCP přidávají dvě samostatné auditované routy,
+    // Předvolby zobrazení jednu osobní stránku profilu.
+    expect(clientDomainRoutes).toHaveLength(64)
+    expect(new Set(clientDomainRoutes.map(route => route.name)).size).toBe(64)
     expect(clientDomainRoutes.slice(-3).map(route => route.name))
       .toEqual(['data-exchange', 'admin-export', 'admin-import'])
   })
@@ -309,7 +312,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
       if (route!.path.includes(':')) parameterized.push(definition.name)
     }
 
-    expect(rendered).toHaveLength(32)
+    expect(rendered).toHaveLength(56)
     expect(redirects).toEqual([
       'profile-totp',
       'profile-shortcuts',
@@ -321,12 +324,15 @@ describe('sdílená klientská plocha vlastní domény', () => {
       'admin-import',
     ])
     expect(parameterized).toEqual([
+      'bank-detail',
       'client-detail',
       'client-edit',
+      'project-detail', 'project-edit', 'stock-item-detail', 'stock-item-edit',
       'invoice-detail',
       'invoice-edit',
       'purchase-invoice-detail',
       'purchase-invoice-edit',
+      'admin-price-list-view', 'admin-price-list-edit',
       'recurring-detail',
       'recurring-edit',
     ])
@@ -336,11 +342,18 @@ describe('sdílená klientská plocha vlastní domény', () => {
       kindCounts.set(definition.kind, (kindCounts.get(definition.kind) ?? 0) + 1)
     }
     expect(Object.fromEntries(kindCounts)).toEqual({
-      client_redirect: 3,
-      permission: 26,
+      client_redirect: 4,
+      permission: 48,
       router_redirect: 8,
-      self_service: 3,
+      self_service: 4,
     })
+  })
+
+  it('OAuth pokračování vyžaduje canonical origin i pro klientský účet', () => {
+    const route = router.resolve('/oauth/continue')
+    expect(route.meta.canonicalOnly).toBe(true)
+    expect(route.meta.permission).toBe('profile')
+    expect(isClientDomainRouteName(route.name)).toBe(false)
   })
 
   it('klasifikuje veřejné, přihlašovací a statické plochy mimo autentizovaný manifest', () => {
@@ -356,6 +369,8 @@ describe('sdílená klientská plocha vlastní domény', () => {
       'invoice-public',
       'login',
       'payroll-document-access',
+      'purchase-approval-public',
+      'receipt-public',
       'reset',
       'setup',
       'work-report-tracking',
@@ -377,6 +392,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
       '/reset',
       '/approval/0123456789abcdef0123456789abcdef',
       '/work-report/0123456789abcdef0123456789abcdef',
+      '/purchase-approval/' + '0123456789abcdef'.repeat(4),
       // Zaměstnanec není uživatel aplikace — odkaz na výplatní pásku musí
       // zůstat mimo autentizovaný manifest, jinak by ho brána poslala na login.
       '/payroll-document/' + '0123456789abcdef'.repeat(4),
@@ -392,22 +408,32 @@ describe('sdílená klientská plocha vlastní domény', () => {
 
   it('každou permission routu odvozuje z route meta a client PermissionCatalog parity', () => {
     const routerRoutes = new Map(router.getRoutes().map(route => [String(route.name), route]))
-    const manifestPermissionRoutes = clientDomainRoutes.filter(route => route.permission)
+    const manifestPermissionRoutes = clientDomainRoutes.filter(route => route.permission || route.permission_any)
 
     for (const definition of clientDomainRoutes) {
       const route = routerRoutes.get(definition.name)
       expect(route, definition.name).toBeDefined()
+      if (definition.permission_any) {
+        expect(route?.meta.permissionAny, definition.name).toEqual(definition.permission_any)
+        expect(route?.meta.access, definition.name).toBe(definition.access)
+        for (const permission of definition.permission_any) expect(isClientPermission(permission), definition.name).toBe(true)
+        continue
+      }
       if (!definition.permission) continue
-      expect(route?.meta.permission, definition.name).toBe(definition.permission)
+      if (route?.meta.permissionAny) {
+        expect(route.meta.permissionAny.filter(isClientPermission), definition.name).toEqual([definition.permission])
+      } else {
+        expect(route?.meta.permission, definition.name).toBe(definition.permission)
+      }
       expect(route?.meta.access, definition.name).toBe(definition.access)
       expect(isClientPermission(definition.permission), definition.name).toBe(true)
     }
 
     const legitimatePermissionRoutes = router.getRoutes()
       .filter(route => typeof route.name === 'string'
-        && typeof route.meta.permission === 'string'
-        && isClientPermission(route.meta.permission as PermissionKey)
-        && route.meta.superadminOnly !== true)
+        && ((typeof route.meta.permission === 'string' && isClientPermission(route.meta.permission as PermissionKey))
+          || route.meta.permissionAny?.some(isClientPermission))
+        && route.meta.superadminOnly !== true && route.meta.staffOnly !== true && route.meta.canonicalOnly !== true)
       .map(route => String(route.name))
       .sort()
 
@@ -445,29 +471,44 @@ describe('sdílená klientská plocha vlastní domény', () => {
 
   it('pokrývá každý literální cíl klientské navigace manifestem a routerem', () => {
     const paths = [...new Set(clientNavigationPaths())]
-    expect(paths).toHaveLength(14)
+    expect(paths).toHaveLength(28)
 
     const routeNames = new Set(clientDomainRoutes.map(route => route.name))
     for (const path of paths) {
       expect(isClientDomainAuthenticatedPath(path), path).toBe(true)
       const resolved = router.resolve(path)
       expect(routeNames.has(String(resolved.name)), path).toBe(true)
-      expect(isClientPermission(resolved.meta.permission as PermissionKey), path).toBe(true)
+      expect(resolved.meta.permissionAny?.some(isClientPermission) || isClientPermission(resolved.meta.permission as PermissionKey)
+        || explicitSelfServiceRouteNames().includes(String(resolved.name)), path).toBe(true)
     }
 
     expect([...new Set(paths.map(path => String(router.resolve(path).name)))].sort()).toEqual([
+      'admin-price-list',
+      'admin-work-report-billing-templates',
+      'bank-statements',
       'client-new',
       'clients',
+      'documents-collection',
+      'documents-messages',
       'invoice-new',
       'invoices',
+      'logbook',
       'portal',
       'portal-company-settings',
       'portal-document-requests',
+      'portal-mcp',
       'portal-purchase-invoice-submissions',
+      'project-new',
+      'projects',
+      'purchase-invoice-ai-import',
       'purchase-invoice-new',
       'purchase-invoices',
       'recurring',
       'recurring-new',
+      'reports-submissions',
+      'stock-fulfillment',
+      'stock-item-new',
+      'stock-items',
     ])
   })
 
@@ -479,7 +520,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
     // toho, kdo odesílání spustil; kdyby tu nebyla, návrat z brány by na klientské
     // doméně skončil přesměrováním na canonical origin i s tokeny v query.
     expect(clientDomainRoutes.filter(route => route.kind === 'self_service').map(route => route.name))
-      .toEqual(['profile-password', 'isds-gateway-callback', 'setup-mfa'])
+      .toEqual(['portal-mcp', 'profile-password', 'isds-gateway-callback', 'setup-mfa'])
     expect(clientDomainRoutes.filter(route => route.kind === 'router_redirect').slice(0, 5)
       .map(route => route.name))
       .toEqual([
@@ -490,14 +531,17 @@ describe('sdílená klientská plocha vlastní domény', () => {
         'setup-totp',
       ])
 
-    const profileMenuPaths = [...appLayoutSource.matchAll(
-      /<(?:RouterLink|WorkspaceNavLink)[^>]*\bto="(?<path>\/profile\/password[^"]*)"/g,
-    )].map(item => item.groups!.path)
+    const profileMenuPaths = [
+      '/profile/password',
+      ...[...userMenuSource.matchAll(/:to="`\$\{profilePath\}(?<query>\?tab=[a-z-]+)`"/g)]
+        .map(item => `/profile/password${item.groups!.query}`),
+    ]
     expect([...new Set(profileMenuPaths)].sort()).toEqual([
       '/profile/password',
       '/profile/password?tab=passkeys',
       '/profile/password?tab=session-lock',
       '/profile/password?tab=shortcuts',
+      '/profile/password?tab=sso',
       '/profile/password?tab=totp',
     ])
     for (const path of profileMenuPaths) {
@@ -522,6 +566,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
   it('povolí zástupce každé klientské rodiny a odmítne interní i veřejné routy', () => {
     for (const path of [
       '/portal/document-requests',
+      '/projects', '/projects/42/edit', '/logbook', '/stock/items', '/stock/fulfillment',
       '/admin/codebooks?scope=company',
       '/admin/support',
       '/clients/42/edit',
@@ -538,7 +583,6 @@ describe('sdílená klientská plocha vlastní domény', () => {
     }
 
     for (const path of [
-      '/projects',
       '/purchase-invoices/incoming',
       '/purchase-invoices/payment-orders',
       '/admin/settings',

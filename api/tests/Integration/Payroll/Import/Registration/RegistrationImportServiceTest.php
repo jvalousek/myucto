@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll\Import\Registration;
 
 use MyInvoice\Action\Payroll\PayrollRegistrationImportAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -40,7 +39,7 @@ final class RegistrationImportServiceTest extends TestCase
         if (!is_file(dirname(__DIR__, 6) . '/cfg.php')) {
             self::markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $this->container->get(Connection::class);
         $this->imports = $this->container->get(RegistrationImportService::class);
         $this->lookup = $this->container->get(RegistrationImportLookup::class);
@@ -194,6 +193,122 @@ final class RegistrationImportServiceTest extends TestCase
         }
     }
 
+    /**
+     * DPČ přihlášená jako zaměstnání malého rozsahu (`sme="A"`, druh činnosti
+     * A až J) zůstává DPČ, ale příznak se přenese do profilu A1, odkud ho
+     * čte příští věta. Dřív se ztratil a návrh poslal `sme="N"`.
+     */
+    public function testAgreementToCompleteWorkKeepsSmallScaleFlagInRegistrationProfile(): void
+    {
+        $birthNumber = RegistrationXmlFixtures::birthNumber('1993-05-06', 'male', 4);
+        $files = [$this->file('dpc.xml', RegistrationXmlFixtures::regzecA1([
+            'bno' => $birthNumber,
+            'birth_date' => '1993-05-06',
+            'sex' => 'M',
+            'first' => 'Pavel',
+            'last' => 'Zkušební',
+            'rel' => 'A',
+            'detail' => null,
+            'sme' => 'A',
+        ]))];
+
+        $record = $this->imports->preview($this->supplierId, 'test', $files)['records'][0];
+        self::assertSame('create_person', $record['operation'], json_encode($record, JSON_UNESCAPED_UNICODE));
+        self::assertSame('dpc', $record['employment']['relation_type']);
+
+        $applied = $this->apply($files, [$record['key']]);
+        self::assertSame('applied', $applied['results'][0]['status'], (string) $applied['results'][0]['message']);
+        $employmentId = (int) $applied['results'][0]['employment_id'];
+        $profile = $this->container->get(PayrollRegistrationIdentityService::class)
+            ->a1ProfileView($this->supplierId, $employmentId)['profile'];
+        self::assertIsArray($profile);
+        self::assertTrue($profile['employment']['small_scale'], json_encode($profile['employment'], JSON_UNESCAPED_UNICODE));
+    }
+
+    /**
+     * Obec bez ulic: věta nese jen `num` a `cit`. Profil A1 nesmí dostat
+     * ulici „Obec 424" z jednořádkové adresy, jinak by příští věta poslala
+     * číslo popisné dvakrát (zpětný převod Premier, 2 věty).
+     */
+    public function testAddressWithoutStreetDoesNotDuplicateHouseNumberInRegistrationProfile(): void
+    {
+        $birthNumber = RegistrationXmlFixtures::birthNumber('1988-02-03', 'female', 5);
+        $files = [$this->file('obec.xml', RegistrationXmlFixtures::regzecA1([
+            'bno' => $birthNumber,
+            'birth_date' => '1988-02-03',
+            'street' => null,
+            'num' => '424',
+            'city' => 'Testov',
+        ]))];
+
+        $record = $this->imports->preview($this->supplierId, 'test', $files)['records'][0];
+        $applied = $this->apply($files, [$record['key']]);
+        self::assertSame('applied', $applied['results'][0]['status'], (string) $applied['results'][0]['message']);
+        $profile = $this->container->get(PayrollRegistrationIdentityService::class)
+            ->a1ProfileView($this->supplierId, (int) $applied['results'][0]['employment_id'])['profile'];
+        self::assertIsArray($profile);
+        self::assertNull($profile['permanent_address']['street'] ?? null, json_encode($profile['permanent_address'], JSON_UNESCAPED_UNICODE));
+        self::assertSame('424', $profile['permanent_address']['house_number']);
+    }
+
+    /**
+     * Pobíraný důchod z přihlášky (`pens`) se propíše do zákonné evidence osoby,
+     * odkud ho čte ELDP i JMHZ. Do vyplněné evidence import nesahá.
+     */
+    public function testRegistrationPensionFillsEmptyStatutoryEvidenceOnly(): void
+    {
+        $birthNumber = RegistrationXmlFixtures::birthNumber('1962-04-03', 'male', 3);
+        $files = [$this->file('a1-pens.xml', RegistrationXmlFixtures::regzecA1([
+            'bno' => $birthNumber,
+            'birth_date' => '1962-04-03',
+            'sex' => 'M',
+            'first' => 'Karel',
+            'last' => 'Zkušební',
+            'pens' => '<pens typ="1" tak="2025-11-12" early="A"/>',
+        ]))];
+
+        $record = $this->imports->preview($this->supplierId, 'test', $files)['records'][0];
+        self::assertContains('pension', array_column($record['changes'], 'field'), json_encode($record, JSON_UNESCAPED_UNICODE));
+        $applied = $this->apply($files, [$record['key']]);
+        $result = $applied['results'][0];
+        self::assertSame('applied', $result['status'], (string) $result['message']);
+        self::assertContains('pension', $result['operations'], (string) $result['message']);
+
+        $employeeId = (int) $result['employee_id'];
+        $pension = $this->row(
+            'SELECT pension_type_code, early_retirement, reduced_retirement_age, effective_from, effective_to
+               FROM payroll_person_pensions WHERE supplier_id = ? AND employee_id = ?',
+            [$this->supplierId, $employeeId],
+        );
+        self::assertSame(['1', 1, 0, '2025-11-12', null], [
+            (string) $pension['pension_type_code'],
+            (int) $pension['early_retirement'],
+            (int) $pension['reduced_retirement_age'],
+            (string) $pension['effective_from'],
+            $pension['effective_to'],
+        ]);
+
+        // Jiný důchod v další větě vyplněnou evidenci nepřepíše, jen ho ohlásí.
+        $changed = [$this->file('a1-pens-2.xml', RegistrationXmlFixtures::regzecA1([
+            'bno' => $birthNumber,
+            'birth_date' => '1962-04-03',
+            'sex' => 'M',
+            'first' => 'Karel',
+            'last' => 'Zkušební',
+            'pens' => '<pens typ="8" tak="2026-01-01"/>',
+        ]))];
+        $again = $this->imports->preview($this->supplierId, 'test', $changed)['records'][0];
+        self::assertNotContains('pension', array_column($again['changes'], 'field'));
+        self::assertNotEmpty(array_filter(
+            $again['warnings'],
+            static fn (string $warning): bool => str_contains($warning, 'Pobíraný důchod'),
+        ));
+        self::assertSame(1, (int) $this->scalar(
+            'SELECT COUNT(*) FROM payroll_person_pensions WHERE supplier_id = ? AND employee_id = ?',
+            [$this->supplierId, $employeeId],
+        ));
+    }
+
     public function testExistingPersonGetsInsurerChangeFromRegistration(): void
     {
         $birthNumber = RegistrationXmlFixtures::birthNumber('1990-01-15', 'female', 1);
@@ -308,6 +423,29 @@ final class RegistrationImportServiceTest extends TestCase
         $result = $this->apply($a3, [$record['key']])['results'][0];
         self::assertSame('skipped', $result['status']);
         self::assertSame($record['blocker'], $result['message']);
+    }
+
+    /**
+     * Soubor s jednou větou mimo schéma: věta se zablokuje s důvodem
+     * u souboru, ostatní věty se převezmou (ČSSZ dávku zpracuje po větách).
+     */
+    public function testSentenceOutsideSchemaIsBlockedWhileTheRestOfTheFileIsImported(): void
+    {
+        $files = [$this->file('davka.xml', RegistrationXmlFixtures::twoA1Sentences(true, false))];
+
+        $preview = $this->imports->preview($this->supplierId, 'test', $files);
+        self::assertNull($preview['files'][0]['error']);
+        self::assertSame(1, $preview['files'][0]['record_count']);
+        self::assertCount(1, $preview['files'][0]['warnings']);
+        self::assertStringContainsString('Věta 1 (sqnr 1)', $preview['files'][0]['warnings'][0]);
+        self::assertStringContainsString('nepřebírá', $preview['files'][0]['warnings'][0]);
+        self::assertCount(1, $preview['records']);
+        $record = $preview['records'][0];
+        self::assertSame('create_person', $record['operation'], json_encode($record, JSON_UNESCAPED_UNICODE));
+
+        $applied = $this->apply($files, [$record['key']]);
+        self::assertSame('applied', $applied['results'][0]['status'], (string) $applied['results'][0]['message']);
+        self::assertSame(1, $this->tableRows('payroll_employees'));
     }
 
     public function testUnreadableFilesAreReportedWhileOthersAreProcessed(): void

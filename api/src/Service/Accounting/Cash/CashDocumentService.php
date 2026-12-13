@@ -4,22 +4,42 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Accounting\Cash;
 
+use MyInvoice\Service\NumberSeries\NumberSeriesAllocator;
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
+use MyInvoice\Service\NumberSeries\NumberSeriesKinds;
+use MyInvoice\Service\NumberSeries\NumberSeriesSelection;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\CashDocumentRepository;
 use MyInvoice\Repository\CashRegisterRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Accounting\AccountRoleResolver;
+use MyInvoice\Service\Accounting\AdvancePaidAccount;
 use MyInvoice\Service\Accounting\Closing\DocumentSeriesService;
 use MyInvoice\Service\Accounting\DocumentLockService;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
+use MyInvoice\Service\Accounting\FxSettlementPosting;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Vat\VatRateResolver;
+use MyInvoice\Service\Accounting\PurchasePayableAccount;
 use MyInvoice\Service\Invoice\InvoiceMath;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
+use MyInvoice\Service\Invoice\RefundDocument;
+use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
+use MyInvoice\Service\Bank\FxPaymentSettlement;
 use MyInvoice\Service\Currency\CnbExchangeRateClient;
 use MyInvoice\Service\Currency\CnbRateDeviationChecker;
+use MyInvoice\Service\Eet\EetCashDocumentRecorder;
+use MyInvoice\Service\Eet\EetCommandException;
+use MyInvoice\Service\Eet\EetHistoryGuard;
+use MyInvoice\Service\Eet\EetReceiptRecords;
 use MyInvoice\Service\Vat\VatStatusService;
+use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use DateTimeImmutable;
 use PDO;
 
@@ -36,7 +56,9 @@ final class CashDocumentService
     private const PURPOSE_MATRIX = [
         'sale'             => ['in'],
         'purchase'         => ['out'],
-        'invoice_payment'  => ['in'],
+        // `out` = výplata dokladu k vyplacení ({@see RefundDocument}), jen se zapnutým
+        // `supplier.allow_refund_invoices`; hlídá validateInvoiceRefund().
+        'invoice_payment'  => ['in', 'out'],
         // `in` = VRATKA úhrady (vrácené zboží, přeplatek): peněžní deník s ní počítá
         // (snižuje daňový výdaj) a bez ní nemá vrácená hotovost jak vzniknout s vazbou
         // na fakturu — jako „ostatní pohyb" by se párování ztratilo.
@@ -68,6 +90,12 @@ final class CashDocumentService
         private readonly CnbRateDeviationChecker $rateChecker,
         private readonly DocumentLockService $documentLocks,
         private readonly VatStatusService $vatStatus,
+        private readonly InvoicePdfRenderer $invoicePdf,
+        private readonly \MyInvoice\Service\Accounting\AdvanceSettlementSync $advanceSettlement,
+        private readonly \MyInvoice\Service\PurchaseInvoice\PurchasePaidStatusRestore $paidStatusRestore,
+        private readonly EetCashDocumentRecorder $eet,
+        private readonly NumberSeriesSelection $numberSeriesSelection,
+        private readonly NumberSeriesAllocator $numberSeries,
     ) {}
 
     /**
@@ -75,9 +103,30 @@ final class CashDocumentService
      *
      * @return array{id:int, doc_number:?string, journal_entry_id:?int, status:string, warnings:list<string>}
      */
-    public function create(int $supplierId, array $data, ?int $userId): array
+    public function create(
+        int $supplierId,
+        array $data,
+        ?int $userId,
+        ?string $receivedAt = null,
+        ?int $existingEventId = null,
+        ?string $receiptContactContext = null,
+    ): array
     {
-        $doc = $this->normalize($data);
+        // Výdej čísla zamyká horký řádek řady PPD/VPD (firma × řada × rok). Souběžný doklad
+        // ho pod REPEATABLE READ posune a zámek skončí chybou 1020; vlastní transakce se
+        // proto při odvolání zopakuje celá. V cizí transakci chybu dostane její vlastník.
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->createOnce($supplierId, $data, $userId, $receivedAt, $existingEventId, $receiptContactContext),
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function createOnce(
+        int $supplierId, array $data, ?int $userId, ?string $receivedAt, ?int $existingEventId, ?string $receiptContactContext,
+    ): array
+    {
+        $doc = $this->fillPartnerFromLinkedDocument($supplierId, $this->normalize($data));
         $register = $this->requireActiveRegister($supplierId, $doc['register_id']);
         $doc = $this->resolveCurrency($doc, $register);
         $this->validateDoc($supplierId, $doc, $doc['vat_lines'], $register);
@@ -90,11 +139,22 @@ final class CashDocumentService
             $pdo->beginTransaction();
         }
         try {
+            if ($existingEventId !== null) {
+                if (!$post) {
+                    throw new \LogicException('Přiřazení původní platby vyžaduje zaúčtování pokladního dokladu.');
+                }
+                $this->eet->lockQuickReceiptPayment($supplierId, $existingEventId, $doc);
+            }
             $docId = $this->documents->insert($supplierId, $doc, $userId);
             $this->documents->replaceVatLines($docId, $doc['vat_mode'] === 'vat' ? $doc['vat_lines'] : []);
+            // Řada z číselníku: volba z hlavičky, jinak výchozí řada uživatele pro pokladnu.
+            self::seriesGuard(fn () => $this->numberSeriesSelection->apply(
+                'cash_documents', $supplierId, $docId, $data,
+                NumberSeriesKinds::cashKind((string) $doc['doc_type']), (int) $doc['register_id'], $userId, isNew: true,
+            ));
 
             if ($post) {
-                $result = $this->doPost($supplierId, $docId, $userId);
+                $result = $this->doPost($supplierId, $docId, $userId, self::eetDeviceId($data), $receivedAt, $existingEventId, $receiptContactContext);
             } else {
                 $result = ['doc_number' => null, 'journal_entry_id' => null, 'status' => 'draft', 'warnings' => []];
             }
@@ -120,9 +180,26 @@ final class CashDocumentService
         if ($existing['status'] !== 'draft') {
             throw new CashException('doc_not_draft', 'Upravovat lze jen rozpracovaný (draft) doklad.');
         }
-        $doc = $this->normalize($data);
+        $linesInherited = !array_key_exists('vat_lines', $data);
+        $doc = $this->fillPartnerFromLinkedDocument(
+            $supplierId,
+            $this->normalize($this->mergeDraftInput($supplierId, $id, $existing, $data)),
+        );
+        if ($linesInherited && $doc['vat_lines'] !== []) {
+            // Nezměněný rozpad si drží i klasifikaci řádků, kterou normalize() nenese.
+            $stored = $this->documents->vatLinesFor($id);
+            if (count($stored) === count($doc['vat_lines'])) {
+                foreach ($stored as $i => $line) {
+                    $doc['vat_lines'][$i]['vat_classification_code'] = $line['vat_classification_code'];
+                }
+            }
+        }
         $register = $this->requireActiveRegister($supplierId, $doc['register_id']);
         $doc = $this->resolveCurrency($doc, $register);
+        if ($linesInherited && $doc['vat_lines'] !== [] && $doc['currency_code'] !== 'CZK') {
+            $doc['vat_lines'] = $this->documents->vatLinesFor($id);
+            $doc['total_amount'] = round((float) $existing['total_amount'], 2);
+        }
         $this->validateDoc($supplierId, $doc, $doc['vat_lines'], $register);
 
         $pdo = $this->db->pdo();
@@ -133,6 +210,16 @@ final class CashDocumentService
         try {
             $this->documents->updateHeader($supplierId, $id, $doc);
             $this->documents->replaceVatLines($id, $doc['vat_mode'] === 'vat' ? $doc['vat_lines'] : []);
+            // Řada patří druhu a pokladně: po změně směru nebo pokladny se volba bez nové
+            // volby vrací na výchozí řadu.
+            if (!array_key_exists('number_series_id', $data)
+                && ((int) $doc['register_id'] !== (int) $existing['register_id'] || $doc['doc_type'] !== $existing['doc_type'])) {
+                $data['number_series_id'] = null;
+            }
+            self::seriesGuard(fn () => $this->numberSeriesSelection->apply(
+                'cash_documents', $supplierId, $id, $data,
+                NumberSeriesKinds::cashKind((string) $doc['doc_type']), (int) $doc['register_id'],
+            ));
             if ($ownTx) {
                 $pdo->commit();
             }
@@ -142,6 +229,77 @@ final class CashDocumentService
             }
             throw $e;
         }
+    }
+
+    /**
+     * Částečná úprava draftu (issue #113): chybějící klíč = uložená hodnota, explicitní
+     * null/'' = smazat. Uložené částky a rozpad DPH jsou v CZK, vstup v měně pokladny —
+     * u valutové pokladny se proto dědí amount_foreign, kurz jen beze změny data a měny
+     * (jinak nový kurz ČNB) a rozpad DPH jen beze změny částky, kurzu, data a směru. Vazby na faktury a protiúčet
+     * patří k účelu dokladu, při změně účelu se nedědí.
+     *
+     * @param array<string,mixed> $existing
+     * @param array<string,mixed> $data
+     * @return array<string,mixed>
+     */
+    private function mergeDraftInput(int $supplierId, int $id, array $existing, array $data): array
+    {
+        $purposeChanged = array_key_exists('purpose', $data) && (string) $data['purpose'] !== (string) $existing['purpose'];
+        foreach (['register_id', 'doc_type', 'purpose', 'issue_date', 'description', 'partner_name',
+            'partner_ic', 'partner_dic', 'vat_mode', 'project_id'] as $key) {
+            if (!array_key_exists($key, $data)) {
+                $data[$key] = $existing[$key];
+            }
+        }
+        if (!$purposeChanged) {
+            foreach (['invoice_id', 'purchase_invoice_id'] as $key) {
+                if (!array_key_exists($key, $data)) {
+                    $data[$key] = $existing[$key];
+                }
+            }
+            // Pravidlo a ruční protiúčet se vylučují: pošle-li klient jedno, druhé se nedědí.
+            if (!array_key_exists('rule_key', $data) && !array_key_exists('counter_account_code', $data)) {
+                $data['rule_key'] = $existing['rule_key'];
+                $data['counter_account_code'] = $existing['counter_account_code'];
+            }
+        }
+
+        $register = $this->requireActiveRegister($supplierId, (int) $data['register_id']);
+        $currency = strtoupper(trim((string) ($register['currency_code'] ?? 'CZK')));
+        $sameCurrency = $currency === strtoupper((string) ($existing['currency_code'] ?? 'CZK'));
+        $czkUnchanged = $sameCurrency
+            && !array_key_exists('amount_foreign', $data) && !array_key_exists('total_amount', $data)
+            && !array_key_exists('fx_rate', $data)
+            && (string) $data['issue_date'] === (string) $existing['issue_date']
+            && (string) $data['doc_type'] === (string) $existing['doc_type'];
+        if ($currency === 'CZK') {
+            if (!array_key_exists('total_amount', $data)) {
+                $data['total_amount'] = $existing['total_amount'];
+            }
+        } else {
+            if ($sameCurrency && !array_key_exists('amount_foreign', $data) && !array_key_exists('total_amount', $data)) {
+                $data['amount_foreign'] = $existing['amount_foreign'];
+            }
+            if ($sameCurrency && !array_key_exists('fx_rate', $data)
+                && (string) $data['issue_date'] === (string) $existing['issue_date']) {
+                $data['fx_rate'] = $existing['fx_rate'];
+            }
+        }
+
+        if (($data['vat_mode'] ?? 'none') === 'vat') {
+            if (!array_key_exists('tax_date', $data) && $existing['tax_date'] !== null) {
+                $data['tax_date'] = $existing['tax_date'];
+            }
+            if (!array_key_exists('vat_lines', $data) && $existing['vat_mode'] === 'vat') {
+                // Uložený rozpad je v CZK: zdědit jde jen beze změny částky, kurzu, data a směru,
+                // updateDraft() pak převezme uložené CZK řádky i celkovou částku beze změny.
+                if ($currency !== 'CZK' && !$czkUnchanged) {
+                    throw new CashException('validation', 'U dokladu s DPH ve valutové pokladně pošlete při změně částky, kurzu, data nebo směru i rozpad vat_lines v měně pokladny.');
+                }
+                $data['vat_lines'] = $this->documents->vatLinesFor($id);
+            }
+        }
+        return $data;
     }
 
     public function deleteDraft(int $supplierId, int $id): void
@@ -175,19 +333,30 @@ final class CashDocumentService
             $pdo->beginTransaction();
         }
         try {
+            (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->lockPeriods($supplierId);
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->lockClaims($supplierId);
+            (new \MyInvoice\Service\Property\Payments\Workflow\PaymentMutationContext($this->db))->assertSourceMutable($supplierId, 'cash', $id);
             $doc = $this->documents->lockForPost($supplierId, $id);
             if ($doc === null) {
                 throw new CashException('validation', 'Pokladní doklad nenalezen.', 404);
             }
+            $docEntryIds = array_values(array_filter([(int) ($doc['journal_entry_id'] ?? 0), (int) ($doc['reversal_entry_id'] ?? 0)]));
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->assertPostingEntriesMutable($supplierId, $docEntryIds);
+            (new \MyInvoice\Service\Accounting\Allocation\JointAllocationUseGuard($this->db))->assertEntriesMutable($supplierId, $docEntryIds);
+            // Stejně jako mazání v deníku: okruh párování a rozpad saldokonta by smazání odneslo kaskádou.
+            (new \MyInvoice\Service\Accounting\JournalPairingUseGuard($this->db))->assertEntriesFree($supplierId, $docEntryIds);
+            (new \MyInvoice\Service\Accounting\JournalSettlementUseGuard($this->db))->assertEntriesFree($supplierId, $docEntryIds);
             $this->assertTaxDateUnlocked($supplierId, (string) ($doc['tax_date'] ?? $doc['issue_date']));
             $this->assertNoFollowUpDocuments($supplierId, $doc);
+            $eetConflict = (new EetHistoryGuard($this->db))->cashDocumentConflict($supplierId, $id);
+            if ($eetConflict !== null) {
+                throw new CashException(EetHistoryGuard::ERROR_CODE, $eetConflict, 409);
+            }
 
             // Vazba na fakturu: úhradu zrušit dřív, než zmizí sám doklad.
-            if ($doc['invoice_payment_id'] !== null) {
-                $this->invoicePayments->deletePayment((int) $doc['invoice_payment_id']);
-                $this->documents->setInvoicePaymentId($supplierId, $id, null);
-            }
-            if ($doc['purpose'] === 'purchase_payment' && $doc['purchase_invoice_id'] !== null) {
+            $this->releaseInvoicePayment($supplierId, $id, $doc);
+            $this->reopenRefund($supplierId, $doc);
+            if ($doc['purpose'] === 'purchase_payment' && $doc['purchase_invoice_id'] !== null && $doc['doc_type'] !== 'in') {
                 // Stejné pravidlo jako u storna: PF zpět do stavu před úhradou dle
                 // tvaru dokladu (zaúčtovaný → 'booked', journal-free DE → 'received').
                 $this->purchaseInvoices->setStatus(
@@ -212,6 +381,8 @@ final class CashDocumentService
 
             $docNumber = self::nullableString($doc['doc_number'] ?? null);
             $this->documents->deleteDocument($supplierId, $id);
+            $this->restorePaidAfterRefundRemoved($supplierId, $doc);
+            $this->syncAdvanceCoveredStatus($supplierId, $doc);
 
             if ($ownTx) {
                 $pdo->commit();
@@ -220,6 +391,9 @@ final class CashDocumentService
         } catch (\Throwable $e) {
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
+            }
+            if ($e instanceof \MyInvoice\Service\Property\PropertyException && $e->errorCode === 'property_not_found') {
+                throw new CashException('validation', 'Pokladní doklad nenalezen.', 404);
             }
             throw $e;
         }
@@ -276,7 +450,7 @@ final class CashDocumentService
             'total'    => $res['total'],
             'page'     => $page,
             'per_page' => $perPage,
-        ];
+        ] + (isset($res['insights']) ? ['insights' => $res['insights']] : []);
     }
 
     /**
@@ -285,7 +459,64 @@ final class CashDocumentService
      *
      * @return array{doc_number:string, journal_entry_id:?int, warnings:list<string>}
      */
-    public function post(int $supplierId, int $id, ?int $userId): array
+    public function postPropertyClearing(\MyInvoice\Service\Property\Payments\Workflow\PaymentClearingIntent $intent): array
+    {
+        $intent->assertConnection($this->db);
+        $proof = $intent->current('cash');
+        $supplier = $intent->supplier;
+        $doc = $proof['snapshot']['source']['native_draft'];
+        $register = $proof['snapshot']['source']['register'];
+        $this->assertTaxDateUnlocked($supplier, (string) ($doc['tax_date'] ?? $doc['issue_date']));
+        $this->validateDoc($supplier, $doc, [], $register);
+        if ($this->supplierAccountingMode($supplier) === 'tax_evidence') throw new CashException('validation', 'Tento předpis vyžaduje účetní deník.');
+        if ($proof['workflow']['cash_document_id'] === null) {
+            $intent = $this->documents->insertPropertyClearing($intent);
+            $proof = $intent->current('cash');
+        }
+        $id = (int) $proof['workflow']['cash_document_id'];
+        $vat = $this->db->pdo()->prepare('SELECT id FROM cash_document_vat_lines WHERE cash_document_id=? FOR UPDATE');
+        $vat->execute([$id]);
+        if ($vat->fetchColumn() !== false) throw new CashException('validation', 'Clearingový doklad nesmí obsahovat řádky DPH.');
+        $number = $doc['doc_number'] ?? null;
+        if ($number === null) {
+            $year = (int) substr($doc['issue_date'], 0, 4);
+            $scope = !empty($register['own_series']) ? (int) $register['id'] : 0;
+            if ($scope > 0 && !$this->cashRegisters->ensureOwnSeries($supplier, $scope, $year)) $scope = 0;
+            $number = $this->series->next($supplier, $doc['doc_type'] === 'in' ? 'cash_in' : 'cash_out', $year, $scope);
+        }
+        $entry = (new \MyInvoice\Repository\JournalEntryRepository($this->db, new \MyInvoice\Service\ActivityLogger($this->db)))->insertPropertyClearing($intent, $number);
+        $this->documents->markPosted($supplier, $id, $number, $entry);
+        return ['id' => $id, 'journal_entry_id' => $entry, 'doc_number' => $number];
+    }
+
+    /**
+     * Chyba číselníku řad (neplatná nebo ukončená řada) je validační chyba pokladny.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    private static function seriesGuard(callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (NumberSeriesException $e) {
+            throw new CashException($e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+    }
+
+    /** @param ?int $eetDeviceId zařízení EET, když pokladna žádné namapované nemá */
+    public function post(int $supplierId, int $id, ?int $userId, ?int $eetDeviceId = null): array
+    {
+        // Viz create(): výdej čísla řady je horký řádek, odvolanou vlastní transakci zopakuje.
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->postOnce($supplierId, $id, $userId, $eetDeviceId),
+        );
+    }
+
+    /** @return array{doc_number:string, journal_entry_id:?int, warnings:list<string>} */
+    private function postOnce(int $supplierId, int $id, ?int $userId, ?int $eetDeviceId = null): array
     {
         $pdo = $this->db->pdo();
         $ownTx = !$pdo->inTransaction();
@@ -293,7 +524,7 @@ final class CashDocumentService
             $pdo->beginTransaction();
         }
         try {
-            $result = $this->doPost($supplierId, $id, $userId);
+            $result = $this->doPost($supplierId, $id, $userId, $eetDeviceId);
             if ($ownTx) {
                 $pdo->commit();
             }
@@ -301,7 +532,7 @@ final class CashDocumentService
                 'doc_number'       => (string) $result['doc_number'],
                 'journal_entry_id' => $result['journal_entry_id'] !== null ? (int) $result['journal_entry_id'] : null,
                 'warnings'         => $result['warnings'],
-            ];
+            ] + (isset($result['eet_refund']) ? ['eet_refund' => $result['eet_refund']] : []);
         } catch (\Throwable $e) {
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -325,9 +556,9 @@ final class CashDocumentService
      */
     public function reverse(int $supplierId, int $id, array $meta, ?int $userId): array
     {
-        $reason = trim((string) ($meta['reason'] ?? ''));
-        if (mb_strlen($reason) < 3) {
-            throw new CashException('reason_required', 'Důvod storna je povinný (min. 3 znaky).');
+        $reason = mb_trim((string) ($meta['reason'] ?? ''));
+        if ($reason === '') {
+            throw new CashException('reason_required', 'Důvod storna je povinný.');
         }
         $entryDate = isset($meta['entry_date']) && $meta['entry_date'] !== null && $meta['entry_date'] !== ''
             ? (string) $meta['entry_date'] : null;
@@ -338,6 +569,7 @@ final class CashDocumentService
             $pdo->beginTransaction();
         }
         try {
+            (new \MyInvoice\Service\Property\Payments\Workflow\PaymentMutationContext($this->db))->assertSourceMutable($supplierId, 'cash', $id);
             $doc = $this->documents->lockForPost($supplierId, $id);
             if ($doc === null) {
                 throw new CashException('validation', 'Pokladní doklad nenalezen.', 404);
@@ -351,6 +583,13 @@ final class CashDocumentService
             // takže gate na status='posted' zůstává v obou režimech správný.
             if ($doc['status'] !== 'posted') {
                 throw new CashException('doc_not_posted', 'Stornovat lze jen zaúčtovaný doklad.');
+            }
+            $allocated = $pdo->prepare(
+                'SELECT 1 FROM other_item_allocations WHERE supplier_id = ? AND cash_document_id = ? LIMIT 1 FOR UPDATE'
+            );
+            $allocated->execute([$supplierId, $id]);
+            if ($allocated->fetchColumn()) {
+                throw new CashException('payment_allocated', 'Nejprve zrušte přiřazení platby k ostatní pohledávce nebo závazku.', 409);
             }
             // H-3: zámek se posuzuje nad datem PROTIZÁPISU, ne nad datem původního dokladu.
             // Doklad v uzamčeném období stornovat LZE — PostingService::reverse() (B8) je na to
@@ -379,11 +618,19 @@ final class CashDocumentService
                 ])
                 : null;
 
-            if ($doc['invoice_payment_id'] !== null) {
-                $this->invoicePayments->deletePayment((int) $doc['invoice_payment_id']);
-                $this->documents->setInvoicePaymentId($supplierId, $id, null);
+            // EET-05: storno PPD s evidovanou tržbou = vrácení peněz z pokladny → záporná
+            // oprava celé neopravené části, idempotentně vázaná na doklad. Musí předejít
+            // zrušení úhrady faktury: tržbu s neopravenou částkou úhrada drží.
+            try {
+                $this->eet->afterReverse($supplierId, $id, isset($meta['eet_correction_reason']) ? (string) $meta['eet_correction_reason'] : null,
+                    $userId, 'Storno ' . $doc['doc_number'] . ': ' . $reason, self::eetDeviceId($meta));
+            } catch (EetCommandException $e) {
+                throw new CashException($e->errorCode, $e->getMessage(), $e->httpStatus, $e->extra);
             }
-            if ($doc['purpose'] === 'purchase_payment' && $doc['purchase_invoice_id'] !== null) {
+
+            $this->releaseInvoicePayment($supplierId, $id, $doc);
+            $this->reopenRefund($supplierId, $doc);
+            if ($doc['purpose'] === 'purchase_payment' && $doc['purchase_invoice_id'] !== null && $doc['doc_type'] !== 'in') {
                 // PF vrátit do stavu PŘED úhradou dle tvaru dokladu: zaúčtovaný (journal) byl
                 // 'booked', journal-free (daňová evidence, PF se neúčtuje) byl 'received'.
                 $this->purchaseInvoices->setStatus(
@@ -397,7 +644,10 @@ final class CashDocumentService
                 $this->documents->markReversedNoJournal($supplierId, $id);
             } else {
                 $this->documents->markReversed($supplierId, $id, $reversalId);
+                $this->advanceSettlement->afterCashDocument($supplierId, $doc, $userId);
             }
+            $this->restorePaidAfterRefundRemoved($supplierId, $doc);
+            $this->syncAdvanceCoveredStatus($supplierId, $doc);
 
             $warnings = $this->collectReversalWarnings($supplierId, $doc, $reversalId, $entryDate);
 
@@ -478,10 +728,53 @@ final class CashDocumentService
         $like = '%' . addcslashes(trim($q), '%_\\') . '%';
         $pdo = $this->db->pdo();
 
+        if ($kind === 'invoice' && $refundable) {
+            // Výdajový doklad k vydanému dokladu = výplata dokladu k vyplacení (dobropis
+            // nebo vyúčtování se zápornou částkou). Bez zapnuté volby dodavatele nic.
+            if (!RefundDocument::enabledForSupplier($pdo, $supplierId)) {
+                return [];
+            }
+            $stmt = $pdo->prepare(
+                "SELECT i.id, i.varsymbol AS number, i.issue_date, i.amount_to_pay, i.paid_total,
+                        i.invoice_type, cur.code AS currency, c.company_name AS partner_name,
+                        c.ic AS partner_ic, c.dic AS partner_dic
+                   FROM invoices i
+                   JOIN currencies cur ON cur.id = i.currency_id
+                   JOIN clients c ON c.id = i.client_id
+                  WHERE i.supplier_id = ?
+                    AND " . RefundDocument::openRefundSql('i') . "
+                    AND cur.code = 'CZK'
+                    AND (i.varsymbol LIKE ? OR c.company_name LIKE ?)
+                  ORDER BY i.issue_date DESC, i.id DESC
+                  LIMIT " . $limit
+            );
+            $stmt->execute([$supplierId, $like, $like]);
+            return array_map(static function (array $r): array {
+                $refund = RefundDocument::refundAmount($r);
+                return [
+                    'id'            => (int) $r['id'],
+                    'kind'          => 'invoice',
+                    'number'        => (string) ($r['number'] ?? ''),
+                    'partner_name'  => (string) ($r['partner_name'] ?? ''),
+                    'partner_ic'    => self::nullableString($r['partner_ic'] ?? null),
+                    'partner_dic'   => self::nullableString($r['partner_dic'] ?? null),
+                    'total'         => $refund,
+                    'paid'          => 0.0,
+                    'remaining'     => $refund,
+                    'currency_code' => (string) $r['currency'],
+                    'issued_on'     => (string) $r['issue_date'],
+                    'invoice_type'  => (string) $r['invoice_type'],
+                    'is_proforma'   => false,
+                    'is_refund'     => true,
+                ];
+            }, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        }
+
         if ($kind === 'invoice') {
             $stmt = $pdo->prepare(
                 "SELECT i.id, i.varsymbol AS number, i.issue_date, i.amount_to_pay, i.paid_total,
-                        i.invoice_type, cur.code AS currency, c.company_name AS partner_name
+                        i.invoice_type, i.exchange_rate, i.import_amount_to_pay_czk, cur.code AS currency, c.company_name AS partner_name,
+                        c.ic AS partner_ic, c.dic AS partner_dic
                    FROM invoices i
                    JOIN currencies cur ON cur.id = i.currency_id
                    JOIN clients c ON c.id = i.client_id
@@ -493,9 +786,12 @@ final class CashDocumentService
                     -- `invoice_type` a musí uživatele upozornit, že úhrada spustí kaskádu
                     -- finálního dokladu / DDKP. Platební kalendář platebním cílem není
                     -- (zrcadlo CashSettlementService::NON_SETTLEABLE_INVOICE_TYPES).
-                    AND i.invoice_type <> 'payment_calendar'
-                    AND cur.code = 'CZK'
+                    AND i.invoice_type NOT IN ('payment_calendar','rent_calendar','advance_calendar')
+                    -- Cizoměnová faktura se z korunové pokladny hradí korunami s kurzovým
+                    -- rozdílem (foreignInvoiceSettlement); zálohová ne.
+                    AND (cur.code = 'CZK' OR (i.invoice_type <> 'proforma' AND i.exchange_rate > 0))
                     AND (i.amount_to_pay - i.paid_total) > 0.005
+                    AND " . \MyInvoice\Service\Invoice\InvoiceOtherItemPayments::notLinkedSql('i') . "
                     AND (i.varsymbol LIKE ? OR c.company_name LIKE ?)
                   ORDER BY i.issue_date DESC, i.id DESC
                   LIMIT " . $limit
@@ -509,6 +805,8 @@ final class CashDocumentService
                     'kind'          => 'invoice',
                     'number'        => (string) ($r['number'] ?? ''),
                     'partner_name'  => (string) ($r['partner_name'] ?? ''),
+                    'partner_ic'    => self::nullableString($r['partner_ic'] ?? null),
+                    'partner_dic'   => self::nullableString($r['partner_dic'] ?? null),
                     'total'         => round($total, 2),
                     'paid'          => round($paid, 2),
                     'remaining'     => round($total - $paid, 2),
@@ -518,7 +816,11 @@ final class CashDocumentService
                     // Úhrada proformy spustí vystavení finální faktury / DDKP — UI to musí
                     // uživateli ukázat dřív, než doklad založí (M-3).
                     'is_proforma'   => (string) $r['invoice_type'] === 'proforma',
-                ];
+                ] + self::foreignSettlementHint(
+                    (string) $r['currency'], (float) ($r['exchange_rate'] ?? 0), round($total - $paid, 2),
+                    $r['import_amount_to_pay_czk'] === null ? null
+                        : IssuedCzkAmounts::allocated($r, round($total - $paid, 2), (float) $r['exchange_rate'], $paid),
+                );
             }, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
         }
 
@@ -526,31 +828,27 @@ final class CashDocumentService
             // Vratka úhrady míří na fakturu, která JE zaplacená — běžný filtr „zbývá
             // uhradit" by ji vyfiltroval. Pro vratku se proto nabízí to, na čem už
             // nějaká úhrada visí; H-1 filtr platí jen pro úhradu.
+            // Zbytek = SSOT {@see PurchaseSettledExpr} (banka, pokladna i oba zápočty) —
+            // dřív tu byla vlastní kopie bez zápočtů, takže zčásti započtenou fakturu
+            // našeptávač nabízel k úhradě celou.
+            $nominalSql = PurchaseSettledExpr::remaining('pi');
+            $remainingSql = $refundable ? $nominalSql
+                : "CASE WHEN cur.code = 'CZK' AND pi.document_kind IN ('invoice','receipt') AND pi.rounding <> 0
+                        THEN (" . PurchaseSettledExpr::unsettledAmount('pi') . ") ELSE ({$nominalSql}) END";
+            // Cizoměnový doklad: vratka jen v korunách (validatePurchaseRefund), úhrada
+            // korunami jen celé neuhrazené faktury nebo účtenky (foreignPurchaseSettlement).
+            $currencyFilter = $refundable
+                ? "AND cur.code = 'CZK'"
+                : "AND (cur.code = 'CZK' OR (pi.document_kind IN ('invoice','receipt') AND pi.exchange_rate > 0
+                        AND ({$remainingSql}) > pi.amount_to_pay - 0.005))";
             $settlementFilter = $refundable
-                ? "AND pi.amount_to_pay
-                          - COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
-                                       WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id), 0)
-                          - COALESCE((SELECT SUM(CASE WHEN cd.doc_type = 'out' THEN cd.total_amount ELSE -cd.total_amount END)
-                                        FROM cash_documents cd
-                                       WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
-                                         AND cd.status = 'posted'), 0) < pi.amount_to_pay - 0.005"
-                : "AND pi.amount_to_pay
-                          - COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
-                                       WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id), 0)
-                          - COALESCE((SELECT SUM(CASE WHEN cd.doc_type = 'out' THEN cd.total_amount ELSE -cd.total_amount END)
-                                        FROM cash_documents cd
-                                       WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
-                                         AND cd.status = 'posted'), 0) > 0.005";
+                ? "AND ({$remainingSql}) < pi.amount_to_pay - 0.005"
+                : "AND ({$remainingSql}) > 0.005";
             $stmt = $pdo->prepare(
-                "SELECT pi.id, pi.vendor_invoice_number, pi.varsymbol, pi.issue_date, pi.total_with_vat,
-                        pi.amount_to_pay
-                          - COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
-                                       WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id), 0)
-                          - COALESCE((SELECT SUM(CASE WHEN cd.doc_type = 'out' THEN cd.total_amount ELSE -cd.total_amount END)
-                                        FROM cash_documents cd
-                                       WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
-                                         AND cd.status = 'posted'), 0) AS remaining,
-                        pi.document_kind, cur.code AS currency, c.company_name AS partner_name
+                "SELECT pi.id, pi.vendor_invoice_number, pi.varsymbol, pi.issue_date, pi.total_with_vat, pi.rounding,
+                        ({$remainingSql}) AS remaining, pi.exchange_rate,
+                        pi.document_kind, cur.code AS currency, c.company_name AS partner_name,
+                        c.ic AS partner_ic, c.dic AS partner_dic
                    FROM purchase_invoices pi
                    JOIN currencies cur ON cur.id = pi.currency_id
                    JOIN clients c ON c.id = pi.vendor_id
@@ -563,34 +861,60 @@ final class CashDocumentService
                   WHERE pi.supplier_id = ?
                     AND pi.status IN ('received','booked','paid')
                     AND pi.document_kind <> 'tax_document'
-                    AND cur.code = 'CZK'
+                    " . $currencyFilter . "
                     " . $settlementFilter . "
                     AND (pi.vendor_invoice_number LIKE ? OR pi.varsymbol LIKE ? OR c.company_name LIKE ?)
                   ORDER BY pi.issue_date DESC, pi.id DESC
                   LIMIT " . $limit
             );
             $stmt->execute([$supplierId, $like, $like, $like]);
-            return array_map(static function (array $r): array {
+            return array_map(static function (array $r) use ($refundable): array {
                 // M-10/H-1: `remaining` se počítá (zbytek po záloze a už zaúčtovaných
                 // úhradách), `paid` z něj plyne — dřív se obojí vracelo napevno z brutto.
                 $total = (float) $r['total_with_vat'];
+                if (!$refundable && self::usesPurchaseCashRounding($r)) {
+                    $total += (float) $r['rounding'];
+                }
                 $remaining = round((float) $r['remaining'], 2);
                 return [
                     'id'            => (int) $r['id'],
                     'kind'          => 'purchase_invoice',
                     'number'        => (string) ($r['vendor_invoice_number'] ?? $r['varsymbol'] ?? ''),
                     'partner_name'  => (string) ($r['partner_name'] ?? ''),
+                    'partner_ic'    => self::nullableString($r['partner_ic'] ?? null),
+                    'partner_dic'   => self::nullableString($r['partner_dic'] ?? null),
                     'total'         => round($total, 2),
                     'paid'          => round($total - $remaining, 2),
                     'remaining'     => $remaining,
                     'currency_code' => (string) $r['currency'],
                     'issued_on'     => (string) $r['issue_date'],
                     'document_kind' => (string) $r['document_kind'],
-                ];
+                ] + self::foreignSettlementHint((string) $r['currency'], (float) ($r['exchange_rate'] ?? 0), $remaining);
             }, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
         }
 
         throw new CashException('validation', 'Neplatný typ dokladu (invoice|purchase_invoice).');
+    }
+
+    /**
+     * Údaje pro korunovou úhradu cizoměnového dokladu v našeptávači: kurz dokladu,
+     * zbytek v korunách podle něj (výchozí částka pokladního dokladu) a kurzová
+     * tolerance, ve které koruny uhradí celý zbytek ({@see FxPaymentSettlement}).
+     * U korunového dokladu nic.
+     *
+     * @return array<string,float>
+     */
+    private static function foreignSettlementHint(string $currency, float $rate, float $remaining, ?float $amountCzk = null): array
+    {
+        if (strtoupper($currency) === FxPaymentSettlement::LOCAL_CURRENCY || $rate <= 0.0) {
+            return [];
+        }
+        $expected = $amountCzk ?? FxPaymentSettlement::expectedLocalAmount($remaining, $rate);
+        return [
+            'exchange_rate' => $rate,
+            'remaining_czk' => $expected,
+            'czk_tolerance' => round(FxPaymentSettlement::matchTolerance($expected), 2),
+        ];
     }
 
     // ── post (v transakci volajícího) ──────────────────────────────────────────
@@ -598,7 +922,15 @@ final class CashDocumentService
     /**
      * @return array{doc_number:string, journal_entry_id:?int, status:string, warnings:list<string>}
      */
-    private function doPost(int $supplierId, int $id, ?int $userId): array
+    private function doPost(
+        int $supplierId,
+        int $id,
+        ?int $userId,
+        ?int $eetDeviceId = null,
+        ?string $receivedAt = null,
+        ?int $existingEventId = null,
+        ?string $receiptContactContext = null,
+    ): array
     {
         $doc = $this->documents->lockForPost($supplierId, $id);
         if ($doc === null) {
@@ -626,9 +958,29 @@ final class CashDocumentService
 
         $register = $this->requireActiveRegister($supplierId, (int) $doc['register_id']);
         $doc['vat_lines'] = $this->documents->vatLinesFor($id);
-        $this->validateDoc($supplierId, $doc, $doc['vat_lines'], $register);
+        // Korunová úhrada cizoměnového dokladu: částka v měně dokladu se určuje tady, pod
+        // zámkem dokladu a ze zbytku k datu zaúčtování, a uloží se s dokladem. Zápis,
+        // úhrada faktury i pozdější doúčtování se pak řídí touž hodnotou.
+        $doc['settled_document_amount'] = $this->validateDoc($supplierId, $doc, $doc['vat_lines'], $register);
 
         $docNumber = $doc['doc_number'];
+        // Nová řada z číselníku (volba na dokladu, výchozí řada pokladny nebo druhu). Víc řad
+        // jedné pokladny sdílí její pokladní knihu i zůstatek, liší se jen číslem dokladu.
+        $native = $docNumber === null
+            ? self::seriesGuard(fn () => $this->numberSeries->nativeFor(
+                $supplierId,
+                NumberSeriesKinds::cashKind((string) $doc['doc_type']),
+                $doc['number_series_id'] ?? null,
+                new \DateTimeImmutable((string) $doc['issue_date']),
+                (int) $doc['register_id'],
+            ))
+            : null;
+        if ($native !== null) {
+            $docNumber = $this->numberSeries->allocate(
+                $supplierId, $native, new \DateTimeImmutable((string) $doc['issue_date']), 'PF',
+                (int) substr((string) $doc['issue_date'], 0, 4),
+            );
+        }
         if ($docNumber === null) {
             $seriesCode = $doc['doc_type'] === 'in' ? 'cash_in' : 'cash_out';
             $fiscalYear = (int) substr((string) $doc['issue_date'], 0, 4);
@@ -646,20 +998,28 @@ final class CashDocumentService
             }
             $docNumber = $this->series->next($supplierId, $seriesCode, $fiscalYear, $seriesScope);
         }
+        $usedSeries = $native !== null ? (int) $native['id'] : null;
+        if (($doc['number_series_id'] ?? null) !== $usedSeries && $doc['doc_number'] === null) {
+            $this->db->pdo()->prepare('UPDATE cash_documents SET number_series_id = ? WHERE id = ? AND supplier_id = ?')
+                ->execute([$usedSeries, $id, $supplierId]);
+        }
+        $this->documents->setSettledDocumentAmount($supplierId, $id, $doc['settled_document_amount']);
 
         // Daňová evidence (DE §6, R6): posted doklad BEZ journalu a BEZ posting enginu /
         // kontroly účetního období (v DE období neexistují; zámek je booked_at, R14).
         // Side-effecty úhrad FV/PF (anotace pro peněžní deník, noha A) zůstávají shodné.
         if ($taxEvidence) {
-            $this->applySideEffects($supplierId, $id, $doc, $docNumber, $userId);
+            $invoicePaymentId = $this->applySideEffects($supplierId, $id, $doc, $docNumber, $userId);
+            $eetRefund = $this->recordEetSale($supplierId, $doc, $docNumber, $invoicePaymentId, $eetDeviceId, $userId, $receivedAt, $existingEventId, $receiptContactContext);
             $this->documents->markPostedNoJournal($supplierId, $id, $docNumber);
+            $this->syncAdvanceCoveredStatus($supplierId, $doc);
 
-            return [
+            return self::withEetRefund([
                 'doc_number'       => $docNumber,
                 'journal_entry_id' => null,
                 'status'           => 'posted',
                 'warnings'         => $this->collectWarnings($supplierId, $doc, (string) $register['account_code']),
-            ];
+            ], $eetRefund);
         }
 
         $lines = $this->buildLines($supplierId, $doc, (string) $register['account_code']);
@@ -669,21 +1029,50 @@ final class CashDocumentService
             'entry_date'    => (string) $doc['issue_date'],
             'document_date' => (string) ($doc['tax_date'] ?? $doc['issue_date']),
             'document_no'   => $docNumber,
-            'description'   => (string) $doc['description'],
+            // Samotné `cash_documents.description` je u desítek dokladů shodné
+            // („Tržba v hotovosti"); do deníku patří i číslo dokladu, pokladna a
+            // účastník (§11/1/b) — skládá je SSOT
+            // {@see \MyInvoice\Service\Accounting\JournalDescriptionBuilder}.
+            'description'   => \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forCashRow(
+                array_merge($doc, ['doc_number' => $docNumber, 'register_name' => $register['name'] ?? null]),
+            ),
             'posted'        => true,
             'user_id'       => $userId,
             'posted_by'     => $userId,
         ]);
 
-        $this->applySideEffects($supplierId, $id, $doc, $docNumber, $userId);
+        $invoicePaymentId = $this->applySideEffects($supplierId, $id, $doc, $docNumber, $userId);
+        $eetRefund = $this->recordEetSale($supplierId, $doc, $docNumber, $invoicePaymentId, $eetDeviceId, $userId, $receivedAt, $existingEventId, $receiptContactContext);
         $this->documents->markPosted($supplierId, $id, $docNumber, $entryId);
+        $this->syncAdvanceCoveredStatus($supplierId, $doc);
+        // Hotovostní úhrada zálohy po zaúčtování konečné faktury → doplnit její zúčtování.
+        $this->advanceSettlement->afterCashDocument($supplierId, $doc, $userId);
 
-        return [
+        return self::withEetRefund([
             'doc_number'       => $docNumber,
             'journal_entry_id' => $entryId,
             'status'           => 'posted',
             'warnings'         => $this->collectWarnings($supplierId, $doc, (string) $register['account_code']),
-        ];
+        ], $eetRefund);
+    }
+
+    /**
+     * Výsledek zaúčtování doplněný o vrácení peněz k dobropisu zaevidované do EET.
+     *
+     * @param array<string,mixed> $result
+     * @param array<string,mixed>|null $eetRefund
+     * @return array<string,mixed>
+     */
+    private static function withEetRefund(array $result, ?array $eetRefund): array
+    {
+        if ($eetRefund === null) {
+            return $result;
+        }
+        if (($eetRefund['warning'] ?? null) !== null) {
+            $result['warnings'][] = 'cash.warning.eet_refund_partial';
+        }
+        $result['eet_refund'] = $eetRefund;
+        return $result;
     }
 
     /**
@@ -714,7 +1103,9 @@ final class CashDocumentService
             'entry_date'    => (string) $doc['issue_date'],
             'document_date' => (string) ($doc['tax_date'] ?? $doc['issue_date']),
             'document_no'   => (string) $doc['doc_number'],
-            'description'   => (string) $doc['description'],
+            'description'   => \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forCashRow(
+                array_merge($doc, ['register_name' => $register['name'] ?? null]),
+            ),
             'posted'        => true,
         ]);
 
@@ -723,17 +1114,101 @@ final class CashDocumentService
         return ['journal_entry_id' => $entryId, 'already' => false];
     }
 
-    /** Side-effecty úhrad faktur (v téže transakci). */
-    private function applySideEffects(int $supplierId, int $id, array $doc, string $docNumber, ?int $userId): void
+    /**
+     * Úhrada přijatého dokladu v hotovosti se změnila: datum úhrady podle plateb
+     * a stav konečné faktury kryté zálohou (v téže transakci).
+     *
+     * @param array<string,mixed> $doc
+     */
+    private function syncAdvanceCoveredStatus(int $supplierId, array $doc): void
     {
-        if ($doc['purpose'] === 'invoice_payment' && $doc['invoice_id'] !== null) {
+        if (($doc['purpose'] ?? null) === 'purchase_payment' && ($doc['purchase_invoice_id'] ?? null) !== null) {
+            (new \MyInvoice\Service\PurchaseInvoice\AdvanceCoveredPaidStatus($this->db))
+                ->afterPaymentsChanged($supplierId, [(int) $doc['purchase_invoice_id']]);
+        }
+    }
+
+    /**
+     * Zrušená pokladní vratka k přijaté faktuře úhradu zvyšuje: plně krytá faktura se
+     * vrací do „uhrazeno" stejně jako po odpárování bankovní vratky. Stav před vratkou
+     * nastavením „booked"/„received" vrátit nejde, faktura mohla být uhrazená i předtím.
+     * Koncept vratky úhradu nesnižoval, jeho smazání stav nemění.
+     *
+     * @param array<string,mixed> $doc stav dokladu PŘED stornem/smazáním
+     */
+    private function restorePaidAfterRefundRemoved(int $supplierId, array $doc): void
+    {
+        if (($doc['status'] ?? null) === 'posted'
+            && ($doc['purpose'] ?? null) === 'purchase_payment' && ($doc['doc_type'] ?? null) === 'in'
+            && ($doc['purchase_invoice_id'] ?? null) !== null) {
+            $this->paidStatusRestore->afterRefundRemoved($supplierId, [(int) $doc['purchase_invoice_id']]);
+        }
+    }
+
+    /**
+     * Tržba EET z PPD (EET-05) v transakci zaúčtování. Úhrada faktury, kterou právě
+     * založil {@see applySideEffects()}, dostane stejnou platební událost. Výdajový
+     * doklad k dobropisu je vrácení peněz: záporné opravy tržeb opravované faktury
+     * (EET-08); vrací jejich souhrn.
+     *
+     * @param array<string,mixed> $doc
+     * @return array<string,mixed>|null
+     */
+    private function recordEetSale(
+        int $supplierId,
+        array $doc,
+        string $docNumber,
+        ?int $invoicePaymentId,
+        ?int $eetDeviceId,
+        ?int $userId,
+        ?string $receivedAt,
+        ?int $existingEventId,
+        ?string $receiptContactContext,
+    ): ?array
+    {
+        try {
+            if (($doc['doc_type'] ?? null) === 'out') {
+                return $this->eet->afterRefundPost($supplierId, ['doc_number' => $docNumber] + $doc, $eetDeviceId, $userId);
+            }
+            $this->eet->afterPost($supplierId, ['doc_number' => $docNumber] + $doc, $invoicePaymentId, $eetDeviceId, $userId,
+                $receivedAt, $existingEventId, $receiptContactContext);
+            return null;
+        } catch (EetCommandException $e) {
+            throw new CashException($e->errorCode, $e->getMessage(), $e->httpStatus, $e->extra);
+        }
+    }
+
+    /** @param array<string,mixed> $data */
+    private static function eetDeviceId(array $data): ?int
+    {
+        $id = $data['eet_device_id'] ?? null;
+        return is_numeric($id) && (int) $id > 0 ? (int) $id : null;
+    }
+
+    /**
+     * Side-effecty úhrad faktur (v téže transakci). Vrací id založené úhrady faktury.
+     */
+    private function applySideEffects(int $supplierId, int $id, array $doc, string $docNumber, ?int $userId): ?int
+    {
+        if ($doc['purpose'] === 'invoice_payment' && $doc['invoice_id'] !== null && $doc['doc_type'] === 'out') {
+            // Výplata dokladu k vyplacení: `invoice_payments` nese jen kladné úhrady,
+            // vrácení se eviduje stavem dokladu stejně jako u dobropisu.
+            $this->invoicePayments->markCreditNoteRefunded(
+                (int) $doc['invoice_id'],
+                $supplierId,
+                (string) $doc['issue_date'],
+            );
+        } elseif ($doc['purpose'] === 'invoice_payment' && $doc['invoice_id'] !== null) {
+            // Platba faktury se eviduje v měně faktury: u korunové úhrady cizoměnové
+            // faktury je to uhrazená částka v její měně, ne přijaté koruny.
             $res = $this->invoicePayments->recordPayment(
                 (int) $doc['invoice_id'],
-                (float) $doc['total_amount'],
+                (float) ($doc['settled_document_amount'] ?? $doc['total_amount']),
                 (string) $doc['issue_date'],
                 ['source' => 'cash', 'note' => $docNumber, 'created_by' => $userId],
             );
             $this->documents->setInvoicePaymentId($supplierId, $id, (int) $res['payment_id']);
+            return (int) $res['payment_id'];
         } elseif ($doc['purpose'] === 'purchase_payment' && $doc['purchase_invoice_id'] !== null) {
             $pfId = (int) $doc['purchase_invoice_id'];
             if ($doc['doc_type'] === 'in') {
@@ -754,6 +1229,7 @@ final class CashDocumentService
                 $this->purchaseInvoices->setStatus($pfId, 'paid', $supplierId, (string) $doc['issue_date']);
             }
         }
+        return null;
     }
 
     /** @return list<string> */
@@ -905,12 +1381,10 @@ final class CashDocumentService
         $revenue = $this->ruleAccount($supplierId, 'cash.revenue', 'credit', '602');
         $lines = [$this->line($cashAccount, 'debit', $total)];
         $lines[] = $this->line($revenue, 'credit', $baseSum);
-        // Analytika daně na VÝSTUPU (343.200) — táž kontace jako u vydané faktury
-        // (PostingService::outputVatAccount). Kdyby pokladna zůstala na plochém 343,
-        // vypadla by z měsíčního zúčtování DPH (VatClearingService sčítá analytiky).
-        $outputVat = $this->vatAccount($supplierId, 'invoice.vat.output', 'credit', PostingService::OUTPUT_VAT_ACCOUNT);
+        $taxAccounts = $this->posting->vatPostingCodes($supplierId, 'output');
         foreach ($vatLines as $vl) {
-            $lines[] = $this->line($outputVat, 'credit', (float) $vl['vat_amount']);
+            $rate = VatRateResolver::rateKey((float) $vl['vat_rate']);
+            $lines[] = $this->line($taxAccounts['rates'][$rate] ?? $taxAccounts['common'], 'credit', (float) $vl['vat_amount']);
         }
         return $lines;
     }
@@ -921,12 +1395,12 @@ final class CashDocumentService
      */
     private function buildPurchase(int $supplierId, array $doc, string $cashAccount, float $total, float $baseSum, array $vatLines): array
     {
-        $expense = $this->ruleAccount($supplierId, 'cash.purchase', 'debit', '501');
+        $expense = $doc['counter_account_code'] ?? $this->ruleAccount($supplierId, 'cash.purchase', 'debit', '501');
         $lines = [$this->line($expense, 'debit', $baseSum)];
-        // Analytika daně na VSTUPU (343.100) — zrcadlo buildSale, viz komentář tamtéž.
-        $inputVat = $this->vatAccount($supplierId, 'invoice.vat.input', 'debit', PostingService::INPUT_VAT_ACCOUNT);
+        $taxAccounts = $this->posting->vatPostingCodes($supplierId, 'input');
         foreach ($vatLines as $vl) {
-            $lines[] = $this->line($inputVat, 'debit', (float) $vl['vat_amount']);
+            $rate = VatRateResolver::rateKey((float) $vl['vat_rate']);
+            $lines[] = $this->line($taxAccounts['rates'][$rate] ?? $taxAccounts['common'], 'debit', (float) $vl['vat_amount']);
         }
         $lines[] = $this->line($cashAccount, 'credit', $total);
         return $lines;
@@ -940,21 +1414,30 @@ final class CashDocumentService
      */
     private function buildInvoicePayment(int $supplierId, array $doc, string $cashAccount, float $total): array
     {
-        if ($doc['invoice_id'] !== null && $this->invoiceType($supplierId, (int) $doc['invoice_id']) === 'proforma') {
+        $invoiceId = $doc['invoice_id'] !== null ? (int) $doc['invoice_id'] : null;
+        $refund = $doc['doc_type'] === 'out';
+        $receivable = $this->ruleAccount($supplierId, 'payment.receivable.cash', 'credit', '311');
+        if (!$refund && ($doc['settled_document_amount'] ?? null) !== null && $invoiceId !== null) {
+            return $this->buildForeignSettlement($supplierId, $doc, $cashAccount, $total, 'invoice', $invoiceId, $receivable);
+        }
+        if (!$refund && $invoiceId !== null && $this->invoiceType($supplierId, $invoiceId) === 'proforma') {
             return [
                 $this->line($cashAccount, 'debit', $total),
                 $this->line($this->ruleAccount($supplierId, 'advance.received.collection', 'credit', '324'), 'credit', $total),
             ];
         }
-        return [
-            $this->line($cashAccount, 'debit', $total),
-            $this->line($this->ruleAccount($supplierId, 'payment.receivable.cash', 'credit', '311'), 'credit', $total),
-        ];
+        if ($invoiceId !== null) {
+            $receivable = $this->fxSettlement()->saldoAccountOrFallback($supplierId, 'invoice', $invoiceId, $receivable);
+        }
+        return $refund
+            ? [$this->line($receivable, 'debit', $total), $this->line($cashAccount, 'credit', $total)]
+            : [$this->line($cashAccount, 'debit', $total), $this->line($receivable, 'credit', $total)];
     }
 
     /**
      * Úhrada přijaté faktury hotově: běžná PF → 321/211, zálohová PF (document_kind=advance)
-     * → poskytnutá záloha 314/211 (B5).
+     * → poskytnutá záloha 314/211 (B5), účet zálohy podle karty dodavatele ({@see AdvancePaidAccount}). Závazek se bere z účtu, na kterém doklad vznikl
+     * ({@see PurchasePayableAccount::forPayment}), např. 325 u účtenky.
      *
      * @return list<array{account_code:string, side:string, amount:float}>
      */
@@ -982,7 +1465,10 @@ final class CashDocumentService
         // Samostatný DDKP (bez zálohové faktury) vlastní úhradu naopak MÁ — platí se jako
         // záloha na 314. Zrcadlo bankovní větve.
         if ($kind === 'advance' || $kind === 'tax_document_standalone') {
-            $advance = $this->ruleAccount($supplierId, 'advance.paid.payment', 'debit', '314');
+            $advance = (new AdvancePaidAccount($this->db, $this->rules))->forPayment(
+                $supplierId,
+                $doc['purchase_invoice_id'] !== null ? (int) $doc['purchase_invoice_id'] : null,
+            );
             return $refund
                 ? [
                     $this->line($cashAccount, 'debit', $total),
@@ -994,6 +1480,20 @@ final class CashDocumentService
                 ];
         }
         $payable = $this->ruleAccount($supplierId, 'payment.payable.cash', 'debit', '321');
+        if (!$refund && ($doc['settled_document_amount'] ?? null) !== null && $doc['purchase_invoice_id'] !== null) {
+            $invoiceId = (int) $doc['purchase_invoice_id'];
+            $invoice = $this->purchaseInvoices->find($invoiceId, $supplierId);
+            if (($invoice['currency'] ?? null) === FxPaymentSettlement::LOCAL_CURRENCY) {
+                return $this->buildRoundedPurchasePayment($supplierId, $doc, $invoice, $cashAccount, $payable, $total);
+            }
+            $payable = (new PurchasePayableAccount($this->db))->forPayment($supplierId, $invoiceId, $payable);
+            return $this->buildForeignSettlement(
+                $supplierId, $doc, $cashAccount, $total, 'purchase_invoice', $invoiceId, $payable,
+            );
+        }
+        if ($doc['purchase_invoice_id'] !== null) {
+            $payable = $this->fxSettlement()->saldoAccountOrFallback($supplierId, 'purchase_invoice', (int) $doc['purchase_invoice_id'], $payable);
+        }
         return $refund
             ? [
                 $this->line($cashAccount, 'debit', $total),
@@ -1003,6 +1503,56 @@ final class CashDocumentService
                 $this->line($payable, 'debit', $total),
                 $this->line($cashAccount, 'credit', $total),
             ];
+    }
+
+    private function buildRoundedPurchasePayment(
+        int $supplierId,
+        array $doc,
+        array $invoice,
+        string $cashAccount,
+        string $payable,
+        float $total,
+    ): array {
+        $invoiceId = (int) $invoice['id'];
+        $nominal = (float) $doc['settled_document_amount'];
+        $difference = self::cents($total) - self::cents($nominal);
+        $fx = $this->fxSettlement();
+        $payable = $fx->saldoAccountOrFallback($supplierId, 'purchase_invoice', $invoiceId, $payable);
+        if ($difference === 0 || $this->purchasePostingIncludesRounding($supplierId, $invoice, $payable, $difference)) {
+            return [$this->line($payable, 'debit', $total), $this->line($cashAccount, 'credit', $total)];
+        }
+
+        $profile = AccountRoleResolver::fromConnection($this->db)->forDate($supplierId, (string) $doc['issue_date']);
+        return [
+            $this->line($payable, 'debit', $nominal),
+            $this->line($cashAccount, 'credit', $total),
+            FxSettlementPosting::supplementaryLine($profile->account($difference > 0 ? 'rounding.loss' : 'rounding.gain'),
+                $difference > 0 ? 'debit' : 'credit', abs($difference) / 100),
+        ];
+    }
+
+    private function purchasePostingIncludesRounding(int $supplierId, array $invoice, string $payable, int $difference): bool
+    {
+        try {
+            $posting = $this->fxSettlement()->predpis(
+                $supplierId, 'purchase_invoice', (int) $invoice['id'], true, 'Doklad nemá zaúčtovaný předpis.',
+            );
+        } catch (\MyInvoice\Service\Accounting\PostingException $exception) {
+            if ($exception->errorCode !== 'document_not_posted') {
+                throw $exception;
+            }
+            return false;
+        }
+        if ($posting['opening'] ?? false) {
+            return false;
+        }
+        $payableCents = 0;
+        foreach ((new DocumentPostingGroup($this->db))->lines($supplierId, $posting['entry_ids']) as $line) {
+            if ($line['account_code'] === $payable) {
+                $payableCents += self::cents((float) $line['amount']) * ($line['side'] === 'credit' ? 1 : -1);
+            }
+        }
+        return $payableCents === self::cents((float) $invoice['amount_to_pay']) + $difference;
     }
 
     private function invoiceType(int $supplierId, int $invoiceId): string
@@ -1034,6 +1584,80 @@ final class CashDocumentService
         return $kind === 'tax_document' && $row['parent_purchase_invoice_id'] === null
             ? 'tax_document_standalone'
             : $kind;
+    }
+
+    /**
+     * Korunová úhrada cizoměnové faktury nebo účtenky z korunové pokladny. Zrcadlo
+     * bankovní korunové úhrady (`BankPostingService::buildIncomingCzkFx()` u vydané,
+     * `buildOutgoingCzkCardFx()` u přijaté): saldokonto (311 / závazek dokladu) se
+     * odúčtuje uhrazenou částkou v měně dokladu kurzem předpisu, pokladna skutečně
+     * přijatými nebo vydanými korunami a rozdíl je realizovaný kurzový zisk 663 nebo
+     * ztráta 563. Předpis, jeho saldokontní účet, kurz i řádek kurzového rozdílu dává
+     * sdílený {@see FxSettlementPosting}, stejně jako bance.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function buildForeignSettlement(
+        int $supplierId,
+        array $doc,
+        string $cashAccount,
+        float $total,
+        string $docType,
+        int $docId,
+        string $saldoAccount,
+    ): array {
+        $fx = $this->fxSettlement();
+        $table = $docType === 'invoice' ? 'invoices' : 'purchase_invoices';
+        $snapshot = $docType === 'invoice' ? ', d.import_amount_to_pay_czk, d.paid_total' : '';
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT d.exchange_rate, d.amount_to_pay, cur.code AS currency{$snapshot}
+               FROM {$table} d JOIN currencies cur ON cur.id = d.currency_id
+              WHERE d.id = ? AND d.supplier_id = ?"
+        );
+        $stmt->execute([$docId, $supplierId]);
+        $header = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($header === false || strtoupper((string) $header['currency']) === FxPaymentSettlement::LOCAL_CURRENCY) {
+            throw new CashException('validation', 'Cizoměnovou úhradu lze zaúčtovat jen k dokladu v cizí měně.');
+        }
+        $label = $docType === 'invoice' ? 'Vydaná faktura #' : 'Přijatá faktura #';
+        $saldo = $fx->predpisSaldo(
+            $supplierId,
+            $fx->predpis($supplierId, $docType, $docId, false, $label . $docId . ' nemá zaúčtovaný předpis.'),
+            $saldoAccount,
+        );
+        $rate = $fx->predpisFxRate($supplierId, $saldo, $header);
+        $foreign = round((float) $doc['settled_document_amount'], 2);
+        $amountCzk = $docType === 'invoice'
+            ? IssuedCzkAmounts::allocated($header, $foreign, $rate, (float) $header['paid_total'])
+            : FxPaymentSettlement::expectedLocalAmount($foreign, $rate);
+        $due = (float) $header['amount_to_pay'];
+        $previous = $docType === 'invoice' ? (float) $header['paid_total']
+            : fn (): float => $due - $this->purchaseRemaining($supplierId, $docId, (int) $doc['id']);
+        $amountCzk = $fx->carryingAmount($supplierId, $saldo, $docType, $docId, (string) $doc['issue_date'],
+            $due, $previous, $foreign, $amountCzk);
+        $saldoLine = FxSettlementPosting::withFxTrace(
+            $this->line($saldo['code'], $docType === 'invoice' ? 'credit' : 'debit', $amountCzk),
+            strtoupper((string) $header['currency']),
+            $rate,
+            $foreign,
+        );
+        $lines = $docType === 'invoice'
+            ? [$this->line($cashAccount, 'debit', $total), $saldoLine]
+            : [$saldoLine, $this->line($cashAccount, 'credit', $total)];
+        $fx->appendFxDifference($lines, $supplierId, (string) $doc['issue_date'], 0.0, $docType === 'invoice');
+
+        return $lines;
+    }
+
+    private ?FxSettlementPosting $fxSettlement = null;
+
+    private function fxSettlement(): FxSettlementPosting
+    {
+        return $this->fxSettlement ??= new FxSettlementPosting(
+            $this->db,
+            $this->rules,
+            new \MyInvoice\Repository\JournalEntryRepository($this->db, new \MyInvoice\Service\ActivityLogger($this->db)),
+        );
     }
 
     /**
@@ -1078,26 +1702,6 @@ final class CashDocumentService
     }
 
     /**
-     * Daňový účet pokladního dokladu s degradací na syntetiku 343 — zrcadlo
-     * {@see PostingService::vatAccount()}. Když analytika u tenanta (ještě) není,
-     * doklad se zaúčtuje postaru na ploché 343 místo aby spadl na `unknown_account`.
-     */
-    private function vatAccount(int $supplierId, string $ruleKey, string $side, string $fallback): string
-    {
-        $code = $this->ruleAccount($supplierId, $ruleKey, $side, $fallback);
-        if ($code === PostingService::VAT_SYNTHETIC) {
-            return $code;
-        }
-        $account = $this->accounts->findByCode($supplierId, $code);
-        if ($account !== null && !empty($account['is_active'])) {
-            return $code;
-        }
-        $synthetic = $this->accounts->findByCode($supplierId, PostingService::VAT_SYNTHETIC);
-
-        return ($synthetic !== null && !empty($synthetic['is_active'])) ? PostingService::VAT_SYNTHETIC : $code;
-    }
-
-    /**
      * @return array{account_code:string, side:string, amount:float}
      */
     private function line(string $code, string $side, float $amount): array
@@ -1111,9 +1715,11 @@ final class CashDocumentService
      * @param array<string,mixed> $doc
      * @param list<array<string,mixed>> $vatLines
      * @param array<string,mixed> $register
+     * @return ?float uhrazená částka v měně faktury, pokud se liší od částky pokladního dokladu
      */
-    private function validateDoc(int $supplierId, array $doc, array $vatLines, array $register): void
+    private function validateDoc(int $supplierId, array $doc, array $vatLines, array $register): ?float
     {
+        $settledDocumentAmount = null;
         $purpose = (string) $doc['purpose'];
         $docType = (string) $doc['doc_type'];
         $vatMode = (string) $doc['vat_mode'];
@@ -1163,7 +1769,11 @@ final class CashDocumentService
             if ($doc['invoice_id'] === null || $doc['purchase_invoice_id'] !== null) {
                 throw new CashException('validation', 'Úhrada FV vyžaduje právě jedno invoice_id.');
             }
-            $this->validateInvoicePayment($supplierId, (int) $doc['invoice_id'], (float) $doc['total_amount']);
+            if ($docType === 'out') {
+                $this->validateInvoiceRefund($supplierId, (int) $doc['invoice_id'], (float) $doc['total_amount']);
+            } else {
+                $settledDocumentAmount = $this->validateInvoicePayment($supplierId, (int) $doc['invoice_id'], (float) $doc['total_amount']);
+            }
         } elseif ($purpose === 'purchase_payment') {
             if ($doc['purchase_invoice_id'] === null || $doc['invoice_id'] !== null) {
                 throw new CashException('validation', 'Úhrada PF vyžaduje právě jedno purchase_invoice_id.');
@@ -1171,7 +1781,7 @@ final class CashDocumentService
             if ($doc['doc_type'] === 'in') {
                 $this->validatePurchaseRefund($supplierId, (int) $doc['purchase_invoice_id'], (float) $doc['total_amount']);
             } else {
-                $this->validatePurchasePayment($supplierId, (int) $doc['purchase_invoice_id'], (float) $doc['total_amount']);
+                $settledDocumentAmount = $this->validatePurchasePayment($supplierId, (int) $doc['purchase_invoice_id'], (float) $doc['total_amount']);
             }
         } else {
             if ($doc['invoice_id'] !== null || $doc['purchase_invoice_id'] !== null) {
@@ -1204,9 +1814,19 @@ final class CashDocumentService
         if ($purpose === 'other') {
             $this->validateOther($supplierId, $doc, $register);
         }
+        if ($purpose === 'purchase' && $doc['counter_account_code'] !== null) {
+            $account = $this->accounts->findByCode($supplierId, $doc['counter_account_code']);
+            if ($account === null || empty($account['is_active'])
+                || !str_starts_with($doc['counter_account_code'], '5') || $account['account_type'] !== 'expense') {
+                throw new CashException('counter_account_invalid', 'Nákladový účet musí být aktivní účet třídy 5 v osnově firmy.');
+            }
+        }
+
+        return $settledDocumentAmount;
     }
 
-    private function validateInvoicePayment(int $supplierId, int $invoiceId, float $amount): void
+    /** @return ?float uhrazená částka v měně faktury u korunové úhrady cizoměnové faktury, jinak null */
+    private function validateInvoicePayment(int $supplierId, int $invoiceId, float $amount): ?float
     {
         // FOR UPDATE (M-5): bez zámku hlavičky vidí dvě souběžné hotovostní úhrady téže
         // faktury tentýž `remaining` a obě projdou → faktura se přeplatí. Zamyká se
@@ -1215,7 +1835,8 @@ final class CashDocumentService
         // (create/post), zámek se drží do jejího konce.
         $this->lockRow('invoices', $invoiceId, $supplierId);
         $stmt = $this->db->pdo()->prepare(
-            'SELECT i.status, i.invoice_type, i.amount_to_pay, i.paid_total, cur.code AS currency
+            'SELECT i.status, i.invoice_type, i.amount_to_pay, i.paid_total, i.other_item_id, i.exchange_rate,
+                    i.import_amount_to_pay_czk, cur.code AS currency
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.id = ? AND i.supplier_id = ?'
         );
@@ -1224,26 +1845,174 @@ final class CashDocumentService
         if ($inv === false) {
             throw new CashException('invoice_not_found', 'Vydaná faktura nenalezena.', 404);
         }
+        // Úhrada faktury kryté ostatní pohledávkou patří pohledávce (migrace 2246).
+        if ($inv['other_item_id'] !== null) {
+            throw new CashException('invoice_covered_by_other_item',
+                'Faktura je navázaná na ostatní pohledávku. Pokladní doklad přiřaďte pohledávce, faktura úhradu převezme.', 409);
+        }
         // Proforma (zálohová) se hotově hradit SMÍ (B5 — inkaso zálohy 211/324); jen
         // draft/cancelled zůstávají zakázané.
         if (in_array((string) $inv['status'], ['draft', 'cancelled'], true)) {
             throw new CashException('invoice_invalid_status', 'Fakturu v tomto stavu nelze hradit hotově.');
         }
-        // B6 (FX úhrady 563/663) řeší VĚDOMĚ jen banku: pokladní doklad je CZK-only už z
-        // konstrukce (normalize() fixuje currency_code='CZK'/fx_rate=1.0 a cash_documents
-        // nemá sloupec pro cizoměnovou částku), takže kurzový přepočet úhrady zde nelze
-        // vyjádřit. Cizoměnová hotovostní úhrada by vyžadovala rozšíření schématu (foreign
-        // amount + měna) i UI — mimo scope B6.
-        if ((string) $inv['currency'] !== 'CZK') {
-            throw new CashException('foreign_currency_invoice', 'Úhrada cizoměnové faktury z pokladny zatím není podporována.');
-        }
         $remaining = self::cents($inv['amount_to_pay']) - self::cents($inv['paid_total']);
+        if ((string) $inv['currency'] !== FxPaymentSettlement::LOCAL_CURRENCY) {
+            return $this->foreignInvoiceSettlement($inv, $amount, $remaining);
+        }
         if (self::cents($amount) > $remaining) {
             throw new CashException('amount_exceeds_remaining', 'Částka převyšuje zbývající úhradu faktury.');
         }
+        return null;
     }
 
-    private function validatePurchasePayment(int $supplierId, int $purchaseInvoiceId, float $amount): void
+    /**
+     * Korunová úhrada cizoměnové VYDANÉ faktury z korunové pokladny — stejná pravidla
+     * jako bankovní korunová platba ({@see FxPaymentSettlement}). Koruny v kurzové
+     * toleranci vůči zbytku (kurz dokladu) uhradí celý zbytek, rozdíl je kurzový. Menší
+     * částka je částečná úhrada přepočtená kurzem dokladu, jako u banky
+     * ({@see FxPaymentSettlement::amountInInvoiceCurrency()}).
+     *
+     * Zálohová faktura (proforma) se korunami z pokladny hradit nesmí: inkaso zálohy
+     * jde na 324 bez předpisu, takže kurz úhrady není proti čemu vyrovnat. Banka ji
+     * odmítá stejně (`BankPostingService::buildIncomingCzkFx()`).
+     *
+     * @param array<string,mixed> $inv
+     */
+    private function foreignInvoiceSettlement(array $inv, float $amount, int $remainingCents): float
+    {
+        if ((string) $inv['invoice_type'] === 'proforma') {
+            throw new CashException(
+                'foreign_currency_proforma',
+                'Cizoměnovou zálohovou fakturu z pokladny uhradit nelze — inkaso zálohy v cizí měně zaúčtujte v bance.',
+            );
+        }
+        $currency = strtoupper((string) $inv['currency']);
+        $rate = IssuedCzkAmounts::settlementRate($inv);
+        if ($rate <= 0.0) {
+            throw new CashException('fx_rate_unavailable', 'Faktura nemá kurz pro přepočet korunové úhrady.');
+        }
+        if ($remainingCents <= 0) {
+            throw new CashException('amount_exceeds_remaining', 'Faktura je už uhrazená, není co hradit.');
+        }
+        $remaining = $remainingCents / 100;
+        $full = FxPaymentSettlement::isFullCzkSettlement($amount, $remaining, $currency, $rate, FxPaymentSettlement::LOCAL_CURRENCY);
+        $settled = FxPaymentSettlement::amountInInvoiceCurrency($amount, $currency, $rate, FxPaymentSettlement::LOCAL_CURRENCY, $remaining, $full);
+        if (self::cents($settled) <= 0) {
+            throw new CashException('validation', 'Částka úhrady je po přepočtu do měny faktury nulová.');
+        }
+        if (self::cents($settled) > $remainingCents) {
+            $expected = FxPaymentSettlement::expectedLocalAmount($remaining, $rate);
+            throw new CashException(
+                'fx_amount_out_of_tolerance',
+                sprintf(
+                    'Korunová částka převyšuje zbytek faktury %.2f %s (podle kurzu dokladu %.2f Kč) i s kurzovou tolerancí.',
+                    $remaining, $currency, $expected,
+                ),
+                422,
+                [
+                    'remaining' => round($remaining, 2),
+                    'currency_code' => $currency,
+                    'expected_czk' => $expected,
+                    'tolerance_czk' => round(FxPaymentSettlement::matchTolerance($expected), 2),
+                ],
+            );
+        }
+        return $settled;
+    }
+
+    /**
+     * Výplata dokladu k vyplacení v hotovosti (výdajový doklad s účelem `invoice_payment`).
+     * Jen se zapnutým `supplier.allow_refund_invoices` a jen v plné výši: vrácení se
+     * eviduje stavem dokladu, částečnou výplatu by nebylo kde držet.
+     * Výplata v CZK je vyhrazená korunovým dokladům. Pro cizí měnu chybí doložená
+     * vazba vratky na nominál a kurz původního předpisu.
+     */
+    private function validateInvoiceRefund(int $supplierId, int $invoiceId, float $amount): void
+    {
+        if (!RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId)) {
+            throw new CashException(
+                'refund_not_enabled',
+                'Výplatu dokladu v hotovosti povolíte v Nastavení volbou „Povolit vyúčtování s částkou k vyplacení“.',
+            );
+        }
+        $this->lockRow('invoices', $invoiceId, $supplierId);
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT i.status, i.invoice_type, i.amount_to_pay, cur.code AS currency
+               FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
+              WHERE i.id = ? AND i.supplier_id = ?'
+        );
+        $stmt->execute([$invoiceId, $supplierId]);
+        $inv = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($inv === false) {
+            throw new CashException('invoice_not_found', 'Vydaná faktura nenalezena.', 404);
+        }
+        if (!RefundDocument::isRefundDocument($inv)) {
+            throw new CashException('invalid_purpose_type', 'Výdajový doklad lze navázat jen na doklad k vyplacení (záporná částka k úhradě).');
+        }
+        if (!RefundDocument::isOpenRefund($inv)) {
+            throw new CashException('invoice_invalid_status', 'Doklad v tomto stavu nelze vyplatit v hotovosti.');
+        }
+        if ((string) $inv['currency'] !== 'CZK') {
+            throw new CashException('foreign_currency_invoice', 'Výplatu cizoměnového dokladu k vyplacení z pokladny nelze zaúčtovat.');
+        }
+        $refund = self::cents(RefundDocument::refundAmount($inv));
+        if (self::cents($amount) !== $refund) {
+            throw new CashException(
+                'partial_refund',
+                sprintf('Doklad lze v hotovosti vyplatit jen v plné výši (%.2f Kč).', $refund / 100),
+                422,
+                ['remaining' => round($refund / 100, 2)],
+            );
+        }
+    }
+
+    /**
+     * Storno i smazání dokladu ruší jeho úhradu faktury. Doklad ji nejdřív odpojí, jinak by
+     * ji InvoicePaymentService odmítl smazat jako platbu ze živého pokladního dokladu.
+     * Platbu, která už neexistuje (smazaná mimo doklad), přeskočí: peníze z faktury už
+     * zmizely a doklad musí jít stornovat i smazat.
+     *
+     * @param array<string,mixed> $doc
+     */
+    private function releaseInvoicePayment(int $supplierId, int $id, array $doc): void
+    {
+        if ($doc['invoice_payment_id'] === null) {
+            return;
+        }
+        $paymentId = (int) $doc['invoice_payment_id'];
+        $this->documents->setInvoicePaymentId($supplierId, $id, null);
+        if ($this->invoicePayments->findPayment($paymentId) !== null) {
+            $this->invoicePayments->deletePayment($paymentId);
+        }
+    }
+
+    /**
+     * Storno nebo smazání výplaty dokladu k vyplacení vrátí doklad mezi otevřené,
+     * stejně jako smazaná úhrada vrací fakturu u příjmového dokladu.
+     *
+     * @param array<string,mixed> $doc
+     */
+    private function reopenRefund(int $supplierId, array $doc): void
+    {
+        if (($doc['purpose'] ?? null) !== 'invoice_payment' || ($doc['doc_type'] ?? null) !== 'out'
+            || ($doc['invoice_id'] ?? null) === null
+        ) {
+            return;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE invoices
+                SET status = IF(sent_at IS NOT NULL, 'sent', 'issued'), paid_at = NULL
+              WHERE id = ? AND supplier_id = ? AND status = 'paid'
+                AND " . RefundDocument::refundDocumentSql('')
+        );
+        $stmt->execute([(int) $doc['invoice_id'], $supplierId]);
+        if ($stmt->rowCount() > 0) {
+            $this->invoicePdf->invalidate((int) $doc['invoice_id'], 'invalidate_unmark_paid');
+        }
+    }
+
+    /** @return ?float nominální úhrada, pokud se liší od skutečné částky v pokladně */
+    private function validatePurchasePayment(int $supplierId, int $purchaseInvoiceId, float $amount): ?float
     {
         // FOR UPDATE (M-5) — viz komentář ve validateInvoicePayment().
         $this->lockRow('purchase_invoices', $purchaseInvoiceId, $supplierId);
@@ -1251,11 +2020,11 @@ final class CashDocumentService
         if ($pf === null) {
             throw new CashException('invoice_not_found', 'Přijatá faktura nenalezena.', 404);
         }
-        if ((string) $pf['currency'] !== 'CZK') {
-            throw new CashException('foreign_currency_invoice', 'Úhrada cizoměnové faktury z pokladny zatím není podporována.');
-        }
         if (!in_array((string) $pf['status'], ['received', 'booked'], true)) {
             throw new CashException('invoice_invalid_status', 'Přijatou fakturu v tomto stavu nelze hradit hotově.');
+        }
+        if ((string) $pf['currency'] !== FxPaymentSettlement::LOCAL_CURRENCY) {
+            return $this->foreignPurchaseSettlement($supplierId, $purchaseInvoiceId, $pf, $amount);
         }
         // H-1: platebním cílem je ZBYTEK (`amount_to_pay` = brutto − uhrazená záloha,
         // generovaný sloupec migrace 0026, mínus už zaúčtované úhrady), ne brutto. Proti
@@ -1268,16 +2037,91 @@ final class CashDocumentService
                 'Přijatá faktura už je vypořádaná (zálohou nebo jinou úhradou) — není co hradit.',
             );
         }
-        if (self::cents($amount) !== $remaining) {
+        $payable = self::usesPurchaseCashRounding($pf)
+            ? self::cents($this->purchaseRemaining($supplierId, $purchaseInvoiceId, includingRounding: true))
+            : $remaining;
+        $actual = self::cents($amount);
+        if ($actual !== $payable && $actual !== $remaining) {
             throw new CashException(
                 'partial_purchase_payment',
-                sprintf('Přijatou fakturu lze hotově uhradit jen v plné zbývající výši (%.2f Kč).', $remaining / 100),
+                sprintf('Přijatou fakturu lze hotově uhradit jen v plné zbývající výši (%.2f Kč).', $payable / 100),
                 422,
                 // Zbytek musí projít i do `error.params` — FE u tohohle kódu zobrazuje
                 // překlad, ne serverovou zprávu, takže bez toho se částka ztratí.
-                ['remaining' => round($remaining / 100, 2)],
+                ['remaining' => round($payable / 100, 2)],
             );
         }
+        return $actual !== $remaining ? $remaining / 100 : null;
+    }
+
+    public static function usesPurchaseCashRounding(array $invoice): bool
+    {
+        return ($invoice['currency'] ?? null) === FxPaymentSettlement::LOCAL_CURRENCY
+            && in_array($invoice['document_kind'] ?? null, ['invoice', 'receipt'], true)
+            && self::cents((float) ($invoice['rounding'] ?? 0)) !== 0;
+    }
+
+    /**
+     * Korunová úhrada cizoměnové PŘIJATÉ faktury nebo účtenky z korunové pokladny.
+     * Pravidla jsou táž jako u bankovní korunové platby (párování v
+     * `BankStatementAction`, zaúčtování `BankPostingService::buildOutgoingCzkCardFx()`):
+     *
+     *   - jen v plné výši zbytku: koruny se musí vejít do kurzové tolerance vůči zbytku
+     *     přepočtenému kurzem dokladu ({@see FxPaymentSettlement::isFullCzkSettlement()}),
+     *   - jen na dosud neuhrazený doklad: měnu a kurz předchozí částečné úhrady nejde
+     *     bezpečně doložit (`cross_currency_partial_unsupported` jako v bance),
+     *   - jen faktura a účtenka: zálohová faktura (314) a daňový doklad k platbě nemají
+     *     předpis na závazku, proti kterému by šel kurzový rozdíl vyrovnat.
+     *
+     * Vrací uhrazenou částku v měně dokladu (celý zbytek).
+     *
+     * @param array<string,mixed> $pf
+     */
+    private function foreignPurchaseSettlement(int $supplierId, int $purchaseInvoiceId, array $pf, float $amount): float
+    {
+        if (!in_array((string) ($pf['document_kind'] ?? ''), ['invoice', 'receipt'], true)) {
+            throw new CashException(
+                'foreign_currency_invoice',
+                'Z korunové pokladny lze uhradit jen cizoměnovou fakturu nebo účtenku — zálohu nebo daňový doklad k platbě v cizí měně zaúčtujte v bance.',
+            );
+        }
+        $currency = strtoupper((string) $pf['currency']);
+        $rate = (float) ($pf['exchange_rate'] ?? 0);
+        if ($rate <= 0.0) {
+            throw new CashException('fx_rate_unavailable', 'Doklad nemá kurz pro přepočet korunové úhrady.');
+        }
+        $remainingCents = self::cents($this->purchaseRemaining($supplierId, $purchaseInvoiceId));
+        if ($remainingCents <= 0) {
+            throw new CashException(
+                'nothing_to_settle',
+                'Přijatá faktura už je vypořádaná (zálohou nebo jinou úhradou) — není co hradit.',
+            );
+        }
+        if ($remainingCents !== self::cents((float) $pf['amount_to_pay'])) {
+            throw new CashException(
+                'cross_currency_partial_unsupported',
+                'Částečně uhrazený cizoměnový doklad nelze doplatit korunami z pokladny — měnu a kurz předchozí úhrady nelze bezpečně doložit.',
+            );
+        }
+        $remaining = $remainingCents / 100;
+        if (!FxPaymentSettlement::isFullCzkSettlement($amount, $remaining, $currency, $rate, FxPaymentSettlement::LOCAL_CURRENCY)) {
+            $expected = FxPaymentSettlement::expectedLocalAmount($remaining, $rate);
+            throw new CashException(
+                'fx_amount_out_of_tolerance',
+                sprintf(
+                    'Cizoměnový doklad lze z pokladny uhradit jen celý: %.2f %s je podle kurzu dokladu %.2f Kč, korunová částka se smí lišit nejvýš o kurzovou toleranci.',
+                    $remaining, $currency, $expected,
+                ),
+                422,
+                [
+                    'remaining' => round($remaining, 2),
+                    'currency_code' => $currency,
+                    'expected_czk' => $expected,
+                    'tolerance_czk' => round(FxPaymentSettlement::matchTolerance($expected), 2),
+                ],
+            );
+        }
+        return round($remaining, 2);
     }
 
     /**
@@ -1286,8 +2130,8 @@ final class CashDocumentService
      * vyrovnání ({@see CashSettlementService::syncPurchase()}).
      *
      * `amount_to_pay` je generovaný sloupec `total_with_vat − advance_paid_amount`, takže
-     * záloha je odečtená už v něm; navíc se odečtou zaúčtované úhrady — bankovní
-     * (`payment_matches`) i hotovostní (`cash_documents` ve stavu 'posted').
+     * záloha je odečtená už v něm; navíc se odečtou úhrady všemi kanály podle
+     * {@see PurchaseSettledExpr} — banka, pokladna ve stavu 'posted' i oba zápočty.
      * `$excludeCashDocumentId` vynechá vlastní doklad, aby reconcile vyrovnání nepočítal
      * svou vlastní úhradu proti sobě.
      */
@@ -1298,6 +2142,8 @@ final class CashDocumentService
      * Na rozdíl od úhrady se NEVYŽADUJE plná výše — vrací se, co se vrací — ale nesmí
      * přesáhnout to, co je na faktuře zaplaceno. Jinak by na 321 vznikl debetní
      * zůstatek a v peněžním deníku záporný výdaj bez podkladu.
+     * U cizího dokladu z korunové vratky neplyne částka v měně dokladu ani kurz,
+     * kterým se má obnovit závazek. Původní úhrada mohla použít jiný kurz.
      */
     private function validatePurchaseRefund(int $supplierId, int $purchaseInvoiceId, float $amount, ?int $excludeCashDocumentId = null): void
     {
@@ -1307,10 +2153,10 @@ final class CashDocumentService
             throw new CashException('invoice_not_found', 'Přijatá faktura nenalezena.', 404);
         }
         if ((string) $pf['currency'] !== 'CZK') {
-            throw new CashException('foreign_currency_invoice', 'Úhrada cizoměnové faktury z pokladny zatím není podporována.');
+            throw new CashException('foreign_currency_invoice', 'Vratku k cizoměnovému dokladu z pokladny nelze zaúčtovat.');
         }
 
-        $paid = self::cents((float) $pf['amount_to_pay'])
+        $paid =self::cents((float) $pf['amount_to_pay'])
             - self::cents($this->purchaseRemaining($supplierId, $purchaseInvoiceId, $excludeCashDocumentId));
         if ($paid <= 0) {
             throw new CashException(
@@ -1328,21 +2174,19 @@ final class CashDocumentService
         }
     }
 
-    public function purchaseRemaining(int $supplierId, int $purchaseInvoiceId, ?int $excludeCashDocumentId = null): float
+    public function purchaseRemaining(int $supplierId, int $purchaseInvoiceId, ?int $excludeCashDocumentId = null, bool $includingRounding = false): float
     {
+        // Vratka (doc_type='in') zbytek k úhradě naopak ZVYŠUJE — řeší to SSOT.
+        $excluded = $excludeCashDocumentId ?? 0;
+        $remaining = $includingRounding
+            ? PurchaseSettledExpr::unsettledAmount('pi', excludeCashDocumentId: $excluded)
+            : 'pi.amount_to_pay - (' . PurchaseSettledExpr::settled('pi', excludeCashDocumentId: $excluded) . ')';
         $stmt = $this->db->pdo()->prepare(
-            "SELECT pi.amount_to_pay
-                    - COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
-                                 WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id), 0)
-                    -- Vratka (doc_type='in') zbytek k úhradě naopak ZVYŠUJE.
-                    - COALESCE((SELECT SUM(CASE WHEN cd.doc_type = 'out' THEN cd.total_amount ELSE -cd.total_amount END)
-                                  FROM cash_documents cd
-                                 WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
-                                   AND cd.status = ? AND cd.id <> ?), 0) AS remaining
+            "SELECT ({$remaining}) AS remaining
                FROM purchase_invoices pi
               WHERE pi.id = ? AND pi.supplier_id = ?"
         );
-        $stmt->execute(['posted', $excludeCashDocumentId ?? 0, $purchaseInvoiceId, $supplierId]);
+        $stmt->execute([$purchaseInvoiceId, $supplierId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? 0.0 : round((float) $row['remaining'], 2);
@@ -1500,7 +2344,7 @@ final class CashDocumentService
      *
      * @return array{document:array<string,mixed>, supplier:array<string,mixed>,
      *   posting:list<array{side:string, amount:float, account_code:string, account_name:string}>,
-     *   generated_at:string}
+     *   eet:list<array<string,mixed>>, generated_at:string}
      */
     public function pdfData(int $supplierId, int $id): array
     {
@@ -1512,11 +2356,54 @@ final class CashDocumentService
             ? $this->loadPostingLines($supplierId, (int) $doc['journal_entry_id'])
             : [];
         return [
-            'document'     => $doc,
+            // Doklad uložený bez partnera (před doplňováním z faktury) ukáže na PDF
+            // odběratele/dodavatele placené faktury; v DB se nic nepřepisuje.
+            'document'     => $this->fillPartnerFromLinkedDocument($supplierId, $doc),
             'supplier'     => $this->loadSupplier($supplierId, (string) $doc['issue_date']),
             'posting'      => $posting,
+            // Údaje evidence tržby jako na účtence pro zákazníka; bez tržby prázdné.
+            'eet'          => (new EetReceiptRecords($this->db))->forCashDocument($supplierId, $id),
             'generated_at' => date('Y-m-d'),
         ];
+    }
+
+    /**
+     * Úhrada faktury bez partnera převezme odběratele (FV) nebo dodavatele (PF) placeného
+     * dokladu, stejně jako automatické vyrovnání v {@see CashSettlementService}. Partner
+     * zadaný uživatelem má přednost; doplní se jen prázdné údaje.
+     *
+     * @param array<string,mixed> $doc
+     * @return array<string,mixed>
+     */
+    private function fillPartnerFromLinkedDocument(int $supplierId, array $doc): array
+    {
+        if (self::nullableString($doc['partner_name'] ?? null) !== null) {
+            return $doc;
+        }
+        $purpose = (string) ($doc['purpose'] ?? '');
+        if ($purpose === 'invoice_payment' && ($doc['invoice_id'] ?? null) !== null) {
+            $sql = 'SELECT c.company_name, c.ic, c.dic FROM invoices i
+                      JOIN clients c ON c.id = i.client_id
+                     WHERE i.id = ? AND i.supplier_id = ?';
+            $linkedId = (int) $doc['invoice_id'];
+        } elseif ($purpose === 'purchase_payment' && ($doc['purchase_invoice_id'] ?? null) !== null) {
+            $sql = 'SELECT c.company_name, c.ic, c.dic FROM purchase_invoices pi
+                      JOIN clients c ON c.id = pi.vendor_id
+                     WHERE pi.id = ? AND pi.supplier_id = ?';
+            $linkedId = (int) $doc['purchase_invoice_id'];
+        } else {
+            return $doc;
+        }
+        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt->execute([$linkedId, $supplierId]);
+        $partner = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($partner)) {
+            return $doc;
+        }
+        $doc['partner_name'] = self::nullableString($partner['company_name']);
+        $doc['partner_ic'] = self::nullableString($doc['partner_ic'] ?? null) ?? self::nullableString($partner['ic']);
+        $doc['partner_dic'] = self::nullableString($doc['partner_dic'] ?? null) ?? self::nullableString($partner['dic']);
+        return $doc;
     }
 
     /** @return array<string,mixed> */
@@ -1543,7 +2430,7 @@ final class CashDocumentService
     private function loadPostingLines(int $supplierId, int $entryId): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT jel.side, jel.amount, coa.account_code, coa.name AS account_name
+            'SELECT jel.side, jel.signed_amount AS amount, coa.account_code, coa.name AS account_name
                FROM journal_entry_lines jel
                JOIN chart_of_accounts coa ON coa.id = jel.account_id
               WHERE jel.entry_id = ? AND jel.supplier_id = ?
@@ -1878,15 +2765,12 @@ final class CashDocumentService
             return;
         }
 
-        // Finální faktura z proformy — vazba parent_invoice_id (FinalFromProformaCreator).
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT varsymbol FROM invoices
-              WHERE supplier_id = ? AND parent_invoice_id = ? AND invoice_type = 'invoice'
-                AND status <> 'cancelled'
-              ORDER BY id LIMIT 1"
+        // Finální faktura z proformy: vazba parent_invoice_id (FinalFromProformaCreator), nebo
+        // faktura čerpající proformu odpočtovým řádkem spolu s dalšími zálohami.
+        $finalRow = \MyInvoice\Service\Invoice\AdvanceDrawLinks::firstFinalOf(
+            $this->db->pdo(), $supplierId, $invoiceId, ['draft', 'issued', 'sent', 'reminded', 'paid'],
         );
-        $stmt->execute([$supplierId, $invoiceId]);
-        $final = $stmt->fetchColumn();
+        $final = $finalRow === null ? false : (string) ($finalRow['varsymbol'] ?? '');
         if ($final !== false) {
             throw new CashException(
                 'followup_document_exists',

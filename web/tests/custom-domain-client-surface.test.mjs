@@ -12,6 +12,7 @@ const domainLogin = await readFile(new URL('security/domainLogin.ts', src), 'utf
 const profile = await readFile(new URL('pages/PasswordChange.vue', src), 'utf8')
 const lock = await readFile(new URL('components/SessionLockOverlay.vue', src), 'utf8')
 const client = await readFile(new URL('api/client.ts', src), 'utf8')
+const manualChapters = await readFile(new URL('config/manualChapters.ts', src), 'utf8')
 
 test('shared manifest persists the audited client surface and legacy aliases', () => {
   // Přesný počet je brána proti nechtěnému rozšíření klientské plochy, ne
@@ -23,8 +24,65 @@ test('shared manifest persists the audited client surface and legacy aliases', (
   // přístupný taky (RoutePermissionMap). Chybělo jen UI k funkci, kterou klient
   // přes API už měl — schvalování faktur je přitom právě to, co klient na
   // vlastní doméně dělá. Přístup dál drží permission na routě i na endpointu.
-  assert.equal(manifest.routes.length, 40)
-  assert.equal(new Set(manifest.routes.map(route => route.name)).size, 40)
+  //
+  // 40 → 41: purchase-invoices-renumber. Klientskou plochu nerozšiřuje: je to
+  // client_redirect — klienta na vlastní doméně přesměruje na seznam přijatých
+  // faktur, přečíslování zůstává jen účetní (router guard i backend 403).
+  // 41 → 42: purchase-invoice-ai-import. Klientské vytěžování vyžaduje
+  // samostatné oprávnění; navigace navíc ověřuje dostupnost firemní AI.
+  //
+  // 42 → 44: bank-statements a bank-detail (#160). Čtení banky je pro klienta
+  // volitelné; obě routy i jejich API vyžadují přidělené bankovní oprávnění.
+  // Současně zahrnuje klientská podání i vlastní MCP připojení.
+  // Šablony účtování výkazů sdílejí oprávnění Ceníku i na vlastní doméně.
+  //
+  // 61 → 62: profile-display (Předvolby zobrazení). Osobní předvolby vzhledu
+  // přihlášeného uživatele pod oprávněním `profile`, které má i klient; data
+  // firmy nezpřístupňuje.
+  // 62 → 63: firemní komunikace klienta a účetní pod samostatným oprávněním.
+  // 63 → 64: pravidelné předávání podkladů pod oprávněním documents.submit.
+  assert.equal(manifest.routes.length, 64)
+  assert.equal(new Set(manifest.routes.map(route => route.name)).size, 64)
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'documents-messages'),
+    {
+      name: 'documents-messages',
+      path_pattern: '^/documents/messages/?$',
+      kind: 'permission',
+      permission: 'documents.messages',
+      access: 'read',
+    },
+  )
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'documents-collection'),
+    {
+      name: 'documents-collection',
+      path_pattern: '^/documents/collection/?$',
+      kind: 'permission',
+      permission: 'documents.submit',
+      access: 'read',
+    },
+  )
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'reports-submissions'),
+    {
+      name: 'reports-submissions',
+      path_pattern: '^/reports/submissions/?$',
+      kind: 'permission',
+      permission: 'reports.submissions',
+      access: 'read',
+    },
+  )
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'purchase-invoice-ai-import'),
+    {
+      name: 'purchase-invoice-ai-import',
+      path_pattern: '^/purchase-invoices/ai-import/?$',
+      kind: 'permission',
+      permission: 'purchase_invoices.extract',
+      access: 'write',
+    },
+  )
   assert.deepEqual(
     manifest.routes.slice(-3).map(route => route.name),
     ['data-exchange', 'admin-export', 'admin-import'],
@@ -35,10 +93,17 @@ test('navigation switches to the client experience for every locked custom domai
   assert.match(layout, /clientExperience = computed\(\(\) => usesClientNavigation\(auth\.isClientRole, auth\.domainContext\)\)/)
   assert.match(layout, /if \(clientExperience\.value\) \{\s*return filterNavigation/)
   assert.match(layout, /!clientExperience\.value && auth\.hasCommercialFeatures && auth\.canWrite\('accounting\.journal\.write'\)/)
-  assert.match(layout, /!clientExperience\.value && !auth\.isDemo && auth\.canWrite\('purchase_invoices\.scan'\)/)
-  assert.equal((layout.match(/v-if="!clientExperience" to="\/admin\/support"/g) || []).length, 2)
-  assert.match(layout, /if \(!auth\.domainContext\?\.locked \|\| !canonicalBaseUrl\) return path/)
-  assert.match(layout, /new URL\(canonicalBaseUrl\)\.origin/)
+  // Menu i rychlá akce sdílejí kontrolu práv a dostupnosti AI aktuální firmy.
+  assert.match(layout, /canExtractPurchase = computed\(\(\) => canUsePurchaseAiExtraction\(auth, supplierStore\.currentSupplier\)\)/)
+  assert.match(layout, /\.\.\.\(canExtractPurchase\.value \? \[\{ to: '\/purchase-invoices\/ai-import'/)
+  assert.match(layout, /if \(canExtractPurchase\.value\) \{[\s\S]*?const aiImport = \{ to: '\/purchase-invoices\/ai-import'/)
+  // Podpora je jen v desktopové patičce; na mobilu je v menu a v patičce je místo ní Přidat.
+  assert.equal((layout.match(/v-if="!clientExperience" to="\/admin\/support"/g) || []).length, 1)
+  // Odkaz na manuál skládá sdílený manualHelpHref; kanonickou adresu dostane
+  // jen zamčená vlastní doména, jinak zůstane relativní cesta.
+  assert.match(layout, /manualHelpHref\([\s\S]*?auth\.domainContext\?\.locked \? auth\.domainContext\.canonical_base_url : null/)
+  assert.match(manualChapters, /if \(!canonicalBaseUrl\) return href/)
+  assert.match(manualChapters, /new URL\(canonicalBaseUrl\)\.origin/)
 })
 
 test('router and every login return carrier use the shared route policy', () => {
@@ -46,7 +111,7 @@ test('router and every login return carrier use the shared route policy', () => 
   assert.match(router, /isClientDomainAuthenticatedPath\(to\.fullPath\)/)
   assert.match(router, /isClientDomainRouteName\(to\.name\)/)
 
-  assert.match(login, /beginDomainLogin\(requestedDomainReturnPath\(\)\)/)
+  assert.match(login, /beginDomainLogin\(requestedDomainReturnPath\(\), requestedDomainHandoffPath\(\) \?\? undefined\)/)
   assert.match(login, /isClientDomainAuthenticatedPath\(candidate\) \? candidate : '\/portal'/)
   assert.match(callback, /if \(!isClientDomainAuthenticatedPath\(result\.return_path\)\)/)
   assert.match(lock, /isClientDomainAuthenticatedPath\(route\.fullPath\) \? route\.fullPath : '\/portal'/)
@@ -67,7 +132,7 @@ test('WebAuthn pages use a fixed canonical handoff and a separate custom-domain 
 
   assert.match(router, /clientDomainCanonicalHandoffPath\(to\.fullPath\)/)
   assert.match(router, /domain_handoff: to\.fullPath/)
-  assert.match(login, /beginDomainLogin\(requestedDomainReturnPath\(\), domainHandoff\)/)
+  assert.match(login, /beginDomainLogin\(requestedDomainReturnPath\(\), requestedDomainHandoffPath\(\) \?\? undefined\)/)
   assert.match(login, /route\.query\.domain_login_handoff/)
   assert.match(domainLogin, /canonicalDomainLoginHandoffPath\(handoffPath\)/)
   assert.match(profile, /authorizePendingDomainLogin\(\)/)

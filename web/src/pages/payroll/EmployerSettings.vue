@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import TabIcon from '@/components/ui/TabIcon.vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
@@ -13,6 +14,8 @@ import {
   type PayrollOfficeRegistration,
 } from '@/api/payroll'
 import { useAuthStore } from '@/stores/auth'
+import { formatDate } from '@/composables/useFormat'
+import { resetPayrollOffices } from '@/composables/usePayrollOffices'
 import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
 import { btnFilled, btnIconSm, btnOutline, btnOutlineSm, disabledTitle, ICONS } from '@/components/ui/buttonStyles'
@@ -23,11 +26,14 @@ import { healthInsurerOptions, isHealthInsurerCode } from '@/utils/healthInsurer
 import HealthInsurerAccounts from './HealthInsurerAccounts.vue'
 import AccidentInsuranceRateSettings from './AccidentInsuranceRateSettings.vue'
 import EmployerPolicies from './EmployerPolicies.vue'
+import PayrollAgreementTemplateSettings from './PayrollAgreementTemplateSettings.vue'
 import PayrollDimensions from './PayrollDimensions.vue'
 import RegzelProfileSettings from './RegzelProfileSettings.vue'
 import JmhzEmployerAnnualEvidenceSettings from './JmhzEmployerAnnualEvidenceSettings.vue'
+import PayrollHiddenWarningsPanel from './PayrollHiddenWarningsPanel.vue'
 import { codeFromName, OFFICE_CODE_MAX_LENGTH } from '@/utils/slugifyCode'
 import {
+  NULLABLE_PAYROLL_ACCOUNT_KEYS,
   PAYROLL_ACCOUNT_TYPES,
   normalizedPayrollAccountCode,
   payrollAccount,
@@ -47,8 +53,22 @@ const loadFailed = ref(false)
 const conflict = ref(false)
 const settings = ref<PayrollEmployerSettings | null>(null)
 const chartAccounts = ref<PayrollAccountOption[]>([])
-type SettingsTab = 'employer' | 'institutions' | 'accounting' | 'policies' | 'dimensions' | 'submissions'
-const tabs: SettingsTab[] = ['employer', 'institutions', 'accounting', 'policies', 'dimensions', 'submissions']
+type SettingsTab = 'employer' | 'institutions' | 'accounting' | 'policies' | 'agreement_templates' | 'dimensions' | 'submissions' | 'warnings'
+const tabIcons = {
+  employer: 'user',
+  institutions: 'warehouse',
+  accounting: 'book',
+  policies: 'settings',
+  dimensions: 'table',
+  submissions: 'paperPlane',
+  warnings: 'bell',
+  agreement_templates: 'copy',
+} as const
+const tabs: SettingsTab[] = ['employer', 'institutions', 'accounting', 'policies', 'dimensions', 'submissions', 'warnings', 'agreement_templates']
+const postingRequired = computed(() => settings.value?.posting_accounts_required !== false)
+const availableTabs = computed(() => tabs.filter(tab => tab !== 'accounting' || postingRequired.value))
+/* Skrývat a obnovovat varování smí ten, kdo schvaluje běhy — stejně jako server. */
+const canManageWarnings = computed(() => auth.canWrite('payroll.approve'))
 // `?tab=` musí platit pro KAŽDOU záložku, ne jen pro `submissions`. Dokud se
 // ostatní hodnoty tiše zahazovaly, průvodce prvním nastavením posílal kroky
 // „Platební účty institucí", „Předkontace mezd" i „Mzdová politika" na jednu a
@@ -57,6 +77,9 @@ const initialTab = String(route.query.tab ?? '')
 const activeTab = ref<SettingsTab>(
   (tabs as string[]).includes(initialTab) ? initialTab as SettingsTab : 'employer',
 )
+watch(() => route.query.tab, value => {
+  if (typeof value === 'string' && availableTabs.value.some(tab => tab === value)) activeTab.value = value as SettingsTab
+})
 
 type AccountKey = PayrollAccountKey
 type FormOffice = PayrollEmployerSettings['offices'][number] & {
@@ -64,7 +87,7 @@ type FormOffice = PayrollEmployerSettings['offices'][number] & {
   /** true = uživatel do kódu sáhl ručně, přestaň ho odvozovat z názvu */
   code_manual?: boolean
 }
-type EmployerSettingsForm = Omit<PayrollEmployerSettingsPayload, 'offices'>
+type EmployerSettingsForm = Omit<PayrollEmployerSettingsPayload, 'offices' | 'accounts'> & { accounts: PayrollEmployerAccounts }
 
 const accountRows: Array<{
   key: string
@@ -74,6 +97,7 @@ const accountRows: Array<{
   { key: 'employment_gross', debit: 'employment_gross_debit', credit: 'employment_gross_credit' },
   { key: 'partner_gross', debit: 'partner_gross_debit', credit: 'partner_gross_credit' },
   { key: 'statutory_gross', debit: 'statutory_gross_debit', credit: 'statutory_gross_credit' },
+  { key: 'statutory_nonpartner_gross', debit: null, credit: 'statutory_nonpartner_gross_credit' },
   { key: 'employer_insurance', debit: 'employer_insurance_debit', credit: null },
   { key: 'social_insurance', debit: null, credit: 'social_insurance_credit' },
   { key: 'health_insurance', debit: null, credit: 'health_insurance_credit' },
@@ -81,11 +105,13 @@ const accountRows: Array<{
   { key: 'withholding_tax', debit: null, credit: 'withholding_tax_credit' },
   { key: 'other_deductions', debit: null, credit: 'other_deductions_credit' },
   { key: 'enforcement_deductions', debit: null, credit: 'enforcement_deductions_credit' },
+  { key: 'enforcement_fee_revenue', debit: null, credit: 'enforcement_fee_revenue_credit' },
   { key: 'partner_settlement', debit: null, credit: 'partner_settlement_credit' },
   { key: 'risky_savings', debit: 'risky_savings_debit', credit: 'risky_savings_credit' },
   { key: 'employee_receivable', debit: 'employee_receivable_debit', credit: null },
   { key: 'non_deductible_benefit', debit: 'non_deductible_benefit_debit', credit: null },
   { key: 'travel_expense', debit: 'travel_expense_debit', credit: null },
+  { key: 'accident_insurance', debit: 'accident_insurance_debit', credit: 'accident_insurance_credit' },
 ]
 
 const defaultAccounts: PayrollEmployerAccounts = {
@@ -111,12 +137,20 @@ const defaultAccounts: PayrollEmployerAccounts = {
   // syntetice 379, kterou má v osnově každá firma.
   other_deductions_credit: '379',
   enforcement_deductions_credit: '379',
+  // Nepovinná — prázdná, dokud se nenačte nastavení firmy (výchozí 648 dá
+  // server jen firmě, která ho v osnově má).
+  enforcement_fee_revenue_credit: '',
+  // Nepovinná — prázdná = odměna jednatele proti 366 jako dřív; nově zakládané
+  // firmě server nabídne 331.
+  statutory_nonpartner_gross_credit: '',
   partner_settlement_credit: '365',
   risky_savings_debit: '527',
   risky_savings_credit: '379',
   employee_receivable_debit: '335',
   non_deductible_benefit_debit: '528',
   travel_expense_debit: '512',
+  accident_insurance_debit: '548',
+  accident_insurance_credit: '379',
 }
 
 const form = reactive<EmployerSettingsForm>({
@@ -128,6 +162,8 @@ const form = reactive<EmployerSettingsForm>({
   payroll_contact_name: null,
   payroll_contact_email: null,
   payroll_contact_phone: null,
+  wage_rounding: 'ceil',
+  posting_granularity: 'summary',
   accounts: { ...defaultAccounts },
 })
 const formOffices = ref<FormOffice[]>([])
@@ -139,14 +175,45 @@ const registrationForm = reactive({
   social_security_variable_symbol: '',
   source_reference: '',
 })
+/*
+ * Kontrolní číslici a kód okresu VS ČSSZ ověřuje server stejným pravidlem jako
+ * příprava podání; chyba se ukazuje u pole, ne jen v toastu.
+ */
+const registrationVsServerError = ref<string | null>(null)
+const testVsServerErrors = ref<Record<string, string>>({})
+
+type CsszVariableSymbolError = { office_code?: string, reason?: string }
+
+function csszVariableSymbolError(error: unknown): CsszVariableSymbolError | null {
+  if (!isAxiosError<{ error?: { code?: string } & CsszVariableSymbolError }>(error)) return null
+  const body = error.response?.data?.error
+  return body?.code === 'payroll_office_variable_symbol_invalid' ? body : null
+}
+
+function csszVariableSymbolMessage(details: CsszVariableSymbolError): string {
+  return t('payroll.employer.validation.cssz_variable_symbol_invalid', { reason: details.reason ?? '' })
+}
+
+function testVsServerError(office: FormOffice): string | null {
+  return testVsServerErrors.value[office.code.trim().toUpperCase()] ?? null
+}
+
+function clearTestVsServerError(office: FormOffice): void {
+  const code = office.code.trim().toUpperCase()
+  if (code in testVsServerErrors.value) {
+    const { [code]: _removed, ...rest } = testVsServerErrors.value
+    testVsServerErrors.value = rest
+  }
+}
 
 const canWrite = computed(() => auth.canWrite('payroll.settings'))
+const canWriteAgreementTemplates = computed(() => auth.canWrite('payroll.employment.write'))
 const canWriteSubmissions = computed(() => auth.canWrite('payroll.submissions'))
 const activeOffices = computed(() => formOffices.value.filter(office => office.is_active))
 const officeOptions = computed(() => activeOffices.value
   .map(office => ({
     value: office.code.trim().toUpperCase(),
-    label: `${office.code.trim().toUpperCase()} — ${office.name || t('payroll.employer.unnamed_office')}`,
+    label: `${office.code.trim().toUpperCase()} - ${office.name || t('payroll.employer.unnamed_office')}`,
   }))
   .filter(option => option.value !== ''))
 const officeCodes = computed(() => formOffices.value.map(office => office.code.trim().toUpperCase()))
@@ -180,7 +247,7 @@ const emailValid = computed(() => {
   return email === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 })
 const accountsValid = computed(() =>
-  (Object.keys(form.accounts) as AccountKey[])
+  !postingRequired.value || (Object.keys(form.accounts) as AccountKey[])
     .every(key => payrollAccountError(chartAccounts.value, key, form.accounts[key]) === null),
 )
 const officesValid = computed(() =>
@@ -220,6 +287,8 @@ function fillForm(value: PayrollEmployerSettings) {
   form.payroll_contact_name = value.payroll_contact_name
   form.payroll_contact_email = value.payroll_contact_email
   form.payroll_contact_phone = value.payroll_contact_phone
+  form.wage_rounding = value.wage_rounding ?? 'ceil'
+  form.posting_granularity = value.posting_granularity ?? 'summary'
   // Sloučení, ne náhrada: server, který novou předkontaci ještě nezná (starší
   // API proti novějšímu klientovi, nedoběhlá migrace), by jinak nechal klíč
   // `undefined` a stránka by spadla na prvním našeptávači účtu.
@@ -232,13 +301,11 @@ async function load() {
   loading.value = true
   loadFailed.value = false
   try {
-    const [value, accounts] = await Promise.all([
-      payrollApi.employerSettings(),
-      payrollApi.accountOptions(),
-    ])
-    chartAccounts.value = accounts
+    const value = await payrollApi.employerSettings()
+    chartAccounts.value = value.posting_accounts_required === false ? [] : await payrollApi.accountOptions()
     settings.value = value
     fillForm(value)
+    if (!postingRequired.value && activeTab.value === 'accounting') activeTab.value = 'employer'
     conflict.value = false
   } catch {
     loadFailed.value = true
@@ -263,7 +330,8 @@ async function save() {
       payroll_contact_name: nullable(form.payroll_contact_name),
       payroll_contact_email: nullable(form.payroll_contact_email),
       payroll_contact_phone: nullable(form.payroll_contact_phone),
-      accounts: normalizedAccounts(),
+      wage_rounding: form.wage_rounding,
+      ...(postingRequired.value ? { posting_granularity: form.posting_granularity, accounts: normalizedAccounts() } : {}),
       offices: formOffices.value.map(office => ({
         code: office.code.trim().toUpperCase(),
         name: office.name.trim(),
@@ -278,10 +346,19 @@ async function save() {
     })
     settings.value = value
     fillForm(value)
+    testVsServerErrors.value = {}
+    resetPayrollOffices()
     toast.success(t('payroll.employer.saved'))
   } catch (error: unknown) {
+    const vsError = csszVariableSymbolError(error)
     if (isAxiosError(error) && error.response?.status === 409) {
       conflict.value = true
+    } else if (vsError?.office_code) {
+      testVsServerErrors.value = {
+        ...testVsServerErrors.value,
+        [vsError.office_code]: csszVariableSymbolMessage(vsError),
+      }
+      toast.error(t('payroll.employer.save_failed'))
     } else {
       const message = isAxiosError<{ error?: { message?: string } }>(error)
         ? error.response?.data?.error?.message
@@ -338,6 +415,7 @@ async function openRegistration(office: PayrollOffice) {
     ?? new Date().toISOString().slice(0, 10)
   registrationForm.social_security_variable_symbol = ''
   registrationForm.source_reference = ''
+  registrationVsServerError.value = null
   try {
     registrationHistory.value = await payrollApi.officeRegistrations(office.id)
   } catch {
@@ -364,6 +442,7 @@ const registrationVsValid = computed(() =>
 async function saveRegistration() {
   if (!registrationOffice.value || !registrationVsValid.value) return
   registrationSaving.value = true
+  registrationVsServerError.value = null
   try {
     const saved = await payrollApi.createOfficeRegistration(registrationOffice.value.id, {
       effective_from: registrationForm.effective_from,
@@ -371,8 +450,19 @@ async function saveRegistration() {
       source_reference: registrationForm.source_reference.trim(),
     })
     registrationHistory.value = [saved, ...registrationHistory.value]
-    toast.success(t('payroll.employer.registration_saved'))
+    toast.success(t('payroll.employer.registration_saved_detail', {
+      symbol: saved.social_security_variable_symbol,
+      date: formatDate(saved.effective_from),
+    }))
+    // Uloženo: dialog se zavře sám. Dřív zůstal otevřený s prázdným formulářem
+    // a nebylo poznat, jestli se registrace zapsala.
+    closeRegistration()
   } catch (error: unknown) {
+    const vsError = csszVariableSymbolError(error)
+    if (vsError !== null) {
+      registrationVsServerError.value = csszVariableSymbolMessage(vsError)
+      return
+    }
     const message = isAxiosError<{ error?: { message?: string } }>(error)
       ? error.response?.data?.error?.message : null
     toast.error(message || t('payroll.employer.registration_save_failed'))
@@ -478,7 +568,15 @@ const ACCOUNT_ROW_HINTS: ReadonlySet<string> = new Set([
   'travel_expense',
   'withholding_tax',
   'enforcement_deductions',
+  'enforcement_fee_revenue',
+  'accident_insurance',
 ])
+
+/** Řádky, jejichž jediná předkontace smí zůstat nenastavená — bez hvězdičky. */
+function accountRowRequired(row: { debit: AccountKey | null, credit: AccountKey | null }): boolean {
+  return [row.debit, row.credit]
+    .some(key => key !== null && !NULLABLE_PAYROLL_ACCOUNT_KEYS.has(key))
+}
 
 function accountRowHint(key: string): string {
   return ACCOUNT_ROW_HINTS.has(key) ? t(`payroll.employer.accounting_row_hint.${key}`) : ''
@@ -522,6 +620,9 @@ function accountHelp(key: AccountKey): string {
     })
   }
   if (error !== null) return t(`payroll.employer.validation.account_${error}`)
+  if (NULLABLE_PAYROLL_ACCOUNT_KEYS.has(key) && normalizedPayrollAccountCode(form.accounts[key]) === '') {
+    return t('payroll.employer.account_not_set')
+  }
   return payrollAccount(chartAccounts.value, form.accounts[key])?.name ?? ''
 }
 
@@ -578,17 +679,18 @@ onMounted(async () => {
       :aria-label="t('payroll.employer.tabs.label')"
     >
       <button
-        v-for="tab in tabs"
+        v-for="tab in availableTabs"
         :key="tab"
         type="button"
         role="tab"
         :aria-selected="activeTab === tab"
-        class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+        class="-mb-px inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
         :class="activeTab === tab
           ? 'border-payroll-600 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
         @click="activeTab = tab"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.employer.tabs.${tab}`) }}
       </button>
     </nav>
@@ -741,6 +843,23 @@ onMounted(async () => {
 
       <section
         v-if="activeTab === 'employer'"
+        class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6"
+      >
+        <div class="mb-5">
+          <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.employer.rounding_title') }}</h2>
+          <p class="mt-1 text-sm text-neutral-500">{{ t('payroll.employer.rounding_hint') }}</p>
+        </div>
+        <label class="block max-w-xl">
+          <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.rounding_label') }}</span>
+          <select v-model="form.wage_rounding" data-testid="wage-rounding" :disabled="!canWrite" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500">
+            <option value="ceil">{{ t('payroll.employer.rounding_ceil') }}</option>
+            <option value="half_up">{{ t('payroll.employer.rounding_half_up') }}</option>
+          </select>
+        </label>
+      </section>
+
+      <section
+        v-if="activeTab === 'employer'"
         id="payroll-employer-offices"
         class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6"
       >
@@ -792,17 +911,19 @@ onMounted(async () => {
                   <button
                     v-if="office.id > 0"
                     type="button"
-                    :class="btnOutline('neutral')"
+                    :class="[btnOutline('success'), 'whitespace-nowrap']"
                     :disabled="!canWrite"
                     @click="openRegistration(office)"
                   >
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.edit" /></svg>
                     {{ t('payroll.employer.manage_registration') }}
                   </button>
                   <span v-else class="text-xs text-neutral-500">{{ t('payroll.employer.registration_after_office_save') }}</span>
                 </td>
                 <td class="px-3 py-3 align-top">
-                  <input v-model="office.test_social_security_variable_symbol" data-office-test-vs type="text" inputmode="numeric" maxlength="10" :disabled="!canWrite" class="h-9 w-36 rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500">
-                  <span class="mt-1 block max-w-40 text-xs text-neutral-500">{{ t('payroll.employer.office_test_social_security_variable_symbol_hint') }}</span>
+                  <input v-model="office.test_social_security_variable_symbol" data-office-test-vs type="text" inputmode="numeric" maxlength="10" :disabled="!canWrite" :aria-invalid="testVsServerError(office) !== null" class="h-9 w-36 rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500" @input="clearTestVsServerError(office)">
+                  <span v-if="testVsServerError(office)" class="mt-1 block max-w-40 text-xs text-danger-600" data-office-test-vs-error>{{ testVsServerError(office) }}</span>
+                  <span v-else class="mt-1 block max-w-40 text-xs text-neutral-500">{{ t('payroll.employer.office_test_social_security_variable_symbol_hint') }}</span>
                 </td>
                 <td class="px-3 py-3 align-top">
                   <label class="inline-flex min-h-9 cursor-pointer items-center gap-2">
@@ -844,15 +965,17 @@ onMounted(async () => {
               </label>
               <label class="block">
                 <span class="mb-1 block text-xs text-neutral-500">{{ t('payroll.employer.office_social_security_variable_symbol') }}</span>
-                <button v-if="office.id > 0" type="button" :class="btnOutline('neutral')" :disabled="!canWrite" @click="openRegistration(office)">
+                <button v-if="office.id > 0" type="button" :class="[btnOutline('success'), 'whitespace-nowrap']" :disabled="!canWrite" @click="openRegistration(office)">
+                  <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.edit" /></svg>
                   {{ t('payroll.employer.manage_registration') }}
                 </button>
                 <span v-else class="text-xs text-neutral-500">{{ t('payroll.employer.registration_after_office_save') }}</span>
               </label>
               <label class="block">
                 <span class="mb-1 block text-xs text-neutral-500">{{ t('payroll.employer.office_test_social_security_variable_symbol') }}</span>
-                <input v-model="office.test_social_security_variable_symbol" type="text" inputmode="numeric" maxlength="10" :disabled="!canWrite" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500">
-                <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.employer.office_test_social_security_variable_symbol_hint') }}</span>
+                <input v-model="office.test_social_security_variable_symbol" type="text" inputmode="numeric" maxlength="10" :disabled="!canWrite" :aria-invalid="testVsServerError(office) !== null" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500" @input="clearTestVsServerError(office)">
+                <span v-if="testVsServerError(office)" class="mt-1 block text-xs text-danger-600">{{ testVsServerError(office) }}</span>
+                <span v-else class="mt-1 block text-xs text-neutral-500">{{ t('payroll.employer.office_test_social_security_variable_symbol_hint') }}</span>
               </label>
               <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                 <input v-model="office.is_active" type="checkbox" :disabled="!canWrite" class="h-4 w-4 rounded border-neutral-300 text-payroll-600 focus:ring-payroll-500" @change="updateOfficeActivity(index)">
@@ -889,7 +1012,7 @@ onMounted(async () => {
             <tbody class="divide-y divide-neutral-100">
               <tr v-for="row in accountRows" :key="row.key">
                 <th class="px-3 py-3 text-left align-top font-medium text-neutral-900">
-                  {{ accountLabel(row.key) }}<RequiredMark />
+                  {{ accountLabel(row.key) }}<RequiredMark v-if="accountRowRequired(row)" />
                   <span v-if="accountRowHint(row.key)" :data-account-row-hint="row.key" class="mt-1 block max-w-72 text-xs font-normal text-neutral-500">{{ accountRowHint(row.key) }}</span>
                 </th>
                 <td class="px-3 py-3">
@@ -923,7 +1046,7 @@ onMounted(async () => {
                       :selected-option="selectedAccountOption(row.credit)"
                       :placeholder="t('payroll.employer.account_placeholder')"
                       :no-results-label="t('payroll.employer.account_no_results')"
-                      :clearable="false"
+                      :clearable="NULLABLE_PAYROLL_ACCOUNT_KEYS.has(row.credit)"
                       :disabled="!canWrite"
                       :invalid="!accountValid(row.credit)"
                       :aria-label="accountAriaLabel(row.key, 'credit')"
@@ -945,7 +1068,7 @@ onMounted(async () => {
 
         <div class="grid grid-cols-1 gap-3 md:hidden">
           <article v-for="row in accountRows" :key="row.key" class="rounded-lg border border-neutral-200 p-4">
-            <h3 class="font-medium text-neutral-900">{{ accountLabel(row.key) }}<RequiredMark /></h3>
+            <h3 class="font-medium text-neutral-900">{{ accountLabel(row.key) }}<RequiredMark v-if="accountRowRequired(row)" /></h3>
             <p v-if="accountRowHint(row.key)" class="mt-1 text-xs text-neutral-500">{{ accountRowHint(row.key) }}</p>
             <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div v-if="row.debit" :data-account-key="row.debit" class="min-w-0">
@@ -976,7 +1099,7 @@ onMounted(async () => {
                   :selected-option="selectedAccountOption(row.credit)"
                   :placeholder="t('payroll.employer.account_placeholder')"
                   :no-results-label="t('payroll.employer.account_no_results')"
-                  :clearable="false"
+                  :clearable="NULLABLE_PAYROLL_ACCOUNT_KEYS.has(row.credit)"
                   :disabled="!canWrite"
                   :invalid="!accountValid(row.credit)"
                   :aria-label="accountAriaLabel(row.key, 'credit')"
@@ -993,7 +1116,26 @@ onMounted(async () => {
         </div>
       </section>
 
-      <EmployerPolicies v-if="activeTab === 'policies'" :can-write="canWrite" />
+      <section
+        v-if="activeTab === 'accounting'"
+        class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6"
+      >
+        <div class="mb-5">
+          <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.employer.posting_granularity_title') }}</h2>
+          <p class="mt-1 max-w-3xl text-sm text-neutral-500">{{ t('payroll.employer.posting_granularity_hint') }}</p>
+        </div>
+        <label class="block max-w-xl">
+          <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.posting_granularity_label') }}</span>
+          <select v-model="form.posting_granularity" data-testid="posting-granularity" :disabled="!canWrite" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500">
+            <option value="summary">{{ t('payroll.employer.posting_granularity_summary') }}</option>
+            <option value="employee">{{ t('payroll.employer.posting_granularity_employee') }}</option>
+          </select>
+        </label>
+      </section>
+
+      <EmployerPolicies v-if="activeTab === 'policies'" :can-write="canWrite" :period="String(route.query.period ?? '')" />
+
+      <PayrollAgreementTemplateSettings v-if="activeTab === 'agreement_templates'" :can-write="canWriteAgreementTemplates" />
 
       <PayrollDimensions v-if="activeTab === 'dimensions'" :can-write="canWrite" />
 
@@ -1001,6 +1143,8 @@ onMounted(async () => {
         <RegzelProfileSettings :can-write="canWriteSubmissions" />
         <JmhzEmployerAnnualEvidenceSettings :can-write="canWriteSubmissions" />
       </div>
+
+      <PayrollHiddenWarningsPanel v-if="activeTab === 'warnings'" :can-write="canManageWarnings" />
 
       <div
         v-if="!canWrite && (activeTab === 'employer' || activeTab === 'accounting')"
@@ -1037,12 +1181,17 @@ onMounted(async () => {
         </label>
         <label class="block">
           <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.office_social_security_variable_symbol') }}<RequiredMark /></span>
-          <input v-model="registrationForm.social_security_variable_symbol" data-registration-vs type="text" inputmode="numeric" maxlength="10" :aria-invalid="!registrationVsValid" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm">
+          <input v-model="registrationForm.social_security_variable_symbol" data-registration-vs type="text" inputmode="numeric" maxlength="10" :aria-invalid="!registrationVsValid || registrationVsServerError !== null" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 font-mono text-sm" @input="registrationVsServerError = null">
           <span
             v-if="!registrationVsValid"
             class="mt-1 block text-xs text-danger-600"
             data-registration-vs-error
           >{{ t('payroll.employer.validation.registration_variable_symbol') }}</span>
+          <span
+            v-else-if="registrationVsServerError"
+            class="mt-1 block text-xs text-danger-600"
+            data-registration-vs-server-error
+          >{{ registrationVsServerError }}</span>
         </label>
         <label class="block">
           <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.registration_source_reference') }}</span>
@@ -1053,7 +1202,7 @@ onMounted(async () => {
         <ul v-else class="divide-y divide-neutral-200 rounded-md border border-neutral-200 text-sm">
           <li v-for="(version, index) in registrationHistory" :key="version.id" class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
             <span>
-              <span class="font-mono">{{ version.effective_from }} · {{ version.social_security_variable_symbol }}</span>
+              <span class="font-mono">{{ formatDate(version.effective_from) }} · {{ version.social_security_variable_symbol }}</span>
               <span class="ml-2 text-neutral-500">{{ version.source_reference }}</span>
             </span>
             <!--

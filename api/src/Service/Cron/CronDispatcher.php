@@ -47,6 +47,7 @@ final class CronDispatcher
      */
     private const WORK_GATES = [
         'cron-epo-status' => [CronPreflight::class, 'hasEpoWork'],
+        'cron-webhooks' => [CronPreflight::class, 'hasWebhookDeliveryWork'],
         'cron-ai-worker'  => [CronPreflight::class, 'hasAiWork'],
         'cron-payroll-document-worker' => [CronPreflight::class, 'hasPayrollDocumentWork'],
         'cron-payroll-period-export-worker' => [CronPreflight::class, 'hasPayrollPeriodExportWork'],
@@ -55,6 +56,7 @@ final class CronDispatcher
         'cron-jmhz-poll' => [CronPreflight::class, 'hasJmhzTransportWork'],
         'cron-bank-email-notices' => [CronPreflight::class, 'hasBankEmailNoticeAccounts'],
         'cron-bank-connections' => [CronPreflight::class, 'hasBankConnections'],
+        'cron-logbook-odometer-source' => [CronPreflight::class, 'hasOdometerSourceConnections'],
     ];
 
     /** Minuta nárokována — úloha se spustí. */
@@ -93,7 +95,7 @@ final class CronDispatcher
      */
     public static function gatedScripts(): array
     {
-        return array_keys(self::WORK_GATES);
+        return [...array_keys(self::WORK_GATES), 'cron-purchase-cloud-inbox'];
     }
 
     /**
@@ -225,6 +227,9 @@ final class CronDispatcher
 
     private function hasWork(string $script): bool
     {
+        if ($script === 'cron-purchase-cloud-inbox') {
+            return $this->gate->hasCloudPurchaseInboxWork();
+        }
         $gate = self::WORK_GATES[$script] ?? null;
         if ($gate === null) {
             return true;

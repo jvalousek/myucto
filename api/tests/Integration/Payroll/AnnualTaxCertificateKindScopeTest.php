@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\Document\AnnualTaxCertificateNoIncomeException;
 use MyInvoice\Service\Payroll\Document\AnnualTaxCertificateSnapshotBuilder;
 use MyInvoice\Service\Payroll\Document\PayrollDocumentKind;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
@@ -94,6 +94,29 @@ final class AnnualTaxCertificateKindScopeTest extends TestCase
     }
 
     /**
+     * Chybějící příjem daného druhu má vlastní typ: hromadná dávka podle něj
+     * osobu přeskočí. Obecný DomainException by skončil jako selhání se třemi
+     * pokusy, u srážkového potvrzení za celou firmu u každého, kdo měl jen zálohy.
+     */
+    public function testMissingIncomeOfTheKindIsTypedSoTheBatchCanSkipIt(): void
+    {
+        [$connection, $builder, $supplierId, $employeeId] = $this->fixture([1]);
+        try {
+            $this->expectException(AnnualTaxCertificateNoIncomeException::class);
+
+            $builder->build(
+                $supplierId,
+                $employeeId,
+                2026,
+                PayrollDocumentKind::TaxableIncomeWithholdingCertificate,
+                null,
+            );
+        } finally {
+            $this->rollback($connection);
+        }
+    }
+
+    /**
      * @param list<int> $months
      * @return array{
      *   Connection,
@@ -104,7 +127,7 @@ final class AnnualTaxCertificateKindScopeTest extends TestCase
      */
     private function fixture(array $months): array
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $sensitive = $container->get(PayrollSensitiveData::class);

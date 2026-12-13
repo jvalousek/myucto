@@ -7,7 +7,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 use MyInvoice\Action\Payroll\PayrollActivationAction;
 use MyInvoice\Action\Payroll\PayrollCapabilitiesAction;
 use MyInvoice\Action\Settings\SettingsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -51,7 +50,7 @@ final class PayrollFoundationTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->states = $container->get(PayrollModuleStateRepository::class);
             $this->ownership = $container->get(PayrollPeriodOwnershipService::class);
@@ -453,7 +452,12 @@ final class PayrollFoundationTest extends TestCase
         self::assertSame(0, (int) $stored->fetchColumn());
     }
 
-    public function testLegalPersonCannotStoreEmployerIdentifiersInCompanySettings(): void
+    /**
+     * Bez nastavení zaměstnavatele nemají identifikátory v Mzdách kam jít, a proto
+     * zůstávají na firmě. Přenos do Mezd a úklid firmy hlídá
+     * {@see \MyInvoice\Tests\Integration\Settings\PayrollEmployerIdentifiersTest}.
+     */
+    public function testLegalPersonKeepsEmployerIdentifiersUntilPayrollHoldsThem(): void
     {
         $request = $this->request('PUT', 'admin')->withParsedBody([
             'taxpayer_type' => 'po',
@@ -471,9 +475,9 @@ final class PayrollFoundationTest extends TestCase
         );
         $stored->execute([$this->supplierId]);
         self::assertSame([
-            'cssz_vsdp' => null,
-            'cssz_ossz_code' => null,
-            'health_insurance_number' => null,
+            'cssz_vsdp' => '87654321',
+            'cssz_ossz_code' => '110',
+            'health_insurance_number' => '555666777',
         ], $stored->fetch(\PDO::FETCH_ASSOC));
     }
 
@@ -507,7 +511,7 @@ final class PayrollFoundationTest extends TestCase
     {
         $admin = $this->request('PUT', 'admin')->withParsedBody([
             'enabled' => true,
-            'start_period' => '2027-01',
+            'start_period' => '2028-01',
             'row_version' => 0,
         ]);
         $response = $this->activationAction->put($admin, new Response());
@@ -515,6 +519,28 @@ final class PayrollFoundationTest extends TestCase
         self::assertSame(422, $response->getStatusCode());
         self::assertSame('validation_failed', $this->json($response)['error']['code']);
         self::assertSame('disabled', $this->states->get($this->supplierId)['status']);
+    }
+
+    public function testActiveModuleStartCanBeMovedEarlierByPayrollSettingsAdmin(): void
+    {
+        $this->states->setActivation($this->supplierId, true, '2026-12-01', 0, $this->userId);
+        $this->states->promoteToActive($this->supplierId, $this->userId);
+        $previous = $this->states->get($this->supplierId);
+        $body = ['enabled' => true, 'start_period' => '2026-11', 'row_version' => $previous['row_version']];
+
+        $request = $this->request('PUT', 'accountant')->withParsedBody($body);
+        self::assertSame(403, $this->activationAction->put($request, new Response())->getStatusCode());
+
+        $caps = ($this->capabilitiesAction)($this->request('GET', 'admin'), new Response());
+        self::assertTrue($this->json($caps)['onboarding']['can_move_start_earlier']);
+        $request = $this->request('PUT', 'admin')->withParsedBody($body);
+        $response = $this->activationAction->put($request, new Response());
+        self::assertSame(200, $response->getStatusCode());
+        $saved = $this->json($response)['state'];
+        self::assertSame('active', $saved['status']);
+        self::assertSame('2026-11', $saved['start_period']);
+        self::assertSame($previous['activated_at'], $saved['activated_at']);
+        self::assertSame($previous['row_version'] + 1, $saved['row_version']);
     }
 
     public function testProductionQualificationRequiresCurrentSupportMatrix(): void
@@ -1072,7 +1098,7 @@ final class PayrollFoundationTest extends TestCase
                  activity_code, jmhz_relationship_detail_code,
                  social_insurance_participation, health_insurance_participation,
                  tax_regime, is_primary)
-             VALUES (?, ?, "2026-01-01", "2026-01-01", "1", "2",
+             VALUES (?, ?, "2026-01-01", "2026-01-01", "1", "3",
                      "automatic", "automatic", "advance", 1)'
         )->execute([$supplierId, $employmentId]);
 

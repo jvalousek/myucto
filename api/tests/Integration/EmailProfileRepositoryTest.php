@@ -8,6 +8,7 @@ use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\EmailProfileRepository;
 use MyInvoice\Repository\SigningProfileRepository;
+use MyInvoice\Service\Mail\EmailProfileSecretRequiredException;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -95,6 +96,46 @@ final class EmailProfileRepositoryTest extends TestCase
         if (isset($this->supplierId) && $this->supplierId > 0) {
             $this->pdo->prepare('DELETE FROM supplier WHERE id = ?')->execute([$this->supplierId]);
         }
+    }
+
+    public function testMicrosoft365SecretPersistsOnlyForTheConfiguredMailbox(): void
+    {
+        $id = $this->profiles->createProfile($this->supplierId, [
+            'name' => 'Syntetický OAuth profil',
+            'code' => 'itest_oauth_' . bin2hex(random_bytes(4)),
+            'from_email' => 'synthetic@example.test',
+            'imap_sent_enabled' => true,
+            'imap_auth_mode' => 'microsoft365',
+            'imap_username' => 'shared@example.test',
+            'imap_oauth_tenant_id' => '11111111-1111-4111-8111-111111111111',
+            'imap_oauth_client_id' => '22222222-2222-4222-8222-222222222222',
+            'imap_oauth_client_secret' => 'synthetic-secret-one',
+            'imap_host' => 'external.example.test',
+        ], $this->userId);
+        $this->createdEmailProfiles[] = $id;
+
+        $public = $this->profiles->findProfile($this->supplierId, $id);
+        self::assertSame('outlook.office365.com', $public['imap_host']);
+        self::assertTrue($public['has_imap_oauth_client_secret']);
+        self::assertFalse($public['has_imap_password']);
+        self::assertArrayNotHasKey('imap_oauth_client_secret', $public);
+        self::assertArrayNotHasKey('imap_oauth_client_secret_enc', $public);
+        $stored = $this->profiles->findProfile($this->supplierId, $id, false, true)['imap_oauth_client_secret_enc'];
+        self::assertStringStartsWith('enc:v2:', $stored);
+        $draft = $this->profiles->imapProbeSettingsForDraft($this->supplierId, ['imap_folder' => 'Sent Items'], $id);
+        self::assertSame($stored, $draft['imap_oauth_client_secret_enc']);
+
+        try {
+            $this->profiles->updateProfile($this->supplierId, $id, ['imap_username' => 'other@example.test']);
+            self::fail('Změna schránky vyžaduje znovu zadat Client Secret.');
+        } catch (\InvalidArgumentException) {
+            self::assertSame('shared@example.test', $this->profiles->findProfile($this->supplierId, $id)['imap_username']);
+        }
+
+        $this->profiles->updateProfile($this->supplierId, $id, ['imap_oauth_client_secret' => 'synthetic-secret-two']);
+        self::assertNotSame($stored, $this->profiles->findProfile($this->supplierId, $id, false, true)['imap_oauth_client_secret_enc']);
+        $this->profiles->updateProfile($this->supplierId, $id, ['imap_sent_enabled' => false]);
+        self::assertFalse($this->profiles->findProfile($this->supplierId, $id)['has_imap_oauth_client_secret']);
     }
 
     public function testCreateUpdateAndDefaultProfile(): void
@@ -358,25 +399,25 @@ final class EmailProfileRepositoryTest extends TestCase
             'code' => $draftCode,
             'from_email' => 'draft-changed@example.test',
             'transport_type' => 'smtp',
-            'smtp_host' => 'smtp-draft.example.test',
+            'smtp_host' => 'smtp-base.example.test',
             'smtp_auth_enabled' => true,
-            'smtp_username' => 'draft-user',
+            'smtp_username' => 'base-user',
             'smtp_password' => '',
             'imap_sent_enabled' => true,
-            'imap_host' => 'imap-draft.example.test',
-            'imap_username' => 'draft-imap-user',
+            'imap_host' => 'imap-base.example.test',
+            'imap_username' => 'base-imap-user',
             'imap_password' => '',
             'imap_folder' => 'Sent Items',
         ], $profileId);
 
         self::assertSame($profileId, $draft['id']);
         self::assertSame('draft-changed@example.test', $draft['from_email']);
-        self::assertSame('smtp-draft.example.test', $draft['smtp_host']);
-        self::assertSame('draft-user', $draft['smtp_username']);
+        self::assertSame('smtp-base.example.test', $draft['smtp_host']);
+        self::assertSame('base-user', $draft['smtp_username']);
         self::assertSame('stored-secret', $draft['smtp_password']);
         self::assertTrue($draft['imap_sent_enabled']);
-        self::assertSame('imap-draft.example.test', $draft['imap_host']);
-        self::assertSame('draft-imap-user', $draft['imap_username']);
+        self::assertSame('imap-base.example.test', $draft['imap_host']);
+        self::assertSame('base-imap-user', $draft['imap_username']);
         self::assertSame('stored-imap-secret', $draft['imap_password']);
         self::assertSame('Sent Items', $draft['imap_folder']);
 
@@ -391,10 +432,10 @@ final class EmailProfileRepositoryTest extends TestCase
     }
 
     /**
-     * Klientská role si nesmí uložené heslo přesměrovat na vlastní server —
+     * Žádná role si nesmí uložené heslo přesměrovat na vlastní server —
      * ani zápisem, ani testovacím odesláním, ani IMAP sondou.
      */
-    public function testStrictSecretReuseRefusesToForwardStoredPasswordToAnotherServer(): void
+    public function testSecretReuseRefusesToForwardStoredPasswordToAnotherServer(): void
     {
         $profileId = $this->profiles->createProfile($this->supplierId, [
             'name' => 'Strict reuse base',
@@ -425,10 +466,10 @@ final class EmailProfileRepositoryTest extends TestCase
         ];
 
         try {
-            $this->profiles->profileForDraftTest($this->supplierId, $draftPayload, $profileId, true);
+            $this->profiles->profileForDraftTest($this->supplierId, $draftPayload, $profileId);
             self::fail('Přesměrovaný testovací profil měl být odmítnut.');
-        } catch (\InvalidArgumentException $e) {
-            self::assertStringContainsString('smtp_password', $e->getMessage());
+        } catch (EmailProfileSecretRequiredException $e) {
+            self::assertSame('smtp_password', $e->field);
         }
 
         try {
@@ -437,27 +478,27 @@ final class EmailProfileRepositoryTest extends TestCase
                 'imap_username' => 'base-imap-user',
                 'imap_password' => '',
                 'imap_folder' => 'Sent',
-            ], $profileId, true);
+            ], $profileId);
             self::fail('Přesměrovaná IMAP sonda měla být odmítnuta.');
-        } catch (\InvalidArgumentException $e) {
-            self::assertStringContainsString('imap_password', $e->getMessage());
+        } catch (EmailProfileSecretRequiredException $e) {
+            self::assertSame('imap_password', $e->field);
         }
 
         try {
             $this->profiles->updateProfile($this->supplierId, $profileId, [
                 'smtp_host' => 'attacker.example.test',
                 'smtp_password' => '',
-            ], true);
+            ]);
             self::fail('Přesměrovaný zápis profilu měl být odmítnut.');
-        } catch (\InvalidArgumentException $e) {
-            self::assertStringContainsString('smtp_password', $e->getMessage());
+        } catch (EmailProfileSecretRequiredException $e) {
+            self::assertSame('smtp_password', $e->field);
         }
 
         $stored = $this->profiles->findProfile($this->supplierId, $profileId);
         self::assertSame('smtp-base.example.test', $stored['smtp_host'] ?? null);
     }
 
-    public function testStrictSecretReuseKeepsWorkingWhenTheTargetIsUnchanged(): void
+    public function testSecretReuseKeepsWorkingWhenTheTargetIsUnchanged(): void
     {
         $profileId = $this->profiles->createProfile($this->supplierId, [
             'name' => 'Strict reuse unchanged',
@@ -480,10 +521,50 @@ final class EmailProfileRepositoryTest extends TestCase
             'smtp_auth_enabled' => true,
             'smtp_username' => 'base-user',
             'smtp_password' => '',
-        ], $profileId, true);
+        ], $profileId);
 
         self::assertSame('stored-secret', $draft['smtp_password']);
         self::assertSame('strict-same-draft@example.test', $draft['from_email']);
+    }
+
+    public function testClientCanSwitchStoredImapPasswordToMicrosoft365(): void
+    {
+        $profileId = $this->profiles->createProfile($this->supplierId, [
+            'name' => 'Syntetický IMAP profil',
+            'code' => 'itest_imap_switch_' . bin2hex(random_bytes(4)),
+            'from_email' => 'synthetic@example.test',
+            'imap_sent_enabled' => true,
+            'imap_host' => 'legacy.example.test',
+            'imap_username' => 'legacy-login',
+            'imap_password' => 'stored-imap-password',
+        ], $this->userId);
+        $this->createdEmailProfiles[] = $profileId;
+
+        $changes = [
+            'imap_auth_mode' => 'microsoft365',
+            'imap_username' => 'shared@example.test',
+            'imap_password' => null,
+            'imap_oauth_tenant_id' => '11111111-1111-4111-8111-111111111111',
+            'imap_oauth_client_id' => '22222222-2222-4222-8222-222222222222',
+            'imap_oauth_client_secret' => 'synthetic-client-secret',
+        ];
+
+        $probe = $this->profiles->imapProbeSettingsForDraft($this->supplierId, $changes, $profileId);
+        $draft = $this->profiles->profileForDraftTest($this->supplierId, $changes, $profileId);
+        foreach ([$probe, $draft] as $settings) {
+            self::assertSame('outlook.office365.com', $settings['imap_host']);
+            self::assertSame('shared@example.test', $settings['imap_username']);
+            self::assertSame('synthetic-client-secret', $settings['imap_oauth_client_secret']);
+            self::assertNull($settings['imap_password']);
+        }
+        self::assertTrue($this->profiles->findProfile($this->supplierId, $profileId)['has_imap_password']);
+
+        self::assertTrue($this->profiles->updateProfile($this->supplierId, $profileId, $changes));
+        $saved = $this->profiles->findProfile($this->supplierId, $profileId);
+        self::assertSame('microsoft365', $saved['imap_auth_mode']);
+        self::assertSame('shared@example.test', $saved['imap_username']);
+        self::assertTrue($saved['has_imap_oauth_client_secret']);
+        self::assertFalse($saved['has_imap_password']);
     }
 
     public function testImapProbeSettingsCanReuseStoredSecretWithoutWholeProfile(): void
@@ -501,11 +582,8 @@ final class EmailProfileRepositoryTest extends TestCase
         $this->createdEmailProfiles[] = $profileId;
 
         $settings = $this->profiles->imapProbeSettingsForDraft($this->supplierId, [
-            'imap_host' => 'imap-draft.example.test',
-            'imap_port' => 143,
-            'imap_encryption' => 'tls',
-            'imap_validate_cert' => false,
-            'imap_username' => 'draft-user',
+            'imap_host' => 'imap-base.example.test',
+            'imap_username' => 'base-user',
             'imap_password' => '',
             'imap_folder' => 'Sent Items',
             'imap_mark_seen' => false,
@@ -514,16 +592,110 @@ final class EmailProfileRepositoryTest extends TestCase
         ], $profileId);
 
         self::assertTrue($settings['imap_sent_enabled']);
-        self::assertSame('imap-draft.example.test', $settings['imap_host']);
-        self::assertSame(143, $settings['imap_port']);
-        self::assertSame('tls', $settings['imap_encryption']);
-        self::assertFalse($settings['imap_validate_cert']);
-        self::assertSame('draft-user', $settings['imap_username']);
+        self::assertSame('imap-base.example.test', $settings['imap_host']);
+        self::assertSame(993, $settings['imap_port']);
+        self::assertSame('ssl', $settings['imap_encryption']);
+        self::assertTrue($settings['imap_validate_cert']);
+        self::assertSame('base-user', $settings['imap_username']);
         self::assertSame('stored-imap-secret', $settings['imap_password']);
         self::assertSame('Sent Items', $settings['imap_folder']);
         self::assertFalse($settings['imap_mark_seen']);
         self::assertSame(60, $settings['imap_timeout']);
         self::assertSame('fail_send', $settings['imap_on_failure']);
+    }
+
+    /**
+     * Cíl se porovnává kanonicky, stejně jak ho uloží `normalize()`: host bez
+     * ohledu na velikost písmen a okolní mezery, port jako číslo (prázdný = výchozí),
+     * typ ověření velkými písmeny. Jiná hodnota je jiný cíl.
+     */
+    public function testSecretTargetIsComparedCanonically(): void
+    {
+        $profileId = $this->profiles->createProfile($this->supplierId, [
+            'name' => 'Canonical target',
+            'code' => 'itest_canonical_' . bin2hex(random_bytes(4)),
+            'from_email' => 'canonical@example.test',
+            'transport_type' => 'smtp',
+            'smtp_host' => 'smtp-base.example.test',
+            'smtp_auth_enabled' => true,
+            'smtp_auth_type' => 'LOGIN',
+            'smtp_username' => 'base-user',
+            'smtp_password' => 'stored-secret',
+            'imap_sent_enabled' => true,
+            'imap_host' => 'imap-base.example.test',
+            'imap_username' => 'base-imap-user',
+            'imap_password' => 'stored-imap-secret',
+        ], $this->userId);
+        $this->createdEmailProfiles[] = $profileId;
+
+        $same = $this->profiles->profileForDraftTest($this->supplierId, [
+            'smtp_host' => '  SMTP-Base.Example.TEST ',
+            'smtp_port' => '587',
+            'smtp_auth_type' => 'login',
+            'imap_host' => 'IMAP-BASE.example.test',
+            'imap_port' => null,
+        ], $profileId);
+        self::assertSame('stored-secret', $same['smtp_password']);
+        self::assertSame('stored-imap-secret', $same['imap_password']);
+        self::assertSame('stored-imap-secret', $this->profiles->imapProbeSettingsForDraft($this->supplierId, ['imap_port' => '993'], $profileId)['imap_password']);
+
+        foreach ([
+            ['smtp_host' => 'smtp-base.example.test.attacker.test'],
+            ['smtp_port' => '588'],
+            ['smtp_port' => 25],
+            ['smtp_auth_type' => 'plain'],
+            ['smtp_username' => 'Base-User'],
+            ['smtp_encryption' => 'ssl'],
+            ['smtp_allow_self_signed' => true],
+            ['imap_port' => 143],
+            ['imap_validate_cert' => false],
+        ] as $change) {
+            try {
+                $this->profiles->profileForDraftTest($this->supplierId, $change, $profileId);
+                self::fail('Změněný cíl měl vyžadovat heslo: ' . json_encode($change));
+            } catch (EmailProfileSecretRequiredException $e) {
+                self::assertSame(str_starts_with((string) array_key_first($change), 'imap_') ? 'imap_password' : 'smtp_password', $e->field);
+            }
+        }
+    }
+
+    /**
+     * Nepoužité tajemství se nedoplňuje ani nekontroluje — vypnutí ověření nebo
+     * přepnutí na globální transport projde bez hesla a heslo se smaže.
+     */
+    public function testUnusedSecretIsDroppedInsteadOfRequired(): void
+    {
+        $profileId = $this->profiles->createProfile($this->supplierId, [
+            'name' => 'Unused secret',
+            'code' => 'itest_unused_' . bin2hex(random_bytes(4)),
+            'from_email' => 'unused@example.test',
+            'transport_type' => 'smtp',
+            'smtp_host' => 'smtp-base.example.test',
+            'smtp_auth_enabled' => true,
+            'smtp_username' => 'base-user',
+            'smtp_password' => 'stored-secret',
+            'imap_sent_enabled' => true,
+            'imap_host' => 'imap-base.example.test',
+            'imap_username' => 'base-imap-user',
+            'imap_password' => 'stored-imap-secret',
+        ], $this->userId);
+        $this->createdEmailProfiles[] = $profileId;
+
+        $draft = $this->profiles->profileForDraftTest($this->supplierId, [
+            'smtp_host' => 'other.example.test', 'smtp_auth_enabled' => false, 'smtp_password' => null,
+            'imap_sent_enabled' => false, 'imap_host' => null, 'imap_password' => null,
+        ], $profileId);
+        self::assertNull($draft['smtp_password']);
+        self::assertNull($draft['imap_password']);
+
+        $this->profiles->updateProfile($this->supplierId, $profileId, [
+            'transport_type' => 'global', 'smtp_host' => null, 'smtp_password' => null,
+            'imap_sent_enabled' => false, 'imap_host' => null, 'imap_password' => null,
+        ]);
+        $stored = $this->profiles->findProfile($this->supplierId, $profileId);
+        self::assertSame('global', $stored['transport_type']);
+        self::assertFalse($stored['has_smtp_password']);
+        self::assertFalse($stored['has_imap_password']);
     }
 
     public function testRejectsInvalidEmail(): void

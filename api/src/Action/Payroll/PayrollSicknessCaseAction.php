@@ -12,6 +12,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\Payroll\PayrollProductionGateException;
+use MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseFromAbsenceService;
 use MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseService;
 use MyInvoice\Service\Payroll\Submission\Sickness\SicknessDocumentKind;
 use MyInvoice\Service\Payroll\Submission\Sickness\SicknessException;
@@ -30,7 +31,8 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *
  * Endpoint záměrně NEUMÍ nastavit stav `accepted` přímo. Povinnost splní až
  * PŘEDÁNÍ územní správě sociálního zabezpečení, takže přijetí se zapisuje jen
- * přes `receipt` a vždy se dnem doručení z protokolu.
+ * přes `receipt`, vždy u konkrétního tiskopisu (`document` = nempri | nempri_transfer | hzupn)
+ * a vždy se dnem doručení z protokolu.
  *
  * `dispatch` zařadí připravené podání do fronty datové schránky. Je tady, a ne
  * na obrazovce „Stav odeslání": ta patří kanálu VREP/APEP, kterým NEMPRI ani
@@ -47,6 +49,7 @@ final class PayrollSicknessCaseAction
         private readonly PayrollModuleAccess $access,
         private readonly PayrollProductionGate $productionGate,
         private readonly PayrollSubmissionTransportAttemptRepository $attempts,
+        private readonly SicknessCaseFromAbsenceService $fromAbsences,
     ) {}
 
     /**
@@ -68,6 +71,12 @@ final class PayrollSicknessCaseAction
         return $this->run($response, function () use ($request): array {
             $supplierId = $this->currentSupplierId($request);
             $environment = $this->environment($request);
+            // Absence schválené bez případu (chyběl kód OSSZ) se nabídnou znovu.
+            if ($environment === SicknessCaseFromAbsenceService::ENVIRONMENT
+                && RequestAuthorization::allows($request, 'payroll.submissions', AccessLevel::WRITE)
+            ) {
+                $this->fromAbsences->settleApprovedWithoutCase($supplierId, $this->userId($request));
+            }
 
             return [
                 'items' => $this->cases->list(
@@ -97,6 +106,9 @@ final class PayrollSicknessCaseAction
         $denied = $this->authorize($request, $response, AccessLevel::WRITE);
         if ($denied !== null) {
             return $denied;
+        }
+        if (($missing = $this->missingSendEnvironment($request, $response)) !== null) {
+            return $missing;
         }
 
         return $this->run($response, function () use ($request, $args): array {
@@ -215,12 +227,23 @@ final class PayrollSicknessCaseAction
 
         return $this->run($response, function () use ($request, $args): array {
             $body = (array) ($request->getParsedBody() ?? []);
+            $outcome = $this->text($body['outcome'] ?? null, 'outcome');
+            // Zrušení patří celému případu; výsledek podání vždy jednomu
+            // z tiskopisů — přijetí NEMPRI nesmí uzavřít HZUPN.
+            if ($outcome === 'cancelled') {
+                return $this->cases->cancel(
+                    $this->currentSupplierId($request),
+                    $this->environment($request),
+                    $this->caseId($args),
+                );
+            }
 
             return $this->cases->recordReceipt(
                 $this->currentSupplierId($request),
                 $this->environment($request),
                 $this->caseId($args),
-                $this->text($body['outcome'] ?? null, 'outcome'),
+                $this->document($request),
+                $outcome,
                 $this->optionalText($body['accepted_on'] ?? null),
                 $this->optionalText($body['reason'] ?? null),
             );
@@ -245,7 +268,7 @@ final class PayrollSicknessCaseAction
             : null;
         if ($kind === null) {
             throw new \InvalidArgumentException(
-                'Tiskopis musí být nempri nebo hzupn.',
+                'Tiskopis musí být nempri, nempri_transfer nebo hzupn.',
             );
         }
 
@@ -284,6 +307,7 @@ final class PayrollSicknessCaseAction
                 $exception->validationCode === 'sickness_case_conflict'
                     ? 409
                     : 422,
+                $exception->extra,
             ));
         } catch (\OutOfBoundsException $exception) {
             return $this->noStore(Json::error(
@@ -316,7 +340,7 @@ final class PayrollSicknessCaseAction
         Response $response,
         AccessLevel $level,
     ): ?Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -349,7 +373,7 @@ final class PayrollSicknessCaseAction
     {
         $body = (array) ($request->getParsedBody() ?? []);
         $value = $body['environment']
-            ?? ($request->getQueryParams()['environment'] ?? 'test');
+            ?? ($request->getQueryParams()['environment'] ?? 'production');
         if (!in_array($value, ['test', 'production'], true)) {
             throw new \InvalidArgumentException(
                 'Prostředí musí být test nebo production.',

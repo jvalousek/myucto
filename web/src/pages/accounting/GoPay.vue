@@ -7,6 +7,7 @@ import {
   type GoPayAccountOption,
   type GoPayClearing,
   type GoPayClearingDetail,
+  type GoPayPendingOverview,
   type GoPaySettings,
 } from '@/api/gopay'
 import { useAuthStore } from '@/stores/auth'
@@ -37,6 +38,7 @@ const importing = ref(false)
 const processingId = ref<number | null>(null)
 const deletingId = ref<number | null>(null)
 const configured = ref(false)
+const isTaxEvidence = ref(false)
 const accountOptions = ref<GoPayAccountOption[]>([])
 const clearings = ref<GoPayClearing[]>([])
 const selected = ref<GoPayClearingDetail | null>(null)
@@ -49,6 +51,8 @@ const detailPdfFile = ref<File | null>(null)
 const detailPdfInput = ref<HTMLInputElement | null>(null)
 const pdfUploadingId = ref<number | null>(null)
 const pdfDeletingId = ref<number | null>(null)
+const pending = ref<GoPayPendingOverview | null>(null)
+const postingPending = ref(false)
 
 const form = reactive<GoPaySettings>({
   currency: 'CZK',
@@ -71,7 +75,7 @@ const account311 = computed(() => accountOptions.value.filter(a => a.account_cod
 const account261 = computed(() => accountOptions.value.filter(a => a.account_code.startsWith('261')))
 const expenseAccounts = computed(() => accountOptions.value.filter(a => a.account_type === 'expense'))
 const importDisabledReason = computed(() => {
-  if (!configured.value) return t('gopay.import.configure_first')
+  if (!configured.value) return isTaxEvidence.value ? t('gopay.import.configure_first_tax_evidence') : t('gopay.import.configure_first')
   if (!canImport.value) return t('gopay.import.permission_missing')
   if (!xmlFile.value) return t('gopay.import.choose_file')
   return ''
@@ -92,11 +96,17 @@ function errorMessage(error: any): string {
 async function load() {
   loading.value = true
   try {
-    const [settings, items] = await Promise.all([gopayApi.settings(), gopayApi.list()])
+    const [settings, items, pendingOverview] = await Promise.all([
+      gopayApi.settings(),
+      gopayApi.list(),
+      gopayApi.pending(),
+    ])
     configured.value = settings.configured
+    isTaxEvidence.value = settings.mode === 'tax_evidence'
     accountOptions.value = settings.account_options
     applySettings(settings.settings)
     clearings.value = items
+    pending.value = pendingOverview
     const requestedClearing = Number(route.query.clearing ?? 0)
     if (requestedClearing > 0 && items.some(item => item.id === requestedClearing)) {
       selected.value = await gopayApi.detail(requestedClearing)
@@ -108,11 +118,41 @@ async function load() {
   }
 }
 
+async function refreshPending() {
+  try {
+    pending.value = await gopayApi.pending()
+  } catch (error) {
+    toast.error(errorMessage(error))
+  }
+}
+
+async function postPending() {
+  postingPending.value = true
+  try {
+    const result = await gopayApi.postPending()
+    pending.value = result.overview
+    if (result.issues.length === 0) {
+      toast.success(t('gopay.pending.posted', { created: result.created, posted: result.posted }))
+    } else {
+      toast.error(t('gopay.pending.posted_with_issues', {
+        created: result.created,
+        posted: result.posted,
+        issues: result.issues.length,
+      }))
+    }
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    postingPending.value = false
+  }
+}
+
 async function saveSettings() {
   saving.value = true
   try {
     const result = await gopayApi.saveSettings({ ...form })
     configured.value = result.configured
+    isTaxEvidence.value = result.mode === 'tax_evidence'
     accountOptions.value = result.account_options
     applySettings(result.settings)
     toast.success(t('gopay.settings.saved'))
@@ -146,6 +186,7 @@ async function importXml() {
     if (xmlFileInput.value) xmlFileInput.value.value = ''
     if (importPdfInput.value) importPdfInput.value.value = ''
     clearings.value = await gopayApi.list()
+    await refreshPending()
     toast.success(result.duplicate ? t('gopay.import.duplicate') : t('gopay.import.success'))
   } catch (error) {
     toast.error(errorMessage(error))
@@ -208,6 +249,7 @@ async function process(clearing: GoPayClearing | GoPayClearingDetail) {
     const detail = await gopayApi.process(clearing.id)
     selected.value = detail
     clearings.value = await gopayApi.list()
+    await refreshPending()
     toast.success(detail.issue_count === 0 ? t('gopay.process.success') : t('gopay.process.review'))
   } catch (error) {
     toast.error(errorMessage(error))
@@ -223,6 +265,7 @@ async function remove(clearing: GoPayClearing | GoPayClearingDetail) {
     await gopayApi.delete(clearing.id)
     if (selected.value?.id === clearing.id) selected.value = null
     clearings.value = await gopayApi.list()
+    await refreshPending()
     toast.success(t('gopay.delete.success'))
   } catch (error) {
     toast.error(errorMessage(error))
@@ -248,7 +291,7 @@ onMounted(load)
   <div class="space-y-6">
     <header>
       <h1 class="text-2xl font-bold text-neutral-900">{{ t('gopay.title') }}</h1>
-      <p class="mt-1 text-sm text-neutral-600">{{ t('gopay.subtitle') }}</p>
+      <p class="mt-1 text-sm text-neutral-600">{{ isTaxEvidence ? t('gopay.subtitle_tax_evidence') : t('gopay.subtitle') }}</p>
     </header>
 
     <div v-if="loading" class="rounded-xl border border-neutral-200 bg-surface p-8 text-center text-neutral-500">
@@ -256,13 +299,18 @@ onMounted(load)
     </div>
 
     <template v-else>
+      <div v-if="isTaxEvidence" class="rounded-lg border border-primary-200 bg-primary-50 p-3 text-sm text-primary-800">
+        {{ t('gopay.tax_evidence_notice') }}
+      </div>
+
       <section class="rounded-xl border border-neutral-200 bg-surface p-5 shadow-sm">
         <div class="mb-4">
           <h2 class="text-lg font-semibold text-neutral-900">{{ t('gopay.settings.title') }}</h2>
-          <p class="mt-1 text-sm text-neutral-600">{{ t('gopay.settings.description') }}</p>
+          <p class="mt-1 text-sm text-neutral-600">{{ isTaxEvidence ? t('gopay.settings.description_tax_evidence') : t('gopay.settings.description') }}</p>
         </div>
 
         <form class="grid gap-4 md:grid-cols-2 xl:grid-cols-3" @submit.prevent="saveSettings">
+          <template v-if="!isTaxEvidence">
           <label class="block text-sm font-medium text-neutral-700">
             {{ t('gopay.settings.gopay_account') }}
             <select v-model="form.gopay_account_id" class="form-select mt-1 w-full" :disabled="!canConfigure" required>
@@ -303,6 +351,7 @@ onMounted(load)
               <option v-for="account in account261" :key="account.id" :value="account.id">{{ accountLabel(account) }}</option>
             </select>
           </label>
+          </template>
 
           <div class="grid grid-cols-[minmax(0,1fr)_5rem] gap-3">
             <label class="block text-sm font-medium text-neutral-700">
@@ -335,7 +384,7 @@ onMounted(load)
         <div class="mt-4 flex flex-wrap items-end gap-3">
           <label class="min-w-[16rem] flex-1 text-sm font-medium text-neutral-700">
             {{ t('gopay.import.file') }}
-            <input ref="xmlFileInput" class="form-input mt-1 block w-full" type="file" accept=".xml,application/xml,text/xml" :disabled="importing || !canImport" @change="chooseXmlFile">
+            <input ref="xmlFileInput" class="form-input mt-1 block w-full" type="file" accept=".xml,.xlsx,.xls,application/xml,text/xml,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" :disabled="importing || !canImport" @change="chooseXmlFile">
           </label>
           <label class="min-w-[16rem] flex-1 text-sm font-medium text-neutral-700">
             {{ t('gopay.import.pdf_file') }}
@@ -349,12 +398,73 @@ onMounted(load)
         <p v-if="importDisabledReason" class="mt-2 text-xs text-warning-700">{{ importDisabledReason }}</p>
       </section>
 
+      <section v-if="configured && pending && !isTaxEvidence" class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm">
+        <div class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 px-5 py-4">
+          <div class="min-w-[16rem] flex-1">
+            <h2 class="text-lg font-semibold text-neutral-900">{{ t('gopay.pending.title') }}</h2>
+            <p class="mt-1 text-sm text-neutral-600">{{ t('gopay.pending.description') }}</p>
+            <p v-if="pending.unrecorded_count > 0" class="mt-2 text-xs text-warning-700">{{ t('gopay.pending.unrecorded', { count: pending.unrecorded_count }) }}</p>
+            <p v-if="pending.unposted_count > 0" class="mt-1 text-xs text-warning-700">{{ t('gopay.pending.unposted', { count: pending.unposted_count }) }}</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-3">
+            <div v-for="total in pending.totals" :key="total.currency" class="text-right">
+              <p class="text-xs text-neutral-500">{{ t('gopay.pending.total') }}</p>
+              <p class="text-lg font-semibold tabular-nums text-neutral-900">{{ formatMoney(total.amount, total.currency) }}</p>
+            </div>
+            <button
+              v-if="canConfigure && (pending.unrecorded_count > 0 || pending.unposted_count > 0)"
+              type="button"
+              class="whitespace-nowrap"
+              :class="btnFilled('primary')"
+              :disabled="postingPending"
+              @click="postPending"
+            >
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="ICONS.check" /></svg>
+              {{ postingPending ? t('gopay.pending.posting') : t('gopay.pending.post_button') }}
+            </button>
+          </div>
+        </div>
+
+        <EmptyState v-if="pending.items.length === 0" dense accent="neutral" icon="inbox" :title="t('gopay.pending.empty')" />
+
+        <div v-else class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="bg-neutral-50 text-left text-xs font-semibold uppercase tracking-wide text-neutral-600">
+              <tr>
+                <th class="px-4 py-3">{{ t('gopay.movement.date') }}</th>
+                <th class="px-4 py-3">{{ t('gopay.movement.document') }}</th>
+                <th class="px-4 py-3">{{ t('gopay.movement.payment_id') }}</th>
+                <th class="px-4 py-3 text-right">{{ t('gopay.movement.amount') }}</th>
+                <th class="px-4 py-3">{{ t('gopay.movement.posting') }}</th>
+                <th class="px-4 py-3">{{ t('gopay.movement.status') }}</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-neutral-100">
+              <tr v-for="movement in pending.items" :key="movement.id">
+                <td class="whitespace-nowrap px-4 py-3">{{ formatDate(movement.performed_on) }}</td>
+                <td class="px-4 py-3">
+                  <RouterLink v-if="movement.invoice_id" class="text-primary-700 hover:underline" :to="`/invoices/${movement.invoice_id}`">{{ movement.invoice_number }}</RouterLink>
+                  <span v-else>-</span>
+                </td>
+                <td class="px-4 py-3 font-mono text-xs">{{ movement.payment_session_id || '-' }}</td>
+                <td class="whitespace-nowrap px-4 py-3 text-right tabular-nums">{{ formatMoney(movement.amount, movement.currency) }}</td>
+                <td class="px-4 py-3">{{ movement.journal_document_no || '-' }}</td>
+                <td class="px-4 py-3">
+                  <span class="rounded-full px-2 py-1 text-xs font-medium" :class="statusClass(movement.status)">{{ t(`gopay.movement_status.${movement.status}`) }}</span>
+                  <p v-if="movement.issue_message" class="mt-1 max-w-sm text-xs text-warning-700">{{ movement.issue_message }}</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm">
         <div class="border-b border-neutral-200 px-5 py-4">
           <h2 class="text-lg font-semibold text-neutral-900">{{ t('gopay.clearings.title') }}</h2>
         </div>
 
-        <EmptyState v-if="clearings.length === 0" boxed accent="neutral" icon="inbox" :title="t('gopay.clearings.empty')" :description="t('gopay.clearings.empty_description')" />
+        <EmptyState v-if="clearings.length === 0" boxed accent="neutral" icon="inbox" :title="t('gopay.clearings.empty')" :message="t('gopay.clearings.empty_description')" />
 
         <div v-else class="overflow-x-auto">
           <table class="w-full text-sm">
@@ -387,9 +497,9 @@ onMounted(load)
                       <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="ICONS.eye" /></svg>
                       {{ selected?.id === clearing.id ? t('gopay.close') : t('common.detail') }}
                     </button>
-                    <button type="button" :class="btnOutlineSm('neutral')" @click="downloadFile(gopayApi.downloadUrl(clearing.id), 'gopay.xml')">
+                    <button type="button" :class="btnOutlineSm('neutral')" @click="downloadFile(gopayApi.downloadUrl(clearing.id), clearing.file_name || `gopay.${clearing.file_format}`)">
                       <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="ICONS.download" /></svg>
-                      XML
+                      {{ clearing.file_format.toUpperCase() }}
                     </button>
                     <button v-if="clearing.has_pdf" type="button" :class="btnOutlineSm('neutral')" @click="downloadFile(gopayApi.pdfDownloadUrl(clearing.id), 'gopay.pdf')">
                       <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="ICONS.download" /></svg>

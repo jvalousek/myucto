@@ -5,25 +5,52 @@ declare(strict_types=1);
 namespace MyInvoice\Action\Settings;
 
 use MyInvoice\Http\Json;
+use MyInvoice\Service\Invoice\DefaultInvoiceNote;
+use MyInvoice\Service\Invoice\InvoiceNumberFormat;
 use MyInvoice\Service\Invoice\ProformaPaymentDocuments;
+use MyInvoice\Service\Tax\TaxOfficeCatalog;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\LicenseMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\SupplierPaymentQrSettingsRepository;
 use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\OperationalSettingsAccess;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
-use MyInvoice\Service\Accounting\Bank\BankRuleTemplateSeeder;
+use MyInvoice\Service\Accounting\AccountingFrameworkException;
+use MyInvoice\Service\Accounting\AccountingFrameworkService;
+use MyInvoice\Service\Bank\CurrencyBankAccountFields;
 use MyInvoice\Service\Bank\OwnBankAccountRegistrar;
+use MyInvoice\Service\Codebook\UnitPrecision;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\License\LicenseCapacityGate;
 use MyInvoice\Service\License\LicenseCompanyLimitExceeded;
 use MyInvoice\Service\License\LicensePayrollLimitExceeded;
 use MyInvoice\Service\Mail\RecipientResolver;
 use MyInvoice\Service\Mail\SafeLogoPath;
+use MyInvoice\Service\Payroll\PayrollEmployerLegacyIdentifierCarryOver;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
+use MyInvoice\Service\PurchaseInvoice\PurchaseNumberSeries;
+use MyInvoice\Service\PurchaseInvoice\PurchaseNumberingDate;
+use MyInvoice\Service\Epo\EpoStepUpService;
+use MyInvoice\Service\Epo\EpoSubmissionException;
+use MyInvoice\Service\Supplier\SupplierCarryOver;
+use MyInvoice\Service\Supplier\SupplierBrandingSettings;
+use MyInvoice\Service\Supplier\SupplierInvoiceDefaults;
+use MyInvoice\Service\Supplier\SupplierCreator;
+use MyInvoice\Service\Supplier\SupplierDirectory;
+use MyInvoice\Service\Supplier\SupplierDirectoryQuery;
+use MyInvoice\Service\Supplier\SupplierInitializer;
+use MyInvoice\Service\Supplier\SupplierPersonTitle;
+use MyInvoice\Service\Supplier\SupplierResponseFields;
 use MyInvoice\Service\Tax\Return\TaxpayerTypeCodebook;
+use MyInvoice\Service\Tax\Return\AccountingDecreeService;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
+use MyInvoice\Service\Stock\StockInstanceAvailability;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -42,13 +69,62 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  */
 final class SettingsAction
 {
+    private const UNIT_DECIMALS_ERROR = 'Desetinná místa množství musí být 0 až 3, nebo prázdné (bez omezení).';
+
+    /**
+     * Číselné a datumové sloupce `supplier`, které formulář nastavení pošle jako
+     * prázdný řetězec, když uživatel pole vymaže. Striktní MariaDB '' do INT/DECIMAL/DATE
+     * odmítne (1366 Incorrect value) a celé uložení firmy spadne na 500.
+     * Hodnota v mapě je to, co se místo prázdného pole uloží (nullable sloupec → NULL).
+     */
+    private const SUPPLIER_BLANK_VALUES = [
+        'oss_valid_from' => null,
+        'oss_valid_to' => null,
+        'tax_entity_status_date' => null,
+    ];
+
+    /** NOT NULL sloupce bez smysluplné prázdné hodnoty: prázdné pole nechá uloženou hodnotu. */
+    private const SUPPLIER_BLANK_KEEPS_CURRENT = [
+        'country_id', 'default_currency_id', 'default_vat_rate_id',
+        'reminder_days_after_due', 'fiscal_year_start_month',
+    ];
+
+    /**
+     * Sloupce s FK RESTRICT na `currencies`, které brání smazání měny. Seznam musí
+     * pokrýt všechny RESTRICT reference, jinak DELETE skončí chybou DB (hlídá test).
+     * Klíč skupiny určuje hlášku uživateli.
+     *
+     * @var array<string, array<string, list<string>>>
+     */
+    public const CURRENCY_DELETE_BLOCKERS = [
+        'documents' => [
+            'invoices' => ['currency_id'],
+            'purchase_invoices' => ['currency_id', 'payment_currency_id'],
+            'projects' => ['currency_id'],
+            'recurring_invoice_templates' => ['currency_id'],
+            'purchase_orders' => ['currency_id'],
+            'sales_orders' => ['currency_id'],
+            'sales_quotes' => ['currency_id'],
+        ],
+        'clients' => ['clients' => ['currency_default_id']],
+        'supplier' => ['supplier' => ['default_currency_id']],
+        'bank_connections' => ['bank_connections' => ['currency_id']],
+    ];
+
+    /** Odvozené cache s FK RESTRICT na `currencies`: přepočítají se z dokladů, při smazání nevyužité měny se zahodí. */
+    public const CURRENCY_DELETE_CACHES = [
+        'client_revenue_cache' => 'currency_id',
+        'project_revenue_cache' => 'currency_id',
+    ];
+
     public function __construct(
         private readonly Connection $db,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly InvoicePdfRenderer $pdf,
         private readonly Config $config,
-        private readonly \MyInvoice\Service\Ares\SupplierRegistryEnricher $enricher,
+        // Výchozí nastavení nové firmy — sdílené s prvotním setupem (SetupAction).
+        private readonly SupplierInitializer $supplierInitializer,
         private readonly \MyInvoice\Repository\UserSupplierRepository $userSuppliers,
         // Epic F1: při zapnutí podvojného účetnictví naseedujeme směrnou osnovu.
         private readonly \MyInvoice\Service\Accounting\ChartOfAccountsSeeder $coaSeeder,
@@ -62,13 +138,26 @@ final class SettingsAction
         // VH-01: sdílená zápisová cesta do supplier_vat_status_history.
         private readonly \MyInvoice\Service\Vat\VatStatusService $vatStatus,
         private readonly \MyInvoice\Service\Vat\VatStatusGuard $vatStatusGuard,
-        // MZ-03: legacy identifikátory odvodů se u PO nulují jen proti zapnutému mzdovému
-        // modulu — s vypnutými Mzdami jsou jediným zdrojem (viz updateSupplier()).
         private readonly \MyInvoice\Service\Payroll\PayrollModuleAccess $payrollAccess,
+        // MZ-03: legacy identifikátory odvodů PO se se zapnutými Mzdami přenesou do Mezd
+        // a smažou až potom (viz updateSupplierById()).
+        private readonly PayrollEmployerLegacyIdentifierCarryOver $employerIdentifiers,
         // Zastoupení daňovým poradcem (§29/2 DŘ) — jen ke čtení historie do respondSupplier();
         // zápis jde přes TaxRepresentationAction (samostatná historizovaná evidence, vzor VH-01).
         private readonly \MyInvoice\Service\Tax\Return\TaxRepresentationService $taxRepresentation,
         private readonly SupplierPaymentQrSettingsRepository $paymentQrSettings,
+        private readonly SupplierCreator $supplierCreator,
+        private readonly SupplierDirectory $supplierDirectory,
+        private readonly \MyInvoice\Service\Accounting\FiscalYearStartChanger $fiscalYearStart,
+        // Převzetí AI klíče a certifikátu ze stávajících firem do nové firmy.
+        private readonly SupplierCarryOver $carryOver,
+        private readonly EpoStepUpService $stepUp,
+        private readonly AccountingFrameworkService $accountingFramework,
+        private readonly AccountingDecreeService $accountingDecree,
+        private readonly SupplierBrandingSettings $brandingSettings,
+        private readonly \MyInvoice\Service\Tenant\SupplierAccessResolver $supplierAccess,
+        private readonly \MyInvoice\Service\System\CompanyPurgeService $companyPurge,
+        private readonly \Psr\Log\LoggerInterface $diagnostics,
     ) {}
 
     /**
@@ -149,7 +238,7 @@ final class SettingsAction
     public function getSupplier(Request $request, Response $response): Response
     {
         $id = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
-        return $this->respondSupplier($response, $id);
+        return $this->respondSupplier($request, $response, $id);
     }
 
     /** Update aktuálního supplier (admin). */
@@ -162,18 +251,8 @@ final class SettingsAction
     /** GET /api/suppliers — list pro switcher. Epic F0: uživatel s membership vidí jen přiřazené firmy. */
     public function listSuppliers(Request $request, Response $response): Response
     {
-        $user    = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
-        $boundSupplierId = $this->boundSupplierId($request);
-        // Bound PAT je autoritativní i pro globálního admina. Bez omezení zde by
-        // token vydaný pro jedinou firmu přes switcher vypsal všechny tenanty.
-        $allowed = $boundSupplierId !== null
-            ? [$boundSupplierId]
-            : (RequestAuthorization::isSuperadmin($request)
-                ? []
-                : $this->userSuppliers->allowedSupplierIds((int) ($user['id'] ?? 0)));
-        // Epic F6 (H3): client bez membershipu = prázdný seznam (fail-closed),
-        // ne fail-open "bez omezení" jako u legacy rolí.
-        if (RequestAuthorization::isClientType($request) && $allowed === []) {
+        $allowed = $this->listableSupplierIds($request);
+        if ($allowed === null) {
             return Json::ok($response, []);
         }
         $where   = '';
@@ -204,6 +283,57 @@ final class SettingsAction
     }
 
     /**
+     * GET /api/suppliers/directory — seznam firem pro správu firem s řazením, filtry
+     * a urgencí ({@see SupplierDirectory}). Rozsah firem je tentýž jako u přepínače
+     * ({@see listableSupplierIds()}). Interní endpoint pro UI, ne veřejné API.
+     */
+    public function supplierDirectory(Request $request, Response $response): Response
+    {
+        if (RequestAuthorization::isBearerAuth($request) || RequestAuthorization::isClientType($request)) {
+            return Json::error($response, 'forbidden', 'Přehled firem není dostupný.', 403);
+        }
+        $allowed = $this->listableSupplierIds($request);
+        if ($allowed === null) {
+            return Json::ok($response, []);
+        }
+
+        return Json::ok($response, $this->supplierDirectory->list(
+            $allowed === [] ? null : $allowed,
+            SupplierDirectoryQuery::fromArray($request->getQueryParams()),
+            new \DateTimeImmutable(),
+        ));
+    }
+
+    /**
+     * Firmy, které smí volající vypsat: [] = bez omezení, null = nic (fail-closed).
+     *
+     * @return list<int>|null
+     */
+    private function listableSupplierIds(Request $request): ?array
+    {
+        $user    = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        $boundSupplierId = $this->boundSupplierId($request);
+        // Bound PAT je autoritativní i pro globálního admina. Bez omezení zde by
+        // token vydaný pro jedinou firmu přes switcher vypsal všechny tenanty.
+        $allowed = $boundSupplierId !== null
+            ? [$boundSupplierId]
+            : (RequestAuthorization::isSuperadmin($request)
+                ? []
+                : $this->userSuppliers->allowedSupplierIds((int) ($user['id'] ?? 0)));
+        // Epic F6 (H3): client bez membershipu = prázdný seznam (fail-closed),
+        // ne fail-open "bez omezení" jako u legacy rolí.
+        if (RequestAuthorization::isClientType($request) && $allowed === []) {
+            return null;
+        }
+
+        if ($allowed === [] && RequestAuthorization::isSuperadmin($request)) {
+            $allowed = array_map('intval', $this->db->pdo()->query('SELECT id FROM supplier ORDER BY id')->fetchAll(\PDO::FETCH_COLUMN));
+        }
+        $allowed = $this->supplierAccess->filterAllowedSupplierIds($request, $allowed);
+        return $allowed !== [] ? $allowed : null;
+    }
+
+    /**
      * GET /api/settings/mode-switch-preview — kolik historických dokladů (pokladna,
      * vydané/přijaté faktury) čeká na doúčtování do deníku (audit 2026-07, nález G5).
      * Slouží FE confirm dialogu PŘED přepnutím accounting_mode na 'double_entry' —
@@ -227,31 +357,43 @@ final class SettingsAction
         return $this->pendingBackfill->count($supplierId);
     }
 
-    /** GET /api/suppliers/{id}. Epic F0: firma mimo membership → 404 (konvence pro cizí entity). */
+    /**
+     * GET /api/suppliers/{id}. Epic F0: firma mimo membership → 404 (konvence pro cizí entity).
+     *
+     * Route mapa sem pouští už s `profile` READ (endpoint patří k přepínači firem),
+     * plný detail ale dostane jen ten, kdo smí číst nastavení TÉTO firmy: aktuální firma
+     * požadavku a `settings.company` READ, nebo globální správce. Ostatním jde stejný
+     * bezpečný výřez jako v seznamu firem, ne 403, aby se nerozbili stávající volající.
+     */
     public function getSupplierById(Request $request, Response $response, array $args): Response
     {
         $id = (int) ($args['id'] ?? 0);
         if ($this->membershipDenies($request, $id)) {
             return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
         }
-        return $this->respondSupplier($response, $id);
+
+        $currentId = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
+        $full = RequestAuthorization::isSuperadmin($request)
+            || ($id === $currentId && RequestAuthorization::allows($request, 'settings.company', AccessLevel::READ));
+
+        return $this->respondSupplier($request, $response, $id, !$full);
     }
 
     /** Epic F0: true = supplier je mimo bound PAT nebo membership. Nebound globální admin vidí vše. */
     private function membershipDenies(Request $request, int $supplierId): bool
     {
+        if ($supplierId <= 0) return true;
         $boundSupplierId = $this->boundSupplierId($request);
         if ($boundSupplierId !== null) {
-            return $supplierId !== $boundSupplierId;
+            if ($supplierId !== $boundSupplierId) return true;
+        } elseif (!RequestAuthorization::isSuperadmin($request)) {
+            // Stejně jako SupplierAccessResolver: kdo není globální správce, smí jen
+            // do přiřazené firmy; bez členství nesmí nikam (fail-closed).
+            $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+            if (!in_array($supplierId, $this->userSuppliers->allowedSupplierIds((int) ($user['id'] ?? 0)), true)) return true;
         }
-        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
-        if (RequestAuthorization::isSuperadmin($request)) return false;
-        $allowed = $this->userSuppliers->allowedSupplierIds((int) ($user['id'] ?? 0));
-        // Epic F6 (H3): role 'client' je fail-closed — bez membershipu nevidí nic.
-        if (RequestAuthorization::isClientType($request) && $allowed === []) {
-            return true;
-        }
-        return $allowed !== [] && !in_array($supplierId, $allowed, true);
+        // Členství výše; doména a povinné SSO cílové firmy platí pro každého včetně správce.
+        return $this->supplierAccess->filterAllowedSupplierIds($request, [$supplierId]) === [];
     }
 
     private function boundSupplierId(Request $request): ?int
@@ -268,7 +410,7 @@ final class SettingsAction
     public function createSupplier(Request $request, Response $response): Response
     {
         if (!RequestAuthorization::canCreateSupplier($request)) {
-            return Json::error($response, 'forbidden_permission', 'Pro tuto akci nemáš oprávnění.', 403);
+            return Json::error($response, 'forbidden_permission', 'Pro tuto akci nemáte oprávnění.', 403);
         }
 
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
@@ -276,6 +418,21 @@ final class SettingsAction
         $assignCreator = !RequestAuthorization::isSuperadmin($request);
 
         $b = (array) ($request->getParsedBody() ?? []);
+        try {
+            $carryOver = CrossSupplierCopyPolicy::allows($this->config)
+                ? SupplierCarryOver::parse($b['carry_over'] ?? null)
+                : null;
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+        }
+        unset($b['carry_over']);
+        if (array_key_exists('person_title', $b)) {
+            try {
+                $b['person_title'] = SupplierPersonTitle::normalize($b['person_title']);
+            } catch (\InvalidArgumentException $e) {
+                return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+            }
+        }
 
         $required = ['company_name', 'street', 'city', 'zip', 'email'];
         foreach ($required as $f) {
@@ -290,196 +447,107 @@ final class SettingsAction
             return $claimed;
         }
 
-        $pdo = $this->db->pdo();
-
-        // Country (default CZ)
-        $countryIso = strtoupper((string) ($b['country_iso2'] ?? 'CZ'));
-        $stmtCountry = $pdo->prepare('SELECT id FROM countries WHERE iso2 = ?');
-        $stmtCountry->execute([$countryIso]);
-        $countryId = (int) $stmtCountry->fetchColumn();
-        if ($countryId === 0) $countryId = (int) $pdo->query("SELECT id FROM countries WHERE iso2 = 'CZ'")->fetchColumn();
-
-        $defaultVatId = (int) $pdo->query("SELECT id FROM vat_rates WHERE is_default = 1 ORDER BY id LIMIT 1")->fetchColumn()
-            ?: (int) $pdo->query("SELECT id FROM vat_rates ORDER BY id LIMIT 1")->fetchColumn();
-
-        $fkSuspended = false;
-        try {
-            $newSupplierId = $this->licenseCapacity->createCompany(function () use (
-                $pdo,
-                $b,
-                $countryId,
-                $defaultVatId,
-                $creatorUserId,
-                $assignCreator,
-                &$fkSuspended,
-            ): int {
-                $ownsTransaction = !$pdo->inTransaction();
-                if ($ownsTransaction) {
-                    $pdo->beginTransaction();
-                } else {
-                    $pdo->exec('SAVEPOINT create_supplier');
-                }
+        // Převzetí z ostatních firem jen z přihlášené relace, stejně jako hromadné
+        // akce, které kopíruje. Certifikát navíc chce tentýž step-up jako jeho
+        // sdílení v trezoru; ověří se PŘED založením, aby odmítnutí nenechalo
+        // firmu napůl hotovou.
+        if ($carryOver !== null) {
+            if (!RequestAuthorization::isSessionAuth($request) || $creatorUserId <= 0) {
+                return Json::sessionRequired($response, 'Převzetí ze stávajících firem lze potvrdit jen z webového rozhraní.');
+            }
+            if ($carryOver['certificate_ids'] !== []) {
                 try {
-                    // 1. Insert supplier (default_currency_id placeholder, opravíme po insertu currencies).
-                    //    Cyklický FK supplier.default_currency_id ↔ currencies.supplier_id: pokud už existuje
-                    //    nějaká currency (alespoň jeden supplier v DB), použijeme ji jako bootstrap placeholder.
-                    //    Při prvním supplier po deferred-supplier setupu currencies tabulka je prázdná
-                    //    → fallback na SET FOREIGN_KEY_CHECKS = 0 (stejný trik jako SetupAction::insertSupplier).
-                    $bootstrapCurId = (int) $pdo->query("SELECT id FROM currencies ORDER BY id LIMIT 1")->fetchColumn();
-                    if ($bootstrapCurId === 0) {
-                        $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-                        $fkSuspended = true;
-                    }
-
-                    $stmt = $pdo->prepare(
-                        'INSERT INTO supplier (company_name, display_name, street, city, zip, country_id,
-                                               ic, dic, is_vat_payer, is_identified, email, phone, web, tagline, commercial_register, taxpayer_type,
-                                               default_currency_id, default_vat_rate_id,
-                                               default_payment_due_days, default_hourly_rate)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-                    );
-                    // Heuristika „má DIČ → je plátce" neplatí pro identifikovanou osobu
-                    // (§ 6g–6l, issue #94) — IO má DIČ, ale plátce není.
-                    $isIdentified = !empty($b['is_identified']);
-                    $stmt->execute([
-                        (string) $b['company_name'],
-                        $this->nullable($b, 'display_name') ?: (string) $b['company_name'],
-                        (string) $b['street'],
-                        (string) $b['city'],
-                        (string) $b['zip'],
-                        $countryId,
-                        $this->nullable($b, 'ic'),
-                        $this->nullable($b, 'dic'),
-                        $isIdentified ? 0 : (!empty($b['is_vat_payer']) ? 1 : (!empty($b['dic']) ? 1 : 0)),
-                        $isIdentified ? 1 : 0,
-                        (string) $b['email'],
-                        $this->nullable($b, 'phone'),
-                        $this->nullable($b, 'web'),
-                        $this->nullable($b, 'tagline'),
-                        $this->nullable($b, 'commercial_register'),
-                        in_array($b['taxpayer_type'] ?? null, ['fo', 'po'], true) ? (string) $b['taxpayer_type'] : null,
-                        $bootstrapCurId ?: 0,
-                        $defaultVatId ?: 1,
-                        (int) ($b['default_payment_due_days'] ?? 14),
-                        (float) ($b['default_hourly_rate'] ?? 1500.00),
-                    ]);
-                    $newSupplierId = (int) $pdo->lastInsertId();
-                    \MyInvoice\Service\Vat\VatStatusService::seedInitialStatus(
-                        $pdo,
-                        $newSupplierId,
-                        $isIdentified ? false : (!empty($b['is_vat_payer']) || !empty($b['dic'])),
-                        $isIdentified,
-                    );
-
-                    // 2. Seed default currencies pro nového supplier (CZK + EUR, bez bank polí)
-                    $insertCur = $pdo->prepare(
-                        'INSERT INTO currencies (supplier_id, code, label, symbol, name_cs, name_en, decimals, is_active, is_default)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)'
-                    );
-                    $insertCur->execute([$newSupplierId, 'CZK', 'CZK — výchozí', 'Kč', 'Česká koruna', 'Czech Koruna', 2]);
-                    $newDefaultCurId = (int) $pdo->lastInsertId();
-                    $insertCur->execute([$newSupplierId, 'EUR', 'EUR — výchozí', '€', 'Euro', 'Euro', 2]);
-                    $newEurCurId = (int) $pdo->lastInsertId();
-
-                    // 2b. Volitelný bankovní účet (např. načtený z registru plátců DPH) → na seeded měnu.
-                    $bank = isset($b['bank_account']) && is_array($b['bank_account']) ? $b['bank_account'] : null;
-                    if ($bank !== null) {
-                        $bankCcy = strtoupper((string) ($bank['currency'] ?? 'CZK'));
-                        $targetCurId = $bankCcy === 'EUR' ? $newEurCurId : $newDefaultCurId;
-                        $pdo->prepare(
-                            'UPDATE currencies SET account_number = ?, bank_code = ?, bank_name = ?, iban = ?, bic = ? WHERE id = ?'
-                        )->execute([
-                            $this->nullable($bank, 'account_number'),
-                            $this->nullable($bank, 'bank_code'),
-                            $this->nullable($bank, 'bank_name'),
-                            $this->nullable($bank, 'iban'),
-                            $this->nullable($bank, 'bic'),
-                            $targetCurId,
-                        ]);
-                    }
-
-                    // 3. Update supplier.default_currency_id na CZK supplier
-                    $pdo->prepare('UPDATE supplier SET default_currency_id = ? WHERE id = ?')
-                        ->execute([$newDefaultCurId, $newSupplierId]);
-
-                    if ($fkSuspended) {
-                        $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-                        $fkSuspended = false;
-                    }
-
-                    // Registr vlastních účtů — backfill migrace 1053 se na firmu
-                    // založenou později nevztahuje, takže by účet zapsaný výš na měnu
-                    // zůstal mimo registr až do prvního importu výpisu.
-                    //
-                    // ⚠️ Historie účetního režimu se tady ZÁMĚRNĚ neseeduje. Na rozdíl
-                    // od setupu tahle cesta `accounting_mode` vůbec nenastavuje (chybí
-                    // ve sloupcích INSERTu výš), takže s.r.o. skončí na DB defaultu
-                    // `tax_evidence`. Zapsat tuhle hodnotu do historie by chybu
-                    // zabetonovalo: dnes se dá opravit přepnutím režimu, protože
-                    // `forYear()` padá na `supplier.accounting_mode`, kdežto historický
-                    // řádek by rok založení navždy hlásil jako daňovou evidenci.
-                    OwnBankAccountRegistrar::syncSupplier($pdo, $newSupplierId, $this->bankOwnership);
-                    BankRuleTemplateSeeder::seed($pdo, $newSupplierId);
-                    if ($assignCreator) {
-                        $pdo->prepare(
-                            'INSERT INTO user_suppliers (user_id, supplier_id, role_id) VALUES (?, ?, NULL)'
-                        )->execute([$creatorUserId, $newSupplierId]);
-                    }
-                    if ($ownsTransaction) {
-                        $pdo->commit();
-                    } else {
-                        $pdo->exec('RELEASE SAVEPOINT create_supplier');
-                    }
-                    return $newSupplierId;
-                } catch (\Throwable $e) {
-                    if ($ownsTransaction) {
-                        if ($pdo->inTransaction()) $pdo->rollBack();
-                    } else {
-                        $pdo->exec('ROLLBACK TO SAVEPOINT create_supplier');
-                        $pdo->exec('RELEASE SAVEPOINT create_supplier');
-                    }
-                    if ($fkSuspended) {
-                        $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-                        $fkSuspended = false;
-                    }
-
-                    // Registr vlastních účtů — backfill migrace 1053 se na firmu
-                    // založenou později nevztahuje, takže by účet zapsaný výš na měnu
-                    // zůstal mimo registr až do prvního importu výpisu.
-                    //
-                    // ⚠️ Historie účetního režimu se tady ZÁMĚRNĚ neseeduje. Na rozdíl
-                    // od setupu tahle cesta `accounting_mode` vůbec nenastavuje (chybí
-                    // ve sloupcích INSERTu výš), takže s.r.o. skončí na DB defaultu
-                    // `tax_evidence`. Zapsat tuhle hodnotu do historie by chybu
-                    // zabetonovalo: dnes se dá opravit přepnutím režimu, protože
-                    // `forYear()` padá na `supplier.accounting_mode`, kdežto historický
-                    // řádek by rok založení navždy hlásil jako daňovou evidenci.
-                    OwnBankAccountRegistrar::syncSupplier($pdo, $newSupplierId, $this->bankOwnership);
-                    throw $e;
+                    $this->stepUp->verify($request, $creatorUserId, $carryOver['step_up'], 'credential_supplier_access');
+                } catch (EpoSubmissionException $e) {
+                    return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
                 }
-            });
+            }
+        }
+
+        $isVatPayer = SupplierCreator::isVatPayer($b);
+
+        try {
+            $newSupplierId = $this->supplierCreator->create($b, $creatorUserId, $assignCreator);
         } catch (LicenseCompanyLimitExceeded) {
             return Json::error($response, 'license_company_limit',
                 'Byl dosažen počet firem podle vaší licence. Rozšiřte předplatné na myucto.cz.', 403);
         } catch (\Throwable $e) {
-            return Json::error($response, 'create_failed', 'Vytvoření supplier selhalo: ' . $e->getMessage(), 500);
+            return Json::internalError($response, 'create_failed', 'Vytvoření supplier selhalo: ' . $e->getMessage(), 500);
         }
 
-        // Po commitu (mimo DB transakci — síťové volání): doplň z veřejných registrů,
-        // co jde (čísla domu, NACE, spisová značka, typ poplatníka, kód FÚ).
-        $this->enricher->enrich($newSupplierId, $b['ic'] ?? null, $b['dic'] ?? null);
+        // Po commitu (mimo DB transakci — síťová volání na ARES a registr plátců):
+        // obohacení, srovnání režimu s právní formou, účetní období, výchozí
+        // automatika účtování, zdaňovací období. Plátcovství už je rozhodnuté výš,
+        // proto se předává výslovně — registr ho nepřepisuje (u IO by jinak mohl).
+        $this->supplierInitializer->completeAfterCommit(
+            $newSupplierId,
+            ['is_vat_payer' => $isVatPayer] + $b,
+            $creatorUserId > 0 ? $creatorUserId : null,
+        );
 
         $this->log($request, 'supplier.created', $newSupplierId, ['company_name' => $b['company_name'], 'ic' => $b['ic'] ?? null]);
-        return Json::ok($response, ['id' => $newSupplierId], 201);
+        if ($carryOver === null) {
+            return Json::ok($response, ['id' => $newSupplierId], 201);
+        }
+
+        // Firma už stojí; nepovedené převzetí se jen ohlásí v odpovědi.
+        return Json::ok($response, [
+            'id'                => $newSupplierId,
+            'carry_over_result' => $this->carryOver->apply(
+                $request,
+                $newSupplierId,
+                $carryOver,
+                $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
+                $request->getHeaderLine('User-Agent'),
+            ),
+        ], 201);
     }
 
     /** PUT /api/suppliers/{id} (admin; výjimka stock_enabled/stock_auto_issue níže). */
+    /** @param array<string,mixed> $body */
+    private function taxOfficeError(int $supplierId, array $body): ?string
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT financial_office_code, workplace_code FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        $stored = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+        $office = trim((string) (array_key_exists('financial_office_code', $body) ? $body['financial_office_code'] : ($stored['financial_office_code'] ?? '')));
+        $workplace = trim((string) (array_key_exists('workplace_code', $body) ? $body['workplace_code'] : ($stored['workplace_code'] ?? '')));
+        if ($office !== '' && TaxOfficeCatalog::officeName($office) === null) {
+            return 'Kód finančního úřadu ' . $office . ' není v číselníku EPO. Vyberte úřad ze seznamu '
+                . '(např. 451 pro Prahu; čtyřmístné kódy patří jen mzdovým podáním).';
+        }
+        if ($workplace !== '' && TaxOfficeCatalog::officeOfWorkplace($workplace) === null) {
+            return 'Kód územního pracoviště ' . $workplace . ' není v číselníku EPO. Vyberte pracoviště ze seznamu.';
+        }
+        if ($workplace !== '' && TaxOfficeCatalog::officeOfWorkplace($workplace) !== ltrim($office, '0')) {
+            return 'Územní pracoviště ' . $workplace . ' nepatří k vybranému finančnímu úřadu' . ($office !== '' ? ' ' . $office : '')
+                . '. Vyberte pracoviště tohoto úřadu.';
+        }
+        return null;
+    }
+
     public function updateSupplierById(Request $request, Response $response, array $args): Response
     {
         $id = (int) ($args['id'] ?? 0);
         if ($id <= 0) return Json::error($response, 'validation_failed', 'Neplatné id.', 400);
 
         $body = (array) ($request->getParsedBody() ?? []);
+        if ((array_key_exists('client_ai_extraction_enabled', $body) || array_key_exists('client_ai_extraction_monthly_limit', $body))
+            && (RequestAuthorization::isClientType($request)
+                || !RequestAuthorization::allows($request, 'settings.ai_provider', AccessLevel::WRITE))) {
+            return Json::error($response, 'forbidden', 'Povolení AI vytěžení klientům smí měnit pouze správce AI nastavení.', 403);
+        }
+        if (array_key_exists('client_ai_extraction_enabled', $body) && !is_bool($body['client_ai_extraction_enabled'])) {
+            return Json::error($response, 'validation_failed', 'client_ai_extraction_enabled musí být boolean.', 400);
+        }
+        if (array_key_exists('client_ai_extraction_monthly_limit', $body)
+            && (!is_int($body['client_ai_extraction_monthly_limit']) || $body['client_ai_extraction_monthly_limit'] < 0 || $body['client_ai_extraction_monthly_limit'] > 100000)) {
+            return Json::error($response, 'validation_failed', 'Měsíční limit klientského AI vytěžení musí být celé číslo od 0 do 100000.', 400);
+        }
+        $blankError = self::normalizeSupplierBlankFields($body);
+        if ($blankError !== null) {
+            return Json::error($response, 'validation_failed', $blankError, 400);
+        }
 
         if (!$this->db->hasColumn('supplier', 'oss_enabled')) {
             $ossFields = ['oss_enabled', 'oss_valid_from', 'oss_valid_to', 'oss_identification_country', 'oss_return_currency'];
@@ -502,7 +570,7 @@ final class SettingsAction
         // přepínat i účetní, ne jen admin — cílený bypass guard() JEN pro tato pole
         // (least-invasive: guard() zůstává admin-only pro všechno ostatní; sem se
         // accountant dostane pouze pokud body neobsahuje NIC jiného než tato pole).
-        $stockOnlyFields = ['stock_enabled', 'stock_auto_issue', 'stock_in_transit_from', 'invoice_pdf_show_base_qty'];
+        $stockOnlyFields = ['stock_enabled', 'stock_auto_issue', 'stock_in_transit_from'];
         $isStockOnlyUpdate = $body !== [] && array_diff(array_keys($body), $stockOnlyFields) === [];
         if ($isStockOnlyUpdate) {
             if (!RequestAuthorization::allows($request, 'stock', AccessLevel::WRITE)) {
@@ -516,6 +584,79 @@ final class SettingsAction
             return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
         }
 
+        $hasAccountingFramework = array_key_exists('accounting_framework', $body);
+        $hasAccountingFrameworkDate = array_key_exists('accounting_framework_effective_from', $body);
+        if ($hasAccountingFramework !== $hasAccountingFrameworkDate) {
+            return Json::error(
+                $response,
+                'accounting_framework_pair_required',
+                'Účetní rámec a datum účinnosti musí být zadány společně.',
+                400,
+            );
+        }
+        $accountingFramework = null;
+        $accountingFrameworkEffectiveFrom = null;
+        if ($hasAccountingFramework) {
+            if (!is_string($body['accounting_framework'])
+                || !is_string($body['accounting_framework_effective_from'])
+            ) {
+                return Json::error(
+                    $response,
+                    'accounting_framework_pair_required',
+                    'Účetní rámec a datum účinnosti musí být textové hodnoty.',
+                    400,
+                );
+            }
+            $accountingFramework = trim($body['accounting_framework']);
+            $accountingFrameworkEffectiveFrom = trim($body['accounting_framework_effective_from']);
+        }
+
+        try {
+            $body = SupplierBrandingSettings::validate($body, blankColorUsesDefault: true);
+            $body = SupplierInvoiceDefaults::validate($body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+        }
+
+        // Široká správa firmy nesmí obnovit odvolané provozní oprávnění.
+        // Starší formuláře posílají i nezměněné hodnoty; ty odstraňujeme z UPDATE.
+        foreach ([
+            [OperationalSettingsAccess::paymentQr($request), SupplierPaymentQrSettingsRepository::FIELDS],
+            [OperationalSettingsAccess::branding($request), SupplierBrandingSettings::FIELDS],
+            [OperationalSettingsAccess::invoiceDefaults($request), SupplierInvoiceDefaults::FIELDS],
+        ] as [$allowedArea, $fields]) {
+            if ($allowedArea) continue;
+            $postedFields = array_values(array_intersect($fields, array_keys($body)));
+            if ($postedFields === []) continue;
+            $current = $this->db->pdo()->prepare('SELECT ' . implode(', ', $postedFields) . ' FROM supplier WHERE id = ?');
+            $current->execute([$id]);
+            $stored = $current->fetch(\PDO::FETCH_ASSOC);
+            foreach ($postedFields as $field) {
+                $same = $stored !== false && (in_array($field, SupplierInvoiceDefaults::FIELDS, true)
+                    ? SupplierInvoiceDefaults::sameValue($field, $body[$field], $stored[$field])
+                    : SupplierBrandingSettings::sameValue($field, $body[$field], $stored[$field]));
+                if (!$same) return Json::error($response, 'forbidden_permission', 'Nemáš oprávnění měnit toto provozní nastavení firmy.', 403);
+                unset($body[$field]);
+            }
+        }
+
+        if (array_key_exists('person_title', $body)) {
+            try {
+                $body['person_title'] = SupplierPersonTitle::normalize($body['person_title']);
+            } catch (\InvalidArgumentException $e) {
+                return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+            }
+        }
+
+        if (!empty($body['dimensions_enabled']) && LicenseMiddleware::state($request)?->hasCommercialFeatures() === false) {
+            $current = $this->db->pdo()->prepare('SELECT dimensions_enabled FROM supplier WHERE id = ?');
+            $current->execute([$id]);
+            if ((int) $current->fetchColumn() !== 1) {
+                return Json::error($response, 'license_commercial_feature_unavailable',
+                    'Zapnutí dimenzí vyžaduje aktivní licenci účetnictví.', 403);
+            }
+        }
+
         $badReferences = (new \MyInvoice\Http\TenantReferenceGuard($this->db))->violations(
             $id, ['currency_id' => $body['default_currency_id'] ?? null], ['currency_id'],
         );
@@ -523,6 +664,19 @@ final class SettingsAction
             return Json::error($response, 'invalid_reference', 'Neplatná výchozí měna.', 400);
         }
 
+        $payrollAvailable = PayrollInstanceAvailability::allows($this->config);
+        if (!$payrollAvailable) {
+            if (!empty($body['payroll_enabled'])) {
+                return Json::error($response, 'payroll_module_unavailable', 'Modul Mzdy není na této instalaci dostupný.', 403);
+            }
+            unset($body['payroll_enabled']);
+        }
+        if (!StockInstanceAvailability::allows($this->config)) {
+            if (!empty($body['stock_enabled'])) {
+                return Json::error($response, 'stock_module_unavailable', 'Sklad není na této instalaci dostupný.', 403);
+            }
+            $body = array_diff_key($body, array_flip($stockOnlyFields));
+        }
         $activatesPayroll = false;
         if (array_key_exists('payroll_enabled', $body) && (bool) $body['payroll_enabled']) {
             $currentPayroll = $this->db->pdo()->prepare('SELECT payroll_enabled FROM supplier WHERE id = ?');
@@ -542,14 +696,19 @@ final class SettingsAction
         $allowed = [
             'company_name', 'display_name', 'street', 'city', 'zip', 'country_id',
             'ic', 'dic', 'is_vat_payer', 'is_identified', 'email', 'phone', 'web', 'tagline', 'commercial_register',
+            // Právní forma (kód ARES, např. 112 s.r.o., 141 o.p.s.): DPPO podle ní určuje osobní
+            // společnost (ř. 201) a vyloučení odečtu ztráty (§ 34 odst. 3 ZDP).
+            'legal_form',
             'default_currency_id', 'default_vat_rate_id', 'default_payment_due_days', 'default_payment_due_unit',
             // logo_path / signature_path se NIKDY nemění přes mass-assignment — jen přes
             // dedikované endpointy EmailBrandingAction::uploadLogo (multipart, processed by
             // SupplierLogoConverter do storage/branding/sup-N/). Mass-assign by umožnil
             // admin-planted LFI (security report @andrejtomci #2).
-            'default_hourly_rate', 'auto_send_reminders', 'reminder_days_after_due', 'auto_generate_recurring', 'embed_isdoc',
+            'default_hourly_rate', 'auto_send_reminders', 'reminder_days_after_due', 'auto_generate_recurring', 'embed_isdoc', 'public_isdoc_enabled', 'email_attach_isdoc',
             'invoice_qr_include_due_date', 'purchase_invoice_qr_include_due_date',
             'default_prices_include_vat',
+            // Výchozí zaokrouhlení nových faktur (migrace 2031), viz InvoiceRounding::supplierDefault().
+            'default_rounding_mode',
             // Pohoda kódy; `pohoda_accounting_code` = předkontace (migrace 1376) — bez ní
             // si Pohoda po importu dosadí vlastní default a doklad se zaúčtuje jinam.
             'pohoda_account_code', 'pohoda_centre_code', 'pohoda_activity_code', 'pohoda_contract_code',
@@ -557,9 +716,19 @@ final class SettingsAction
             // Per-supplier konfigurace číslování faktur (migrace 0014; přijaté 0095)
             'invoice_number_format', 'proforma_number_format', 'credit_note_number_format',
             'purchase_invoice_number_format',
+            // Zjednodušený daňový doklad (migrace 2037): vlastní řada (NULL = řada faktur)
+            // a výchozí „netisknout odběratele" na novém dokladu.
+            'simplified_number_format', 'simplified_hide_customer_default',
+            // Číslování přijatých dokladů podle typu (migrace 2001)
+            'purchase_invoice_numbering', 'purchase_receipt_number_format', 'purchase_credit_note_number_format',
+            'purchase_advance_number_format', 'purchase_tax_document_number_format',
+            // Datum pro měsíc a rok čísla přijatých dokladů i přečíslování (migrace 2336)
+            'purchase_numbering_date_basis',
             'invoice_number_period',
             // Per-supplier branding emailů (migrace 0016) + PDF logo+název (migrace 0058)
             'email_branding_enabled', 'email_accent_color', 'pdf_logo_show_name', 'branding_profiles_enabled',
+            // Úsporná černobílá faktura (migrace 2033)
+            'invoice_pdf_monochrome',
             // Tax settings pro EPO výkazy (migrace 0038, fáze 6)
             'taxpayer_type', 'vat_period', 'financial_office_code', 'workplace_code',
             'cz_nace_code', 'data_box_type', 'data_box_id', 'flat_tax_band',
@@ -569,15 +738,18 @@ final class SettingsAction
             'epo_taxpayer_code', 'tax_entity_status', 'tax_entity_status_date',
             'tax_accounting_decree', 'tax_investment_incentive', 'tax_atad_cfc',
             'tax_public_benefit', 'tax_cooperating_person', 'tax_foreign_income_credit',
+            // Začátek účetního roku (hospodářský rok, migrace 2003)
+            'fiscal_year_start_month',
             'oss_enabled', 'oss_valid_from', 'oss_valid_to', 'oss_identification_country', 'oss_return_currency',
             // Identifikátory ČSSZ/ZP pro přehled OSVČ (Epic DP v2, migrace 1032)
             'cssz_vsdp', 'cssz_ossz_code', 'health_insurance_number',
             'sest_jmeno', 'sest_prijmeni', 'sest_telefon', 'sest_email', 'sest_funkce',
             // Doplňky pro DPH/KH XML VetaP (migrace 0043)
             'street_number_pop', 'street_number_orient',
-            'opr_jmeno', 'opr_prijmeni', 'opr_postaveni',
+            'opr_jmeno', 'opr_prijmeni', 'opr_postaveni', 'person_title',
             // Děkovný e-mail za úhradu (issue #57)
             'payment_thanks_enabled', 'payment_thanks_auto_send', 'payment_thanks_default_checked', 'payment_thanks_attach_paid_pdf',
+            'payment_thanks_max_age_days',
             // Kopie odchozích e-mailů dodavateli (migrace 0102) — JSON, validace níže
             'self_copy',
             // Režim účetnictví (Epic F0, migrace 1001) — daňová evidence vs podvojné
@@ -589,26 +761,93 @@ final class SettingsAction
             // Doklad po úhradě proformy (issue #39, migrace 1565) — rychlý prodej vs.
             // zakázková výroba; výchozí hodnota drží dnešní chování.
             'proforma_payment_document',
+            // Vyúčtování s výsledkem k vyplacení (migrace 1937), viz RefundDocument.
+            'allow_refund_invoices',
+            // Automatický zápočet dobropisu i v podvojném účetnictví (migrace 2410).
+            'credit_note_auto_offset',
             // Sklad (Epic SKLAD, migrace 1023) — opt-in modul evidence zásob + auto-výdejka
             // při vystavení FV; smí přepínat i účetní (viz bypass guard() výše).
             // `stock_in_transit_from` (migrace 1331) rozhoduje, od kterého stavu objednávky
             // se zboží počítá „na cestě" — čte ho InTransitRepository::inTransitStates().
             'stock_enabled', 'stock_auto_issue', 'stock_in_transit_from',
+            // Firma → Dimenze (migrace 1860) — opt-in sekce analytického členění.
+            'dimensions_enabled',
             // Rozpis balení na základní jednotky na PDF faktury (issue #17, migrace 1832).
             'invoice_pdf_show_base_qty',
+            // Řádek „Vystavil" na PDF faktury (migrace 2032).
+            'invoice_pdf_show_issued_by',
+            // Ceníková cena a sleva u položky na PDF faktury (migrace 2035), výchozí vypnuto.
+            'invoice_pdf_show_line_discount',
+            // Kompaktní řádky položek na PDF faktury (migrace 2199), výchozí vypnuto.
+            'invoice_pdf_compact_items', 'work_report_display_options',
+            // Kompaktní hlavička PDF faktury (migrace 2366), výchozí vypnuto.
+            'invoice_pdf_compact_header',
+            // Výkazy práce na úvodní stránce (migrace 2312), výchozí zapnuto.
+            'dashboard_work_reports',
+            // Interní štítky na fakturách a šablonách pravidelné fakturace (migrace 2349), výchozí vypnuto.
+            'tags_enabled',
+            // Bankovní spojení v patičce PDF faktury, u součtu jen QR (migrace 2200), výchozí vypnuto.
+            'invoice_pdf_bank_in_footer',
+            // Bankovní spojení na všech dokladech bez ohledu na formu úhrady (migrace 2367), výchozí vypnuto.
+            'invoice_pdf_bank_always',
+            // Kód položky a skrytý sloupec „S DPH" u položek PDF faktury (migrace 2385), výchozí vypnuto.
+            'invoice_pdf_show_item_code', 'invoice_pdf_hide_item_with_vat',
             // Auto-post hook (A2, migrace 1035) — auto-zaúčtování FV po vystavení / PF po
             // přijetí; admin-only (jako ostatní účetní nastavení firmy), účinek jen v double_entry.
             'auto_post_invoices', 'auto_post_purchases',
+            // Automatické párování banky s ostatními pohledávkami a závazky (migrace 2239),
+            // výchozí vypnuto; účinek i v daňové evidenci (přiřazení bez zaúčtování).
+            'auto_match_other_items',
+            // Účet závazku pro účtenky / paragony (migrace 2204), viz PurchasePayableAccount.
+            'receipt_payable_account_code',
+            // Účet závazku pro zahraniční dodavatele (migrace 2353), viz PartnerSettlementAccount.
+            'foreign_payable_account_code',
             // F7 — AI provider selection (NON-secret; secrety `*_enc` jdou VÝHRADNĚ přes
             // AiProviderCredentialsAction, NIKDY tady — mustFix #11).
-            'ai_provider', 'ai_data_region', 'ai_eu_residency_required',
+            'ai_provider', 'ai_data_region', 'ai_eu_residency_required', 'client_ai_extraction_enabled', 'client_ai_extraction_monthly_limit',
+            // Datum přijetí u importovaných přijatých dokladů (migrace 1848) — 'issue_date'
+            // (z dokladu, výchozí) vs 'import_date' (den importu, chování do 1848).
+            // Platí pro VŠECHNY importní kanály, ne jen AI extrakci.
+            'purchase_import_received_at',
+            // Výchozí poznámka pod položkami na nových vystavených dokladech (#79,
+            // migrace 1855) — přepínač + text pro každý jazyk dokladu.
+            DefaultInvoiceNote::ENABLED_COLUMN,
+            ...array_values(DefaultInvoiceNote::COLUMNS),
         ];
+
+        if (array_key_exists('default_rounding_mode', $body)
+            && (!is_string($body['default_rounding_mode'])
+                || !in_array($body['default_rounding_mode'], \MyInvoice\Service\Invoice\InvoiceRounding::MODES, true))
+        ) {
+            return Json::error(
+                $response,
+                'validation_failed',
+                'default_rounding_mode musí být jedna z hodnot: ' . implode(', ', \MyInvoice\Service\Invoice\InvoiceRounding::MODES) . '.',
+                400,
+            );
+        }
+
+        // ENUM validace volby data přijetí u importu (migrace 1848).
+        if (array_key_exists('purchase_import_received_at', $body)
+            && !in_array(
+                $body['purchase_import_received_at'],
+                \MyInvoice\Service\Import\ImportedReceivedDatePolicy::MODES,
+                true,
+            )
+        ) {
+            return Json::error(
+                $response,
+                'validation_failed',
+                "purchase_import_received_at musí být 'issue_date' nebo 'import_date'.",
+                400,
+            );
+        }
 
         // F7 — ENUM validace AI provider selection (§3.8).
         if (array_key_exists('ai_provider', $body)
-            && !in_array($body['ai_provider'], ['anthropic', 'azure_openai', 'openai', 'gemini'], true)
+            && !in_array($body['ai_provider'], \MyInvoice\Service\Import\LlmProviderRegistry::PROVIDERS, true)
         ) {
-            return Json::error($response, 'validation_failed', "ai_provider musí být 'anthropic', 'azure_openai', 'openai' nebo 'gemini'.", 400);
+            return Json::error($response, 'validation_failed', 'ai_provider musí být jedna z hodnot: ' . implode(', ', \MyInvoice\Service\Import\LlmProviderRegistry::PROVIDERS) . '.', 400);
         }
         if (array_key_exists('ai_data_region', $body)
             && !in_array($body['ai_data_region'], ['eu', 'us'], true)
@@ -623,6 +862,23 @@ final class SettingsAction
             return Json::error($response, 'validation_failed', "accounting_mode musí být 'tax_evidence' nebo 'double_entry'.", 400);
         }
 
+        if (array_key_exists('receipt_payable_account_code', $body)) {
+            try {
+                $body['receipt_payable_account_code'] = (new \MyInvoice\Service\Accounting\PurchasePayableAccount($this->db))
+                    ->validateReceiptSetting($id, $body['receipt_payable_account_code']);
+            } catch (\MyInvoice\Service\Accounting\PostingException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), 422, $e->context);
+            }
+        }
+        if (array_key_exists('foreign_payable_account_code', $body)) {
+            try {
+                $body['foreign_payable_account_code'] = (new \MyInvoice\Service\Accounting\PartnerSettlementAccount($this->db))
+                    ->validatePayable($id, $body['foreign_payable_account_code'], 'foreign_payable_account_code');
+            } catch (\MyInvoice\Service\Accounting\PostingException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), 422, $e->context);
+            }
+        }
+
         // Vědomé příznaky poplatníka (migrace 1782). CHECK constraint v DB by z cizí
         // hodnoty udělal PDOException → 500; tady je z ní čitelná 400. Prázdný řetězec
         // u typu poplatníka znamená „neurčeno" a ukládá se jako NULL — je to jiný stav
@@ -634,6 +890,13 @@ final class SettingsAction
             }
             $body['epo_taxpayer_code'] = $code === '' ? null : $code;
         }
+        if (array_key_exists('legal_form', $body)) {
+            $legalForm = trim((string) ($body['legal_form'] ?? ''));
+            if ($legalForm !== '' && preg_match('/^\d{3}$/D', $legalForm) !== 1) {
+                return Json::error($response, 'validation_failed', 'Právní forma je třímístný kód podle číselníku ARES (např. 112 pro s.r.o.).', 400);
+            }
+            $body['legal_form'] = $legalForm === '' ? null : $legalForm;
+        }
         if (array_key_exists('tax_entity_status', $body)
             && !array_key_exists((string) $body['tax_entity_status'], TaxpayerTypeCodebook::ENTITY_STATUSES)
         ) {
@@ -643,6 +906,36 @@ final class SettingsAction
             && !array_key_exists((string) $body['tax_accounting_decree'], TaxpayerTypeCodebook::ACCOUNTING_DECREES)
         ) {
             return Json::error($response, 'validation_failed', 'tax_accounting_decree musí být číslo účetní vyhlášky (500/501/502/503/504/325/410).', 400);
+        }
+        // Začátek účetního roku (migrace 2003). Zadává se PŘEDEM: jakmile firma má použitá
+        // účetní období, tvar roku určují ta a změna účetního roku je samostatný zákonný úkon
+        // s přechodným obdobím (§ 3 odst. 2 ZoÚ) — přes nastavení ji tiše neprovedeme.
+        // Období jen otevřená při založení firmy (nic v nich není) se nahradí novým tvarem.
+        $replaceUnusedPeriods = false;
+        if (array_key_exists('fiscal_year_start_month', $body)) {
+            $month = filter_var($body['fiscal_year_start_month'], FILTER_VALIDATE_INT);
+            if ($month === false || $month < 1 || $month > 12) {
+                return Json::error($response, 'validation_failed', 'fiscal_year_start_month musí být měsíc 1–12.', 400);
+            }
+            $body['fiscal_year_start_month'] = $month;
+            $taxpayer = $body['taxpayer_type'] ?? $this->db->pdo()->query(
+                'SELECT taxpayer_type FROM supplier WHERE id = ' . (int) $id
+            )->fetchColumn();
+            if ($month !== 1 && $taxpayer === 'fo') {
+                return Json::error($response, 'fiscal_year_not_for_fo',
+                    'Hospodářský rok může mít jen právnická osoba. Zdaňovacím obdobím fyzické osoby je vždy kalendářní rok (§ 16b ZDP).', 400);
+            }
+            $periodsRepo = new \MyInvoice\Repository\AccountingPeriodRepository($this->db);
+            $changed = $periodsRepo->fiscalYearStartMonth((int) $id) !== $month;
+            $periods = $changed ? $periodsRepo->listForTenant((int) $id) : [];
+            if ($periods !== [] && $periodsRepo->fiscalCalendar((int) $id)->startMonth() !== $month) {
+                if ($this->fiscalYearStart->blockingPeriods((int) $id) !== []) {
+                    return Json::error($response, 'fiscal_year_conflicts_periods',
+                        'Firma už má použitá účetní období jiného tvaru. Začátek účetního roku se nastavuje předem; '
+                            . 'změna účetního roku se řeší přechodným obdobím na stránce Účetní období.', 409);
+                }
+                $replaceUnusedPeriods = true;
+            }
         }
         if (array_key_exists('tax_entity_status_date', $body)) {
             $statusDate = trim((string) ($body['tax_entity_status_date'] ?? ''));
@@ -708,11 +1001,16 @@ final class SettingsAction
                 }
                 if ($currentMode === 'double_entry' && $body['accounting_mode'] === 'tax_evidence') {
                     $doubleEntrySince = $this->accountingModes->continuousDoubleEntrySince($id, $modeEffectiveFrom);
+                    // Podvojné účetnictví zapsané až od data, ke kterému se teď mění,
+                    // nemá za sebou žádné účetní období. Změna jen přepíše tentýž řádek
+                    // historie, takže jde o opravu omylem zvoleného režimu (typicky při
+                    // založení firmy od 1. 1. letošního roku), ne o ukončení účetnictví
+                    // podle § 4 odst. 7 ZoÚ. Chybějící historie dál končí chybou.
                     if ($doubleEntrySince === null) {
-                        return Json::error($response, 'accounting_mode_history_missing', 'Nelze ověřit zákonnou dobu vedení účetnictví; zkontrolujte historii účetního režimu.', 422);
-                    }
-                    $completedPeriods = (int) substr($modeEffectiveFrom, 0, 4) - (int) substr($doubleEntrySince, 0, 4);
-                    if ($completedPeriods < 5) {
+                        if ($this->accountingModes->recordedModeOn($id, $modeEffectiveFrom) !== 'double_entry') {
+                            return Json::error($response, 'accounting_mode_history_missing', 'Nelze ověřit zákonnou dobu vedení účetnictví; zkontrolujte historii účetního režimu.', 422);
+                        }
+                    } elseif ((int) substr($modeEffectiveFrom, 0, 4) - (int) substr($doubleEntrySince, 0, 4) < 5) {
                         $earliestYear = (int) substr($doubleEntrySince, 0, 4) + 5;
                         return Json::error(
                             $response,
@@ -845,73 +1143,78 @@ final class SettingsAction
                 $body[$f] = null;
             }
         }
+        // Kód FÚ a územního pracoviště jdou do podání EPO (DPH, KH, přiznání k dani z příjmů)
+        // a úřad je ověřuje proti svému číselníku. Kontroluje se jen tehdy, mění-li se
+        // aspoň jeden z nich; druhý se doplní z uloženého stavu.
+        if (array_key_exists('financial_office_code', $body) || array_key_exists('workplace_code', $body)) {
+            $officeError = $this->taxOfficeError($id, $body);
+            if ($officeError !== null) {
+                return Json::error($response, 'validation_failed', $officeError, 422);
+            }
+        }
         // Identifikátory odvodů: u OSVČ jsou to VŽDY osobní údaje na supplier. U právnické
         // osoby je kanonickým zdrojem mzdový modul (migrace 1189/1221) — ale jen když je
-        // zapnutý. S vypnutými Mzdami (payroll_enabled = 0) není kam VS ČSSZ / VS zdravotní
-        // pojišťovny uložit, a tahle legacy pole zůstávají jediným zdrojem pro detekci
-        // odvodů v bance i pro šablony pravidel. Nulovat je tedy smíme pouze proti běžícímu
-        // mzdovému modulu, jinak by je každé uložení Nastavení firmy tiše smazalo.
-        $personalInsuranceFields = [
-            'cssz_vsdp',
-            'cssz_ossz_code',
-            'health_insurance_number',
-        ];
-        if (array_key_exists('taxpayer_type', $body)
-            || array_intersect_key($body, array_flip($personalInsuranceFields)) !== []
-        ) {
-            $effectiveTaxpayerType = $body['taxpayer_type'] ?? null;
-            if ($effectiveTaxpayerType === null) {
-                $stmt = $this->db->pdo()->prepare(
-                    'SELECT taxpayer_type FROM supplier WHERE id = ?'
-                );
-                $stmt->execute([$id]);
-                $effectiveTaxpayerType = $stmt->fetchColumn();
-            }
-            $payrollEnabled = array_key_exists('payroll_enabled', $body)
-                ? (bool) $body['payroll_enabled']
-                : $this->payrollAccess->isEnabled($id);
-            if ($effectiveTaxpayerType === 'po' && $payrollEnabled) {
-                foreach ($personalInsuranceFields as $field) {
-                    $body[$field] = null;
-                }
-            }
-        }
-        // Validace email_accent_color — musí být hex (#RRGGBB)
-        if (array_key_exists('email_accent_color', $body)) {
-            $v = trim((string) ($body['email_accent_color'] ?? ''));
-            if ($v === '') {
-                $body['email_accent_color'] = '#3B2D83';
-            } elseif (!preg_match('/^#[0-9A-Fa-f]{6}$/', $v)) {
-                return Json::error($response, 'validation_failed', "email_accent_color musí být hex barva (#RRGGBB).", 400);
-            }
-        }
+        // zapnutý. S vypnutými Mzdami (payroll_enabled = 0) zůstávají tahle pole jediným
+        // zdrojem pro detekci odvodů v bance i pro šablony pravidel. Se zapnutými Mzdami
+        // se po uložení nejdřív přenesou do prázdných cílů v Mzdách a smažou se jen ty,
+        // které Mzdy opravdu drží (viz PayrollEmployerLegacyIdentifierCarryOver::settle()).
+        // Dřív se nulovaly vždy, takže zapnutí Mezd firmě bez nastavení zaměstnavatele
+        // údaj nenávratně smazalo.
+        $settlesEmployerIdentifiers = $payrollAvailable && array_intersect_key(
+            $body,
+            array_flip(['taxpayer_type', 'payroll_enabled', ...PayrollEmployerLegacyIdentifierCarryOver::LEGACY_FIELDS]),
+        ) !== [];
         // Validace per-supplier varsymbol templatů: prázdný string → NULL (= fallback na cfg);
         // jinak max 60 znaků a musí obsahovat alespoň jeden counter placeholder {C+}.
-        foreach (['invoice_number_format', 'proforma_number_format', 'credit_note_number_format', 'purchase_invoice_number_format'] as $f) {
+        foreach (['invoice_number_format', 'proforma_number_format', 'credit_note_number_format', 'simplified_number_format', 'purchase_invoice_number_format',
+            'purchase_receipt_number_format', 'purchase_credit_note_number_format', 'purchase_advance_number_format',
+            'purchase_tax_document_number_format'] as $f) {
             if (array_key_exists($f, $body)) {
                 $v = trim((string) ($body[$f] ?? ''));
                 if ($v === '') {
                     $body[$f] = null;
                 } else {
-                    if (strlen($v) > 60) {
-                        return Json::error($response, 'validation_failed', "Pole '$f' má max 60 znaků.", 400);
-                    }
-                    if (!preg_match('/\{C+\}/', $v)) {
-                        return Json::error($response, 'validation_failed', "Pole '$f' musí obsahovat counter placeholder, např. {CCC}.", 400);
+                    // Řady vydaných i přijatých dokladů: tvar (symboly, mezery, právě jeden čítač,
+                    // délka) hlídá sdílený InvoiceNumberFormat, závorky ()[] převede na {}.
+                    try {
+                        $v = (string) InvoiceNumberFormat::templateOrNull($v, $f, !in_array($f, InvoiceNumberFormat::SUPPLIER_COLUMNS, true));
+                    } catch (\InvalidArgumentException $e) {
+                        return Json::error($response, 'validation_failed', $e->getMessage(), 400);
                     }
                     $body[$f] = $v;
                 }
+            }
+        }
+        if (array_key_exists('purchase_invoice_numbering', $body)
+            && !in_array($body['purchase_invoice_numbering'], [PurchaseNumberSeries::MODE_SHARED, PurchaseNumberSeries::MODE_BY_KIND], true)
+        ) {
+            return Json::error($response, 'validation_failed', 'Neplatné purchase_invoice_numbering (shared|by_kind).', 400);
+        }
+        if (array_key_exists(PurchaseNumberingDate::COLUMN, $body) && !PurchaseNumberingDate::isValid($body[PurchaseNumberingDate::COLUMN])) {
+            return Json::error($response, 'validation_failed', 'Neplatné purchase_numbering_date_basis (issue|received|tax).', 400);
+        }
+        // Řady přijatých dokladů podle typu musí jít od sebe rozeznat, jinak by se
+        // počítadla i přečíslování pletla (číslo účtenky by prošlo vzorem faktur).
+        if (array_intersect_key($body, array_flip(PurchaseNumberSeries::supplierColumns())) !== []) {
+            $current = $this->db->pdo()->prepare(
+                'SELECT ' . implode(', ', PurchaseNumberSeries::supplierColumns()) . ' FROM supplier WHERE id = ?'
+            );
+            $current->execute([$id]);
+            $merged = array_intersect_key($body, array_flip(PurchaseNumberSeries::supplierColumns()))
+                + ((array) ($current->fetch(\PDO::FETCH_ASSOC) ?: []));
+            if ($overlaps = PurchaseNumberSeries::overlaps($merged)) {
+                $pairs = implode(', ', array_map(static fn (array $p): string => implode(' × ', array_map(
+                    static fn (string $k): string => $k === '' ? 'invoice' : $k,
+                    $p,
+                )), $overlaps));
+                return Json::error($response, 'validation_failed',
+                    "Číselné řady přijatých dokladů se překrývají ({$pairs}). Každá řada potřebuje vlastní předponu.", 400);
             }
         }
         if (array_key_exists('invoice_number_period', $body)
             && !in_array($body['invoice_number_period'], ['year', 'month', 'none'], true)
         ) {
             return Json::error($response, 'validation_failed', "Neplatné invoice_number_period (year|month|none).", 400);
-        }
-        if (array_key_exists('default_payment_due_unit', $body)
-            && !in_array($body['default_payment_due_unit'], ['days', 'month'], true)
-        ) {
-            return Json::error($response, 'validation_failed', "default_payment_due_unit musí být 'days' nebo 'month'.", 400);
         }
         // Legacy: pokud frontend pošle 'default_currency' jako code, převedeme na id (scoped to supplier)
         if (isset($body['default_currency']) && !isset($body['default_currency_id'])) {
@@ -925,6 +1228,10 @@ final class SettingsAction
         // ať přímý API caller neuloží nesmyslnou hodnotu.
         if (array_key_exists('reminder_days_after_due', $body)) {
             $body['reminder_days_after_due'] = max(1, min(365, (int) $body['reminder_days_after_due']));
+        }
+        // 0 = auto poděkování bez omezení stáří platby (migrace 2073).
+        if (array_key_exists('payment_thanks_max_age_days', $body)) {
+            $body['payment_thanks_max_age_days'] = max(0, min(365, (int) $body['payment_thanks_max_age_days']));
         }
         // Kopie odchozích e-mailů dodavateli — JSON {typ: 'off'|'cc'|'bcc'},
         // klíče = typy zpráv resolveru. Ukládají se jen explicitně zvolené typy;
@@ -974,120 +1281,237 @@ final class SettingsAction
             }
             if (array_key_exists($f, $body)) {
                 $sets[] = "$f = ?";
-                $params[] = in_array($f, ['is_vat_payer', 'is_identified', 'oss_enabled', 'auto_send_reminders', 'auto_generate_recurring', 'embed_isdoc', 'default_prices_include_vat', 'email_branding_enabled', 'pdf_logo_show_name', 'branding_profiles_enabled', 'payment_thanks_enabled', 'payment_thanks_auto_send', 'payment_thanks_default_checked', 'payment_thanks_attach_paid_pdf', 'stock_enabled', 'stock_auto_issue', 'invoice_pdf_show_base_qty', 'accounting_enabled', 'payroll_enabled', 'auto_post_invoices', 'auto_post_purchases', 'ai_eu_residency_required', 'tax_investment_incentive', 'tax_atad_cfc', 'tax_public_benefit', 'tax_cooperating_person', 'tax_foreign_income_credit'], true)
+                $params[] = in_array($f, ['is_vat_payer', 'simplified_hide_customer_default', 'is_identified', 'oss_enabled', 'auto_send_reminders', 'auto_generate_recurring', 'embed_isdoc', 'public_isdoc_enabled', 'email_attach_isdoc', 'default_prices_include_vat', 'email_branding_enabled', 'pdf_logo_show_name', 'invoice_pdf_monochrome', 'branding_profiles_enabled', 'payment_thanks_enabled', 'payment_thanks_auto_send', 'payment_thanks_default_checked', 'payment_thanks_attach_paid_pdf', 'stock_enabled', 'stock_auto_issue', 'invoice_pdf_show_base_qty', 'invoice_pdf_show_issued_by', 'invoice_pdf_show_line_discount', 'invoice_pdf_compact_items', 'invoice_pdf_compact_header', 'invoice_pdf_bank_in_footer', 'invoice_pdf_bank_always', 'invoice_pdf_show_item_code', 'invoice_pdf_hide_item_with_vat', 'dimensions_enabled', 'accounting_enabled', 'payroll_enabled', 'auto_post_invoices', 'auto_post_purchases', 'auto_match_other_items', 'ai_eu_residency_required', 'client_ai_extraction_enabled', 'tax_investment_incentive', 'tax_atad_cfc', 'tax_public_benefit', 'tax_cooperating_person', 'tax_foreign_income_credit', 'allow_refund_invoices', 'credit_note_auto_offset', 'dashboard_work_reports', 'tags_enabled', DefaultInvoiceNote::ENABLED_COLUMN], true)
                     ? ((int) (bool) $body[$f])
                     : $body[$f];
             }
         }
 
-        if (!empty($sets)) {
-            $params[] = $id;
-            $sql = 'UPDATE supplier SET ' . implode(', ', $sets) . ' WHERE id = ?';
-            $persist = fn (): bool => $this->db->pdo()->prepare($sql)->execute($params);
+        $frameworkTransactionActive = $accountingFramework !== null;
+        $frameworkTransactionOwner = false;
+        $frameworkChanged = false;
+        if ($frameworkTransactionActive) {
+            $pdo = $this->db->pdo();
+            $frameworkTransactionOwner = !$pdo->inTransaction();
+            if ($frameworkTransactionOwner) {
+                $pdo->beginTransaction();
+            } else {
+                $pdo->exec('SAVEPOINT settings_accounting_framework');
+            }
             try {
-                if (array_key_exists('payroll_enabled', $body)) {
-                    $this->licenseCapacity->mutateSeats($persist);
-                } else {
-                    $persist();
-                }
-            } catch (LicensePayrollLimitExceeded) {
+                $frameworkChanged = $this->accountingFramework->changeFromSettings(
+                    $id,
+                    (string) $accountingFrameworkEffectiveFrom,
+                    $accountingFramework,
+                    (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0) ?: null,
+                );
+            } catch (AccountingFrameworkException $e) {
+                $this->rollbackFrameworkTransaction($frameworkTransactionOwner, $e);
                 return Json::error(
                     $response,
-                    'license_payroll_user_limit',
-                    'Zapnutí Mezd by překročilo zaplacený počet uživatelů mzdového modulu. Navyšte rozsah doplňku.',
-                    403,
-                    ['buy_url' => '/activation/purchase#payroll-addon'],
+                    $e->errorCode,
+                    $e->getMessage(),
+                    $e->httpStatus,
+                    $e->errorCode === AccountingFrameworkService::CONVERSION_REQUIRED
+                        ? ['conversion_url' => AccountingFrameworkService::CONVERSION_ROUTE]
+                        : [],
                 );
+            } catch (\Throwable $e) {
+                $this->rollbackFrameworkTransaction($frameworkTransactionOwner, $e);
+                throw $e;
             }
         }
-        if ($paymentQrBody !== []) {
-            $qrResult = $this->paymentQrSettings->update($id, $paymentQrBody);
-            $invalidated = 0;
-            if (SupplierPaymentQrSettingsRepository::invalidatesInvoicePdfs($qrResult['changed'])) {
-                $invalidated = $this->pdf->invalidatePaymentQrBySupplier($id);
-            }
-            if ($qrResult['changed'] !== []) {
-                $changes = [];
-                foreach ($qrResult['changed'] as $field) {
-                    $changes[$field] = [
-                        'before' => $qrResult['before'][$field],
-                        'after' => $qrResult['settings'][$field],
-                    ];
+
+        try {
+            if ($replaceUnusedPeriods) {
+                try {
+                    $this->fiscalYearStart->replaceUnusedPeriods(
+                        $id,
+                        (int) $body['fiscal_year_start_month'],
+                        (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0) ?: null,
+                    );
+                } catch (\DomainException) {
+                    if ($frameworkTransactionActive) {
+                        $this->rollbackFrameworkTransaction($frameworkTransactionOwner);
+                    }
+                    return Json::error($response, 'fiscal_year_conflicts_periods',
+                        'Firma už má použitá účetní období jiného tvaru. Začátek účetního roku se nastavuje předem; '
+                            . 'změna účetního roku se řeší přechodným obdobím na stránce Účetní období.', 409);
                 }
-                $this->log($request, 'supplier.payment_qr_settings_updated', $id, [
-                    'changes' => $changes,
-                    'invalidated_invoice_pdfs' => $invalidated,
+            }
+            if (!empty($sets)) {
+                $params[] = $id;
+                $sql = 'UPDATE supplier SET ' . implode(', ', $sets) . ' WHERE id = ?';
+                $persist = fn (): bool => $this->brandingSettings->persist(
+                    $id, $body, fn (): bool => $this->db->pdo()->prepare($sql)->execute($params),
+                );
+                try {
+                    if (array_key_exists('payroll_enabled', $body)) {
+                        $this->licenseCapacity->mutateSeats($persist);
+                    } else {
+                        $persist();
+                    }
+                } catch (LicensePayrollLimitExceeded) {
+                    if ($frameworkTransactionActive) {
+                        $this->rollbackFrameworkTransaction($frameworkTransactionOwner);
+                    }
+                    return Json::error(
+                        $response,
+                        'license_payroll_user_limit',
+                        'Zapnutí Mezd by překročilo zaplacený počet uživatelů mzdového modulu. Navyšte rozsah doplňku.',
+                        403,
+                        ['buy_url' => '/activation/purchase#payroll-addon'],
+                    );
+                }
+            }
+            if ($settlesEmployerIdentifiers) {
+                $settled = $this->employerIdentifiers->settle(
+                    $id,
+                    (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0) ?: null,
+                );
+                if ($settled['carried'] !== [] || $settled['cleared'] !== []) {
+                    $this->log($request, 'supplier.employer_identifiers_moved_to_payroll', $id, [
+                        'carried' => array_keys($settled['carried']),
+                        'cleared' => $settled['cleared'],
+                    ]);
+                }
+            }
+            if ($paymentQrBody !== []) {
+                $qrResult = $this->paymentQrSettings->update($id, $paymentQrBody);
+                $invalidated = 0;
+                if (SupplierPaymentQrSettingsRepository::invalidatesInvoicePdfs($qrResult['changed'])) {
+                    $invalidated = $this->pdf->invalidatePaymentQrBySupplier($id);
+                }
+                if ($qrResult['changed'] !== []) {
+                    $changes = [];
+                    foreach ($qrResult['changed'] as $field) {
+                        $changes[$field] = [
+                            'before' => $qrResult['before'][$field],
+                            'after' => $qrResult['settings'][$field],
+                        ];
+                    }
+                    $this->log($request, 'supplier.payment_qr_settings_updated', $id, [
+                        'changes' => $changes,
+                        'invalidated_invoice_pdfs' => $invalidated,
+                    ]);
+                }
+            }
+            if ($vatStatusEffectiveFrom !== null) {
+                // Stejná kódová cesta jako správa historie (VatStatusHistoryAction):
+                // upsert řádku + přepočet živé cache z historie. Budoucí účinnost tak
+                // cache nemění — propíše ji až cron vat-status-apply v den účinnosti.
+                $this->vatStatus->upsert(
+                    $id,
+                    $vatStatusEffectiveFrom,
+                    array_key_exists('is_vat_payer', $body)
+                        ? !empty($body['is_vat_payer'])
+                        : !empty($cur['is_vat_payer']),
+                    array_key_exists('is_identified', $body)
+                        ? !empty($body['is_identified'])
+                        : !empty($cur['is_identified']),
+                    null,
+                    (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0) ?: null,
+                );
+                $this->vatStatus->refreshLiveCache($id);
+            }
+            if ($modeEffectiveFrom !== null) {
+                $this->accountingModes->record($id, $modeEffectiveFrom, (string) $body['accounting_mode']);
+            }
+            // Branding (barva/toggle) se v PDF renderuje živě → po změně invaliduj cached
+            // draft PDF dodavatele, ať se přegenerují s novou barvou (mtime cache je sama
+            // od sebe neobnoví). Vystavené regenerují přes ?regenerate=1.
+            if (array_intersect(SupplierBrandingSettings::FIELDS, array_keys($body)) !== []) {
+                $this->pdf->invalidateDraftsBySupplier($id);
+            }
+            // Epic F1: zapnutí podvojného účetnictví → naseeduj směrnou osnovu (idempotentní,
+            // takže opakované uložení double_entry nic nerozbije). Bez osnovy by PostingService
+            // neměl na co mapovat account_code.
+            // Audit 2026-07 (G5): seed osnovy NEDOÚČTOVÁVÁ historické doklady (FV/PF/pokladna) —
+            // ty zůstanou beze zápisu v deníku, dokud se ručně nespustí backfill CLI
+            // (api/bin/backfill-accounting.php, api/bin/backfill-cash-accounting.php). Pending
+            // počet se zaloguje do audit logu, FE si stav před přepnutím ověří přes
+            // GET /api/settings/mode-switch-preview a nabídne uživateli instrukci k backfillu.
+            if (array_key_exists('accounting_mode', $body) && $body['accounting_mode'] === 'double_entry') {
+                $this->coaSeeder->seedForSupplier($id);
+                if (($current['accounting_mode'] ?? null) !== 'double_entry') {
+                    $actor = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+                    $this->supplierInitializer->applyEntryFormDefault($id, (int) ($actor['id'] ?? 0));
+                }
+                $pending = $this->pendingAccountingBackfillCounts($id);
+                if ($pending['total'] > 0) {
+                    $this->log($request, 'supplier.mode_switch_pending_backfill', $id, $pending);
+                }
+            }
+            // F7 (mustFix #9) — WARN (nebrání) při přepnutí ai_provider na providera BEZ
+            // nakonfigurovaných credentials → extrakce by tiše selhala. Audit warning;
+            // FE si stav creds tahá z /ai/credentials a zobrazí banner.
+            if (array_key_exists('ai_provider', $body) && !$this->aiProviderHasCredentials($id, (string) $body['ai_provider'])) {
+                $this->log($request, 'supplier.ai_provider_no_credentials', $id, ['ai_provider' => (string) $body['ai_provider']]);
+            }
+            if ($frameworkChanged) {
+                $this->log($request, 'supplier.accounting_framework_changed', $id, [
+                    'accounting_framework' => $accountingFramework,
+                    'effective_from' => $accountingFrameworkEffectiveFrom,
                 ]);
             }
-        }
-        if ($vatStatusEffectiveFrom !== null) {
-            // Stejná kódová cesta jako správa historie (VatStatusHistoryAction):
-            // upsert řádku + přepočet živé cache z historie. Budoucí účinnost tak
-            // cache nemění — propíše ji až cron vat-status-apply v den účinnosti.
-            $this->vatStatus->upsert(
-                $id,
-                $vatStatusEffectiveFrom,
-                array_key_exists('is_vat_payer', $body)
-                    ? !empty($body['is_vat_payer'])
-                    : !empty($cur['is_vat_payer']),
-                array_key_exists('is_identified', $body)
-                    ? !empty($body['is_identified'])
-                    : !empty($cur['is_identified']),
-                null,
-                (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0) ?: null,
-            );
-            $this->vatStatus->refreshLiveCache($id);
-        }
-        if ($modeEffectiveFrom !== null) {
-            $this->accountingModes->record($id, $modeEffectiveFrom, (string) $body['accounting_mode']);
-        }
-        // Branding (barva/toggle) se v PDF renderuje živě → po změně invaliduj cached
-        // draft PDF dodavatele, ať se přegenerují s novou barvou (mtime cache je sama
-        // od sebe neobnoví). Vystavené regenerují přes ?regenerate=1.
-        if (array_key_exists('email_accent_color', $body)
-            || array_key_exists('email_branding_enabled', $body)
-            || array_key_exists('pdf_logo_show_name', $body)
-        ) {
-            $this->pdf->invalidateDraftsBySupplier($id);
-        }
-        // Epic F1: zapnutí podvojného účetnictví → naseeduj směrnou osnovu (idempotentní,
-        // takže opakované uložení double_entry nic nerozbije). Bez osnovy by PostingService
-        // neměl na co mapovat account_code.
-        // Audit 2026-07 (G5): seed osnovy NEDOÚČTOVÁVÁ historické doklady (FV/PF/pokladna) —
-        // ty zůstanou beze zápisu v deníku, dokud se ručně nespustí backfill CLI
-        // (api/bin/backfill-accounting.php, api/bin/backfill-cash-accounting.php). Pending
-        // počet se zaloguje do audit logu, FE si stav před přepnutím ověří přes
-        // GET /api/settings/mode-switch-preview a nabídne uživateli instrukci k backfillu.
-        if (array_key_exists('accounting_mode', $body) && $body['accounting_mode'] === 'double_entry') {
-            $this->coaSeeder->seedForSupplier($id);
-            $pending = $this->pendingAccountingBackfillCounts($id);
-            if ($pending['total'] > 0) {
-                $this->log($request, 'supplier.mode_switch_pending_backfill', $id, $pending);
+            $this->log($request, 'supplier.updated', $id, ['fields' => array_keys(array_intersect_key($body, array_flip($allowed)))]);
+            if ($frameworkTransactionActive) {
+                $this->finishFrameworkTransaction($frameworkTransactionOwner);
             }
+        } catch (\Throwable $e) {
+            if ($frameworkTransactionActive) {
+                $this->rollbackFrameworkTransaction($frameworkTransactionOwner, $e);
+            }
+            throw $e;
         }
-        // F7 (mustFix #9) — WARN (nebrání) při přepnutí ai_provider na providera BEZ
-        // nakonfigurovaných credentials → extrakce by tiše selhala. Audit warning;
-        // FE si stav creds tahá z /ai/credentials a zobrazí banner.
-        if (array_key_exists('ai_provider', $body) && !$this->aiProviderHasCredentials($id, (string) $body['ai_provider'])) {
-            $this->log($request, 'supplier.ai_provider_no_credentials', $id, ['ai_provider' => (string) $body['ai_provider']]);
-        }
-        $this->log($request, 'supplier.updated', $id, ['fields' => array_keys(array_intersect_key($body, array_flip($allowed)))]);
-        return $this->respondSupplier($response, $id);
+        return $this->respondSupplier($request, $response, $id);
     }
 
     /**
-     * DELETE /api/suppliers/{id} — fyzicky smaž firmu.
-     *
-     * Povoleno JEN pro firmu bez účetních/business dat. Firma, která vede deník,
-     * přijaté/vydané faktury, pokladnu, majetek, sklad, DMS nebo daňové výkazy,
-     * jde jen archivovat (soft-delete) — fyzické smazání by nevratně osiřelo
-     * účetní záznamy a porušilo archivační povinnost §31/§32 ZoÚ (audit C3).
-     *
-     * Vlastní DELETE FROM supplier běží se ZAPNUTOU FK kontrolou, aby se korektně
-     * spustily ON DELETE CASCADE na všech dětských tabulkách (nic neosiří). FK
-     * kontrola se vypíná JEN lokálně kolem odstranění per-supplier konfigurace
-     * (RESTRICT FK) a cyklu supplier.default_currency_id ↔ currencies.supplier_id
-     * (oba RESTRICT a NOT NULL — cyklus nelze rozbít UPDATE … = NULL).
+     * GET /api/suppliers/{id}/delete-preview — co smazání firmy odstraní (počty řádků),
+     * a čím se smazání potvrzuje (IČO, u firmy bez IČO přesný název).
+     */
+    public function deleteSupplierPreview(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->guard($request, $response, $err)) return $err;
+        $id = (int) ($args['id'] ?? 0);
+        if ($id <= 0 || $this->membershipDenies($request, $id)) {
+            return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
+        }
+        try {
+            $plan = $this->companyPurge->preview($id, true);
+        } catch (\MyInvoice\Service\System\CompanyPurgeException $e) {
+            return Json::error($response, $e->reason === 'not_found' ? 'not_found' : $e->reason, $e->getMessage(), $e->reason === 'not_found' ? 404 : 409);
+        }
+        $tables = [];
+        foreach ($plan['children'] as $child) {
+            $tables[$child['table']] = ($tables[$child['table']] ?? 0) + $child['rows'];
+        }
+        foreach ($plan['counts'] as $table => $n) {
+            $tables[$table] = ($tables[$table] ?? 0) + $n;
+        }
+        arsort($tables);
+        $ic = $plan['supplier']['ic'];
+        return Json::ok($response, [
+            'id' => $id,
+            'company_name' => $plan['supplier']['company_name'],
+            'ic' => $ic !== '' ? $ic : null,
+            'confirm_with' => $ic !== '' ? 'ic' : 'company_name',
+            'total_rows' => array_sum($tables),
+            'tables' => array_map(static fn (string $t, int $n): array => ['table' => $t, 'rows' => $n], array_keys($tables), array_values($tables)),
+            'protected_tables' => count(array_unique($plan['guards'])),
+            'files' => count($plan['files']),
+            'is_last' => (int) $this->db->pdo()->query('SELECT COUNT(*) FROM supplier')->fetchColumn() <= 1,
+        ]);
+    }
+
+    /**
+     * DELETE /api/suppliers/{id} — nevratně smaže firmu se VŠEMI daty (doklady, deník,
+     * mzdy, podání, SVJ, DMS) i soubory v úložišti. Rozhodnutí vlastníka produktu:
+     * smazání projde vždy, odpovědnost nese uživatel. Pojistkou je opsání IČO (u firmy
+     * bez IČO přesného názvu) v těle `confirm`. Mazání dělá {@see \MyInvoice\Service\System\CompanyPurgeService}
+     * v jedné transakci; tabulky jen pro přidávání jen na dobu mazání zbaví triggerů.
+     * Auditní záznam se zapíše mimo smazanou firmu (`activity_log.supplier_id` NULL).
      */
     public function deleteSupplierById(Request $request, Response $response, array $args): Response
     {
@@ -1103,107 +1527,82 @@ final class SettingsAction
         if ($count <= 1) {
             return Json::error($response, 'cannot_delete_last', 'Posledního supplier nelze smazat.', 409);
         }
-
-        // Dependency check přes VŠECHNY tabulky nesoucí účetní/business data firmy
-        // (nejen clients+invoices jako dřív — audit C3: dřívější check + FK_CHECKS=0
-        // osiřel deník/PF/majetek/pokladnu/sklad). Bankovní výpisy mají od E8
-        // autoritativní supplier_id; řádkové děti
-        // (journal_entry_lines, cash_document_vat_lines, depreciation_entries…) kryjí
-        // jejich hlavičkové tabulky níže.
-        $dataChecks = [
-            'clients'            => 'klienty (odběratele)',
-            'invoices'           => 'vydané faktury',
-            'purchase_invoices'  => 'přijaté faktury',
-            'journal_entries'    => 'účetní deník',
-            'cash_documents'     => 'pokladní doklady',
-            'cash_registers'     => 'pokladny',
-            'assets'             => 'majetek',
-            'stock_items'        => 'skladové karty',
-            'stock_documents'    => 'skladové doklady',
-            'warehouses'         => 'sklady',
-            'documents'          => 'dokumenty (DMS)',
-            'income_tax_returns' => 'přiznání k dani z příjmů',
-            'tax_submissions'    => 'daňové výkazy (DPH/KH/SH)',
-            'payment_orders'     => 'příkazy k úhradě',
-            'bank_statements'    => 'bankovní výpisy',
-        ];
-        $blocking = [];
-        foreach ($dataChecks as $table => $label) {
-            $stmt = $pdo->prepare("SELECT 1 FROM `$table` WHERE supplier_id = ? LIMIT 1");
-            $stmt->execute([$id]);
-            if ($stmt->fetchColumn() !== false) {
-                $blocking[] = $label;
-            }
+        $stmt = $pdo->prepare('SELECT company_name, ic FROM supplier WHERE id = ?');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
         }
-        if ($blocking !== []) {
-            return Json::error(
-                $response,
-                'has_dependencies',
-                'Firmu nelze smazat — obsahuje účetní data: ' . implode(', ', $blocking)
-                    . '. Data nejdřív odstraňte, nebo firmu archivujte.',
-                409
-            );
+        $ic = trim((string) $row['ic']);
+        $expected = $ic !== '' ? $ic : trim((string) $row['company_name']);
+        $body = (array) ($request->getParsedBody() ?? []);
+        $confirm = is_scalar($body['confirm'] ?? null) ? trim((string) $body['confirm']) : '';
+        if ($expected === '' || $confirm !== $expected) {
+            return Json::error($response, 'confirmation_mismatch', $ic !== ''
+                ? 'Smazání potvrďte opsáním IČO firmy.'
+                : 'Smazání potvrďte opsáním přesného názvu firmy.', 422);
         }
 
-        // Per-supplier konfigurace s RESTRICT FK na supplier/currencies (jinak by
-        // blokovala DELETE FROM supplier) + currencies (cyklický FK). Smažeme je
-        // s lokálně vypnutou FK kontrolou; VLASTNÍ DELETE FROM supplier pak proběhne
-        // se ZAPNUTOU kontrolou, aby se u ostatních (~CASCADE) tabulek korektně
-        // spustil ON DELETE CASCADE a nic nezůstalo osiřelé.
-        $pdo->beginTransaction();
         try {
-            $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-            try {
-                foreach ([
-                    'invoice_counters',
-                    'purchase_invoice_counters',
-                    'expense_categories',
-                    'revenue_categories',
-                    'vat_classifications',
-                    'import_jobs',
-                    'crm_monthly_summary',
-                    'recurring_invoice_templates',
-                    // Metadata bez FK na supplier — bez explicitního smazání by po
-                    // úspěšném DELETE (dependency check výše prošel) zůstaly osiřelé
-                    // (audit C3 doauditováno, doplňkový nález security-review).
-                    'work_report_links',
-                    'document_folders',
-                    'document_tags',
-                    'activity_log',
-                    'currencies',
-                ] as $cfgTable) {
-                    $pdo->prepare("DELETE FROM `$cfgTable` WHERE supplier_id = ?")->execute([$id]);
-                }
-            } finally {
-                $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-            }
-            // FK kontrola je zpět ZAPNUTÁ → ON DELETE CASCADE se korektně spustí.
-            $pdo->prepare('DELETE FROM supplier WHERE id = ?')->execute([$id]);
-            $pdo->commit();
+            $result = $this->companyPurge->purge($id, true, true);
+        } catch (\MyInvoice\Service\System\CompanyPurgeException $e) {
+            $this->diagnostics->error('Smazání firmy selhalo', ['supplier_id' => $id, 'reason' => $e->reason, 'error' => $e->getMessage()]);
+            return match ($e->reason) {
+                'not_found' => Json::error($response, 'not_found', 'Supplier nenalezen.', 404),
+                'trigger_restore_failed' => Json::internalError($response, 'trigger_restore_failed', $e->getMessage(), 500),
+                default => Json::error($response, $e->reason, $e->getMessage(), 409),
+            };
         } catch (\Throwable $e) {
-            $pdo->rollBack();
-            return Json::error($response, 'delete_failed', 'Smazání selhalo: ' . $e->getMessage(), 500);
+            $this->diagnostics->error('Smazání firmy selhalo', ['supplier_id' => $id, 'error' => $e->getMessage()]);
+            return Json::internalError($response, 'delete_failed', 'Smazání firmy selhalo, nic se nesmazalo: ' . $e->getMessage(), 500);
         }
 
-        // MS-P3-4: smaž PDF cache subfolder pro tohoto supplier
-        $pdfDir = \MyInvoice\Infrastructure\Config\RuntimePaths::storage('invoices') . '/sup-' . $id;
-        if (is_dir($pdfDir)) {
-            $iter = new \RecursiveIteratorIterator(
-                new \RecursiveDirectoryIterator($pdfDir, \FilesystemIterator::SKIP_DOTS),
-                \RecursiveIteratorIterator::CHILD_FIRST
-            );
-            foreach ($iter as $f) {
-                if ($f->isDir()) @rmdir($f->getPathname());
-                else @unlink($f->getPathname());
-            }
-            @rmdir($pdfDir);
-        }
-
-        $this->log($request, 'supplier.deleted', $id, []);
-        return Json::ok($response, ['deleted' => true]);
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        $audit = [
+            'company_name' => (string) $row['company_name'],
+            'ic' => $ic !== '' ? $ic : null,
+            'rows' => (int) $result['preview']['total'],
+            'tables' => count($result['preview']['counts']),
+            'protected_tables' => (int) $result['triggers'],
+            'files' => (int) $result['files_removed'],
+        ];
+        $this->diagnostics->notice('Firma smazána', ['supplier_id' => $id, 'user_id' => (int) ($user['id'] ?? 0)] + $audit);
+        $this->logger->log('supplier.deleted', (int) ($user['id'] ?? 0), 'supplier', $id, $audit,
+            $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+        return Json::ok($response, ['deleted' => true, 'rows' => $audit['rows']]);
     }
 
-    private function respondSupplier(Response $response, int $id): Response
+    private function finishFrameworkTransaction(bool $ownsTransaction): void
+    {
+        if ($ownsTransaction) {
+            $this->db->pdo()->commit();
+        } else {
+            $this->db->pdo()->exec('RELEASE SAVEPOINT settings_accounting_framework');
+        }
+    }
+
+    private function rollbackFrameworkTransaction(bool $ownsTransaction, ?\Throwable $failure = null): void
+    {
+        $pdo = $this->db->pdo();
+        if ($failure !== null && TransactionFailure::rollbackIfAborted($pdo, $failure)) {
+            return;
+        }
+        if (!$pdo->inTransaction()) {
+            return;
+        }
+        if ($ownsTransaction) {
+            $pdo->rollBack();
+        } else {
+            $pdo->exec('ROLLBACK TO SAVEPOINT settings_accounting_framework');
+            $pdo->exec('RELEASE SAVEPOINT settings_accounting_framework');
+        }
+    }
+
+    /**
+     * Detail firmy. Sloupce se načtou všechny kvůli dopočtům níže, ven ale jde jen
+     * allowlist {@see SupplierResponseFields} podle oprávnění volajícího.
+     */
+    private function respondSupplier(Request $request, Response $response, int $id, bool $minimal = false): Response
     {
         if ($id <= 0) return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
         $stmt = $this->db->pdo()->prepare(
@@ -1218,6 +1617,17 @@ final class SettingsAction
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
         if (!$row) return Json::error($response, 'not_found', 'Supplier nenalezen.', 404);
         $row['id']                       = (int) $row['id'];
+        if ($minimal) {
+            $row['is_vat_payer']    = (bool) $row['is_vat_payer'];
+            $row['accounting_mode'] = (string) ($row['accounting_mode'] ?? 'tax_evidence');
+            return Json::ok($response, SupplierResponseFields::minimal($row));
+        }
+        $row['accounting_framework']     = $this->accountingFramework->forDate($id, date('Y-m-d'));
+        $row['accounting_framework_history'] = $this->accountingFramework->history($id);
+        $row['tax_accounting_decree_effective'] = $this->accountingDecree->forDate($id, date('Y-m-d'));
+        $accountingMode = $this->accountingModes->forDate($id, date('Y-m-d'));
+        $row['tax_accounting_decree_is_derived'] = $accountingMode === 'double_entry';
+        $row['accounting_profile_recommendation'] = \MyInvoice\Service\Accounting\LegalFormProfileRecommendation::forLegalForm($row['legal_form'] ?? null, $accountingMode);
         $row['is_vat_payer']             = (bool) $row['is_vat_payer'];
         // Uložený CZ-NACE přeložený přes číselník ČINNOSTI — UI z něj pozná, že kód
         // sice existuje, ale po přechodu na NACE rev. 2.1 (1. 1. 2026) už EXPIROVAL
@@ -1247,14 +1657,15 @@ final class SettingsAction
         $row['oss_return_currency']      = (string) ($row['oss_return_currency'] ?? 'EUR');
         $row['default_vat_rate_id']      = (int) $row['default_vat_rate_id'];
         $row['default_currency_id']      = (int) $row['default_currency_id'];
-        $row['default_payment_due_days'] = (int) $row['default_payment_due_days'];
-        $row['default_payment_due_unit'] = (string) ($row['default_payment_due_unit'] ?? 'days');
-        $row['default_hourly_rate']      = (float) $row['default_hourly_rate'];
+        $row = SupplierInvoiceDefaults::normalizeResponse($row);
         $row['auto_send_reminders']      = (bool) $row['auto_send_reminders'];
         $row['reminder_days_after_due']  = (int) ($row['reminder_days_after_due'] ?? 3);
         $row['auto_generate_recurring']  = (bool) ($row['auto_generate_recurring'] ?? true);
         $row['default_prices_include_vat'] = (bool) ($row['default_prices_include_vat'] ?? false);
+        $row['default_rounding_mode'] = \MyInvoice\Service\Invoice\InvoiceRounding::orDefault($row['default_rounding_mode'] ?? null);
         $row['embed_isdoc']              = (bool) ($row['embed_isdoc'] ?? true);
+        $row['public_isdoc_enabled']     = (bool) ($row['public_isdoc_enabled'] ?? false);
+        $row['email_attach_isdoc']       = (bool) ($row['email_attach_isdoc'] ?? false);
         $row['invoice_qr_include_due_date'] = (bool) ($row['invoice_qr_include_due_date'] ?? false);
         $row['purchase_invoice_qr_include_due_date'] = (bool) ($row['purchase_invoice_qr_include_due_date'] ?? false);
         // Režim účetnictví (Epic F0, migrace 1001)
@@ -1264,7 +1675,7 @@ final class SettingsAction
         $row['accounting_enabled']       = (bool) ($row['accounting_enabled'] ?? true);
         // „Vést mzdy" (migrace 1187, opt-in od 1290) — stejný vzor jako sklad níž:
         // chybějící hodnota znamená vypnuto, ne zapnuto.
-        $row['payroll_enabled']          = (bool) ($row['payroll_enabled'] ?? false);
+        $row['payroll_enabled']          = PayrollInstanceAvailability::allows($this->config) && (bool) ($row['payroll_enabled'] ?? false);
         // Doklad po úhradě proformy (issue #39, migrace 1565 + 1567). Chybějící hodnota
         // = nedoběhlá migrace; fallback drží VÝCHOZÍ režim (daňový doklad k přijaté
         // platbě) a hlavně nenechá FE select bez vybrané položky — ten by se vykreslil
@@ -1274,27 +1685,41 @@ final class SettingsAction
             ProformaPaymentDocuments::modes(),
             true,
         ) ? (string) $row['proforma_payment_document'] : ProformaPaymentDocuments::MODE_ALWAYS_TAX_DOCUMENT;
+        $row['allow_refund_invoices']    = (bool) ($row['allow_refund_invoices'] ?? false);
+        $row['credit_note_auto_offset']  = (bool) ($row['credit_note_auto_offset'] ?? false);
+        $row['dashboard_work_reports']   = (bool) ($row['dashboard_work_reports'] ?? true);
+        $row['tags_enabled']             = (bool) ($row['tags_enabled'] ?? false);
+        // Zjednodušený daňový doklad (migrace 2037): klíče vrátit vždy, i bez migrace.
+        $row['simplified_number_format'] = ($row['simplified_number_format'] ?? null) ?: null;
+        $row['simplified_hide_customer_default'] = (bool) ($row['simplified_hide_customer_default'] ?? false);
         // Sklad (Epic SKLAD, migrace 1023) — opt-in modul; FE nav sekci gatuje MeAction.
-        $row['stock_enabled']            = (bool) ($row['stock_enabled'] ?? false);
+        $row['stock_enabled']            = StockInstanceAvailability::allows($this->config) && (bool) ($row['stock_enabled'] ?? false);
+        $row['dimensions_enabled']       = (bool) ($row['dimensions_enabled'] ?? false);
         $row['stock_auto_issue']         = (bool) ($row['stock_auto_issue'] ?? true);
         // Od kterého stavu objednávky se zboží počítá „na cestě" (migrace 1331,
         // rozhodnutí #2). Výchozí 'sent' musí odpovídat fallbacku
         // v InTransitRepository::inTransitStates(), jinak by obrazovka ukazovala
         // jiný stav, než podle kterého se doopravdy počítá.
         $row['stock_in_transit_from']    = (string) ($row['stock_in_transit_from'] ?? 'sent');
-        // Rozpis balení na PDF faktury (migrace 1832) — výchozí zapnuto.
-        $row['invoice_pdf_show_base_qty'] = (bool) ($row['invoice_pdf_show_base_qty'] ?? true);
         // Auto-post hook (A2, migrace 1035) — opt-in auto-zaúčtování; FE gatuje na double_entry.
         $row['auto_post_invoices']       = (bool) ($row['auto_post_invoices'] ?? false);
         $row['auto_post_purchases']      = (bool) ($row['auto_post_purchases'] ?? false);
+        $row['auto_match_other_items']   = (bool) ($row['auto_match_other_items'] ?? false);
+        // Datum přijetí u importu (migrace 1848). Chybějící hodnota = nedoběhlá migrace;
+        // fallback drží VÝCHOZÍ režim a hlavně nenechá FE select bez vybrané položky.
+        $row['purchase_import_received_at'] = in_array(
+            $row['purchase_import_received_at'] ?? null,
+            \MyInvoice\Service\Import\ImportedReceivedDatePolicy::MODES,
+            true,
+        ) ? (string) $row['purchase_import_received_at']
+          : \MyInvoice\Service\Import\ImportedReceivedDatePolicy::DEFAULT_MODE;
         // F7 — AI provider selection (non-secret; klíče `*_enc` jsou níže redigovány).
         $row['ai_provider']              = (string) ($row['ai_provider'] ?? 'anthropic');
         $row['ai_data_region']           = (string) ($row['ai_data_region'] ?? 'us');
+        $row['client_ai_extraction_enabled'] = (bool) ($row['client_ai_extraction_enabled'] ?? false);
+        $row['client_ai_extraction_monthly_limit'] = (int) ($row['client_ai_extraction_monthly_limit'] ?? 100);
         $row['ai_eu_residency_required'] = (bool) ($row['ai_eu_residency_required'] ?? false);
-        $row['email_branding_enabled']   = (bool) ($row['email_branding_enabled'] ?? false);
-        $row['email_accent_color']       = (string) ($row['email_accent_color'] ?? '#3B2D83');
-        $row['pdf_logo_show_name']       = (bool) ($row['pdf_logo_show_name'] ?? false);
-        $row['branding_profiles_enabled'] = (bool) ($row['branding_profiles_enabled'] ?? false);
+        $row = SupplierBrandingSettings::normalizeResponse($row);
         $row['default_branding_profile_id'] = $row['default_branding_profile_id'] !== null
             ? (int) $row['default_branding_profile_id']
             : null;
@@ -1303,6 +1728,7 @@ final class SettingsAction
         $row['payment_thanks_auto_send']      = (bool) ($row['payment_thanks_auto_send'] ?? false);
         $row['payment_thanks_default_checked']= (bool) ($row['payment_thanks_default_checked'] ?? false);
         $row['payment_thanks_attach_paid_pdf']= (bool) ($row['payment_thanks_attach_paid_pdf'] ?? false);
+        $row['payment_thanks_max_age_days']   = (int) ($row['payment_thanks_max_age_days'] ?? 30);
         // Kopie odchozích e-mailů dodavateli (migrace 0102) — parsed objekt nebo null.
         $sc = $row['self_copy'] !== null ? json_decode((string) $row['self_copy'], true) : null;
         $row['self_copy'] = is_array($sc) && $sc !== [] ? $sc : null;
@@ -1314,30 +1740,6 @@ final class SettingsAction
             'approvals'          => ((bool) $this->config->get('approval.cc_supplier_on_approval', true)) ? 'bcc' : 'off',
             'approval_reminders' => ((bool) $this->config->get('approval.cc_supplier_on_approval_reminder', true)) ? 'bcc' : 'off',
         ];
-        // Bezpečnost: do API NIKDY neposílat žádná tajemství. Redakce vzorem `*_enc`
-        // je odolná vůči nově přidaným šifrovaným sloupcům (původní explicitní výčet
-        // nechával unikat idoklad/fakturoid/anthropic credentials). Doplněno o
-        // obecné secret-ish názvy, aby se případný budoucí tajný sloupec BEZ přípony
-        // `_enc` taky neprosákl (defense-in-depth — allowlist by byl křehčí, supplier
-        // má desítky legitimních polí, které FE potřebuje).
-        foreach (array_keys($row) as $k) {
-            $lk = strtolower((string) $k);
-            if (str_ends_with($lk, '_enc')
-                || str_contains($lk, 'password')
-                || str_contains($lk, 'secret')
-                || str_contains($lk, 'api_key')
-                || str_contains($lk, 'access_token')
-                || str_contains($lk, 'passphrase')
-                || str_contains($lk, 'private_key')
-                // Pseudonymizační salt (ai_pseudo_salt) = random_bytes(32) — tajemství,
-                // které nesmí ven; navíc jde o binární data (nevalidní UTF-8), takže
-                // by shodilo json_encode(JSON_THROW_ON_ERROR) celého endpointu.
-                || str_contains($lk, 'salt')
-            ) {
-                unset($row[$k]);
-            }
-        }
-        unset($row['idoklad_access_token']);
         // Globální cfg fallback pro varsymbol — UI ho použije jako placeholder
         // u prázdných per-supplier polí (aby uživatel viděl, jaká šablona by se
         // použila kdyby ponechal pole prázdné).
@@ -1352,13 +1754,52 @@ final class SettingsAction
         // supplier-wide i per-client šablonami). FE dělá živou kontrolu jen nad
         // supplier-wide poli; backend navíc pokrývá per-client přepsání.
         $row['number_series_collisions'] = $this->seriesCollisions->findForSupplier($id);
-        return Json::ok($response, $row);
+        // Bezpečnost: ven jde jen allowlist, ne `s.*` minus denylist. Tajemství (`*_enc`,
+        // salt, tokeny integrací), adresy AI endpointů, počítadla a interní značky
+        // v něm nejsou vůbec; citlivé skupiny dostane jen ten, kdo je smí upravovat.
+        return Json::ok($response, SupplierResponseFields::full($row, $request));
     }
 
     private function nullable(array $b, string $key): ?string
     {
         $v = trim((string) ($b[$key] ?? ''));
         return $v === '' ? null : $v;
+    }
+
+    /**
+     * Prázdná číselná a datumová pole firmy převede na hodnotu, kterou sloupec unese
+     * (viz SUPPLIER_BLANK_VALUES / SUPPLIER_BLANK_KEEPS_CURRENT). Vyplněné celočíselné
+     * pole musí být nezáporné celé číslo, jinak by UPDATE spadl na téže chybě DB.
+     *
+     * @param array<string, mixed> $body
+     * @return string|null chybová hláška, nebo null
+     */
+    private static function normalizeSupplierBlankFields(array &$body): ?string
+    {
+        foreach ([...array_keys(self::SUPPLIER_BLANK_VALUES), ...self::SUPPLIER_BLANK_KEEPS_CURRENT] as $field) {
+            if (!array_key_exists($field, $body)) {
+                continue;
+            }
+            $value = is_string($body[$field]) ? trim($body[$field]) : $body[$field];
+            if ($value !== null && $value !== '') {
+                // Odkaz na číselník (`*_id`) nulu neunese, skončil by na cizím klíči.
+                $isReference = str_ends_with($field, '_id');
+                if (in_array($field, self::SUPPLIER_BLANK_KEEPS_CURRENT, true)
+                    && (is_bool($value) || filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => $isReference ? 1 : 0]]) === false)
+                ) {
+                    return $isReference
+                        ? "Pole '$field' musí být kladné celé číslo."
+                        : "Pole '$field' musí být nezáporné celé číslo.";
+                }
+                continue;
+            }
+            if (array_key_exists($field, self::SUPPLIER_BLANK_VALUES)) {
+                $body[$field] = self::SUPPLIER_BLANK_VALUES[$field];
+            } else {
+                unset($body[$field]);
+            }
+        }
+        return null;
     }
 
     /**
@@ -1372,6 +1813,7 @@ final class SettingsAction
             'azure_openai' => 'azure_openai_api_key_enc',
             'openai'       => 'openai_api_key_enc',
             'gemini'       => 'gemini_api_key_enc',
+            'ollama'       => 'ollama_default_model',
             default        => null,
         };
         if ($col === null) {
@@ -1432,6 +1874,14 @@ final class SettingsAction
         if (($claimed = $this->rejectForeignBankAccount($request, $response, $sid, $body)) !== null) {
             return $claimed;
         }
+        // label je NOT NULL; prázdný název by níž spadl na chybě DB (500).
+        if (array_key_exists('label', $body) && (!is_scalar($body['label']) || trim((string) $body['label']) === '')) {
+            return Json::error($response, 'validation_failed', 'Název účtu je povinný.', 400,
+                ['fields' => ['label' => ['Název účtu je povinný.']]]);
+        }
+        if (($bankErrors = CurrencyBankAccountFields::validationErrors($body)) !== []) {
+            return Json::error($response, 'validation_failed', (string) reset($bankErrors)[0], 400, ['fields' => $bankErrors]);
+        }
         $allowed = ['label', 'symbol', 'decimals', 'is_active', 'is_default', 'account_number', 'bank_code', 'bank_name', 'iban', 'bic'];
         $sets = [];
         $params = [];
@@ -1445,6 +1895,8 @@ final class SettingsAction
                 } elseif ($f === 'symbol') {
                     // NOT NULL sloupec — prázdné ulož jako '' (ne null).
                     $params[] = (string) $body[$f];
+                } elseif (in_array($f, ['account_number', 'bank_code', 'bank_name', 'iban', 'bic'], true)) {
+                    $params[] = CurrencyBankAccountFields::normalized($body[$f]);
                 } else {
                     $params[] = ($body[$f] === '' || $body[$f] === null) ? null : $body[$f];
                 }
@@ -1601,7 +2053,15 @@ final class SettingsAction
             return Json::error($response, 'has_dependencies',
                 "Sazbu nelze smazat — používá ji $count položek faktur. Nastav jí konec platnosti (valid_to).", 409);
         }
-        $this->db->pdo()->prepare('DELETE FROM vat_rates WHERE id = ?')->execute([$id]);
+        try {
+            $this->db->pdo()->prepare('DELETE FROM vat_rates WHERE id = ?')->execute([$id]);
+        } catch (\PDOException $e) {
+            if ($e->getCode() !== '23000') {
+                throw $e;
+            }
+            return Json::error($response, 'has_dependencies',
+                'Sazbu nelze smazat — používají ji jiné záznamy (klienti, karty, ceník, doklady). Nastav jí konec platnosti (valid_to).', 409);
+        }
         $this->log($request, 'vat_rate.deleted', $id, []);
         return Json::ok($response, ['deleted' => true]);
     }
@@ -1713,6 +2173,9 @@ final class SettingsAction
         }
         $label = trim((string) ($b['label'] ?? "$code — výchozí"));
         if ($label === '') $label = $code;
+        if (($bankErrors = CurrencyBankAccountFields::validationErrors($b)) !== []) {
+            return Json::error($response, 'validation_failed', (string) reset($bankErrors)[0], 400, ['fields' => $bankErrors]);
+        }
         if (($claimed = $this->rejectForeignBankAccount($request, $response, $sid, $b)) !== null) {
             return $claimed;
         }
@@ -1743,11 +2206,11 @@ final class SettingsAction
             (int) ($b['decimals'] ?? 2),
             array_key_exists('is_active', $b) ? ((int) (bool) $b['is_active']) : 1,
             $isDefault,
-            ($b['account_number'] ?? '') !== '' ? (string) $b['account_number'] : null,
-            ($b['bank_code'] ?? '') !== '' ? (string) $b['bank_code'] : null,
-            ($b['bank_name'] ?? '') !== '' ? (string) $b['bank_name'] : null,
-            ($b['iban'] ?? '') !== '' ? (string) $b['iban'] : null,
-            ($b['bic'] ?? '') !== '' ? (string) $b['bic'] : null,
+            CurrencyBankAccountFields::normalized($b['account_number'] ?? null),
+            CurrencyBankAccountFields::normalized($b['bank_code'] ?? null),
+            CurrencyBankAccountFields::normalized($b['bank_name'] ?? null),
+            CurrencyBankAccountFields::normalized($b['iban'] ?? null),
+            CurrencyBankAccountFields::normalized($b['bic'] ?? null),
         ]);
         $newId = (int) $pdo->lastInsertId();
         // Nová měna může rovnou nést vlastní účet (typicky EUR účet vedle CZK) —
@@ -1771,24 +2234,37 @@ final class SettingsAction
         if ($ownerSid === 0) return Json::error($response, 'not_found', 'Měna nenalezena.', 404);
         if ($ownerSid !== $sid) return Json::error($response, 'wrong_supplier', 'Tato měna patří jinému supplier.', 403);
 
-        // Použití napříč doklady (vydané, přijaté vč. platební měny, zakázky, pravidelné fakturace).
-        $stmt = $pdo->prepare(
-            'SELECT (
-                (SELECT COUNT(*) FROM invoices WHERE currency_id = ?)
-              + (SELECT COUNT(*) FROM purchase_invoices WHERE currency_id = ? OR payment_currency_id = ?)
-              + (SELECT COUNT(*) FROM projects WHERE currency_id = ?)
-              + (SELECT COUNT(*) FROM recurring_invoice_templates WHERE currency_id = ?)
-            ) AS cnt'
-        );
-        $stmt->execute([$id, $id, $id, $id, $id]);
-        $deps = (int) $stmt->fetchColumn();
-        if ($deps > 0) {
-            return Json::error($response, 'has_dependencies', "Měnu nelze smazat — je použita na $deps dokladech.", 409);
+        // Použití se zjišťuje předem pro všechny RESTRICT reference: chyba FK z DELETE
+        // by se zapsala do logu jako ERROR, i když ji níž převedeme na 409.
+        $usage = $this->currencyUsage($id);
+        $messages = [
+            'documents' => static fn (int $n): string => "Měnu nelze smazat — je použita na $n dokladech.",
+            'clients' => static fn (int $n): string => "Měnu nelze smazat — je výchozí měnou u $n klientů.",
+            'supplier' => static fn (int $n): string => 'Měnu nelze smazat — je výchozí měnou firmy.',
+            'bank_connections' => static fn (int $n): string => 'Měnu nelze smazat — je na ni napojené bankovní spojení.',
+        ];
+        foreach ($messages as $group => $message) {
+            if (($usage[$group] ?? 0) > 0) {
+                return Json::error($response, 'has_dependencies', $message($usage[$group]), 409, ['usage' => $usage]);
+            }
         }
+        $ownsTransaction = !$pdo->inTransaction();
         try {
+            if ($ownsTransaction) {
+                $pdo->beginTransaction();
+            }
+            foreach (self::CURRENCY_DELETE_CACHES as $table => $column) {
+                $pdo->prepare("DELETE FROM $table WHERE $column = ?")->execute([$id]);
+            }
             $pdo->prepare('DELETE FROM currencies WHERE id = ?')->execute([$id]);
+            if ($ownsTransaction) {
+                $pdo->commit();
+            }
         } catch (\PDOException $e) {
-            // Pojistka pro ostatní FK (cache přepočtů, výchozí měna klienta/dodavatele apod.).
+            if ($ownsTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            // Pojistka pro referenci, která vznikla mezi kontrolou a smazáním.
             if ($e->getCode() === '23000') {
                 return Json::error($response, 'has_dependencies', 'Měnu nelze smazat — je použita v jiných záznamech.', 409);
             }
@@ -1798,6 +2274,30 @@ final class SettingsAction
         return Json::ok($response, ['deleted' => true]);
     }
 
+    /**
+     * Počet záznamů, které měnu drží přes FK RESTRICT, po skupinách CURRENCY_DELETE_BLOCKERS.
+     * Doklad s měnou i platební měnou se počítá jednou.
+     *
+     * @return array<string, int>
+     */
+    private function currencyUsage(int $currencyId): array
+    {
+        $parts = [];
+        $params = [];
+        foreach (self::CURRENCY_DELETE_BLOCKERS as $group => $tables) {
+            $counts = [];
+            foreach ($tables as $table => $columns) {
+                $counts[] = "(SELECT COUNT(*) FROM $table WHERE "
+                    . implode(' OR ', array_map(static fn (string $c): string => "$c = ?", $columns)) . ')';
+                array_push($params, ...array_fill(0, count($columns), $currencyId));
+            }
+            $parts[] = '(' . implode(' + ', $counts) . ") AS $group";
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT ' . implode(', ', $parts));
+        $stmt->execute($params);
+        return array_map('intval', (array) $stmt->fetch(\PDO::FETCH_ASSOC));
+    }
+
     // ============================================================================
     // UNITS (číselník měrných jednotek — globální, ne per-supplier)
     // ============================================================================
@@ -1805,7 +2305,7 @@ final class SettingsAction
     public function listUnits(Request $request, Response $response): Response
     {
         $rows = $this->db->pdo()->query(
-            'SELECT u.id, u.code, u.label_cs, u.label_en, u.is_default, u.display_order,
+            'SELECT u.id, u.code, u.label_cs, u.label_en, u.is_default, u.display_order, u.quantity_decimals,
                     (SELECT COUNT(*) FROM invoice_items i WHERE i.unit = u.code) AS items_count
                FROM units u ORDER BY u.display_order, u.code'
         )->fetchAll(\PDO::FETCH_ASSOC);
@@ -1814,6 +2314,7 @@ final class SettingsAction
             $r['is_default']    = (bool) $r['is_default'];
             $r['display_order'] = (int) $r['display_order'];
             $r['items_count']   = (int) $r['items_count'];
+            $r['quantity_decimals'] = $r['quantity_decimals'] !== null ? (int) $r['quantity_decimals'] : null;
         }
         return Json::ok($response, $rows);
     }
@@ -1826,16 +2327,21 @@ final class SettingsAction
         if ($code === '' || mb_strlen($code) > 20) {
             return Json::error($response, 'validation_failed', 'code je povinný (max 20 znaků).', 400);
         }
+        $decimals = UnitPrecision::parseSetting($b['quantity_decimals'] ?? null);
+        if (!$decimals['ok']) {
+            return Json::error($response, 'validation_failed', self::UNIT_DECIMALS_ERROR, 400);
+        }
         try {
             $this->db->pdo()->prepare(
-                'INSERT INTO units (code, label_cs, label_en, is_default, display_order)
-                 VALUES (?,?,?,?,?)'
+                'INSERT INTO units (code, label_cs, label_en, is_default, display_order, quantity_decimals)
+                 VALUES (?,?,?,?,?,?)'
             )->execute([
                 $code,
                 (string) ($b['label_cs'] ?? $code),
                 (string) ($b['label_en'] ?? $code),
                 !empty($b['is_default']) ? 1 : 0,
                 (int) ($b['display_order'] ?? 0),
+                $decimals['value'],
             ]);
         } catch (\PDOException $e) {
             return Json::error($response, 'duplicate', 'Jednotka s tímto kódem už existuje.', 409);
@@ -1854,6 +2360,15 @@ final class SettingsAction
         $b = (array) ($request->getParsedBody() ?? []);
         $allowed = ['code', 'label_cs', 'label_en', 'is_default', 'display_order'];
         $sets = []; $params = [];
+        // Desetinná místa množství (2036): null / "" = bez omezení, jinak 0 až 3.
+        if (array_key_exists('quantity_decimals', $b)) {
+            $decimals = UnitPrecision::parseSetting($b['quantity_decimals']);
+            if (!$decimals['ok']) {
+                return Json::error($response, 'validation_failed', self::UNIT_DECIMALS_ERROR, 400);
+            }
+            $sets[] = 'quantity_decimals = ?';
+            $params[] = $decimals['value'];
+        }
         foreach ($allowed as $f) {
             if (array_key_exists($f, $b)) {
                 $sets[] = "$f = ?";

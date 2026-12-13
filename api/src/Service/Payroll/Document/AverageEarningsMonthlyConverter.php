@@ -12,6 +12,7 @@ use MyInvoice\Service\Payroll\Calculation\MonthlyEmployeeSocialInsuranceCalculat
 use MyInvoice\Service\Payroll\Calculation\MonthlyEmployeeSocialInsuranceInput;
 use MyInvoice\Service\Payroll\Calculation\MonthlyHealthInsuranceCalculator;
 use MyInvoice\Service\Payroll\Calculation\MonthlyHealthInsuranceInput;
+use MyInvoice\Service\Payroll\IncomeTax\TaxpayerCreditEntitlement;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetDomain;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetVersion;
@@ -54,6 +55,7 @@ final class AverageEarningsMonthlyConverter
         array $averageSnapshot,
         string $determinationDate,
         bool $withNet,
+        bool $lockTerms = true,
     ): AverageEarningsMonthlyConversion {
         $hourly = $averageSnapshot['average_hourly_minor'] ?? null;
         if (!is_int($hourly) || $hourly <= 0) {
@@ -76,6 +78,7 @@ final class AverageEarningsMonthlyConverter
             $employmentId,
             $decisiveFrom,
             $decisiveTo,
+            $lockTerms,
         );
         $weeklyHoursMilli = AverageEarningsMonthlyMath::weightedWeeklyHoursMilli(
             $intervals,
@@ -242,13 +245,21 @@ final class AverageEarningsMonthlyConverter
         int $employmentId,
         string $decisiveFrom,
         string $decisiveTo,
+        bool $lock,
     ): array {
-        $rows = $this->revisions->lockDecisivePeriodTerms(
-            $supplierId,
-            $employmentId,
-            $decisiveFrom,
-            $decisiveTo,
-        );
+        $rows = $lock
+            ? $this->revisions->lockDecisivePeriodTerms(
+                $supplierId,
+                $employmentId,
+                $decisiveFrom,
+                $decisiveTo,
+            )
+            : $this->revisions->decisivePeriodTerms(
+                $supplierId,
+                $employmentId,
+                $decisiveFrom,
+                $decisiveTo,
+            );
         if ($rows === []) {
             throw new EmploymentExitReadinessException(
                 'weekly_hours_evidence_missing',
@@ -367,7 +378,6 @@ final class AverageEarningsMonthlyConverter
                     . 'nemá ověřené — potvrzení vystavte mimo aplikaci.',
             );
         }
-        $taxpayerCredit = false;
         $credits = $incomeTax['credit_claims'] ?? [];
         if (is_array($credits)) {
             foreach ($credits as $credit) {
@@ -381,7 +391,6 @@ final class AverageEarningsMonthlyConverter
                     );
                 }
                 if (($credit['credit_kind'] ?? null) === 'taxpayer') {
-                    $taxpayerCredit = true;
                     continue;
                 }
                 throw new EmploymentExitReadinessException(
@@ -411,7 +420,9 @@ final class AverageEarningsMonthlyConverter
 
         return [
             'signed_declaration' => $signed,
-            'taxpayer_credit' => $signed && $taxpayerCredit,
+            // Sleva na poplatníka plyne z podepsaného prohlášení, stejně jako
+            // v měsíčním výpočtu zálohy ({@see TaxpayerCreditEntitlement}).
+            'taxpayer_credit' => TaxpayerCreditEntitlement::fromDeclarationStatus($status),
             'working_pensioner_discount' => $discountActive,
         ];
     }

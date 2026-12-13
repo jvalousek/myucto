@@ -76,6 +76,18 @@ function signIn(overrides: Record<string, unknown> = {}) {
 describe('router guard vynuceného nastavení MFA', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    sessionStorage.clear()
+  })
+
+  it('návrat do mobilní aplikace přenese přes vynucené nastavení MFA, jiný cíl ne', async () => {
+    signIn({ must_setup_mfa: true })
+    const target = `/api/auth/mobile/authorize?${new URLSearchParams({
+      provider: 'google', state: 'a'.repeat(64), code_challenge: 'c'.repeat(43), redirect_uri: 'myucto://oauth/callback',
+    })}`
+    const mobile = resolveTarget({ path: '/oauth/continue', query: { target } })
+    expect(await authorizationGuard(mobile)).toEqual({ name: 'setup-mfa', query: { return_to: mobile.fullPath } })
+    const foreign = resolveTarget({ path: '/oauth/continue', query: { target: target.replace('myucto', 'https') } })
+    expect(await authorizationGuard(foreign)).toEqual({ name: 'setup-mfa' })
   })
 
   it('pustí účet s must_setup_mfa na setup-mfa a nevrátí ho domů', async () => {
@@ -85,6 +97,23 @@ describe('router guard vynuceného nastavení MFA', () => {
 
     expect(final).toBe('setup-mfa')
     expect(path).toEqual(['home', 'setup-mfa'])
+  })
+
+  it.each([false, true])('obnovení dokončeného MFA vrátí portálový tok na přihlášení (cleanup=%s)', async (cleanup) => {
+    const auth = signIn()
+    auth.domainContext = {
+      mode: 'canonical', hostname: 'app.example.test', origin: 'https://app.example.test',
+      locked: false, supplier_id: null, purpose: null,
+    }
+    const requestToken = 'a'.repeat(43)
+    const state = 'b'.repeat(43)
+    sessionStorage.setItem('myinvoice.domain_login.canonical', JSON.stringify({
+      requestToken, state, handoffPath: '/setup-mfa', ownedCsrf: 'portal-created-csrf',
+      ...(cleanup ? { redirectUrl: 'https://portal.example.test/domain-login/callback' } : {}),
+    }))
+    expect(await authorizationGuard(resolveTarget({ name: 'setup-mfa' }))).toEqual({
+      name: 'login', query: { domain_login_request: requestToken, state, domain_login_handoff: '/setup-mfa' },
+    })
   })
 
   it('nechá na setup-mfa i účet, který na ni přijde přímo z URL', async () => {
@@ -159,7 +188,7 @@ describe('router guard vynuceného nastavení MFA', () => {
     'pustí systémovou roli %s do firemního ceníku',
     async (systemKey) => {
       const auth = signIn({ role: { type: 'staff', system_key: systemKey } })
-      auth.permissions = { 'settings.company.write': 2 }
+      auth.permissions = { price_list: 2 }
       useSupplierStore().setAvailable([{
         id: 7,
         accounting_mode: 'double_entry',
@@ -189,6 +218,31 @@ describe('router guard vynuceného nastavení MFA', () => {
       await expect(authorizationGuard(resolveTarget({ name: 'admin-price-list' }))).resolves.not.toBe(true)
     },
   )
+
+  it.each(['client', 'staff'])('šablony účtování jsou pro %s dostupné podle čtecího práva Ceníku i se skladem', async roleType => {
+    const auth = signIn({ role: { type: roleType } })
+    for (const stockEnabled of [false, true]) {
+      useSupplierStore().setAvailable([{ id: 7, accounting_mode: 'double_entry', stock_enabled: stockEnabled }] as never, 7)
+      for (const level of [0, 1, 2] as const) {
+        auth.permissions = { price_list: level }
+        const result = await authorizationGuard(resolveTarget({ name: 'admin-work-report-billing-templates' }))
+        expect(result === true).toBe(level > 0)
+      }
+    }
+  })
+
+  it.each(['client', 'staff'])('opens operational settings for independent %s grants and denies read/revocation', async (roleType) => {
+    const auth = signIn({ role: { type: roleType } })
+    useSupplierStore().setAvailable([{ id: 7, accounting_mode: 'double_entry', stock_enabled: false }] as never, 7)
+    for (const permission of ['settings.email_profiles', 'settings.email_templates', 'settings.branding', 'settings.payment_qr', 'settings.invoice_defaults']) {
+      auth.permissions = { [permission]: 2 }
+      await expect(authorizationGuard(resolveTarget({ name: 'portal-company-settings' }))).resolves.toBe(true)
+      auth.permissions = { [permission]: 1, 'settings.company': 2 }
+      await expect(authorizationGuard(resolveTarget({ name: 'portal-company-settings' }))).resolves.not.toBe(true)
+    }
+    auth.permissions = { 'settings.company': 2 }
+    await expect(authorizationGuard(resolveTarget({ name: 'portal-company-settings' }))).resolves.not.toBe(true)
+  })
 
   it('oddlužení vyžaduje zároveň oprávnění k exekucím', async () => {
     const auth = signIn()
@@ -259,7 +313,7 @@ describe('oddělení klientské a interní domény', () => {
   it('přesměruje neklientské obrazovky na canonical origin a zachová cestu', () => {
     for (const [location, expected] of [
       [{ name: 'admin-settings', query: { tab: 'company' }, hash: '#domains' }, 'https://ucto.example.test/admin/settings?tab=company#domains'],
-      [{ name: 'projects' }, 'https://ucto.example.test/projects'],
+      [{ name: 'admin-electronic-signatures' }, 'https://ucto.example.test/admin/electronic-signatures'],
       [{ name: 'purchase-invoices-payment-orders' }, 'https://ucto.example.test/purchase-invoices/payment-orders'],
       [{ name: 'profile-api-tokens' }, 'https://ucto.example.test/profile/api-tokens'],
     ] as const) {

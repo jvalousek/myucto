@@ -73,6 +73,8 @@ export interface Client {
   is_vendor?: boolean
   /** Dodavatel je benzínka — pro automatické rozpoznávání tankování v knize jízd. */
   is_fuel_station?: boolean
+  /** Drobný zákazník bez adresy (#310): jen zjednodušené daňové doklady (§ 30 ZDPH). */
+  simplified_only?: boolean
   auto_send_reminders: boolean
   payment_due_default?: number | null
   payment_due_unit?: 'days' | 'month' | null
@@ -86,6 +88,16 @@ export interface Client {
   note?: string | null
   default_expense_category_id?: number | null
   default_revenue_category_id?: number | null
+  /** Účet poskytnutých záloh dodavatele (analytika 314); null = předkontace firmy. */
+  advance_paid_account_code?: string | null
+  /** Účet 314, ze kterého DDKP k záloze dodavatele čerpá daň; null = předkontace firmy. */
+  advance_paid_vat_account_code?: string | null
+  /** Účet závazku přijatých dokladů dodavatele (např. 321.200); null = předkontace dokladu. */
+  payable_account_code?: string | null
+  /** Účet pohledávky vydaných dokladů odběratele (např. 311.200); null = předkontace dokladu. */
+  receivable_account_code?: string | null
+  /** Závazek, který se u dokladů dodavatele použije: karta, jinak účet firmy pro zahraniční dodavatele. */
+  effective_payable_account_code?: string | null
   // Vrací UpdateClientAction: počet faktur, do kterých byla doplněna nově nastavená
   // výchozí kategorie nákladu/tržby (pro toast po uložení klienta).
   expense_category_backfilled?: number
@@ -95,11 +107,20 @@ export interface Client {
   credit_note_number_format?: string | null
   invoice_number_period?: 'year' | 'month' | 'none' | null
   default_branding_profile_id?: number | null
+  /** Předmět e-mailu s fakturou se zástupnými znaky (#277); null = výchozí. */
+  email_subject_format?: string | null
+  /** Název přiloženého PDF bez přípony se zástupnými znaky; null = výchozí. */
+  email_attachment_name_format?: string | null
+  /** Samostatný ISDOC v e-mailu; null = zdědit nastavení dodavatele. */
+  email_attach_isdoc?: boolean | null
   archived_at?: string | null
   active_projects_count?: number
   invoices_count?: number
   purchase_invoices_count?: number
+  /** Zakázky odběratele; bez oprávnění `projects` přijde prázdný seznam. */
   projects?: ProjectSummary[]
+  /** Počet všech zakázek (i archivovaných) bez ohledu na oprávnění; řídí nabídku smazání. */
+  projects_count?: number
   // total_czk fieldy slouží pro multi-currency klienty, kde frontend agreguje obraty z více měn
   // do CZK (přepočet přes i.exchange_rate fixovaný k DUZP). Single-currency klienti je ignorují.
   revenue_by_month?: Array<{ month: string; currency: string; total: number; total_czk: number }>
@@ -124,6 +145,8 @@ export interface Client {
   _warnings?: string[]
   /** Jen v odpovědi POST/PUT, jen když existuje — jiná karta se stejným IČO/DIČ po normalizaci (FR 2, 2026-08-06). */
   _duplicate_candidates?: ClientDuplicateMatch[]
+  /** Jen v odpovědi PUT, když se změnilo DIČ: nabídka aktualizace DIČ na dokladech. */
+  _dic_change?: { old_dic: string; new_dic: string | null }
 }
 
 /** Jiná karta tenanta se stejným normalizovaným IČO nebo DIČ (FR 2, vendor bugreport 2026-08-06). */
@@ -260,6 +283,8 @@ export interface ClientPayload {
   is_vendor?: boolean
   /** Dodavatel je benzínka — pro automatické rozpoznávání tankování v knize jízd. */
   is_fuel_station?: boolean
+  /** Drobný zákazník bez adresy (#310): jen zjednodušené daňové doklady (§ 30 ZDPH). */
+  simplified_only?: boolean
   auto_send_reminders: boolean
   payment_due_default?: number | null
   payment_due_unit?: 'days' | 'month' | null
@@ -271,11 +296,23 @@ export interface ClientPayload {
   note?: string | null
   default_expense_category_id?: number | null
   default_revenue_category_id?: number | null
+  /** Posílá se JEN v podvojném účetnictví s právem zápisu do účetnictví; bez klíče se účet nemění. */
+  advance_paid_account_code?: string | null
+  advance_paid_vat_account_code?: string | null
+  /** Stejně jako účty záloh: jen s právem zápisu do účetnictví, bez klíče se účet nemění. */
+  payable_account_code?: string | null
+  receivable_account_code?: string | null
   invoice_number_format?: string | null
   proforma_number_format?: string | null
   credit_note_number_format?: string | null
   invoice_number_period?: 'year' | 'month' | 'none' | null
   default_branding_profile_id?: number | null
+  /** Předmět e-mailu s fakturou se zástupnými znaky (#277); null = výchozí. */
+  email_subject_format?: string | null
+  /** Název přiloženého PDF bez přípony se zástupnými znaky; null = výchozí. */
+  email_attachment_name_format?: string | null
+  /** Samostatný ISDOC v e-mailu; null = zdědit nastavení dodavatele. */
+  email_attach_isdoc?: boolean | null
   /** Replace-all (#86): pošli kompletní pole; vynech klíč, pokud kontakty neměníš. */
   email_contacts?: ClientEmailContact[]
 }
@@ -327,7 +364,8 @@ export const clientsApi = {
     api.get<VatStatusResult>(`/clients/${id}/vat-status`).then((r) => r.data),
 
   create: (payload: ClientPayload) => api.post<Client>('/clients', payload).then((r) => r.data),
-  update: (id: number, payload: ClientPayload) =>
+  /** Částečný payload je platný: chybějící klíč server ponechá beze změny (#113). */
+  update: (id: number, payload: Partial<ClientPayload>) =>
     api.put<Client>(`/clients/${id}`, payload).then((r) => r.data),
 
   archive:   (id: number) => api.post(`/clients/${id}/archive`),

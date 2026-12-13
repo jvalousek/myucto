@@ -23,6 +23,9 @@ final class GarnishmentCalculator
 
     public function calculate(GarnishmentInput $input): GarnishmentResult
     {
+        if ($input->severanceMultiples !== []) {
+            return $this->calculateWithSeverance($input);
+        }
         $scope = $this->evidenceScope($input);
         $policy = null;
         $rulesetId = null;
@@ -183,7 +186,17 @@ final class GarnishmentCalculator
         }
 
         $claims = $this->activeClaims($input->claims);
-        $agreements = $this->bridgedAgreements($input);
+        // Zahájené insolvenční řízení (§ 109 odst. 1 písm. d) IZ): dohodou
+        // založené právo na výplatu srážek ze mzdy uplatnit nelze, takže
+        // dohoda o pořadí s exekucemi vůbec nesoutěží.
+        $insolvencyCommenced = $input->insolvency->mode->depositsEnforcementDeductions();
+        $agreements = $insolvencyCommenced ? [] : $this->bridgedAgreements($input);
+        if ($insolvencyCommenced) {
+            $roundingTrace[] = [
+                'step' => 'insolvency_commenced_deposit',
+                'deposited_claims' => count($claims),
+            ];
+        }
         // Pravidlo čtyř exekucí se počítá z EVIDENCE, ne z pohledávek, na které
         // v tomhle měsíci zbyl zůstatek — viz orderedEnforcementCount().
         // Dohody se do počtu nezapočítávají: § 279 odst. 4 o. s. ř. mluví
@@ -201,6 +214,7 @@ final class GarnishmentCalculator
             $excess,
             $fourRule,
             $policy,
+            !self::isSeveranceMultipleIncome($input),
         );
         if ($allocation['voluntary_reserved'] > 0) {
             $roundingTrace[] = [
@@ -238,7 +252,7 @@ final class GarnishmentCalculator
             $withheld,
             $income - $withheld,
             $fourRule,
-            false,
+            $insolvencyCommenced,
             $allocations,
             [],
             $roundingTrace,
@@ -246,6 +260,260 @@ final class GarnishmentCalculator
             $policy->rulesetHash(),
             $scope,
         );
+    }
+
+    /**
+     * Měsíc, ve kterém se spolu se mzdou vyplácí odstupné.
+     *
+     * § 299 odst. 4 věta první o. s. ř.: „Z odstupného se srážky vypočítávají
+     * zvlášť z každého násobku průměrného výdělku, měsíčního platu … ze kterých
+     * byla odvozena výše nebo minimální výše odstupného stanovená jinými
+     * právními předpisy." Odstupné 3× průměr jsou tedy tři samostatné měsíční
+     * příjmy, každý se svou nezabavitelnou částkou (§ 278 o. s. ř.) a svými
+     * třetinami (§ 279), ne jedna trojnásobná mzda. Dřív se odstupné přičetlo
+     * ke mzdě posledního měsíce a z celku se odečetla JEDNA nezabavitelná
+     * částka — povinnému se srazilo víc, než zákon dovoluje (nález CYK-B16a).
+     *
+     * Postup:
+     *  1. Mzda měsíce výplaty se spočítá jako obvykle (i s paušálem plátce
+     *     mzdy a s dohodami o srážkách, které se berou jen ze mzdy).
+     *  2. Každý násobek se spočítá jako samostatný měsíc v pořadí doby
+     *     poskytování odstupného. Zůstatky pohledávek se mezi nimi snižují
+     *     o to, co předchozí výpočet přiznal (§ 276 o. s. ř.), stejně jako
+     *     v {@see GarnishmentBatchCalculator}.
+     *  3. Z násobku se paušální náhrada nákladů neodečítá: plátce odstupného
+     *     na ni podle § 301 odst. 2 o. s. ř. nemá nárok („Osoba … vůči které má
+     *     povinný nárok … na příjmy podle § 299 odst. 1 písm. b) až d) a f)
+     *     až l), nemá nárok na paušálně stanovenou náhradu nákladů"); odstupné
+     *     je písm. g).
+     *  4. Výsledky se sečtou do jednoho výsledku osoby a měsíce — sražená
+     *     částka, nezabavitelné částky, třetiny i rozdělení mezi pohledávky.
+     *     Strop § 281 o. s. ř. drží každý dílčí výpočet sám, takže drží
+     *     i součet.
+     *
+     * Věta druhá § 299 odst. 4: nastoupí-li povinný v době poskytování
+     * odstupného do práce nebo mu vznikne jiný příjem podle odst. 1 až 3,
+     * „považují se jednotlivé násobky … za měsíční příjem, na který se vztahují
+     * ustanovení o výkonu rozhodnutí srážkami ze mzdy" — násobek se v takovém
+     * měsíci sčítá s druhým příjmem a vlastní nezabavitelná částka mu nenáleží.
+     * Plátce odstupného druhý příjem nezná; počítá proto násobek s nulovou
+     * nezabavitelnou částkou jen tehdy, když účetní potvrdí, že ji za ten měsíc
+     * započítává druhý plátce (stejně jako u souběhu plátců, § 293 odst. 4).
+     * Bez potvrzení se výpočet zastaví a nic se neodhaduje.
+     *
+     * Soudem určenou měsíční splátku v oddlužení (§ 398 odst. 5 IZ) nejde
+     * na násobky přenést bez výkladu výroku soudu — zastaví se na ručním
+     * posouzení.
+     */
+    private function calculateWithSeverance(GarnishmentInput $input): GarnishmentResult
+    {
+        $wage = $this->calculate($input->withoutSeverance());
+        $multiples = GarnishmentInput::sortedMultiples($input->severanceMultiples);
+        $totalIncome = $wage->garnishableIncomeMinorUnits;
+        foreach ($multiples as $multiple) {
+            $totalIncome = self::addExactly($totalIncome, $multiple->amountMinorUnits);
+        }
+        $issues = $wage->status === GarnishmentStatus::Supported ? [] : $wage->issues;
+        if ($input->insolvency->mode === InsolvencyMode::CourtDeterminedAmount) {
+            $issues[] = 'severance_with_court_determined_insolvency_installment';
+        }
+        $carried = [];
+        foreach ($input->claims as $claim) {
+            $carried[$claim->id] = $claim->outstandingMinorUnits;
+        }
+        self::reduceCarried($carried, $wage);
+        /** @var list<array{0:SeveranceMultiple,1:GarnishmentResult}> $segments */
+        $segments = [];
+        if ($issues === []) {
+            foreach ($multiples as $multiple) {
+                if ($multiple->otherIncomeOverlap && !$multiple->otherPayerAppliesProtectedAmount) {
+                    $issues[] = 'severance_multiple_other_income_unresolved';
+                    continue;
+                }
+                $segment = $this->calculate($this->severanceSegmentInput($input, $multiple, $carried));
+                if ($segment->status !== GarnishmentStatus::Supported) {
+                    array_push($issues, ...$segment->issues);
+                    continue;
+                }
+                self::reduceCarried($carried, $segment);
+                $segments[] = [$multiple, $segment];
+            }
+        }
+        if ($issues !== []) {
+            sort($issues, SORT_STRING);
+
+            return new GarnishmentResult(
+                $input->period,
+                GarnishmentStatus::ManualReview,
+                $totalIncome,
+                0,
+                0,
+                0,
+                0,
+                0,
+                $totalIncome,
+                false,
+                false,
+                [],
+                array_values(array_unique($issues)),
+                [],
+                $wage->rulesetId,
+                $wage->rulesetHash,
+                $wage->evidenceSource,
+            );
+        }
+
+        $protected = $wage->protectedAmountMinorUnits;
+        $third = $wage->thirdMinorUnits;
+        $excess = $wage->fullyAttachableExcessMinorUnits;
+        $withheld = $wage->totalWithheldMinorUnits;
+        $payment = $wage->employeePaymentMinorUnits;
+        /** @var array<string,array{0:int,1:int}> $pools */
+        $pools = [];
+        foreach ($wage->allocations as $allocation) {
+            $pools[$allocation->claimId] = [
+                $allocation->firstPoolMinorUnits,
+                $allocation->secondPoolMinorUnits,
+            ];
+        }
+        $trace = $wage->roundingTrace;
+        foreach ($segments as [$multiple, $segment]) {
+            $protected = self::addExactly($protected, $segment->protectedAmountMinorUnits);
+            $third = self::addExactly($third, $segment->thirdMinorUnits);
+            $excess = self::addExactly($excess, $segment->fullyAttachableExcessMinorUnits);
+            $withheld = self::addExactly($withheld, $segment->totalWithheldMinorUnits);
+            $payment = self::addExactly($payment, $segment->employeePaymentMinorUnits);
+            foreach ($segment->allocations as $allocation) {
+                $current = $pools[$allocation->claimId] ?? [0, 0];
+                $pools[$allocation->claimId] = [
+                    self::addExactly($current[0], $allocation->firstPoolMinorUnits),
+                    self::addExactly($current[1], $allocation->secondPoolMinorUnits),
+                ];
+            }
+            $trace[] = [
+                'step' => 'severance_multiple',
+                'legal_basis' => 'osr-299-4',
+                'multiple_index' => $multiple->index,
+                'multiples' => count($multiples),
+                'income_minor_units' => $segment->garnishableIncomeMinorUnits,
+                'protected_amount_minor_units' => $segment->protectedAmountMinorUnits,
+                'third_minor_units' => $segment->thirdMinorUnits,
+                'fully_attachable_excess_minor_units' =>
+                    $segment->fullyAttachableExcessMinorUnits,
+                'withheld_minor_units' => $segment->totalWithheldMinorUnits,
+                'employer_flat_fee_minor_units' => $segment->employerFlatFeeMinorUnits,
+                'other_income_overlap' => $multiple->otherIncomeOverlap,
+            ];
+        }
+        $allocations = [];
+        foreach ($pools as $claimId => [$first, $second]) {
+            if ($first === 0 && $second === 0) {
+                continue;
+            }
+            $allocations[] = new GarnishmentAllocation((string) $claimId, $first, $second);
+        }
+        usort(
+            $allocations,
+            static fn (GarnishmentAllocation $a, GarnishmentAllocation $b): int =>
+                $a->claimId <=> $b->claimId,
+        );
+
+        return new GarnishmentResult(
+            $input->period,
+            GarnishmentStatus::Supported,
+            $totalIncome,
+            $protected,
+            $third,
+            $excess,
+            $wage->employerFlatFeeMinorUnits,
+            $withheld,
+            $payment,
+            $wage->fourEnforcementRuleApplied,
+            $wage->insolvencyApplied,
+            $allocations,
+            [],
+            $trace,
+            $wage->rulesetId,
+            $wage->rulesetHash,
+            $wage->evidenceSource,
+        );
+    }
+
+    /** @param array<string,int> $carried */
+    private function severanceSegmentInput(
+        GarnishmentInput $input,
+        SeveranceMultiple $multiple,
+        array $carried,
+    ): GarnishmentInput {
+        $claims = [];
+        foreach ($input->claims as $claim) {
+            $claims[] = $claim->withOutstanding(
+                min($claim->outstandingMinorUnits, $carried[$claim->id] ?? $claim->outstandingMinorUnits),
+            );
+        }
+        $otherPayer = $multiple->otherIncomeOverlap;
+
+        return new GarnishmentInput(
+            $input->period,
+            $input->paymentDate,
+            new GarnishableIncomeResult(
+                GarnishmentStatus::Supported,
+                $multiple->amountMinorUnits,
+                0,
+                [],
+                [[
+                    'id' => "severance-multiple-{$multiple->index}",
+                    'kind' => GarnishableIncomeKind::SeveranceMultiple->value,
+                    'amount_minor_units' => $multiple->amountMinorUnits,
+                    'payer_id' => 'severance',
+                    'treatment' => 'garnishable',
+                ]],
+            ),
+            $claims,
+            $input->eligibleDependants,
+            $input->dependantsEvidenceComplete,
+            $input->eligibleSpouse,
+            $input->spouseEvidenceComplete,
+            $input->pensionEvidence,
+            $otherPayer ? true : $input->hasMultiplePayers,
+            $otherPayer ? 0 : $input->protectedAmountOverrideMinorUnits,
+            $input->insolvency,
+            $otherPayer ? true : $input->protectedAmountOverrideVerified,
+            $input->claimRegisterEvidenceComplete,
+            $input->spousePensionEvidence,
+        );
+    }
+
+    /** @param array<string,int> $carried */
+    private static function reduceCarried(array &$carried, GarnishmentResult $result): void
+    {
+        foreach ($result->allocations as $allocation) {
+            if (!isset($carried[$allocation->claimId])) {
+                continue;
+            }
+            $carried[$allocation->claimId] = max(
+                0,
+                $carried[$allocation->claimId] - $allocation->totalMinorUnits,
+            );
+        }
+    }
+
+    /**
+     * Příjem je jeden násobek odstupného — plátce z něj nemá nárok na paušální
+     * náhradu nákladů (§ 301 odst. 2 o. s. ř.).
+     */
+    private static function isSeveranceMultipleIncome(GarnishmentInput $input): bool
+    {
+        if ($input->income->trace === []) {
+            return false;
+        }
+        foreach ($input->income->trace as $item) {
+            if ($item['kind'] !== GarnishableIncomeKind::SeveranceMultiple->value) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -330,8 +598,8 @@ final class GarnishmentCalculator
      * nedostanou. Dohoda bez dne doručení se nepřemosťuje a dostane jen zbytek
      * po exekucích, přesně jako do 8/2026 (nález E-03).
      *
-     * Vrací 0, kdykoli výsledek není uzavřený nebo běží oddlužení. U oddlužení
-     * to není opatrnost, ale zákon: § 109 odst. 1 písm. d) IZ říká, že po
+     * Vrací 0, kdykoli výsledek není uzavřený nebo běží insolvence (zahájené
+     * řízení i oddlužení). To není opatrnost, ale zákon: § 109 odst. 1 písm. d) IZ říká, že po
      * zahájení insolvenčního řízení „nelze uplatnit dohodou věřitele
      * a dlužníka založené právo na výplatu srážek ze mzdy nebo jiných příjmů,
      * s nimiž se při výkonu rozhodnutí nakládá jako se mzdou nebo platem"
@@ -398,25 +666,38 @@ final class GarnishmentCalculator
     }
 
     /**
-     * Paušální náhradu nákladů plátce mzdy PLATÍ OPRÁVNĚNÝ, ne povinný.
+     * Paušální náhradu nákladů plátce mzdy HRADÍ POVINNÝ, ne oprávněný.
      *
-     * § 270 odst. 3 o. s. ř. (shodně § 87 odst. 3 exekučního řádu): plátce mzdy
-     * si náhradu „odečte ze sražených částek, které mají být vyplaceny nebo
-     * zaslány oprávněnému"; právo na náhradu, která nebyla odečtena ze sražené
-     * částky před jejím vyplacením, zaniká. Srážka ze mzdy se o paušál tedy
-     * NEZVYŠUJE — zaměstnanci se srazí přesně tolik, kolik by se srazilo
-     * i bez něj, a z té částky si 50 Kč nechá zaměstnavatel.
+     * § 270 odst. 2 o. s. ř.: „Plátce mzdy má vůči povinnému nárok na paušálně
+     * stanovenou náhradu nákladů, které mu vznikly za kalendářní měsíc, v němž
+     * provádí srážky ze mzdy povinného. Náklady plátce mzdy jsou náklady
+     * výkonu rozhodnutí.“ Na náklady výkonu se nařízení výkonu vztahuje také
+     * (§ 270 odst. 1). Exekuční řád to říká přímo, § 87 odst. 3: „Paušálně
+     * stanovenou náhradu nákladů hradí plátci mzdy povinný.“ Podle § 279
+     * odst. 1 věty poslední se náhrada „uspokojuje před všemi ostatními
+     * pohledávkami z první třetiny“ a plátce ji podle § 291 odst. 3 odečítá
+     * ze sražených částek před jejich vyplacením.
      *
-     * Dřív se paušál k pohledávkám PŘIČÍTAL (`withheld = claim_total + fee`).
-     * Tam, kde srážku omezovala kapacita, vycházel součet náhodou správně,
-     * jenže na doběhu exekuce ne: při zbývajícím dluhu 100 Kč se zaměstnanci
-     * srazilo 150 Kč. Chyba se týkala každé exekuce s paušálem, tedy prakticky
-     * všech od 1. 1. 2022 (nález E-02).
+     * Dva důsledky:
      *
-     * Výpočet proto běží v jednom průchodu: nejdřív se rozdělí celá kapacita
-     * mezi pohledávky (to je částka sražená ze mzdy), pak se z ní ukrojí
-     * paušál. Iterativní hledání pevného bodu odpadlo — paušál už kapacitu
-     * neovlivňuje, takže se nemá na čem stáčet.
+     *  - Kde srážku omezuje kapacita (běžný měsíc), bere se náhrada ze
+     *    sražené částky a oprávněný dostane o ni méně; jeho pohledávka se
+     *    umořuje jen tím, co mu skutečně došlo.
+     *  - Kde kapacita stačí na víc (doběh exekuce, pohledávka uspokojená celá
+     *    z druhé třetiny), srazí se náhrada NAVÍC z volné první třetiny:
+     *    oprávněný dostane celý zbytek pohledávky a exekuce skončí. Při
+     *    zbývajícím dluhu 1 000 Kč se srazí 1 050 Kč.
+     *
+     * Mezi lety se tu drželo opačné čtení („platí oprávněný“, nález E-02):
+     * na doběhu se srazil jen zbývající dluh, oprávněný dostal o náhradu
+     * méně a nedoplatek se v dalších měsících znovu krátil o další náhradu,
+     * až zůstalo srážení 1 Kč měsíčně jen na náhradu, které neskončilo nikdy.
+     *
+     * Výše náhrady: nejvýše 50 Kč za měsíc a jen jednou na povinného,
+     * a „nesmí přesáhnout třetinu částky sražené ze mzdy povinného
+     * zaokrouhlenou na celé koruny nahoru“. Sraženou částkou je celá srážka
+     * včetně náhrady, proto se strop u malých částek hledá postupným
+     * snižováním (u zbytku dluhu 10 Kč vyjde náhrada 6 Kč a srážka 16 Kč).
      *
      * @return array{
      *   first:array<string,int>,
@@ -435,6 +716,7 @@ final class GarnishmentCalculator
         int $excess,
         bool $fourRule,
         EnforcementDeductionPolicy2026 $policy,
+        bool $employerFeeAllowed = true,
     ): array {
         $balances = [];
         foreach ([...$claims, ...$agreements] as $claim) {
@@ -452,61 +734,74 @@ final class GarnishmentCalculator
         // jestli je titulem exekuční příkaz, nebo dohoda o srážkách. Dohody
         // proto soutěží společně s exekucemi; co připadne jim, se ale nesráží
         // tady, jen se to o ně zmenší (viz níž).
-        $ranked = $this->allocateRankedClaims(
-            [...$claims, ...$agreements],
-            self::generalPool($third, $excess, $priorityUsed, $fourRule),
-            $balances,
-        );
-
-        // Rozdělení výsledku. Částka, kterou si vzaly dohody, NENÍ exekuční
-        // srážkou: nevyplácí ji exekuční jádro ani nevstupuje do `withheld`.
-        // Sráží ji až čistá mzda z kapacity dobrovolných srážek, kterou
-        // {@see self::voluntaryDeductionCapacity()} spočítá jako zbytek obecné
-        // části po exekucích — a ten se o tuhle částku právě zvětšil. Kdyby se
-        // započetla na obou místech, zaměstnanci by se srazila dvakrát.
+        $generalPool = self::generalPool($third, $excess, $priorityUsed, $fourRule);
         $agreementIds = [];
         foreach ($agreements as $agreement) {
             $agreementIds[$agreement->id] = true;
         }
-        $first = [];
-        $voluntaryReserved = 0;
-        foreach ($ranked as $claimId => $amount) {
-            if (isset($agreementIds[$claimId])) {
-                $voluntaryReserved = self::addExactly($voluntaryReserved, $amount);
+
+        // Náhrada se uspokojuje z první třetiny PŘED všemi ostatními (§ 279
+        // odst. 1 věta poslední): obecná část se o ni zmenší dřív, než se
+        // rozdělí podle pořadí. Kde kapacita nestačí, přijde tím o náhradu
+        // poslední v pořadí; kde stačí, dostanou oprávnění všechno a náhrada
+        // se srazí navíc. Výše náhrady závisí na sražené částce a ta na
+        // náhradě, proto se hledá od stropu dolů.
+        $fee = $employerFeeAllowed && $this->hasEligibleFeeClaim($claims, $policy)
+            // 50 Kč za kalendářní měsíc, a jen jednou na jednoho povinného
+            // i při souběhu více pohledávek. VÝHRADNĚ z první třetiny: § 280
+            // odst. 2 vypočítává, co se platí z druhé třetiny, taxativně
+            // a náhrada mezi tím není.
+            ? min($policy->money('employer_flat_fee.maximum.monthly'), $generalPool)
+            : 0;
+        while (true) {
+            $rankedBalances = $balances;
+            $ranked = $this->allocateRankedClaims(
+                [...$claims, ...$agreements],
+                $generalPool - $fee,
+                $rankedBalances,
+            );
+            // Rozdělení výsledku. Částka, kterou si vzaly dohody, NENÍ
+            // exekuční srážkou: nevyplácí ji exekuční jádro ani nevstupuje do
+            // `withheld`. Sráží ji až čistá mzda z kapacity dobrovolných
+            // srážek, kterou {@see self::voluntaryDeductionCapacity()} spočítá
+            // jako zbytek obecné části po exekucích — a ten se o tuhle částku
+            // právě zvětšil. Kdyby se započetla na obou místech, zaměstnanci
+            // by se srazila dvakrát.
+            $first = [];
+            $voluntaryReserved = 0;
+            foreach ($ranked as $claimId => $amount) {
+                if (isset($agreementIds[$claimId])) {
+                    $voluntaryReserved = self::addExactly($voluntaryReserved, $amount);
+                    continue;
+                }
+                $first[$claimId] = $amount;
+            }
+            // Co se vyplatí oprávněným.
+            $claimsTotal = self::addExactly(self::sumExactly($first), $priorityUsed);
+            if ($fee === 0) {
+                break;
+            }
+            // Náhrada náleží za měsíc, „v němž provádí srážky“ (§ 270 odst. 2),
+            // a „nesmí přesáhnout třetinu částky sražené ze mzdy povinného
+            // zaokrouhlenou na celé koruny nahoru“; sraženou částkou je celá
+            // srážka včetně náhrady.
+            $cap = self::ceilOneThirdToWholeCrown(self::addExactly($claimsTotal, $fee));
+            if ($fee > $cap) {
+                $fee = $cap;
                 continue;
             }
-            $first[$claimId] = $amount;
+            if ($claimsTotal > 0) {
+                break;
+            }
+            // Náhrada by spolkla celou srážku a oprávněnému by nedošlo nic:
+            // srážet jen na náhradu se nesmí (exekuce by tak nikdy neskončila),
+            // proto o korunu méně a znovu.
+            $fee = max(0, $fee - 100);
         }
-
-        // Sražená částka. Paušál ji nezvyšuje ani nesnižuje — jen se z ní bere.
-        $withheld = self::addExactly(self::sumExactly($first), $priorityUsed);
-
-        $fee = $this->hasEligibleFeeClaim($claims, $policy) && $withheld > 0
-            ? min(
-                // 50 Kč za kalendářní měsíc, a jen jednou na jednoho povinného
-                // i při souběhu více pohledávek (§ 3 nař. vlády č. 595/2006 Sb.).
-                $policy->money('employer_flat_fee.maximum.monthly'),
-                // „nesmí přesáhnout třetinu částky sražené ze mzdy povinného
-                // zaokrouhlenou na celé koruny nahoru"
-                self::ceilOneThirdToWholeCrown($withheld),
-                // Pojistka pro haléřové doběhy: zaokrouhlení nahoru nesmí
-                // ukrojit víc, než kolik se vůbec srazilo.
-                $withheld,
-            )
-            : 0;
-
-        $firstNet = $this->carveEmployerFee($this->reverseFirstPoolOrder($claims), $first, $fee);
-
-        // Paušál se bere VÝHRADNĚ z první třetiny: § 279 odst. 1 věta čtvrtá
-        // o. s. ř. ho uspokojuje „před všemi ostatními pohledávkami z první
-        // třetiny zbytku čisté mzdy" a § 280 odst. 2 vypočítává, co se platí
-        // z druhé třetiny, taxativně — náhrada nákladů plátce mezi tím není.
-        //
-        // Dřív se nedokrytý zbytek dobíral z druhé třetiny, aby nárok nepropadl.
-        // Jenže druhá třetina patří přednostním pohledávkám: zaplatilo by ho
-        // výživné, které tam má přednost, a povinný by dostal totéž. Nárok se
-        // proto o nedokrytou část krátí.
-        $fee = self::sumExactly($first) - self::sumExactly($firstNet);
+        $balances = $rankedBalances;
+        $firstNet = $first;
+        // Sražená částka: co připadá pohledávkám, a náhrada plátce mzdy.
+        $withheld = self::addExactly($claimsTotal, $fee);
 
         return [
             'first' => $firstNet,
@@ -552,96 +847,6 @@ final class GarnishmentCalculator
                 && !isset($registered[$agreement->id]),
         ));
     }
-
-    /**
-     * Odkud se paušál ukrojí, sráží-li se na víc pohledávek.
-     *
-     * Náhrada „se uspokojuje před všemi ostatními pohledávkami z první
-     * třetiny" (§ 3 odst. 4 nař. vlády č. 595/2006 Sb.), takže o ni nepřijde
-     * ten, kdo je v pořadí první, ale ten, na koho by zbylo jako na
-     * posledního: krájí se v OBRÁCENÉM pořadí uspokojování. Uvnitř jedné
-     * skupiny stejného pořadí se dělí poměrně podle přiznaných částek, aby
-     * se pořadí nerozbilo abecedou.
-     *
-     * Až když první třetina nestačí — typicky měsíc, kdy celou srážku spolkne
-     * výživné z druhé třetiny a na první třetinu nedojde — sáhne se do druhé
-     * třetiny, opět od konce (§ 280 řeší jen rozvrh MEZI výživnými, ne poměr
-     * k náhradě). Bez toho by zaměstnavateli náhrada v takovém měsíci
-     * propadla, přestože srážky prováděl; § 270 odst. 3 o. s. ř. přitom
-     * dovoluje odečíst ji z kterékoli částky mířící oprávněnému.
-     *
-     * @param list<list<DeductionClaim>> $groups
-     * @param array<string,int> $allocated
-     * @return array<string,int>
-     */
-    private function carveEmployerFee(array $groups, array $allocated, int $remaining): array
-    {
-        if ($remaining <= 0) {
-            return $allocated;
-        }
-
-        foreach ($groups as $group) {
-            $ids = [];
-            $groupTotal = 0;
-            foreach ($group as $claim) {
-                $amount = $allocated[$claim->id] ?? 0;
-                if ($amount > 0) {
-                    $ids[$claim->id] = $amount;
-                    $groupTotal = self::addExactly($groupTotal, $amount);
-                }
-            }
-            if ($groupTotal === 0) {
-                continue;
-            }
-
-            $carve = min($remaining, $groupTotal);
-            $remaining -= $carve;
-            $unassigned = $carve;
-            $remainders = [];
-            foreach ($ids as $claimId => $amount) {
-                $product = self::multiplyExactly($carve, $amount);
-                $share = intdiv($product, $groupTotal);
-                $allocated[$claimId] -= $share;
-                $unassigned -= $share;
-                $remainders[$claimId] = $product % $groupTotal;
-            }
-            if ($unassigned > 0) {
-                $order = array_keys($ids);
-                usort($order, static function (int|string $a, int|string $b) use ($remainders): int {
-                    $remainderOrder = $remainders[$b] <=> $remainders[$a];
-
-                    return $remainderOrder !== 0 ? $remainderOrder : (string) $a <=> (string) $b;
-                });
-                foreach ($order as $claimId) {
-                    if ($unassigned === 0) {
-                        break;
-                    }
-                    if ($allocated[$claimId] === 0) {
-                        continue;
-                    }
-                    $allocated[$claimId]--;
-                    $unassigned--;
-                }
-            }
-            if ($remaining === 0) {
-                break;
-            }
-        }
-
-        return $allocated;
-    }
-
-    /**
-     * Obrácené pořadí uspokojování z první třetiny.
-     *
-     * @param list<DeductionClaim> $claims
-     * @return list<list<DeductionClaim>>
-     */
-    private function reverseFirstPoolOrder(array $claims): array
-    {
-        return array_reverse($this->priorities->resolve($claims));
-    }
-
 
     /**
      * @param list<DeductionClaim> $claims
@@ -1154,7 +1359,12 @@ final class GarnishmentCalculator
             if (!$input->insolvency->decisionVerified) {
                 $issues[] = 'insolvency_decision_not_verified';
             }
-            if (!$input->insolvency->recipientVerified) {
+            // Příjemce se ověřuje jen tam, kam se platí. Při pouhém zahájení
+            // řízení se sražené částky deponují a nikam neodcházejí, takže
+            // není čí účet ověřovat — vyžadovat ho by běh zastavilo zbytečně.
+            if ($input->insolvency->mode->redirectsPaymentToAdministrator()
+                && !$input->insolvency->recipientVerified
+            ) {
                 $issues[] = 'insolvency_recipient_not_verified';
             }
             if ($input->insolvency->mode->redirectsPaymentToAdministrator()
@@ -1169,9 +1379,6 @@ final class GarnishmentCalculator
             }
             foreach ($this->concurrentEnforcementIssues($activeClaims, $input) as $issue) {
                 $issues[] = $issue;
-            }
-            if ($input->insolvency->mode === InsolvencyMode::AlertOnly) {
-                $issues[] = 'insolvency_alert_cannot_redirect_payment';
             }
         } elseif ($input->insolvency->courtDeterminedAmountMinorUnits !== null) {
             $issues[] = 'court_determined_amount_without_insolvency';
@@ -1215,9 +1422,11 @@ final class GarnishmentCalculator
      * Od schválení oddlužení tedy exekuce nedostane nic a nemá se ani co
      * deponovat: celá zabavitelná část patří insolvenčnímu správci. Právě
      * proto se tahle úleva váže na režimy, ve kterých už výrok soudu existuje
-     * ({@see InsolvencyMode::redirectsPaymentToAdministrator()}). Pouhé
-     * upozornění na zahájené řízení zůstává fail-closed: tam se podle R 4/2020
-     * sráží a DEPONUJE, a deponaci mzdové jádro neumí.
+     * ({@see InsolvencyMode::redirectsPaymentToAdministrator()}). Při pouhém
+     * zahájení řízení se podle R 4/2020 sráží v rozsahu dosavadních exekucí
+     * a celá částka se DEPONUJE ({@see InsolvencyMode::depositsEnforcementDeductions()});
+     * souběh tam není důvod k ručnímu posouzení, protože se nikomu nic
+     * nevyplácí a depozitum uvolní až rozhodnutí.
      *
      * Starší exekuce se tím neruší, jen se nevykonává — v rejstříku zůstává
      * evidovaná (v agendě případů stav

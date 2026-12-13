@@ -68,7 +68,7 @@ final class SendTestEmailAction
         try {
             $pdfPath = $this->renderer->render($id, false, $userId);
         } catch (\Throwable $e) {
-            return Json::error($response, 'pdf_failed', 'Nepodařilo se vygenerovat PDF: ' . $e->getMessage(), 500);
+            return Json::internalError($response, 'pdf_failed', 'Nepodařilo se vygenerovat PDF: ' . $e->getMessage(), 500);
         }
 
         $locale = (string) ($invoice['language'] ?? 'cs');
@@ -77,7 +77,7 @@ final class SendTestEmailAction
         // Test send — přibalíme i uživatelské přílohy, ať uživatel vidí, co reálně odejde.
         $supplierId = (int) ($invoice['supplier_id'] ?? 0);
         $emailAttachments = [
-            ['path' => $pdfPath, 'name' => basename($pdfPath), 'contentType' => 'application/pdf'],
+            $this->varsBuilder->pdfAttachment($invoice, $pdfPath),
         ];
         foreach ($this->attachments->listForInvoice($id) as $att) {
             $path = $this->attachments->pathFor($supplierId, $id, (string) $att['filename']);
@@ -101,6 +101,7 @@ final class SendTestEmailAction
                 [],
                 $emailAttachments,
                 $userId,
+                templateSupplierId: (int) $invoice['supplier_id'],
             );
         } catch (\Throwable $e) {
             $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);

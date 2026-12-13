@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import { ref, computed, onMounted, onUnmounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { useIsPhone } from '@/composables/useIsPhone'
+import RowActionsMenu, { type RowAction } from '@/components/ui/RowActionsMenu.vue'
 import { useI18n } from 'vue-i18n'
-import { bankApi, type BankStatement, type BankAccountOption, type ImportResult, type AmbiguousAccount } from '@/api/bank'
+import { bankApi, type BankStatement, type BankAccountOption, type ImportResult, type AmbiguousAccount, type IgnoreNoticePreview, type IgnoreNoticeDecision } from '@/api/bank'
 import { clientsApi, type Client } from '@/api/clients'
 import type { AxiosError } from 'axios'
 import { formatMoney, formatDate } from '@/composables/useFormat'
@@ -12,6 +15,7 @@ import { bankReconciliationCandidates } from '@/utils/bankConnectionError'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
+import Modal from '@/components/ui/Modal.vue'
 import FilterBar, { type FilterChip } from '@/components/ui/FilterBar.vue'
 import SavedFiltersMenu from '@/components/ui/SavedFiltersMenu.vue'
 import { useSavedFilters, savedFilterTone, type SavedFilterTone } from '@/composables/useSavedFilters'
@@ -33,7 +37,8 @@ const toast = useToast()
 const authStore = useAuthStore()
 const supplierStore = useSupplierStore()
 const isAdmin = computed(() => authStore.isCompanyAdminRole)
-const isDoubleEntry = computed(() => authStore.hasCommercialFeatures && supplierStore.currentSupplier?.accounting_mode === 'double_entry')
+const isDoubleEntry = computed(() => !authStore.isClientRole && authStore.hasCommercialFeatures && supplierStore.currentSupplier?.accounting_mode === 'double_entry'
+  && supplierStore.currentSupplier?.accounting_enabled !== false)
 
 const router = useRouter()
 const route = useRoute()
@@ -109,7 +114,7 @@ const activeFilterCount = computed(() => {
 })
 function accountLabel(a: BankAccountOption): string {
   const num = formatAccountNumber(a.account_number, a.bank_code)
-  return a.label ? `${num} — ${a.label}` : num
+  return a.label ? `${num} - ${a.label}` : num
 }
 // „Filtr je aktivní" = zúžení oproti zobrazení všeho (rok ≠ vše / měsíc / účet).
 const filtersActive = computed(() => yearFilter.value !== '' || monthFilter.value !== '' || accountFilter.value !== ''
@@ -204,6 +209,8 @@ const scanning = ref(false)
 const scanConfigured = ref(false)
 const lastResult = ref<ImportResult | null>(null)
 const error = ref('')
+// Výpisy, jejichž pohyby import uložil, ale nezpracoval — přes celý scope, ne stránku.
+const processingFailedStatements = ref(0)
 
 // #167: výpis u víceměnového účtu se sdíleným číslem účtu — server vrátí 409
 // `ambiguous_account_currency` se seznamem měnových variant; necháme uživatele zvolit
@@ -304,6 +311,7 @@ async function load() {
     years.value = r.years
     accounts.value = r.accounts
     scanConfigured.value = r.scan_configured
+    processingFailedStatements.value = r.processing_failed_statements ?? 0
   } finally { loading.value = false }
 }
 
@@ -405,8 +413,24 @@ function statementDateLabel(s: BankStatement): string {
     : formatDate(s.statement_date)
 }
 
+// Avízo převzaté oficiálním výpisem je vyřešené: jeho pohyb už nese výpis.
 function resolvedCount(s: BankStatement): number {
-  return s.matched_count + (s.non_invoice_count ?? 0)
+  return s.matched_count + (s.non_invoice_count ?? 0) + (s.superseded_count ?? 0)
+}
+
+function isNoticeStatement(s: BankStatement): boolean {
+  return s.source === 'email_notice' || s.source === 'idoklad'
+}
+
+// Avízový výpis smaže stejně jako backend každý s bankou k zápisu (ne klient); dokud
+// na něm visí spárovaná položka, backend smazání odmítne, proto je tlačítko neaktivní.
+function canDeleteStatement(s: BankStatement): boolean {
+  if (s.api_month) return false
+  return isNoticeStatement(s) ? !authStore.isClientRole && authStore.canWrite('bank') : isAdmin.value
+}
+
+function deleteBlocked(s: BankStatement): boolean {
+  return isNoticeStatement(s) && s.matched_count > 0
 }
 
 function isFullyResolved(s: BankStatement): boolean {
@@ -446,6 +470,31 @@ async function onDelete(s: BankStatement, ev: MouseEvent) {
 
 // Stažení jde přes axios, aby nesl hlavičku X-Supplier-Id. Holý <a href> ji nepošle
 // a server by u výpisu jiné než výchozí firmy vrátil not_found.
+// Telefon: karta výpisu bez názvu souboru, stažení GPC/PDF i smazání v „…"
+// (smazání tak nikdy nesedí hned vedle stahování).
+const isPhone = useIsPhone()
+function phoneStatementActions(s: BankStatement): RowAction[] {
+  const gpcUrl = statementGpcUrl(s)
+  return [
+    {
+      key: 'gpc', label: t('bank.download_gpc'), icon: 'download', variant: 'neutral',
+      run: () => downloadStatementFile(gpcUrl, 'vypis.gpc'),
+      show: statementHasGpc(s), disabled: !gpcUrl, disabledReason: gpcUrl ? undefined : t(statementGpcTitle(s)),
+    },
+    {
+      key: 'pdf', label: t('bank.download_pdf'), icon: 'download', variant: 'neutral',
+      run: () => downloadStatementFile(bankApi.pdfUrl(s.id), 'vypis.pdf'),
+      show: s.has_pdf,
+    },
+    {
+      key: 'delete', label: t('bank.delete'), icon: 'trash', variant: 'danger',
+      run: () => onDelete(s, new MouseEvent('click')),
+      show: canDeleteStatement(s), disabled: deleteBlocked(s),
+      disabledReason: deleteBlocked(s) ? t('bank.statement_delete_has_matches') : undefined,
+    },
+  ]
+}
+
 async function downloadStatementFile(url: string | undefined, fallbackName: string) {
   if (!url) return
   try {
@@ -458,17 +507,48 @@ async function downloadStatementFile(url: string | undefined, fallbackName: stri
 // Jeden vstup pro GPC/ABO i PDF — rozhoduje se PER SOUBOR podle přípony (uživatel
 // může naráz vybrat mix obojího), backend endpointy zůstávají oddělené (GPC parser
 // vs bank-specifický PDF parser — Creditas/ČSOB/KB/Raiffeisenbank, viz BankStatementPdfParserRegistry).
+const ignorePreview = ref<(IgnoreNoticePreview & { fileName: string }) | null>(null)
+const ignoreSelected = ref<number[]>([])
+const allIgnoreSelected = computed(() => !!ignorePreview.value?.candidates.length
+  && ignorePreview.value.candidates.every(candidate => ignoreSelected.value.includes(candidate.index)))
+
+function toggleAllIgnoreSelected() {
+  ignoreSelected.value = allIgnoreSelected.value ? [] : (ignorePreview.value?.candidates.map(candidate => candidate.index) ?? [])
+}
+
+let ignoreResolver: ((decision: IgnoreNoticeDecision | null) => void) | null = null
+let disposed = false
+
+function finishIgnorePreview(decision: IgnoreNoticeDecision | null) {
+  ignorePreview.value = null
+  ignoreResolver?.(decision)
+  ignoreResolver = null
+}
+
+function confirmIgnorePreview() {
+  if (!ignorePreview.value) return
+  finishIgnorePreview({ fingerprint: ignorePreview.value.fingerprint, selected: [...ignoreSelected.value] })
+}
+
+onBeforeUnmount(() => {
+  disposed = true
+  finishIgnorePreview(null)
+  cancelAmbiguity()
+  cancelReconciliation()
+})
+
 async function uploadStatementFile(file: File): Promise<ImportResult | null> {
   const isPdf = file.name.toLowerCase().endsWith('.pdf')
   let accountId: number | undefined
   let reconciliationConfirmations: string[] = []
   let accountPrompted = false
+  let decision: IgnoreNoticeDecision | undefined
 
-  while (true) {
+  while (!disposed) {
     try {
       return isPdf
-        ? await bankApi.importPdf(file, accountId)
-        : await bankApi.upload(file, accountId, reconciliationConfirmations)
+        ? await bankApi.importPdf(file, accountId, decision)
+        : await bankApi.upload(file, accountId, reconciliationConfirmations, decision)
     } catch (e) {
       const accounts = ambiguousCandidates(e)
       if (accounts && !accountPrompted) {
@@ -487,9 +567,17 @@ async function uploadStatementFile(file: File): Promise<ImportResult | null> {
         continue
       }
 
-      throw e
+      const data = (e as AxiosError<{ error?: IgnoreNoticePreview & { code?: string } }>).response?.data?.error
+      if (data?.code !== 'ignored_notices_confirmation' || !Array.isArray(data.candidates)) throw e
+      if (disposed) return null
+      ignoreSelected.value = []
+      ignorePreview.value = { ...data, fileName: file.name }
+      const selected = await new Promise<IgnoreNoticeDecision | null>(resolve => { ignoreResolver = resolve })
+      if (selected === null) return null
+      decision = selected
     }
   }
+  return null
 }
 
 async function onFileSelected(e: Event) {
@@ -513,6 +601,7 @@ async function onFileSelected(e: Event) {
 
   const results: ImportResult[] = []
   for (const file of files) {
+    if (disposed) break
     try {
       const result = await uploadStatementFile(file)
       if (result !== null) results.push(result)
@@ -521,6 +610,7 @@ async function onFileSelected(e: Event) {
       errors.push(`${file.name}: ${apiErrorMessage(e)}`)
     }
   }
+  if (disposed) return
   // #19: `duplicate=true` = celý soubor (file_hash) je znovunahraný — očekávaná
   // duplicita, klidně jen do `duplicateCount` v souhrnu/banneru. Naproti tomu `warnings`
   // s kódem transactions_skipped_as_duplicate znamená JINAK NOVÝ výpis, u kterého
@@ -529,6 +619,10 @@ async function onFileSelected(e: Event) {
   // zůstat jen v odpovědi API / activity_logu.
   let attachedCount = 0
   let skippedDuplicateCount = 0
+  let skippedMigratedCount = 0
+  // Výpis je uložený, ale zpracování pohybů spadlo: uživatel to musí vědět hned,
+  // opakované nahrání téhož souboru už pohyby nezpracuje.
+  let processingFailedCount = 0
   for (const r of results) {
     if (r.duplicate) duplicateCount++
     else {
@@ -536,10 +630,25 @@ async function onFileSelected(e: Event) {
       else { okCount++; lastNonDuplicate = r }
       for (const w of r.warnings ?? []) {
         if (w.code === 'transactions_skipped_as_duplicate') skippedDuplicateCount += w.skipped ?? 0
+        if (w.code === 'transactions_skipped_as_migrated') skippedMigratedCount += w.skipped ?? 0
       }
+      if (r.processing_failed) processingFailedCount++
     }
   }
+  if (processingFailedCount > 0) {
+    toast.warning(files.length === 1
+      ? t('bank.warning.processing_failed')
+      : t('bank.warning.processing_failed_batch', { count: processingFailedCount }))
+  }
 
+  const transferred = results.reduce((sum, r) => sum + (r.ignored_transferred ?? 0), 0)
+  if (transferred > 0) toast.success(t('bank.ignore_transfer.done', { count: transferred }))
+  // Výpisy k účtům jiných firem uživatele se naimportovaly do nich, v tomto seznamu nejsou.
+  const elsewhere = results.filter(r => r.target_supplier_id)
+  if (elsewhere.length > 0) {
+    const companies = [...new Set(elsewhere.map(r => r.target_supplier_name).filter(Boolean))].join(', ')
+    toast.info(t('bank.imported_to_other_company', { n: elsewhere.length, companies }))
+  }
   await load()
 
   // Single-file mode: zachovat původní UX (redirect na detail nové faktury)
@@ -554,6 +663,25 @@ async function onFileSelected(e: Event) {
         parsed: skippedWarning.parsed ?? lastNonDuplicate.parsed_transactions ?? 0,
         inserted: skippedWarning.inserted ?? lastNonDuplicate.transactions,
         skipped: skippedWarning.skipped ?? lastNonDuplicate.skipped_duplicates ?? 0,
+      }))
+    }
+    const migrated = lastNonDuplicate.warnings?.find(w => w.code === 'transactions_skipped_as_migrated')
+    if (migrated) {
+      toast.warning(t('bank.warning.transactions_skipped_as_migrated', {
+        skipped: migrated.skipped ?? 0,
+        since: formatDate(migrated.since ?? ''),
+        until: formatDate(migrated.until ?? ''),
+      }))
+    }
+    const rebased = lastNonDuplicate.warnings?.find(w => w.code === 'imported_balances_rebased'
+      || w.code === 'imported_balances_rebase_held' || w.code === 'imported_balances_rebase_mixed')
+    if (rebased) {
+      const currency = rebased.currency ?? 'CZK'
+      toast.warning(t(`bank.warning.${rebased.code}`, {
+        statements: rebased.statements ?? 0,
+        shift: formatMoney(rebased.shift ?? 0, currency),
+        opening: formatMoney(rebased.opening ?? 0, currency),
+        sources: (rebased.sources ?? []).join(', '),
       }))
     }
     router.push(`/bank/${lastNonDuplicate.statement_id}`)
@@ -572,11 +700,16 @@ async function onFileSelected(e: Event) {
     if (skippedDuplicateCount > 0) {
       toast.warning(t('bank.warning.transactions_skipped_as_duplicate_batch', { count: skippedDuplicateCount }))
     }
+    if (skippedMigratedCount > 0) {
+      toast.warning(t('bank.warning.transactions_skipped_as_migrated_batch', { count: skippedMigratedCount }))
+    }
   }
 
   uploading.value = false
   if (input) input.value = ''
 }
+useWindowRefresh(() => load(),
+  () => !uploading.value && !scanning.value && !ambiguityModal.value && !reconciliationModal.value)
 </script>
 
 <template>
@@ -586,16 +719,16 @@ async function onFileSelected(e: Event) {
         <h1 class="text-2xl font-semibold">{{ t('bank.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('bank.subtitle') }}</p>
       </div>
-      <div class="flex items-center gap-2 ml-auto">
-        <button v-if="authStore.canWrite('bank.import') && scanConfigured" @click="onScan" :disabled="scanning"
+      <div class="flex flex-wrap items-center gap-2 ml-auto">
+        <button v-if="!authStore.isClientRole && authStore.canWrite('bank.import') && scanConfigured" @click="onScan" :disabled="scanning"
           :class="btnOutline('neutral')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
           {{ scanning ? '…' : t('bank.scan_folder') }}
         </button>
-        <label v-if="authStore.canWrite('bank.import')" :class="btnFilled('primary')" :title="t('bank.upload_hint')">
+        <label v-if="authStore.canWrite('bank.import') && (!authStore.isClientRole || (authStore.canWrite('invoices.mark_paid') && authStore.canWrite('purchase_invoices.transition')))" :class="btnFilled('primary')" :title="t('bank.upload_hint')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
           {{ uploading ? '…' : t('bank.upload_gpc') }}
-          <input type="file" accept=".gpc,.txt,.pdf,*/*" multiple class="hidden" @change="onFileSelected" />
+          <input type="file" accept=".gpc,.txt,.pdf,*/*" multiple :disabled="uploading" class="hidden" @change="onFileSelected" />
         </label>
       </div>
     </div>
@@ -677,6 +810,7 @@ async function onFileSelected(e: Event) {
         >{{ accountLabel(a) }}</option>
       </select>
       <SearchableSelect
+        v-if="!authStore.isClientRole || authStore.canRead('clients')"
         v-model="counterpartySelection"
         class="w-64 max-w-full"
         remote
@@ -719,6 +853,12 @@ async function onFileSelected(e: Event) {
       {{ error }}
     </div>
 
+    <div v-if="processingFailedStatements > 0" role="alert" data-testid="statements-processing-failed"
+      class="mb-4 flex items-start gap-2 rounded-lg border border-warning-200 bg-warning-50 px-4 py-2.5 text-sm text-warning-800">
+      <svg class="w-4 h-4 shrink-0 mt-0.5 text-warning-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
+      <span>{{ t('bank.processing_failed_summary', { count: processingFailedStatements }) }}</span>
+    </div>
+
     <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
     <EmptyState v-else-if="!statements.length && filtersActive" boxed variant="filtered"
@@ -751,7 +891,7 @@ async function onFileSelected(e: Event) {
             </td>
           </tr>
           <tr v-for="s in group.items" :key="s.id" @click="router.push(`/bank/${s.id}`)" class="cursor-pointer hover:bg-neutral-50">
-            <td class="px-3 py-2 text-xs">
+            <td class="px-3 py-2">
               <span class="inline-flex flex-wrap items-center gap-1.5">
                 <RouterLink class="row-link" :to="`/bank/${s.id}`" @click.stop @auxclick.stop>{{ statementDateLabel(s) }}</RouterLink>
                 <span v-if="s.source === 'email_notice'" :title="t('bank.email_notice_hint')"
@@ -767,18 +907,23 @@ async function onFileSelected(e: Event) {
                   {{ t('bank.pdf_source_badge') }}
                 </span>
                 <span v-if="s.statement_number" class="text-neutral-400">#{{ s.statement_number }}</span>
+                <span v-if="s.processing_failed" data-testid="statement-processing-failed-badge"
+                  :title="t('bank.processing_failed_badge_hint', { count: s.unprocessed_count ?? 0 })"
+                  class="text-[10px] px-1.5 py-0.5 rounded bg-warning-50 text-warning-600 font-medium whitespace-nowrap">
+                  {{ t('bank.processing_failed_badge') }}
+                </span>
               </span>
             </td>
-            <td class="px-3 py-2 text-xs">
+            <td class="px-3 py-2">
               <div class="font-mono">{{ formatAccountNumber(s.account_number, s.bank_code) }}</div>
-              <div v-if="s.account_label" class="text-neutral-400 mt-0.5">{{ s.account_label }}</div>
+              <div v-if="s.account_label" class="text-xs text-neutral-400 mt-0.5">{{ s.account_label }}</div>
             </td>
             <td class="px-3 py-2">
               <span v-if="s.currency" class="text-xs px-2 py-0.5 rounded bg-neutral-100 text-neutral-700 font-medium">{{ s.currency }}</span>
               <span v-else class="text-xs text-neutral-400">—</span>
             </td>
             <td class="px-3 py-2 text-xs text-neutral-600 truncate max-w-xs">{{ s.file_name }}</td>
-            <td class="px-3 py-2 text-right font-mono text-xs">{{ statementClosingBalance(s) == null ? '-' : formatMoney(statementClosingBalance(s), s.currency ?? 'CZK') }}</td>
+            <td class="px-3 py-2 text-right font-mono">{{ statementClosingBalance(s) == null ? '-' : formatMoney(statementClosingBalance(s), s.currency ?? 'CZK') }}</td>
             <td class="px-3 py-2 text-center">{{ s.transaction_count }}</td>
             <td class="px-3 py-2 text-center">
               <span v-if="s.unposted_count > 0" class="text-xs px-2 py-0.5 rounded bg-warning-50 text-warning-600 font-medium">
@@ -793,7 +938,7 @@ async function onFileSelected(e: Event) {
               </span>
             </td>
             <td class="px-3 py-2 text-right whitespace-nowrap">
-              <div class="inline-flex flex-wrap items-center gap-1.5">
+              <div class="inline-flex flex-wrap items-center gap-1.5" @click.stop>
                 <button v-if="statementHasGpc(s)" type="button" data-testid="statement-gpc"
                    @click.stop="downloadStatementFile(statementGpcUrl(s), 'vypis.gpc')"
                    :aria-disabled="!statementGpcUrl(s) || undefined" :tabindex="statementGpcUrl(s) ? undefined : -1"
@@ -810,9 +955,10 @@ async function onFileSelected(e: Event) {
                   <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
                   PDF
                 </button>
-                <button v-if="isAdmin && !s.api_month" type="button" @click="onDelete(s, $event)"
-                   :title="t('bank.delete')"
-                   class="cursor-pointer inline-flex w-7 h-7 items-center justify-center text-neutral-400 hover:text-danger-500 hover:bg-danger-50 border border-transparent hover:border-danger-200 rounded">
+                <button v-if="canDeleteStatement(s)" type="button" data-testid="statement-delete" @click="onDelete(s, $event)"
+                   :disabled="deleteBlocked(s)"
+                   :title="deleteBlocked(s) ? t('bank.statement_delete_has_matches') : t('bank.delete')"
+                   class="cursor-pointer inline-flex w-7 h-7 items-center justify-center text-neutral-400 hover:text-danger-500 hover:bg-danger-50 border border-transparent hover:border-danger-200 rounded disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-neutral-400 disabled:hover:border-transparent">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M1 7h22M9 7V4a1 1 0 011-1h4a1 1 0 011 1v3"/></svg>
                 </button>
               </div>
@@ -853,7 +999,7 @@ async function onFileSelected(e: Event) {
           </div>
           <div class="font-mono text-xs text-neutral-500 mt-0.5">{{ formatAccountNumber(s.account_number, s.bank_code) }}</div>
           <div v-if="s.account_label" class="text-xs text-neutral-400">{{ s.account_label }}</div>
-          <div class="text-xs text-neutral-500 truncate mt-0.5">{{ s.file_name }}</div>
+          <div v-if="!isPhone" class="text-xs text-neutral-500 truncate mt-0.5">{{ s.file_name }}</div>
           <div class="flex items-baseline justify-between gap-2 mt-2">
             <span class="text-xs text-neutral-500">{{ s.transaction_count }} transakcí</span>
             <span class="text-xs px-2 py-0.5 rounded font-medium whitespace-nowrap"
@@ -864,7 +1010,13 @@ async function onFileSelected(e: Event) {
           <div v-if="s.unposted_count > 0" class="mt-1 text-xs text-warning-600 font-medium">
             {{ t('bank.unposted_count', { count: s.unposted_count }) }}
           </div>
-          <div class="flex flex-wrap items-center gap-1.5 mt-2">
+          <div v-if="s.processing_failed" class="mt-1 text-xs text-warning-600 font-medium">
+            {{ t('bank.processing_failed_badge_hint', { count: s.unprocessed_count ?? 0 }) }}
+          </div>
+          <div v-if="isPhone" class="flex justify-end -mt-1 [&_button]:min-h-10 [&_button]:min-w-10" data-testid="statement-phone-actions" @click.stop>
+            <RowActionsMenu :actions="phoneStatementActions(s)" :inline-count="0" />
+          </div>
+          <div v-else class="flex flex-wrap items-center gap-1.5 mt-2" @click.stop>
             <button v-if="statementHasGpc(s)" type="button" data-testid="statement-gpc"
                @click.stop="downloadStatementFile(statementGpcUrl(s), 'vypis.gpc')"
                :aria-disabled="!statementGpcUrl(s) || undefined" :tabindex="statementGpcUrl(s) ? undefined : -1"
@@ -881,8 +1033,10 @@ async function onFileSelected(e: Event) {
               <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
               PDF
             </button>
-            <button v-if="isAdmin && !s.api_month" type="button" @click="onDelete(s, $event)"
-               class="cursor-pointer inline-flex items-center gap-1 px-2 h-7 text-xs border border-danger-500/40 text-danger-600 hover:bg-danger-50 rounded">
+            <button v-if="canDeleteStatement(s)" type="button" data-testid="statement-delete-mobile" @click="onDelete(s, $event)"
+               :disabled="deleteBlocked(s)"
+               :title="deleteBlocked(s) ? t('bank.statement_delete_has_matches') : undefined"
+               class="cursor-pointer inline-flex items-center gap-1 px-2 h-7 text-xs border border-danger-500/40 text-danger-600 hover:bg-danger-50 rounded disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent">
               <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M1 7h22M9 7V4a1 1 0 011-1h4a1 1 0 011 1v3"/></svg>
               {{ t('bank.delete') }}
             </button>
@@ -948,4 +1102,29 @@ async function onFileSelected(e: Event) {
       </div>
     </div>
   </div>
+  <Modal v-if="ignorePreview" :title="t('bank.ignore_transfer.title')" width-class="max-w-2xl" @close="finishIgnorePreview(null)">
+    <p class="font-medium mb-2 break-words">{{ ignorePreview.fileName }}</p>
+    <p class="text-sm text-neutral-600 mb-4">{{ t('bank.ignore_transfer.intro') }}</p>
+    <p v-if="ignorePreview.candidates.length === 0" class="text-sm mb-4">{{ t('bank.ignore_transfer.changed') }}</p>
+    <label v-if="ignorePreview.candidates.length" class="flex items-center gap-3 mb-3 text-sm cursor-pointer">
+      <input type="checkbox" :checked="allIgnoreSelected" :indeterminate="ignoreSelected.length > 0 && !allIgnoreSelected" @change="toggleAllIgnoreSelected" />
+      <span>{{ t('common.select_all') }}</span>
+    </label>
+    <label v-for="candidate in ignorePreview.candidates" :key="candidate.index" class="flex gap-3 p-3 border border-neutral-200 rounded-md mb-2 cursor-pointer">
+      <input v-model="ignoreSelected" type="checkbox" :value="candidate.index" class="mt-1 shrink-0" />
+      <span class="min-w-0 text-sm">
+        <span class="block font-medium">{{ formatMoney(candidate.amount, candidate.currency) }} · {{ candidate.counterparty || candidate.counterparty_account }}</span>
+        <span class="block">{{ t('bank.ignore_transfer.dates', { statement: formatDate(candidate.posted_at), notice: formatDate(candidate.notice_date) }) }}</span>
+        <span class="block text-neutral-500">{{ t(candidate.reason === 'variable_symbol' ? 'bank.ignore_transfer.by_vs' : 'bank.ignore_transfer.by_account') }}: {{ candidate.variable_symbol || candidate.counterparty_account }}</span>
+        <span v-if="candidate.ignore_note" class="block whitespace-pre-wrap break-words">{{ t('bank.ignore_note_label') }}: {{ candidate.ignore_note }}</span>
+      </span>
+    </label>
+    <template #footer>
+      <div class="flex flex-wrap justify-end gap-2">
+        <button type="button" @click="finishIgnorePreview(null)" :class="btnOutline('neutral')" class="whitespace-nowrap"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>{{ t('common.cancel') }}</button>
+        <button type="button" @click="finishIgnorePreview({ skip: true })" :class="btnOutline('neutral')" class="whitespace-nowrap"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>{{ t('bank.ignore_transfer.skip') }}</button>
+        <button type="button" :disabled="ignoreSelected.length === 0" @click="confirmIgnorePreview" :class="btnFilled('primary')" class="whitespace-nowrap"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>{{ t('bank.ignore_transfer.confirm', { count: ignoreSelected.length }) }}</button>
+      </div>
+    </template>
+  </Modal>
 </template>

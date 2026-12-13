@@ -4,6 +4,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 const m = vi.hoisted(() => ({
   routeQuery: {} as Record<string, string | string[]>,
   routerReplace: vi.fn(),
+  routerPush: vi.fn(),
+  canWritePayrollSettings: false,
   listDocuments: vi.fn(),
   listAnnualDocuments: vi.fn(),
   peoplePage: vi.fn(),
@@ -16,6 +18,7 @@ const m = vi.hoisted(() => ({
   generateDocumentBatch: vi.fn(),
   documentBatch: vi.fn(),
   documentBatchItems: vi.fn(),
+  runDocumentBatch: vi.fn(),
   retryDocumentBatchItem: vi.fn(),
   enqueueAnnualDocumentBatch: vi.fn(),
   annualDocumentBatch: vi.fn(),
@@ -29,8 +32,10 @@ const m = vi.hoisted(() => ({
   documentSecureLinks: vi.fn(),
   sendDocumentSecureLink: vi.fn(),
   revokeDocumentSecureLink: vi.fn(),
+  sendRevisionPayslips: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
+  toastWarning: vi.fn(),
 }))
 
 // Stránka čte předvýběr z adresy (odkaz z karty zaměstnance), takže potřebuje
@@ -38,7 +43,7 @@ const m = vi.hoisted(() => ({
 vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-router')>()),
   useRoute: () => ({ query: m.routeQuery }),
-  useRouter: () => ({ replace: m.routerReplace }),
+  useRouter: () => ({ replace: m.routerReplace, push: m.routerPush }),
   // Stránka odkazuje na mzdové běhy. Bez routeru by `RouterLink` sáhl na
   // neexistující `router.resolve`, takže se nahrazuje kotvou s cílem v atributu.
   RouterLink: {
@@ -61,6 +66,7 @@ vi.mock('@/api/payroll', () => ({
     generateDocumentBatch: m.generateDocumentBatch,
     documentBatch: m.documentBatch,
     documentBatchItems: m.documentBatchItems,
+    runDocumentBatch: m.runDocumentBatch,
     retryDocumentBatchItem: m.retryDocumentBatchItem,
     enqueueAnnualDocumentBatch: m.enqueueAnnualDocumentBatch,
     annualDocumentBatch: m.annualDocumentBatch,
@@ -74,17 +80,19 @@ vi.mock('@/api/payroll', () => ({
     documentSecureLinks: m.documentSecureLinks,
     sendDocumentSecureLink: m.sendDocumentSecureLink,
     revokeDocumentSecureLink: m.revokeDocumentSecureLink,
+    sendRevisionPayslips: m.sendRevisionPayslips,
   },
 }))
 
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
-    canWrite: (permission: string) => permission === 'payroll.documents',
+    canWrite: (permission: string) => permission === 'payroll.documents'
+      || (permission === 'payroll.settings' && m.canWritePayrollSettings),
   }),
 }))
 
 vi.mock('@/composables/useToast', () => ({
-  useToast: () => ({ success: m.toastSuccess, error: m.toastError }),
+  useToast: () => ({ success: m.toastSuccess, error: m.toastError, warning: m.toastWarning }),
 }))
 
 // `useTablePrefs` táhne @/i18n, které volá skutečné `createI18n` — továrna
@@ -158,6 +166,7 @@ describe('PayrollDocuments', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     m.routeQuery = {}
+    m.canWritePayrollSettings = false
     m.listDocuments.mockResolvedValue({
       period: '2026-07',
       revisions: [{
@@ -427,6 +436,130 @@ describe('PayrollDocuments', () => {
     )
   })
 
+  it('shows the batch queued by run approval instead of an empty list, with a way to start a stalled queue', async () => {
+    const list = await m.listDocuments()
+    m.listDocuments.mockResolvedValue({
+      ...list,
+      items: [],
+      total: 0,
+      revisions: list.revisions.map((revision: Record<string, unknown>) => ({ ...revision, open_batch_id: 81 })),
+    })
+    m.documentBatch.mockResolvedValue({
+      ...(await m.documentBatch()),
+      status: 'queued',
+      succeeded_count: 0,
+      failed_count: 0,
+      worker_stalled: true,
+    })
+    m.documentBatch.mockClear()
+
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+
+    expect(m.documentBatch).toHaveBeenCalledWith(81)
+    expect(wrapper.find('[data-test="document-batch-report"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="document-batch-start-worker"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  // Průběh dávky nesou stav a počty. Seznam položek se dřív stahoval celý při
+  // každém přírůstku hotových pásek (u 150 osob všechny položky každých 2,5 s).
+  it('follows progress by counts and does not refetch every batch item on each tick', async () => {
+    vi.useFakeTimers()
+    try {
+      const list = await m.listDocuments()
+      m.listDocuments.mockResolvedValue({
+        ...list,
+        items: [],
+        total: 0,
+        revisions: list.revisions.map((revision: Record<string, unknown>) => ({ ...revision, open_batch_id: 81 })),
+      })
+      const base = await m.documentBatch()
+      let done = 0
+      m.documentBatch.mockImplementation(async () => ({
+        ...base,
+        status: 'running',
+        item_count: 150,
+        succeeded_count: done,
+        failed_count: 0,
+        worker_stalled: false,
+      }))
+      m.documentBatchItems.mockClear()
+
+      const wrapper = mount(PayrollDocuments)
+      await flushPromises()
+      expect(m.documentBatchItems).not.toHaveBeenCalled()
+      const details = wrapper.get('[data-test="document-batch-details"]')
+      ;(details.element as HTMLDetailsElement).open = true
+      await details.trigger('toggle')
+      await flushPromises()
+      expect(m.documentBatchItems).toHaveBeenCalledTimes(1)
+
+      // Tři dotazy na stav po 2,5 s, pokaždé o deset hotových pásek víc.
+      for (let tick = 0; tick < 3; tick++) {
+        done += 10
+        await vi.advanceTimersByTimeAsync(2500)
+        await flushPromises()
+      }
+      expect(wrapper.get('[data-test="document-batch-report"]').find('[role="progressbar"]').attributes('aria-valuenow')).toBe('30')
+      expect(m.documentBatchItems).toHaveBeenCalledTimes(1)
+
+      // Po deseti sekundách se řádky obnoví, aby za průběhem nezůstaly stát.
+      done += 10
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushPromises()
+      expect(m.documentBatchItems).toHaveBeenCalledTimes(2)
+
+      // Chyba položky se ukáže hned: jde zopakovat.
+      m.documentBatch.mockImplementation(async () => ({
+        ...base, status: 'running', item_count: 150, succeeded_count: done, failed_count: 1, worker_stalled: false,
+      }))
+      await vi.advanceTimersByTimeAsync(2500)
+      await flushPromises()
+      expect(m.documentBatchItems).toHaveBeenCalledTimes(3)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // Server hlásí frontu jako stojící ještě chvíli po ručním spuštění, takže
+  // tlačítko zůstávalo aktivní a šlo zmáčknout podruhé.
+  it('locks the start button after the queue was started by hand', async () => {
+    const list = await m.listDocuments()
+    m.listDocuments.mockResolvedValue({
+      ...list,
+      items: [],
+      total: 0,
+      revisions: list.revisions.map((revision: Record<string, unknown>) => ({ ...revision, open_batch_id: 81 })),
+    })
+    m.documentBatch.mockResolvedValue({
+      ...(await m.documentBatch()),
+      status: 'queued',
+      succeeded_count: 0,
+      failed_count: 0,
+      worker_stalled: true,
+    })
+    m.runDocumentBatch.mockResolvedValue({})
+
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+    const button = wrapper.get('[data-test="document-batch-start-worker"]')
+    expect(button.attributes('disabled')).toBeUndefined()
+
+    await button.trigger('click')
+    await flushPromises()
+
+    expect(m.runDocumentBatch).toHaveBeenCalledTimes(1)
+    const locked = wrapper.get('[data-test="document-batch-start-worker"]')
+    expect(locked.attributes('disabled')).toBeDefined()
+    expect(locked.text()).toBe('payroll.documents.batch_worker_running')
+    await locked.trigger('click')
+    await flushPromises()
+    expect(m.runDocumentBatch).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('polls asynchronous progress and retries one failed person', async () => {
     const wrapper = mount(PayrollDocuments)
     await flushPromises()
@@ -436,7 +569,12 @@ describe('PayrollDocuments', () => {
 
     const report = wrapper.get('[data-test="document-batch-report"]')
     expect(m.documentBatch).toHaveBeenCalledWith(81)
-    expect(m.documentBatchItems).toHaveBeenCalledWith(81, { limit: 100, offset: 0 })
+    expect(m.documentBatchItems).not.toHaveBeenCalled()
+    const details = wrapper.get('[data-test="document-batch-details"]')
+    ;(details.element as HTMLDetailsElement).open = true
+    await details.trigger('toggle')
+    await flushPromises()
+    expect(m.documentBatchItems).toHaveBeenCalledWith(81, { limit: 25, offset: 0 })
     expect(report.text()).toContain('Testovací Zaměstnanec')
     expect(report.text()).toContain('Chybí povinný podklad výplatní pásky.')
     expect(report.text()).toContain('payroll.documents.batch_progress')
@@ -447,6 +585,24 @@ describe('PayrollDocuments', () => {
     await wrapper.get('[data-test="retry-document-batch-item"]').trigger('click')
     await flushPromises()
     expect(m.retryDocumentBatchItem).toHaveBeenCalledWith(81, 91)
+    wrapper.unmount()
+  })
+
+  it('uses one pair of payslip actions and the selected payroll office revision', async () => {
+    const list = await m.listDocuments()
+    const [first] = list.revisions
+    m.listDocuments.mockResolvedValue({ ...list, revisions: [
+      first, { ...first, run_id: 38, revision_id: 48, revision_no: 3, office_name: 'Druhá účtárna' },
+    ] })
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+    expect(wrapper.find('[data-test="generate-document-batch"]').exists()).toBe(false)
+    await wrapper.get('[data-test="document-batch-revision"]').setValue('48')
+    expect(wrapper.findAll('[data-test="generate-document-batch"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-test="send-revision-payslips"]')).toHaveLength(1)
+    await wrapper.get('[data-test="generate-document-batch"]').trigger('click')
+    await flushPromises()
+    expect(m.generateDocumentBatch).toHaveBeenCalledWith(38, 48)
     wrapper.unmount()
   })
 
@@ -980,6 +1136,67 @@ describe('PayrollDocuments', () => {
     )
   })
 
+  it('při vypnutém doručování instalace nabídne návod i uživateli s právem měnit mzdovou politiku', async () => {
+    m.canWritePayrollSettings = true
+    m.sendDocumentSecureLink.mockRejectedValueOnce({
+      response: { data: { error: { reason: 'secure_delivery_disabled' } } },
+    })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+    await wrapper.get('[data-test="send-secure-link"]').trigger('click')
+    await flushPromises()
+
+    const [message, action] = m.toastError.mock.lastCall!
+    expect(message).toBe('payroll.documents.secure_delivery.reason.secure_delivery_disabled')
+    expect(action.label).toBe('payroll.documents.secure_delivery.open_guide')
+    action.handler()
+    expect(open).toHaveBeenCalledWith(
+      '/manual?ch=83_Dokumenty_a_vystupy#834-krok-za-krokem-rozeslat-vyplatni-pasky', '_blank', 'noopener',
+    )
+    expect(m.routerPush).not.toHaveBeenCalled()
+    open.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('při hromadném rozeslání odkáže na politiku zvoleného období', async () => {
+    m.routeQuery = { period: '2026-07' }
+    m.canWritePayrollSettings = true
+    m.sendRevisionPayslips.mockRejectedValueOnce({
+      response: { data: { error: { reason: 'employer_channel_unverified' } } },
+    })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+    await wrapper.get('[data-test="send-revision-payslips"]').trigger('click')
+    await flushPromises()
+
+    const [message, action] = m.toastError.mock.lastCall!
+    expect(message).toBe('payroll.documents.secure_delivery.reason.employer_channel_unverified')
+    expect(action.label).toBe('payroll.documents.secure_delivery.open_policy')
+    await action.handler()
+    expect(m.routerPush).toHaveBeenCalledWith({
+      name: 'payroll-settings', query: { tab: 'policies', period: '2026-07' },
+    })
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('bez oprávnění k úpravě politiky poradí, na koho se obrátit', async () => {
+    m.sendDocumentSecureLink.mockRejectedValueOnce({
+      response: { data: { error: { reason: 'employer_policy_missing' } } },
+    })
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+    await wrapper.get('[data-test="send-secure-link"]').trigger('click')
+    await flushPromises()
+
+    expect(m.toastError).toHaveBeenCalledWith(
+      'payroll.documents.secure_delivery.reason.employer_policy_missing payroll.documents.secure_delivery.ask_payroll_admin',
+    )
+    wrapper.unmount()
+  })
+
   /*
    * ─── Nahrazená verze dokumentu ────────────────────────────────────────────
    *
@@ -1193,5 +1410,55 @@ describe('PayrollDocuments', () => {
     expect(wrapper.find('[data-test="payroll-focus-notice"]').text())
       .not.toContain('payroll.agendas.focus.missing')
     expect(wrapper.find('[data-test="load-failed"]').exists()).toBe(true)
+  })
+
+  /*
+   * Hromadné rozeslání pásek: stovky lidí nejde obejít po jednom. Kdo se
+   * nerozeslal, musí zůstat na stránce i s důvodem — jinak účetní neví, komu
+   * pásku předat jinak.
+   */
+  it('rozešle pásky revize a vypíše, komu se neposlaly', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    m.sendRevisionPayslips.mockResolvedValue({
+      total: 3,
+      queued: 1,
+      already_queued: 1,
+      skipped: [{
+        document_id: 23,
+        employee_id: 33,
+        employee_name: 'Syntetická Papírová',
+        reason: 'employee_prefers_paper',
+        message: 'Zaměstnanec má v kartě zvolené předání na papíře.',
+      }],
+    })
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+
+    await wrapper.get('[data-test="send-revision-payslips"]').trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).toHaveBeenCalledOnce()
+    expect(m.sendRevisionPayslips).toHaveBeenCalledWith(11, 12)
+    const report = wrapper.get('[data-test="payslip-delivery-report"]')
+    expect(report.text()).toContain('payroll.documents.payslip_delivery.summary')
+    const skipped = wrapper.findAll('[data-test="payslip-delivery-skipped"]')
+    expect(skipped).toHaveLength(1)
+    expect(skipped[0].text()).toContain('Syntetická Papírová')
+    expect(skipped[0].text()).toContain('payroll.documents.secure_delivery.reason.employee_prefers_paper')
+    confirmSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('bez potvrzení pásky nerozešle', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const wrapper = mount(PayrollDocuments)
+    await flushPromises()
+
+    await wrapper.get('[data-test="send-revision-payslips"]').trigger('click')
+    await flushPromises()
+
+    expect(m.sendRevisionPayslips).not.toHaveBeenCalled()
+    confirmSpy.mockRestore()
+    wrapper.unmount()
   })
 })

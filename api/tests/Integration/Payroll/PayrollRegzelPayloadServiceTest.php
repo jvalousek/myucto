@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollRegzelRepository;
@@ -20,6 +19,7 @@ use MyInvoice\Service\Payroll\Submission\Regzel\RegzelXmlValidator;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Clock\MockClock;
 
 #[Group('integration')]
 final class PayrollRegzelPayloadServiceTest extends TestCase
@@ -38,7 +38,7 @@ final class PayrollRegzelPayloadServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         $this->repository = new PayrollRegzelRepository($this->db);
         $this->builder = new RegzelPayloadSnapshotBuilder($this->repository);
@@ -49,6 +49,7 @@ final class PayrollRegzelPayloadServiceTest extends TestCase
             new RegzelXmlGenerator(),
             new RegzelXmlValidator(new RegzelSchemaCatalog()),
             $this->encryption,
+            new MockClock('2026-12-31 23:59:59 Europe/Prague'),
         );
 
         $pdo = $this->db->pdo();
@@ -106,6 +107,33 @@ final class PayrollRegzelPayloadServiceTest extends TestCase
                 $pdo->rollBack();
             }
             $this->db->close();
+        }
+    }
+
+    public function testCsszNoLongerAcceptsRegzeldoplFromJanuary2027(): void
+    {
+        $service = new EmployerRegistrationService(
+            $this->repository,
+            $this->builder,
+            new RegzelXmlGenerator(),
+            new RegzelXmlValidator(new RegzelSchemaCatalog()),
+            $this->encryption,
+            // 31. 12. 2026 23:30 UTC je v Praze už 1. 1. 2027.
+            new MockClock('2026-12-31 23:30:00 UTC'),
+        );
+
+        try {
+            $service->prepareSupplementalInformation(
+                $this->supplierId,
+                $this->officeId,
+                'production',
+                'synthetic-regzel-2027',
+                $this->userId,
+            );
+            self::fail('REGZELDOPL od 1. 1. 2027 musí skončit chybou.');
+        } catch (RegzelValidationException $exception) {
+            self::assertSame('regzel_supplemental_discontinued', $exception->validationCode);
+            self::assertStringContainsString('ZREZAM', $exception->getMessage());
         }
     }
 

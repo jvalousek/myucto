@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission\Registration\Change;
 
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationEmploymentStatusCodebook;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationRelationshipDetailPolicy;
 
 /**
  * Průmět hlásitelných údajů ze zdrojů, které aplikace opravdu má.
@@ -49,7 +51,13 @@ final class PayrollRegistrationReportableProfileBuilder
         }
         foreach (['birth_number', 'ecp', 'vcp'] as $field) {
             if (array_key_exists($field, $identifiers)) {
-                $values["identifiers.{$field}"] = $this->text($identifiers[$field]);
+                // Snímek podání drží RČ číslicemi, živá karta s lomítkem;
+                // bez sjednocení by vznikla falešná změna rodného čísla.
+                $values["identifiers.{$field}"] = $field === 'birth_number'
+                    ? \MyInvoice\Service\Payroll\CzechBirthNumber::forSubmission(
+                        $this->text($identifiers[$field]),
+                    )
+                    : $this->text($identifiers[$field]);
             }
         }
         if ($a1Profile !== null) {
@@ -143,11 +151,39 @@ final class PayrollRegistrationReportableProfileBuilder
         ] as $field) {
             $values["employment.{$field}"] = $this->text($employment[$field] ?? null);
         }
+        // 2219 z iSMS ČSÚ je tisková chyba za 2119 (viz PayrollRegistrationEmploymentStatusCodebook).
+        $values['employment.employment_status_code'] = PayrollRegistrationEmploymentStatusCodebook::normalize(
+            $values['employment.employment_status_code'],
+        );
         foreach (['small_scale', 'continuous_operation', 'leadership'] as $field) {
             $values["employment.{$field}"] = $this->bool($employment[$field] ?? null);
         }
+        $values['employment.relationship_detail_code'] = $this->relationshipDetail(
+            $values['employment.activity_code'],
+            $values['employment.relationship_detail_code'],
+        );
 
         return $values;
+    }
+
+    /**
+     * Starší profil dohody nese bližší určení `null`, novější „1" — pro ČSSZ
+     * je to totéž. Bez sjednocení by se po novém uložení profilu hlásila
+     * změna, která žádnou není.
+     */
+    private function relationshipDetail(?string $activity, ?string $detail): ?string
+    {
+        if ($activity === null) {
+            return $detail;
+        }
+        try {
+            return PayrollRegistrationRelationshipDetailPolicy::requireForActivity(
+                $activity,
+                $detail,
+            );
+        } catch (\InvalidArgumentException) {
+            return $detail;
+        }
     }
 
     /**

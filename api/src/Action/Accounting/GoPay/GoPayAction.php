@@ -8,7 +8,9 @@ use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\Json;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\GoPay\GoPayClearingXmlParser;
 use MyInvoice\Service\Accounting\GoPay\GoPayException;
+use MyInvoice\Service\Accounting\GoPay\GoPayPendingService;
 use MyInvoice\Service\Accounting\GoPay\GoPayService;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
@@ -22,9 +24,38 @@ final class GoPayAction
 
     public function __construct(
         private readonly GoPayService $service,
+        private readonly GoPayPendingService $pending,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
     ) {}
+
+    public function pending(Request $request, Response $response): Response
+    {
+        try {
+            return Json::ok($response, $this->pending->overview($this->currentSupplierId($request)));
+        } catch (\Throwable $e) {
+            return $this->error($response, $e);
+        }
+    }
+
+    public function postPending(Request $request, Response $response): Response
+    {
+        if (!$this->requirePermission($request, $response, 'bank.post', AccessLevel::WRITE, $err)) {
+            return $err;
+        }
+        try {
+            $supplierId = $this->currentSupplierId($request);
+            $result = $this->pending->postPending($supplierId, $this->userId($request));
+            $this->log($request, 'gopay.pending_posted', null, [
+                'created' => $result['created'],
+                'posted' => $result['posted'],
+                'issue_count' => count($result['issues']),
+            ]);
+            return Json::ok($response, $result + ['overview' => $this->pending->overview($supplierId)]);
+        } catch (\Throwable $e) {
+            return $this->error($response, $e);
+        }
+    }
 
     public function settings(Request $request, Response $response): Response
     {
@@ -125,15 +156,15 @@ final class GoPayAction
         }
         $file = $request->getUploadedFiles()['file'] ?? null;
         if ($file === null || $file->getError() !== UPLOAD_ERR_OK) {
-            return Json::error($response, 'gopay.no_file', 'Vyber GoPay XML soubor.', 400);
+            return Json::error($response, 'gopay.no_file', 'Vyber GoPay XML vyúčtování nebo výpis XLS/XLSX.', 400);
         }
-        if (($file->getSize() ?? 0) > 2_097_152) {
-            return Json::error($response, 'gopay.invalid_file_size', 'GoPay XML překračuje limit 2 MB.', 413);
+        if (($file->getSize() ?? 0) > GoPayClearingXmlParser::MAX_BYTES) {
+            return Json::error($response, 'gopay.invalid_file_size', 'Soubor GoPay překračuje limit 32 MB.', 413);
         }
         try {
             $content = $file->getStream()->getContents();
-            if (strlen($content) > 2_097_152) {
-                return Json::error($response, 'gopay.invalid_file_size', 'GoPay XML překračuje limit 2 MB.', 413);
+            if (strlen($content) > GoPayClearingXmlParser::MAX_BYTES) {
+                return Json::error($response, 'gopay.invalid_file_size', 'Soubor GoPay překračuje limit 32 MB.', 413);
             }
             $uploadedPdf = $request->getUploadedFiles()['pdf'] ?? null;
             $pdf = $uploadedPdf instanceof UploadedFileInterface
@@ -142,7 +173,7 @@ final class GoPayAction
             $result = $this->service->import(
                 $this->currentSupplierId($request),
                 $this->userId($request),
-                $file->getClientFilename() ?: 'GoPay-clearing.xml',
+                $file->getClientFilename() ?: '',
                 $content,
                 $pdf,
             );
@@ -208,10 +239,10 @@ final class GoPayAction
     {
         try {
             $file = $this->service->download($this->currentSupplierId($request), (int) ($args['id'] ?? 0));
-            $safeName = preg_replace('/[\x00-\x1f"\\\\]/', '_', $file['file_name']) ?: 'GoPay-clearing.xml';
+            $safeName = preg_replace('/[\x00-\x1f"\\\\]/', '_', $file['file_name']) ?: 'GoPay-clearing.' . $file['file_format'];
             $response->getBody()->write($file['content']);
             return $response
-                ->withHeader('Content-Type', 'application/xml; charset=UTF-8')
+                ->withHeader('Content-Type', $file['content_type'])
                 ->withHeader('Content-Disposition', 'attachment; filename="' . $safeName . '"')
                 ->withHeader('Content-Length', (string) strlen($file['content']))
                 ->withHeader('X-Content-Type-Options', 'nosniff')

@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Payroll\CzechBirthNumber;
 use MyInvoice\Service\Payroll\Net\PayrollPartnerSettlement;
+use MyInvoice\Service\Payroll\Payment\PayrollEmployeePaymentSymbol;
 use MyInvoice\Service\Payroll\PayrollApprovedPeriodFreeze;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityRequirements;
 use PDO;
 
 /**
@@ -22,6 +25,7 @@ use PDO;
  * @phpstan-import-type ProfileInput from \MyInvoice\Service\Payroll\PayrollPersonProfileValidator
  * @phpstan-type ProfileView array{
  *   employee_id:int,
+ *   personal_number:?string,
  *   full_name:string,
  *   profile_status:string,
  *   payout_method:string,
@@ -55,6 +59,9 @@ final class PayrollPersonProfileRepository
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT employee.id AS employee_id, employee.full_name AS legacy_full_name,
+                    (SELECT emp.code FROM payroll_employments emp
+                      WHERE emp.supplier_id = employee.supplier_id AND emp.employee_id = employee.id
+                      ORDER BY emp.is_primary DESC, emp.id LIMIT 1) AS personal_number,
                     profile.profile_status, profile.payout_method,
                     profile.partner_settlement_account_code,
                     profile.cash_allocation_basis_points,
@@ -121,6 +128,16 @@ final class PayrollPersonProfileRepository
                 'effective_from' => (string) $item['effective_from'],
                 'effective_to' => $item['effective_to'] === null ? null : (string) $item['effective_to'],
                 'row_version' => (int) $item['row_version'],
+                /*
+                 * Co verzi chybí pro registraci na ČSSZ — z TÉHOŽ seznamu, podle
+                 * kterého příprava registrace odmítá. Štítek sekce „Údaje pro
+                 * registraci zaměstnance" si to dřív počítal sám a svítil
+                 * „Doplněno" už po vyplnění titulu.
+                 */
+                'registration_missing' => PayrollRegistrationIdentityRequirements::missingForProfile(
+                    $item,
+                    $item['birth_surname'] !== null,
+                ),
             ],
         );
         $addresses = $this->rows(
@@ -174,7 +191,7 @@ final class PayrollPersonProfileRepository
             ],
         );
         $accounts = $this->rows(
-            'SELECT id, label, bank_account_masked, allocation_basis_points,
+            'SELECT id, label, bank_account_masked, allocation_basis_points, variable_symbol_template, specific_symbol_template,
                     effective_from, effective_to, is_active, row_version,
                     verification_source, verified_on, verified_by
                FROM payroll_person_accounts
@@ -186,6 +203,8 @@ final class PayrollPersonProfileRepository
                 'id' => (int) $item['id'],
                 'label' => (string) $item['label'],
                 'bank_account_masked' => (string) $item['bank_account_masked'],
+                'variable_symbol_template' => $item['variable_symbol_template'],
+                'specific_symbol_template' => $item['specific_symbol_template'],
                 'allocation_basis_points' => (int) $item['allocation_basis_points'],
                 'effective_from' => (string) $item['effective_from'],
                 'effective_to' => $item['effective_to'] === null ? null : (string) $item['effective_to'],
@@ -205,6 +224,7 @@ final class PayrollPersonProfileRepository
 
         return [
             'employee_id' => (int) $row['employee_id'],
+            'personal_number' => $this->nullableStringValue($row, 'personal_number'),
             'full_name' => $this->effectiveName($identity, (string) $row['legacy_full_name']),
             'profile_status' => $row['profile_status'] === null ? 'missing' : (string) $row['profile_status'],
             'payout_method' => $row['payout_method'] === null ? 'cash' : (string) $row['payout_method'],
@@ -365,6 +385,15 @@ final class PayrollPersonProfileRepository
 
             $saved = $this->get($supplierId, $employeeId)
                 ?? throw new \RuntimeException('Uložená osobní karta nebyla nalezena.');
+            foreach ($data['accounts'] as $account) {
+                foreach (['variable_symbol_template', 'specific_symbol_template'] as $key) {
+                    PayrollEmployeePaymentSymbol::render(
+                        $account[$key] ?? null,
+                        $account['effective_from'],
+                        $saved['personal_number'],
+                    );
+                }
+            }
             $this->activityLogger->log(
                 'payroll.person_profile.updated',
                 $userId,
@@ -391,6 +420,9 @@ final class PayrollPersonProfileRepository
                 $pdo->exec('RELEASE SAVEPOINT payroll_person_profile_save');
             }
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownsTransaction) {
                 $this->rollBackOwnedTransaction($pdo);
             } elseif (!$ownsTransaction) {
@@ -454,6 +486,7 @@ final class PayrollPersonProfileRepository
         ?string $birthDate,
         ?string $birthNumber,
         string $effectiveFrom,
+        ?string $birthSurname = null,
     ): void {
         /*
          * Datum narození a pohlaví se z rodného čísla ODVODÍ.
@@ -482,8 +515,10 @@ final class PayrollPersonProfileRepository
                 'title_prefix' => null,
                 'title_suffix_present' => false,
                 'title_suffix' => null,
-                'birth_surname_present' => false,
-                'birth_surname' => null,
+                // Rodné příjmení jde se zakládáním: registrace ČSSZ ho vyžaduje
+                // a formulář ho nabízí předvyplněné příjmením.
+                'birth_surname_present' => $birthSurname !== null,
+                'birth_surname' => $birthSurname,
                 'birth_surname_source_id' => null,
                 'birth_date_present' => $birthDate !== null,
                 'birth_date' => $birthDate,
@@ -1120,6 +1155,10 @@ final class PayrollPersonProfileRepository
                 $supplierId,
                 (int) $id,
             );
+            // Jedinečnost hlídá `uq_payroll_identifier_tenant_hash`; shoda se ale
+            // hlásí vlastním typem, aby ji akce mohly auditovat a omezit (viz
+            // PayrollPersonIdentifierCollisionException).
+            $this->assertIdentifierUnused($supplierId, $type, $sealed->lookupHash, (int) $id);
             $update = $this->db->pdo()->prepare(
                 'UPDATE payroll_person_identifiers
                     SET value_ciphertext = ?, value_hash = ?, value_masked = ?,
@@ -1139,6 +1178,24 @@ final class PayrollPersonProfileRepository
         }
     }
 
+    private function assertIdentifierUnused(
+        int $supplierId,
+        string $type,
+        string $valueHash,
+        int $identifierId,
+    ): void {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND identifier_type = ? AND value_hash = ? AND id <> ?
+              LIMIT 1'
+        );
+        $stmt->execute([$supplierId, $type, $valueHash, $identifierId]);
+        if ($stmt->fetchColumn() !== false) {
+            throw new PayrollPersonIdentifierCollisionException($type);
+        }
+    }
+
     /** @param list<AccountInput> $rows */
     private function saveAccounts(int $supplierId, int $employeeId, array $rows): void
     {
@@ -1152,14 +1209,16 @@ final class PayrollPersonProfileRepository
                     "INSERT INTO payroll_person_accounts
                         (supplier_id, employee_id, label, bank_account_ciphertext,
                          bank_account_hash, bank_account_masked, allocation_basis_points,
-                         effective_from, effective_to, is_active)
-                     VALUES (?, ?, ?, '', ?, '', ?, ?, ?, ?)"
+                         variable_symbol_template, specific_symbol_template, effective_from, effective_to, is_active)
+                     VALUES (?, ?, ?, '', ?, '', ?, ?, ?, ?, ?, ?)"
                 )->execute([
                     $supplierId,
                     $employeeId,
                     $row['label'],
                     str_repeat("\0", 32),
                     $row['allocation_basis_points'],
+                    $row['variable_symbol_template'] ?? null,
+                    $row['specific_symbol_template'] ?? null,
                     $row['effective_from'],
                     $row['effective_to'],
                     (int) $row['is_active'],
@@ -1178,13 +1237,17 @@ final class PayrollPersonProfileRepository
                 }
                 $metadata = $this->db->pdo()->prepare(
                     'UPDATE payroll_person_accounts
-                        SET label = ?, allocation_basis_points = ?, effective_from = ?,
+                        SET label = ?, allocation_basis_points = ?,
+                            variable_symbol_template = IF(?, ?, variable_symbol_template),
+                            specific_symbol_template = IF(?, ?, specific_symbol_template), effective_from = ?,
                             effective_to = ?, is_active = ?, row_version = row_version + 1
                       WHERE supplier_id = ? AND employee_id = ? AND id = ?'
                 );
                 $metadata->execute([
                     $row['label'],
                     $row['allocation_basis_points'],
+                    (int) array_key_exists('variable_symbol_template', $row), $row['variable_symbol_template'] ?? null,
+                    (int) array_key_exists('specific_symbol_template', $row), $row['specific_symbol_template'] ?? null,
                     $row['effective_from'],
                     $row['effective_to'],
                     (int) $row['is_active'],
@@ -1418,13 +1481,23 @@ final class PayrollPersonProfileRepository
             $supplierId, $employeeId,
         ]);
         $row = $this->normalizeRow($stmt->fetch(PDO::FETCH_ASSOC));
-        foreach (['has_identity', 'has_residence', 'has_contact', 'has_supported_identifier'] as $key) {
+        $requirements = [
+            'has_identity' => ['registration_identity', 'účinné jméno a příjmení'],
+            'has_residence' => ['addresses', 'účinná adresa bydliště'],
+            'has_contact' => ['contacts', 'aktivní hlavní kontakt'],
+            'has_supported_identifier' => ['identifiers', 'osobní identifikátor (RČ, EČP nebo VČP)'],
+        ];
+        $missing = [];
+        foreach ($requirements as $key => [$section, $label]) {
             if ($this->intValue($row, $key) !== 1) {
-                throw new \InvalidArgumentException(
-                    'Profil nelze označit ready bez strukturovaného jména, adresy, kontaktu'
-                    . ' a ověřeného osobního identifikátoru (RČ, EČP nebo VČP).'
-                );
+                $missing[$section] = $label;
             }
+        }
+        if ($missing !== []) {
+            throw new PayrollPersonProfileIncompleteException(
+                array_keys($missing),
+                'Karta není úplná. Chybí ' . implode(', ', $missing) . '.',
+            );
         }
     }
 

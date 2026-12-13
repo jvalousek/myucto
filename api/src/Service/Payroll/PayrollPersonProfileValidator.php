@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll;
 
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationCodebooks;
+
 use MyInvoice\Service\Payment\CzechBankAccountValidator;
 use MyInvoice\Service\Payment\IbanValidator;
 use MyInvoice\Service\Payroll\Net\PayrollPartnerSettlement;
@@ -41,7 +43,7 @@ use MyInvoice\Service\Payroll\Net\PayrollPartnerSettlement;
  * @phpstan-type AddressInput array{id:?int,delete:bool,address_type:string,address_present:bool,street_line:?string,city:?string,postal_code:?string,country_code:?string,effective_from:string,effective_to:?string}
  * @phpstan-type ContactInput array{id:?int,delete:bool,contact_type:string,value:?string,is_primary:bool,is_active:bool}
  * @phpstan-type IdentifierInput array{id:?int,delete:bool,identifier_type:string,value:?string}
- * @phpstan-type AccountInput array{id:?int,delete:bool,label:string,bank_account:?string,allocation_basis_points:int,effective_from:string,effective_to:?string,is_active:bool}
+ * @phpstan-type AccountInput array{id:?int,delete:bool,label:string,bank_account:?string,variable_symbol_template?:?string,specific_symbol_template?:?string,allocation_basis_points:int,effective_from:string,effective_to:?string,is_active:bool}
  * @phpstan-type ProfileInput array{
  *   profile_status:string,
  *   payout_method:string,
@@ -70,7 +72,13 @@ final class PayrollPersonProfileValidator
     private const DELIVERY_CHANNELS = ['portal', 'paper'];
     private const ADDRESS_TYPES = ['residence', 'mailing'];
     private const CONTACT_TYPES = ['email', 'phone'];
-    private const IDENTIFIER_TYPES = ['birth_number', 'ecp', 'vcp', 'foreign_tax_identifier'];
+    private const IDENTIFIER_TYPES = [
+        'birth_number',
+        'ecp',
+        'vcp',
+        'foreign_tax_identifier',
+        'health_insurance_number',
+    ];
 
     public function __construct(
         private readonly IbanValidator $ibanValidator,
@@ -82,6 +90,71 @@ final class PayrollPersonProfileValidator
      * @return ProfileInput
      */
     public function validate(array $input): array
+    {
+        try {
+            return $this->validateInput($input);
+        } catch (\InvalidArgumentException $e) {
+            throw new \InvalidArgumentException(self::humanize($e->getMessage()), 0, $e);
+        }
+    }
+
+    private const COLLECTION_LABELS = [
+        'identity_history' => 'Jméno a identita',
+        'addresses' => 'Adresa',
+        'contacts' => 'Kontakt',
+        'identifiers' => 'Identifikátor',
+        'accounts' => 'Bankovní účet',
+        'payout_rules' => 'Pravidlo výplaty',
+    ];
+
+    private const FIELD_LABELS = [
+        'street_line' => 'ulice a číslo',
+        'city' => 'obec',
+        'postal_code' => 'PSČ',
+        'country_code' => 'stát',
+        'effective_from' => 'platí od',
+        'effective_to' => 'platí do',
+        'value' => 'hodnota',
+        'label' => 'název',
+        'bank_account' => 'číslo účtu',
+        'full_name' => 'jméno',
+        'birth_date' => 'datum narození',
+        'birth_place' => 'místo narození',
+        'birth_country_code' => 'stát narození',
+        'citizenship_country_code' => 'státní občanství',
+        'sex' => 'pohlaví',
+        'title_prefix' => 'titul před jménem',
+        'title_suffix' => 'titul za jménem',
+    ];
+
+    /**
+     * Hláška validace jde až k účetní — „addresses.0.street_line" jí nic neřekne.
+     * Cestu k poli na začátku hlášky převede na „Adresa 1: ulice a číslo".
+     */
+    public static function humanize(string $message): string
+    {
+        return (string) preg_replace_callback(
+            '/^([a-z_]+)\.(\d+)(?:\.([a-z_]+))?/',
+            static function (array $m): string {
+                $collection = self::COLLECTION_LABELS[$m[1]] ?? null;
+                if ($collection === null) {
+                    return $m[0];
+                }
+                $label = $collection . ' ' . ((int) $m[2] + 1);
+                if (($m[3] ?? '') !== '') {
+                    $label .= ': ' . (self::FIELD_LABELS[$m[3]] ?? $m[3]);
+                }
+                return $label;
+            },
+            $message,
+        );
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @return ProfileInput
+     */
+    private function validateInput(array $input): array
     {
         $identityHistory = $this->identityHistory($input['identity_history'] ?? []);
         $addresses = $this->addresses($input['addresses'] ?? []);
@@ -277,6 +350,7 @@ final class PayrollPersonProfileValidator
                     ? $this->nullableCountryCode(
                         $row['citizenship_country_code'],
                         "{$path}.citizenship_country_code",
+                        citizenship: true,
                     )
                     : null,
                 'sex_present' => array_key_exists('sex', $row),
@@ -297,6 +371,7 @@ final class PayrollPersonProfileValidator
                 ),
             ];
             $this->assertInterval($result[array_key_last($result)], "identity_history.{$index}");
+            $this->assertSubmittableNames($result[array_key_last($result)]);
             /*
              * Účinnost SMÍ být v budoucnu.
              *
@@ -312,6 +387,27 @@ final class PayrollPersonProfileValidator
         }
 
         return $result;
+    }
+
+    /**
+     * Jméno, příjmení a rodné příjmení verze, která platí dnes nebo začne
+     * platit, jdou do měsíčního hlášení a registrací ČSSZ a jejich XSD je omezuje
+     * na znaky {@see PayrollSubmissionPersonName}. Uzavřená historická verze se
+     * nekontroluje: kvůli řádku, který formulář ani neukazuje, se karta uložit
+     * nesmí odmítnout.
+     *
+     * @param IdentityInput $identity
+     */
+    private function assertSubmittableNames(array $identity): void
+    {
+        if ($identity['effective_to'] !== null && $identity['effective_to'] < date('Y-m-d')) {
+            return;
+        }
+        PayrollSubmissionPersonName::assertPersonNames(
+            $identity['first_name'],
+            $identity['last_name'],
+            $identity['birth_surname'],
+        );
     }
 
     /**
@@ -421,11 +517,15 @@ final class PayrollPersonProfileValidator
             $city = $addressPresent
                 ? $this->text($row['city'], "addresses.{$index}.city", 128)
                 : null;
-            $postalCode = $addressPresent
-                ? $this->text($row['postal_code'], "addresses.{$index}.postal_code", 24)
-                : null;
             $countryCode = $addressPresent
                 ? $this->countryCode($row['country_code'], "addresses.{$index}.country_code")
+                : null;
+            // Zahraniční adresa nemusí PSČ mít (např. ukrajinská adresa převzatá bez PSČ);
+            // česká ano. Podání ČSSZ, které PSČ vyžaduje, ho chybějící ohlásí samo.
+            $postalCode = $addressPresent
+                ? ($countryCode !== 'CZ' && is_string($row['postal_code']) && trim($row['postal_code']) === ''
+                    ? ''
+                    : $this->text($row['postal_code'], "addresses.{$index}.postal_code", 24))
                 : null;
             foreach ([$street, $city, $postalCode] as $addressPart) {
                 if ($addressPart !== null) {
@@ -601,6 +701,12 @@ final class PayrollPersonProfileValidator
                 'delete' => false,
                 'label' => $this->text($row['label'] ?? null, "accounts.{$index}.label", 128),
                 'bank_account' => $plaintext,
+                ...(array_key_exists('variable_symbol_template', $row)
+                    ? ['variable_symbol_template' => $this->nullableText($row['variable_symbol_template'], "accounts.{$index}.variable_symbol_template", 80)]
+                    : []),
+                ...(array_key_exists('specific_symbol_template', $row)
+                    ? ['specific_symbol_template' => $this->nullableText($row['specific_symbol_template'], "accounts.{$index}.specific_symbol_template", 80)]
+                    : []),
                 'allocation_basis_points' => $this->integer(
                     $row['allocation_basis_points'] ?? 10000,
                     "accounts.{$index}.allocation_basis_points",
@@ -776,13 +882,20 @@ final class PayrollPersonProfileValidator
         return $this->date($value, $path);
     }
 
-    private function countryCode(mixed $value, string $path): string
+    private function countryCode(mixed $value, string $path, bool $citizenship = false): string
     {
         if (!is_string($value) || preg_match('/^[A-Za-z]{2}$/', $value) !== 1) {
             throw new \InvalidArgumentException("{$path} musí být dvoupísmenný kód země.");
         }
+        $value = strtoupper($value);
+        $valid = $citizenship
+            ? PayrollRegistrationCodebooks::isCitizenship($value)
+            : PayrollRegistrationCodebooks::isCountry($value);
+        if (!$valid) {
+            throw new \InvalidArgumentException("{$path}: kód státu „{$value}\" není v číselníku států. Vyberte stát z nabídky.");
+        }
 
-        return strtoupper($value);
+        return $value;
     }
 
     /** @param list<string> $allowed */
@@ -795,13 +908,13 @@ final class PayrollPersonProfileValidator
         return $this->enum($value, $allowed, $path);
     }
 
-    private function nullableCountryCode(mixed $value, string $path): ?string
+    private function nullableCountryCode(mixed $value, string $path, bool $citizenship = false): ?string
     {
         if ($value === null || $value === '') {
             return null;
         }
 
-        return $this->countryCode($value, $path);
+        return $this->countryCode($value, $path, $citizenship);
     }
 
     private function rejectMaskPlaceholder(string $value, string $path): void
@@ -821,6 +934,14 @@ final class PayrollPersonProfileValidator
             'ecp' => $this->numericIdentifier($compact, 'EČP', 9, 10),
             'vcp' => PayrollVcp::normalize($compact),
             'foreign_tax_identifier' => $this->foreignTaxIdentifier($compact),
+            // Číslo z průkazu pojištěnce nebo z oznámení zdravotní pojišťovny;
+            // `cisloPojistenceTyp` v HOZ XSD připouští 9 nebo 10 číslic.
+            'health_insurance_number' => $this->numericIdentifier(
+                str_replace('/', '', $compact),
+                'Číslo pojištěnce zdravotní pojišťovny',
+                9,
+                10,
+            ),
             default => throw new \InvalidArgumentException('Typ identifikátoru není podporovaný.'),
         };
     }
@@ -863,7 +984,11 @@ final class PayrollPersonProfileValidator
         return $value;
     }
 
-    private function normalizeBankAccount(string $raw): string
+    /**
+     * Výplatní účet osoby: IBAN, nebo český účet předčíslí-číslo/kód banky.
+     * Veřejné, aby import podkladů kontroloval účet stejným pravidlem jako karta.
+     */
+    public function normalizeBankAccount(string $raw): string
     {
         $this->rejectMaskPlaceholder($raw, 'bank_account');
         $value = strtoupper(trim($raw));

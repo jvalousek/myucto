@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll\Import\Attendance;
 
 use MyInvoice\Action\Payroll\PayrollAttendanceImportAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceImportService;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceSourceConfirmationRequired;
+use MyInvoice\Service\Payroll\PayrollEmploymentBulkClosure;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
@@ -51,7 +52,7 @@ final class AttendanceImportServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         $service = $this->container->get(AttendanceImportService::class);
         if (!$db instanceof Connection || !$service instanceof AttendanceImportService) {
@@ -251,6 +252,38 @@ final class AttendanceImportServiceTest extends TestCase
     }
 
     /**
+     * Noční příplatek 1 234,50 Kč by měsíční hlášení odmítlo až po schválení
+     * mzdy. Volba importu ho zaokrouhlí nahoru na celé koruny; náhled ukáže
+     * původní i zaokrouhlenou částku a vstup vznikne už zaokrouhlený.
+     */
+    public function testWholeCrownsOptionRoundsReportedComponentsUp(): void
+    {
+        $files = AttendanceFixture::scenario();
+        $rules = $this->rules($files);
+
+        $plain = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null);
+        self::assertTrue($plain['whole_crowns_default']);
+        self::assertFalse($plain['round_whole_crowns']);
+        self::assertSame(1, $plain['summary']['halere_components']);
+
+        $preview = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null, null, true);
+        $components = array_column($this->byKey($preview['persons'])['jana testovaci']['components'], null, 'component_code');
+        self::assertSame(123_500, $components['PREMIE_PRIPLATKY']['amount_minor']);
+        self::assertSame(123_450, $components['PREMIE_PRIPLATKY']['rounded_from_minor']);
+        self::assertArrayNotHasKey('rounded_from_minor', $components['ODMENA']);
+
+        $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, $rules, [], false, true, $this->userId,
+            roundWholeCrowns: true,
+        );
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT amount_minor FROM payroll_inputs WHERE supplier_id = ? AND external_id = ?',
+        );
+        $stmt->execute([$this->supplierId, 'attendance:' . self::PERIOD . ":{$this->jana['employment_id']}:PREMIE_PRIPLATKY"]);
+        self::assertSame(123_500, (int) $stmt->fetchColumn());
+    }
+
+    /**
      * Srážky z podkladů = dohoda o srážce na importovaný měsíc. Opakování ji
      * nezdvojí, jiná částka ji opraví, dokud z ní schválená mzda nic nestrhla.
      */
@@ -282,7 +315,9 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertSame(['created' => 1, 'updated' => 0, 'unchanged' => 0, 'conflicts' => []], $first['deductions']);
         $reference = 'attendance:' . self::PERIOD . ":{$this->petr['employee_id']}:other";
         $agreement = $this->agreement($reference);
-        self::assertSame('other', $agreement['deduction_kind']);
+        // Obecná srážka z podkladů není doložená dohoda podle OZ, do JMHZ 10116 nepatří;
+        // klíč reference zůstává `other`, aby opakovaný import našel starší dohody.
+        self::assertSame('imported', $agreement['deduction_kind']);
         self::assertSame('active', $agreement['status']);
         self::assertSame(30000, (int) $agreement['requested_minor']);
         self::assertSame(30000, (int) $agreement['total_limit_minor']);
@@ -362,7 +397,9 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM payroll_inputs WHERE supplier_id = ?', [$this->supplierId]));
 
         $persons = $this->byKey($this->service->preview($this->supplierId, self::PERIOD, $files, null, null)['persons']);
-        self::assertSame('linked', $persons['jana testovaci']['match']['status']);
+        // Rodné číslo v podkladech má přednost i před uloženou vazbou.
+        self::assertSame('birth_number', $persons['jana testovaci']['match']['matched_by']);
+        self::assertSame($this->jana['employment_id'], $persons['jana testovaci']['match']['employment_id']);
         self::assertSame('link', $persons['petr zkusebni']['match']['matched_by']);
     }
 
@@ -478,6 +515,38 @@ final class AttendanceImportServiceTest extends TestCase
     }
 
     /**
+     * Datum narození a kód zdravotní pojišťovny klient nezná; při zakládání
+     * je doplní server z podkladů stejně jako rodné číslo.
+     */
+    public function testPersonsWithFilesTakeBirthDateAndHealthInsurerFromSourceData(): void
+    {
+        $result = $this->service->persons($this->supplierId, self::PERIOD, [
+            [
+                'person_key' => 'petr zkusebni',
+                'full_name' => 'Petr Zkušební',
+                'first_name' => 'Petr',
+                'last_name' => 'Zkušební',
+                'birth_number' => null,
+                'relation_type' => 'employment',
+                'weekly_hours' => '40',
+                'planned_start_on' => '2026-06-01',
+                'activate' => false,
+            ],
+        ], $this->userId, null, null, AttendanceFixture::scenarioWithPersonalData());
+
+        self::assertSame('created', $result['results'][0]['status'], (string) $result['results'][0]['message']);
+        $employeeId = (int) $result['results'][0]['employee_id'];
+        $stmt = $this->db->pdo()->prepare('SELECT birth_date FROM payroll_employees WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$this->supplierId, $employeeId]);
+        self::assertSame('1985-03-12', $stmt->fetchColumn());
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT insurer_code FROM payroll_person_health_coverage_history WHERE supplier_id = ? AND employee_id = ?',
+        );
+        $stmt->execute([$this->supplierId, $employeeId]);
+        self::assertSame(['111'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
      * Úvazek z podkladů bývá text: číslo se z něj vezme a nepřečtený úvazek
      * osobu neshodí — vztah vznikne bez něj a výsledek řekne, co doplnit.
      */
@@ -513,6 +582,122 @@ final class AttendanceImportServiceTest extends TestCase
         );
         $stmt->execute([$this->supplierId, (int) $result['results'][0]['employment_id']]);
         self::assertEquals(18.75, (float) $stmt->fetchColumn());
+    }
+
+    /**
+     * Hodinová sazba, sjednaný konec a číslo účtu jdou při založení stejnými
+     * službami jako při ručním zadání: sazba do podmínek jako pravděpodobný
+     * výdělek, konec do podmínek i vztahu (pozná ho hromadné ukončení dohod),
+     * účet na kartu přes validaci karty. Neplatná hodnota osobu neshodí.
+     */
+    public function testPersonsTakeHourlyRateAgreedEndAndBankAccount(): void
+    {
+        $base = ['relation_type' => 'dpp', 'planned_start_on' => '2026-06-01', 'activate' => true, 'birth_number' => null];
+        $result = $this->service->persons($this->supplierId, self::PERIOD, [
+            $base + [
+                'person_key' => 'alena sazbova',
+                'full_name' => 'Alena Sazbová',
+                'first_name' => 'Alena',
+                'last_name' => 'Sazbová',
+                'hourly_rate' => '180,50',
+                'fixed_term_end_on' => '31. 8. 2026',
+                'bank_account' => '1000000005/0100',
+            ],
+            $base + [
+                'person_key' => 'bela chybna',
+                'full_name' => 'Běla Chybná',
+                'first_name' => 'Běla',
+                'last_name' => 'Chybná',
+                'hourly_rate' => 'dle dohody',
+                'fixed_term_end_on' => '2026-05-31',
+                'bank_account' => '123',
+            ],
+        ], $this->userId, null, null);
+
+        self::assertSame(
+            ['created', 'created'],
+            array_column($result['results'], 'status'),
+            (string) json_encode($result['results'], JSON_UNESCAPED_UNICODE),
+        );
+        self::assertNull($result['results'][0]['message']);
+        $alena = (int) $result['results'][0]['employment_id'];
+        self::assertSame(
+            ['probable_hourly_earning_minor' => 18050, 'fixed_term_end_on' => '2026-08-31', 'end_date' => '2026-08-31'],
+            $this->agreedTerms($alena),
+        );
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT probable_earning_rationale FROM payroll_employment_terms WHERE supplier_id = ? AND employment_id = ?',
+        );
+        $stmt->execute([$this->supplierId, $alena]);
+        self::assertStringContainsString('180,50 Kč', (string) $stmt->fetchColumn());
+        $sensitive = $this->container->get(PayrollSensitiveData::class);
+        self::assertInstanceOf(PayrollSensitiveData::class, $sensitive);
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT bank_account_masked, allocation_basis_points, effective_from, is_active,
+                    verification_source, verified_by
+               FROM payroll_person_accounts WHERE supplier_id = ? AND employee_id = ?',
+        );
+        $stmt->execute([$this->supplierId, (int) $result['results'][0]['employee_id']]);
+        // Účet z podkladů rovnou ověří uživatel, který import spustil.
+        self::assertSame([[
+            'bank_account_masked' => $sensitive->mask('1000000005/0100', PayrollSensitiveField::BANK_ACCOUNT),
+            'allocation_basis_points' => 10000,
+            'effective_from' => '2026-06-01',
+            'is_active' => 1,
+            'verification_source' => 'user_verified',
+            'verified_by' => $this->userId,
+        ]], array_map(static fn (array $row): array => [
+            'bank_account_masked' => (string) $row['bank_account_masked'],
+            'allocation_basis_points' => (int) $row['allocation_basis_points'],
+            'effective_from' => (string) $row['effective_from'],
+            'is_active' => (int) $row['is_active'],
+            'verification_source' => $row['verification_source'],
+            'verified_by' => $row['verified_by'] === null ? null : (int) $row['verified_by'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC)));
+
+        $closure = $this->container->get(PayrollEmploymentBulkClosure::class);
+        self::assertInstanceOf(PayrollEmploymentBulkClosure::class, $closure);
+        $expired = array_values(array_filter(
+            $closure->preview($this->supplierId, 3, 12, '2026-09-15')['items'],
+            static fn (array $item): bool => $item['employment_id'] === $alena,
+        ));
+        self::assertSame('expired', $expired[0]['group'] ?? null);
+        self::assertSame('2026-08-31', $expired[0]['proposed_on']);
+
+        $bela = (int) $result['results'][1]['employment_id'];
+        $message = (string) $result['results'][1]['message'];
+        self::assertStringContainsString('Hodinovou sazbu „dle dohody“', $message);
+        self::assertStringContainsString('je před nástupem', $message);
+        self::assertStringContainsString('Číslo účtu z podkladů neplatí', $message);
+        self::assertSame(
+            ['probable_hourly_earning_minor' => null, 'fixed_term_end_on' => null, 'end_date' => null],
+            $this->agreedTerms($bela),
+        );
+        self::assertSame(0, $this->countRows(
+            'SELECT COUNT(*) FROM payroll_person_accounts WHERE supplier_id = ? AND employee_id = ?',
+            [$this->supplierId, (int) $result['results'][1]['employee_id']],
+        ));
+    }
+
+    /** @return array{probable_hourly_earning_minor:?int,fixed_term_end_on:?string,end_date:?string} */
+    private function agreedTerms(int $employmentId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT terms.probable_hourly_earning_minor, terms.fixed_term_end_on, employment.end_date
+               FROM payroll_employments employment
+               JOIN payroll_employment_terms terms
+                 ON terms.supplier_id = employment.supplier_id AND terms.employment_id = employment.id
+              WHERE employment.supplier_id = ? AND employment.id = ?',
+        );
+        $stmt->execute([$this->supplierId, $employmentId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        self::assertIsArray($row);
+
+        return [
+            'probable_hourly_earning_minor' => $row['probable_hourly_earning_minor'] === null ? null : (int) $row['probable_hourly_earning_minor'],
+            'fixed_term_end_on' => $row['fixed_term_end_on'] === null ? null : (string) $row['fixed_term_end_on'],
+            'end_date' => $row['end_date'] === null ? null : (string) $row['end_date'],
+        ];
     }
 
     public function testProfilesCrudAndPreviewWithProfile(): void
@@ -562,6 +747,65 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertTrue($again['restored']);
         self::assertSame($sample::NAME . ' (2)', $again['profile']['name']);
         self::assertTrue($again['profile']['is_sample']);
+    }
+
+    public function testSourceChecksGuardPeriodAndInputsFromAnotherImport(): void
+    {
+        $files = AttendanceFixture::scenario();
+        $rules = $this->rules($files);
+        $clean = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null);
+        self::assertFalse($clean['source_checks']['requires_confirmation']);
+        self::assertSame([], $clean['source_checks']['period']['detected']);
+
+        // Podklady se názvem hlásí k jinému měsíci, než je vybraný.
+        $named = array_map(static fn (array $file): array => ['name' => '05-2026 ' . $file['name']] + $file, $files);
+        $preview = $this->service->preview($this->supplierId, self::PERIOD, $named, $rules, null);
+        self::assertTrue($preview['source_checks']['period']['mismatch']);
+        self::assertSame(['2026-05'], array_column($preview['source_checks']['period']['detected'], 'period'));
+        try {
+            $this->service->apply($this->supplierId, self::PERIOD, $named, $rules, [], false, true, $this->userId, sourceChecksConfirmed: false);
+            self::fail('Podklady jiného měsíce se bez potvrzení nesmí použít.');
+        } catch (AttendanceSourceConfirmationRequired $e) {
+            self::assertTrue($e->checks['period']['mismatch']);
+            self::assertStringContainsString('05/2026', $e->getMessage());
+        }
+        self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM payroll_attendance_imports WHERE supplier_id = ?', [$this->supplierId]));
+
+        // Bez kontroly (převod, skripty) i s potvrzením se dávka použije.
+        $this->service->apply($this->supplierId, self::PERIOD, $files, $rules, [], false, true, $this->userId);
+        $same = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null);
+        self::assertSame([], $same['source_checks']['other_sources'], 'Opakované použití týchž souborů není jiný zdroj.');
+
+        $corrected = AttendanceFixture::scenario(2500);
+        $other = $this->service->preview($this->supplierId, self::PERIOD, $corrected, $this->rules($corrected), null);
+        self::assertTrue($other['source_checks']['requires_confirmation']);
+        self::assertCount(1, $other['source_checks']['other_sources']);
+        self::assertSame(3, $other['source_checks']['other_sources'][0]['active_inputs']);
+        try {
+            $this->service->apply($this->supplierId, self::PERIOD, $corrected, $this->rules($corrected), [], false, true, $this->userId, sourceChecksConfirmed: false);
+            self::fail('Druhý import téhož období se bez potvrzení nesmí použít.');
+        } catch (AttendanceSourceConfirmationRequired $e) {
+            self::assertStringContainsString('dvojí vstupy', $e->getMessage());
+        }
+        $confirmed = $this->service->apply($this->supplierId, self::PERIOD, $corrected, $this->rules($corrected), [], false, true, $this->userId, sourceChecksConfirmed: true);
+        self::assertFalse($confirmed['replayed']);
+    }
+
+    public function testAutomaticProfileSkipsProfileThatKnowsNoColumn(): void
+    {
+        // Profil jiného systému (převod mezd z POHODY) pravidly míří na vlastní list.
+        $this->service->saveProfile($this->supplierId, null, 'POHODA mzdy (převod)', [
+            ['sheet' => 'mzdy-pohoda', 'header' => 'Zaměstnanec', 'meaning' => 'person_name', 'unit' => 'text', 'component_code' => null],
+            ['sheet' => 'mzdy-pohoda', 'header' => 'Odpracováno (h)', 'meaning' => 'worked_hours', 'unit' => 'hours', 'component_code' => null],
+        ], $this->userId);
+        $preview = $this->service->preview($this->supplierId, self::PERIOD, AttendanceFixture::scenario(), null, null);
+        self::assertNull($preview['profile']['id'], 'Profil, který v souborech nezná žádný sloupec, se nesmí vybrat automaticky.');
+        self::assertTrue($preview['profile']['auto']);
+
+        $own = $this->service->saveProfile($this->supplierId, null, 'Docházka sklad', $this->rules(AttendanceFixture::scenario()), $this->userId);
+        $again = $this->service->preview($this->supplierId, self::PERIOD, AttendanceFixture::scenario(), null, null);
+        self::assertSame($own['id'], $again['profile']['id']);
+        self::assertTrue($again['profile']['auto']);
     }
 
     public function testActionDecodesFilesAndAnswersWithoutRawBirthNumber(): void

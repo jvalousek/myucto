@@ -21,6 +21,33 @@ final class PayrollPersonProfileValidatorTest extends TestCase
         );
     }
 
+    public function testStatelessCodeIsAcceptedForCitizenshipAndRejectedForCountryOfBirth(): void
+    {
+        $identity = [
+            'full_name' => 'Jana Testovací',
+            'first_name' => 'Jana',
+            'last_name' => 'Testovací',
+            'effective_from' => '2027-01-01',
+            'citizenship_country_code' => 'xx',
+            'birth_country_code' => 'CZ',
+        ];
+
+        $profileInput = [
+            'profile_status' => 'setup',
+            'payout_method' => 'cash',
+            'cash_allocation_basis_points' => 10000,
+            'payout_effective_on' => '2027-01-01',
+            'secure_delivery_channel' => 'portal',
+        ];
+        $profile = $this->validator->validate($profileInput + ['identity_history' => [$identity]]);
+        self::assertSame('XX', $profile['identity_history'][0]['citizenship_country_code']);
+        self::assertSame('CZ', $profile['identity_history'][0]['birth_country_code']);
+
+        $identity['birth_country_code'] = 'XX';
+        $this->expectExceptionMessage('kód státu „XX');
+        $this->validator->validate($profileInput + ['identity_history' => [$identity]]);
+    }
+
     public function testNormalizesCompleteSyntheticProfile(): void
     {
         $data = $this->validator->validate([
@@ -275,6 +302,39 @@ final class PayrollPersonProfileValidatorTest extends TestCase
         }
     }
 
+    /**
+     * Jméno platné verze identity jde do měsíčního hlášení a registrace ČSSZ;
+     * XSD připouští jen latinku, pomlčku, čárku, tečku, apostrof a mezeru.
+     * Uzavřený historický řádek se nekontroluje: kvůli řádku, který formulář
+     * ani neukazuje, karta uložení odmítat nesmí.
+     */
+    public function testCurrentIdentityNameOutsideSubmissionPatternIsRejected(): void
+    {
+        foreach (['first_name' => 'Jana2', 'last_name' => 'Testovací (roz.)', 'birth_surname' => 'Pokusná1'] as $field => $value) {
+            try {
+                $this->validator->validate($this->payload(['identity_history' => [[
+                    'full_name' => 'Jana Testovací',
+                    'first_name' => 'Jana',
+                    'last_name' => 'Testovací',
+                    'effective_from' => '2026-01-01',
+                    $field => $value,
+                ]]]));
+                self::fail("{$field} {$value} musí být odmítnuto.");
+            } catch (\InvalidArgumentException $exception) {
+                self::assertStringContainsString('nepřipouští', $exception->getMessage(), $field);
+            }
+        }
+
+        $closed = $this->validator->validate($this->payload(['identity_history' => [[
+            'full_name' => 'Jana Testovací',
+            'first_name' => 'Jana',
+            'last_name' => 'Testovací2',
+            'effective_from' => '2020-01-01',
+            'effective_to' => '2020-12-31',
+        ]]]));
+        self::assertSame('Testovací2', $closed['identity_history'][0]['last_name']);
+    }
+
     public function testStillRejectsIdentityWithoutDisplayName(): void
     {
         $this->expectInvalid(['identity_history' => [[
@@ -351,6 +411,28 @@ final class PayrollPersonProfileValidatorTest extends TestCase
         }
     }
 
+    /**
+     * ZP-06: číslo pojištěnce přidělené zdravotní pojišťovnou je vlastní typ
+     * identifikátoru — 9 nebo 10 číslic jako `cisloPojistenceTyp` v HOZ XSD.
+     */
+    public function testAcceptsHealthInsuranceNumberAsItsOwnIdentifier(): void
+    {
+        $normalized = $this->validator->validate($this->payload([
+            'identifiers' => [
+                ['identifier_type' => 'health_insurance_number', 'value' => '956 123 4567'],
+            ],
+        ]));
+
+        self::assertSame('health_insurance_number', $normalized['identifiers'][0]['identifier_type']);
+        self::assertSame('9561234567', $normalized['identifiers'][0]['value']);
+
+        foreach (['12345678', '12345678901', 'M05071980', 'ABC123456'] as $value) {
+            $this->expectInvalid(['identifiers' => [
+                ['identifier_type' => 'health_insurance_number', 'value' => $value],
+            ]]);
+        }
+    }
+
     public function testValidatesCzechAndIbanBankAccounts(): void
     {
         $czech = $this->validator->validate($this->payload([
@@ -397,6 +479,19 @@ final class PayrollPersonProfileValidatorTest extends TestCase
         }
 
         self::fail('Neplatný profil musí být odmítnut.');
+    }
+
+    public function testValidationMessageNamesFieldForHumans(): void
+    {
+        self::assertSame(
+            'Adresa 1: ulice a číslo je prázdné nebo příliš dlouhé.',
+            PayrollPersonProfileValidator::humanize('addresses.0.street_line je prázdné nebo příliš dlouhé.'),
+        );
+        self::assertSame(
+            'Bankovní účet 2 musí být objekt.',
+            PayrollPersonProfileValidator::humanize('accounts.1 musí být objekt.'),
+        );
+        self::assertSame('payout_method musí být …', PayrollPersonProfileValidator::humanize('payout_method musí být …'));
     }
 
     public function testPartnerSettlementRequiresSettlementAccountCode(): void

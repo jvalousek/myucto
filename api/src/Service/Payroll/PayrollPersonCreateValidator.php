@@ -26,6 +26,7 @@ namespace MyInvoice\Service\Payroll;
  *   employment_code:?string,
  *   first_name:?string,
  *   last_name:?string,
+ *   birth_surname:?string,
  *   birth_number:?string,
  *   health_insurer_code:?string
  * }
@@ -76,12 +77,19 @@ final class PayrollPersonCreateValidator
          */
         $firstName = $this->optionalNamePart(
             $input['first_name'] ?? null,
-            'Křestní jméno může mít nejvýše ' . self::MAX_NAME_PART . ' znaků.',
+            'Křestní jméno',
         );
         $lastName = $this->optionalNamePart(
             $input['last_name'] ?? null,
-            'Příjmení může mít nejvýše ' . self::MAX_NAME_PART . ' znaků.',
+            'Příjmení',
         );
+        // Rodné příjmení vyžaduje registrace u ČSSZ (PREZEC i REGZEC). Formulář
+        // ho předvyplňuje příjmením; nepovinné zůstává kvůli API a starším klientům.
+        $birthSurname = $this->optionalNamePart(
+            $input['birth_surname'] ?? null,
+            'Rodné příjmení',
+        );
+        PayrollSubmissionPersonName::assertPersonNames($firstName, $lastName, $birthSurname);
 
         $birthDate = $this->optionalDate(
             $input['birth_date'] ?? null,
@@ -100,6 +108,7 @@ final class PayrollPersonCreateValidator
         $birthNumber = $birthNumber === ''
             ? null
             : CzechBirthNumber::normalize($birthNumber);
+        $birthDate ??= $birthNumber === null ? null : CzechBirthNumber::birthDate($birthNumber);
 
         $monthlyGross = $input['monthly_gross'] ?? null;
         if ($monthlyGross !== null
@@ -113,6 +122,16 @@ final class PayrollPersonCreateValidator
         }
 
         $relationType = $this->string($input['relation_type'] ?? null);
+        $agreement = $relationType === 'dpp' || $relationType === 'dpc';
+        $remuneration = $input['remuneration_type'] ?? null;
+        if (!$agreement && ($remuneration !== null || isset($input['hourly_rate_minor']) || isset($input['monthly_gross_minor']))) {
+            throw new \InvalidArgumentException('Odměnu při tomto způsobu založení lze zadat jen pro DPP nebo DPČ.');
+        }
+        $grossMinor = $this->employmentValidator->optionalMonthlyGrossMinor($input);
+        if ($grossMinor !== null && ($monthlyGross !== null || $grossMinor > PayrollEmploymentValidator::MAX_AGREEMENT_MONTHLY_GROSS_MINOR)) {
+            throw new \InvalidArgumentException('Zadejte jednu měsíční odměnu v rozsahu 0 až 10 000 000 Kč.');
+        }
+        $grossMinor ??= $monthlyGross === null ? null : $monthlyGross * 100;
         $plannedStart = $this->string($input['planned_start_on'] ?? null);
         $officeId = $input['office_id'] ?? null;
         /*
@@ -125,6 +144,9 @@ final class PayrollPersonCreateValidator
         $weeklyHours = $input['weekly_hours'] ?? null;
         if ($weeklyHours === '') {
             $weeklyHours = null;
+        }
+        if (!$agreement || ($remuneration === null && !array_key_exists('weekly_hours', $input))) {
+            $weeklyHours ??= '40.00';
         }
         /*
          * Kód zdravotní pojišťovny je nepovinný a jen se převezme. Jeho platnost
@@ -164,15 +186,27 @@ final class PayrollPersonCreateValidator
         $employment = $this->employmentValidator->create([
             'code' => $employmentCode === '' ? 'ZAM-PENDING' : $employmentCode,
             'relation_type' => $relationType,
-            'monthly_gross_minor' => $monthlyGross === null ? null : $monthlyGross * 100,
+            'monthly_gross_minor' => $grossMinor,
             'terms' => [
                 'office_id' => $officeId,
                 'effective_from' => $plannedStart,
                 'contract_signed_on' => null,
                 'planned_start_on' => $plannedStart,
                 'actual_start_on' => null,
-                'fixed_term_end_on' => null,
-                'weekly_hours' => $weeklyHours ?? '40.00',
+                /*
+                 * Sjednaný konec a pravděpodobný výdělek jsou nepovinné (posílá je
+                 * import docházky). Tvar, pořadí dat i povinné odůvodnění výdělku
+                 * hlídá `PayrollEmploymentValidator::terms()`; konec se při
+                 * založení propíše i do `payroll_employments.end_date`.
+                 */
+                'fixed_term_end_on' => $input['fixed_term_end_on'] ?? null,
+                'probable_hourly_earning_minor' => $input['probable_hourly_earning_minor'] ?? null,
+                'probable_earning_rationale' => $input['probable_earning_rationale'] ?? null,
+                'remuneration_type' => $remuneration,
+                'hourly_rate_minor' => $input['hourly_rate_minor'] ?? null,
+                'remuneration_basis_kind' => $input['remuneration_basis_kind'] ?? null,
+                'remuneration_basis' => $input['remuneration_basis'] ?? null,
+                'weekly_hours' => $weeklyHours,
                 /*
                  * Úvazek se dosazoval natvrdo na 10 000 bazických bodů, takže
                  * dvacetihodinový úvazek platil hned po založení za plný. Na tom
@@ -180,9 +214,9 @@ final class PayrollPersonCreateValidator
                  * doby podle § 78 odst. 1 písm. i) ZP — viz
                  * {@see \MyInvoice\Service\Payroll\Time\Overtime\OvertimeEmploymentProfile::partTimeOn()}.
                  */
-                'workload_basis_points' => self::workloadBasisPoints($weeklyHours ?? '40.00'),
-                'work_place' => null,
-                'regular_workplace' => null,
+                'workload_basis_points' => self::workloadBasisPoints($weeklyHours),
+                'work_place' => $input['work_place'] ?? null,
+                'regular_workplace' => $input['regular_workplace'] ?? null,
                 'jmhz_workplace_municipality_code' => null,
                 'jmhz_workplace_country_code' => null,
                 /*
@@ -246,7 +280,7 @@ final class PayrollPersonCreateValidator
                 'tax_credit_taxpayer' => true,
                 'child_count' => 0,
                 'net_settlement_account_code' => null,
-                'monthly_gross' => $monthlyGross,
+                'monthly_gross' => $grossMinor !== null && $grossMinor % 100 === 0 ? intdiv($grossMinor, 100) : null,
                 'auto_post' => false,
                 'is_active' => true,
             ],
@@ -254,6 +288,7 @@ final class PayrollPersonCreateValidator
             'employment_code' => $employmentCode === '' ? null : (string) $employment['code'],
             'first_name' => $firstName,
             'last_name' => $lastName,
+            'birth_surname' => $birthSurname,
             'birth_number' => $birthNumber,
             'health_insurer_code' => $insurerCode === '' ? null : $insurerCode,
         ];
@@ -266,7 +301,7 @@ final class PayrollPersonCreateValidator
      * zůstává tak JEDEN validátor. Co se sem nevejde do vzoru, projde s plným
      * úvazkem a shodí to až on, se svou hláškou.
      */
-    private static function workloadBasisPoints(mixed $weeklyHours): int
+    public static function workloadBasisPoints(mixed $weeklyHours): int
     {
         if ((!is_string($weeklyHours) && !is_int($weeklyHours))
             || preg_match('/^(\d{1,3})(?:\.(\d{1,2}))?$/', (string) $weeklyHours, $parts) !== 1
@@ -323,16 +358,17 @@ final class PayrollPersonCreateValidator
 
     /**
      * Část jména tak, jak ji uživatel zadal — jen ořez a mez, žádné dělení
-     * ani skládání. Řídicí znaky odmítá až karta, tady stačí táž délka.
+     * ani skládání. Jméno jde do měsíčního hlášení a registrace ČSSZ, proto
+     * smí mít jen znaky, které jejich XSD připouští ({@see PayrollSubmissionPersonName}).
      */
-    private function optionalNamePart(mixed $value, string $error): ?string
+    private function optionalNamePart(mixed $value, string $label): ?string
     {
         $text = trim($this->string($value));
         if ($text === '') {
             return null;
         }
         if (mb_strlen($text) > self::MAX_NAME_PART) {
-            throw new \InvalidArgumentException($error);
+            throw new \InvalidArgumentException($label . ' může mít nejvýše ' . self::MAX_NAME_PART . ' znaků.');
         }
 
         return $text;

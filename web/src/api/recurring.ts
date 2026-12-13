@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { EntityTag } from './entityTags'
 import type { PaymentMethod } from './invoices'
 import type { CatalogDescriptionSource, CatalogPolicy } from './priceList'
 
@@ -31,6 +32,8 @@ export interface RecurringTemplateItemOss {
 export interface RecurringTemplateItem extends RecurringTemplateItemOss {
   id?: number
   template_id?: number
+  /** 'text' = textový řádek mezi položkami (jen popis), přenáší se do vygenerované faktury. */
+  item_kind?: 'standard' | 'text'
   description: string
   quantity: number
   unit: string
@@ -43,6 +46,10 @@ export interface RecurringTemplateItem extends RecurringTemplateItemOss {
   order_index: number
   price_list_item_id?: number | null
   price_list_item_name?: string | null
+  /** Skladová karta a výnosový účet položky (F1) — generátor je přenese na fakturu. */
+  stock_item_id?: number | null
+  warehouse_id?: number | null
+  revenue_account_code?: string | null
   price_list_item_code?: string | null
   price_list_item_archived?: boolean
   catalog_policy?: CatalogPolicy
@@ -55,6 +62,7 @@ export interface RecurringTemplateItem extends RecurringTemplateItemOss {
 }
 
 export interface RecurringTemplate {
+  tags?: EntityTag[]
   id: number
   supplier_id: number
   client_id: number
@@ -93,6 +101,8 @@ export interface RecurringTemplate {
   reminder_days_before: number
   note_above_items: string | null
   note_below_items: string | null
+  /** Platební VS předávaný vygenerovaným fakturám (#249); null = z čísla dokladu. */
+  payment_variable_symbol?: string | null
   increment_month_in_descriptions: boolean
 
   auto_issue: boolean
@@ -116,6 +126,7 @@ export interface RecurringTemplate {
 }
 
 export interface RecurringTemplatePayload {
+  tags?: string[]
   client_id: number
   project_id?: number | null
   branding_profile_id?: number | null
@@ -140,10 +151,12 @@ export interface RecurringTemplatePayload {
   reminder_days_before?: number
   note_above_items?: string | null
   note_below_items?: string | null
+  payment_variable_symbol?: string | null
   increment_month_in_descriptions?: boolean
   auto_issue?: boolean
   auto_send_email?: boolean
   items: Array<{
+    item_kind?: 'standard' | 'text'
     description: string
     quantity: number
     unit: string
@@ -222,9 +235,11 @@ export interface RecurringInvoicesResponse {
 }
 
 export const recurringApi = {
-  list: (filters: { client_id?: number; status?: RecurringStatus; page?: number; per_page?: number; sort?: RecurringSort } = {}) => {
+  list: (filters: { client_id?: number; status?: RecurringStatus; q?: string; tag_ids?: string; page?: number; per_page?: number; sort?: RecurringSort } = {}) => {
     const params: Record<string, string | number> = {}
     if (filters.client_id) params.client_id = filters.client_id
+    if (filters.tag_ids) params.tag_ids = filters.tag_ids
+    if (filters.q)         params.q = filters.q
     if (filters.status)    params.status = filters.status
     if (filters.page)      params.page = filters.page
     if (filters.per_page)  params.per_page = filters.per_page

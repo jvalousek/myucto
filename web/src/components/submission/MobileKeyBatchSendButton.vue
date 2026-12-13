@@ -10,14 +10,22 @@
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
-import { dataBoxApi, type IsdsMobileCredentialProfile, type MobileKeyBatchItemResult } from '@/api/dataBox'
-import { btnFilledSm, btnOutlineSm } from '@/components/ui/buttonStyles'
+import {
+  dataBoxApi,
+  type IsdsMobileCredentialProfile,
+  type MobileKeyBatchItemResult,
+  type MobileKeyReceiptSession,
+} from '@/api/dataBox'
+import { ICONS, btnFilledSm, btnOutlineSm } from '@/components/ui/buttonStyles'
 
 const props = defineProps<{
   outboxIds: number[]
   environment: 'production' | 'test'
 }>()
-const emit = defineEmits<{ sent: [results: MobileKeyBatchItemResult[]] }>()
+const emit = defineEmits<{
+  /** `receiptSession` = relace ponechaná k dotažení doručenek, jinak `null`. */
+  sent: [results: MobileKeyBatchItemResult[], receiptSession: MobileKeyReceiptSession | null]
+}>()
 const { t } = useI18n()
 
 const open = ref(false)
@@ -97,7 +105,7 @@ async function poll() {
     if (result.results) {
       const results = result.results
       close()
-      emit('sent', results)
+      emit('sent', results, result.receipt_session ?? null)
       return
     }
     timer = setTimeout(() => { void poll() }, 2000)
@@ -119,6 +127,9 @@ async function poll() {
       data-test="mobile-key-batch-send-action"
       @click="openPanel"
     >
+      <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path :d="ICONS.send" />
+      </svg>
       {{ t('payroll.submissions.overview.mobile_key_batch.action', { count: outboxIds.length }) }}
     </button>
     <div
@@ -174,6 +185,9 @@ async function poll() {
           data-test="mobile-key-batch-send-request"
           @click="start"
         >
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.send" />
+          </svg>
           {{ t('databox.outbox.mobileKey.request') }}
         </button>
         <button type="button" :class="btnOutlineSm('neutral')" @click="close">

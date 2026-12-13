@@ -17,13 +17,15 @@ vi.mock('vue-router', async () => {
   }
 })
 
-vi.mock('vue-i18n', () => ({
+vi.mock('vue-i18n', async () => ({
+  ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'),
   useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }),
 }))
 
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ canWrite: () => false }),
+  useAuthStore: () => ({ canRead: () => false, canWrite: () => false }),
 }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
 
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: vi.fn(), error: m.toastError }),
@@ -99,6 +101,30 @@ describe('DocumentDetail', () => {
     expect(wrapper.get('[data-test="document-detail-header"]').classes()).toContain('flex-wrap')
     expect(wrapper.get('[data-test="document-detail-actions"]').classes()).toContain('basis-full')
     expect(wrapper.get('h1').classes()).toContain('break-all')
+  })
+
+  it('otevře navázanou ostatní položku z detailu dokumentu', async () => {
+    m.get.mockResolvedValueOnce({
+      ...document(2605, 'Syntetická smlouva'),
+      links: [{ entity_type: 'other_item', entity_id: 77, label: 'Syntetický nájem' }],
+    })
+    const wrapper = shallowMount(DocumentDetail)
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text() === 'Syntetický nájem')?.trigger('click')
+    expect(m.routerPush).toHaveBeenCalledWith({ name: 'other-item-detail', params: { id: 77 } })
+  })
+
+  it('otevře konkrétní navázaný pokladní pohyb', async () => {
+    m.get.mockResolvedValueOnce({
+      ...document(2605, 'Syntetická účtenka'),
+      links: [{ entity_type: 'cash_document', entity_id: 91, label: 'VPD-2093-0091' }],
+    })
+    const wrapper = shallowMount(DocumentDetail)
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text() === 'VPD-2093-0091')?.trigger('click')
+    expect(m.routerPush).toHaveBeenCalledWith({ name: 'accounting-cash', query: { document_id: '91' } })
   })
 
   it('zobrazí ZFO metadata a všechny přílohy se bezpečným preview a stažením', async () => {

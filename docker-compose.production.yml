@@ -41,12 +41,18 @@ services:
     environment:
       TZ: Europe/Prague
       MYINVOICE_DATA_DIR: /data
+      MYINVOICE_MCP_ENABLED: ${MYINVOICE_MCP_ENABLED:-}
+      MYINVOICE_APP_ENV: ${MYINVOICE_APP_ENV:-}
       # Vestavěný cron v app kontejneru (default 1). Při více replikách app nastav 0,
       # jinak by plánované úlohy běžely v každé replice (duplicitní zálohy, recurring…).
       MYINVOICE_ENABLE_CRON: ${MYINVOICE_ENABLE_CRON:-1}
+      MYINVOICE_WEBHOOKS_MODE: ${MYINVOICE_WEBHOOKS_MODE:-}
+      MYINVOICE_WEBHOOKS_ALLOWED_HOSTS: ${MYINVOICE_WEBHOOKS_ALLOWED_HOSTS:-}
       # Prázdné hodnoty nepřebíjí cfg.docker.php; politiku lze nastavit v .env.
+      MYINVOICE_AUTH_MOBILE_OIDC_ENABLED: ${MYINVOICE_AUTH_MOBILE_OIDC_ENABLED:-}
       MYINVOICE_AUTH_REQUIRE_MFA: ${MYINVOICE_AUTH_REQUIRE_MFA:-}
       MYINVOICE_AUTH_MFA_METHODS: ${MYINVOICE_AUTH_MFA_METHODS:-}
+      MYINVOICE_OIDC_ENTRA_SKIP_MFA: ${MYINVOICE_OIDC_ENTRA_SKIP_MFA:-}
       MYINVOICE_AUTH_PASSWORDLESS_LOGIN: ${MYINVOICE_AUTH_PASSWORDLESS_LOGIN:-}
       MYINVOICE_SESSION_LOCK_AFTER_MINUTES: ${MYINVOICE_SESSION_LOCK_AFTER_MINUTES:-}
       # Full-ENV SMTP (12-factor). Prázdné/chybějící klíče se v Configu ignorují
@@ -67,13 +73,22 @@ services:
       MYINVOICE_REDIS_AUTH: ${MYINVOICE_REDIS_AUTH:-}
       MYINVOICE_REDIS_DB: ${MYINVOICE_REDIS_DB:-0}
       MYINVOICE_REDIS_PREFIX: ${MYINVOICE_REDIS_PREFIX:-myinvoice:}
+      # Workery php-fpm (image default 8, každý ~30-60 MB). Na silnějším stroji zvyš,
+      # aby souběžní uživatelé nečekali ve frontě; prázdné = default image.
+      PHP_FPM_MAX_CHILDREN: ${PHP_FPM_MAX_CHILDREN:-}
+      # Lokální AI přes Ollamu (Nastavení → Integrace → AI brána). Prázdné = výchozí.
+      MYINVOICE_OLLAMA_TIMEOUT: ${MYINVOICE_OLLAMA_TIMEOUT:-}
+      MYINVOICE_OLLAMA_NUM_CTX: ${MYINVOICE_OLLAMA_NUM_CTX:-}
+      MYINVOICE_OLLAMA_ALLOWED_HOSTS: ${MYINVOICE_OLLAMA_ALLOWED_HOSTS:-}
 
   db:
     image: mariadb:11.8
     restart: unless-stopped
     # Tuning pro hosting s málo pamětí/diskem:
     #   - performance_schema OFF → ~100–200 MB méně RAM
-    #   - buffer pool 128 MB (RAM) — sniž na 64M přes DB_INNODB_BUFFER_POOL pro malý stroj
+    #   - buffer pool 128 MB (RAM) — přes DB_INNODB_BUFFER_POOL přizpůsob stroji:
+    #     64M na opravdu malý VPS, 1G při 3 GB RAM, 1536M při 4 GB RAM. Buffer pool
+    #     pod velikostí dat znamená, že se každý dotaz dočítá z disku.
     #   - redo log 48 MB místo default 96 MB → ~50 MB méně na disku (DB_INNODB_LOG_SIZE)
     # MariaDB redo log při startu bezpečně přesází (po čistém shutdownu), data zůstávají.
     command:
@@ -83,6 +98,29 @@ services:
       # Default 16 MB nestačí na dump ani obnovu s přílohami do 50 MB
       # (documents.max_file_bytes) — kontrola prostředí to hlásí jako varování.
       - --max-allowed-packet=${DB_MAX_ALLOWED_PACKET:-64M}
+      # Dočasné tabulky (ORDER BY/GROUP BY nad joinem). Default 16 MB posílá na disk
+      # i malý mezivýsledek — u deníku a sestav to stojí stovky ms navíc.
+      - --tmp-table-size=${DB_TMP_TABLE_SIZE:-64M}
+      - --max-heap-table-size=${DB_TMP_TABLE_SIZE:-64M}
+      # Úložiště je SSD/NVMe. Default io_capacity=200 a flush_neighbors=1 jsou
+      # hodnoty pro rotační disk a zbytečně brzdí zápis i čištění buffer poolu.
+      - --innodb-io-capacity=${DB_INNODB_IO_CAPACITY:-1000}
+      - --innodb-io-capacity-max=${DB_INNODB_IO_CAPACITY_MAX:-2000}
+      - --innodb-flush-neighbors=0
+      # Schéma má přes 550 tabulek, default 400 definic se recykluje pořád dokola.
+      - --table-definition-cache=${DB_TABLE_DEFINITION_CACHE:-1000}
+      # Přesnější statistiky = lepší plány. S defaultem 20 vzorků sahá optimalizátor
+      # u self-joinů deníku po scanu celé tabulky (BNL) místo indexu.
+      - --innodb-stats-persistent-sample-pages=64
+      # Strop spojení drží nejhorší případ per-connection bufferů v mezích;
+      # víc než 80 souběžných spojení tahle aplikace neotevře.
+      - --max-connections=${DB_MAX_CONNECTIONS:-80}
+      # Pomalé dotazy logovat trvale — bez nich se výkonový problém v produkci hádá.
+      # Log leží v datovém volume; při long_query_time=1 je za normálu prázdný.
+      - --slow-query-log=${DB_SLOW_QUERY_LOG:-1}
+      - --slow-query-log-file=/var/lib/mysql/slow.log
+      - --long-query-time=${DB_LONG_QUERY_TIME:-1}
+      - --log-slow-verbosity=query_plan,explain
     environment:
       # Fail-closed: bez .env se stack nespustí (žádný předvídatelný default).
       # Vytvoř .env s DB_PASSWORD a DB_ROOT_PASSWORD (viz hlavička výše).

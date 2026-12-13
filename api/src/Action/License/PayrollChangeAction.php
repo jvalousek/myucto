@@ -17,10 +17,12 @@ final class PayrollChangeAction
         'charge_failed' => 'Platbu se nepodařilo strhnout z uložené karty. Doplatek zaplatíte '
             . 'jinou kartou přes odkaz níž — poslali jsme ho i e-mailem.',
         'charge_pending' => 'Platba se zpracovává. Nekupujte prosím znovu — jakmile ji brána potvrdí, změna se projeví sama.',
+        'upgrade_in_progress' => UpgradeLicenseAction::UPGRADE_IN_PROGRESS_MESSAGE,
+        'card_payment_required' => UpgradeLicenseAction::CARD_PAYMENT_REQUIRED_MESSAGE,
         'result_unknown' => 'Odpověď licenčního serveru nedorazila. Než to zkusíte znovu, ověřte prosím stav licence — '
             . 'změna mohla proběhnout.',
         'quote_expired' => 'Kalkulace vypršela. Nechte si prosím spočítat aktuální cenu znovu.',
-        'quote_changed' => 'Cena se mezitím změnila. Nechte si prosím spočítat aktuální cenu znovu.',
+        'quote_changed' => UpgradeLicenseAction::QUOTE_CHANGED_MESSAGE,
         'quote_invalid' => 'Kalkulace neodpovídá zadání. Nechte si prosím spočítat cenu znovu.',
         'not_bound' => 'Tato instalace není k licenci aktivně přiřazená.',
         'change_failed' => 'Změna mzdového doplňku se nezdařila. Zkuste to prosím znovu.',
@@ -67,6 +69,9 @@ final class PayrollChangeAction
             // jediná nabídka, která dává smysl — opakovat totéž nepomůže.
             // U předplatného bez karty je tou nabídkou nákup na webu.
             $extra = isset($result['pay_url']) ? ['pay_url' => (string) $result['pay_url']] : [];
+            if (isset($result['order_id'], $extra['pay_url'])) {
+                $extra['order_id'] = (string) $result['order_id'];
+            }
             if (in_array($error, PayrollQuoteAction::BUY_URL_ERRORS, true)) {
                 $extra['buy_url'] = $this->license->buyUrl();
             }
@@ -80,6 +85,7 @@ final class PayrollChangeAction
         }
         $state = $result['state_local'] ?? $this->license->current();
         unset($result['ok'], $result['state_local']);
+        $result['order_id'] = isset($result['order_id']) ? (string) $result['order_id'] : null;
         $result['state'] = $state->toArray($this->license->buyUrl());
         return Json::ok($response, $result);
     }

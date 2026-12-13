@@ -11,6 +11,7 @@ use MyInvoice\Repository\PasskeyCredentialRepository;
 use MyInvoice\Repository\UserSupplierRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Auth\ApiTokenService;
+use MyInvoice\Service\Auth\ApiTokenStepUpPolicy;
 use MyInvoice\Service\Auth\BruteForceGuard;
 use MyInvoice\Service\Auth\MfaPolicyService;
 use MyInvoice\Service\Auth\MfaProtectedOperationService;
@@ -51,19 +52,24 @@ final class CreateTokenStepUpTest extends TestCase
         $protectedOperations = $this->createMock(MfaProtectedOperationService::class);
         $protectedOperations->expects(self::never())->method('createApiToken');
 
+        $bruteForce = $this->createStub(BruteForceGuard::class);
+        $verification = new ApiTokenStepUpPolicy(
+            $policy, $credentials, $bruteForce,
+            $this->createStub(SecretEncryption::class), $this->createStub(TotpService::class), $db,
+        );
         $action = new CreateTokenAction(
             $db,
             $tokens,
-            $this->createMock(TotpService::class),
-            $this->createMock(SecretEncryption::class),
+            $verification,
             $this->createMock(ActivityLogger::class),
             $this->createMock(IpMatcher::class),
             $this->createMock(UserSupplierRepository::class),
             $this->createMock(PasswordHasher::class),
-            $credentials,
-            $policy,
-            $this->createMock(BruteForceGuard::class),
+            $bruteForce,
             $protectedOperations,
+            $this->createStub(\MyInvoice\Service\Auth\LoginPolicyService::class),
+            $this->createStub(\MyInvoice\Security\CrossSupplierAuthorization::class),
+            new \MyInvoice\Service\Auth\SystemWriteTokenFeature(new \MyInvoice\Infrastructure\Config\Config([])),
         );
         $request = (new ServerRequestFactory())
             ->createServerRequest('POST', '/api/auth/tokens')

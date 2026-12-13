@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Import;
 
 use GuzzleHttp\Client;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Ai\AiRedirectPolicy;
 use MyInvoice\Service\Auth\SecretEncryption;
 use Psr\Log\LoggerInterface;
 
@@ -25,7 +26,7 @@ use Psr\Log\LoggerInterface;
  * Inkrement `azure_extractions_count` si klient vlastní sám (per-client counter model;
  * router NEinkrementuje — žádné dvojí počítání).
  */
-final class AzureOpenAiClient implements LlmGatewayInterface
+final class AzureOpenAiClient implements LlmGatewayInterface, PdfBundleBoundaryGateway
 {
     private const TIMEOUT = 120;
     private const MAX_PDF_BYTES = 20 * 1024 * 1024;
@@ -38,7 +39,62 @@ final class AzureOpenAiClient implements LlmGatewayInterface
         private readonly LoggerInterface $logger,
         ?Client $http = null,
     ) {
-        $this->http = $http ?? new Client(['timeout' => self::TIMEOUT, 'http_errors' => false]);
+        // Endpoint je hostname zadaný adminem (i `*.azure-api.net`, kam si kdokoli
+        // postaví vlastní APIM s redirect politikou). Následuje se nejvýš jedno
+        // přesměrování v rámci hostu, viz AiRedirectPolicy.
+        $this->http = $http ?? new Client(['timeout' => self::TIMEOUT, 'http_errors' => false, 'allow_redirects' => AiRedirectPolicy::options()]);
+    }
+
+    /**
+     * Pravidlo pro Azure endpoint: https a host z Azure domén. Sdílené s uložením
+     * nastavení a kontrolované znovu před každým voláním, takže neprojde ani
+     * hodnota uložená dřív, než pravidlo existovalo.
+     *
+     * `*.azure-api.net` (Azure API Management) zůstává povolený kvůli nasazením za
+     * firemní APIM bránou. Bránu si ale může zřídit kdokoli, proto uložený klíč nikdy
+     * nesmí odejít na jinou adresu, než pro kterou byl zadán: změna endpointu vyžaduje
+     * nový klíč ve stejném požadavku ({@see self::sameEndpoint()}).
+     */
+    public static function endpointError(string $endpoint): ?string
+    {
+        $endpoint = trim($endpoint);
+        if ($endpoint === '') {
+            return 'endpoint je povinný.';
+        }
+        $scheme = strtolower((string) parse_url($endpoint, PHP_URL_SCHEME));
+        $host   = strtolower((string) parse_url($endpoint, PHP_URL_HOST));
+        if ($scheme !== 'https') {
+            return 'azure endpoint musí používat https.';
+        }
+        $allowed = ['.openai.azure.com', '.cognitiveservices.azure.com', '.azure-api.net'];
+        foreach ($allowed as $suffix) {
+            if ($host !== '' && str_ends_with($host, $suffix)) {
+                return null;
+            }
+        }
+        return 'azure endpoint musí směřovat na *.openai.azure.com / *.cognitiveservices.azure.com / *.azure-api.net.';
+    }
+
+    /**
+     * Míří obě adresy na tentýž endpoint? Host a schéma bez ohledu na velikost
+     * písmen, cesta bez koncového lomítka. Uložený klíč smí jít jen na adresu,
+     * pro kterou byl zadán; změna endpointu bez nového klíče se proto odmítne.
+     */
+    public static function sameEndpoint(string $a, string $b): bool
+    {
+        return self::endpointIdentity($a) === self::endpointIdentity($b);
+    }
+
+    private static function endpointIdentity(string $endpoint): string
+    {
+        $parts = parse_url(trim($endpoint));
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return strtolower(trim($endpoint));
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+
+        return $scheme . '://' . strtolower($parts['host']) . $port . rtrim((string) ($parts['path'] ?? ''), '/');
     }
 
     /**
@@ -161,6 +217,16 @@ final class AzureOpenAiClient implements LlmGatewayInterface
         return ['ok' => true, 'transactions' => array_values($data['transactions']), 'model' => $r['model'], 'usage' => $r['usage']];
     }
 
+    public function detectPdfBundle(int $supplierId, string $pdfBytes, int $pageCount): array
+    {
+        $result = $this->chat($supplierId, $pdfBytes, AiPdfBundleBoundaryDetector::SYSTEM_PROMPT,
+            AiPdfBundleBoundaryDetector::userPrompt($pageCount), 350, null);
+        if ($result['ok']) {
+            $this->incrementCounter($supplierId);
+        }
+        return $result;
+    }
+
     public function extractPdfTotal(int $supplierId, string $pdfBytes, ?string $modelOverride = null): array
     {
         $r = $this->chat($supplierId, $pdfBytes, InvoiceExtractionPrompt::totalSystem(), 'Vrať K úhradě podle JSON schema.', 100, null);
@@ -206,7 +272,7 @@ final class AzureOpenAiClient implements LlmGatewayInterface
     {
         $creds = $this->getCredentials($supplierId);
         if ($creds === null) {
-            return ['ok' => false, 'error' => 'Azure OpenAI credentials nenastaveny pro tohoto suppliera.'];
+            return ['ok' => false, 'error' => 'AI vytěžování není nastavené: firma nemá uložené přihlašovací údaje pro Azure OpenAI. Vložte je v Firma → AI nastavení.', 'code' => 'provider_not_configured'];
         }
         if (strlen($pdfBytes) > self::MAX_PDF_BYTES) {
             return ['ok' => false, 'error' => 'PDF přesahuje limit ' . self::MAX_PDF_BYTES . ' B.'];
@@ -235,7 +301,7 @@ final class AzureOpenAiClient implements LlmGatewayInterface
             ['code' => $code, 'body' => $body] = $this->post($creds, $payload);
         } catch (\Throwable $e) {
             $this->logger->error('Azure OpenAI extraction failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Azure OpenAI', self::TIMEOUT)];
         }
         if ($code !== 200) {
             $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;
@@ -255,11 +321,17 @@ final class AzureOpenAiClient implements LlmGatewayInterface
      */
     private function post(array $creds, array $payload): array
     {
+        $endpointError = self::endpointError($creds['endpoint']);
+        if ($endpointError !== null) {
+            throw new \RuntimeException($endpointError);
+        }
         $url = rtrim($creds['endpoint'], '/') . '/openai/deployments/' . rawurlencode($creds['deployment'])
             . '/chat/completions?api-version=' . rawurlencode($creds['api_version']);
         $resp = $this->http->post($url, [
             'headers' => ['api-key' => $creds['api_key'], 'content-type' => 'application/json'],
             'json'    => $payload,
+            // Per-request, aby platilo i pro injektovaného klienta.
+            'allow_redirects' => AiRedirectPolicy::options(),
         ]);
         $body = json_decode((string) $resp->getBody(), true);
         return ['code' => $resp->getStatusCode(), 'body' => is_array($body) ? $body : null];

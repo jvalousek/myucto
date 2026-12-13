@@ -6,12 +6,17 @@ namespace MyInvoice\Action\Payroll;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Repository\Payroll\PayrollPeopleRepository;
+use MyInvoice\Repository\Payroll\PayrollRegistrationIdentityRepository;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzContentCorrectionSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzCorrectiveSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzZeroAmendmentSubmissionService;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -36,7 +41,83 @@ final class PayrollJmhzCorrectionAction
         private readonly JmhzCorrectiveSubmissionService $corrections,
         private readonly JmhzContentCorrectionSubmissionService $contentCorrections,
         private readonly PayrollModuleAccess $access,
+        private readonly PayrollSensitiveData $sensitiveData,
+        private readonly PayrollRegistrationIdentityRepository $identities,
+        private readonly PayrollPeopleRepository $people,
+        private readonly JmhzZeroAmendmentSubmissionService $zeroAmendments,
     ) {
+    }
+
+    /**
+     * Součásti přijatého řádného hlášení a zda jde jejich měsíc anulovat
+     * nulovým opravným hlášením.
+     *
+     * @param array{submissionId:string} $args
+     */
+    public function zeroAmendmentCandidates(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->authorize($request, $response)) !== null) {
+            return $denied;
+        }
+        $environment = $this->environment($request);
+        if ($environment === null || preg_match('/^[1-9][0-9]*$/D', $args['submissionId']) !== 1) {
+            return $this->invalid($response, 'Podání nebo prostředí nulového opravného hlášení nejsou platné.');
+        }
+        try {
+            $result = $this->zeroAmendments->candidates(
+                $this->currentSupplierId($request),
+                $environment,
+                (int) $args['submissionId'],
+            );
+        } catch (JmhzXmlException|\InvalidArgumentException $exception) {
+            return $this->invalid($response, $exception->getMessage());
+        } catch (\DomainException $exception) {
+            return Json::error($response, 'conflict', $exception->getMessage(), 409);
+        }
+
+        return Json::ok($response, $result)
+            ->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('Pragma', 'no-cache');
+    }
+
+    /**
+     * Zmrazí nulové opravné hlášení, které anuluje měsíc vybraných vztahů.
+     * Situaci musí klient poslat výslovně; z dat se neodvozuje.
+     *
+     * @param array{submissionId:string} $args
+     */
+    public function freezeZeroAmendment(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->authorize($request, $response)) !== null) {
+            return $denied;
+        }
+        $environment = $this->environment($request);
+        $body = $request->getParsedBody();
+        $selected = is_array($body) ? ($body['form_guids'] ?? null) : null;
+        $situation = is_array($body) ? ($body['situation'] ?? null) : null;
+        if ($environment === null || !is_array($selected) || $selected === [] || !is_string($situation)
+            || preg_match('/^[1-9][0-9]*$/D', $args['submissionId']) !== 1
+        ) {
+            return $this->invalid($response, 'Podání, výběr vztahů nebo situace nulového opravného hlášení nejsou platné.');
+        }
+        try {
+            $result = $this->zeroAmendments->freeze(
+                $this->currentSupplierId($request),
+                $environment,
+                (int) $args['submissionId'],
+                array_values($selected),
+                $situation,
+                $this->userId($request),
+            );
+        } catch (JmhzXmlException|\InvalidArgumentException $exception) {
+            return $this->invalid($response, $exception->getMessage());
+        } catch (\DomainException $exception) {
+            return Json::error($response, 'conflict', $exception->getMessage(), 409);
+        }
+
+        return Json::ok($response, $result, $result['created'] ? 201 : 200)
+            ->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('Pragma', 'no-cache');
     }
 
     /** @param array{submissionId:string} $args */
@@ -174,9 +255,52 @@ final class PayrollJmhzCorrectionAction
         return Json::ok($response, [
             'environment' => $environment,
             'submission_id' => $submissionId,
-            'components' => $components,
+            'components' => $this->withEmployeeNames(
+                $this->currentSupplierId($request),
+                $environment,
+                $components,
+            ),
         ])->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('Pragma', 'no-cache');
+    }
+
+    /**
+     * Jméno zaměstnance k formuláři, aby účetní při stornu vybírala lidi,
+     * ne třináctimístná ID PPV. Vztah se dohledá podle ID PPV v evidenci
+     * identifikátorů; nenajde-li se (převzatá data), jméno zůstane prázdné.
+     *
+     * @param list<array{form_guid:string,person_external_identifier:string,employment_external_identifier:string}> $components
+     * @return list<array<string,mixed>>
+     */
+    private function withEmployeeNames(int $supplierId, string $environment, array $components): array
+    {
+        $employees = [];
+        foreach ($components as $index => $component) {
+            try {
+                $hash = $this->sensitiveData->lookupHash(
+                    $component['employment_external_identifier'],
+                    PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER,
+                    $supplierId,
+                );
+            } catch (\InvalidArgumentException) {
+                continue;
+            }
+            $link = $this->identities->employmentByExternalIdValueHash($supplierId, $environment, 'id_ppv', $hash);
+            if ($link !== null) {
+                $employees[$index] = $link['employee_id'];
+            }
+        }
+        $names = $employees === []
+            ? []
+            : $this->people->namesForTenant($supplierId, array_values(array_unique($employees)));
+        $rows = [];
+        foreach ($components as $index => $component) {
+            $rows[] = $component + [
+                'employee_name' => isset($employees[$index]) ? ($names[$employees[$index]] ?? null) : null,
+            ];
+        }
+
+        return $rows;
     }
 
     /** @param array{submissionId:string} $args */
@@ -260,7 +384,7 @@ final class PayrollJmhzCorrectionAction
         $body = $request->getParsedBody();
         $value = is_array($body) ? ($body['environment'] ?? null) : null;
         if (!is_string($value)) {
-            $value = $request->getQueryParams()['environment'] ?? 'test';
+            $value = $request->getQueryParams()['environment'] ?? 'production';
         }
 
         return in_array($value, ['test', 'production'], true) ? $value : null;
@@ -306,7 +430,7 @@ final class PayrollJmhzCorrectionAction
     {
         // Storno i příprava opravy jednají jménem firmy. Token se dá odcizit
         // a nemá druhý faktor, takže sem se smí jen z přihlášené relace.
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

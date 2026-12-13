@@ -107,10 +107,19 @@ final class HealthMinimumResolver
                 $issues[] = 'foster_reward_only_exception_relationships_mismatch';
                 continue;
             }
+            $reductionFrom = $reduction->from;
+            if (
+                $reduction->reason === HealthMinimumReductionReason::ChildUnder7Care
+                && $reductionFrom < HealthMinimumReductionReason::CHILD_UNDER_7_CARE_EFFECTIVE_FROM
+            ) {
+                // Do 31. 12. 2025 platila jiná výjimka (péče bez zdanitelných
+                // příjmů), na zaměstnance se nevztahovala.
+                $reductionFrom = HealthMinimumReductionReason::CHILD_UNDER_7_CARE_EFFECTIVE_FROM;
+            }
             $intervalDays = [];
             $this->addIntervalDays(
                 $intervalDays,
-                new DateTimeImmutable($reduction->from),
+                new DateTimeImmutable($reductionFrom),
                 new DateTimeImmutable($reduction->to),
                 $monthStart,
                 $monthEnd,
@@ -161,7 +170,12 @@ final class HealthMinimumResolver
             && $topUpAssignedToThisEmployer
             && $input->topUpResponsibility === HealthMinimumTopUpResponsibility::Unverified
         ) {
-            $issues[] = 'minimum_top_up_responsibility_unverified';
+            // Překážka zaměstnavatele a neplacená nepřítomnost v jednom měsíci:
+            // doplatek neplyne jen z jedné z nich a kdo ho hradí, rozhodne účetní.
+            $issues[] = $input->topUpResponsibilitySource
+                === HealthMinimumTopUpResponsibilitySource::DerivedMixedCauses
+                ? 'minimum_top_up_cause_mixed'
+                : 'minimum_top_up_responsibility_unverified';
         }
         if ($ownAssessmentBaseMinorUnits < 0) {
             $issues[] = 'negative_assessment_base_requires_period_revision';

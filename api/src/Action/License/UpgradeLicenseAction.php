@@ -17,6 +17,16 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  */
 final class UpgradeLicenseAction
 {
+    /**
+     * Předplatné placené fakturou nemá uloženou kartu. Licenční server změnu
+     * nestrhne, ale založí jednorázovou platbu kartou a pošle na ni `pay_url`.
+     * Sdílí ji všechny placené změny licence (místa, úložiště, tarif, Mzdy).
+     */
+    public const CARD_PAYMENT_REQUIRED_MESSAGE = 'Předplatné nemá uloženou platební kartu, změnu proto '
+        . 'zaplatíte jednorázově kartou. Otevřete odkaz k platbě.';
+    public const UPGRADE_IN_PROGRESS_MESSAGE = 'Předchozí změna licence se ještě zpracovává. Zkuste to prosím za chvíli.';
+    public const QUOTE_CHANGED_MESSAGE = 'Cena se mezitím změnila. Nechte si prosím spočítat aktuální cenu znovu.';
+
     private const ERROR_MESSAGES = [
         'invalid_key'           => 'Aktivní licence nenalezena. Nejprve aktivujte licenční klíč.',
         'not_upgradable'        => 'Tuto licenci nelze navýšit.',
@@ -25,12 +35,21 @@ final class UpgradeLicenseAction
         'no_parent_payment'     => 'Navýšení je možné jen u předplatného s uloženou kartou.',
         'charge_failed'         => 'Platbu se nepodařilo strhnout z uložené karty. Doplatek zaplatíte '
             . 'jinou kartou přes odkaz níž — poslali jsme ho i e-mailem.',
+        'recurrence_daily_limit' => 'GoPay dosáhl denního limitu automatických plateb. Doplatek zaplaťte jednorázově kartou. Pro příští obnovu použijeme dosud uloženou kartu.',
         'charge_pending'        => 'Platba se zpracovává. Nekupujte prosím znovu — jakmile ji brána potvrdí, změna se projeví sama.',
+        'upgrade_in_progress'   => self::UPGRADE_IN_PROGRESS_MESSAGE,
+        'quote_changed'         => self::QUOTE_CHANGED_MESSAGE,
+        'card_payment_required' => self::CARD_PAYMENT_REQUIRED_MESSAGE,
         'instance_required'     => 'U hostovaného provozu je pro navýšení nutné ověření této instalace.',
         'not_bound'             => 'Tato instalace není k licenci aktivně přiřazená.',
         'server_unreachable'    => 'Licenční server je nedostupný. Zkuste to prosím za chvíli.',
         'upgrade_failed'        => 'Navýšení se nezdařilo. Zkuste to prosím znovu.',
     ];
+
+    public static function message(string $error): string
+    {
+        return self::ERROR_MESSAGES[$error] ?? self::ERROR_MESSAGES['upgrade_failed'];
+    }
 
     public function __construct(
         private readonly LicenseService $license,
@@ -55,11 +74,14 @@ final class UpgradeLicenseAction
         $result = $this->license->upgrade($users, $quoteToken);
         if (($result['ok'] ?? false) !== true) {
             $error = (string) ($result['error'] ?? 'upgrade_failed');
-            $message = self::ERROR_MESSAGES[$error] ?? self::ERROR_MESSAGES['upgrade_failed'];
+            $message = self::message($error);
             $status = $error === 'server_unreachable' ? 503 : 422;
             // ⚠️ `pay_url` musí projít až na obrazovku: po neprojité kartě je to
             // jediná nabídka, která dává smysl — opakovat totéž nepomůže.
             $extra = isset($result['pay_url']) ? ['pay_url' => (string) $result['pay_url']] : [];
+            if ($error === 'recurrence_daily_limit' && isset($result['pay_url'], $result['order_id'])) {
+                $extra['order_id'] = (string) $result['order_id'];
+            }
             return Json::error($response, $error, $message, $status, $extra);
         }
 

@@ -15,10 +15,11 @@ declare(strict_types=1);
  *   php api/bin/migrate.php                # migrace + auto-backfill
  *   php api/bin/migrate.php --status       # jen stav, žádná akce
  *   php api/bin/migrate.php --no-backfills # migrace BEZ auto-backfillu
+ *   php api/bin/migrate.php --no-analyze   # bez přepočtu statistik optimizeru
  *   php api/bin/migrate.php --until=1073_x.sql # aplikovat nejvýše zadanou migraci
  *   php api/bin/migrate.php --below=1000       # jen migrace s číselnou předponou < 1000
  *   php api/bin/migrate.php --only=1000_user_suppliers.sql,1121_price_list_items.sql
- *   php api/bin/migrate.php --repair-definers          # náhled triggerů s chybějícím definerem
+ *   php api/bin/migrate.php --repair-definers          # náhled triggerů s chybějícím definerem nebo bez práv
  *   php api/bin/migrate.php --repair-definers --apply  # znovuvytvoření pod aktuálním DB účtem
  *
  * `--below` je stabilní alternativa k `--until` — neváže se na konkrétní jméno
@@ -231,10 +232,30 @@ try {
 // levná a stav po `migrate.php` má být vždy konzistentní.
 $connection->invalidateSchemaCache();
 
+// Assety frontendu z předchozích vydání. Nasazení rozbalí bundle přes starý strom
+// a migrate.php je jediný krok, který proběhne po každém nasazení. Selhání deploy nezastaví.
+try {
+    $pruned = \MyInvoice\Service\Update\FrontendAssetPruner::forInstallation()->prune();
+    if ($pruned['removed'] > 0) {
+        echo 'Smazáno ' . $pruned['removed'] . ' starých souborů frontendu (' . round($pruned['bytes'] / 1048576, 1) . " MB).\n";
+    }
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'VAROVÁNÍ: úklid starých souborů frontendu selhal: ' . $e->getMessage() . "\n");
+}
+
+// Statistiky optimizeru účetních tabulek. Importéry si je přepočítají samy (TableStatistics),
+// ale ruční obnova dumpu nebo přenos instance je obejde a optimizer pak volí plné průchody:
+// na produkci po přenosu dat seznam přijatých faktur 1,4 s místo 5 ms. Na 240 MB DB trvá < 1 s.
+if (!in_array('--no-analyze', $argv, true)) {
+    $analyzeStart = microtime(true);
+    \MyInvoice\Infrastructure\Database\TableStatistics::analyze($db, \MyInvoice\Infrastructure\Database\TableStatistics::IMPORTED_ACCOUNTING_TABLES);
+    echo 'Statistiky optimizeru přepočítány (' . (int) round((microtime(true) - $analyzeStart) * 1000) . " ms).\n";
+}
+
 // Auto-backfill po migracích — detekuje stale data a spouští příslušné skripty
 // s --apply. Skip pokud user dal --no-backfills (CI / read-only deploy).
 if (!in_array('--no-backfills', $argv, true)) {
-    runAutoBackfills($db, __DIR__);
+    runAutoBackfills($db, __DIR__, $connection);
 }
 
 /**
@@ -242,7 +263,7 @@ if (!in_array('--no-backfills', $argv, true)) {
  * Idempotentní: prázdné COUNT → skip skript. Výstup skriptu se streamuje na
  * stdout/stderr (passthru), aby uživatel viděl pokrok per řádek.
  */
-function runAutoBackfills(\PDO $db, string $binDir): void
+function runAutoBackfills(\PDO $db, string $binDir, Connection $connection): void
 {
     $checks = [
         [
@@ -296,12 +317,119 @@ function runAutoBackfills(\PDO $db, string $binDir): void
             'script'  => 'backfill-oss-rates.php',
         ],
         [
+            // Ostatní globální seedy z migrací (svátky, katalog klíčových slov nákladů,
+            // příjemci podání, značky převodů) — stejný důvod jako u sazeb výše.
+            // Náhled běží v transakci, která se vždy vrátí, viz GlobalSeedRestorer.
+            'name'    => 'global-seeds',
+            'reason'  => 'chybějících řádků globálních číselníků',
+            'count'   => static fn (): int => (int) array_sum(
+                (new \MyInvoice\Service\System\GlobalSeedRestorer($db, \MyInvoice\Bootstrap::rootDir() . '/db/migrations'))->pending()
+            ),
+            'script'  => 'restore-global-seeds.php',
+        ],
+        [
             // Koncovka karty u pohybů importovaných před migrací 1799 — rozhoduje PHP
             // (CardNumberMask), ne SQL, viz CardLast4Backfill.
             'name'    => 'card-last4',
             'reason'  => 'bankovních pohybů s maskovaným číslem karty bez koncovky',
             'count'   => static fn (): int => (new \MyInvoice\Service\Bank\Card\CardLast4Backfill($db))->pending(),
             'script'  => 'backfill-card-last4.php',
+        ],
+        [
+            // Původní částka platby v cizí měně, kterou banka uvedla jen v textu pohybu
+            // (karta ČS, Fio). Rozhoduje PHP (OriginalAmountText), viz OriginalAmountBackfill.
+            'name'    => 'original-amount',
+            'reason'  => 'bankovních pohybů s částkou v cizí měně jen v textu',
+            'count'   => static fn (): int => (new \MyInvoice\Service\Bank\OriginalAmountBackfill($db))->pending(),
+            'script'  => 'backfill-original-amount.php',
+        ],
+        [
+            // Rodná čísla dětí a manžela/manželky v daňovém profilu uložená otevřeně
+            // před migrací 2160 (H28). Šifruje PHP, viz TaxFamilyBirthNumberBackfill.
+            'name'    => 'tax-family-birth-numbers',
+            'reason'  => 'otevřeně uložených rodných čísel v daňovém profilu',
+            'count'   => static fn (): int => \MyInvoice\Service\Tax\TaxFamilyBirthNumberBackfill::pendingIn($db),
+            'script'  => 'backfill-tax-family-birth-numbers.php',
+        ],
+        [
+            // Originály příchozích dokladů uložené do kořene Dokumentů před zavedením
+            // složky „Příchozí doklady / rok / měsíc", viz SubmissionFolderBackfill.
+            'name'    => 'submission-folders',
+            'reason'  => 'příchozích dokladů v kořeni Dokumentů',
+            'count'   => static fn (): int => (new \MyInvoice\Service\PurchaseInvoice\SubmissionFolderBackfill($db))->pending(),
+            'script'  => 'backfill-submission-folders.php',
+        ],
+        [
+            // Převod stávajících číselných řad do číselníku (migrace 2268), viz NumberSeriesCatalog.
+            'name'    => 'number-series-convert',
+            'reason'  => 'firem bez převedených číselných řad v číselníku',
+            'count'   => static fn (): int => (new \MyInvoice\Service\NumberSeries\NumberSeriesCatalog(
+                $connection,
+                new \MyInvoice\Repository\NumberSeriesRepository($connection),
+            ))->pending(),
+            'script'  => 'number-series-convert.php',
+        ],
+        [
+            // Bankovní zápisy v otevřených obdobích s číslem mimo řadu účtu (migrace 1896),
+            // viz BankDocumentNumberBackfill.
+            'name'    => 'bank-document-series',
+            'reason'  => 'bankovních zápisů k přečíslování na dokladovou řadu účtu',
+            'count'   => static fn (): int => (new \MyInvoice\Service\Accounting\Bank\BankDocumentNumberBackfill($connection))->pending(),
+            'script'  => 'bank-document-series-backfill.php',
+        ],
+        [
+            // Zápisy faktur z automatického zaúčtování a přeúčtování bez čísla dokladu
+            // (jen otevřená období), viz DocumentEntryNumberBackfill.
+            'name'    => 'document-entry-number',
+            'reason'  => 'zápisů faktur bez čísla dokladu',
+            'count'   => static fn (): int => (new \MyInvoice\Service\Accounting\DocumentEntryNumberBackfill($connection))->pending(),
+            'script'  => 'document-entry-number-backfill.php',
+        ],
+        [
+            // Zaúčtované úhrady přijatých faktur s haléřovým zbytkem na 321 (doklad se
+            // zaokrouhlením, dobropis s vratkou), jen otevřená období, přepis na místě.
+            // Viz PurchaseRoundingSettlementBackfill.
+            'name'    => 'purchase-rounding-settlement',
+            'reason'  => 'úhrad přijatých faktur k dorovnání haléřového zbytku',
+            // Náhled běží přes engine účtování (dry-run v transakci), takže služba i její
+            // závislosti musí sdílet JEDNO spojení z kontejneru — s vlastním spojením by
+            // rollback náhledu nezahrnul zápisy enginu.
+            'count'   => static fn (): int => \MyInvoice\Bootstrap::buildApp()->getContainer()
+                ->get(\MyInvoice\Service\Accounting\Bank\PurchaseRoundingSettlementBackfill::class)
+                ->pending(),
+            'script'  => 'purchase-rounding-settlement-backfill.php',
+        ],
+        [
+            // Konečné přijaté faktury propojené se zálohou dřív, než se záloha spárovala
+            // s platbou: odečítají nulovou zálohu (issue #313), viz LinkedAdvanceAmount.
+            'name'    => 'linked-advance-amount',
+            'reason'  => 'konečných faktur s chybějící uhrazenou zálohou',
+            'count'   => static fn (): int => (new \MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount($connection))->pending(),
+            'script'  => 'backfill-linked-advance-amount.php',
+        ],
+        [
+            // Úhrady ostatních položek se splátkami přiřazené před migrací 2237 bez vazby
+            // na splátku, viz OtherItemInstallmentBackfill.
+            'name'    => 'other-item-installments',
+            'reason'  => 'úhrad ostatních položek bez splátky',
+            'count'   => static fn (): int => (new \MyInvoice\Service\Accounting\OtherItemInstallmentBackfill($db))->pending(),
+            'script'  => 'backfill-other-item-installments.php',
+        ],
+        [
+            // Kurzy ČNB aktuálního a předchozího roku u měn, které instance používá: denní
+            // cron je doplňuje jen 30 dní zpět od zřízení instance. Krok běží i po aktualizaci
+            // (nativní update i start Docker kontejneru volají migrate.php), stahuje roční
+            // soubory ČNB a končí vždy kódem 0, výpadek sítě migraci nezastaví.
+            // Viz CnbRateGapFiller.
+            'name'    => 'cnb-rate-history',
+            'reason'  => 'pracovních dnů bez kurzu ČNB za aktuální a předchozí rok',
+            'count'   => static fn (): int => \MyInvoice\Service\Currency\CnbRateGapFiller::missingDayCount(
+                \MyInvoice\Bootstrap::buildApp()->getContainer()
+                    ->get(\MyInvoice\Service\Currency\CnbRateGapFiller::class)
+                    ->coverage()
+            ),
+            'script'  => 'backfill-cnb-rates.php',
+            'args'    => ['--gaps'],
         ],
     ];
 
@@ -322,7 +450,8 @@ function runAutoBackfills(\PDO $db, string $binDir): void
         }
         $ranAny = true;
         echo "\n→ [{$c['name']}] nalezeno {$count} {$c['reason']}, spouštím {$c['script']} --apply\n";
-        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($binDir . '/' . $c['script']) . ' --apply';
+        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($binDir . '/' . $c['script'])
+            . implode('', array_map(static fn (string $a): string => ' ' . escapeshellarg($a), $c['args'] ?? [])) . ' --apply';
         passthru($cmd, $exitCode);
         if ($exitCode !== 0) {
             fwrite(STDERR, "  ✗ {$c['script']} skončil s exit code {$exitCode}\n");
@@ -342,147 +471,33 @@ function runAutoBackfills(\PDO $db, string $binDir): void
  */
 function splitSqlStatements(string $sql): array
 {
-    $stmts = [];
-    $current = '';
-    $delim = ';';
-    $len = strlen($sql);
-    $inSingle = false;
-    $inLineComment = false;
-    $inBlockComment = false;
-    $atLineStart = true;
-
-    for ($i = 0; $i < $len; $i++) {
-        // DELIMITER directive — pouze na začátku řádku, mimo string/komentář
-        if ($atLineStart && !$inSingle && !$inLineComment && !$inBlockComment) {
-            $j = $i;
-            while ($j < $len && ($sql[$j] === ' ' || $sql[$j] === "\t")) $j++;
-            if ($j + 10 <= $len && strcasecmp(substr($sql, $j, 10), 'DELIMITER ') === 0) {
-                $eol = strpos($sql, "\n", $j + 10);
-                if ($eol === false) $eol = $len;
-                $newDelim = trim(substr($sql, $j + 10, $eol - ($j + 10)));
-                if ($newDelim !== '') {
-                    if (trim($current) !== '') {
-                        $stmts[] = $current;
-                        $current = '';
-                    }
-                    $delim = $newDelim;
-                }
-                $i = $eol; // hlavní cyklus posune na další řádek
-                $atLineStart = true;
-                continue;
-            }
-        }
-        $atLineStart = false;
-
-        $ch  = $sql[$i];
-        $nxt = ($i + 1 < $len) ? $sql[$i + 1] : '';
-
-        if ($inLineComment) {
-            $current .= $ch;
-            if ($ch === "\n") { $inLineComment = false; $atLineStart = true; }
-            continue;
-        }
-        if ($inBlockComment) {
-            $current .= $ch;
-            if ($ch === '*' && $nxt === '/') {
-                $current .= '/';
-                $i++;
-                $inBlockComment = false;
-            }
-            continue;
-        }
-        if ($inSingle) {
-            $current .= $ch;
-            if ($ch === '\\' && $nxt !== '') {
-                $current .= $nxt;
-                $i++;
-                continue;
-            }
-            if ($ch === "'") $inSingle = false;
-            continue;
-        }
-
-        if ($ch === '-' && $nxt === '-') {
-            $current .= '--';
-            $i++;
-            $inLineComment = true;
-            continue;
-        }
-        if ($ch === '/' && $nxt === '*') {
-            $current .= '/*';
-            $i++;
-            $inBlockComment = true;
-            continue;
-        }
-        if ($ch === "'") {
-            $inSingle = true;
-            $current .= $ch;
-            continue;
-        }
-        if ($ch === "\n") {
-            $current .= $ch;
-            $atLineStart = true;
-            continue;
-        }
-
-        // Match aktuální delimiter (může být multi-char, např. `//`)
-        $dlen = strlen($delim);
-        if ($dlen > 0 && substr_compare($sql, $delim, $i, $dlen) === 0) {
-            if (trim($current) !== '') $stmts[] = $current;
-            $current = '';
-            $i += $dlen - 1;
-            continue;
-        }
-        $current .= $ch;
-    }
-
-    if (trim($current) !== '') $stmts[] = $current;
-
-    return $stmts;
+    return \MyInvoice\Infrastructure\Database\SqlStatementSplitter::split($sql);
 }
 
 /**
  * Opraví triggery přenesené dumpem z jiného serveru, jejichž DEFINER v cílové
- * MariaDB neexistuje. Bez --apply pouze vypíše rozsah. Při aplikaci zachová tělo
- * triggeru i jeho SQL mode a změní jen vlastníka na CURRENT_USER.
+ * MariaDB neexistuje, nebo existuje, ale k této databázi nemá práva (výpočet
+ * pak padá chybou 1142). Bez --apply pouze vypíše rozsah a obě možnosti opravy.
+ * Při aplikaci zachová tělo triggeru i jeho SQL mode a změní jen vlastníka na
+ * CURRENT_USER ({@see \MyInvoice\Infrastructure\Database\TriggerDefinerRepair}).
  */
 function repairMissingTriggerDefiners(\PDO $db, bool $apply): void
 {
-    $identity = $db->query(
-        'SELECT DATABASE() AS database_name, CURRENT_USER() AS authenticated_user'
-    )->fetch(\PDO::FETCH_ASSOC);
-    $database = (string) ($identity['database_name'] ?? '');
-    $currentUser = (string) ($identity['authenticated_user'] ?? '');
-    if ($database === '') {
-        throw new \RuntimeException('Není vybraná databáze.');
-    }
-
-    try {
-        $stmt = $db->prepare(
-            "SELECT t.TRIGGER_NAME, t.DEFINER
-               FROM information_schema.TRIGGERS t
-          LEFT JOIN mysql.user u
-                 ON u.User = SUBSTRING_INDEX(t.DEFINER, '@', 1)
-                AND u.Host = SUBSTRING_INDEX(t.DEFINER, '@', -1)
-              WHERE t.TRIGGER_SCHEMA = ?
-                AND u.User IS NULL
-              ORDER BY t.TRIGGER_NAME"
-        );
-        $stmt->execute([$database]);
-        $broken = $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
-    } catch (\Throwable $e) {
-        throw new \RuntimeException(
-            'Kontrola definerů vyžaduje oprávnění číst mysql.user: ' . $e->getMessage(),
-            0,
-            $e,
-        );
-    }
+    $repair = new \MyInvoice\Infrastructure\Database\TriggerDefinerRepair($db);
+    $state = $repair->inspect();
+    $database = $state['database'];
+    $broken = $state['triggers'];
+    $missing = array_values(array_filter(
+        $broken,
+        static fn (array $row): bool => $row['problem'] === \MyInvoice\Infrastructure\Database\TriggerDefinerRepair::PROBLEM_MISSING,
+    ));
 
     echo sprintf(
-        "Databáze: %s, aktuální účet: %s, triggery s chybějícím definerem: %d\n",
+        "Databáze: %s, aktuální účet: %s, triggery s chybějícím definerem: %d, s definerem bez práv k databázi: %d\n",
         $database,
-        $currentUser,
-        count($broken),
+        $state['current_user'],
+        count($missing),
+        count($broken) - count($missing),
     );
     if ($broken === []) {
         echo "Není co opravovat.\n";
@@ -491,57 +506,31 @@ function repairMissingTriggerDefiners(\PDO $db, bool $apply): void
     if (!$apply) {
         $byDefiner = [];
         foreach ($broken as $row) {
-            $definer = (string) $row['DEFINER'];
-            $byDefiner[$definer] = ($byDefiner[$definer] ?? 0) + 1;
+            $key = $row['definer'] . "\0" . $row['problem'];
+            $byDefiner[$key] = ($byDefiner[$key] ?? 0) + 1;
         }
-        foreach ($byDefiner as $definer => $count) {
-            echo "  {$definer}: {$count}\n";
+        $grants = [];
+        foreach ($byDefiner as $key => $count) {
+            [$definer, $problem] = explode("\0", $key, 2);
+            if ($problem === \MyInvoice\Infrastructure\Database\TriggerDefinerRepair::PROBLEM_MISSING) {
+                echo "  {$definer}: {$count} (účet na serveru neexistuje)\n";
+            } else {
+                echo "  {$definer}: {$count} (účet existuje, ale nemá k databázi {$database} práva "
+                    . implode(', ', \MyInvoice\Infrastructure\Database\TriggerDefinerRepair::REQUIRED_PRIVILEGES)
+                    . "; zápis pak končí chybou 1142)\n";
+                $grants[] = \MyInvoice\Infrastructure\Database\TriggerDefinerRepair::grantStatement($definer, $database);
+            }
         }
-        echo "Náhled bez změn. Pro opravu přidej --apply.\n";
+        echo "Náhled bez změn. Pro opravu přidej --apply: triggery se znovu vytvoří pod aktuálním účtem.\n";
+        if ($grants !== []) {
+            echo "Účtu, který existuje, může místo toho správce databáze přidělit práva:\n";
+            foreach ($grants as $grant) {
+                echo "  {$grant}\n";
+            }
+        }
         return;
     }
 
-    $quoteIdentifier = static fn (string $name): string => '`' . str_replace('`', '``', $name) . '`';
-    $originalMode = (string) $db->query('SELECT @@SESSION.sql_mode')->fetchColumn();
-    $repaired = 0;
-    try {
-        foreach ($broken as $row) {
-            $name = (string) $row['TRIGGER_NAME'];
-            $show = $db->query('SHOW CREATE TRIGGER ' . $quoteIdentifier($name))->fetch(\PDO::FETCH_ASSOC);
-            $originalSql = is_array($show) ? (string) ($show['SQL Original Statement'] ?? '') : '';
-            $sqlMode = is_array($show) ? (string) ($show['sql_mode'] ?? '') : '';
-            if ($originalSql === '') {
-                throw new \RuntimeException("Nelze načíst definici triggeru {$name}.");
-            }
-            $createSql = preg_replace(
-                '/\ACREATE\s+DEFINER=(?:`(?:``|[^`])+`@`(?:``|[^`])+`|\S+)\s+TRIGGER\s+/i',
-                'CREATE DEFINER=CURRENT_USER TRIGGER ',
-                $originalSql,
-                1,
-                $replacementCount,
-            );
-            if (!is_string($createSql) || $replacementCount !== 1) {
-                throw new \RuntimeException("Neznámý formát definice triggeru {$name}.");
-            }
-
-            $setMode = $db->prepare('SET SESSION sql_mode = ?');
-            $setMode->execute([$sqlMode]);
-            $db->exec('DROP TRIGGER IF EXISTS ' . $quoteIdentifier($name));
-            try {
-                $db->exec($createSql);
-            } catch (\Throwable $e) {
-                try {
-                    $db->exec($originalSql);
-                } catch (\Throwable) {
-                }
-                throw new \RuntimeException("Obnova triggeru {$name} selhala: " . $e->getMessage(), 0, $e);
-            }
-            $repaired++;
-        }
-    } finally {
-        $restoreMode = $db->prepare('SET SESSION sql_mode = ?');
-        $restoreMode->execute([$originalMode]);
-    }
-
+    $repaired = $repair->repair($broken);
     echo "Opraveno triggerů: {$repaired}.\n";
 }

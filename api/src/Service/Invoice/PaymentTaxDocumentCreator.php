@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Invoice;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Service\Currency\ExchangeRateApplier;
 use MyInvoice\Service\Oss\OssItemCarryOver;
@@ -107,14 +108,44 @@ final class PaymentTaxDocumentCreator
     }
 
     /**
+     * Klasifikace, kterou řádek daňového dokladu k platbě přebírá z proformy.
+     *
+     * Zdaněný řádek ji přebírá vždy. Nulový jen ve zvláštním režimu (26c: metodika GFŘ
+     * uvádí zálohu sníženou o přirážku na ř. 26). Ostatní nulové kódy záměrně ne: záloha
+     * na vývoz nebo osvobozené plnění povinnost přiznat nezakládá, kód by ji poslal
+     * na ř. 22 nebo ř. 50 už k datu platby.
+     *
+     * @param array<string,mixed> $item položka proformy
+     */
+    private function advanceClassificationCode(array $item, int $supplierId): ?string
+    {
+        $code = trim((string) ($item['vat_classification_code'] ?? ''));
+        if ($code === '') {
+            return null;
+        }
+        if ((float) $item['vat_rate_snapshot'] > 0.0) {
+            return $code;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT kh_regime_code FROM vat_classifications
+              WHERE code = ? AND (supplier_id = ? OR supplier_id IS NULL)
+              ORDER BY supplier_id IS NULL
+              LIMIT 1'
+        );
+        $stmt->execute([$code, $supplierId]);
+        return in_array((string) $stmt->fetchColumn(), ['1', '2'], true) ? $code : null;
+    }
+
+    /**
      * Vytvoří (nebo vrátí existující) draft daňového dokladu k platbě.
      *
      * @param int $paymentId  invoice_payments.id — platba zálohové faktury
      * @param int $userId     created_by; 0 = systémová akce (bankovní párování)
+     * @param int|null $vatRateId sazba plnění zvolená uživatelem pro zálohu bez sazeb ({@see ProformaVatRates})
      * @return int id daňového dokladu
      * @throws \RuntimeException při porušení podmínek (zpráva pro UI)
      */
-    public function createForPayment(int $paymentId, int $userId = 0): int
+    public function createForPayment(int $paymentId, int $userId = 0, ?int $vatRateId = null): int
     {
         $pdo = $this->db->pdo();
 
@@ -150,6 +181,16 @@ final class PaymentTaxDocumentCreator
         if (($proforma['invoice_type'] ?? '') !== 'proforma') {
             throw new \RuntimeException('Daňový doklad k přijaté platbě lze vystavit jen k zálohové faktuře.');
         }
+        if (TakenOverPayment::isPriorYear($payment)) {
+            throw new PaymentTaxDocumentNotApplicableException(
+                'Úhrada z minulého roku převzatá z POHODY - daň z ní přiznala POHODA, daňový doklad k platbě se nevystavuje.'
+            );
+        }
+        if (TakenOverPayment::isTaxDeclaredByOrigin($payment, $pdo)) {
+            throw new PaymentTaxDocumentNotApplicableException(
+                'Úhrada převzatá z Money S3 je už zdaněná: kryje ji daňový doklad z Money, nebo leží v podaném či uzavřeném období. Nový daňový doklad se nevystavuje.'
+            );
+        }
         // Guard proti dvojímu zdanění: jakmile k proformě existuje VYSTAVENÝ
         // (nestornovaný) finální doklad, jeho odpočtové řádky (§ 37a) jsou zafixované
         // a dodatečný daňový doklad k platbě by stejnou úplatu zdanil podruhé.
@@ -184,6 +225,21 @@ final class PaymentTaxDocumentCreator
                 'Daňový doklad k přijaté platbě vystavuje jen plátce DPH — firma jím k datu přijetí platby nebyla.'
             );
         }
+        // Záloha převzatá bez sazeb DPH (Money S3): rozpad podle sazeb položek by vyšel na 0 %
+        // a úplata by zůstala nezdaněná ({@see ProformaVatRates}). Sazbou plnění je jediná
+        // sazba DDKP zálohy (platba přes hranici roku), jinak sazba, kterou zvolil uživatel.
+        if (ProformaVatRates::ratesUnknown($pdo, $proforma, (string) $payment['paid_on'])) {
+            $rate = ProformaVatRates::singleRate(ProformaVatRates::taxDocumentRows($pdo, $this->ossCarry->selectList('ii'), (int) $proforma['id']))
+                ?? ($vatRateId !== null ? ProformaVatRates::chosenRate($pdo, $vatRateId, (string) $payment['paid_on']) : null);
+            if ($rate === null) {
+                throw new PaymentTaxDocumentNotApplicableException(
+                    'Zálohová faktura je převzatá z Money S3 bez sazeb DPH a její daňové doklady sazbu plnění neurčují. '
+                    . 'Daňový doklad k platbě by vyšel bez daně; vystavte ho se zvolenou sazbou plnění.',
+                    ProformaVatRates::RATE_REQUIRED,
+                );
+            }
+            $proforma['items'] = [ProformaVatRates::itemAtRate($proforma, $rate)];
+        }
 
         // Brutto váhy per sazba ze stored řádkových totálů proformy (vč. slevových řádků).
         //
@@ -192,17 +248,23 @@ final class PaymentTaxDocumentCreator
         // se zemí CZ, takže OSS řádek do PL a tuzemský řádek můžou mít totéž procento
         // i totéž `vat_rate_id`. Sloučené do jednoho kbelíku by dostaly JEDEN OSS profil
         // a polovina úplaty by se přiznala ve špatné zemi.
+        //
+        // A také per KLASIFIKACE: 1c a 1 mají stejnou sazbu, ale jiný režim KH, a zbytek ceny
+        // cestovní služby (26c) patří na ř. 26. Bez kódu by přirážka ze zálohy spadla mezi
+        // běžná plnění a zbytek ceny by z přiznání vypadl.
         $buckets = [];
         foreach ($proforma['items'] as $item) {
+            $code = $this->advanceClassificationCode($item, (int) $proforma['supplier_id']);
             $key = number_format((float) $item['vat_rate_snapshot'], 2, '.', '')
-                . '#' . $this->ossCarry->fingerprint($item);
+                . '#' . $this->ossCarry->fingerprint($item)
+                . '#' . ($code ?? '');
             if (!isset($buckets[$key])) {
                 $buckets[$key] = [
                     'rate'        => (float) $item['vat_rate_snapshot'],
                     'vat_rate_id' => (int) $item['vat_rate_id'],
                     'gross'       => 0.0,
                     // Zdrojová položka putuje alokátorem až k zápisu — viz jeho docblock.
-                    'carry'       => $item,
+                    'carry'       => array_replace($item, ['vat_classification_code' => $code]),
                 ];
             }
             $buckets[$key]['gross'] += (float) $item['total_with_vat'];
@@ -277,9 +339,9 @@ final class PaymentTaxDocumentCreator
                 'INSERT INTO invoice_items
                    (invoice_id, description, quantity, unit, unit_price_without_vat,
                     vat_rate_id, vat_rate_snapshot,
-                    total_without_vat, total_vat, total_with_vat, order_index, item_kind'
+                    total_without_vat, total_vat, total_with_vat, order_index, item_kind, vat_classification_code'
                 . ($ossColumns !== [] ? ', ' . implode(', ', $ossColumns) : '')
-                . ') VALUES (?, ?, 1, "", ?, ?, ?, 0, 0, 0, ?, "standard"'
+                . ') VALUES (?, ?, 1, "", ?, ?, ?, 0, 0, 0, ?, "standard", ?'
                 . $this->ossCarry->placeholders()
                 . ')'
             );
@@ -301,6 +363,7 @@ final class PaymentTaxDocumentCreator
                     $line['vat_rate_id'],
                     $line['rate'],
                     $i,
+                    $line['carry']['vat_classification_code'] ?? null,
                     // Místo plnění z proformy — přijetím úplaty se nemění (viz docblock třídy).
                     ...$this->ossCarry->values($line['carry']),
                 ]);
@@ -338,6 +401,19 @@ final class PaymentTaxDocumentCreator
                 $this->repo->setExchangeRate($taxDocId, null, null);
             }
 
+            // Platební kalendář je sám daňovým dokladem (§ 31a), odběratel jiný nedostane.
+            // Doklad k úhradě splátky proto nečeká na vystavení a číslo z řady nespotřebuje.
+            if (!empty($proforma['calendar_id'])) {
+                $pdo->prepare(
+                    "UPDATE invoices td
+                       JOIN invoices pf ON pf.id = ?
+                        SET td.status = 'paid', td.paid_at = ?, td.varsymbol = ?, td.calendar_id = pf.calendar_id,
+                            td.client_snapshot = pf.client_snapshot, td.supplier_snapshot = pf.supplier_snapshot,
+                            td.bank_snapshot = pf.bank_snapshot
+                      WHERE td.id = ?"
+                )->execute([(int) $proforma['id'], (string) $payment['paid_on'], 'KP-' . $paymentId, $taxDocId]);
+            }
+
             if ($ownsTransaction) {
                 $pdo->commit();
             } elseif ($savepoint !== null) {
@@ -360,6 +436,10 @@ final class PaymentTaxDocumentCreator
             }
             throw new \RuntimeException('Daňový doklad k platbě se nepodařilo atomicky vytvořit.');
         } catch (\Throwable $e) {
+            // Odvolaná transakce (1020/1213) savepoint nemá; ROLLBACK TO by ji přemaskoval.
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownsTransaction && $pdo->inTransaction()) {
                 $pdo->rollBack();
             } elseif ($savepoint !== null && $pdo->inTransaction()) {
@@ -383,6 +463,8 @@ final class PaymentTaxDocumentCreator
                     $proforma['project_id'] !== null ? [(int) $proforma['project_id']] : [],
                 );
             } catch (\Throwable $e) {
+                // Přepočet si řídí vlastní transakci; odvolanou nesmí nechat viset jako otevřenou.
+                TransactionFailure::rollbackIfAborted($pdo, $e);
                 error_log('PaymentTaxDocumentCreator: recompute stats cache selhal: ' . $e->getMessage());
             }
         }

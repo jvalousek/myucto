@@ -11,6 +11,7 @@ use MyInvoice\Service\Report\DphBookBuilder;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\SouhrnneHlaseniBuilder;
+use MyInvoice\Service\Report\VatCrossCheckService;
 use MyInvoice\Service\Invoice\InvoiceMath;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
@@ -72,7 +73,7 @@ final class KhDphTaxScenariosTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection (CI runner skipne).');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db   = $container->get(Connection::class);
             $this->kh   = $container->get(KontrolniHlaseniBuilder::class);
             $this->dph  = $container->get(DphPriznaniBuilder::class);
@@ -278,6 +279,7 @@ final class KhDphTaxScenariosTest extends TestCase
 
         // ř.47 hodnota pořízeného majetku (P8)
         $this->assertSame('40000', (string) $v4['nar_maj'], 'ř.47 = 40000 (P8 majetek)');
+        $this->assertSame('8400', (string) $v4['od_maj'], 'ř.47 odpočet v plné výši = 21 % z 40000 (P8), jen informativně');
 
         // ══ KNIHA DPH (interní žurnál) ═══════════════════════════════════════
         // Pin chování PŘED refaktorem na sdílenou VatLedgerService — Kniha DPH
@@ -1200,11 +1202,12 @@ final class KhDphTaxScenariosTest extends TestCase
         $id = (int) end($this->purchaseIds);
         $pdo = $this->db->pdo();
         // none + neuznatelný (tax_deductible=0) → očekávaný prefix NN.
-        $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ?, tax_deductible = 0 WHERE id = ?')->execute(['PF2099001', $id]);
+        $period = sprintf('%02d%02d', self::YEAR % 100, self::MONTH);
+        $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ?, tax_deductible = 0 WHERE id = ?')->execute(["PF{$period}001", $id]);
 
         $this->piRepo->reprefixVarsymbol($id, $this->supplierId);
         $vs = (string) $pdo->query("SELECT varsymbol FROM purchase_invoices WHERE id = $id")->fetchColumn();
-        self::assertSame('NN2099001', $vs, 'none + neuznatelný → prefix NN, řada zachována');
+        self::assertSame("NN{$period}001", $vs, 'none + neuznatelný → prefix NN, řada zachována');
 
         // Ruční (cizí) číslo se NEpřepisuje.
         $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ?')->execute(['FAK-2099/7', $id]);
@@ -1323,6 +1326,47 @@ final class KhDphTaxScenariosTest extends TestCase
         $amountByType = [];
         foreach ($shv['summary']['rows'] as $r) $amountByType[(string) $r['sh_type']] = (float) $r['amount'];
         $this->assertEqualsWithDelta(40000, $amountByType['3'] ?? -1, 0.01, 'SHV kód 3 = služba do JČS');
+    }
+
+    public function testForeignSaleWithoutReverseChargeFlagDoesNotEnterDomesticKh(): void
+    {
+        $customer = $this->client('Tuzemský odběratel KH', $this->czId, null, customer: true);
+        $foreignCustomer = $this->client('Zahraniční odběratel KH', $this->skId, 'SK2020202', customer: true);
+        $date = sprintf('%04d-%02d-10', self::YEAR, self::MONTH);
+
+        $this->sale('2099069251', $customer, '1', false, $date, $date, [[1000, 210, 21]]);
+        $this->sale('2099069252', $foreignCustomer, '22', false, $date, $date, [[3000, 0, 21]]);
+
+        $kh = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
+        self::assertSame('1000.00', (string) $kh->DPHKH1->VetaA5['zakl_dane1']);
+        self::assertSame('210.00', (string) $kh->DPHKH1->VetaA5['dan1']);
+        self::assertCount(0, $kh->DPHKH1->VetaA4);
+
+        $return = new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']);
+        self::assertSame('3000', (string) $return->DPHDP3->Veta2['pln_sluzby']);
+
+        $book = $this->book->build($this->supplierId, self::YEAR, self::MONTH);
+        $found = false;
+        foreach ($book['sections'] as $section) {
+            foreach ($section['rows'] as $row) {
+                if (($row['doc_number'] ?? null) === '2099069252') {
+                    $found = true;
+                    self::assertNull($row['kh_section']);
+                }
+            }
+        }
+        self::assertTrue($found);
+    }
+
+    public function testUnclassifiedDomesticSaleRemainsInKh(): void
+    {
+        $customer = $this->client('Tuzemský odběratel bez klasifikace', $this->czId, null, customer: true);
+        $date = sprintf('%04d-%02d-10', self::YEAR, self::MONTH);
+        $this->sale('2099069253', $customer, null, false, $date, $date, [[500, 105, 21]]);
+
+        $kh = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
+        self::assertSame('500.00', (string) $kh->DPHKH1->VetaA5['zakl_dane1']);
+        self::assertSame('105.00', (string) $kh->DPHKH1->VetaA5['dan1']);
     }
 
     /**
@@ -1591,7 +1635,7 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->sale('2099068801', $euCust, '22', false, $d(5), $d(5), [[10000, 0, 0]]);
 
         $pdo = $this->db->pdo();
-        $archiver = \MyInvoice\Bootstrap::buildApp()->getContainer()
+        $archiver = \MyInvoice\Bootstrap::buildContainer()
             ->get(\MyInvoice\Service\Report\TaxSubmissionArchiver::class);
 
         $radne = $this->shv->build($this->supplierId, self::YEAR, self::MONTH, 'monthly', 'radne');
@@ -2005,6 +2049,101 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->assertStringContainsString('platné české DIČ', implode(' | ', $result['warnings']));
     }
 
+    /**
+     * Textový řádek (item_kind 'text') nemá klasifikaci DPH záměrně: nic nevykazuje.
+     * Varování „neklasifikovaný řádek se sazbou 0 %" se ho proto netýká.
+     */
+    public function testTextRowWithZeroRateIsNotUnclassifiedWarning(): void
+    {
+        $d = sprintf('%04d-%02d-15', self::YEAR, self::MONTH);
+        $customer = $this->client('Odběratel textového řádku', $this->czId, 'CZ57575757', customer: true);
+        $this->sale('TEXT-ROW-0', $customer, null, false, $d, $d, [[700, 147, 21]]);
+        $id = end($this->invoiceIds);
+        $rate = (int) $this->db->pdo()->query('SELECT vat_rate_id FROM invoice_items WHERE invoice_id = ' . (int) $id)->fetchColumn();
+        $this->db->pdo()->prepare(
+            "INSERT INTO invoice_items (invoice_id, description, quantity, unit, unit_price_without_vat, vat_rate_id,
+                                        vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index, item_kind)
+             VALUES (?, 'Oddíl B', 0, '', 0, ?, 0, 0, 0, 0, 1, 'text')"
+        )->execute([$id, $rate]);
+
+        $result = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+
+        $this->assertStringNotContainsString('TEXT-ROW-0 obsahuje neklasifikovaný', implode(' | ', $result['warnings']));
+    }
+
+    /**
+     * Prodej víceúčelového poukazu (§ 37c, skladová karta `stored_value`, sazba 0 %) není
+     * předmětem daně: nejde do přiznání a není to zapomenutá klasifikace. Varování
+     * „neklasifikovaný řádek" se ho netýká, běžný řádek téhož dokladu se vykáže dál.
+     */
+    public function testMultiPurposeVoucherSaleIsOutsideVatWithoutWarning(): void
+    {
+        $d = sprintf('%04d-%02d-15', self::YEAR, self::MONTH);
+        $customer = $this->client('Odběratel poukazu', $this->czId, 'CZ58585858', customer: true);
+        $this->sale('VOUCHER-0', $customer, null, false, $d, $d, [[700, 147, 21]]);
+        $id = end($this->invoiceIds);
+        $pdo = $this->db->pdo();
+        $rate = (int) $pdo->query('SELECT vat_rate_id FROM invoice_items WHERE invoice_id = ' . (int) $id)->fetchColumn();
+        $pdo->prepare("INSERT INTO stock_items (supplier_id, sku, name, eet_item_kind) VALUES (?, ?, 'Poukaz 1000 Kč', 'stored_value')")
+            ->execute([$this->supplierId, uniqid('POUKAZ-')]);
+        $stockItemId = (int) $pdo->lastInsertId();
+        try {
+            $pdo->prepare(
+                "INSERT INTO invoice_items (invoice_id, description, quantity, unit, unit_price_without_vat, vat_rate_id,
+                                            vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index, stock_item_id)
+                 VALUES (?, 'Poukaz 1000 Kč', 1, 'ks', 1000, ?, 0, 1000, 0, 1000, 1, ?)"
+            )->execute([$id, $rate, $stockItemId]);
+
+            $result = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+
+            $this->assertStringNotContainsString('VOUCHER-0 obsahuje neklasifikovaný', implode(' | ', $result['warnings']));
+            $dp = (new \SimpleXMLElement($result['xml']))->DPHDP3;
+            $this->assertSame('700', (string) $dp->Veta1['obrat23']);
+            $this->assertSame('', (string) $dp->Veta4['pln_osv']);
+        } finally {
+            $pdo->prepare('DELETE FROM invoice_items WHERE stock_item_id = ?')->execute([$stockItemId]);
+            $pdo->prepare('DELETE FROM stock_items WHERE id = ?')->execute([$stockItemId]);
+        }
+    }
+
+    /**
+     * Řádek víceúčelového poukazu do evidence DPH nevstoupí ani s kódem klasifikace
+     * (data z doby před validací), ani přes kód hlavičky. Hodnota dokladu pro limit KH
+     * je hodnota plnění: poukaz za 10 000 Kč nepřesune nápoj za 847 Kč do A.4.
+     */
+    public function testMultiPurposeVoucherLineNeverReachesReturnOrKhLimit(): void
+    {
+        $d = sprintf('%04d-%02d-16', self::YEAR, self::MONTH);
+        $customer = $this->client('Odběratel poukazu s DIČ', $this->czId, 'CZ11111118', customer: true);
+        $this->sale('VOUCHER-1', $customer, '1', false, $d, $d, [[700, 147, 21]]);
+        $id = (int) end($this->invoiceIds);
+        $pdo = $this->db->pdo();
+        $rate = (int) $pdo->query('SELECT vat_rate_id FROM invoice_items WHERE invoice_id = ' . $id)->fetchColumn();
+        $pdo->prepare("INSERT INTO stock_items (supplier_id, sku, name, eet_item_kind) VALUES (?, ?, 'Poukaz 10 000 Kč', 'stored_value')")
+            ->execute([$this->supplierId, uniqid('POUKAZ-')]);
+        $stockItemId = (int) $pdo->lastInsertId();
+        try {
+            $pdo->prepare(
+                "INSERT INTO invoice_items (invoice_id, description, quantity, unit, unit_price_without_vat, vat_rate_id,
+                                            vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index,
+                                            vat_classification_code, stock_item_id)
+                 VALUES (?, 'Poukaz 10 000 Kč', 1, 'ks', 10000, ?, 0, 10000, 0, 10000, 1, '1', ?)"
+            )->execute([$id, $rate, $stockItemId]);
+            $pdo->prepare('UPDATE invoices SET total_without_vat = total_without_vat + 10000, total_with_vat = total_with_vat + 10000 WHERE id = ?')
+                ->execute([$id]);
+
+            $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+            $this->assertSame('700', (string) $dp->Veta1['obrat23'], 'Poukaz s kódem 1 nesmí na ř. 1.');
+
+            $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+            $this->assertCount(0, $kh->VetaA4, 'Doklad s plněním 847 Kč patří do A.5, poukaz limit nezvedá.');
+            $this->assertSame('700.00', (string) $kh->VetaA5['zakl_dane1']);
+        } finally {
+            $pdo->prepare('DELETE FROM invoice_items WHERE stock_item_id = ?')->execute([$stockItemId]);
+            $pdo->prepare('DELETE FROM stock_items WHERE id = ?')->execute([$stockItemId]);
+        }
+    }
+
     public function testCreditNoteAndUnclassifiedZeroRateProduceWarnings(): void
     {
         $d = sprintf('%04d-%02d-14', self::YEAR, self::MONTH);
@@ -2020,6 +2159,38 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->assertStringContainsString('neklasifikovaný řádek se sazbou 0 %', $warnings);
         $dp = (new \SimpleXMLElement($result['xml']))->DPHDP3;
         $this->assertSame('', (string) $dp->Veta4['pln_osv']);
+    }
+
+    public function testZeroRateRowsOnRateCodesStayOutOfReturnKhAndBook(): void
+    {
+        // Položka 0 % bez daně na dokladu s kódem 1 / 40 (vratné obaly, poplatek) nepatří
+        // do základu ř. 1 / 40. Přiznání, oddíl C KH i kniha DPH se musí shodovat.
+        $d = sprintf('%04d-%02d-16', self::YEAR, self::MONTH);
+        $customer = $this->client('Odběratel nula', $this->czId, 'CZ45454545', customer: true);
+        $vendor = $this->client('Dodavatel obaly', $this->czId, 'CZ34343434', vendor: true);
+        $this->sale('ZERO-SALE', $customer, '1', false, $d, $d, [[2000, 420, 21], [300, 0, 0]]);
+        $this->purchase('ZERO-PURCH', $vendor, '40', false, 'invoice', $d, $d, [[1000, 210, 21], [-640, 0, 0]]);
+
+        $result = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $dp = (new \SimpleXMLElement($result['xml']))->DPHDP3;
+        $this->assertSame('2000', (string) $dp->Veta1['obrat23'], 'ř. 1 bez položky 0 %');
+        $this->assertSame('1000', (string) $dp->Veta4['pln23'], 'ř. 40 bez vratných obalů');
+        $this->assertStringContainsString('Doklad ZERO-SALE obsahuje položky se sazbou 0 %', implode(' | ', $result['warnings']));
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        $this->assertSame('2000.00', (string) $kh->VetaC['obrat23']);
+        $this->assertSame('1000.00', (string) $kh->VetaC['pln23']);
+
+        $book = $this->book->build($this->supplierId, self::YEAR, self::MONTH);
+        $bases = [];
+        foreach ($book['sections'] as $section) {
+            $line = (string) ($section['dphdp3_line'] ?? '');
+            foreach ($section['rows'] as $row) {
+                $bases[$line] = ($bases[$line] ?? 0.0) + (float) ($row['base'] ?? $row['base_czk'] ?? 0.0);
+            }
+        }
+        $this->assertEqualsWithDelta(2000.0, $bases['1'] ?? 0.0, 0.001, 'kniha DPH ř. 1');
+        $this->assertEqualsWithDelta(1000.0, $bases['40'] ?? 0.0, 0.001, 'kniha DPH ř. 40');
     }
 
     public function testKhSpecialAttributesComeFromVatClassification(): void
@@ -2066,6 +2237,151 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->assertSame('101', (string) $sh->VetaR[0]['pln_hodnota']);
         // 25. 7. 2099 je sobota → posun na pondělí 27. 7. (§ 33/4 DŘ).
         $this->assertSame(sprintf('%04d-07-27', self::YEAR), $result['summary']['submission_deadline']);
+    }
+
+    /**
+     * Issue #141 — SH zaokrouhluje každý řádek na celé Kč nahoru (popis `pln_hodnota`
+     * v DPHSHV), přiznání až součet. Tři odběratelé po 100,20 Kč: SH 3 × 101 = 303,
+     * DPHDP3 ř.21 = 301. Rozdíl 2 Kč je zaokrouhlení po řádcích; summary ho musí umět
+     * vysvětlit nezaokrouhleným součtem, který odpovídá přiznání.
+     */
+    public function testShPerRowRoundUpExplainsDifferenceToVatReturn(): void
+    {
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        foreach (['SK1410000001', 'SK1410000002', 'SK1410000003'] as $i => $dic) {
+            $customer = $this->client('EU SH řádek ' . ($i + 1), $this->skId, $dic, customer: true);
+            $this->sale('SH141-' . ($i + 1), $customer, '22', false, $d(10 + $i), $d(10 + $i), [[100.20, 0, 0]]);
+        }
+
+        $result = $this->shv->build($this->supplierId, self::YEAR, self::MONTH);
+        $sh = (new \SimpleXMLElement($result['xml']))->DPHSHV;
+        $this->assertCount(3, $sh->VetaR);
+        foreach ($sh->VetaR as $veta) {
+            $this->assertSame('101', (string) $veta['pln_hodnota'], 'každý řádek SH na celé Kč nahoru');
+        }
+        $this->assertEqualsWithDelta(303, $result['summary']['total_amount'], 0.001);
+        $this->assertEqualsWithDelta(300.60, $result['summary']['total_amount_exact'], 0.001,
+            'nezaokrouhlený součet řádků SH = základ, který sčítá přiznání');
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+        $this->assertSame('301', (string) $dp->Veta2['pln_sluzby'], 'ř.21 zaokrouhluje až součet');
+        $this->assertSame((int) round($result['summary']['total_amount_exact']), (int) (string) $dp->Veta2['pln_sluzby'],
+            'po zaokrouhlení součtu sedí SH na ř.21 přiznání');
+    }
+
+    /**
+     * Issue #141 — součet haléřových řádků, který dává PŘESNĚ celé koruny, nesmí SH
+     * zaokrouhlit o korunu výš. 842,86 + 219,06 + 858,84 + 907,32 + 206,92 = 3 035,00 Kč,
+     * ale sčítání ve float dá 3035.0000000000005 a `ceil()` z toho udělá 3 036.
+     */
+    public function testShWholeCrownSumIsNotRoundedUpByFloatError(): void
+    {
+        $d = sprintf('%04d-%02d-10', self::YEAR, self::MONTH);
+        $customer = $this->client('EU SH float', $this->skId, 'SK1410000021', customer: true);
+        $this->sale('SH141-F1', $customer, '20', false, $d, $d, [
+            [842.86, 0, 0], [219.06, 0, 0], [858.84, 0, 0], [907.32, 0, 0], [206.92, 0, 0],
+        ]);
+
+        $result = $this->shv->build($this->supplierId, self::YEAR, self::MONTH);
+        $sh = (new \SimpleXMLElement($result['xml']))->DPHSHV;
+        $this->assertCount(1, $sh->VetaR);
+        $this->assertSame('3035', (string) $sh->VetaR[0]['pln_hodnota'], 'přesně 3 035,00 Kč se nezaokrouhluje');
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+        $this->assertSame('3035', (string) $dp->Veta2['dod_zb'], 'ř.20 = SH, když řádek nemá haléře');
+    }
+
+    /**
+     * Issue #141 — tatáž data do SH, KH i přiznání. Každý výkaz zaokrouhluje podle svého
+     * předpisu a rozdíly mezi nimi jsou jen ty, které předpisy způsobují:
+     *   - KH nese haléře (A.4 per doklad, A.5 souhrnně, VetaC součty),
+     *   - přiznání zaokrouhluje matematicky každý řádek (součet haléřů),
+     *   - SH zaokrouhluje každý řádek stát × DIČ × kód plnění na celé Kč nahoru,
+     *     dobropis se v řádku započítá záporně.
+     * Křížová kontrola nesmí nic z toho hlásit jako nesoulad.
+     */
+    public function testShKhAndVatReturnRoundEachByItsOwnRule(): void
+    {
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+
+        $czA4 = $this->client('Tuzemsko A4', $this->czId, 'CZ14100001', customer: true);
+        $czA5 = $this->client('Tuzemsko A5', $this->czId, 'CZ14100002', customer: true);
+        $this->sale('R141-A4', $czA4, '1', false, $d(3), $d(3), [[12345.67, 2592.59, 21]]);
+        $this->sale('R141-A5a', $czA5, '1', false, $d(4), $d(4), [[1000.40, 210.08, 21]]);
+        $this->sale('R141-A5b', $czA5, '1', false, $d(5), $d(5), [[2000.30, 420.06, 21]]);
+
+        $goodsA = $this->client('EU zboží A', $this->skId, 'SK1410000031', customer: true);
+        $goodsB = $this->client('EU zboží B', $this->skId, 'SK1410000032', customer: true);
+        $servC = $this->client('EU služby C', $this->skId, 'SK1410000033', customer: true);
+        $servD = $this->client('EU služby D', $this->skId, 'SK1410000034', customer: true);
+        $this->sale('R141-G1', $goodsA, '20', false, $d(6), $d(6), [[1000.30, 0, 0]]);
+        $this->sale('R141-G2', $goodsA, '20', false, $d(7), $d(7), [[2000.45, 0, 0]]);
+        $this->sale('R141-G3', $goodsB, '20', false, $d(8), $d(8), [[500.10, 0, 0]]);
+        $this->sale('R141-G3D', $goodsB, '20', false, $d(9), $d(9), [[-100.20, 0, 0]]);
+        $this->db->pdo()->prepare("UPDATE invoices SET invoice_type = 'credit_note' WHERE id = ?")
+            ->execute([end($this->invoiceIds)]);
+        $this->sale('R141-S1', $servC, '22', false, $d(10), $d(10), [[700.33, 0, 0]]);
+        $this->sale('R141-S2', $servD, '22', false, $d(11), $d(11), [[299.70, 0, 0]]);
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        $this->assertSame('12345.67', (string) $kh->VetaA4[0]['zakl_dane1'], 'KH A.4 per doklad s haléři');
+        $this->assertSame('2592.59', (string) $kh->VetaA4[0]['dan1']);
+        $this->assertSame('3000.70', (string) $kh->VetaA5['zakl_dane1'], 'KH A.5 souhrnně s haléři');
+        $this->assertSame('630.14', (string) $kh->VetaA5['dan1']);
+        $this->assertSame('15346.37', (string) $kh->VetaC['obrat23'], 'KH VetaC = ř.1 s haléři');
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+        $this->assertSame('15346', (string) $dp->Veta1['obrat23'], 'ř.1 základ: round(15 346,37)');
+        $this->assertSame('3223', (string) $dp->Veta1['dan23'], 'ř.1 daň: round(3 222,73)');
+        $this->assertSame('3401', (string) $dp->Veta2['dod_zb'], 'ř.20: round(3 000,75 + 399,90)');
+        $this->assertSame('1000', (string) $dp->Veta2['pln_sluzby'], 'ř.21: round(700,33 + 299,70)');
+
+        $shResult = $this->shv->build($this->supplierId, self::YEAR, self::MONTH);
+        $sh = (new \SimpleXMLElement($shResult['xml']))->DPHSHV;
+        $byVat = [];
+        foreach ($sh->VetaR as $veta) {
+            $byVat[(string) $veta['c_vat']] = [(string) $veta['k_pln_eu'], (string) $veta['pln_hodnota'], (string) $veta['pln_pocet']];
+        }
+        $this->assertSame(['0', '3001', '2'], $byVat['1410000031'], 'zboží A: 3 000,75 → 3 001');
+        $this->assertSame(['0', '400', '2'], $byVat['1410000032'], 'zboží B s dobropisem: 399,90 → 400');
+        $this->assertSame(['3', '701', '1'], $byVat['1410000033'], 'služba C: 700,33 → 701');
+        $this->assertSame(['3', '300', '1'], $byVat['1410000034'], 'služba D: 299,70 → 300');
+        $this->assertEqualsWithDelta(4402, $shResult['summary']['total_amount'], 0.001);
+        $this->assertEqualsWithDelta(4400.68, $shResult['summary']['total_amount_exact'], 0.001);
+
+        // Jediný rozdíl SH proti ř. 20 + 21 je zaokrouhlení: nejvýš 1 Kč na řádek SH.
+        $vatReturnEu = (int) (string) $dp->Veta2['dod_zb'] + (int) (string) $dp->Veta2['pln_sluzby'];
+        $this->assertSame(1, (int) $shResult['summary']['total_amount'] - $vatReturnEu);
+        $this->assertSame($vatReturnEu, (int) round($shResult['summary']['total_amount_exact']));
+
+        $findings = Bootstrap::buildContainer()->get(VatCrossCheckService::class)
+            ->check($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $mismatches = array_values(array_filter(
+            $findings,
+            static fn (array $f): bool => ($f['severity'] ?? '') === 'mismatch',
+        ));
+        $this->assertSame([], array_column($mismatches, 'check'), 'zaokrouhlení podle předpisů není nesoulad');
+    }
+
+    /**
+     * Issue #141 — přiznání zaokrouhluje matematicky, takže 31 249,50 Kč je 31 250 Kč.
+     * Float součet těchto haléřových částek je 31249.499999999996 a `round()` z něj
+     * udělal 31 249: ř.21 by pak zaostal za SH i za správnou hodnotou.
+     */
+    public function testVatReturnHalfCrownSumRoundsUpDespiteFloatError(): void
+    {
+        $d = sprintf('%04d-%02d-10', self::YEAR, self::MONTH);
+        $customer = $this->client('EU služby float', $this->skId, 'SK1410000022', customer: true);
+        $this->sale('SH141-F2', $customer, '22', false, $d, $d, [
+            [6349.68, 0, 0], [2426.39, 0, 0], [2211.95, 0, 0], [2787.57, 0, 0],
+            [1025.40, 0, 0], [5854.79, 0, 0], [8711.17, 0, 0], [1882.55, 0, 0],
+        ]);
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+        $this->assertSame('31250', (string) $dp->Veta2['pln_sluzby'], 'ř.21: 31 249,50 Kč matematicky na 31 250');
+
+        $sh = (new \SimpleXMLElement($this->shv->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHSHV;
+        $this->assertSame('31250', (string) $sh->VetaR[0]['pln_hodnota'], 'SH nahoru: 31 249,50 → 31 250');
     }
 
     /**
@@ -2156,6 +2472,181 @@ final class KhDphTaxScenariosTest extends TestCase
         // KH — žádný záznam A.2.
         $kh = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
         $this->assertCount(0, $kh->DPHKH1->VetaA2, 'KH A.2 prázdná');
+    }
+
+    /**
+     * Ř. 24 „Vybraná plnění (§ 110b odst. 2)" = hodnota plnění, na která je použit režim
+     * OSS (pokyny k tiskopisu 25 5401, MFin 5412; anotace `pln_zaslani` v dphdp3.xsd).
+     * OSS řádky jsou z tuzemské evidence vyřazené, takže dřív z přiznání zmizely úplně
+     * a ř. 24 zůstal prázdný. Základ bez zahraniční daně v Kč kurzem dokladu, dobropis
+     * ho snižuje, zahraniční daň nesmí nikam do přiznání a OSS nesmí do KH ani SH.
+     */
+    public function testOssSuppliesAreReportedOnLine24Only(): void
+    {
+        $plId = $this->countryId('PL');
+        if ($plId === 0) {
+            $this->markTestSkipped('Země PL není v číselníku countries.');
+        }
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $eur = $this->eurCurrencyId();
+        $consumer = $this->client('PL spotřebitel', $plId, null, customer: true);
+        $cz = $this->client('Tuzemský odběratel OSS', $this->czId, 'CZ12345679', customer: true);
+
+        $this->sale('2099062401', $consumer, null, false, $d(5), $d(5), [[1000, 230, 23]], $eur, 25.0);
+        $ossInvoice = end($this->invoiceIds);
+        $this->sale('2099062402', $consumer, null, false, $d(18), $d(18), [[-200, -46, 23]], $eur, 25.0);
+        $ossCredit = end($this->invoiceIds);
+        $this->sale('2099062403', $cz, '1', false, $d(20), $d(20), [[10000, 2100, 21]]);
+
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE invoices SET invoice_type = 'credit_note' WHERE id = ?")->execute([$ossCredit]);
+        $pdo->prepare(
+            "UPDATE invoice_items SET oss_applicable = 1, oss_consumer_country = 'PL' WHERE invoice_id IN (?, ?)"
+        )->execute([$ossInvoice, $ossCredit]);
+
+        $res = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $this->assertXmlValidatesAgainstXsd($res['xml'], 'dphdp3.xsd');
+        $dp = (new \SimpleXMLElement($res['xml']))->DPHDP3;
+        $this->assertSame('20000', (string) $dp->Veta2['pln_zaslani'],
+            'ř. 24 = (1000 − 200) EUR × 25 Kč, základ bez zahraniční daně');
+        $this->assertSame('10000', (string) $dp->Veta1['obrat23'], 'OSS plnění nesmí na ř. 1');
+        $this->assertSame('2100', (string) $dp->Veta1['dan23'], 'polská daň nesmí do tuzemské daně');
+        $this->assertSame('2100', (string) $dp->Veta6['dan_zocelk'], 'ř. 24 nevstupuje do ř. 62');
+        $this->assertSame('A', (string) $dp->VetaD['trans']);
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        $this->assertSame('10000.00', (string) $kh->VetaC['obrat23'], 'OSS plnění nepatří do KH');
+        $sh = new \SimpleXMLElement($this->shv->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
+        $this->assertCount(0, $sh->DPHSHV->VetaR, 'OSS plnění nepatří do souhrnného hlášení');
+    }
+
+    /**
+     * Ř. 43 (odpočet ze samovyměření) je ve výši daně přiznané na ř. 3–13 TAK, JAK JSOU
+     * VYPLNĚNÉ, tedy zaokrouhlených na celé Kč (§ 72 odst. 2, § 73 odst. 1 písm. b) ZDPH).
+     * Hlášený případ: ř. 5 = 50 646 a ř. 12 = 539, aplikace dřív dávala ř. 43 =
+     * round(51 185,53) = 51 186.
+     */
+    public function testSelfAssessmentDeductionEqualsSumOfRoundedOutputLines(): void
+    {
+        $usId = $this->countryId('US');
+        if ($usId === 0) {
+            $this->markTestSkipped('US není v číselníku countries.');
+        }
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $de = $this->client('DE služba zaokrouhlení', $this->deId, 'DE123456789', vendor: true);
+        $us = $this->client('US služba zaokrouhlení', $usId, null, vendor: true);
+        // 241 172,38 × 21 % = 50 646,20 · 2 568,24 × 21 % = 539,33 → součet 51 185,53.
+        $this->purchase('P-2099-4301', $de, '24e', false, 'invoice', $d(10), $d(10), [[241172.38, 0, 21]]);
+        $this->purchase('P-2099-4302', $us, '24', false, 'invoice', $d(10), $d(10), [[2568.24, 0, 21]]);
+
+        $res = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $this->assertXmlValidatesAgainstXsd($res['xml'], 'dphdp3.xsd');
+        $dp = (new \SimpleXMLElement($res['xml']))->DPHDP3;
+        $this->assertSame('50646', (string) $dp->Veta1['dan_psl23_e']);
+        $this->assertSame('539', (string) $dp->Veta1['dan_psl23_z']);
+        $this->assertSame('51185', (string) $dp->Veta4['od_zdp23'], 'ř. 43 = ř. 5 + ř. 12 ve formuláři');
+        $this->assertSame(
+            (int) $dp->Veta1['p_sl23_e'] + (int) $dp->Veta1['p_sl23_z'],
+            (int) $dp->Veta4['nar_zdp23'],
+            'základ ř. 43 = základ ř. 5 + ř. 12 ve formuláři',
+        );
+        $this->assertSame('51185', (string) $dp->Veta4['odp_sum_nar'], 'ř. 46 = ř. 43');
+        $this->assertSame((string) $dp->Veta6['dan_zocelk'], (string) $dp->Veta6['odp_zocelk'],
+            'samovyměření se musí vyrušit (ř. 62 = ř. 63)');
+        $this->assertFalse(isset($dp->Veta6['dano_da']), 'žádná vlastní daň z pouhého samovyměření');
+        $this->assertSame([], array_values(array_filter(
+            $res['warnings'],
+            static fn (string $w): bool => str_starts_with($w, 'Ř. 43'),
+        )), 'ze základu vyjde totéž (243 740 × 21 % = 51 185), EPO nic nevytkne');
+    }
+
+    /**
+     * #264: ř. 3 = 5 158 / 1 083 a ř. 5 = 107 / 22. Odpočet zůstává 1 105 (přiznaná daň),
+     * EPO ze základu počítá 5 265 × 21 % = 1 106 a vytkne propustnou chybu. Náhled to
+     * řekne předem a hodnotu nemění.
+     */
+    public function testSelfAssessmentDeductionWarnsAboutEpoBaseRecalculation(): void
+    {
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $goods = $this->client('DE zboží zaokrouhlení', $this->deId, 'DE123456781', vendor: true);
+        $service = $this->client('DE služba zaokrouhlení 264', $this->deId, 'DE123456782', vendor: true);
+        $this->purchase('P-2099-2641', $goods, '23', true, 'invoice', $d(10), $d(10), [[5157.60, 0, 21]]);
+        $this->purchase('P-2099-2642', $service, '24e', false, 'invoice', $d(10), $d(10), [[106.80, 0, 21]]);
+
+        $res = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $dp = (new \SimpleXMLElement($res['xml']))->DPHDP3;
+        $this->assertSame('1083', (string) $dp->Veta1['dan_pzb23']);
+        $this->assertSame('22', (string) $dp->Veta1['dan_psl23_e']);
+        $this->assertSame('5265', (string) $dp->Veta4['nar_zdp23']);
+        $this->assertSame('1105', (string) $dp->Veta4['od_zdp23'], 'odpočet = přiznaná daň, ne 21 % ze základu');
+
+        $notes = array_values(array_filter(
+            $res['warnings'],
+            static fn (string $w): bool => str_starts_with($w, 'Ř. 43'),
+        ));
+        $this->assertCount(1, $notes);
+        $this->assertStringContainsString('1 105 Kč', $notes[0]);
+        $this->assertStringContainsString('5 265 Kč × 21 % = 1 106 Kč', $notes[0]);
+        $this->assertStringContainsString('propustnou', $notes[0]);
+    }
+
+    /**
+     * Souhrnné hlášení: `c_vat` je DIČ BEZ kódu státu, `k_stat` stát, který DIČ přidělil
+     * (dphshv.xsd). Karta kontaktu ukládá DIČ s prefixem; když adresa a prefix nesouhlasí,
+     * strhával se jen prefix země adresy a do SH šlo `k_stat="PL" c_vat="PL…"`. Francouzské
+     * DIČ bez prefixu naopak dostalo `k_stat` z prvních dvou písmen národní části.
+     */
+    public function testShStripsPrefixOfIssuingStateNotAddress(): void
+    {
+        $frId = $this->countryId('FR');
+        if ($frId === 0) {
+            $this->markTestSkipped('Země FR není v číselníku countries.');
+        }
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $plRegistered = $this->client('Odběratel s adresou v DE a polským DIČ', $this->deId, 'PL1234567890', customer: true);
+        $frNoPrefix = $this->client('FR odběratel bez prefixu', $frId, 'AB123456789', customer: true);
+        $this->sale('2099063301', $plRegistered, '22', false, $d(10), $d(10), [[15000, 0, 0]]);
+        $this->sale('2099063302', $frNoPrefix, '22', false, $d(11), $d(11), [[8000, 0, 0]]);
+
+        $res = $this->shv->build($this->supplierId, self::YEAR, self::MONTH);
+        $this->assertXmlValidatesAgainstXsd($res['xml'], 'dphshv.xsd');
+        $rows = [];
+        foreach ((new \SimpleXMLElement($res['xml']))->DPHSHV->VetaR as $v) {
+            $rows[(string) $v['k_stat']] = (string) $v['c_vat'];
+        }
+        $this->assertSame(['PL' => '1234567890', 'FR' => 'AB123456789'], $rows);
+    }
+
+    /**
+     * KH A.2: totéž pravidlo jako SH — `k_stat` je stát registrace a `vatid_dod` číslo bez
+     * JEHO prefixu. Dodavatel se sídlem v DE registrovaný v AT šel jako DE + „ATU…".
+     */
+    public function testKhA2UsesIssuingStateOfVatIdForEuSeatedSupplier(): void
+    {
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $vend = $this->client('DE sídlo, AT registrace', $this->deId, 'ATU12345678', vendor: true);
+        $this->purchase('P-2099-3303', $vend, '24e', false, 'invoice', $d(12), $d(12), [[4000, 0, 21]]);
+
+        $xml = $this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml'];
+        $this->assertKhXmlValidatesAgainstXsd($xml);
+        $a2 = (new \SimpleXMLElement($xml))->DPHKH1->VetaA2;
+        $this->assertCount(1, $a2);
+        $this->assertSame('AT', (string) $a2[0]['k_stat']);
+        $this->assertSame('U12345678', (string) $a2[0]['vatid_dod']);
+    }
+
+    private function assertXmlValidatesAgainstXsd(string $xml, string $xsdFile): void
+    {
+        $xsd = dirname(__DIR__, 3) . '/xsd/' . $xsdFile;
+        $this->assertFileExists($xsd);
+        $doc = new \DOMDocument();
+        $doc->loadXML($xml);
+        $prev = libxml_use_internal_errors(true);
+        $valid = $doc->schemaValidate($xsd);
+        $errors = array_map(static fn ($e): string => trim($e->message), libxml_get_errors());
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+        $this->assertTrue($valid, "XML neprošlo {$xsdFile}: " . implode(' | ', $errors));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

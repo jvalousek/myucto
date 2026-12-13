@@ -8,8 +8,8 @@ use MyInvoice\Action\Document\DocumentsAction;
 use MyInvoice\Action\Document\DocumentFileAction;
 use MyInvoice\Action\Document\FoldersAction;
 use MyInvoice\Action\Payroll\PayrollEnforcementAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TriggerMetadata;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\DocumentFolderRepository;
@@ -69,7 +69,7 @@ final class PayrollEnforcementApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('DI kontejner není dostupný.');
         }
@@ -1221,21 +1221,10 @@ final class PayrollEnforcementApiTest extends TestCase
             'trg_payroll_enforcement_result_immutable_delete',
             'trg_payroll_enforcement_result_immutable_update',
         ];
-        $stmt = $this->db->pdo()->query(
-            "SELECT TRIGGER_NAME
-               FROM information_schema.TRIGGERS
-              WHERE TRIGGER_SCHEMA = DATABASE()
-                AND TRIGGER_NAME LIKE 'trg_payroll_enforcement_%'
-              ORDER BY TRIGGER_NAME"
-        );
-        self::assertNotFalse($stmt);
-        $actual = array_map(
-            static fn (mixed $value): string => PayrollTimeValue::string(
-                $value,
-                'trigger_name',
-            ),
-            $stmt->fetchAll(PDO::FETCH_COLUMN),
-        );
+        $pdo = $this->db->pdo();
+        $database = (string) $pdo->query('SELECT DATABASE()')->fetchColumn();
+        $actual = array_column(TriggerMetadata::read($pdo, $database), 'TRIGGER_NAME');
+        self::assertNotEmpty($actual);
 
         foreach ($expected as $trigger) {
             self::assertContains($trigger, $actual);
@@ -3028,6 +3017,69 @@ final class PayrollEnforcementApiTest extends TestCase
         );
         self::assertSame(409, $blocked->getStatusCode());
         self::assertSame('evidence_incomplete', $this->errorCode($blocked));
+    }
+
+    /**
+     * Převzaté exekuce čekají na ověření a běh sráží 0 Kč (C-9). Hromadné
+     * ověření zahájí srážení u případu s doloženými stranami a instrukcí
+     * příjemce; případ bez nich nechá čekat a řekne proč.
+     */
+    public function testBulkActivationStartsOnlyDocumentedCases(): void
+    {
+        $service = new \MyInvoice\Service\Payroll\Garnishment\EnforcementBulkActivationService(
+            $this->db,
+            $this->repository,
+            $this->lifecycle,
+        );
+        $ready = PayrollTimeValue::int($this->createCase($this->employeeId)['id'] ?? null, 'id');
+        $this->recordDocumentedRecipient($ready);
+        $this->repository->addClaim($this->supplierId, $ready, [
+            'legal_basis' => 'statutory',
+            'category' => 'non_priority',
+            'outstanding_minor_units' => 100_000,
+            'maintenance_weight_minor_units' => null,
+            'first_payer_delivered_on' => '2026-05-20',
+            'order_issued_on' => '2026-05-19',
+            'legal_title_verified' => false,
+            'order_or_notice_delivered' => false,
+            'priority_classification_verified' => false,
+            'agreement_verified' => false,
+            'due_monetary_claim_verified' => false,
+        ]);
+        $incomplete = PayrollTimeValue::int($this->createCase($this->employeeId)['id'] ?? null, 'id');
+        $this->repository->addClaim($this->supplierId, $incomplete, [
+            'legal_basis' => 'statutory',
+            'category' => 'non_priority',
+            'outstanding_minor_units' => 50_000,
+            'maintenance_weight_minor_units' => null,
+            'first_payer_delivered_on' => '2026-05-20',
+            'order_issued_on' => null,
+            'legal_title_verified' => false,
+            'order_or_notice_delivered' => false,
+            'priority_classification_verified' => false,
+            'agreement_verified' => false,
+            'due_monetary_claim_verified' => false,
+        ]);
+
+        $readiness = [];
+        foreach ($service->readiness($this->supplierId) as $row) {
+            $readiness[$row['case_id']] = $row;
+        }
+        self::assertSame([], $readiness[$ready]['missing']);
+        self::assertContains('order_issued_on', $readiness[$incomplete]['missing']);
+        self::assertContains('legal_parties', $readiness[$incomplete]['missing']);
+
+        $results = $service->activate($this->supplierId, [
+            ['case_id' => $ready, 'row_version' => $readiness[$ready]['row_version']],
+            ['case_id' => $incomplete, 'row_version' => $readiness[$incomplete]['row_version']],
+        ], $this->userId);
+
+        self::assertSame(['activated', 'failed'], array_column($results, 'status'));
+        $status = $this->db->pdo()->prepare('SELECT status FROM payroll_enforcement_cases WHERE id = ?');
+        $status->execute([$ready]);
+        self::assertSame('withhold_and_hold', $status->fetchColumn());
+        $status->execute([$incomplete]);
+        self::assertSame('received', $status->fetchColumn());
     }
 
     private function createCase(int $employeeId, ?int $supplierId = null): array

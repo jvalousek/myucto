@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Payroll\Submission\PayrollDispatchCapabilityCatalog;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionQueueService;
@@ -36,7 +35,7 @@ final class PayrollSubmissionQueueTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->queue = $container->get(PayrollSubmissionQueueService::class);
         } catch (\Throwable $exception) {
@@ -343,6 +342,61 @@ final class PayrollSubmissionQueueTest extends TestCase
         self::assertSame($expected, $sortedCodes);
     }
 
+    /**
+     * Registrace vede vztah jako `payroll_employment:{id}`. Fronta u ní dřív
+     * ve sloupci „Koho se týká" ukázala jen pomlčku a nevedla nikam.
+     */
+    public function testRegistrationRowNamesTheEmployeeAndLinksTheCard(): void
+    {
+        $this->pdo->prepare(
+            'INSERT INTO payroll_employees (supplier_id, full_name, taxpayer_type, is_active)
+             VALUES (?, "Syntetický Zaměstnanec Fronty", "employee", 1)'
+        )->execute([$this->supplierId]);
+        $employeeId = (int) $this->pdo->lastInsertId();
+        $this->pdo->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status,
+                 start_date, actual_start_date, end_date, is_primary)
+             VALUES (?, ?, ?, "employment", "active", "2026-07-01", "2026-07-01", NULL, 1)'
+        )->execute([$this->supplierId, $employeeId, 'QUEUE-' . bin2hex(random_bytes(3))]);
+        $employmentId = (int) $this->pdo->lastInsertId();
+
+        $submissionId = $this->seed(
+            PayrollDispatchCapabilityCatalog::canonical('PREZEC26'),
+            'ready',
+            dueOn: '2026-08-20',
+            subjectReference: "payroll_employment:{$employmentId}",
+        );
+
+        $row = $this->row($submissionId);
+        self::assertNotNull($row);
+        self::assertSame('Syntetický Zaměstnanec Fronty', $row['subject_label']);
+        self::assertSame($employeeId, $row['subject_employee_id']);
+    }
+
+    /**
+     * Q15-28: prvotní registrace vztahu jde agendou REGZEC, jejíž název
+     * („Změna v registraci") u nového nástupu mátl. Fronta proto nese akci:
+     * podání bez události je přihláška A1.
+     */
+    public function testInitialRegistrationIsMarkedAsA1(): void
+    {
+        $submissionId = $this->seed(
+            PayrollDispatchCapabilityCatalog::canonical('REGZEC25'),
+            'ready',
+            dueOn: '2026-09-01',
+            subjectReference: 'payroll_employment:991',
+            sourceEventReference: 'payroll_employment_registration:991',
+        );
+        $other = $this->seed(PayrollDispatchCapabilityCatalog::canonical('JMHZ25'), 'ready', dueOn: '2026-08-20');
+
+        self::assertSame('A1', $this->row($submissionId)['registration_action'] ?? null);
+        $otherRow = $this->row($other);
+        self::assertIsArray($otherRow);
+        self::assertArrayHasKey('registration_action', $otherRow);
+        self::assertNull($otherRow['registration_action']);
+    }
+
     private function key(): string
     {
         return 'queue-test-' . bin2hex(random_bytes(8));
@@ -366,6 +420,8 @@ final class PayrollSubmissionQueueTest extends TestCase
         string $agendaCode,
         string $status,
         string $dueOn,
+        ?string $subjectReference = null,
+        ?string $sourceEventReference = null,
     ): int {
         $suffix = bin2hex(random_bytes(4));
         $this->pdo->prepare(
@@ -381,8 +437,8 @@ final class PayrollSubmissionQueueTest extends TestCase
         )->execute([
             $this->supplierId,
             $agendaCode,
-            'queue-test-' . $suffix,
-            'queue-event-' . $suffix,
+            $subjectReference ?? 'queue-test-' . $suffix,
+            $sourceEventReference ?? 'queue-event-' . $suffix,
             str_repeat('c', 64),
             str_repeat('a', 64),
             random_bytes(32),

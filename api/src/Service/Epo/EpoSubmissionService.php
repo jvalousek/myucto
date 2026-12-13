@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Epo;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\TaxSubmissionEpoRepository;
+use MyInvoice\Service\Tax\Return\IncomeTaxSubmissionGate;
 
 final class EpoSubmissionService
 {
@@ -52,6 +53,11 @@ final class EpoSubmissionService
             if ($submission === null) {
                 throw new EpoSubmissionException('not_found', 'Podání nebylo nalezeno.', 404);
             }
+            try {
+                (new IncomeTaxSubmissionGate($this->db))->assertReady($supplierId, $submission);
+            } catch (\MyInvoice\Service\Tax\Return\TaxReturnException $e) {
+                throw new EpoSubmissionException($e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
             if (in_array((string) $submission['form_code'], self::MOSS_OSS_FORMS, true)) {
                 throw new EpoSubmissionException(
                     'moss_oss_only',
@@ -96,6 +102,14 @@ final class EpoSubmissionService
                 );
             }
 
+            if ($this->repo->activeIsdsDispatch($submissionId, $supplierId) !== null) {
+                throw new EpoSubmissionException(
+                    'isds_dispatch_active',
+                    'Tento snapshot je zařazený k odeslání datovou schránkou nebo jí už odešel.'
+                        . ' Jedno podání se posílá jen jednou cestou — zprávu ve frontě nejdřív zrušte.',
+                    409,
+                );
+            }
             $this->repo->expireAttempts($submissionId, $supplierId);
             $active = $this->repo->activeAttempt($submissionId, $supplierId, $environment);
             if ($active !== null) {

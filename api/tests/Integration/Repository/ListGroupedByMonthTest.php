@@ -44,7 +44,7 @@ final class ListGroupedByMonthTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db = $container->get(Connection::class);
             $this->invoices = $container->get(InvoiceRepository::class);
             $this->purchases = $container->get(PurchaseInvoiceRepository::class);
@@ -108,6 +108,96 @@ final class ListGroupedByMonthTest extends TestCase
         $may = $this->currencyTotals($data[1], 'CZK');
         self::assertEqualsWithDelta(2420.0, $may['with_vat'], 0.01, 'Květen s DPH = 2420.');
         self::assertEqualsWithDelta(0.0, $may['draft_with_vat'], 0.01, 'Květen bez draftu.');
+    }
+
+    public function testInvoiceSortingAcrossPagesAndMonthModes(): void
+    {
+        $client = $this->client('Sorted Customer', true, false);
+        $juneLow = $this->invoice($client, '2001-06-10', '2001-06-10', 100, 21, 121, 'issued');
+        $juneHigh = $this->invoice($client, '2001-06-20', '2001-06-20', 300, 63, 363, 'issued');
+        $mayMiddle = $this->invoice($client, '2001-05-10', '2001-05-10', 200, 42, 242, 'issued');
+        $base = ['supplier_id' => $this->supplierId, 'client_id' => $client, 'sort_key' => 'amount', 'sort_dir' => 'asc'];
+
+        $monthly = $this->invoices->listGroupedByMonth($base, 1, 2);
+        self::assertSame([121.0, 363.0], array_column($monthly['data'][0]['invoices'], 'total_with_vat'));
+        self::assertSame(['2001-06'], array_column($monthly['data'], 'month'));
+        self::assertSame([$juneLow, $juneHigh], array_column($monthly['data'][0]['invoices'], 'id'));
+        self::assertSame(3, $monthly['meta']['total']);
+        self::assertSame([$mayMiddle], array_column($this->invoices->listGroupedByMonth($base, 2, 2)['data'][0]['invoices'], 'id'));
+
+        $continuous = $this->invoices->listGroupedByMonth($base + ['group_by_month' => false], 1, 2);
+        self::assertSame('', $continuous['data'][0]['month']);
+        self::assertSame([$juneLow, $mayMiddle], array_column($continuous['data'][0]['invoices'], 'id'));
+        self::assertSame([$juneHigh], array_column($this->invoices->listGroupedByMonth($base + ['group_by_month' => false], 2, 2)['data'][0]['invoices'], 'id'));
+
+        $byDate = $this->invoices->listGroupedByMonth(array_merge($base, ['sort_key' => 'issued']), 1, 2);
+        self::assertSame(['2001-05', '2001-06'], array_column($byDate['data'], 'month'));
+        self::assertSame([$mayMiddle, $juneLow], array_merge(...array_map(
+            static fn (array $group): array => array_column($group['invoices'], 'id'),
+            $byDate['data'],
+        )));
+        self::assertSame([$juneHigh], array_column($this->invoices->listGroupedByMonth(
+            array_merge($base, ['sort_key' => 'issued']), 2, 2,
+        )['data'][0]['invoices'], 'id'));
+        self::assertSame(['2001-06'], array_column($this->invoices->listGroupedByMonth(
+            array_merge($base, ['sort_key' => 'issued', 'sort_dir' => 'desc']), 1, 2,
+        )['data'], 'month'));
+
+        $this->pdo->prepare('UPDATE invoices SET sent_at = ? WHERE id = ?')->execute(['2001-01-03 12:00:00', $juneLow]);
+        $this->pdo->prepare('UPDATE invoices SET sent_at = ? WHERE id = ?')->execute(['2001-01-01 12:00:00', $juneHigh]);
+        $this->pdo->prepare('UPDATE invoices SET sent_at = ? WHERE id = ?')->execute(['2001-01-02 12:00:00', $mayMiddle]);
+        $sentSort = array_merge($base, ['sort_key' => 'sent_at', 'group_by_month' => false]);
+        self::assertSame([$juneHigh, $mayMiddle], $this->collectIds($this->invoices->listGroupedByMonth($sentSort, 1, 2)['data']));
+        self::assertSame([$juneLow], $this->collectIds($this->invoices->listGroupedByMonth($sentSort, 2, 2)['data']));
+        foreach (['project', 'paid_total'] as $key) {
+            self::assertSame(3, $this->invoices->listGroupedByMonth(array_merge($base, ['sort_key' => $key]), 1, 2)['meta']['total']);
+        }
+
+        $invalid = $this->invoices->listGroupedByMonth(array_merge($base, ['sort_key' => 'id; DROP TABLE invoices']), 1, 2);
+        self::assertSame(3, $invalid['meta']['total']);
+    }
+
+    public function testPurchaseSortingAcrossPagesAndMonthModes(): void
+    {
+        $vendor = $this->client('Sorted Vendor', false, true);
+        $juneLow = $this->purchase($vendor, '2001-06-10', '2001-06-10', 100, 21, 121, 'received');
+        $juneHigh = $this->purchase($vendor, '2001-06-20', '2001-06-20', 300, 63, 363, 'received');
+        $mayMiddle = $this->purchase($vendor, '2001-05-10', '2001-05-10', 200, 42, 242, 'received');
+        $base = ['supplier_id' => $this->supplierId, 'vendor_id' => $vendor, 'sort_key' => 'amount', 'sort_dir' => 'asc'];
+
+        $monthly = $this->purchases->listGroupedByMonth($base, 1, 2);
+        self::assertSame(['2001-06'], array_column($monthly['data'], 'month'));
+        self::assertSame([$juneLow, $juneHigh], array_column($monthly['data'][0]['invoices'], 'id'));
+        self::assertSame(3, $monthly['meta']['total']);
+        self::assertSame([$mayMiddle], array_column($this->purchases->listGroupedByMonth($base, 2, 2)['data'][0]['invoices'], 'id'));
+
+        $continuous = $this->purchases->listGroupedByMonth($base + ['group_by_month' => false], 1, 2);
+        self::assertSame('', $continuous['data'][0]['month']);
+        self::assertSame([$juneLow, $mayMiddle], array_column($continuous['data'][0]['invoices'], 'id'));
+        self::assertSame([$juneHigh], array_column($this->purchases->listGroupedByMonth($base + ['group_by_month' => false], 2, 2)['data'][0]['invoices'], 'id'));
+
+        $byDate = $this->purchases->listGroupedByMonth(array_merge($base, ['sort_key' => 'tax_date']), 1, 2);
+        self::assertSame(['2001-05', '2001-06'], array_column($byDate['data'], 'month'));
+        self::assertSame([$mayMiddle, $juneLow], array_merge(...array_map(
+            static fn (array $group): array => array_column($group['invoices'], 'id'),
+            $byDate['data'],
+        )));
+        self::assertSame([$juneHigh], array_column($this->purchases->listGroupedByMonth(
+            array_merge($base, ['sort_key' => 'tax_date']), 2, 2,
+        )['data'][0]['invoices'], 'id'));
+        self::assertSame(['2001-06'], array_column($this->purchases->listGroupedByMonth(
+            array_merge($base, ['sort_key' => 'tax_date', 'sort_dir' => 'desc']), 1, 2,
+        )['data'], 'month'));
+
+        $this->pdo->prepare('UPDATE purchase_invoices SET received_at = ? WHERE id = ?')->execute(['2001-01-03', $juneLow]);
+        $this->pdo->prepare('UPDATE purchase_invoices SET received_at = ? WHERE id = ?')->execute(['2001-01-01', $juneHigh]);
+        $this->pdo->prepare('UPDATE purchase_invoices SET received_at = ? WHERE id = ?')->execute(['2001-01-02', $mayMiddle]);
+        $receivedSort = array_merge($base, ['sort_key' => 'received_at', 'group_by_month' => false]);
+        self::assertSame([$juneHigh, $mayMiddle], $this->collectIds($this->purchases->listGroupedByMonth($receivedSort, 1, 2)['data']));
+        self::assertSame([$juneLow], $this->collectIds($this->purchases->listGroupedByMonth($receivedSort, 2, 2)['data']));
+        foreach (['project', 'payment_ordered_at'] as $key) {
+            self::assertSame(3, $this->purchases->listGroupedByMonth(array_merge($base, ['sort_key' => $key]), 1, 2)['meta']['total']);
+        }
     }
 
     /**
@@ -208,6 +298,36 @@ final class ListGroupedByMonthTest extends TestCase
         $ids = $this->collectIds($res['data']);
         self::assertSame([$withItem], $ids, 'Vydaná faktura se najde dle textu položky.');
         self::assertSame(1, $res['meta']['total'], 'Count sdílí WHERE s hlavním dotazem — zůstává konzistentní.');
+    }
+
+    /**
+     * Hledání najde doklad i podle čísla objednávky a podle platebního VS — i když VS
+     * není uložený zvlášť, ale odvozuje se z číslic čísla dokladu (2099-0777 → 20990777).
+     */
+    public function testInvoiceSearchMatchesOrderNumberAndDerivedVariableSymbol(): void
+    {
+        $client = $this->client('Odberatel VsSearch', true, false);
+        $derived = $this->invoice($client, '2001-08-10', '2001-08-10', 1000.0, 210.0, 1210.0, 'issued');
+        $explicit = $this->invoice($client, '2001-08-11', '2001-08-11', 500.0, 105.0, 605.0, 'issued');
+        $this->pdo->prepare('UPDATE invoices SET varsymbol = ?, supplier_order_number = ? WHERE id = ?')
+            ->execute(['2099-0777', 'OBJ-QX-4417', $derived]);
+        $this->pdo->prepare('UPDATE invoices SET varsymbol = ?, payment_variable_symbol = ? WHERE id = ?')
+            ->execute(['2099-0778', '5550001', $explicit]);
+
+        $search = fn (string $q): array => $this->collectIds($this->invoices->listGroupedByMonth([
+            'supplier_id' => $this->supplierId, 'client_id' => $client, 'q' => $q,
+        ], 1, 50)['data']);
+
+        self::assertSame([$derived], $search('QX-44'), 'Číslo objednávky se hledá i uprostřed.');
+        self::assertSame([$derived], $search('20990777'), 'VS odvozený z čísla dokladu.');
+        self::assertSame([$explicit], $search('5550001'), 'Samostatný platební VS.');
+        self::assertSame([], $search('20990778'), 'Doklad s vlastním VS se podle číslic čísla dokladu nenajde.');
+
+        $row = $this->invoices->listGroupedByMonth(['supplier_id' => $this->supplierId, 'client_id' => $client])['data'][0]['invoices'];
+        $bySymbol = array_column($row, 'payment_varsymbol', 'id');
+        self::assertSame('20990777', $bySymbol[$derived]);
+        self::assertSame('5550001', $bySymbol[$explicit]);
+        self::assertSame('OBJ-QX-4417', array_column($row, 'supplier_order_number', 'id')[$derived]);
     }
 
     public function testInvoicesBookedFilter(): void
@@ -357,6 +477,82 @@ final class ListGroupedByMonthTest extends TestCase
             'K asOf neuhrazeno jen B (paid_at přišel pozdě) a C (částečná bankovní úhrada); '
                 . 'A (paid_at před asOf), D (koncept) a E (vystaveno po asOf) chybí.'
         );
+    }
+
+    /**
+     * #392: hlavička měsíce (počet, obrat, predikce) musí ukazovat CELÝ měsíc i tehdy,
+     * když stránka načetla jen část jeho řádků. Dřív se sčítaly jen řádky stránky.
+     */
+    public function testInvoiceMonthHeaderCoversWholeMonthAcrossPages(): void
+    {
+        $client = $this->client('Header Klient', true, false);
+        $this->invoice($client, '2004-06-05', '2004-06-05', 100.0, 21.0, 121.0, 'issued');
+        $this->invoice($client, '2004-06-10', '2004-06-10', 300.0, 63.0, 363.0, 'paid');
+        $this->invoice($client, '2004-06-15', '2004-06-15', 1000.0, 210.0, 1210.0, 'sent');
+        $this->invoice($client, '2004-06-20', '2004-06-20', 500.0, 105.0, 605.0, 'draft');
+        $proforma = $this->invoice($client, '2004-06-22', '2004-06-22', 800.0, 168.0, 968.0, 'issued');
+        // Dobropis zadaný s kladným součtem obrat přesto snižuje (§ 4a ZDPH).
+        $creditNote = $this->invoice($client, '2004-06-25', '2004-06-25', 50.0, 10.5, 60.5, 'issued');
+        $this->pdo->prepare('UPDATE invoices SET invoice_type = ? WHERE id = ?')->execute(['proforma', $proforma]);
+        $this->pdo->prepare('UPDATE invoices SET invoice_type = ? WHERE id = ?')->execute(['credit_note', $creditNote]);
+        $this->invoice($client, '2004-05-10', '2004-05-10', 200.0, 42.0, 242.0, 'issued');
+
+        $base = ['supplier_id' => $this->supplierId, 'client_id' => $client];
+        $first = $this->invoices->listGroupedByMonth($base, 1, 2);
+        self::assertSame(['2004-06'], array_column($first['data'], 'month'));
+        self::assertCount(2, $first['data'][0]['invoices'], 'Stránka nese jen 2 řádky.');
+        self::assertSame(6, $first['data'][0]['count'], 'Počet za celý červen, ne za stránku.');
+        $june = $this->currencyTotals($first['data'][0], 'CZK');
+        self::assertEqualsWithDelta(1633.5, $june['with_vat'], 0.001, 'Obrat června = 121 + 363 + 1210 − 60,5.');
+        self::assertEqualsWithDelta(1350.0, $june['without_vat'], 0.001);
+        self::assertEqualsWithDelta(283.5, $june['vat'], 0.001);
+        self::assertEqualsWithDelta(605.0, $june['draft_with_vat'], 0.001, 'Predikce = koncept celého měsíce.');
+
+        $second = $this->invoices->listGroupedByMonth($base, 2, 2);
+        self::assertSame(6, $second['data'][0]['count']);
+        self::assertSame($june, $this->currencyTotals($second['data'][0], 'CZK'), 'Každá stránka nese stejný souhrn měsíce.');
+
+        $last = $this->invoices->listGroupedByMonth($base, 4, 2);
+        self::assertSame(['2004-05'], array_column($last['data'], 'month'));
+        self::assertSame(1, $last['data'][0]['count']);
+        self::assertEqualsWithDelta(242.0, $this->currencyTotals($last['data'][0], 'CZK')['with_vat'], 0.001);
+
+        // Souhrn respektuje filtry seznamu (sdílený WHERE).
+        $paidOnly = $this->invoices->listGroupedByMonth($base + ['status' => 'paid'], 1, 1);
+        self::assertSame(1, $paidOnly['data'][0]['count']);
+        self::assertEqualsWithDelta(363.0, $this->currencyTotals($paidOnly['data'][0], 'CZK')['with_vat'], 0.001);
+
+        // Souvislý seznam (bez měsíců) dál sčítá jen řádky stránky.
+        $continuous = $this->invoices->listGroupedByMonth($base + ['group_by_month' => false], 1, 2);
+        self::assertSame(2, $continuous['data'][0]['count']);
+    }
+
+    /** #392: totéž pro přijaté faktury včetně vyřazení zaplacené zálohy z nákladu. */
+    public function testPurchaseMonthHeaderCoversWholeMonthAcrossPages(): void
+    {
+        $vendor = $this->client('Header Dodavatel', false, true);
+        $this->purchase($vendor, '2004-06-05', '2004-06-05', 100.0, 21.0, 121.0, 'received');
+        $this->purchase($vendor, '2004-06-10', '2004-06-10', 300.0, 63.0, 363.0, 'received');
+        $this->purchase($vendor, '2004-06-15', '2004-06-15', 1000.0, 210.0, 1210.0, 'paid');
+        $this->purchase($vendor, '2004-06-20', '2004-06-20', 500.0, 105.0, 605.0, 'draft');
+        $advance = $this->purchase($vendor, '2004-06-25', '2004-06-25', 800.0, 168.0, 968.0, 'paid');
+        $this->pdo->prepare("UPDATE purchase_invoices SET document_kind = 'advance' WHERE id = ?")->execute([$advance]);
+        $this->purchase($vendor, '2004-05-10', '2004-05-10', 200.0, 42.0, 242.0, 'received');
+
+        $base = ['supplier_id' => $this->supplierId, 'vendor_id' => $vendor];
+        $first = $this->purchases->listGroupedByMonth($base, 1, 2);
+        self::assertSame(['2004-06'], array_column($first['data'], 'month'));
+        self::assertCount(2, $first['data'][0]['invoices']);
+        self::assertSame(5, $first['data'][0]['count'], 'Počet za celý červen, ne za stránku.');
+        $june = $this->currencyTotals($first['data'][0], 'CZK');
+        self::assertEqualsWithDelta(1694.0, $june['with_vat'], 0.001, 'Náklad června bez konceptu a zaplacené zálohy.');
+        self::assertEqualsWithDelta(1400.0, $june['without_vat'], 0.001);
+
+        $last = $this->purchases->listGroupedByMonth($base, 3, 2);
+        self::assertSame(['2004-06', '2004-05'], array_column($last['data'], 'month'));
+        self::assertSame(5, $last['data'][0]['count']);
+        self::assertSame(1, $last['data'][1]['count']);
+        self::assertEqualsWithDelta(242.0, $this->currencyTotals($last['data'][1], 'CZK')['with_vat'], 0.001);
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

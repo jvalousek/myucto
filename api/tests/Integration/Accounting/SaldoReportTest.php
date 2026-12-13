@@ -7,6 +7,7 @@ namespace MyInvoice\Tests\Integration\Accounting;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\ClosingRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\PostingService;
@@ -55,7 +56,7 @@ final class SaldoReportTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db               = $container->get(Connection::class);
             $this->posting          = $container->get(PostingService::class);
             $this->saldo            = $container->get(SaldoService::class);
@@ -362,6 +363,296 @@ final class SaldoReportTest extends TestCase
         self::assertSame(self::cents(605.00), self::cents($p['items'][0]['remaining_czk']));
     }
 
+    /**
+     * Záloha inkasovaná přímo na 311 s DDKP, ale ještě bez konečné faktury: hlavní kniha
+     * drží na 311 přijatou zálohu bez DPH (221 MD / 311 D 1210, DDKP 311 MD / 343 D 210).
+     * Saldokonto ji dřív neukázalo vůbec (DDKP uzavřela záloha, inkaso nemělo doklad)
+     * a konfrontace hlásila rozdíl −1000. Položka musí sedět k libovolnému dni a po
+     * konečné faktuře zmizet. Uzávěrková kontrola K3 přitom DDKP nesmí hlásit jako
+     * zaplacený doklad s otevřeným saldem.
+     */
+    public function testProformaPaidStraightToReceivableWithTaxDocumentStaysOpenUntilFinalInvoice(): void
+    {
+        $client = $this->client('Záloha s DDKP s.r.o.');
+
+        $proforma = $this->proforma($client, 1210.00, self::YEAR . '-05-01', self::YEAR . '-05-08');
+        $txId = $this->bankInvoicePayment($proforma, 1210.00, self::YEAR . '-05-05');
+        $this->posting->postDocument($this->supplierId, 'bank', $txId, [
+            self::l('221', 'debit', 1210.00),
+            self::l('311', 'credit', 1210.00),
+        ], ['entry_date' => self::YEAR . '-05-05', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $ddkp = $this->invoice($client, 1210.00, self::YEAR . '-05-06', self::YEAR . '-05-06');
+        $this->db->pdo()->prepare(
+            "UPDATE invoices SET invoice_type = 'tax_document', parent_invoice_id = ?, advance_paid_amount = ?,
+                                 status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$proforma, 1210.00, self::YEAR . '-05-06', $ddkp]);
+        $this->postInvoice($ddkp, [
+            self::l('311', 'debit', 210.00),
+            self::l('343', 'credit', 210.00),
+        ], self::YEAR . '-05-06');
+
+        $final = $this->invoice($client, 1210.00, self::YEAR . '-06-10', self::YEAR . '-06-24');
+        $this->db->pdo()->prepare(
+            "UPDATE invoices SET parent_invoice_id = ?, advance_paid_amount = ?, status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$proforma, 1210.00, self::YEAR . '-06-10', $final]);
+        $this->postInvoice($final, [
+            self::l('311', 'debit', 1210.00),
+            self::l('602', 'credit', 1000.00),
+            self::l('343', 'credit', 210.00),
+            self::l('343', 'debit', 210.00),
+            self::l('311', 'credit', 210.00),
+        ], self::YEAR . '-06-10');
+
+        $expect = [
+            self::YEAR . '-05-04' => 0.00,
+            self::YEAR . '-05-05' => -1210.00,
+            self::YEAR . '-05-31' => -1000.00,
+            self::YEAR . '-06-10' => 0.00,
+        ];
+        foreach ($expect as $asOf => $balance) {
+            $acc = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, $asOf, '311'), '311');
+            self::assertNotNull($acc, $asOf);
+            self::assertSame(self::cents($balance), self::cents($acc['gl_balance']), "HK 311 k {$asOf}");
+            self::assertSame(self::cents($balance), self::cents($acc['open_items_total']), "Σ položek k {$asOf}");
+            self::assertSame(0, self::cents($acc['difference']), "Rozdíl konfrontace k {$asOf}");
+
+            $p = $this->partner($acc, $client);
+            if ($balance === 0.00) {
+                self::assertNull($p, "Bez otevřené zálohy k {$asOf}");
+                continue;
+            }
+            self::assertNotNull($p, $asOf);
+            self::assertCount(1, $p['items'], $asOf);
+            self::assertSame($proforma, (int) $p['items'][0]['doc_id'], 'Položkou je proforma, ke které patří inkaso.');
+            self::assertSame(self::cents($balance), self::cents($p['items'][0]['remaining_czk']), $asOf);
+        }
+
+        // Položka zálohy se sestavě popisuje jako záloha, ne jako faktura se zápornou úhradou.
+        $item = $this->partner($this->accBlock($this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-05-31', '311'), '311'), $client)['items'][0];
+        self::assertSame('advance_pending', $item['kind']);
+        self::assertSame('Přijatá záloha – čeká na vyúčtování', $item['label']);
+        self::assertSame(self::cents(1210.00), self::cents($item['advance_payment_czk']), 'Částka = přijatá platba.');
+        self::assertSame(self::cents(210.00), self::cents($item['advance_vat_czk']), 'Uhrazeno = daň z DDKP.');
+        self::assertSame($ddkp, $item['tax_document_id']);
+        self::assertSame(0, $item['days_overdue'], 'Záloha není pohledávka po splatnosti.');
+
+        $closing = new ClosingRepository($this->db);
+        foreach ([self::YEAR . '-05-31', self::YEAR . '-06-30'] as $asOf) {
+            $flagged = array_values(array_filter(
+                $closing->paidInvoicesOpenSaldo($this->supplierId, $asOf),
+                static fn (array $r): bool => in_array((int) $r['id'], [$proforma, $ddkp, $final], true),
+            ));
+            self::assertSame([], $flagged, "K3 nesmí hlásit zálohu s DDKP k {$asOf}");
+        }
+    }
+
+    /**
+     * Zrcadlo na přijaté straně: zálohová PF zaplacená přímo na 321 (321 MD / 221 D 1210),
+     * přijatý DDKP 343 MD / 321 D 210, konečná faktura s vyúčtováním zálohy. Do konečné
+     * faktury drží HK na 321 poskytnutou zálohu bez DPH (debet 1000) a saldokonto ji musí
+     * ukázat jako položku zálohy; K3 přijatých faktur DDKP hlásit nesmí.
+     */
+    public function testPurchaseAdvancePaidStraightToPayableWithTaxDocumentStaysOpenUntilFinalInvoice(): void
+    {
+        $vendor = $this->client('Dodavatel se zálohou s.r.o.');
+        $pdo = $this->db->pdo();
+
+        $advance = $this->purchaseInvoice($vendor, 1210.00, self::YEAR . '-05-01', self::YEAR . '-05-08');
+        $pdo->prepare("UPDATE purchase_invoices SET document_kind = 'advance', status = 'paid', paid_at = ? WHERE id = ?")
+            ->execute([self::YEAR . '-05-05', $advance]);
+        $txId = $this->bankPayment($advance, 1210.00, self::YEAR . '-05-05');
+        $this->posting->postDocument($this->supplierId, 'bank', $txId, [
+            self::l('321', 'debit', 1210.00),
+            self::l('221', 'credit', 1210.00),
+        ], ['entry_date' => self::YEAR . '-05-05', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $ddkp = $this->purchaseInvoice($vendor, 1210.00, self::YEAR . '-05-06', self::YEAR . '-05-06');
+        $pdo->prepare(
+            "UPDATE purchase_invoices SET document_kind = 'tax_document', parent_purchase_invoice_id = ?,
+                                          status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$advance, self::YEAR . '-05-06', $ddkp]);
+        $this->postPurchase($ddkp, [
+            self::l('343', 'debit', 210.00),
+            self::l('321', 'credit', 210.00),
+        ], self::YEAR . '-05-06');
+
+        $final = $this->purchaseInvoice($vendor, 1210.00, self::YEAR . '-06-10', self::YEAR . '-06-24');
+        $pdo->prepare(
+            "UPDATE purchase_invoices SET advance_purchase_invoice_id = ?, advance_paid_amount = ?,
+                                          status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$advance, 1210.00, self::YEAR . '-06-10', $final]);
+        $this->postPurchase($final, [
+            self::l('501', 'debit', 1000.00),
+            self::l('343', 'debit', 210.00),
+            self::l('321', 'credit', 1210.00),
+            self::l('321', 'debit', 210.00),
+            self::l('343', 'credit', 210.00),
+        ], self::YEAR . '-06-10');
+
+        $expect = [
+            self::YEAR . '-05-04' => 0.00,
+            self::YEAR . '-05-05' => -1210.00,
+            self::YEAR . '-05-31' => -1000.00,
+            self::YEAR . '-06-10' => 0.00,
+        ];
+        foreach ($expect as $asOf => $balance) {
+            $acc = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, $asOf, '321'), '321');
+            self::assertNotNull($acc, $asOf);
+            self::assertSame(self::cents($balance), self::cents($acc['gl_balance']), "HK 321 k {$asOf}");
+            self::assertSame(self::cents($balance), self::cents($acc['open_items_total']), "Σ položek 321 k {$asOf}");
+            self::assertSame(0, self::cents($acc['difference']), "Rozdíl konfrontace 321 k {$asOf}");
+
+            $p = $this->partner($acc, $vendor);
+            if ($balance === 0.00) {
+                self::assertNull($p, "Bez otevřené zálohy k {$asOf}");
+                continue;
+            }
+            self::assertNotNull($p, $asOf);
+            self::assertCount(1, $p['items'], $asOf);
+            self::assertSame($advance, (int) $p['items'][0]['doc_id'], 'Položkou je zálohová PF, ke které patří úhrada.');
+            self::assertSame(self::cents($balance), self::cents($p['items'][0]['remaining_czk']), $asOf);
+        }
+
+        $item = $this->partner($this->accBlock($this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-05-31', '321'), '321'), $vendor)['items'][0];
+        self::assertSame('advance_pending', $item['kind']);
+        self::assertSame('Poskytnutá záloha – čeká na vyúčtování', $item['label']);
+        self::assertSame(self::cents(1210.00), self::cents($item['advance_payment_czk']));
+        self::assertSame(self::cents(210.00), self::cents($item['advance_vat_czk']));
+        self::assertSame($ddkp, $item['tax_document_id']);
+
+        $closing = new ClosingRepository($this->db);
+        foreach ([self::YEAR . '-05-31', self::YEAR . '-06-30'] as $asOf) {
+            $flagged = array_values(array_filter(
+                $closing->paidPurchasesOpenSaldo($this->supplierId, $asOf),
+                static fn (array $r): bool => in_array((int) $r['id'], [$advance, $ddkp, $final], true),
+            ));
+            self::assertSame([], $flagged, "K3 nesmí hlásit poskytnutou zálohu s DDKP k {$asOf}");
+        }
+    }
+
+    /**
+     * Ruční zápis výslovně navázaný na doklad (journal_entry_document_links) vyrovnává
+     * saldokonto: kurzový rozdíl 563/311 u vydané faktury, odpis 321/365 u přijaté.
+     * Hlavní kniha je po něm na nule, saldokonto i K3 musí souhlasit, a to časově
+     * (před datem ručního zápisu je doklad otevřený). Zápis navázaný na dva doklady
+     * se nepočítá nikomu, vazba nenese rozpad částky.
+     */
+    public function testLinkedManualEntrySettlesReceivableAndPayable(): void
+    {
+        $client = $this->client('Kurzový rozdíl s.r.o.');
+        $vendor = $this->client('Odpis závazku s.r.o.');
+        $pdo = $this->db->pdo();
+        $links = new \MyInvoice\Repository\JournalEntryDocumentLinkRepository($this->db);
+
+        $invoice = $this->invoice($client, 1000.00, self::YEAR . '-03-10', self::YEAR . '-03-24');
+        $pdo->prepare("UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ?")
+            ->execute([self::YEAR . '-03-24', $invoice]);
+        $this->postInvoice($invoice, [
+            self::l('311', 'debit', 1000.00),
+            self::l('602', 'credit', 1000.00),
+        ], self::YEAR . '-03-10');
+        $fx = $this->posting->postDocument($this->supplierId, 'manual', null, [
+            self::l('563', 'debit', 1000.00),
+            self::l('311', 'credit', 1000.00),
+        ], ['entry_date' => self::YEAR . '-04-30', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $links->add($fx, $this->supplierId, 'invoice', $invoice, null, $this->userId);
+
+        $purchase = $this->purchaseInvoice($vendor, 1210.00, self::YEAR . '-03-12', self::YEAR . '-03-26');
+        $this->postPurchase($purchase, [
+            self::l('518', 'debit', 1210.00),
+            self::l('321', 'credit', 1210.00),
+        ], self::YEAR . '-03-12');
+        $writeOff = $this->posting->postDocument($this->supplierId, 'manual', null, [
+            self::l('321', 'debit', 1210.00),
+            self::l('365', 'credit', 1210.00),
+        ], ['entry_date' => self::YEAR . '-04-30', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $links->add($writeOff, $this->supplierId, 'purchase_invoice', $purchase, null, $this->userId);
+
+        foreach ([self::YEAR . '-04-29' => [1000.00, -1210.00], self::YEAR . '-04-30' => [0.00, 0.00]] as $asOf => [$receivable, $payable]) {
+            foreach (['311' => $receivable, '321' => $payable] as $code => $balance) {
+                $acc = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, $asOf, (string) $code), (string) $code);
+                self::assertNotNull($acc, "{$code} k {$asOf}");
+                self::assertSame(self::cents(abs($balance)), self::cents($acc['gl_balance']), "HK {$code} k {$asOf}");
+                self::assertSame(self::cents(abs($balance)), self::cents($acc['open_items_total']), "Σ položek {$code} k {$asOf}");
+            }
+        }
+
+        $pdo->prepare("UPDATE purchase_invoices SET status = 'paid', paid_at = ? WHERE id = ?")
+            ->execute([self::YEAR . '-03-26', $purchase]);
+        $closing = new ClosingRepository($this->db);
+        $ids = static fn (array $rows): array => array_map(static fn (array $r): int => (int) $r['id'], $rows);
+        self::assertContains($invoice, $ids($closing->paidInvoicesOpenSaldo($this->supplierId, self::YEAR . '-04-29')));
+        self::assertNotContains($invoice, $ids($closing->paidInvoicesOpenSaldo($this->supplierId, self::YEAR . '-04-30')));
+        self::assertContains($purchase, $ids($closing->paidPurchasesOpenSaldo($this->supplierId, self::YEAR . '-04-29')));
+        self::assertNotContains($purchase, $ids($closing->paidPurchasesOpenSaldo($this->supplierId, self::YEAR . '-04-30')));
+
+        // Tentýž zápis navázaný i na druhou fakturu: rozpad neznámý → nepočítá se.
+        $other = $this->invoice($client, 500.00, self::YEAR . '-03-11', self::YEAR . '-03-25');
+        $links->add($fx, $this->supplierId, 'invoice', $other, null, $this->userId);
+        self::assertContains($invoice, $ids($closing->paidInvoicesOpenSaldo($this->supplierId, self::YEAR . '-04-30')));
+    }
+
+    /**
+     * Protějšek předchozího testu s výchozími předkontacemi: inkaso 221/324, DDKP 324/343,
+     * zúčtování zálohy v konečné faktuře 324/311. Záloha čeká na 324, 311 zůstává čisté
+     * a položka přijaté zálohy se na 311 objevit nesmí.
+     */
+    public function testAdvanceOn324WithTaxDocumentKeepsReceivableClean(): void
+    {
+        $client = $this->client('Záloha přes 324 s DDKP s.r.o.');
+
+        $proforma = $this->proforma($client, 1210.00, self::YEAR . '-05-01', self::YEAR . '-05-08');
+        $txId = $this->bankInvoicePayment($proforma, 1210.00, self::YEAR . '-05-05');
+        $this->posting->postDocument($this->supplierId, 'bank', $txId, [
+            self::l('221', 'debit', 1210.00),
+            self::l('324', 'credit', 1210.00),
+        ], ['entry_date' => self::YEAR . '-05-05', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $ddkp = $this->invoice($client, 1210.00, self::YEAR . '-05-06', self::YEAR . '-05-06');
+        $this->db->pdo()->prepare(
+            "UPDATE invoices SET invoice_type = 'tax_document', parent_invoice_id = ?, advance_paid_amount = ?,
+                                 status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$proforma, 1210.00, self::YEAR . '-05-06', $ddkp]);
+        $this->postInvoice($ddkp, [
+            self::l('324', 'debit', 210.00),
+            self::l('343', 'credit', 210.00),
+        ], self::YEAR . '-05-06');
+
+        $final = $this->invoice($client, 1210.00, self::YEAR . '-06-10', self::YEAR . '-06-24');
+        $this->db->pdo()->prepare(
+            "UPDATE invoices SET parent_invoice_id = ?, advance_paid_amount = ?, status = 'paid', paid_at = ? WHERE id = ?"
+        )->execute([$proforma, 1210.00, self::YEAR . '-06-10', $final]);
+        $this->postInvoice($final, [
+            self::l('311', 'debit', 1210.00),
+            self::l('602', 'credit', 1000.00),
+            self::l('343', 'credit', 210.00),
+            self::l('324', 'debit', 1000.00),
+            self::l('343', 'debit', 210.00),
+            self::l('311', 'credit', 1210.00),
+        ], self::YEAR . '-06-10');
+
+        foreach ([self::YEAR . '-05-31' => 1000.00, self::YEAR . '-06-10' => 0.00] as $asOf => $advance) {
+            $receivable = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, $asOf, '311'), '311');
+            self::assertNotNull($receivable, $asOf);
+            self::assertSame(0, self::cents($receivable['gl_balance']), "HK 311 k {$asOf}");
+            self::assertSame(0, self::cents($receivable['open_items_total']), "Σ položek 311 k {$asOf}");
+            self::assertNull($this->partner($receivable, $client), "Na 311 nic otevřeného k {$asOf}");
+
+            $advances = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, $asOf, '324'), '324');
+            self::assertNotNull($advances, $asOf);
+            self::assertSame(self::cents($advance), self::cents($advances['gl_balance']), "HK 324 k {$asOf}");
+            self::assertSame(self::cents($advance), self::cents($advances['open_items_total']), "Σ položek 324 k {$asOf}");
+            self::assertSame(0, self::cents($advances['difference']), "Rozdíl konfrontace 324 k {$asOf}");
+        }
+
+        $flagged = array_values(array_filter(
+            (new ClosingRepository($this->db))->paidInvoicesOpenSaldo($this->supplierId, self::YEAR . '-06-30'),
+            static fn (array $r): bool => in_array((int) $r['id'], [$proforma, $ddkp, $final], true),
+        ));
+        self::assertSame([], $flagged, 'K3 nesmí hlásit zálohu vedenou přes 324.');
+    }
+
     // ── T3c: úhrada, kterou deník uznává až PO rozvahovém dni ────────────────
 
     /**
@@ -519,6 +810,124 @@ final class SaldoReportTest extends TestCase
         self::assertNotNull($creditItem, 'Dobropis je v seznamu položek.');
         self::assertLessThan(0, $creditItem['remaining_czk'], 'Dobropis je záporná otevřená položka, ne kladná pohledávka.');
         self::assertSame(self::cents(-500.00), self::cents($creditItem['remaining_czk']));
+    }
+
+    // ── T5b: PROPLACENÝ dobropis (vratka) už otevřenou položkou není ────────
+
+    public function testRefundedCreditNoteIsClosed(): void
+    {
+        $a = $this->client('Alfa s.r.o.');
+        $invA = $this->invoice($a, 1210.00, self::YEAR . '-03-10', self::YEAR . '-03-24');
+        $this->postInvoice($invA, [
+            self::l('311', 'debit', 1210.00),
+            self::l('602', 'credit', 1000.00),
+            self::l('343', 'credit', 210.00),
+        ], self::YEAR . '-03-10');
+        $this->invoicePayments->recordPayment($invA, 1210.00, self::YEAR . '-03-20', ['source' => 'cash']);
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            self::l('221', 'debit', 1210.00),
+            self::l('311', 'credit', 1210.00),
+        ], ['entry_date' => self::YEAR . '-03-20', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $credA = $this->creditNote($a, -500.00, self::YEAR . '-05-01', self::YEAR . '-05-15');
+        $this->posting->postDocument($this->supplierId, 'invoice', $credA, [
+            self::l('602', 'debit', 500.00),
+            self::l('311', 'credit', 500.00),
+        ], ['entry_date' => self::YEAR . '-05-01', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        // Vratka peněz zákazníkovi: dobropis se NIKDY neobjeví v invoice_payments
+        // (PAYABLE_TYPES ho tam nepustí), stav nese jen status='paid' + paid_at.
+        // Tohle je jediný zápis, který dělá i GoPay vyúčtování pohybu `storno`.
+        $this->invoicePayments->markCreditNoteRefunded($credA, $this->supplierId, self::YEAR . '-05-20');
+        // Protistrana vratky v deníku (u GoPay ji zaúčtuje pohyb `storno`): Dr 311 / Cr 221.
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            self::l('311', 'debit', 500.00),
+            self::l('221', 'credit', 500.00),
+        ], ['entry_date' => self::YEAR . '-05-20', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $data = $this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-12-31', '311');
+        $acc = $this->accBlock($data, '311');
+        self::assertNotNull($acc);
+
+        // Faktura uhrazená, dobropis proplacený → účet 311 je vyrovnaný a saldokonto
+        // nesmí mít ANI JEDNU otevřenou položku. Bez opravy tu dobropis zůstal jako
+        // −500 a `difference` vyšlo +500 (falešný inventarizační nález).
+        self::assertSame(0, self::cents($acc['gl_balance']));
+        self::assertSame(0, self::cents($acc['open_items_total']));
+        self::assertSame(0, $acc['open_items_count'], 'Proplacený dobropis není otevřená položka.');
+        self::assertSame(0, self::cents($acc['difference']));
+        self::assertTrue($acc['matches']);
+        self::assertNull($this->partner($acc, $a), 'Partner bez otevřených položek v saldu nefiguruje.');
+
+        // …ale k datu PŘED vratkou otevřený být MUSÍ (jinak by zkratka mazala historii).
+        $before = $this->accBlock(
+            $this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-05-10', '311'),
+            '311',
+        );
+        self::assertNotNull($before);
+        self::assertSame(self::cents(-500.00), self::cents($before['open_items_total']));
+    }
+
+    // ── T5c: faktura k vyplacení (vratné obaly, −608) je závazek, dokud se nevyplatí ──
+
+    public function testRefundInvoiceIsLiabilityUntilRefundedAndRefundPostsTo311(): void
+    {
+        $a = $this->client('Hospoda U Sudu s.r.o.');
+        $inv = $this->bottleRefundInvoice($a, self::YEAR . '-05-01');
+
+        $lines = $this->posting->buildFromInvoice($this->supplierId, $inv);
+        PostingService::assertBalanced($lines);
+        $receivable = array_values(array_filter($lines, static fn (array $l): bool => $l['account_code'] === '311'));
+        self::assertCount(1, $receivable);
+        self::assertSame('credit', $receivable[0]['side'], 'Faktura k vyplacení je na 311 jako dobropis (Dal).');
+        self::assertSame(self::cents(608.00), self::cents($receivable[0]['amount']));
+        $this->postInvoice($inv, $lines, self::YEAR . '-05-01');
+
+        $open = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-12-31', '311'), '311');
+        self::assertNotNull($open);
+        self::assertSame(self::cents(-608.00), self::cents($open['open_items_total']), 'Nevyplacená faktura je otevřený závazek.');
+        self::assertTrue($open['matches']);
+
+        // Odchozí vratka pod VS faktury: alokace v payment_matches (jako StatementMatcher)
+        // + stav dokladu. Bankovní zápis ji zaúčtuje 311 MD / 221 D jako vratku dobropisu.
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO bank_statements (supplier_id, source, file_name, file_hash, account_number, bank_code, statement_date)
+             VALUES (?, "gpc", "saldo-refund.gpc", ?, "1000000005", "0100", ?)'
+        )->execute([$this->supplierId, hash('sha256', 'saldo-refund-' . $inv), self::YEAR . '-05-20']);
+        $statementId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO bank_transactions
+                (statement_id, source, posted_at, amount, currency, counterparty_name, description, match_status, matched_invoice_id)
+             VALUES (?, "statement", ?, -608, "CZK", "Hospoda U Sudu", "Vratka zálohy na obaly", "manual", ?)'
+        )->execute([$statementId, self::YEAR . '-05-20', $inv]);
+        $txId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payment_matches (supplier_id, bank_transaction_id, invoice_id, amount, match_type)
+             VALUES (?, ?, ?, 608, "manual")'
+        )->execute([$this->supplierId, $txId, $inv]);
+        $this->invoicePayments->markRefunded($inv, $this->supplierId, self::YEAR . '-05-20');
+
+        $bankPosting = Bootstrap::buildContainer()->get(\MyInvoice\Service\Accounting\Bank\BankPostingService::class);
+        $preview = $bankPosting->previewTransaction($this->supplierId, $txId);
+        self::assertNull($preview['reason'], 'Vratka k faktuře k vyplacení se musí dát zaúčtovat: ' . (string) $preview['reason']);
+        $sides = [];
+        foreach ($preview['lines'] as $line) {
+            $sides[substr((string) $line['account_code'], 0, 3) . ':' . $line['side']] = self::cents($line['amount']);
+        }
+        self::assertSame(self::cents(608.00), $sides['311:debit'] ?? null);
+        self::assertSame(self::cents(608.00), $sides['221:credit'] ?? null);
+
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            self::l('311', 'debit', 608.00),
+            self::l('221', 'credit', 608.00),
+        ], ['entry_date' => self::YEAR . '-05-20', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $closed = $this->accBlock($this->saldo->build($this->supplierId, $this->periodId, self::YEAR . '-12-31', '311'), '311');
+        self::assertNotNull($closed);
+        self::assertSame(0, self::cents($closed['gl_balance']));
+        self::assertSame(0, $closed['open_items_count'], 'Vyplacená faktura k vyplacení není otevřená položka.');
+        self::assertTrue($closed['matches']);
     }
 
     // ── T6 (H4): storno DATOVANÉ PO rozvahovém dni nezmizí ze seznamu k asOf ─
@@ -852,6 +1261,41 @@ final class SaldoReportTest extends TestCase
         return $txId;
     }
 
+    /**
+     * Vyúčtování vratných obalů: 24× limonáda 25 Kč (21 %) + 24× záloha lahev 3 Kč
+     * + přepravka 94 Kč − vrácený sud 1 500 Kč (0 %) = −608 Kč k vyplacení.
+     */
+    private function bottleRefundInvoice(int $clientId, string $date): int
+    {
+        $pdo = $this->db->pdo();
+        $vat21 = (int) ($pdo->query('SELECT id FROM vat_rates WHERE rate_percent = 21 AND is_reverse_charge = 0 ORDER BY valid_from DESC LIMIT 1')->fetchColumn() ?: 0);
+        $vat0 = (int) ($pdo->query('SELECT id FROM vat_rates WHERE rate_percent = 0 AND is_reverse_charge = 0 ORDER BY valid_from DESC LIMIT 1')->fetchColumn() ?: 0);
+        if ($vat21 === 0 || $vat0 === 0) {
+            $this->markTestSkipped('Chybí sazba DPH 21 % nebo 0 %.');
+        }
+        $pdo->prepare(
+            "INSERT INTO invoices (supplier_id, varsymbol, invoice_type, client_id, issue_date, tax_date, due_date, currency_id,
+                                   created_by, total_without_vat, total_vat, total_with_vat, status)
+             VALUES (?, ?, 'invoice', ?, ?, ?, ?, ?, ?, -734, 126, -608, 'issued')"
+        )->execute([$this->supplierId, (string) random_int(1000000000, 1999999999), $clientId, $date, $date, $date, $this->currencyId, $this->userId]);
+        $id = (int) $pdo->lastInsertId();
+        $item = $pdo->prepare(
+            'INSERT INTO invoice_items
+                (invoice_id, description, quantity, unit, unit_price_without_vat,
+                 vat_rate_id, vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index)
+             VALUES (?, ?, ?, "ks", ?, ?, ?, ?, ?, ?, ?)'
+        );
+        foreach ([
+            ['Limonáda 0,5 l', 24, 25, $vat21, 21, 600, 126, 726],
+            ['Záloha lahev', 24, 3, $vat0, 0, 72, 0, 72],
+            ['Záloha přepravka', 1, 94, $vat0, 0, 94, 0, 94],
+            ['Vrácený sud', 1, -1500, $vat0, 0, -1500, 0, -1500],
+        ] as $i => $row) {
+            $item->execute([$id, ...$row, $i]);
+        }
+        return $id;
+    }
+
     /** Dobropis: invoice_type='credit_note', total_with_vat konvenčně záporné. */
     private function creditNote(int $clientId, float $total, string $issue, string $due, ?int $supplierId = null): int
     {
@@ -917,6 +1361,20 @@ final class SaldoReportTest extends TestCase
             $this->supplierId,
             'invoice',
             $invoiceId,
+            $lines,
+            ['entry_date' => $date, 'posted_by' => $this->userId, 'user_id' => $this->userId],
+        );
+    }
+
+    /**
+     * @param list<array{account_code:string, side:string, amount:float}> $lines
+     */
+    private function postPurchase(int $purchaseInvoiceId, array $lines, string $date): int
+    {
+        return $this->posting->postDocument(
+            $this->supplierId,
+            'purchase_invoice',
+            $purchaseInvoiceId,
             $lines,
             ['entry_date' => $date, 'posted_by' => $this->userId, 'user_id' => $this->userId],
         );

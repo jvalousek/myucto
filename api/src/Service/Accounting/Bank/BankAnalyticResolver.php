@@ -46,6 +46,12 @@ final class BankAnalyticResolver
     public function __construct(
         private readonly SupplierBankAccountRepository $bankAccounts,
         private readonly BankAnalyticAssigner $assigner,
+        /**
+         * Úvěrový účet kreditní karty (kind = credit_card) nemá vlastní nohu na bance, ale na
+         * úvěru 231.x. Pravidla, párování i detektory dál píšou `221` jako „účet výpisu";
+         * JEDINÉ místo, kde se z něj stane 231.x, je tady.
+         */
+        private readonly \MyInvoice\Service\Accounting\CreditCard\CreditCardAccounts $creditCards,
     ) {}
 
     /**
@@ -92,6 +98,10 @@ final class BankAnalyticResolver
         if (!is_array($own)) {
             return null;
         }
+        if (($own['kind'] ?? null) === BankAnalyticAssigner::CREDIT_CARD_KIND) {
+            // Bez 231 v osnově vyhodí, pohyb kreditky nesmí tiše zůstat na 221.
+            return $this->creditCards->codeForBankAccount($supplierId, $own);
+        }
         $suffix = $this->assigner->ensureSuffix($supplierId, $own);
         if ($suffix === null) {
             return null;
@@ -113,15 +123,15 @@ final class BankAnalyticResolver
      *
      * @param array<string,mixed> $tx
      */
-    public function existingAnalyticCodeFor(int $supplierId, array $tx): ?string
+    public function existingAnalyticCodeFor(int $supplierId, array $tx, bool $currentRead = false): ?string
     {
         $account = trim((string) ($tx['recipient_account'] ?? ''));
-        if ($account === '') {
+        if ($account === '' && !$currentRead) {
             return null;
         }
         $bankRaw = $tx['recipient_bank'] ?? null;
         $bank = ($bankRaw === null || (string) $bankRaw === '') ? null : (string) $bankRaw;
-        $own = $this->ownAccount(
+        $own = $currentRead ? $this->bankAccounts->matchCounterparty($supplierId, $account, $bank, false, true) : $this->ownAccount(
             $supplierId . '|' . $account . '|' . ($bank ?? ''),
             $supplierId,
             $account,
@@ -129,6 +139,12 @@ final class BankAnalyticResolver
         );
         if (!is_array($own)) {
             return null;
+        }
+        if (($own['kind'] ?? null) === BankAnalyticAssigner::CREDIT_CARD_KIND) {
+            if ($currentRead) {
+                throw new \MyInvoice\Service\Accounting\PostingException('property_payment_unsupported_source', 'Úvěrový účet kreditní karty není podporovaným zdrojem tohoto vypořádání.', 422);
+            }
+            return $this->creditCards->existingCodeForBankAccount($supplierId, $own);
         }
         $suffix = $own['analytic_suffix'] ?? null;
         if (!BankAnalyticAssigner::isValidSuffix($suffix)) {

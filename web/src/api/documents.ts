@@ -1,7 +1,9 @@
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
+import type { AiDocumentAnalysis } from './aiAssistant'
 
 export type DocType = 'pdf' | 'docx' | 'xlsx' | 'xml' | 'zfo' | 'p7s' | 'zip' | 'image' | 'other'
-export type EntityType = 'client' | 'invoice' | 'purchase_invoice' | 'project' | 'journal_entry' | 'bank_transaction' | 'cash_document'
+export type EntityType = 'client' | 'invoice' | 'purchase_invoice' | 'project' | 'journal_entry' | 'bank_transaction' | 'cash_document' | 'other_item' | 'invoice_payment' | 'internal_document'
 
 /** Viditelnost dokladu v rámci tenanta (Epic F7). company = celá firma, user = jen vlastník. */
 export type DocScope = 'company' | 'user'
@@ -80,6 +82,13 @@ export interface DocItem {
   scope?: DocScope
   owner_user_id?: number | null
   owner_name?: string | null
+  // jen ve výsledcích hledání: cesta ke složce („Smlouvy / Pojištění")
+  folder_path?: string | null
+  // AI shrnutí (výpis, hledání i detail) a AI vytěžení (jen detail)
+  ai_summary_short?: string | null
+  ai_summary_long?: string | null
+  ai_summary_at?: string | null
+  ai_analysis?: AiDocumentAnalysis | null
   // detail-only
   tags?: string[]
   links?: DocLink[]
@@ -150,7 +159,7 @@ export interface UploadResult {
 export interface DocJob {
   id: number
   source: 'document_zip_import' | 'document_zip_export'
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'completed' | 'completed_with_warnings' | 'failed' | 'cancelled'
   total_items: number | null
   processed: number
   created_count: number
@@ -163,10 +172,16 @@ export interface DocJob {
   result_size: number | null
   created_at: string
   finished_at: string | null
+  /** Přeskočené soubory importu ZIP s důvodem (např. file_too_large). */
+  skipped?: Array<{ name: string; reason: string; size: number | null }>
+  /** Limit jednoho dokumentu v době importu (B). */
+  max_file_bytes?: number | null
+  /** ZIP uložený jako celek, když se z něj některý soubor nerozbalil. */
+  archive_name?: string | null
 }
 
 function sid(): string {
-  const s = localStorage.getItem('myinvoice.current_supplier_id')
+  const s = requestSupplierId()
   return s && /^\d+$/.test(s) ? s : ''
 }
 function urlWith(path: string, params: Record<string, string> = {}): string {
@@ -290,9 +305,9 @@ export const documentsApi = {
   exportZip: (ids: number[], folderIds: number[] = []) =>
     api.post<{ job_id: number; status: string }>('/documents/export', { ids, folder_ids: folderIds }).then(r => r.data),
   // Chunkovaný upload (obchází PHP post_max_size) — velký ZIP / složka / velký soubor
-  uploadStart: (mode: 'zip-explode' | 'folder' | 'single', folderId: number | null, name?: string) =>
+  uploadStart: (mode: 'zip-explode' | 'folder' | 'single', folderId: number | null, name?: string, size?: number) =>
     api.post<{ job_id: number; mode: string }>('/documents/upload/start', {
-      mode, folder_id: folderId, ...(name ? { name } : {}),
+      mode, folder_id: folderId, ...(name ? { name } : {}), ...(size !== undefined ? { size } : {}),
     }).then(r => r.data),
   uploadChunkBytes: (jobId: number, chunk: Blob) =>
     api.post<{ size: number }>(`/documents/upload/chunk-bytes?job_id=${jobId}`, chunk, {

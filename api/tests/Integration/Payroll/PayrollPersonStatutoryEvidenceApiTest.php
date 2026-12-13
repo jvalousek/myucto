@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollPersonStatutoryEvidenceAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -66,7 +65,7 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollPersonStatutoryEvidenceAction::class);
             $this->repository = $container->get(
@@ -137,7 +136,6 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
                 'tax_declaration_evidence_missing',
                 'tax_residence_evidence_missing',
                 'social_jurisdiction_evidence_missing',
-                'working_pensioner_discount_evidence_missing',
                 'health_coverage_evidence_missing',
             ],
             $body['evidence']['blockers'],
@@ -220,7 +218,14 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
         self::assertSame('taxpayer', $claims[0]['credit_kind']);
 
         $withCredit = $this->monthlyIncomeTax($claims);
-        $withoutCredit = $this->monthlyIncomeTax([]);
+        $withoutCredit = $this->monthlyIncomeTax([], TaxDeclarationStatus::NotSigned);
+        // Řádek nároku je u podepsaného prohlášení nadbytečný: slevu nese
+        // samo prohlášení (UI-14), výsledek je bez řádku stejný.
+        $derivedCredit = $this->monthlyIncomeTax([]);
+        self::assertSame(
+            $withCredit->advanceTax?->taxAfterCreditsMinorUnits,
+            $derivedCredit->advanceTax?->taxAfterCreditsMinorUnits,
+        );
 
         self::assertSame([], $withCredit->issues);
         self::assertSame(TaxCalculationStatus::Calculated, $withCredit->status);
@@ -237,6 +242,91 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
                 - self::TAXPAYER_CREDIT_MINOR_UNITS,
             $withCredit->advanceTax->taxAfterCreditsMinorUnits,
         );
+    }
+
+    /**
+     * Sleva na studenta (§ 35bc ZDP od 1. 1. 2027): zápis hlídá věkovou
+     * hranici podle data narození, datum účinnosti zákona a uzavřený interval.
+     * Uložený nárok dojde až do snímku mzdového běhu jako druh `student`.
+     */
+    public function testStudentCreditRespectsTheAgeLimitOnWrite(): void
+    {
+        $student = static fn (string $from, ?string $to, string $kind = 'student'): array => [
+            'credit_kind' => $kind,
+            'evidence_status' => 'verified',
+            'evidence_reference' => 'credit:38l-school-confirmation',
+            'effective_from' => $from,
+            'effective_to' => $to,
+        ];
+
+        $payload = $this->completeEvidence();
+        $payload['sections']['tax_credit_claims'] = [$student('2027-01-01', '2027-05-31')];
+        $response = $this->save($payload);
+        self::assertSame(422, $response->getStatusCode(), 'bez data narození se věk posoudit nedá');
+        self::assertStringContainsString('data narození', (string) $this->json($response)['error']['message']);
+
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employees SET birth_date = ? WHERE supplier_id = ? AND id = ?',
+        )->execute(['2001-05-15', $this->supplierId, $this->employeeId]);
+
+        $payload['sections']['tax_credit_claims'] = [$student('2027-01-01', '2027-06-30')];
+        $response = $this->save($payload);
+        self::assertSame(422, $response->getStatusCode(), 'červen 2027 už je po 26. narozeninách');
+        self::assertStringContainsString('2027-05-31', (string) $this->json($response)['error']['message']);
+
+        $payload['sections']['tax_credit_claims'] = [$student('2026-12-01', '2027-05-31')];
+        self::assertSame(422, $this->save($payload)->getStatusCode(), 'sleva v roce 2026 neexistuje');
+
+        $payload['sections']['tax_credit_claims'] = [$student('2027-01-01', null)];
+        self::assertSame(422, $this->save($payload)->getStatusCode(), 'otevřený interval');
+        self::assertSame(0, $this->countRows('payroll_person_tax_credit_claims'));
+
+        $payload['sections']['tax_credit_claims'] = [$student('2027-01-01', '2027-05-31')];
+        $response = $this->save($payload);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+
+        // Doktorand smí do 28 let.
+        $payload['sections']['tax_credit_claims'] = [$student('2027-01-01', '2027-12-31', 'student-doctoral')];
+        $response = $this->save($payload);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+
+        $snapshot = $this->repository->snapshot($this->supplierId, $this->employeeId, '2027-03-31');
+        self::assertIsArray($snapshot);
+        self::assertSame(
+            ['student-doctoral'],
+            array_column($snapshot['income_tax']['credit_claims'], 'credit_kind'),
+        );
+    }
+
+    /**
+     * UI-14: podepsané prohlášení bez řádku slevy. Editor musí slevu na
+     * poplatníka ukázat jako odvozenou z prohlášení — tatáž SSOT, podle které
+     * ji počítá mzda — a evidenci hlásit jako úplnou právem, ne náhodou.
+     */
+    public function testSignedDeclarationAloneShowsDerivedTaxpayerCredit(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['tax_credit_claims'] = [];
+        $response = $this->save($payload);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+
+        $evidence = $this->json($response)['evidence'];
+        self::assertSame([], $evidence['sections']['tax_credit_claims']);
+        self::assertSame([], $evidence['blockers']);
+        self::assertTrue($evidence['derived']['taxpayer_credit']);
+    }
+
+    public function testUnsignedDeclarationDerivesNoTaxpayerCredit(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['tax_declarations'][0]['status'] = 'not-signed';
+        $payload['sections']['tax_declarations'][0]['evidence_reference']
+            = 'declaration:38k-not-signed';
+        $payload['sections']['tax_credit_claims'] = [];
+        $response = $this->save($payload);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+
+        self::assertFalse($this->json($response)['evidence']['derived']['taxpayer_credit']);
     }
 
     /**
@@ -274,6 +364,154 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
         self::assertContains('tax-credit-requires-signed-declaration', $result->issues);
         self::assertSame(TaxCalculationStatus::ManualReview, $result->status);
         self::assertNull($result->advanceTax);
+    }
+
+    /**
+     * Výjimka z minima zdravotního pojištění (§ 3 odst. 8 a 9 z. 592/1992).
+     *
+     * Do tabulky `payroll_person_health_minimum_reductions` dřív nevedla
+     * žádná zapisovací cesta, výjimka se ze snímku nikdy nedostala do
+     * výpočtu a mzda dorovnávala pojistné do minima, které se nedluží.
+     * Účinnost jde po DNECH (odst. 9 písm. c) krátí minimum poměrně).
+     */
+    public function testMinimumReductionIsStoredPerDayAndReachesTheSnapshot(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['health_minimum_reductions'] = [[
+            'reason' => 'state_insured',
+            'evidence_reference' => 'minimum:state-insured-confirmation',
+            'evidence_note' => 'Potvrzení o státním pojištěnci',
+            'effective_from' => '2026-08-10',
+            'effective_to' => null,
+        ]];
+
+        $response = $this->save($payload);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $stored = $this->json($response)['evidence']['sections']['health_minimum_reductions'];
+        self::assertCount(1, $stored);
+        self::assertSame('state_insured', $stored[0]['reason']);
+        self::assertSame('2026-08-10', $stored[0]['effective_from']);
+
+        $snapshot = $this->repository->snapshot(
+            $this->supplierId,
+            $this->employeeId,
+            '2026-08-31',
+        );
+        self::assertIsArray($snapshot);
+        self::assertSame(
+            [['state_insured', '2026-08-10', null]],
+            array_map(
+                static fn (array $row): array => [
+                    $row['reason'],
+                    $row['effective_from'],
+                    $row['effective_to'],
+                ],
+                $snapshot['health']['minimum_reductions'],
+            ),
+        );
+    }
+
+    /** Souběžné výjimky různých důvodů se nepřekrývají; překryv téhož důvodu ano. */
+    public function testOverlappingReductionOfTheSameReasonIsRejected(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['health_minimum_reductions'] = [
+            [
+                'reason' => 'ztp_or_ztp_p',
+                'evidence_reference' => 'minimum:ztp-card',
+                'effective_from' => '2026-01-01',
+                'effective_to' => null,
+            ],
+            [
+                'reason' => 'state_insured',
+                'evidence_reference' => null,
+                'effective_from' => '2026-03-01',
+                'effective_to' => '2026-05-31',
+            ],
+        ];
+        $saved = $this->save($payload);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+
+        $overlapping = $this->payloadFrom($this->json($saved)['evidence']);
+        $overlapping['sections']['health_minimum_reductions'][] = [
+            'reason' => 'ztp_or_ztp_p',
+            'evidence_reference' => null,
+            'effective_from' => '2026-06-01',
+            'effective_to' => null,
+        ];
+
+        $response = $this->save($overlapping);
+
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        self::assertSame(2, $this->countRows('payroll_person_health_minimum_reductions'));
+    }
+
+    public function testUnverifiedMinimumReductionIsABlocker(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['health_minimum_reductions'] = [[
+            'reason' => 'unverified',
+            'evidence_reference' => null,
+            'effective_from' => '2026-08-01',
+            'effective_to' => null,
+        ]];
+
+        $response = $this->save($payload);
+
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertContains(
+            'health_minimum_reduction_unverified',
+            $this->json($response)['evidence']['blockers'],
+        );
+    }
+
+    /**
+     * Vyměřovací základ u jiného zaměstnavatele (§ 3 odst. 10) jde zadat
+     * a v TÉMŽ uložení na něj jde odkázat volbou plátce doplatku minima.
+     * Dřív se základ nedal zapsat vůbec, takže volba jiného zaměstnavatele
+     * vždy skončila odmítnutím „zvolený zaměstnavatel neexistuje".
+     */
+    public function testOtherEmployerBaseIsStoredAndSelectableAsTopUpPayer(): void
+    {
+        $payload = $this->completeEvidence();
+        $payload['sections']['health_other_employer_bases'] = [[
+            'period_start' => '2026-08-01',
+            'employer_reference' => 'employer:other-1',
+            'assessment_base_minor_units' => 1_500_000,
+            'employment_from' => '2026-01-01',
+            'employment_to' => null,
+            'evidence_reference' => 'minimum:other-employer-confirmation',
+        ]];
+        $payload['sections']['health_month_evidence'][0]['selected_top_up_employer_reference']
+            = 'employer:other-1';
+        $payload['sections']['health_month_evidence'][0]['selected_top_up_employer_evidence_reference']
+            = 'minimum:other-employer-confirmation';
+
+        $response = $this->save($payload);
+
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $stored = $this->json($response)['evidence']['sections']['health_other_employer_bases'];
+        self::assertCount(1, $stored);
+        self::assertSame(1_500_000, (int) $stored[0]['assessment_base_minor_units']);
+
+        $snapshot = $this->repository->snapshot(
+            $this->supplierId,
+            $this->employeeId,
+            '2026-08-31',
+        );
+        self::assertIsArray($snapshot);
+        self::assertSame(
+            'employer:other-1',
+            $snapshot['health']['other_employer_bases'][0]['employer_reference'],
+        );
+        self::assertSame(
+            1_500_000,
+            $snapshot['health']['other_employer_bases'][0]['assessment_base_minor_units'],
+        );
+
+        // Uložené řádky poslané zpět beze změny (celé číslo z DB) projdou.
+        $again = $this->save($this->payloadFrom($this->json($this->show())['evidence']));
+        self::assertSame(200, $again->getStatusCode(), (string) $again->getBody());
     }
 
     public function testHealthEvidenceDocumentRequiresSessionPermissionAndActiveTenantDocument(): void
@@ -830,6 +1068,8 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
                     'selected_top_up_employer_reference' => null,
                     'selected_top_up_employer_evidence_reference' => null,
                 ]],
+                'health_minimum_reductions' => [],
+                'health_other_employer_bases' => [],
             ],
         ];
     }
@@ -855,6 +1095,66 @@ final class PayrollPersonStatutoryEvidenceApiTest extends TestCase
         }
 
         return ['effective_on' => '2026-08-31', 'sections' => $sections];
+    }
+
+    /**
+     * Formulář dřív předvyplnil „Platí od" prvním neuzavřeným měsícem a den
+     * podpisu ho nezměnil. Začátek teď odvozuje server ze dne podpisu, nástupů
+     * osoby a hranice schválené mzdy (§ 38k odst. 1, 4 a 7 ZDP).
+     */
+    public function testTaxDeclarationStartFollowsSignatureEntryAndApprovedPayroll(): void
+    {
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, start_date, monthly_gross_minor)
+             VALUES (?, ?, 'HPP-38K', 'employment', 'active', '2026-12-15', 3600000)"
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        // Podpis 10. 1. 2027 je 26. den po nástupu: prohlášení platí od prosince.
+        $start = $this->json($this->taxDeclarationStart('2027-01-10'))['start'];
+        self::assertSame('2026-12-01', $start['legal_from']);
+        self::assertSame('employment_start', $start['basis']);
+        self::assertSame('2026-12-15', $start['entry']);
+        self::assertSame('2026-12-01', $start['open_from']);
+        self::assertFalse($start['frozen']);
+        self::assertNull($start['frozen_through']);
+
+        // 31. den po nástupu už platí jen roční lhůta do 15. 2.: od ledna.
+        $late = $this->json($this->taxDeclarationStart('2027-01-15'))['start'];
+        self::assertSame('2027-01-01', $late['legal_from']);
+        self::assertSame('year_start', $late['basis']);
+
+        // Prosinec i leden uzavřené schválenou mzdou: zákonný měsíc zůstává,
+        // předvyplní se první neuzavřený a formulář ví, že jde o uzavřené období.
+        $this->approveRun('2026-12-01');
+        $this->approveRun('2027-01-01');
+        $frozen = $this->json($this->taxDeclarationStart('2027-01-10'))['start'];
+        self::assertSame('2026-12-01', $frozen['legal_from']);
+        self::assertSame('employment_start', $frozen['basis']);
+        self::assertSame('2027-02-01', $frozen['open_from']);
+        self::assertTrue($frozen['frozen']);
+        self::assertSame('2027-01-31', $frozen['frozen_through']);
+    }
+
+    public function testTaxDeclarationStartValidatesInputAndTenant(): void
+    {
+        self::assertSame(422, $this->taxDeclarationStart('2027-02-31')->getStatusCode());
+        self::assertSame(422, $this->taxDeclarationStart('')->getStatusCode());
+        // Osoba cizí firmy se neprozradí ani výpočtem.
+        self::assertSame(404, $this->taxDeclarationStart('2027-01-10', $this->otherSupplierId)->getStatusCode());
+    }
+
+    private function taxDeclarationStart(string $signedOn, ?int $supplierId = null): Response
+    {
+        return $this->action->taxDeclarationStart(
+            $this->request(
+                'GET',
+                $supplierId ?? $this->supplierId,
+                "/api/payroll/people/{$this->employeeId}/statutory-evidence/tax-declaration-start",
+            )->withQueryParams(['signed_on' => $signedOn]),
+            new Response(),
+            ['id' => (string) $this->employeeId],
+        );
     }
 
     private function show(?int $supplierId = null): Response

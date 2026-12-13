@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission;
 
+use MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshot;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshotBuilder;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshotException;
@@ -141,6 +142,60 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
     }
 
     /**
+     * Jediný vykázaný vztah osoby je ve formuláři primární (10495), i když ho
+     * evidence vede jako vedlejší — viz JmhzPrimaryEmployment.
+     */
+    public function testSoleSecondaryEmploymentIsReportedAsPrimary(): void
+    {
+        $preparation = $this->preparation();
+        $payload = $preparation->payload;
+        $payload['schema_reference'] = JmhzPreparationSnapshot::CURRENT_SCHEMA_REFERENCE;
+        $payload['builder_version'] = JmhzPreparationSnapshotBuilder::BUILDER_VERSION;
+        unset($payload['scope']['scenario_key']);
+        $payload['scope']['scenario_set'] = ['scenario_1'];
+        $payload['ordinary_evidence'] = [[
+            'scope' => ['employee_id' => 11, 'employment_id' => 101],
+            'attribute_values' => ['10116' => false, '10546' => false],
+        ]];
+        $payload['source_versions']['ordinary_evidence'] = [[
+            'employment_id' => 101,
+            'id' => 601,
+            'source_manifest_sha256' => str_repeat('4', 64),
+            'snapshot_fingerprint' => str_repeat('5', 64),
+        ]];
+        self::assertCount(1, $payload['people'][0]['employments']);
+        $payload['people'][0]['employments'][0]['employment']['is_primary'] = false;
+        $preparation = new JmhzVerifiedPreparationSnapshot(
+            $preparation->id,
+            $preparation->supplierId,
+            $preparation->environment,
+            $preparation->runId,
+            $preparation->sourceRevisionId,
+            $preparation->revisionNo,
+            $preparation->periodStart,
+            $preparation->periodEnd,
+            $preparation->scenarioKey,
+            JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+            $preparation->sourceManifestSha256,
+            $preparation->readinessSha256,
+            $preparation->snapshotFingerprint,
+            $preparation->manifest,
+            $preparation->readiness,
+            $payload,
+        );
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $preparation,
+            $this->pvpoj(),
+        );
+
+        self::assertSame([], $resolution->blockers);
+        self::assertTrue(
+            $resolution->candidate?->payload['people'][0]['employments'][0]['primary'],
+        );
+    }
+
+    /**
      * ČSSZ (potvrzeno v úřední diskuzi k JMHZ): čistý příjem (10344) NIKDY
      * nesmí být záporný, hlásí se jako 0. Šířeji (sdělení ČSSZ výrobcům SW,
      * do 31. 12. 2026) totéž platí pro mzdu a její rozpad (10328–10331) a
@@ -199,6 +254,202 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
             $resolution->candidate?->payload['people'][0]['employments'][0]
                 ['earnings_by_attribute_czk']['10328'],
         );
+    }
+
+    /**
+     * 10344 podle pokynů MPSV: zdaňovaný příjem (i nepeněžní) po pojistném
+     * a záloze, BEZ daňového bonusu a bez osvobozeného stravenkového
+     * paušálu. Čistá mzda pro srážky (`net_before_deductions`) nese bonus
+     * i paušál, ale zdanitelný oběd ne — do hlášení nepatří.
+     */
+    public function testNetIncomeIsTaxableIncomeAfterContributionsWithoutTaxBonus(): void
+    {
+        $payload = $this->currentPayload();
+        $person = &$payload['people'][0];
+        $tax = &$person['person_summary']['statutory']['income_tax'];
+        $tax['advance_tax']['taxable_income_minor_units'] = 105_000;
+        $tax['advance_tax']['rounded_tax_base_minor_units'] = 105_000;
+        $tax['advance_tax']['tax_before_credits_minor_units'] = 15_750;
+        $tax['advance_tax']['child_credit_minor_units'] = 20_000;
+        $tax['advance_tax']['tax_after_credits_minor_units'] = 0;
+        $tax['advance_tax']['tax_bonus_minor_units'] = 4_250;
+        unset($tax);
+        // Peněžní 100 000 + paušál 3 000 − 7 100 − 4 500 − 0 + bonus 4 250.
+        $person['person_summary']['statutory']['net_pay']['net_before_deductions_minor_units'] = 95_650;
+        $person['employments'][0]['calculation'] = [
+            'employment_id' => 101,
+            'inputs' => [
+                $this->calculationInput(1, 'MZDA_MESICNI', 100_000, 100_000),
+                $this->calculationInput(2, 'STRAVOVANI_ZDANITELNE', 5_000, 5_000),
+                $this->calculationInput(3, 'PRISPEVEK_STRAVOVANI', 3_000, 0),
+            ],
+        ];
+        unset($person);
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withVersionedPayload(
+                $this->preparation(),
+                JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                $payload,
+            ),
+            $this->pvpoj(),
+        );
+
+        // 105 000 − 7 100 − 4 500 − 0 = 93 400 haléřů.
+        self::assertSame(
+            934,
+            $resolution->candidate?->payload['people'][0]['summary']['net_income_czk'],
+        );
+    }
+
+    /**
+     * Náhrada mzdy při nemoci je v číselníku složek osvobozená, pokyny
+     * MPSV ji ale do 10344 výslovně zahrnují („patří sem i příjmy podle
+     * § 192 ZP").
+     */
+    public function testNetIncomeIncludesExemptSicknessCompensation(): void
+    {
+        $payload = $this->currentPayload();
+        $payload['people'][0]['employments'][0]['calculation'] = [
+            'employment_id' => 101,
+            'inputs' => [
+                $this->calculationInput(1, 'MZDA_MESICNI', 100_000, 100_000),
+                $this->calculationInput(2, 'NAHRADA_MZDY_DPN', 20_000, 0),
+            ],
+        ];
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withVersionedPayload(
+                $this->preparation(),
+                JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                $payload,
+            ),
+            $this->pvpoj(),
+        );
+
+        // 100 000 + 20 000 − 7 100 − 4 500 − 15 000 = 93 400 haléřů.
+        self::assertSame(
+            934,
+            $resolution->candidate?->payload['people'][0]['summary']['net_income_czk'],
+        );
+    }
+
+    /**
+     * Srážková daň u dohody bez prohlášení se odečítá stejně jako záloha;
+     * měsíc bez příjmu s doplatkem zdravotního pojištění vyjde záporně
+     * a vykáže se nulou.
+     */
+    public function testNetIncomeDeductsWithholdingTaxAndNeverGoesNegative(): void
+    {
+        $payload = $this->currentPayload();
+        $tax = &$payload['people'][0]['person_summary']['statutory']['income_tax'];
+        $tax['advance_tax'] = [
+            'taxable_income_minor_units' => 0,
+            'rounded_tax_base_minor_units' => 0,
+            'tax_before_credits_minor_units' => 0,
+            'non_refundable_credits_minor_units' => 0,
+            'child_credit_minor_units' => 0,
+            'tax_after_credits_minor_units' => 0,
+            'tax_bonus_minor_units' => 0,
+        ];
+        $tax['withholding_base_minor_units'] = 600_000;
+        $tax['withholding_tax_minor_units'] = 90_000;
+        $tax['withholding_groups'] = [['group' => 'dpp']];
+        unset($tax);
+        $payload['people'][0]['person_summary']['statutory']['social_insurance']
+            ['employee_contribution_minor_units'] = 0;
+        $payload['people'][0]['person_summary']['statutory']['health_insurance']
+            ['employee_contribution_minor_units'] = 0;
+        $payload['people'][0]['employments'][0]['calculation'] = [
+            'employment_id' => 101,
+            'inputs' => [$this->calculationInput(1, 'ODMENA_DPP', 600_000, 600_000)],
+        ];
+        $withholding = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withVersionedPayload(
+                $this->preparation(),
+                JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                $payload,
+            ),
+            $this->pvpoj(),
+        );
+        // 6 000 − 900 Kč.
+        self::assertSame(
+            5_100,
+            $withholding->candidate?->payload['people'][0]['summary']['net_income_czk'],
+        );
+
+        $empty = $this->currentPayload();
+        $tax = &$empty['people'][0]['person_summary']['statutory']['income_tax'];
+        $tax['advance_tax']['taxable_income_minor_units'] = 0;
+        $tax['advance_tax']['rounded_tax_base_minor_units'] = 0;
+        $tax['advance_tax']['tax_before_credits_minor_units'] = 0;
+        $tax['advance_tax']['tax_after_credits_minor_units'] = 0;
+        unset($tax);
+        $empty['people'][0]['person_summary']['statutory']['social_insurance']
+            ['employee_contribution_minor_units'] = 0;
+        $empty['people'][0]['person_summary']['statutory']['health_insurance']
+            ['employee_contribution_minor_units'] = 302_400;
+        $empty['people'][0]['employments'][0]['calculation'] = [
+            'employment_id' => 101,
+            'inputs' => [],
+        ];
+        $withoutIncome = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withVersionedPayload(
+                $this->preparation(),
+                JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                $empty,
+            ),
+            $this->pvpoj(),
+        );
+        self::assertSame(
+            0,
+            $withoutIncome->candidate?->payload['people'][0]['summary']['net_income_czk'],
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function calculationInput(int $id, string $code, int $amount, int $taxBase): array
+    {
+        return [
+            'input_id' => $id,
+            'component_code' => $code,
+            'totals' => [
+                'source_amount_minor' => $amount,
+                'cash_payable_minor' => $amount,
+                'tax_base_minor' => $taxBase,
+                'social_base_minor' => $taxBase,
+                'health_base_minor' => $taxBase,
+                'average_earning_base_minor' => 0,
+                'enforcement_base_minor' => $amount,
+                'jmhz_amount_minor' => $amount,
+            ],
+        ];
+    }
+
+    /**
+     * Payload aktuální verze přípravy s úplnou ordinary evidence.
+     *
+     * @return array<string,mixed>
+     */
+    private function currentPayload(): array
+    {
+        $payload = $this->preparation()->payload;
+        $payload['schema_reference'] = JmhzPreparationSnapshot::CURRENT_SCHEMA_REFERENCE;
+        $payload['builder_version'] = JmhzPreparationSnapshotBuilder::BUILDER_VERSION;
+        unset($payload['scope']['scenario_key']);
+        $payload['scope']['scenario_set'] = ['scenario_1'];
+        $payload['ordinary_evidence'] = [[
+            'scope' => ['employee_id' => 11, 'employment_id' => 101],
+            'attribute_values' => ['10116' => false, '10546' => false],
+        ]];
+        $payload['source_versions']['ordinary_evidence'] = [[
+            'employment_id' => 101,
+            'id' => 601,
+            'source_manifest_sha256' => str_repeat('4', 64),
+            'snapshot_fingerprint' => str_repeat('5', 64),
+        ]];
+
+        return $payload;
     }
 
     public function testV11MixedScenarioPreparationCannotBecomeScenarioOneDocument(): void
@@ -613,9 +864,11 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
         $resolution = (new JmhzScenario1DocumentResolver())->resolve(
             $this->withPayload(
                 $this->preparation(),
+                // Klíče rozpadu jsou hodnoty TaxCreditKind, tak jak je zapisuje
+                // výpočet daně (MonthlyEmploymentIncomeTaxResult) — s pomlčkou.
                 $this->payloadWithCredits(300_000, 150_00, [
-                    'taxpayer' => 257_000,
-                    'disability_basic' => 43_000,
+                    TaxCreditKind::Taxpayer->value => 257_000,
+                    TaxCreditKind::DisabilityBasic->value => 43_000,
                 ]),
             ),
             $this->pvpoj(),
@@ -1016,6 +1269,197 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
         return $payload;
     }
 
+    /**
+     * DS 1.4.1.6 a Pokyny MH 1.4.14 kap. 3.4 k 10535: „částka základu pro
+     * výpočet zálohy na daň nebo částka základu pro výpočet daně podle srážkové
+     * daně". Dohoda pod limitem bez prohlášení (11 999 Kč srážkou) vykazuje
+     * v 10535 základ srážky, ne nulu — s rozpadem daně po vztazích i bez něj
+     * (starší zmrazená revize s jediným vztahem).
+     */
+    public function testWithholdingRelationshipReportsWithholdingBaseIn10535(): void
+    {
+        foreach ([true, false] as $withRelationships) {
+            $payload = $this->currentPayload();
+            $tax = &$payload['people'][0]['person_summary']['statutory']['income_tax'];
+            $tax['advance_tax'] = [
+                'taxable_income_minor_units' => 0,
+                'rounded_tax_base_minor_units' => 0,
+                'tax_before_credits_minor_units' => 0,
+                'non_refundable_credits_minor_units' => 0,
+                'child_credit_minor_units' => 0,
+                'tax_after_credits_minor_units' => 0,
+                'tax_bonus_minor_units' => 0,
+            ];
+            $tax['withholding_base_minor_units'] = 1_199_900;
+            $tax['withholding_tax_minor_units'] = 179_900;
+            $tax['withholding_groups'] = [['group' => 'dpp']];
+            if ($withRelationships) {
+                $tax['relationships'] = [[
+                    'relationship_reference' => 'employment:101',
+                    'kind' => 'dpp',
+                    'taxable_base_minor_units' => 1_199_900,
+                    'regime' => 'withholding',
+                    'withholding_group' => 'dpp',
+                ]];
+            }
+            unset($tax);
+            $payload['people'][0]['employments'][0]['calculation'] = [
+                'employment_id' => 101,
+                'inputs' => [$this->calculationInput(1, 'ODMENA_DPP', 1_199_900, 1_199_900)],
+            ];
+
+            $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+                $this->withVersionedPayload(
+                    $this->preparation(),
+                    JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                    $payload,
+                ),
+                $this->pvpoj(),
+            );
+
+            self::assertSame(
+                11_999,
+                $resolution->candidate?->payload['people'][0]['employments'][0]['taxable_income_czk'],
+                $withRelationships ? 's rozpadem po vztazích' : 'bez rozpadu po vztazích',
+            );
+        }
+    }
+
+    /**
+     * Kontrola 325 ČSSZ (zamítavá): DPP v úhrnu na hranici 12 000 Kč a ostatní
+     * vztahy na hranici ZMR 4 500 Kč, pak srážková daň 10307/10309 nesmí být.
+     * Z XML se nedá vyhodnotit (druh činnosti 10239 se nevykazuje), proto ji
+     * vynucuje resolver nad druhem činnosti vztahů. Pod hranicí DPP blok projde.
+     */
+    public function testWithholdingWithBothThresholdsReachedBlocksLikeControl325(): void
+    {
+        foreach ([1_200_000 => true, 1_199_900 => false] as $dppBase => $blocked) {
+            $payload = $this->currentPayload();
+            $person = &$payload['people'][0];
+            $tax = &$person['person_summary']['statutory']['income_tax'];
+            $tax['advance_tax']['taxable_income_minor_units'] = 500_000;
+            $tax['withholding_base_minor_units'] = $dppBase;
+            $tax['withholding_tax_minor_units'] = intdiv($dppBase * 15, 100);
+            $tax['withholding_groups'] = [['group' => 'dpp']];
+            $tax['relationships'] = [
+                [
+                    'relationship_reference' => 'employment:101',
+                    'kind' => 'employment',
+                    'taxable_base_minor_units' => 500_000,
+                    'regime' => 'advance',
+                ],
+                [
+                    'relationship_reference' => 'employment:102',
+                    'kind' => 'dpp',
+                    'taxable_base_minor_units' => $dppBase,
+                    'regime' => 'withholding',
+                    'withholding_group' => 'dpp',
+                ],
+            ];
+            unset($tax);
+            $agreement = $person['employments'][0];
+            $agreement['employment_id'] = 102;
+            $agreement['employment'] = ['is_primary' => false];
+            $agreement['term']['activity_code'] = 'T';
+            $agreement['term']['jmhz_relationship_detail_code'] = null;
+            $agreement['scenario_resolution'] = ['scenario_key' => 'scenario_1', 'activity_code' => 'T'];
+            $agreement['insurance']['relationship_id'] = 'employment:102';
+            $agreement['insurance']['kind'] = 'dpp';
+            $person['employments'][0]['scenario_resolution']['activity_code'] = '1';
+            $person['employments'][] = $agreement;
+            unset($person);
+
+            $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+                $this->withVersionedPayload(
+                    $this->preparation(),
+                    JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                    $payload,
+                ),
+                $this->pvpoj(),
+            );
+
+            $codes = array_map(static fn ($blocker): string => $blocker->code, $resolution->blockers);
+            if ($blocked) {
+                self::assertContains('jmhz_scenario1_withholding_above_thresholds', $codes, 'DPP 12 000 Kč a HPP 5 000 Kč');
+            } else {
+                self::assertNotContains('jmhz_scenario1_withholding_above_thresholds', $codes, 'DPP 11 999 Kč');
+            }
+        }
+    }
+
+    /**
+     * Rozpad srážky po vztazích musí složit základ srážkové daně 10307 (úhrn
+     * skupiny zaokrouhlený dolů, § 36 odst. 3 ZDP). Nesedí-li, hlášení se
+     * zablokuje, místo aby 10535 tvrdil jiné číslo než souhrn.
+     */
+    public function testWithholdingBreakdownNotMatchingTheWithholdingBaseBlocks(): void
+    {
+        $payload = $this->currentPayload();
+        $tax = &$payload['people'][0]['person_summary']['statutory']['income_tax'];
+        $tax['advance_tax']['taxable_income_minor_units'] = 0;
+        $tax['advance_tax']['rounded_tax_base_minor_units'] = 0;
+        $tax['advance_tax']['tax_before_credits_minor_units'] = 0;
+        $tax['advance_tax']['tax_after_credits_minor_units'] = 0;
+        $tax['withholding_base_minor_units'] = 1_100_000;
+        $tax['withholding_tax_minor_units'] = 165_000;
+        $tax['withholding_groups'] = [['group' => 'dpp']];
+        $tax['relationships'] = [[
+            'relationship_reference' => 'employment:101',
+            'kind' => 'dpp',
+            'taxable_base_minor_units' => 1_199_900,
+            'regime' => 'withholding',
+            'withholding_group' => 'dpp',
+        ]];
+        unset($tax);
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withVersionedPayload(
+                $this->preparation(),
+                JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+                $payload,
+            ),
+            $this->pvpoj(),
+        );
+
+        self::assertContains(
+            'jmhz_scenario1_income_tax_result_not_calculated',
+            array_map(static fn ($blocker): string => $blocker->code, $resolution->blockers),
+        );
+    }
+
+    /**
+     * Pokyny MPSV k 10297: úhrn příjmů „bez zaokrouhlení". Zaokrouhlený základ
+     * (23 300) slouží jen k výpočtu 10298 a do hlášení nepatří.
+     */
+    public function testAdvanceTaxBaseIsReportedWithoutRoundingToHundreds(): void
+    {
+        $payload = $this->preparation()->payload;
+        $advance = &$payload['people'][0]['person_summary']['statutory']
+            ['income_tax']['advance_tax'];
+        $advance['taxable_income_minor_units'] = 2_325_000;
+        $advance['rounded_tax_base_minor_units'] = 2_330_000;
+        $advance['tax_before_credits_minor_units'] = 349_500;
+        $advance['tax_after_credits_minor_units'] = 349_500;
+        unset($advance);
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $this->withPayload($this->preparation(), $payload),
+            $this->pvpoj(),
+        );
+
+        self::assertSame(
+            [
+                'base' => 23_250,
+                'computed' => 3_495,
+                'after_credits' => 3_495,
+                'bonus' => 0,
+                'taxable_income' => 23_250,
+            ],
+            $resolution->candidate?->payload['people'][0]['summary']
+                ['advance_tax_czk'],
+        );
+    }
+
     public function testMissingAdvanceTaxKeysNeverBecomeSilentZero(): void
     {
         $preparation = $this->preparation();
@@ -1084,13 +1528,13 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
 
         $first = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(),
+            $this->pvpoj(variableSymbol: '1101234563'),
             null,
             4,
         );
         $second = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(officeId: 5, variableSymbol: '9990001234'),
+            $this->pvpoj(officeId: 5, variableSymbol: '1100001237'),
             null,
             5,
         );
@@ -1098,11 +1542,11 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
         self::assertSame([], $first->blockers);
         self::assertSame([], $second->blockers);
         self::assertSame(
-            '1234567890',
+            '1101234563',
             $first->candidate?->payload['header']['variable_symbol'],
         );
         self::assertSame(
-            '9990001234',
+            '1100001237',
             $second->candidate?->payload['header']['variable_symbol'],
         );
         self::assertSame(
@@ -1132,29 +1576,73 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
 
         $test = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(),
+            $this->pvpoj(variableSymbol: '1101234563'),
             null,
             4,
-            [4 => '1112223334', 5 => '5556667778'],
+            [4 => '1112223332', 5 => '5556667778'],
         );
         $otherOfficeOnly = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(),
+            $this->pvpoj(variableSymbol: '1101234563'),
             null,
             4,
             [5 => '5556667778'],
         );
         $production = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(),
+            $this->pvpoj(variableSymbol: '1101234563'),
             null,
             4,
         );
 
         self::assertSame([], $test->blockers);
-        self::assertSame('1112223334', $test->candidate?->payload['header']['variable_symbol']);
-        self::assertSame('1234567890', $otherOfficeOnly->candidate?->payload['header']['variable_symbol']);
-        self::assertSame('1234567890', $production->candidate?->payload['header']['variable_symbol']);
+        self::assertSame('1112223332', $test->candidate?->payload['header']['variable_symbol']);
+        self::assertSame('1101234563', $otherOfficeOnly->candidate?->payload['header']['variable_symbol']);
+        self::assertSame('1101234563', $production->candidate?->payload['header']['variable_symbol']);
+    }
+
+    /**
+     * VS s chybnou kontrolní číslicí ČSSZ odmítne (EDV ID 10221, Luhn + C_COKR);
+     * registrace to hlídají přes CsszEmployerVariableSymbol, JMHZ musí stejně.
+     * V testovacím prostředí se kontroluje testovací VS, který hlavička ponese.
+     */
+    public function testInvalidOfficeVariableSymbolBlocksWithRemedyInPayrollSettings(): void
+    {
+        $preparation = $this->multiOfficePreparation();
+        $payload = $preparation->payload;
+        $payload['employer_summary']['offices'][0]['social_security_variable_symbol'] = '1101234564';
+        $invalidOffice = $this->withVersionedPayload(
+            $preparation,
+            JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+            $payload,
+        );
+
+        $production = (new JmhzScenario1DocumentResolver())->resolve(
+            $invalidOffice,
+            $this->pvpoj(variableSymbol: '1101234564'),
+            null,
+            4,
+        );
+        $invalidTest = (new JmhzScenario1DocumentResolver())->resolve(
+            $preparation,
+            $this->pvpoj(variableSymbol: '1101234563'),
+            null,
+            4,
+            [4 => '1112223334'],
+        );
+
+        foreach ([$production, $invalidTest] as $resolution) {
+            self::assertContains(
+                'jmhz_office_variable_symbol_invalid',
+                array_map(static fn ($blocker): string => $blocker->code, $resolution->blockers),
+            );
+            try {
+                $resolution->requireResolvedDocument();
+                self::fail('Dokument s neplatným VS ČSSZ se nesmí sestavit.');
+            } catch (JmhzPreparationSnapshotException $exception) {
+                self::assertSame('jmhz_scenario1_resolution_blocked', $exception->validationCode);
+            }
+        }
     }
 
     public function testSelectedRegistrationIgnoresReadinessIssuesFromAnotherOffice(): void
@@ -1194,7 +1682,7 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
 
         $resolution = (new JmhzScenario1DocumentResolver())->resolve(
             $preparation,
-            $this->pvpoj(officeId: 5, variableSymbol: '9990001234'),
+            $this->pvpoj(officeId: 5, variableSymbol: '1100001237'),
             null,
             5,
         );
@@ -1219,7 +1707,7 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
     {
         $resolution = (new JmhzScenario1DocumentResolver())->resolve(
             $this->multiOfficePreparation(),
-            $this->pvpoj(),
+            $this->pvpoj(variableSymbol: '1101234563'),
         );
 
         self::assertContains(
@@ -1238,7 +1726,7 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
     {
         $resolution = (new JmhzScenario1DocumentResolver())->resolve(
             $this->multiOfficePreparation(),
-            $this->pvpoj(officeId: 5, variableSymbol: '9990001234'),
+            $this->pvpoj(officeId: 5, variableSymbol: '1100001237'),
             null,
             4,
         );
@@ -1294,13 +1782,13 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
                 'id' => 4,
                 'code' => 'UC4',
                 'name' => 'Mzdová účtárna 4',
-                'social_security_variable_symbol' => '1234567890',
+                'social_security_variable_symbol' => '1101234563',
             ],
             [
                 'id' => 5,
                 'code' => 'UC5',
                 'name' => 'Mzdová účtárna 5',
-                'social_security_variable_symbol' => '9990001234',
+                'social_security_variable_symbol' => '1100001237',
             ],
         ];
         $payload['people'][0]['employments'][0]['employment']['office_id'] = 4;

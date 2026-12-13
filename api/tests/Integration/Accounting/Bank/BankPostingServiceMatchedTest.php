@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Accounting\Bank;
 
+use MyInvoice\Service\Accounting\Bank\BankPostingRuleValidator;
+use MyInvoice\Service\Accounting\Bank\StaleSuggestionSweep;
+use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Import\ImportedPaidInvoicePayment;
+use MyInvoice\Tests\Support\AnalyticAccountFixture;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 
 /**
  * Spárované platby FV/PF → přímý zápis (guard předpisu H1 + M1). §8.
@@ -12,6 +18,8 @@ use PHPUnit\Framework\Attributes\Group;
 #[Group('integration')]
 final class BankPostingServiceMatchedTest extends BankPostingTestCase
 {
+    use AnalyticAccountFixture;
+
     public function testIncomingFvPosts221Over311(): void
     {
         $client = $this->client('Odběratel s.r.o.');
@@ -182,11 +190,125 @@ final class BankPostingServiceMatchedTest extends BankPostingTestCase
         self::assertEqualsWithDelta(12100.00, $byAcc['311']['credit'], 0.001);
     }
 
-    public function testOutgoingIssuedCreditNoteRefundPosts311Over221(): void
+    public function testImportedPaidInvoiceGetsLegacyPaymentAndMatchedTransferPosts(): void
     {
+        $client = $this->client('Odběratel z Fakturoidu');
+        $inv = $this->saleInvoice('FV-2099-FAKTUROID', $client, 7260.00, 'invoice', 'paid');
+        $this->db->pdo()->prepare('UPDATE invoices SET paid_at = ?, fakturoid_id = 990108 WHERE id = ?')
+            ->execute([self::YEAR . '-06-14', $inv]);
+
+        ImportedPaidInvoicePayment::record($this->db->pdo(), $inv);
+        ImportedPaidInvoicePayment::record($this->db->pdo(), $inv);
+
+        $payments = $this->db->pdo()->query(
+            "SELECT source, amount, paid_on, bank_transaction_id FROM invoice_payments WHERE invoice_id = {$inv}"
+        )->fetchAll(\PDO::FETCH_ASSOC);
+        self::assertCount(1, $payments);
+        self::assertSame('legacy', $payments[0]['source']);
+        self::assertEqualsWithDelta(7260.00, (float) $payments[0]['amount'], 0.001);
+        self::assertSame(self::YEAR . '-06-14', $payments[0]['paid_on']);
+        self::assertEqualsWithDelta(7260.00, (float) $this->db->pdo()->query(
+            "SELECT paid_total FROM invoices WHERE id = {$inv}"
+        )->fetchColumn(), 0.001);
+
+        $this->postPredpis('invoice', $inv, '311', '602', 7260.00);
+        $tx = $this->transaction($this->statement(), 7260.00, ['match_status' => 'auto_exact', 'matched_invoice_id' => $inv]);
+
+        $res = $this->service->handleTransaction($tx, $this->userId);
+
+        self::assertSame('posted', $res['action']);
+        $byAcc = $this->linesByAccountCode((int) $res['entry_id']);
+        self::assertEqualsWithDelta(7260.00, $byAcc['221']['debit'], 0.001);
+        self::assertEqualsWithDelta(7260.00, $byAcc['311']['credit'], 0.001);
+    }
+
+    public function testImportedPaidInvoiceCoveredByAdvanceGetsNoPayment(): void
+    {
+        $client = $this->client('Odběratel se zálohou');
+        $inv = $this->saleInvoice('FV-2099-ZALOHA', $client, 1500.00, 'invoice', 'paid');
+        $this->db->pdo()->prepare('UPDATE invoices SET advance_paid_amount = total_with_vat WHERE id = ?')
+            ->execute([$inv]);
+
+        ImportedPaidInvoicePayment::record($this->db->pdo(), $inv);
+
+        self::assertSame(0, (int) $this->db->pdo()->query(
+            "SELECT COUNT(*) FROM invoice_payments WHERE invoice_id = {$inv}"
+        )->fetchColumn());
+    }
+
+    public function testAlreadyPaidVerifySuggestionIsApprovedOncePredpisIsPosted(): void
+    {
+        [$inv, $paymentId, $tx, $suggestionId] = $this->legacyPaidTransferBeforePredpis('FV-2099-APPROVE');
+
+        $preview = $this->service->previewTransaction($this->supplierId, $tx);
+        self::assertNull($preview['reason']);
+        self::assertNotSame([], $preview['lines']);
+        self::assertNull($this->paymentTxId($paymentId), 'Náhled nesmí platbu navázat natrvalo.');
+
+        $entryId = $this->service->approveSuggestion($this->supplierId, $suggestionId, $this->meta());
+
+        self::assertSame($tx, $this->paymentTxId($paymentId));
+        $byAcc = $this->linesByAccountCode($entryId);
+        self::assertEqualsWithDelta(3025.00, $byAcc['221']['debit'], 0.001);
+        self::assertEqualsWithDelta(3025.00, $byAcc['311']['credit'], 0.001);
+    }
+
+    public function testStaleSweepPostsAlreadyPaidVerifyOncePredpisIsPosted(): void
+    {
+        [, $paymentId, $tx] = $this->legacyPaidTransferBeforePredpis('FV-2099-SWEEP');
+
+        $report = $this->container->get(StaleSuggestionSweep::class)->run(false, $this->supplierId);
+
+        self::assertSame(1, $report['posted'], json_encode($report, JSON_UNESCAPED_UNICODE));
+        self::assertSame($tx, $this->paymentTxId($paymentId));
+        self::assertSame(1, $this->entryCountForTx($tx));
+    }
+
+    /**
+     * Zaplacená faktura s historickou úhradou, jejíž pohyb se vyhodnotil DŘÍV, než se
+     * zaúčtoval předpis — rekonciliace tehdy neprojde a vznikne `already_paid_verify`.
+     *
+     * @return array{0:int,1:int,2:int,3:int} [faktura, platba, pohyb, návrh]
+     */
+    private function legacyPaidTransferBeforePredpis(string $varsymbol): array
+    {
+        $client = $this->client('Odběratel ' . $varsymbol);
+        $inv = $this->saleInvoice($varsymbol, $client, 3025.00, 'invoice', 'paid');
+        $this->db->pdo()->prepare('UPDATE invoices SET paid_at = ?, fakturoid_id = ? WHERE id = ?')
+            ->execute([self::YEAR . '-06-12', crc32($varsymbol), $inv]);
+        ImportedPaidInvoicePayment::record($this->db->pdo(), $inv);
+        $paymentId = (int) $this->db->pdo()->query(
+            "SELECT id FROM invoice_payments WHERE invoice_id = {$inv}"
+        )->fetchColumn();
+
+        $tx = $this->transaction($this->statement(), 3025.00, ['match_status' => 'auto_exact', 'matched_invoice_id' => $inv]);
+        $res = $this->service->handleTransaction($tx, $this->userId);
+        self::assertSame('suggested', $res['action']);
+        self::assertSame('already_paid_verify', $res['reason']);
+
+        $this->postPredpis('invoice', $inv, '311', '602', 3025.00);
+
+        return [$inv, $paymentId, $tx, (int) $res['suggestion_id']];
+    }
+
+    private function paymentTxId(int $paymentId): ?int
+    {
+        $value = $this->db->pdo()->query(
+            "SELECT bank_transaction_id FROM invoice_payments WHERE id = {$paymentId}"
+        )->fetchColumn();
+        return $value === null ? null : (int) $value;
+    }
+
+    #[TestWith(['311'])]
+    #[TestWith(['311.300'])]
+    public function testOutgoingIssuedCreditNoteRefundPosts311Over221(string $saldo): void
+    {
+        if ($saldo !== '311') {
+            $this->seedAnalyticAccounts($this->db->pdo(), $this->supplierId, $saldo, '311.301');
+        }
         $client = $this->client('Odběratel dobropisu');
         $credit = $this->saleInvoice('ODD-2099-EP8', $client, -1000.00, 'credit_note');
-        $this->postPredpis('invoice', $credit, '602', '311', 1000.00);
+        $this->postPredpis('invoice', $credit, '602', $saldo, 1000.00);
 
         $stmt = $this->statement();
         $tx = $this->transaction($stmt, -1000.00, ['match_status' => 'manual', 'matched_invoice_id' => $credit]);
@@ -198,15 +320,20 @@ final class BankPostingServiceMatchedTest extends BankPostingTestCase
         $res = $this->service->handleTransaction($tx, $this->userId);
         self::assertSame('posted', $res['action']);
         $byAcc = $this->linesByAccountCode((int) $res['entry_id']);
-        self::assertEqualsWithDelta(1000.00, $byAcc['311']['debit'], 0.001);
+        self::assertEqualsWithDelta(1000.00, $byAcc[$saldo]['debit'], 0.001);
         self::assertEqualsWithDelta(1000.00, $byAcc['221']['credit'], 0.001);
     }
 
-    public function testIncomingPurchaseCreditNoteRefundPosts221Over321(): void
+    #[TestWith(['321'])]
+    #[TestWith(['321.200'])]
+    public function testIncomingPurchaseCreditNoteRefundPosts221Over321(string $saldo): void
     {
+        if ($saldo !== '321') {
+            $this->seedAnalyticAccounts($this->db->pdo(), $this->supplierId, $saldo, '321.201');
+        }
         $vendor = $this->client('Dodavatel dobropisu');
         $credit = $this->purchaseInvoice('ODD-PF-2099-EP8', $vendor, -800.00, 'credit_note');
-        $this->postPredpis('purchase_invoice', $credit, '321', '501', 800.00);
+        $this->postPredpis('purchase_invoice', $credit, $saldo, '501', 800.00);
 
         $stmt = $this->statement();
         $tx = $this->transaction($stmt, 800.00, ['match_status' => 'manual']);
@@ -219,7 +346,7 @@ final class BankPostingServiceMatchedTest extends BankPostingTestCase
         self::assertSame('posted', $res['action']);
         $byAcc = $this->linesByAccountCode((int) $res['entry_id']);
         self::assertEqualsWithDelta(800.00, $byAcc['221']['debit'], 0.001);
-        self::assertEqualsWithDelta(800.00, $byAcc['321']['credit'], 0.001);
+        self::assertEqualsWithDelta(800.00, $byAcc[$saldo]['credit'], 0.001);
     }
 
     public function testForeignRuleSuggestionApprovalUsesCzkRateAndFxTrace(): void
@@ -260,5 +387,74 @@ final class BankPostingServiceMatchedTest extends BankPostingTestCase
               AND currency_code='EUR' AND fx_rate=25 AND amount_foreign=100"
         )->fetchColumn();
         self::assertSame(2, (int) $trace);
+    }
+
+    /**
+     * Eurový faktoring: záloha od faktora MD 221 / D 379 v EUR. Pravidlo se uloží
+     * i zaúčtuje a obě nohy nesou FX stopu, aby závěrka zůstatek 379 přecenila.
+     */
+    public function testForeignRuleMayPostToOtherLiabilities379WithFxTrace(): void
+    {
+        $validator = $this->container->get(BankPostingRuleValidator::class);
+        $normalized = $validator->normalizeRule($this->supplierId, [
+            'name' => 'Faktoring EUR',
+            'direction' => 'incoming',
+            'counterparty_account' => '55502',
+            'debit_account_code' => '221',
+            'credit_account_code' => '379',
+            'applies_currency' => 'EUR',
+        ]);
+        self::assertSame('379', $normalized['credit_account_code']);
+        self::assertSame('EUR', $normalized['applies_currency']);
+
+        $this->db->pdo()->prepare(
+            'INSERT INTO exchange_rates (rate_date, currency_code, rate) VALUES (?, "EUR", 25.00)
+             ON DUPLICATE KEY UPDATE rate = VALUES(rate)'
+        )->execute([self::YEAR . '-06-15']);
+        $this->rule([
+            'name' => 'Faktoring EUR',
+            'direction' => 'incoming',
+            'counterparty_account' => '55502',
+            'debit_account_code' => '221',
+            'credit_account_code' => '379',
+            'mode' => 'suggest',
+            'applies_currency' => 'EUR',
+        ]);
+        $tx = $this->transaction($this->statement(), 400.00, [
+            'currency' => 'EUR',
+            'counterparty_account' => '55502',
+        ]);
+
+        $result = $this->service->handleTransaction($tx, $this->userId);
+        self::assertSame('suggested', $result['action']);
+        $entryId = $this->service->approveSuggestion($this->supplierId, (int) $result['suggestion_id'], $this->meta());
+        $byAcc = $this->linesByAccountCode($entryId);
+        self::assertEqualsWithDelta(10000.00, $byAcc['221']['debit'], 0.001);
+        self::assertEqualsWithDelta(10000.00, $byAcc['379']['credit'], 0.001);
+        $trace = $this->db->pdo()->query(
+            "SELECT COUNT(*) FROM journal_entry_lines WHERE entry_id={$entryId}
+              AND currency_code='EUR' AND fx_rate=25 AND amount_foreign=400"
+        )->fetchColumn();
+        self::assertSame(2, (int) $trace);
+    }
+
+    /** Saldokonto se dál páruje a nepeněžní/rozvahové účty mimo seznam přecenění zůstávají zakázané. */
+    public function testForeignRuleStillRejectsOpenItemAndUnrevaluedBalanceAccounts(): void
+    {
+        $validator = $this->container->get(BankPostingRuleValidator::class);
+        foreach (['311' => 'rule_saldo_forbidden', '324' => 'rule_saldo_forbidden', '411' => 'fx_rule_account_forbidden'] as $code => $error) {
+            try {
+                $validator->normalizeRule($this->supplierId, [
+                    'direction' => 'incoming',
+                    'counterparty_account' => '55503',
+                    'debit_account_code' => '221',
+                    'credit_account_code' => $code,
+                    'applies_currency' => 'EUR',
+                ]);
+                self::fail("Účet {$code} nesmí projít cizoměnovým pravidlem.");
+            } catch (PostingException $e) {
+                self::assertSame($error, $e->errorCode, "Účet {$code}");
+            }
+        }
     }
 }

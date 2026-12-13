@@ -7,14 +7,13 @@ namespace MyInvoice\Action\Accounting;
 use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
-use MyInvoice\Repository\ChartOfAccountsRepository;
-use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Service\Accounting\AccountingDocument\DocumentJournalEntries;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
  * GET /api/accounting/journal/for-document/{source}/{id} — zaúčtování faktury
- * (vydané i přijaté) i s řádky.
+ * (vydané i přijaté) nebo ostatní pohledávky či závazku i s řádky.
  *
  * Podklad pro sbalenou sekci „Zaúčtování" na detailu faktury. Detail dosud uměl
  * jen odskok do deníku, takže účetní musel kvůli jednomu pohledu na kontaci
@@ -39,11 +38,11 @@ final class JournalForDocumentAction
     private const SOURCES = [
         'invoices'           => 'invoice',
         'purchase-invoices'  => 'purchase_invoice',
+        'other-items'        => 'other_item',
     ];
 
     public function __construct(
-        private readonly JournalEntryRepository $journal,
-        private readonly ChartOfAccountsRepository $accounts,
+        private readonly DocumentJournalEntries $entries,
         private readonly Connection $db,
     ) {}
 
@@ -60,18 +59,14 @@ final class JournalForDocumentAction
             return Json::ok($response, ['items' => []]);
         }
 
-        $entries = $this->journal->listBySourceWithLines($supplierId, $sourceType, $docId);
-        if ($entries !== []) {
-            $accMap = $this->accounts->idToAccountMap($supplierId);
-            foreach ($entries as $i => $entry) {
-                $entries[$i]['lines'] = array_map(static function (array $line) use ($accMap): array {
-                    $acc = $accMap[(int) $line['account_id']] ?? null;
-                    $line['account_code'] = $acc['code'] ?? null;
-                    $line['account_name'] = $acc['name'] ?? null;
-                    return $line;
-                }, $entry['lines']);
-            }
-        }
+        // Dimenze řádků (Firma → Dimenze) jako objekt: prázdná mapa musí v JSON zůstat {}.
+        $entries = array_map(static function (array $entry): array {
+            $entry['lines'] = array_map(static function (array $line): array {
+                $line['dimensions'] = (object) $line['dimensions'];
+                return $line;
+            }, $entry['lines']);
+            return $entry;
+        }, $this->entries->forSource($supplierId, $sourceType, $docId));
 
         return Json::ok($response, ['items' => $entries]);
     }

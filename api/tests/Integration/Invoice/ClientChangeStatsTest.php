@@ -49,7 +49,7 @@ final class ClientChangeStatsTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db     = $c->get(Connection::class);
             $this->action = $c->get(UpdateInvoiceAction::class);
             $this->stats  = $c->get(StatsRecomputer::class);
@@ -127,6 +127,7 @@ final class ClientChangeStatsTest extends TestCase
         $req = (new ServerRequestFactory())
             ->createServerRequest('PUT', '/api/invoices/' . $id)
             ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'admin'])
+            ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
             ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
             ->withQueryParams(['force' => '1'])
             ->withParsedBody($body);

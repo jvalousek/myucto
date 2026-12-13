@@ -4,19 +4,28 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\PayrollModuleStateRepository;
+use MyInvoice\Repository\Payroll\PayrollPaymentBatchDiscardRepository;
+use MyInvoice\Repository\Payroll\PayrollPaymentBatchRepository;
 use MyInvoice\Repository\Payroll\PayrollPaymentDownloadGrantRepository;
 use MyInvoice\Repository\Payroll\PayrollPaymentExportRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Payment\AboPaymentOrderWriter;
+use MyInvoice\Service\Payment\CzechBankAccountValidator;
 use MyInvoice\Service\Payment\IbanValidator;
 use MyInvoice\Service\Payment\SepaPaymentOrderWriter;
+use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchBuilder;
+use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchDiscardService;
+use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchHandoverException;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentDownloadGrantService;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentExportService;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentExportStorage;
+use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Pdf\PaymentOrderPdfRenderer;
+use Symfony\Component\Clock\MockClock;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
@@ -45,7 +54,7 @@ final class PayrollPaymentExportServiceTest extends TestCase
         self::assertTrue(mkdir($this->runtimeDir, 0750, true));
         putenv('MYINVOICE_DATA_DIR=' . $this->runtimeDir);
 
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $encryption = $container->get(SecretEncryption::class);
         self::assertInstanceOf(Connection::class, $connection);
@@ -124,6 +133,7 @@ final class PayrollPaymentExportServiceTest extends TestCase
             'payroll_payment_export_idempotency_keys',
             'payroll_payment_exports',
             'payroll_payment_items',
+            'payroll_payment_batch_discards',
             'payroll_payment_batches',
             'payroll_payment_liabilities',
         ];
@@ -154,7 +164,7 @@ final class PayrollPaymentExportServiceTest extends TestCase
             $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
         }
 
-        foreach (['activity_log', 'api_request_log'] as $table) {
+        foreach (['activity_log', 'api_request_log', 'payroll_module_state'] as $table) {
             $statement = $pdo->prepare(
                 "DELETE FROM {$table}"
                 . " WHERE supplier_id IN ({$placeholders})",
@@ -399,6 +409,31 @@ final class PayrollPaymentExportServiceTest extends TestCase
         );
     }
 
+    public function testFrozenEmployeeSymbolsReachBankFilesAndPdf(): void
+    {
+        foreach (['abo', 'sepa'] as $format) {
+            $batchId = $this->insertBatch($format, employeeSymbols: true);
+            $result = $this->service->export(
+                $this->supplierId, $batchId, 'synthetic-employee-' . $format, $this->userId,
+            );
+            $bytes = $this->storage->readVerified($this->supplierId, $result['storage_key']);
+            if ($format === 'sepa') {
+                self::assertStringContainsString('/VS/2611000123/SS/000123', $bytes);
+                continue;
+            }
+            self::assertStringContainsString('2611000123', $bytes);
+            self::assertStringContainsString('0000000123', $bytes);
+            $pdf = $this->service->export(
+                $this->supplierId, $batchId, 'synthetic-employee-pdf', $this->userId, null, 'pdf',
+            );
+            $text = (new \Smalot\PdfParser\Parser())->parseContent(
+                $this->storage->readVerified($this->supplierId, $pdf['storage_key']),
+            )->getText();
+            self::assertStringContainsString('2611000123', $text);
+            self::assertStringContainsString('000123', $text);
+        }
+    }
+
     public function testPdfDocumentLivesNextToBankFileOfSameBatch(): void
     {
         $batchId = $this->insertBatch('abo', institutionSymbols: true);
@@ -457,6 +492,27 @@ final class PayrollPaymentExportServiceTest extends TestCase
             'Syntetická platební osoba',
             $manifest,
         );
+    }
+
+    public function testQrDocumentHasIndependentArchiveAndRevision(): void
+    {
+        $batch = $this->insertBatch('abo', institutionSymbols: true);
+        $plain = $this->service->export($this->supplierId, $batch, 'plain', exportFormat: 'pdf');
+        $qr = $this->service->export($this->supplierId, $batch, 'qr', exportFormat: 'pdf_qr');
+        self::assertSame('pdf_qr', $qr['export_format']);
+        self::assertSame('application/pdf', $qr['mime_type']);
+        self::assertStringEndsWith('-prikaz-qr.pdf', $qr['suggested_filename']);
+        self::assertSame(1, $qr['export_revision_no']);
+        self::assertNotSame($plain['export_id'], $qr['export_id']);
+        self::assertStringNotContainsString('/Subtype /Image', $this->storage->readVerified($this->supplierId, $plain['storage_key']));
+        self::assertStringContainsString('/Subtype /Image', $this->storage->readVerified($this->supplierId, $qr['storage_key']));
+        $again = $this->service->export($this->supplierId, $batch, 'other-qr', exportFormat: 'pdf_qr');
+        self::assertSame($qr['export_id'], $again['export_id']);
+        $again = $this->service->export($this->supplierId, $batch, 'other-plain', exportFormat: 'pdf');
+        self::assertSame($plain['export_id'], $again['export_id']);
+
+        $this->expectException(\DomainException::class);
+        $this->service->export($this->supplierId, $this->insertBatch('sepa'), 'qr-eur', exportFormat: 'pdf_qr');
     }
 
     public function testPdfDocumentReplaysArchivedRevisionForSameSnapshot(): void
@@ -712,6 +768,76 @@ final class PayrollPaymentExportServiceTest extends TestCase
         }
     }
 
+    /**
+     * Stažená dávka jde zahodit jen s potvrzením, že ji uživatel v bance
+     * zrušil. Po zahození už z ní nevznikne další soubor ani stažení - řádky
+     * exportu ale zůstávají jako auditní stopa.
+     */
+    public function testDownloadedBatchDiscardNeedsBankCancellationAndStopsFiles(): void
+    {
+        $batchId = $this->insertBatch('abo');
+        $export = $this->service->export(
+            $this->supplierId,
+            $batchId,
+            'discard-source',
+            $this->userId,
+        );
+        $grants = new PayrollPaymentDownloadGrantService(
+            new PayrollPaymentDownloadGrantRepository($this->db),
+            $this->exports,
+            $this->storage,
+        );
+        $grant = $grants->issue($this->supplierId, $export['export_id'], $this->userId, 60);
+        $grants->consume($this->supplierId, $this->userId, $grant['token']);
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_module_state
+                (supplier_id, status, start_period, activated_by, activated_at)
+             VALUES (?, "active", "2026-01-01", NULL, NOW())',
+        )->execute([$this->supplierId]);
+        $gate = new PayrollProductionGate(new PayrollModuleStateRepository($this->db));
+        $discards = new PayrollPaymentBatchDiscardService(
+            new PayrollPaymentBatchRepository($this->db),
+            new PayrollPaymentBatchDiscardRepository($this->db),
+            new PayrollPaymentBatchBuilder(
+                new PayrollPaymentBatchRepository($this->db),
+                \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollSensitiveData::class),
+                $this->encryption,
+                new IbanValidator(),
+                new CzechBankAccountValidator(),
+                new MockClock('2026-08-04 10:00:00 Europe/Prague'),
+                $gate,
+            ),
+            $gate,
+        );
+
+        try {
+            $discards->discard($this->supplierId, $batchId, false, $this->userId);
+            self::fail('Staženou dávku nesmí jít zahodit bez potvrzení.');
+        } catch (PayrollPaymentBatchHandoverException $exception) {
+            self::assertSame('downloaded', $exception->handoverState);
+        }
+        $result = $discards->discard($this->supplierId, $batchId, true, $this->userId);
+        self::assertTrue($result['discarded']);
+        self::assertSame('downloaded', $result['handover_state']);
+
+        try {
+            $grants->issue($this->supplierId, $export['export_id'], $this->userId, 60);
+            self::fail('Soubor zahozené dávky se nesmí znovu stáhnout.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('zahozena', $exception->getMessage());
+        }
+        try {
+            $this->service->export($this->supplierId, $batchId, 'after-discard', $this->userId, null, 'pdf');
+            self::fail('Ze zahozené dávky nesmí vzniknout nový soubor.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('zahozena', $exception->getMessage());
+        }
+        self::assertSame(
+            1,
+            $this->countRows('payroll_payment_exports', 'supplier_id = ?', [$this->supplierId]),
+        );
+    }
+
     public function testStorageRejectsSupplierDirectoryEscapeWhenSupported(): void
     {
         $base = PayrollPaymentExportStorage::baseDir($this->supplierId);
@@ -913,6 +1039,7 @@ final class PayrollPaymentExportServiceTest extends TestCase
         bool $tampered = false,
         ?int $supplierId = null,
         bool $institutionSymbols = false,
+        bool $employeeSymbols = false,
     ): int {
         $supplierId ??= $this->supplierId;
         $isSepa = $format === 'sepa';
@@ -950,6 +1077,7 @@ final class PayrollPaymentExportServiceTest extends TestCase
                 ),
             ]],
             'recipient_name' => 'Syntetická platební osoba',
+            ...($employeeSymbols ? ['variable_symbol' => '2611000123', 'specific_symbol' => '000123'] : []),
             ...($institutionSymbols
                 ? [
                     'variable_symbol' => '1234567890',

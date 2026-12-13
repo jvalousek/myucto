@@ -9,6 +9,7 @@ use MyInvoice\Service\Payroll\Calculation\DecimalRate;
 use MyInvoice\Service\Payroll\Calculation\MonthlyAdvanceTaxCalculator;
 use MyInvoice\Service\Payroll\Calculation\MonthlyAdvanceTaxInput;
 use MyInvoice\Service\Payroll\Calculation\MonthlyAdvanceTaxResult;
+use MyInvoice\Service\Payroll\Calculation\PayrollRounding;
 use MyInvoice\Service\Payroll\Calculation\RoundingMode;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetDomain;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
@@ -63,8 +64,14 @@ final class MonthlyEmploymentIncomeTaxCalculator
         if ($declaration?->status === TaxDeclarationStatus::Unverified) {
             $issues[] = 'tax-declaration-unverified';
         }
+        // Bez podepsaného prohlášení se slevy neuplatní a záloha i daň podle
+        // § 6 odst. 4 ZDP se počítají stejně u rezidenta i nerezidenta, takže
+        // neověřená rezidence výpočet zastaví jen u podepsaného prohlášení.
+        $residenceMatters = $declaration?->status !== TaxDeclarationStatus::NotSigned;
         if ($input->residence->residence === TaxResidence::Unverified) {
-            $issues[] = 'tax-residence-unverified';
+            if ($residenceMatters) {
+                $issues[] = 'tax-residence-unverified';
+            }
         } elseif (!$input->residence->isEffective($input->calculationDate)) {
             $issues[] = 'tax-residence-evidence-not-effective';
         }
@@ -97,14 +104,7 @@ final class MonthlyEmploymentIncomeTaxCalculator
                     $issues[] = 'prior-period-tax-correction-requires-revision';
                 }
             }
-            $classification = $this->candidateGroup(
-                $relationship,
-                $signed,
-            );
-            $groups[$index] = $classification['group'];
-            if ($classification['issue'] !== null) {
-                $issues[] = $classification['issue'];
-            }
+            $groups[$index] = $this->candidateGroup($relationship, $signed);
         }
 
         $creditResolution = $this->resolveCredits($input, $declaration, $policy);
@@ -146,33 +146,22 @@ final class MonthlyEmploymentIncomeTaxCalculator
                 EmploymentIncomeTaxPolicy2026::contractHash(),
                 $ruleset->id,
                 $ruleset->canonicalHash,
+                $input->residence->residence,
+                SeparateTaxBaseRegime::forCalculationDate($input->calculationDate),
             );
         }
 
-        $groupTotals = ['dpp' => 0, 'other' => 0];
-        foreach ($groups as $index => $group) {
-            if ($group !== null) {
-                $groupTotals[$group] = TaxIntegerMath::add(
-                    $groupTotals[$group],
-                    $bases[$index],
-                );
-            }
-        }
+        $withheldGroups = $this->withheldGroups($groups, $bases, $policy);
+        $regime = SeparateTaxBaseRegime::forCalculationDate($input->calculationDate);
 
         $relationships = [];
         $advanceBase = 0;
         $withholdingBases = ['dpp' => 0, 'other' => 0];
         foreach ($input->relationships as $index => $relationship) {
-            $group = $groups[$index];
-            $regime = $this->regime(
-                $signed,
-                $group,
-                $group === null ? 0 : $groupTotals[$group],
-                $policy,
-            );
-            if ($regime === TaxRegime::Advance) {
+            $group = $withheldGroups[$index];
+            if ($group === null) {
                 $advanceBase = TaxIntegerMath::add($advanceBase, $bases[$index]);
-            } elseif ($group !== null) {
+            } else {
                 $withholdingBases[$group] = TaxIntegerMath::add(
                     $withholdingBases[$group],
                     $bases[$index],
@@ -182,8 +171,9 @@ final class MonthlyEmploymentIncomeTaxCalculator
                 $relationship->relationshipReference,
                 $relationship->kind,
                 $bases[$index],
-                $regime,
-                $regime === TaxRegime::Withholding ? $group : null,
+                $group === null ? TaxRegime::Advance : TaxRegime::Withholding,
+                $group,
+                $regime->isAdvance() ? ($group === null ? 0 : $bases[$index]) : null,
             );
         }
 
@@ -199,8 +189,19 @@ final class MonthlyEmploymentIncomeTaxCalculator
         );
         $withholdingGroups = [];
         $roundedWithholdingBases = [];
+        $separateBaseIncome = 0;
         foreach ($withholdingBases as $group => $base) {
             if ($base === 0) {
+                continue;
+            }
+            $separateBaseIncome = TaxIntegerMath::add($separateBaseIncome, $base);
+            if ($regime->isAdvance()) {
+                $withholdingGroups[] = $this->separateAdvanceGroup(
+                    $group,
+                    $base,
+                    $policy,
+                );
+                $roundedWithholdingBases[$group] = end($withholdingGroups)->baseMinorUnits;
                 continue;
             }
             // § 36 odst. 3 věta třetí: „Základ daně se nesnižuje o nezdanitelnou
@@ -286,52 +287,70 @@ final class MonthlyEmploymentIncomeTaxCalculator
             EmploymentIncomeTaxPolicy2026::contractHash(),
             $ruleset->id,
             $ruleset->canonicalHash,
+            $input->residence->residence,
+            $regime,
+            $separateBaseIncome,
         );
     }
 
     /**
-     * Zařazení vztahu do skupiny zvláštní sazby daně podle § 6 odst. 4 ZDP.
+     * Záloha ze samostatného základu podle § 6 odst. 4 ZDP (od 1. 1. 2027).
+     *
+     * § 6 odst. 4: „… samostatným základem pro výpočet zálohy … sazbou zálohy
+     * podle § 38h"; § 6 odst. 18: základ i záloha „se zaokrouhluje na celé
+     * koruny nahoru". Sazba je tedy sazba ZÁLOHY (`advance.low_rate`), ne sazba
+     * srážkové daně, a obě zaokrouhlení jdou nahoru — opak § 36 odst. 3.
+     *
+     * Druhé pásmo sazby (23 % nad trojnásobkem průměrné mzdy, § 38h odst. 2)
+     * samostatný základ nikdy nedosáhne: obě rozhodné částky jsou hluboko pod
+     * ním. Kdyby ho po zásahu do rulesetu dosáhl, výpočet se zastaví, místo aby
+     * počítal jen dolním pásmem.
+     */
+    private function separateAdvanceGroup(
+        string $group,
+        int $base,
+        EmploymentIncomeTaxPolicy2026 $policy,
+    ): WithholdingTaxGroupResult {
+        $roundedBase = PayrollRounding::ceilToCzk($base);
+        if ($roundedBase > $policy->money('advance.high_threshold.monthly')) {
+            throw new \DomainException(
+                'Samostatný základ zálohy podle § 6 odst. 4 ZDP přesahuje'
+                . ' trojnásobek průměrné mzdy; zkontrolujte rozhodné částky v rulesetu.',
+            );
+        }
+        $step = CalculationStep::calculate(
+            "monthly-separate-advance-tax-{$group}",
+            $roundedBase,
+            DecimalRate::fromString($policy->rate('advance.low_rate')),
+            RoundingMode::Ceil,
+        );
+
+        return new WithholdingTaxGroupResult(
+            $group,
+            $roundedBase,
+            PayrollRounding::ceilToCzk($step->outputMinorUnits),
+            $step,
+            $base,
+        );
+    }
+
+    /**
+     * Písmeno § 6 odst. 4 ZDP, podle kterého se vztah posuzuje pro srážku;
+     * `null` = srážka nepřipadá v úvahu, protože poplatník u plátce podepsal
+     * prohlášení k dani.
+     *
+     * Zařazení určuje jen druh vztahu (DPP → písm. a), ostatní → písm. b)).
+     * O tom, jestli se opravdu srazí, rozhoduje až úhrn příjmů od téhož plátce
+     * v měsíci proti rozhodné částce, viz {@see self::withheldGroups()}.
      *
      * DAŇOVÁ REZIDENCE do zařazení nevstupuje a parametr tu proto není — od
      * 1. 1. 2026 je to jediné správné chování, viz odůvodnění se zdroji uvnitř
      * metody. Kdyby ho sem někdo vracel, musí nejdřív přečíst to odůvodnění.
-     *
-     * @return array{group:?string,issue:?string}
      */
     private function candidateGroup(
         EmploymentRelationshipTaxInput $relationship,
         bool $signed,
-    ): array {
-        if (
-            $relationship->kind === EmploymentRelationshipKind::Dpp
-            && $relationship->otherWithholdingEligibility
-                !== OtherWithholdingEligibility::Automatic
-        ) {
-            return [
-                'group' => null,
-                'issue' => 'relationship-tax-classification-conflict',
-            ];
-        }
-        if (
-            $relationship->kind === EmploymentRelationshipKind::Employment
-            && $relationship->otherWithholdingEligibility
-                === OtherWithholdingEligibility::EligibleVerified
-        ) {
-            return [
-                'group' => null,
-                'issue' => 'relationship-tax-classification-conflict',
-            ];
-        }
-        if (
-            $relationship->kind === EmploymentRelationshipKind::SmallScaleEmployment
-            && $relationship->otherWithholdingEligibility
-                === OtherWithholdingEligibility::IneligibleVerified
-        ) {
-            return [
-                'group' => null,
-                'issue' => 'relationship-tax-classification-conflict',
-            ];
-        }
+    ): ?string {
         /*
          * ODMĚNA ČLENA ORGÁNU PRÁVNICKÉ OSOBY — NEREZIDENTA se od 1. 1. 2026
          * posuzuje STEJNĚ jako u rezidenta, tedy touhle metodou dál beze změny.
@@ -343,9 +362,7 @@ final class MonthlyEmploymentIncomeTaxCalculator
          * ukládal zvláštní sazbu 15 % (35 % podle písm. c) mimo EU/EHP a mimo
          * smluvní státy) a § 38h odst. 5 zálohu výslovně vylučoval — srazilo se
          * tedy VŽDY, bez ohledu na výši odměny i na prohlášení poplatníka.
-         * Kód to nedělal: kombinaci s `EligibleVerified` hlásil jako rozpor
-         * zařazení a zbylé dvě zdanil zálohou. Nález N-07 auditu mzdového modulu
-         * (private/MZDY-AUDIT.md) mířil právě sem.
+         * Nález N-07 auditu mzdového modulu (private/MZDY-AUDIT.md) mířil sem.
          *
          * ── Co se změnilo od 1. 1. 2026 ───────────────────────────────────────
          * Zákon č. 360/2025 Sb. (doprovodný zákon k jednotnému měsíčnímu hlášení
@@ -375,15 +392,12 @@ final class MonthlyEmploymentIncomeTaxCalculator
          *
          * ── Co z toho plyne pro tenhle kód ────────────────────────────────────
          * Nerezidentní člen orgánu je od 2026 poplatníkem jako každý jiný:
-         *   - odměna ≥ rozhodné částky nebo podepsané prohlášení → ZÁLOHA
+         *   - úhrn ≥ rozhodné částky nebo podepsané prohlášení → ZÁLOHA
          *     (§ 38h odst. 2, sazby 15 % a 23 %),
-         *   - odměna pod rozhodnou částkou BEZ prohlášení a s potvrzeným
-         *     zařazením plátce → SRÁŽKA 15 % podle § 6 odst. 4 písm. b) ZDP
-         *     ve spojení s § 36 odst. 2 písm. m). § 6 odst. 4 žádnou podmínku
-         *     daňové rezidence nemá a 35 % se ho netýká (stojí na odst. 2).
-         * Právě tuhle druhou možnost stará zvláštní větev nerezidentovi upírala:
-         * `EligibleVerified` končilo rozporem zařazení a `Automatic` zálohou.
-         * Proto jsou obě větve zrušené a rezidence do zařazení nevstupuje.
+         *   - úhrn pod rozhodnou částkou BEZ prohlášení → SRÁŽKA 15 % podle
+         *     § 6 odst. 4 písm. b) ZDP ve spojení s § 36 odst. 2 písm. m).
+         *     § 6 odst. 4 žádnou podmínku daňové rezidence nemá a 35 % se ho
+         *     netýká (stojí na odst. 2).
          *
          * ── Co tím NENÍ vyřešeno ──────────────────────────────────────────────
          * Přechodná ustanovení (čl. VII zákona č. 360/2025 Sb.) nechávají pro
@@ -391,80 +405,117 @@ final class MonthlyEmploymentIncomeTaxCalculator
          * odst. 1 bez ohledu na výši i prohlášení. Tenhle výpočet je vázaný na
          * sadu pro rok 2026 a časovou větev nemá; přepočet měsíce roku 2025
          * u nerezidentního člena orgánu proto musí posoudit mzdová účetní.
-         * A od 1. 1. 2027 padá i § 36 odst. 2 písm. m) (čl. VI bod 36 téhož
-         * zákona), takže srážka podle § 6 odst. 4 skončí úplně.
+         * Od 1. 1. 2027 padá § 36 odst. 2 písm. m) (čl. VI bod 36 téhož
+         * zákona): samostatný základ podle § 6 odst. 4 zůstává se stejnými
+         * podmínkami zařazení, ale daní se zálohou, ne srážkou — viz
+         * {@see SeparateTaxBaseRegime}. Zařazení tady proto platí pro oba roky.
          */
         if ($signed) {
-            return ['group' => null, 'issue' => null];
+            return null;
         }
 
-        return match ($relationship->otherWithholdingEligibility) {
-            OtherWithholdingEligibility::EligibleVerified => [
-                'group' => 'other',
-                'issue' => null,
-            ],
-            OtherWithholdingEligibility::IneligibleVerified => [
-                'group' => null,
-                'issue' => null,
-            ],
-            OtherWithholdingEligibility::Unverified => [
-                'group' => null,
-                'issue' => 'other-withholding-eligibility-unverified',
-            ],
-            // `Automatic` = „zařaď to podle druhu vztahu". Kde to podle druhu
-            // vztahu zařadit nejde, je jediná bezpečná odpověď ruční posouzení;
-            // které druhy to jsou, ví enum vztahu, protože se podle toho řídí
-            // i sestavovač vstupů (PayrollRunStatutoryInputAssembler). Kdyby
-            // pravidlo žilo na dvou místech, rozešlo by se: sestavovač by
-            // poslal `Automatic` u vztahu, který vyžaduje prohlášení plátce,
-            // a výpočet by ho zařadil beze slova.
-            OtherWithholdingEligibility::Automatic => [
-                'group' => $relationship->kind->automaticWithholdingGroup(),
-                'issue' => $relationship->kind->requiresOtherWithholdingStatement()
-                    ? 'other-withholding-eligibility-unverified'
-                    : null,
-            ],
-        };
+        /*
+         * Písmeno b) se ptá jen na „úhrnnou výši nedosahující u téhož plátce
+         * daně za kalendářní měsíc rozhodné částky“. Druh vztahu, sjednaná
+         * mzda ani účast na nemocenském pojištění v něm nejsou. Do 9/2026 tu
+         * pracovní poměr končil vždy zálohou a DPČ, jednatel a společník
+         * potřebovali „prohlášení plátce o účasti na pojištění“ — obojí byl
+         * výklad, který zákon nemá: pracovní poměr s měsíčním příjmem 2 397 Kč
+         * bez prohlášení se sráží (15 % dolů → 359 Kč), ne zálohuje (základ
+         * nahoru na 2 400 → 360 Kč).
+         */
+        return $relationship->kind->withholdingGroup();
     }
 
     /**
      * Skupina zvláštní sazby, do které by vztah spadl BEZ podepsaného
      * prohlášení poplatníka — tatáž pravidla jako výpočet, jen bez částky.
      *
-     * `null` = srážka nepřipadá v úvahu (záloha), nebo zařazení není
-     * jednoznačné a výpočet by ho poslal do ručního posouzení. Skupina ještě
-     * neznamená srážku: ta nastane, jen když úhrn ve skupině nedosáhne
-     * rozhodné částky ({@see self::regime()}), a to se z evidence předem
-     * poznat nedá. Slouží náhledu hromadného doplnění evidence, aby účetní
-     * věděla, u koho má „nepodepsal" daňový dopad navíc.
+     * Skupina ještě neznamená srážku: ta nastane, jen když úhrn příjmů od
+     * plátce v měsíci nedosáhne rozhodné částky ({@see self::withheldGroups()}),
+     * a to se z evidence předem poznat nedá. Slouží náhledu hromadného
+     * doplnění evidence, aby účetní věděla, u koho má „nepodepsal" daňový
+     * dopad navíc. Podle § 6 odst. 4 písm. b) je to každý vztah.
+     *
+     * Je to jediný predikát „příjem, který patří do samostatného základu podle
+     * § 6 odst. 4" pro obě znění zákona: do 2026 se z takového základu sráží
+     * daň, od 2027 záloha ({@see SeparateTaxBaseRegime}). Podmínky zařazení
+     * (rozhodné částky, téhož plátce, bez prohlášení) zákon č. 360/2025 Sb.
+     * nezměnil.
      */
     public function withholdingGroupWithoutSignedDeclaration(
         EmploymentRelationshipTaxInput $relationship,
     ): ?string {
-        return $this->candidateGroup($relationship, false)['group'];
+        return $this->candidateGroup($relationship, false);
     }
 
-    private function regime(
-        bool $signed,
-        ?string $group,
-        int $groupBase,
+    /**
+     * Skupina srážky pro každý vztah, nebo `null`, když se daní zálohou.
+     *
+     * § 6 odst. 4 ZDP (znění zák. č. 470/2024 Sb. od 1. 1. 2025) rozeznává
+     * dva samostatné základy:
+     *   a) příjmy z DPP, jejichž úhrn u téhož plátce za měsíc nedosáhne
+     *      rozhodné částky pro DPP,
+     *   b) příjmy v úhrnné výši nedosahující u téhož plátce za měsíc
+     *      rozhodné částky pro účast na nemocenském pojištění.
+     *
+     * Souběh DPP s dalším vztahem u téhož plátce řeší pokyn GFŘ D-59 (k § 6
+     * odst. 4 a § 38h): DPP do její rozhodné částky se srazí podle písm. a)
+     * „bez ohledu na tyto další příjmy“, takže do úhrnu písm. b) nevstupuje.
+     * Když úhrn z DPP rozhodnou částku písm. a) dosáhne, jde podle téhož
+     * pokynu do jednoho základu pro zálohu „všechny příjmy plynoucí
+     * poplatníkovi od téhož plátce daně“ — proto se DPP mimo písm. a) přičítá
+     * do úhrnu písm. b) a ten pak rozhodnou částku dosáhne taky.
+     *
+     * Učinil-li zaměstnanec u plátce prohlášení, samostatný základ nevzniká
+     * vůbec: podle prvního odstavce téhož pokynu jdou při souběhu HPP nebo
+     * DPČ s DPP „veškeré příjmy … do jednoho základu pro výpočet zálohy na
+     * daň bez ohledu na výši příjmů … z dohody o provedení práce“. Podmínka
+     * „u tohoto plátce daně neučinil prohlášení“ je v § 6 odst. 4 ve znění
+     * 2026 i 2027 stejná; prohlášení se proto eviduje pro zaměstnance
+     * plátce (supplier_id), ne pro osobu napříč firmami.
+     *
+     * Test je ostrý („nedosáhne“, „nedosahující“): příjem PŘESNĚ na rozhodné
+     * částce zakládá účast na nemocenském pojištění (§ 7a z. č. 187/2006 Sb.
+     * „aspoň ve výši“) a daní se zálohou. Obě hranice tak na sebe navazují
+     * bez díry i bez překryvu.
+     *
+     * @param array<int,?string> $groups kandidátní skupina podle {@see self::candidateGroup()}
+     * @param array<int,int> $bases
+     * @return array<int,?string>
+     */
+    private function withheldGroups(
+        array $groups,
+        array $bases,
         EmploymentIncomeTaxPolicy2026 $policy,
-    ): TaxRegime {
-        if ($signed || $group === null) {
-            return TaxRegime::Advance;
+    ): array {
+        $dppTotal = 0;
+        foreach ($groups as $index => $group) {
+            if ($group === 'dpp') {
+                $dppTotal = TaxIntegerMath::add($dppTotal, $bases[$index]);
+            }
         }
-        // § 6 odst. 4 ZDP (znění zák. č. 470/2024 Sb. od 1. 1. 2025): srážka platí,
-        // jen když úhrn rozhodné částky NEDOSÁHNE. Test je proto ostrý — příjem
-        // PŘESNĚ na rozhodné částce zakládá účast na nemocenském pojištění
-        // (§ 7a z. č. 187/2006 Sb. „aspoň ve výši“) a daní se zálohou, ne srážkou.
-        // Obě hranice tak na sebe navazují bez díry i bez překryvu.
-        $threshold = $group === 'dpp'
-            ? $policy->money('dpp.withholding.threshold')
-            : $policy->money('other.withholding.threshold');
+        $dppWithheld = $dppTotal < $policy->money('dpp.withholding.threshold');
 
-        return $groupBase < $threshold
-            ? TaxRegime::Withholding
-            : TaxRegime::Advance;
+        $letterBTotal = 0;
+        foreach ($groups as $index => $group) {
+            if ($group === 'other' || ($group === 'dpp' && !$dppWithheld)) {
+                $letterBTotal = TaxIntegerMath::add($letterBTotal, $bases[$index]);
+            }
+        }
+        $letterBWithheld = $letterBTotal < $policy->money('other.withholding.threshold');
+
+        $withheld = [];
+        foreach ($groups as $index => $group) {
+            $withheld[$index] = match (true) {
+                $group === null => null,
+                $group === 'dpp' && $dppWithheld => 'dpp',
+                $letterBWithheld => 'other',
+                default => null,
+            };
+        }
+
+        return $withheld;
     }
 
     /**
@@ -505,15 +556,47 @@ final class MonthlyEmploymentIncomeTaxCalculator
         ) {
             $issues[] = 'disability-credit-conflict';
         }
+        // Sleva na studenta (§ 35bc ZDP) existuje až od roku 2027 a jen pro
+        // rezidenta; podmínky drží {@see StudentTaxCredit}. Ruleset bez její
+        // částky ji nezná — nárok pak výpočet zastaví, nepočítá ho jako nulu.
+        $studentKinds = 0;
+        foreach ($active as $claim) {
+            if (!StudentTaxCredit::isStudent($claim->kind)) {
+                continue;
+            }
+            $studentKinds++;
+            if ($claim->effectiveTo === null) {
+                $issues[] = 'student-credit-interval-open';
+            }
+            if ($input->residence->residence === TaxResidence::NonResident) {
+                $issues[] = 'nonresident-student-credit-not-allowed';
+            }
+            if (!$policy->definesMoney(StudentTaxCredit::RULESET_KEY)) {
+                $issues[] = 'student-credit-not-in-ruleset';
+            }
+        }
+        if ($studentKinds > 1) {
+            $issues[] = 'student-credit-conflict';
+        }
         if ($active !== [] && $declaration?->status !== TaxDeclarationStatus::Signed) {
             $issues[] = 'tax-credit-requires-signed-declaration';
         }
 
-        $taxpayer = isset($kinds[TaxCreditKind::Taxpayer->value]);
+        // Sleva na poplatníka plyne z podepsaného prohlášení, ne z řádku nároku
+        // ({@see TaxpayerCreditEntitlement}). Řádek bez podpisu slevu dál
+        // nezakládá — hlásí ho `tax-credit-requires-signed-declaration` výše.
+        // Za měsíc bez trvajícího vztahu u plátce se sleva neposkytne, i když
+        // prohlášení dál platí ({@see MonthlyEmploymentIncomeTaxInput::$monthlyCreditsWithheld}).
+        $taxpayer = !$input->monthlyCreditsWithheld
+            && (isset($kinds[TaxCreditKind::Taxpayer->value])
+                || TaxpayerCreditEntitlement::fromDeclaration($declaration?->status));
         $other = 0;
         // Rozpad po druzích slevy potřebuje JMHZ (atributy 10299-10302), kde se
         // každá sleva vykazuje samostatně. Úhrn sám o sobě je nerozložitelný.
         $breakdown = [];
+        if ($taxpayer && !isset($kinds[TaxCreditKind::Taxpayer->value])) {
+            $breakdown[TaxCreditKind::Taxpayer->value] = $policy->money('credit.taxpayer.monthly');
+        }
         foreach ($active as $claim) {
             $claimAmount = match ($claim->kind) {
                 TaxCreditKind::Taxpayer
@@ -523,6 +606,10 @@ final class MonthlyEmploymentIncomeTaxCalculator
                 TaxCreditKind::DisabilityExtended
                     => $policy->money('credit.disability.extended.monthly'),
                 TaxCreditKind::ZtpP => $policy->money('credit.ztp_p.monthly'),
+                TaxCreditKind::Student, TaxCreditKind::StudentDoctoral
+                    => $policy->definesMoney(StudentTaxCredit::RULESET_KEY)
+                        ? $policy->money(StudentTaxCredit::RULESET_KEY)
+                        : 0,
             };
             $breakdown[$claim->kind->value] = TaxIntegerMath::add(
                 $breakdown[$claim->kind->value] ?? 0,

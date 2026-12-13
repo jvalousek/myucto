@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\DbErrorLogger;
 use PDO;
 use PDOException;
 
@@ -145,13 +146,18 @@ final class JmhzPreparationSnapshotRepository
              VALUES (?, ?, ?, ?, ?)'
         );
         try {
-            $statement->execute([
-                $supplierId,
-                $environment,
-                $idempotencyHash,
-                $sourceRevisionId,
-                $createdBy,
-            ]);
+            // Souběžný dvojklik je očekávaný: kolize nároku se ošetří níž
+            // a do logu nemá jít jako ERROR.
+            DbErrorLogger::expectingDuplicates(
+                ['uq_payroll_jmhz_preparation_claim_scope'],
+                static fn (): bool => $statement->execute([
+                    $supplierId,
+                    $environment,
+                    $idempotencyHash,
+                    $sourceRevisionId,
+                    $createdBy,
+                ]),
+            );
             return true;
         } catch (PDOException $exception) {
             if ((int) ($exception->errorInfo[1] ?? 0) !== 1062) {
@@ -241,6 +247,7 @@ final class JmhzPreparationSnapshotRepository
         string $environment,
         int $runId,
         string $periodStart,
+        bool $sourceReadyOnly = true,
     ): array {
         if ($supplierId <= 0 || $runId <= 0
             || !in_array($environment, ['test', 'production'], true)
@@ -260,9 +267,9 @@ final class JmhzPreparationSnapshotRepository
               WHERE snapshot.supplier_id = ?
                 AND snapshot.environment = ?
                 AND snapshot.run_id = ?
-                AND snapshot.period_start = ?
-                AND snapshot.readiness_status = \'source_ready\'
-              ORDER BY revision.revision_no DESC, snapshot.id DESC',
+                AND snapshot.period_start = ?'
+                . ($sourceReadyOnly ? ' AND snapshot.readiness_status = \'source_ready\'' : '')
+                . ' ORDER BY revision.revision_no DESC, snapshot.id DESC',
         );
         $statement->execute([$supplierId, $environment, $runId, $periodStart]);
 

@@ -26,7 +26,25 @@ function defaultReportYear(): number {
   return Math.max(2026, year)
 }
 
-const reportYear = ref(defaultReportYear())
+/**
+ * Rok z odkazu (`?year=RRRR`). Blokace hlášení vede na rok HLÁŠENÉHO období:
+ * dřív se formulář otevřel na výchozím roce, který bývá vyplněný, a účetní
+ * musela rok přepsat ručně a znovu načíst, aby viděla, co opravdu chybí.
+ *
+ * Čte se z adresy, ne přes router: sekce je vložená do nastavení mezd a její
+ * testy router nemají.
+ */
+function requestedReportYear(): number | null {
+  if (typeof window === 'undefined') return null
+  const query = Object.fromEntries(new URLSearchParams(window.location.search))
+  const year = Number(query.year)
+
+  return Number.isInteger(year) && year >= 2026 && year <= 2100 ? year : null
+}
+
+const reportYear = ref(requestedReportYear() ?? defaultReportYear())
+/** Od roku 2027 nese hlášení typy kolektivních smluv každý měsíc, ne jen v prosinci. */
+const monthlyFrom2027 = computed(() => reportYear.value >= 2027)
 const view = ref<PayrollJmhzEmployerAnnualEvidenceView | null>(null)
 const loading = ref(false)
 const saving = ref(false)
@@ -188,14 +206,20 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="rounded-xl border border-neutral-200 bg-surface p-5" data-test="jmhz-employer-annual">
+  <section
+    id="jmhz-employer-annual-evidence"
+    class="scroll-mt-20 rounded-xl border border-neutral-200 bg-surface p-5"
+    data-test="jmhz-employer-annual"
+  >
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold text-neutral-900">
           {{ t('payroll.employer.jmhz_annual.title') }}
         </h2>
         <p class="mt-1 max-w-3xl text-sm text-neutral-500">
-          {{ t('payroll.employer.jmhz_annual.subtitle') }}
+          {{ t(monthlyFrom2027
+            ? 'payroll.employer.jmhz_annual.subtitle_2027'
+            : 'payroll.employer.jmhz_annual.subtitle') }}
         </p>
       </div>
       <div class="flex flex-wrap items-end gap-2">
@@ -249,7 +273,9 @@ onMounted(load)
 
       <fieldset ref="collectiveField" class="mt-4" tabindex="-1">
         <legend class="text-sm font-medium text-neutral-800">
-          {{ t('payroll.employer.jmhz_annual.collective_types') }}
+          {{ t(monthlyFrom2027
+            ? 'payroll.employer.jmhz_annual.collective_types_2027'
+            : 'payroll.employer.jmhz_annual.collective_types') }}
         </legend>
         <div class="mt-2 grid gap-2 lg:grid-cols-2">
           <label
@@ -265,7 +291,7 @@ onMounted(load)
               :data-test="`jmhz-annual-collective-${entry.item_code}`"
               @change="toggleCollective(entry.item_code)"
             >
-            <span>{{ entry.item_code }} — {{ entry.label }}</span>
+            <span>{{ entry.item_code }} - {{ entry.label }}</span>
           </label>
         </div>
       </fieldset>
@@ -284,7 +310,7 @@ onMounted(load)
           >
             <option value="">{{ t('payroll.employer.jmhz_annual.choose') }}</option>
             <option v-for="entry in view.ownership_forms" :key="entry.item_code" :value="entry.item_code">
-              {{ entry.item_code }} — {{ entry.label }}
+              {{ entry.item_code }} - {{ entry.label }}
             </option>
           </select>
         </label>
@@ -329,7 +355,7 @@ onMounted(load)
           >
             <option :value="null">{{ t('payroll.employer.jmhz_annual.all_offices') }}</option>
             <option v-for="office in view.offices" :key="office.id" :value="office.id">
-              {{ office.code }} — {{ office.name }}
+              {{ office.code }} - {{ office.name }}
             </option>
           </select>
           <span class="mt-1 block text-xs text-neutral-500">

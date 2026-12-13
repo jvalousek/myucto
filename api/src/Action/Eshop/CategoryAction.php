@@ -11,6 +11,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockCategoryI18nRepository;
 use MyInvoice\Repository\StockCategoryRepository;
 use MyInvoice\Repository\StockLocaleRepository;
+use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Eshop\CategoryTreeService;
 use MyInvoice\Service\Eshop\EshopException;
@@ -73,9 +74,18 @@ final class CategoryAction
         }
         $body = (array) ($request->getParsedBody() ?? []);
         try {
+            $accounts = (new ProductPostingDefaults($this->db))->accountsFromPayload($supplierId, $body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'invalid_account', $e->getMessage(), 400);
+        }
+        try {
             $row = $this->tree->create($supplierId, $body);
         } catch (EshopException $e) {
             return $this->fail($response, $e);
+        }
+        if ($accounts !== []) {
+            $this->categories->updatePostingAccounts($supplierId, (int) $row['id'], $accounts);
+            $row = $this->categories->find($supplierId, (int) $row['id']) ?? $row;
         }
         $this->log($request, 'eshop.category_created', (int) $row['id'], ['code' => $row['code'] ?? null]);
         return Json::ok($response, $row, 201);
@@ -92,11 +102,20 @@ final class CategoryAction
         }
         $body = (array) ($request->getParsedBody() ?? []);
         try {
+            $accounts = (new ProductPostingDefaults($this->db))->accountsFromPayload($supplierId, $body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'invalid_account', $e->getMessage(), 400);
+        }
+        try {
             $row = $this->tree->update($supplierId, (int) $args['id'], $body);
         } catch (EshopException $e) {
             return $this->fail($response, $e);
         }
-        $this->log($request, 'eshop.category_updated', (int) $args['id'], []);
+        if ($accounts !== []) {
+            $this->categories->updatePostingAccounts($supplierId, (int) $args['id'], $accounts);
+            $row = $this->categories->find($supplierId, (int) $args['id']) ?? $row;
+        }
+        $this->log($request, 'eshop.category_updated', (int) $args['id'], $accounts);
         return Json::ok($response, $row);
     }
 
@@ -167,14 +186,21 @@ final class CategoryAction
             return Json::error($response, 'not_found', 'Kategorie nenalezena.', 404);
         }
         $body = (array) ($request->getParsedBody() ?? []);
-        $rows = is_array($body['translations'] ?? null) ? $body['translations'] : $body;
+        $rows = is_array($body['translations'] ?? null)
+            ? $body['translations']
+            : (is_array($body['i18n'] ?? null) ? $body['i18n'] : $body);
         $known = $this->locales->codes($supplierId);
+        $stored = [];
+        foreach ($this->i18n->listForCategory($supplierId, $id) as $row) {
+            $stored[(string) $row['locale']] = $row;
+        }
         foreach ($rows as $r) {
             if (!is_array($r)) {
                 continue;
             }
             $locale = trim((string) ($r['locale'] ?? ''));
-            $name = trim((string) ($r['name'] ?? ''));
+            $current = $stored[$locale] ?? null;
+            $name = trim((string) (array_key_exists('name', $r) ? $r['name'] : ($current['name'] ?? '')));
             if ($locale === '' || $name === '' || mb_strlen($locale) > 5) {
                 continue;
             }
@@ -184,12 +210,25 @@ final class CategoryAction
             }
             $this->i18n->upsert($supplierId, $id, $locale, [
                 'name'        => $name,
-                'description' => isset($r['description']) && trim((string) $r['description']) !== '' ? trim((string) $r['description']) : null,
-                'seo_slug'    => isset($r['seo_slug']) && trim((string) $r['seo_slug']) !== '' ? trim((string) $r['seo_slug']) : null,
+                'description' => $this->localeField($r, 'description', $current),
+                'seo_slug'    => $this->localeField($r, 'seo_slug', $current),
             ]);
         }
         $this->log($request, 'eshop.category_i18n_updated', $id, []);
         return Json::ok($response, $this->i18n->listForCategory($supplierId, $id));
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,mixed>|null $current
+     */
+    private function localeField(array $row, string $field, ?array $current): ?string
+    {
+        if (!array_key_exists($field, $row)) {
+            return $current[$field] ?? null;
+        }
+        $value = trim((string) ($row[$field] ?? ''));
+        return $value !== '' ? $value : null;
     }
 
     private function fail(Response $response, EshopException $e): Response

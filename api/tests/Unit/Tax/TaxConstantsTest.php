@@ -43,7 +43,9 @@ final class TaxConstantsTest extends TestCase
         self::assertSame(0.55, $c['social_assessment_pct']);
         self::assertSame(0.50, $c['health_assessment_pct']);     // ← zdravotní 50 %, ne 55 %
         self::assertSame(195540, $c['social_min_base_main']);    // 35 % × 46 557 × 12
-        self::assertSame(61476, $c['social_min_base_secondary']);
+        // Pokyny ČSSZ k Přehledu OSVČ za 2025, ř. 27: nejnižší měsíční VZ vedlejší SVČ 5 122 Kč
+        // (11 % × 46 557 = 5 121,27 → nahoru), ročně 61 464 Kč.
+        self::assertSame(61464, $c['social_min_base_secondary']);
         self::assertSame(111736, $c['social_secondary_participation_threshold']); // rozhodná částka vedlejší SVČ (ČSSZ)
         self::assertSame(279342, $c['health_min_base']);         // 50 % × 46 557 × 12
         self::assertSame([15204, 22320, 27840], $c['child_credits']);
@@ -59,10 +61,56 @@ final class TaxConstantsTest extends TestCase
         self::assertSame(1762812, $c['tax_high_threshold']);     // 36× prům. mzda 48 967
         self::assertSame(146901, $c['advance_tax_high_threshold']); // 3× prům. mzda 48 967
         self::assertSame(0.50, $c['health_assessment_pct']);
-        self::assertSame(235044, $c['social_min_base_main']);    // 40 % × 48 967 × 12
+        // z. 90/2026 Sb.: 35 % průměrné mzdy pro celý rok 2026 (čl. II bod 5), 17 139 × 12
+        self::assertSame(205668, $c['social_min_base_main']);
         self::assertSame(64644, $c['social_min_base_secondary']);
         self::assertSame(117521, $c['social_secondary_participation_threshold']); // rozhodná částka vedlejší SVČ 2026 (ČSSZ)
         self::assertSame(293802, $c['health_min_base']);         // 50 % × 48 967 × 12
+    }
+
+    /**
+     * Rok 2027 podle znění účinného od 1. 1. 2027 a průměrné mzdy 51 663 Kč
+     * (nař. vlády č. 177/2026 Sb.). Bez sady by repository tiše spadlo na rok 2026.
+     */
+    public function testVerified2027Values(): void
+    {
+        $c = TaxConstants::forYear(2027);
+        self::assertSame(2027, $c['year']);
+        self::assertSame(array_keys(TaxConstants::forYear(2026)), array_keys($c));
+        self::assertSame(
+            [['from' => '2027-01-01', 'band1' => 9661, 'band2' => 16745, 'band3' => 27139]],
+            $c['pausal_monthly'],
+        );
+        self::assertSame(115932, $c['pausal_annual']['band1']);  // 12× 9 661
+        self::assertSame(1859868, $c['tax_high_threshold']);     // 36× 51 663
+        self::assertSame(154989, $c['advance_tax_high_threshold']); // 3× 51 663, z rulesetu
+        self::assertSame(24900, $c['minimum_wage']);             // z rulesetu
+        self::assertSame(5000, $c['sickness_participation_threshold']);
+        self::assertSame(12500, $c['dpp_withholding_limit']);
+        self::assertSame(216996, $c['social_min_base_main']);    // 18 083 × 12
+        self::assertSame(68196, $c['social_min_base_secondary']); // 5 683 × 12
+        self::assertSame(2479824, $c['social_max_base']);        // 48× 51 663
+        self::assertSame(123991, $c['social_secondary_participation_threshold']);
+        self::assertSame(309978, $c['health_min_base']);         // 12 × 25 831,50
+        self::assertSame(10000, $c['sickness_min_monthly_base']); // 2× 5 000
+        self::assertSame(149400, $c['child_bonus_min_income']);  // 6× 24 900
+        self::assertSame(100000, $c['filing_duty_income_limit']);
+        self::assertSame(40000, $c['filing_duty_other_income_limit']);
+        // Zvýšený strop darů (zák. č. 24/2025 Sb.) končí rokem 2026.
+        self::assertSame(0.15, $c['donation_cap_fo_pct']);
+        self::assertSame(0.10, $c['donation_cap_po_pct']);
+        // § 46 odst. 1 písm. i) ZDPH ve znění zák. č. 180/2026 Sb.
+        self::assertSame(20000, $c['bad_debt_small_receivable_limit']);
+        self::assertSame(100000, $c['bad_debt_small_receivable_debtor_year_limit']);
+        self::assertSame(3, $c['bad_debt_small_receivable_months']);
+        // § 74b odst. 3 ZDPH ve znění zák. č. 180/2026 Sb.: třetí měsíc po splatnosti.
+        self::assertSame(3, $c['s74b_aging_months']);
+        self::assertSame(6, TaxConstants::forYear(2026)['s74b_aging_months']);
+        self::assertSame(30840, $c['credit_taxpayer']);
+        self::assertSame([15204, 22320, 27840], $c['child_credits']);
+        self::assertSame(0.21, $c['corporate_tax_rate']);
+        self::assertSame(2000000, $c['vat_limit_low']);
+        self::assertSame(2536500, $c['vat_limit_high']);
     }
 
     public function testIncomeTaxReturnKeys(): void
@@ -98,7 +146,8 @@ final class TaxConstantsTest extends TestCase
             self::assertSame(18, $c['bad_debt_provision_8a_50pct_months'], "8a 50% $year");
             self::assertSame(30, $c['bad_debt_provision_8a_100pct_months'], "8a 100% $year");
             self::assertSame(12, $c['bad_debt_provision_8c_months'], "8c months $year");
-            self::assertSame(30000, $c['bad_debt_provision_8c_limit'], "8c limit $year");
+            // § 8c ZoR: 30 000 Kč do 2025, od 1. 1. 2026 50 000 Kč (zák. č. 360/2025 Sb.).
+            self::assertSame($year >= 2026 ? 50000 : 30000, $c['bad_debt_provision_8c_limit'], "8c limit $year");
             self::assertSame(36, $c['receivable_limitation_warning_months'], "limitation $year");
             self::assertSame(10000, $c['bad_debt_small_receivable_limit'], "s46 limit $year");
             self::assertSame(20000, $c['bad_debt_small_receivable_debtor_year_limit'], "s46 debtor limit $year");
@@ -284,7 +333,8 @@ final class TaxConstantsTest extends TestCase
         self::assertContains(2024, TaxConstants::availableYears());
         self::assertContains(2025, TaxConstants::availableYears());
         self::assertContains(2026, TaxConstants::availableYears());
-        foreach ([2018, 2027, 9999] as $year) {
+        self::assertContains(2027, TaxConstants::availableYears());
+        foreach ([2018, 2028, 9999] as $year) {
             try {
                 TaxConstants::forYear($year);
                 self::fail('Neznámý rok ' . $year . ' musí být odmítnut.');
@@ -324,7 +374,7 @@ final class TaxConstantsTest extends TestCase
     public function testUnknownYearThrowsInsteadOfSilentlyFallingBack(): void
     {
         $this->expectException(\OutOfRangeException::class);
-        TaxConstants::forYear(2027);
+        TaxConstants::forYear(2028);
     }
 
     /**
@@ -333,9 +383,9 @@ final class TaxConstantsTest extends TestCase
      */
     public function testCarriedOverScheduleIsAnchoredToRequestedYear(): void
     {
-        $c = TaxConstants::withDerived(TaxConstants::forYear(2026), 2027);
+        $c = TaxConstants::withDerived(TaxConstants::forYear(2026), 2028);
         self::assertSame(
-            [['from' => '2027-01-01', 'band1' => 9162, 'band2' => 16745, 'band3' => 27139]],
+            [['from' => '2028-01-01', 'band1' => 9162, 'band2' => 16745, 'band3' => 27139]],
             $c['pausal_monthly']
         );
         self::assertSame(109944, $c['pausal_annual']['band1']); // 12× 9 162

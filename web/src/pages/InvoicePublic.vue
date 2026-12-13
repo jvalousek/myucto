@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import { ensureLocaleLoaded } from '@/i18n'
 import { publicInvoiceApi, type PublicInvoiceData, type PublicInvoiceItem, type PublicInvoiceParty } from '@/api/publicInvoice'
 import { appIsoDate } from '@/utils/date'
-import { formatDuration, isPreciseTimeItem, isTimeItem, itemQuantity } from '@/utils/timeBilling'
+import { formatDuration, isPreciseUnitPrice, isTimeItem, itemQuantity } from '@/utils/timeBilling'
 
+const { t } = useI18n()
 const route = useRoute()
 const token = computed(() => String(route.params.token || ''))
 
@@ -32,15 +36,34 @@ const typeLabel = computed(() => {
     case 'credit_note':  return tt('Opravný daňový doklad', 'Credit note')
     case 'tax_document': return tt('Daňový doklad k přijaté platbě', 'Tax document for payment received')
     case 'cancellation': return tt('Storno doklad', 'Cancellation document')
-    default:             return isVatPayer.value ? tt('Faktura — daňový doklad', 'Invoice — tax document') : tt('Faktura', 'Invoice')
+    case 'rent_calendar': return tt('Splátkový kalendář', 'Rent instalment calendar')
+    case 'advance_calendar': return tt('Platební kalendář', 'Payment calendar')
+    default:            return isVatPayer.value ? tt('Faktura — daňový doklad', 'Invoice — tax document') : tt('Faktura', 'Invoice')
   }
 })
 
-const isPaid = computed(() => inv.value?.status === 'paid')
+// is_paid počítá server stejně jako PDF a e-mail (InvoicePaidState) — zaplacená
+// faktura s dodatečně přidanými položkami má doplatek. Status je jen fallback.
+const isPaid = computed(() => inv.value?.is_paid ?? inv.value?.status === 'paid')
 const isCancelled = computed(() => inv.value?.status === 'cancelled')
 const remaining = computed(() => {
   if (!inv.value) return 0
   return Math.round((inv.value.amount_to_pay - inv.value.paid_total) * 100) / 100
+})
+const retentionLabel = computed(() => {
+  const r = inv.value?.retention
+  if (!r) return ''
+  const due = r.due_date
+    ? t('invoice.retention.due_on', { date: fmtDate(r.due_date) }, { locale: lang.value })
+    : t('invoice.retention.until_completion_short', {}, { locale: lang.value })
+  return r.percent
+    ? t('invoice.retention.public_label_percent', { percent: fmtRate(r.percent), due }, { locale: lang.value })
+    : t('invoice.retention.public_label', { due }, { locale: lang.value })
+})
+// S pozastávkou se teď platí jen část „nyní" (na ni zní i QR od serveru).
+const payableHeadline = computed(() => {
+  const r = inv.value?.retention
+  return r && r.payable_now > 0 ? r.payable_now : remaining.value
 })
 const isOverdue = computed(() => {
   if (!inv.value || isPaid.value || isCancelled.value || remaining.value <= 0) return false
@@ -51,7 +74,7 @@ const statusBadge = computed(() => {
   if (isCancelled.value) return { text: tt('Stornováno', 'Cancelled'), cls: 'bg-neutral-100 text-neutral-600' }
   if (isPaid.value)      return { text: tt('Uhrazeno', 'Paid'), cls: 'bg-success-50 text-success-600' }
   if (isOverdue.value)   return { text: tt('Po splatnosti', 'Overdue'), cls: 'bg-danger-50 text-danger-500' }
-  if (inv.value?.payment_status === 'partially_paid')
+  if (inv.value?.payment_status === 'partially_paid' || (inv.value?.paid_total ?? 0) > 0)
     return { text: tt('Částečně uhrazeno', 'Partially paid'), cls: 'bg-warning-50 text-warning-600' }
   return { text: tt('Neuhrazeno', 'Unpaid'), cls: 'bg-primary-50 text-primary-700' }
 })
@@ -82,7 +105,7 @@ function fmtDate(d: string | null): string {
 
 /** V režimu „ceny s DPH" nese unit_price_without_vat brutto — netto dopočítáme z řádkového základu (vzor PDF šablony). */
 function unitPrice(it: PublicInvoiceItem): number {
-  if (inv.value?.prices_include_vat && isPreciseTimeItem(it) && itemQuantity(it) !== 0) {
+  if (inv.value?.prices_include_vat && isPreciseUnitPrice(it) && itemQuantity(it) !== 0) {
     return Math.round(it.total_without_vat / itemQuantity(it) * 1e6) / 1e6
   }
   return inv.value?.prices_include_vat && it.quantity !== 0
@@ -92,7 +115,7 @@ function unitPrice(it: PublicInvoiceItem): number {
 
 function fmtUnitPrice(it: PublicInvoiceItem): string {
   const price = unitPrice(it)
-  const precision = isPreciseTimeItem(it)
+  const precision = isPreciseUnitPrice(it)
     ? Math.max(2, (price.toFixed(6).replace(/0+$/, '').split('.')[1] ?? '').length)
     : 2
   return fmtMoney(price, precision)
@@ -135,6 +158,7 @@ const showPayPanel = computed(() =>
   && (isPaid.value || inv.value.payment_method !== 'bank_transfer' || !!data.value?.bank))
 
 const pdfUrl = computed(() => publicInvoiceApi.pdfUrl(token.value, true))
+const isdocUrl = computed(() => publicInvoiceApi.isdocUrl(token.value))
 
 function attachmentUrl(attId: number): string {
   return publicInvoiceApi.attachmentUrl(token.value, attId)
@@ -148,6 +172,7 @@ function fmtBytes(n: number): string {
 onMounted(async () => {
   try {
     data.value = await publicInvoiceApi.get(token.value)
+    await ensureLocaleLoaded(data.value.invoice.language)
     document.title = `${typeLabel.value} ${inv.value?.varsymbol || ''} — MyÚčto.cz`
   } catch (e: any) {
     loadError.value = e?.response?.data?.error?.message
@@ -165,7 +190,7 @@ onMounted(async () => {
       <div class="max-w-3xl mx-auto flex items-center gap-3">
         <div class="w-8 h-8 bg-primary-600 rounded-md flex items-center justify-center text-white font-bold">M</div>
         <div class="text-sm">
-          <div class="font-semibold">My<span class="text-primary-700">Účto</span><span class="text-neutral-500">.cz</span></div>
+          <div class="font-semibold">My<span class="text-primary-700">Účto</span><span class="brand-tld">.cz</span></div>
           <div class="text-xs text-neutral-500">{{ tt('Online náhled faktury', 'Online invoice view') }}</div>
         </div>
       </div>
@@ -200,13 +225,20 @@ onMounted(async () => {
                   {{ statusBadge.text }}
                 </span>
               </div>
-              <a :href="pdfUrl"
-                class="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-primary-600 hover:bg-primary-700 text-white text-sm font-semibold rounded-lg shadow-sm transition shrink-0">
-                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                </svg>
-                {{ tt('Stáhnout PDF', 'Download PDF') }}
-              </a>
+              <div class="flex flex-wrap items-center gap-2">
+                <a :href="pdfUrl" :class="btnFilled('primary')">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                  </svg>
+                  {{ t('invoice.download_pdf', {}, { locale: lang }) }}
+                </a>
+                <a v-if="data.isdoc_available" :href="isdocUrl" :class="btnOutline('neutral')">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                  </svg>
+                  {{ t('invoice.download_isdoc', {}, { locale: lang }) }}
+                </a>
+              </div>
             </div>
             <div class="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1 text-sm">
               <div>
@@ -240,7 +272,8 @@ onMounted(async () => {
                 <div v-if="data.supplier.commercial_register" class="text-xs text-neutral-500">{{ data.supplier.commercial_register }}</div>
               </div>
             </div>
-            <div class="p-6">
+            <!-- Zjednodušený doklad bez odběratele (§ 30): koncový zákazník se nezobrazuje. -->
+            <div v-if="data.client" class="p-6">
               <h2 class="text-xs font-semibold uppercase tracking-wide text-neutral-500 mb-2">{{ tt('Odběratel', 'Customer') }}</h2>
               <div class="font-semibold text-neutral-900">{{ partyName(data.client) }}</div>
               <div class="text-sm text-neutral-600">
@@ -279,7 +312,7 @@ onMounted(async () => {
                       {{ tt('Platební údaje', 'Payment details') }}
                     </h2>
                     <div class="text-xl font-bold font-mono" :class="isOverdue ? 'text-danger-500' : 'text-neutral-900'">
-                      {{ fmtMoney(remaining) }}
+                      {{ fmtMoney(payableHeadline) }}
                     </div>
                   </div>
                   <div v-if="inv.payment_method === 'card'" class="text-sm text-neutral-600">
@@ -288,14 +321,24 @@ onMounted(async () => {
                   <div v-else-if="inv.payment_method === 'cash'" class="text-sm text-neutral-600">
                     {{ tt('Úhrada v hotovosti.', 'Cash payment.') }}
                   </div>
+                  <!-- Inkaso, dobírka a zápočet se převodem na náš účet neplatí, jako v PDF. -->
+                  <div v-else-if="inv.payment_method === 'direct_debit'" class="text-sm text-neutral-600">
+                    {{ tt('Úhrada inkasem.', 'Payment by direct debit.') }}
+                  </div>
+                  <div v-else-if="inv.payment_method === 'cash_on_delivery'" class="text-sm text-neutral-600">
+                    {{ tt('Úhrada na dobírku.', 'Payment cash on delivery.') }}
+                  </div>
+                  <div v-else-if="inv.payment_method === 'offset'" class="text-sm text-neutral-600">
+                    {{ tt('Úhrada zápočtem.', 'Payment by offset.') }}
+                  </div>
                   <div v-else-if="data.bank" class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-sm">
                     <div v-if="data.bank.account_number">
                       <span class="text-neutral-500 text-xs block">{{ tt('Číslo účtu', 'Account number') }}</span>
                       <span class="font-mono">{{ data.bank.account_number }}<template v-if="data.bank.bank_code"> / {{ data.bank.bank_code }}</template></span>
                     </div>
-                    <div v-if="inv.varsymbol">
+                    <div v-if="inv.payment_varsymbol || inv.varsymbol">
                       <span class="text-neutral-500 text-xs block">{{ tt('Variabilní symbol', 'Variable symbol') }}</span>
-                      <span class="font-mono">{{ inv.varsymbol }}</span>
+                      <span class="font-mono">{{ inv.payment_varsymbol || inv.varsymbol }}</span>
                     </div>
                     <div v-if="data.bank.iban">
                       <span class="text-neutral-500 text-xs block">IBAN</span>
@@ -336,6 +379,10 @@ onMounted(async () => {
                 </thead>
                 <tbody class="divide-y divide-neutral-100">
                   <tr v-for="(it, i) in inv.items" :key="i">
+                    <!-- Textový řádek: jen text přes celou šířku tabulky (stejně jako v PDF). -->
+                    <td v-if="it.item_kind === 'text'" :colspan="isVatPayer ? 7 : 5"
+                      class="px-4 py-2 whitespace-pre-wrap font-medium text-neutral-800" data-test="public-text-row">{{ it.description }}</td>
+                    <template v-else>
                     <td class="px-4 py-2 whitespace-pre-wrap text-neutral-800">{{ it.description }}</td>
                     <template v-if="it.item_kind === 'discount'">
                       <td></td><td></td><td></td>
@@ -348,13 +395,14 @@ onMounted(async () => {
                     <td v-if="isVatPayer" class="px-3 py-2 text-center whitespace-nowrap text-neutral-600">{{ fmtRate(it.vat_rate_snapshot) }}</td>
                     <td v-if="isVatPayer" class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ fmtMoney(it.total_without_vat, 2) }}</td>
                     <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ fmtMoney(isVatPayer ? it.total_with_vat : it.total_without_vat, 2) }}</td>
+                    </template>
                   </tr>
                 </tbody>
               </table>
             </div>
 
             <div v-if="inv.reverse_charge" class="px-6 py-3 text-xs text-neutral-600 border-t border-neutral-100">
-              {{ (data.client.country_iso2 || 'CZ') === 'CZ'
+              {{ (data.client?.country_iso2 || 'CZ') === 'CZ'
                   ? tt('Daň odvede zákazník (přenesená daňová povinnost dle § 92a zákona o DPH).',
                        'Reverse charge — VAT to be accounted for by the customer.')
                   : tt('Daň odvede zákazník (přenesení daňové povinnosti dle čl. 196 směrnice 2006/112/ES).',
@@ -386,7 +434,7 @@ onMounted(async () => {
                       <span>{{ tt('Základ', 'Base') }} {{ fmtRate(b.rate) }}</span>
                       <span class="font-mono">{{ fmtMoney(b.base, 2) }}</span>
                     </div>
-                    <div v-if="b.vat > 0" class="flex justify-between text-neutral-600">
+                    <div v-if="b.vat !== 0" class="flex justify-between text-neutral-600">
                       <span>{{ tt('DPH', 'VAT') }} {{ fmtRate(b.rate) }}</span>
                       <span class="font-mono">{{ fmtMoney(b.vat, 2) }}</span>
                     </div>
@@ -408,6 +456,22 @@ onMounted(async () => {
                   <span>{{ tt('Celkem k úhradě', 'Total due') }}</span>
                   <span class="font-mono text-lg">{{ fmtMoney(inv.totals.amount_to_pay) }}</span>
                 </div>
+                <!-- Pozastávka: stejné rozdělení jako v PDF. -->
+                <template v-if="inv.retention">
+                  <div class="flex justify-between text-neutral-600" data-test="public-retention">
+                    <span>{{ retentionLabel }}</span>
+                    <span class="font-mono">−{{ fmtMoney(inv.retention.amount) }}</span>
+                  </div>
+                  <div class="flex justify-between font-semibold text-neutral-900" data-test="public-retention-now">
+                    <span>{{ t('invoice.retention.amount_now', {}, { locale: lang }) }}</span>
+                    <span class="font-mono">{{ fmtMoney(inv.retention.amount_now) }}</span>
+                  </div>
+                  <div v-if="inv.paid_total > 0 && inv.retention.payable_now > 0" class="flex justify-between text-warning-600" data-test="public-retention-payable">
+                    <span>{{ t('invoice.retention.payable_now', {}, { locale: lang }) }}</span>
+                    <span class="font-mono">{{ fmtMoney(inv.retention.payable_now) }}</span>
+                  </div>
+                  <p v-if="inv.retention.note" class="text-xs text-neutral-500 pt-1">{{ inv.retention.note }}</p>
+                </template>
                 <div v-if="inv.czk_recap" class="flex justify-between text-xs text-neutral-500 pt-1">
                   <span>{{ tt('Přepočet', 'Converted') }} ({{ tt('kurz', 'rate') }} {{ inv.czk_recap.rate }} / {{ fmtDate(inv.czk_recap.rate_date) }})</span>
                   <span class="font-mono">{{ inv.czk_recap.total_with_vat_czk.toLocaleString(lang === 'en' ? 'en-US' : 'cs-CZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }} CZK</span>

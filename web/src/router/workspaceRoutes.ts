@@ -4,7 +4,10 @@ import { useAuthStore } from '@/stores/auth'
 export function createWorkspaceRoutes(): RouteRecordRaw[] {
   return [
       { path: '',                       name: 'home',           component: () => import('@/pages/Dashboard.vue') },
+      // Prázdná záložka pracovní plochy (+ v liště záložek); první stránka otevřená z ní v záložce zůstane.
+      { path: 'new-tab',                name: 'workspace-new-tab', component: () => import('@/pages/WorkspaceNewTab.vue') },
       // Klientský portál (Epic F6) — domov role client, náhled pro všechny role.
+      { path: 'portal/mcp', name: 'portal-mcp', component: () => import('@/pages/portal/ClientMcp.vue') },
       { path: 'portal',                 name: 'portal',         component: () => import('@/pages/portal/PortalDashboard.vue'), meta: {  } },
       // Vyžádání chybějících dokladů (Fáze F, audit 2026-07) — klientský portál.
       { path: 'portal/document-requests', name: 'portal-document-requests', component: () => import('@/pages/portal/DocumentRequests.vue'), meta: {  } },
@@ -19,6 +22,9 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'projects/:id(\\d+)',     name: 'project-detail', component: () => import('@/pages/projects/ProjectDetail.vue') },
       { path: 'projects/:id(\\d+)/edit', name: 'project-edit',  component: () => import('@/pages/projects/ProjectForm.vue'), meta: { requiresSupplier: true } },
       { path: 'invoices',               name: 'invoices',       component: () => import('@/pages/invoices/InvoiceList.vue'), meta: {  } },
+      { path: 'sales-quotes',            name: 'sales-quotes',    component: () => import('@/pages/sales-quotes/QuoteList.vue') },
+      { path: 'sales-quotes/new',        name: 'sales-quote-new', component: () => import('@/pages/sales-quotes/QuoteDetail.vue') },
+      { path: 'sales-quotes/:id(\\d+)', name: 'sales-quote-detail', component: () => import('@/pages/sales-quotes/QuoteDetail.vue') },
       // AI import vydané faktury — prodejní zrcadlo /purchase-invoices/ai-import.
       // Extrakce (ISDOC priorita, AI fallback) → draft vydané faktury k revizi v editoru.
       // Oprávnění invoices.create (write) zrcadlí BE check v AiExtractPdfIssuedAction.
@@ -42,7 +48,13 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       },
       // Přijaté faktury (fáze 1 integrace forku)
       { path: 'purchase-invoices',                 name: 'purchase-invoices',        component: () => import('@/pages/purchase-invoices/InvoiceList.vue'), meta: {  } },
-      { path: 'purchase-invoices/incoming',        name: 'purchase-invoice-submissions', component: () => import('@/pages/purchase-invoices/IncomingDocuments.vue'), meta: { requiresSupplier: true } },
+      { path: 'purchase-approvals',                 name: 'purchase-approvals',       component: () => import('@/pages/purchase-invoices/Approvals.vue'), meta: { requiresSupplier: true } },
+      { path: 'purchase-invoices/incoming',        name: 'purchase-invoice-submissions', component: () => import('@/pages/purchase-invoices/IncomingDocumentsPage.vue'), meta: { requiresSupplier: true } },
+      {
+        path: 'purchase-invoices/email',
+        name: 'purchase-invoices-email',
+        redirect: to => ({ name: 'purchase-invoice-submissions', query: { ...to.query, tab: 'email' }, hash: to.hash }),
+      },
       // Export/Import přijatých (reorg UX 2026-07) — nav pod Nákup; sdílená stránka
       // DataExchange.vue jen vybere ExportPurchase/ImportPurchase dle props.
       {
@@ -59,6 +71,33 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
             : { path: '/purchase-invoices/export' }
         },
       },
+      {
+        path: 'imports', name: 'imports-overview',
+        component: () => import('@/pages/imports/MigrationOverview.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      {
+        path: 'imports/myucto', name: 'imports-myucto',
+        component: () => import('@/pages/imports/MyuctoMigration.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      // Kontrola dat po převodu: kontroly chyb převzatých dat s náhledem a opravou. Poslední
+      // dlaždice přehledu převodů; čtení podle práva účetnictví (routePermissions), opravu
+      // hlídá server (RequestAuthorization::canFixMigrationData).
+      {
+        path: 'imports/checks', name: 'imports-checks',
+        component: () => import('@/pages/imports/MigrationDataChecks.vue'), meta: { requiresSupplier: true },
+      },
+      {
+        path: 'imports/checks/:key([a-z0-9_]+)', name: 'imports-check-detail',
+        component: () => import('@/pages/imports/MigrationDataCheckDetail.vue'), meta: { requiresSupplier: true },
+      },
       // Průvodce „Přechod z Money S3" — převod celé účetní agendy ze zálohy Money.
       // Bez requiresDoubleEntry: firmu v daňové evidenci převod sám přepne.
       {
@@ -69,27 +108,90 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
           return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
         },
       },
+      // Průvodce „Přechod z POHODA" — převod účetního roku z XML exportu POHODY.
+      {
+        path: 'imports/pohoda', name: 'imports-pohoda',
+        component: () => import('@/pages/imports/PohodaMigration.vue'), props: { system: 'pohoda' }, meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      // Průvodce „Přechod z PAMICA" — mzdový systém STORMWARE má vlastní datový soubor
+      // (Mzdy*.mdb) a převádí se z něj jen personalistika a mzdy, ne účetnictví.
+      {
+        path: 'imports/pamica', name: 'imports-pamica',
+        component: () => import('@/pages/imports/PohodaMigration.vue'), props: { system: 'pamica' }, meta: { requiresSupplier: true, requiresPayrollModule: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      // Průvodce „Přechod z PREMIER" — záloha dat (iZIP/iCAB) vytvořená přímo v programu,
+      // převádí se jen účetnictví (mzdy PREMIER v téže záloze nevede).
+      {
+        path: 'imports/premier', name: 'imports-premier',
+        component: () => import('@/pages/imports/PremierMigration.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      {
+        path: 'imports/stereo-nx', name: 'imports-stereo-nx',
+        component: () => import('@/pages/imports/StereoNxMigration.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
+      {
+        path: 'imports/abra-flexi', name: 'imports-abra-flexi',
+        component: () => import('@/pages/imports/AbraFlexiMigration.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('utilities.import') ? true : { path: '/' }
+        },
+      },
       { path: 'purchase-invoices/payment-orders',  name: 'purchase-invoices-payment-orders', component: () => import('@/pages/purchase-invoices/PaymentOrders.vue') },
+      // Přečíslování přijatých dokladů podle data — interní čísla spravuje účetní, ne klient.
+      {
+        path: 'purchase-invoices/renumber', name: 'purchase-invoices-renumber',
+        component: () => import('@/pages/purchase-invoices/Renumber.vue'), meta: { requiresSupplier: true },
+        beforeEnter: () => {
+          const auth = useAuthStore()
+          return !auth.isClientRole && auth.canWrite('purchase_invoices') ? true : { path: '/purchase-invoices' }
+        },
+      },
       // AI import přijaté faktury (§12b) — extrakční flow vytažený z admin Integrations
-      // (?tab=ai zůstává jen nastavení brány). Oprávnění purchase_invoices.scan zrcadlí
+      // (?tab=ai zůstává jen nastavení brány). Oprávnění purchase_invoices.extract zrcadlí
       // BE check v AiExtractPdfAction (účetní denní operativa, ne admin setup).
       { path: 'purchase-invoices/ai-import',       name: 'purchase-invoice-ai-import', component: () => import('@/pages/purchase-invoices/AiImport.vue'), meta: { requiresSupplier: true } },
-      { path: 'purchase-invoices/new',             name: 'purchase-invoice-new',     component: () => import('@/pages/purchase-invoices/InvoiceEditor.vue'), meta: { requiresSupplier: true } },
+      { path: 'purchase-invoices/new',             name: 'purchase-invoice-new',     component: () => import('@/pages/purchase-invoices/InvoiceEditorRoute.vue'), meta: { requiresSupplier: true } },
       { path: 'purchase-invoices/:id(\\d+)',       name: 'purchase-invoice-detail',  component: () => import('@/pages/purchase-invoices/InvoiceDetail.vue'), meta: {  } },
-      { path: 'purchase-invoices/:id(\\d+)/edit',  name: 'purchase-invoice-edit',    component: () => import('@/pages/purchase-invoices/InvoiceEditor.vue'), meta: { requiresSupplier: true } },
+      { path: 'purchase-invoices/:id(\\d+)/edit',  name: 'purchase-invoice-edit',    component: () => import('@/pages/purchase-invoices/InvoiceEditorRoute.vue'), meta: { requiresSupplier: true } },
       // Dokumenty (sekce Dokumenty — plán source/11)
       { path: 'documents',              name: 'documents',        component: () => import('@/pages/documents/DocumentsBrowser.vue') },
+      { path: 'documents/messages', name: 'documents-messages', component: () => import('@/pages/documents/CompanyMessages.vue') },
+      { path: 'documents/collection', name: 'documents-collection', component: () => import('@/pages/documents/ClientDocumentCollections.vue'), meta: { requiresSupplier: true } },
       // Připojení skenů k existujícím dokladům (dávky na pozadí).
       { path: 'documents/scan-attach',  name: 'scan-attach',      component: () => import('@/pages/documents/ScanAttach.vue'), meta: { requiresSupplier: true } },
       { path: 'documents/:id(\\d+)',    name: 'document-detail',  component: () => import('@/pages/documents/DocumentDetail.vue') },
+      { path: 'other-items', name: 'other-items', component: () => import('@/pages/other-items/OtherItems.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true } },
+      { path: 'other-items/new', name: 'other-item-new', component: () => import('@/pages/other-items/OtherItemEditor.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true } },
+      { path: 'other-items/:id(\\d+)', name: 'other-item-detail', component: () => import('@/pages/other-items/OtherItemDetail.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true } },
+      { path: 'other-items/:id(\\d+)/edit', name: 'other-item-edit', component: () => import('@/pages/other-items/OtherItemEditor.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true } },
       // Vyžádání chybějících dokladů (Fáze F, audit 2026-07) — účetní pohled.
       { path: 'document-requests',      name: 'document-requests', component: () => import('@/pages/documents/DocumentRequests.vue') },
       // Úplné mzdy — samostatný bounded context dostupný v obou účetních režimech.
       { path: 'payroll', name: 'payroll-dashboard', component: () => import('@/pages/payroll/PayrollDashboard.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      { path: 'payroll/month-guide', name: 'payroll-month-guide', component: () => import('@/pages/payroll/PayrollMonthGuide.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/runs', name: 'payroll-runs', component: () => import('@/pages/payroll/PayrollRuns.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/payments', name: 'payroll-payments', component: () => import('@/pages/payroll/PayrollPayments.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       // MZ-18-W07 — reconciliation účetního můstku mezd (mzda ↔ deník ↔ platby).
       { path: 'payroll/posting-reconciliation', name: 'payroll-posting-reconciliation', component: () => import('@/pages/payroll/PayrollPostingReconciliation.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      // Podrobné zaúčtování mezd po zaměstnancích a druzích mezd (sestava + export).
+      { path: 'payroll/posting-detail', name: 'payroll-posting-detail', component: () => import('@/pages/payroll/PayrollPostingDetail.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/people', name: 'payroll-people', component: () => import('@/pages/payroll/PeopleList.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       // Karta člověka má vlastní adresu, aby na ni šlo odkázat z termínů, e-mailu
       // i z jiné agendy. Zůstává to ale JEDNA komponenta (viz komentář v
@@ -99,7 +201,7 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       {
         path: 'payroll/people/:id(\\d+)',
         name: 'payroll-person',
-        redirect: to => ({ name: 'payroll-people', query: { person: String(to.params.id) } }),
+        redirect: to => ({ name: 'payroll-people', query: { ...to.query, person: String(to.params.id) } }),
       },
       { path: 'payroll/quick-inputs', name: 'payroll-quick-inputs', component: () => import('@/pages/payroll/PayrollQuickInputs.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/components', name: 'payroll-components', component: () => import('@/pages/payroll/PayrollComponents.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
@@ -113,6 +215,7 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'payroll/deduction-agreements', name: 'payroll-deduction-agreements', component: () => import('@/pages/payroll/DeductionAgreements.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/enforcement', name: 'payroll-enforcement', component: () => import('@/pages/payroll/EnforcementCases.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/enforcement/cooperation', name: 'payroll-enforcement-cooperation', component: () => import('@/pages/payroll/PayrollEnforcementCooperation.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      { path: 'payroll/personnel-file', name: 'payroll-personnel-file', component: () => import('@/pages/payroll/PersonnelFile.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       { path: 'payroll/insolvency', name: 'payroll-insolvency', component: () => import('@/pages/payroll/PayrollInsolvency.vue'), meta: { requiresSupplier: true, requiresPayroll: true, additionalPermissions: ['payroll.enforcement'] } },
       { path: 'payroll/documents', name: 'payroll-documents', component: () => import('@/pages/payroll/PayrollDocuments.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       // Roční zúčtování (§ 38ch ZDP) je vlastní agenda, ne záložka dokumentů:
@@ -124,8 +227,18 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       // nedalo odkázat ani je uložit do záložek a po refreshi spadl uživatel zpět
       // na Transport. Neznámý `:tab` stránka překlopí zpět na výchozí záložku,
       // takže zastaralý odkaz nekončí prázdnem.
-      { path: 'payroll/submissions/:tab([a-z_]+)', name: 'payroll-submissions-tab', component: () => import('@/pages/payroll/PayrollSubmissions.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      { path: 'payroll/submissions/:tab([a-z0-9_]+)', name: 'payroll-submissions-tab', component: () => import('@/pages/payroll/PayrollSubmissions.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      // Agenda přechodu z jiného mzdového programu se přestěhovala do Importů
+      // jako záložky: je jednorázová a tři samostatné položky menu svítily i
+      // firmě, která nikdy nic nepřevzala. Staré adresy vedou na svou záložku,
+      // ať fungují odkazy z manuálu i uložené záložky prohlížeče.
+      { path: 'payroll/migration-reconciliation', name: 'payroll-migration-reconciliation', redirect: { path: '/payroll/imports', query: { tab: 'reconciliation' } } },
+      { path: 'payroll/posting-map', name: 'payroll-posting-map', redirect: { path: '/payroll/imports', query: { tab: 'posting_map' } } },
       { path: 'payroll/settings', name: 'payroll-settings', component: () => import('@/pages/payroll/EmployerSettings.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
+      // Kromě měsíčních importů drží i agendu přechodu (převzaté mzdy, kontrola
+      // přepočtu, kontace). Právo je proto základní `payroll`: každá záložka si
+      // své právo hlídá sama a sestavu přechodu smí otevřít i ten, kdo nesmí
+      // nahrávat vstupy. Serverovou stranu drží RoutePermissionMap beze změny.
       { path: 'payroll/imports', name: 'payroll-imports', component: () => import('@/pages/payroll/PayrollImports.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       // Retenční lhůty ukazují katalog z kódu a pouštějí dvojí zápis — odchylku
       // firmy a zadržení výmazu. Jedou na `payroll.retention` — stejný klíč hlídá
@@ -137,7 +250,7 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'payroll/erasure', name: 'payroll-erasure', component: () => import('@/pages/payroll/PayrollErasure.vue'), meta: { requiresSupplier: true, requiresPayroll: true } },
       // Legislativní rulesety jsou GLOBÁLNÍ číselník (národní sazby a lhůty), ne
       // nastavení firmy — proto bez `requiresPayroll`, stejně jako daňové konstanty.
-      { path: 'payroll/rulesets', name: 'payroll-rulesets', component: () => import('@/pages/payroll/PayrollRulesets.vue'), meta: { requiresSupplier: true } },
+      { path: 'payroll/rulesets', name: 'payroll-rulesets', component: () => import('@/pages/payroll/PayrollRulesets.vue'), meta: { requiresSupplier: true, requiresPayrollModule: true } },
       // Účetnictví (Epic F1 — podvojné účetnictví; jen supplier.accounting_mode === 'double_entry')
       { path: 'accounting/accounts',      name: 'accounting-accounts',      component: () => import('@/pages/accounting/ChartOfAccounts.vue'), meta: { requiresDoubleEntry: true } },
       // Karta účtu — rozcestník drill-through (osnova → účet → analytiky → opis/kniha/deník).
@@ -150,11 +263,24 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'accounting/periods',       name: 'accounting-periods',       component: () => import('@/pages/accounting/Periods.vue'), meta: { requiresDoubleEntry: true } },
       { path: 'accounting/journal',       name: 'accounting-journal',       component: () => import('@/pages/accounting/Journal.vue'),         meta: { requiresDoubleEntry: true } },
       { path: 'accounting/journal/new',   name: 'accounting-journal-new',   component: () => import('@/pages/accounting/ManualEntry.vue'),     meta: { requiresDoubleEntry: true, requiresSupplier: true } },
-      { path: 'accounting/payroll',       name: 'accounting-payroll',       component: () => import('@/pages/accounting/PayrollRecap.vue'),    meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      // Interní doklady (ID): hlavička nad ručním zápisem deníku s číselnou řadou a rychlým zadáním.
+      { path: 'accounting/internal-documents', name: 'accounting-internal-documents', component: () => import('@/pages/internal-documents/InternalDocuments.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/internal-documents/new', name: 'accounting-internal-document-new', component: () => import('@/pages/internal-documents/InternalDocumentEditor.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/internal-documents/:id(\\d+)', name: 'accounting-internal-document-detail', component: () => import('@/pages/internal-documents/InternalDocumentDetail.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/internal-documents/:id(\\d+)/edit', name: 'accounting-internal-document-edit', component: () => import('@/pages/internal-documents/InternalDocumentEditor.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/accruals', name: 'accounting-accruals', component: () => import('@/pages/accounting/Accruals.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/accruals/new', name: 'accounting-accrual-new', component: () => import('@/pages/accounting/AccrualEditor.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/accruals/takeover', name: 'accounting-accruals-takeover', component: () => import('@/pages/accounting/AccrualTakeover.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/accruals/:id(\\d+)', name: 'accounting-accrual-detail', component: () => import('@/pages/accounting/AccrualDetail.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/accruals/:id(\\d+)/edit', name: 'accounting-accrual-edit', component: () => import('@/pages/accounting/AccrualEditor.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      // AI asistent k účtování — chat s přílohami, návrhy zápisů a zařazení do Dokumentů.
+      { path: 'accounting/ai-assistant', name: 'accounting-ai-assistant', component: () => import('@/pages/accounting/AiAssistant.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/payroll',       name: 'accounting-payroll',       component: () => import('@/pages/accounting/PayrollRecap.vue'),    meta: { requiresDoubleEntry: true, requiresSupplier: true, requiresPayrollModule: true } },
       // Doúčtování nezaúčtovaných dokladů. Automatika účtování je háček na VZNIK dokladu,
       // takže doklady, které v systému už leží (typicky naimportované), jí neprojdou —
       // a schopnost je projít žila do teď jen uvnitř průvodce aktivací.
       { path: 'accounting/posting-backfill', name: 'accounting-posting-backfill', component: () => import('@/pages/accounting/PostingBackfill.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
+      { path: 'accounting/journal-rebook', name: 'accounting-journal-rebook', component: () => import('@/pages/accounting/JournalRebook.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
       { path: 'accounting/setup-assistant', name: 'accounting-setup-assistant', component: () => import('@/pages/accounting/AccountingSetupAssistant.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
       { path: 'accounting/posting-rules', name: 'accounting-posting-rules', redirect: '/utilities?section=posting-rules' },
       // Účetní sestavy (Epic F2) — read-only, bez requiresWrite
@@ -164,15 +290,25 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'accounting/balance-sheet',    name: 'accounting-balance-sheet',    component: () => import('@/pages/accounting/BalanceSheet.vue'),    meta: { requiresDoubleEntry: true } },
       { path: 'accounting/income-statement', name: 'accounting-income-statement', component: () => import('@/pages/accounting/IncomeStatement.vue'), meta: { requiresDoubleEntry: true } },
       { path: 'accounting/income-statement-by-function', name: 'accounting-income-statement-by-function', component: () => import('@/pages/accounting/IncomeStatementByFunction.vue'), meta: { requiresDoubleEntry: true } },
+      { path: 'accounting/dimension-profit', name: 'accounting-dimension-profit', component: () => import('@/pages/accounting/DimensionProfit.vue'), meta: { requiresAccountingMode: true } },
+      { path: 'accounting/joint-allocations', name: 'accounting-joint-allocations', component: () => import('@/pages/accounting/JointAllocations.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/nonprofit-capital', name: 'accounting-nonprofit-capital', component: () => import('@/views/NonprofitCapitalView.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/nonprofit-funding', name: 'accounting-nonprofit-funding', component: () => import('@/views/NonprofitFundingView.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/nonprofit-membership', name: 'accounting-nonprofit-membership', component: () => import('@/views/NonprofitMembershipView.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/nonprofit-membership/members/:id(\\d+)', name: 'accounting-nonprofit-member-detail', component: () => import('@/views/NonprofitMemberDetailView.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/periods/:id(\\d+)/nonprofit-tax', name: 'accounting-nonprofit-tax', component: () => import('@/pages/accounting/NonprofitTaxAssessment.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
       // Výjimky mapování účtů do výkazů pro konkrétní firmu (splatnost, spřízněné osoby, analytiky).
       { path: 'accounting/statement-mapping', name: 'accounting-statement-mapping', component: () => import('@/pages/accounting/StatementMapping.vue'), meta: { requiresDoubleEntry: true, requiresSupplier: true } },
       { path: 'accounting/saldo',            name: 'accounting-saldo',            component: () => import('@/pages/accounting/Saldokonto.vue'),      meta: { requiresDoubleEntry: true } },
       // Featura E (REAL_data_followup_UX.md) — kontrola úplnosti dokladů proti bance (§24/1) + doklady po splatnosti.
-      { path: 'accounting/document-completeness', name: 'accounting-document-completeness', component: () => import('@/pages/accounting/DocumentCompleteness.vue'), meta: { requiresDoubleEntry: true } },
+      { path: 'accounting/document-completeness', name: 'accounting-document-completeness', component: () => import('@/pages/accounting/DocumentCompleteness.vue'), meta: { requiresAccountingMode: true } },
+      { path: 'accounting/unsettled-advances', name: 'accounting-unsettled-advances', component: () => import('@/pages/accounting/UnsettledAdvances.vue'), meta: { requiresAccountingMode: true } },
       // Inventarizace rozvahových účtů (§29–30 ZoÚ, T2) — soupis KZ účtů tříd 0–4 k rozvahovému dni.
       { path: 'accounting/balance-inventory', name: 'accounting-balance-inventory', component: () => import('@/pages/accounting/BalanceInventory.vue'), meta: { requiresDoubleEntry: true } },
       // § 18 odst. 2 ZoÚ — přehled o peněžních tocích a o změnách vlastního kapitálu.
       { path: 'accounting/section18-statements', name: 'accounting-section18-statements', component: () => import('@/pages/accounting/Section18Statements.vue'), meta: { requiresDoubleEntry: true } },
+      // Kontrola souběhu se starým účetním programem (měsíční rekonciliace K1, K5–K13).
+      { path: 'accounting/parallel-run', name: 'accounting-parallel-run', component: () => import('@/pages/accounting/ParallelRun.vue'), meta: { requiresDoubleEntry: true } },
       { path: 'accounting/monthly-check',    name: 'accounting-monthly-check',    component: () => import('@/pages/accounting/MonthlyCheck.vue'),    meta: { requiresDoubleEntry: true } },
       // Evidenční podklad DPPO (Epic F4, R19) — odkaz z kroku uzávěrky „Daň z příjmů".
       { path: 'accounting/reports/tax-base-adjustments', name: 'accounting-tax-base-adjustments', component: () => import('@/pages/accounting/TaxBaseAdjustments.vue'), meta: { requiresDoubleEntry: true } },
@@ -185,14 +321,14 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'accounting/fx-rate-settings', name: 'accounting-fx-rate-settings', redirect: '/utilities?section=fx-rates' },
       { path: 'accounting/repo-rates',       name: 'accounting-repo-rates',       redirect: '/utilities?section=repo-rates' },
       // Majetek a odpisy (Epic F3)
-      { path: 'accounting/assets',                name: 'accounting-assets',       component: () => import('@/pages/accounting/Assets.vue'),      meta: { requiresDoubleEntry: true } },
-      { path: 'accounting/assets/new',            name: 'accounting-asset-new',    component: () => import('@/pages/accounting/AssetEditor.vue'), meta: { requiresDoubleEntry: true } },
-      { path: 'accounting/assets/:id(\\d+)',      name: 'accounting-asset-detail', component: () => import('@/pages/accounting/AssetDetail.vue'), meta: { requiresDoubleEntry: true } },
-      { path: 'accounting/assets/:id(\\d+)/edit', name: 'accounting-asset-edit',   component: () => import('@/pages/accounting/AssetEditor.vue'), meta: { requiresDoubleEntry: true } },
+      { path: 'accounting/assets',                name: 'accounting-assets',       component: () => import('@/pages/accounting/Assets.vue'),      meta: { requiresAccountingMode: true } },
+      { path: 'accounting/assets/new',            name: 'accounting-asset-new',    component: () => import('@/pages/accounting/AssetEditor.vue'), meta: { requiresAccountingMode: true } },
+      { path: 'accounting/assets/:id(\\d+)',      name: 'accounting-asset-detail', component: () => import('@/pages/accounting/AssetDetail.vue'), meta: { requiresAccountingMode: true } },
+      { path: 'accounting/assets/:id(\\d+)/edit', name: 'accounting-asset-edit',   component: () => import('@/pages/accounting/AssetEditor.vue'), meta: { requiresAccountingMode: true } },
       // Drobný majetek (§DM) — evidence dle §28/5 ZoÚ. Vlastní stránka vedle DHM: jiný
       // režim (jednorázový náklad na 501 bez odpisů) i jiné oprávnění (`accounting`,
       // protože API /api/accounting/small-assets spadá pod fallback, ne pod `assets`).
-      { path: 'accounting/small-assets',          name: 'accounting-small-assets', component: () => import('@/pages/accounting/SmallAssets.vue'), meta: { requiresDoubleEntry: true } },
+      { path: 'accounting/small-assets',          name: 'accounting-small-assets', component: () => import('@/pages/accounting/SmallAssets.vue'), meta: { requiresAccountingMode: true } },
       // Pravidla zaúčtování nákladů se přesunula pod Šablony (záložka „Pravidla nákladů").
       // Původní cesta se zachovává jako redirect kvůli starým odkazům/záložkám.
       { path: 'accounting/expense-rules', redirect: { path: '/templates', query: { section: 'expense' } } },
@@ -222,6 +358,11 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       // Daňová evidence (Epic DE) — jen supplier.accounting_mode === 'tax_evidence' (zrcadlo requiresDoubleEntry)
       { path: 'tax-evidence/cash-journal',         name: 'tax-evidence-cash-journal',         component: () => import('@/pages/tax-evidence/CashJournal.vue'),         meta: { requiresTaxEvidence: true } },
       { path: 'tax-evidence/receivables-payables', name: 'tax-evidence-receivables-payables', component: () => import('@/pages/tax-evidence/ReceivablesPayables.vue'), meta: { requiresTaxEvidence: true } },
+      { path: 'tax-evidence/tax-estimate',         name: 'tax-evidence-tax-estimate',         component: () => import('@/pages/tax-evidence/TaxEstimate.vue'),         meta: { requiresTaxEvidence: true } },
+      // Pravidla výdajů v daňové evidenci: druh a daňová uznatelnost (bez účtů); v podvojném jsou pod Šablonami.
+      { path: 'tax-evidence/expense-rules',        name: 'tax-evidence-expense-rules',        component: () => import('@/pages/accounting/ExpenseRules.vue'),          meta: { requiresTaxEvidence: true } },
+      // Pravidla bankovních pohybů v daňové evidenci: ignorovat a zařadit v peněžním deníku (issue #140).
+      { path: 'tax-evidence/bank-rules',           name: 'tax-evidence-bank-rules',           component: () => import('@/pages/tax-evidence/BankRules.vue'),           meta: { requiresTaxEvidence: true } },
       // Sklad (Epic SKLAD) — gate requiresStock (supplier.stock_enabled); role client nemá
       // clientAllowed → guard ho pošle na /portal (deny-by-default, žádný deniedRoles).
       { path: 'stock/items',            name: 'stock-items',           component: () => import('@/pages/stock/ItemList.vue'),     meta: { requiresStock: true } },
@@ -230,6 +371,7 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'stock/items/:id(\\d+)/edit', name: 'stock-item-edit',   component: () => import('@/pages/stock/ItemEditor.vue'),   meta: { requiresStock: true, requiresSupplier: true } },
       { path: 'stock/documents',            name: 'stock-documents',        component: () => import('@/pages/stock/DocumentList.vue'),   meta: { requiresStock: true } },
       { path: 'stock/opening-import',        name: 'stock-opening-import',   component: () => import('@/pages/stock/OpeningStockImport.vue'), meta: { requiresStock: true, requiresSupplier: true, additionalPermissions: ['stock.documents.write'] } },
+      { path: 'stock/history-import',        name: 'stock-history-import',   component: () => import('@/pages/stock/StockHistoryImport.vue'), meta: { requiresStock: true, requiresSupplier: true, additionalPermissions: ['stock.documents.write'] } },
       { path: 'stock/documents/new',        name: 'stock-document-new',     component: () => import('@/pages/stock/DocumentEditor.vue'), meta: { requiresStock: true, requiresSupplier: true } },
       { path: 'stock/documents/:id(\\d+)',  name: 'stock-document-detail',  component: () => import('@/pages/stock/DocumentEditor.vue'), meta: { requiresStock: true } },
       { path: 'stock/sales-orders',            name: 'stock-sales-orders',        component: () => import('@/pages/stock/SalesOrderList.vue'),   meta: { requiresStock: true } },
@@ -262,8 +404,20 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'eshop',               name: 'eshop',               component: () => import('@/pages/eshop/EshopPage.vue'),     meta: { requiresStock: true, requiresSupplier: true } },
       // Kniha jízd (logbook) — auta, jízdy, tankování
       { path: 'logbook',                name: 'logbook',          component: () => import('@/pages/logbook/LogbookPage.vue') },
+      { path: 'property/registry',      name: 'property-registry', component: () => import('@/views/PropertyRegistryView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/charges', name: 'property-charges', component: () => import('@/views/PropertyChargesView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/service-settlements/:id(\\d+)?', name: 'property-service-settlements', component: () => import('@/views/PropertySettlementsView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'accounting/securities/debt', name: 'accounting-securities-debt', component: () => import('@/views/SecuritiesDebt504View.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true, frameworkScope: 'nonprofit504' } },
+      { path: 'accounting/framework-conversion', name: 'accounting-framework-conversion', component: () => import('@/views/FrameworkConversionView.vue'), meta: { requiresSupplier: true, requiresAccountingMode: true, frameworkScope: 'conversion504' } },
+      { path: 'property/service-lifecycles', name: 'property-service-lifecycles', component: () => import('@/views/PropertyServiceLifecycleView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/funds', name: 'property-funds', component: () => import('@/views/PropertyFundsView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/openings', name: 'property-openings', component: () => import('@/views/PropertyOpeningView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/payments', name: 'property-payments', component: () => import('@/views/PropertyPaymentsView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'property/charges/issues', name: 'property-charge-issues', component: () => import('@/views/PropertyChargeIssuanceView.vue'), meta: { requiresSupplier: true, frameworkScope: 'svj' } },
+      { path: 'group-stats', name: 'group-stats', component: () => import('@/pages/GroupStats.vue'), meta: { permission: 'dashboard.portfolio' } },
       { path: 'stats',                  name: 'stats',           component: () => import('@/pages/Stats.vue') },
       { path: 'purchase-stats',         name: 'purchase-stats',  component: () => import('@/pages/PurchaseStats.vue') },
+      { path: 'dimension-stats',         name: 'dimension-stats', component: () => import('@/pages/DimensionStats.vue'), meta: { requiresAccountingMode: true } },
       // Sjednocená stránka „Bankovní účty" (Finance): výpisy + měny/účty + stavy + avíza.
       // Pravidla účtování (bank posting rules) se přesunula pod Šablony (záložka „Pravidla
       // účtování"), vedle Pravidel nákladů — jednotné místo pro všechna pravidla/šablony.
@@ -272,17 +426,18 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
         path: 'bank',
         name: 'bank-statements',
         component: () => import('@/pages/bank/BankPage.vue'),
-        beforeEnter: to => to.query.tab === 'rules'
+        beforeEnter: to => !useAuthStore().isClientRole && to.query.tab === 'rules'
           ? { path: '/templates', query: { section: 'posting' } }
           : true,
       },
-      { path: 'gopay', name: 'gopay', component: () => import('@/pages/accounting/GoPay.vue'), meta: { requiresDoubleEntry: true } },
+      { path: 'gopay', name: 'gopay', component: () => import('@/pages/accounting/GoPay.vue'), meta: { staffOnly: true, requiresAccountingMode: true } },
       { path: 'bank/:id(\\d+)',         name: 'bank-detail',     component: () => import('@/pages/bank/StatementDetail.vue') },
       // Admin (M6)
       { path: 'admin/activity-log',     name: 'activity-log',   component: () => import('@/pages/admin/ActivityLog.vue'), meta: {  } },
       { path: 'admin/sent-emails',      name: 'sent-emails',    component: () => import('@/pages/admin/SentEmails.vue'), meta: {  } },
       { path: 'admin/cron-jobs',        name: 'cron-jobs',      component: () => import('@/pages/admin/CronJobs.vue'),    meta: {  } },
-      { path: 'admin/users',            name: 'admin-users',    component: () => import('@/pages/admin/Users.vue'),       meta: {  } },
+      { path: 'admin/instance', name: 'admin-instance', component: () => import('@/pages/admin/InstanceAdmin.vue') },
+      { path: 'admin/users',            name: 'admin-users',    component: () => import('@/pages/admin/Users.vue'),       meta: { demoHidden: true } },
       { path: 'admin/roles',            name: 'admin-roles',    component: () => import('@/pages/admin/Roles.vue'),       meta: { superadminOnly: true } },
       { path: 'admin/settings',         name: 'admin-settings', component: () => import('@/pages/admin/Settings.vue'),    meta: {  } },
       { path: 'admin/accounting-activation', name: 'accounting-activation', component: () => import('@/pages/admin/AccountingActivation.vue'), meta: {  } },
@@ -292,12 +447,13 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       {
         path: 'admin/bank-accounts',
         name: 'admin-bank-accounts',
+        meta: { staffOnly: true },
         redirect: to => ({
           path: '/bank',
           query: { tab: ['accounts', 'balances', 'email'].includes(String(to.query.tab)) ? String(to.query.tab) : 'accounts' },
         }),
       },
-      { path: 'admin/bank-email-notices', name: 'admin-bank-email-notices', redirect: '/bank?tab=email' },
+      { path: 'admin/bank-email-notices', name: 'admin-bank-email-notices', meta: { staffOnly: true }, redirect: '/bank?tab=email' },
       // Dodavatelé (multi-tenant firmy) — vlastní stránka, vytažená ze záložky v Codebooks
       // (reorg menu, audit 2026-07): Firma/Globální nastavení jsou rozdělené a Dodavatelé
       // patří jako samostatný bod pod Globální nastavení.
@@ -306,6 +462,13 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'payment-cards',           name: 'payment-cards',       component: () => import('@/pages/company/PaymentCardsPage.vue'),  meta: { requiresSupplier: true } },
       { path: 'payment-cards/new',       name: 'payment-card-new',    component: () => import('@/pages/company/PaymentCardDetail.vue'), meta: { requiresSupplier: true } },
       { path: 'payment-cards/:id(\\d+)', name: 'payment-card-detail', component: () => import('@/pages/company/PaymentCardDetail.vue'), meta: { requiresSupplier: true } },
+      // Firma → EET: nastavení evidence tržeb (profil, jednotky, zařízení, certifikáty, diagnostika, aktivace).
+      { path: 'eet/settings',           name: 'eet-settings',        component: () => import('@/pages/company/EetSettingsPage.vue'),   meta: { requiresSupplier: true, staffOnly: true } },
+      { path: 'eet/records',            name: 'eet-records',         component: () => import('@/pages/eet/EetRecordsPage.vue'),        meta: { requiresSupplier: true, staffOnly: true } },
+      { path: 'eet/records/:id',        name: 'eet-record-detail',   component: () => import('@/pages/eet/EetRecordDetail.vue'),       meta: { requiresSupplier: true, staffOnly: true } },
+      // Peníze → Kreditní karty: úvěrové účty ke kartě (231.x), import PDF výpisů, nastavení účtování.
+      { path: 'credit-cards',            name: 'credit-cards',        component: () => import('@/pages/company/CreditCardsPage.vue'),   meta: { staffOnly: true, requiresSupplier: true } },
+      { path: 'credit-cards/:id(\\d+)',  name: 'credit-card-detail',  component: () => import('@/pages/company/CreditCardDetail.vue'),  meta: { staffOnly: true, requiresSupplier: true } },
       {
         path: 'admin/codebooks',
         name: 'admin-codebooks',
@@ -318,16 +481,20 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
         },
       },
       { path: 'admin/tax-constants',    name: 'admin-tax-constants', component: () => import('@/pages/admin/TaxConstants.vue'), meta: {  } },
+      // Firma → Dimenze (migrace 1860) — typy a stromy hodnot analytického členění.
+      { path: 'company/dimensions',     name: 'company-dimensions', component: () => import('@/pages/company/Dimensions.vue'), meta: { requiresSupplier: true } },
       { path: 'admin/electronic-signatures', name: 'admin-electronic-signatures', component: () => import('@/pages/admin/ElectronicSignatures.vue'), meta: {  } },
-      { path: 'admin/databox', name: 'admin-databox', component: () => import('@/pages/admin/DataBox.vue'), meta: { requiresPayroll: true } },
+      // Bez requiresPayroll: datovkou odchází i daňová podání, takže ji potřebuje i firma bez mezd.
+      { path: 'admin/databox', name: 'admin-databox', component: () => import('@/pages/admin/DataBox.vue'), meta: {  } },
       { path: 'admin/isds-gateway', name: 'admin-isds-gateway', component: () => import('@/pages/admin/IsdsGatewaySettings.vue'), meta: {  } },
+      { path: 'admin/access-credentials', name: 'admin-access-credentials', component: () => import('@/pages/admin/IsdsAccessCredentials.vue'), meta: { demoHidden: true } },
       { path: 'isds-gateway/callback', name: 'isds-gateway-callback', component: () => import('@/pages/IsdsGatewayCallback.vue'), meta: { requiresSupplier: true } },
       // Firemní katalog šablon bankovních pravidel má samostatnou stránku v Nástrojích.
       { path: 'admin/bank-rule-templates', name: 'admin-bank-rule-templates', component: () => import('@/pages/admin/BankRuleTemplates.vue'), meta: { requiresDoubleEntry: true } },
       {
         path: 'templates', name: 'templates', component: () => import('@/pages/TemplatesPage.vue'),
-        // Bookmark na bývalou záložku katalogu šablon vede na jeho samostatnou stránku.
-        beforeEnter: to => (to.query.section === 'bank' ? { path: '/admin/bank-rule-templates' } : true),
+        // Bookmark na bývalou záložku katalogu šablon (`section=bank`) vede na jeho záložku.
+        beforeEnter: to => (to.query.section === 'bank' ? { path: '/templates', query: { section: 'rule-templates' } } : true),
       },
       // Nástroje (reorg menu, audit 2026-07) — archivy, kurzový režim, repo sazba,
       // předkontace a účetní období jako záložky jedné stránky (?section=…). Export/Import
@@ -387,6 +554,8 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'reports/dph',            name: 'reports-dph',        component: () => import('@/pages/reports/DphPriznaniReport.vue') },
       { path: 'reports/kh',             name: 'reports-kh',         component: () => import('@/pages/reports/KontrolniHlaseniReport.vue') },
       { path: 'reports/dph-book',       name: 'reports-dph-book',   component: () => import('@/pages/reports/DphBookReport.vue') },
+      // DPH podle dimenze — rozpad evidence DPH období po hodnotách jednoho typu dimenze.
+      { path: 'reports/vat-by-dimension', name: 'reports-vat-by-dimension', component: () => import('@/pages/reports/VatByDimensionReport.vue') },
       { path: 'reports/s74b',           name: 'reports-s74b',       component: () => import('@/pages/reports/Section74b.vue') },
       { path: 'reports/related-parties', name: 'reports-related-parties', component: () => import('@/pages/reports/RelatedParties.vue') },
       // § 76 ZDPH — koeficient krácení nároku na odpočet (zálohový + roční vypořádání).
@@ -396,6 +565,7 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       { path: 'reports/vat-corrections', name: 'reports-vat-corrections', component: () => import('@/pages/reports/VatCorrections.vue') },
       { path: 'reports/shv',            name: 'reports-shv',        component: () => import('@/pages/reports/SouhrnneHlaseniReport.vue') },
       { path: 'reports/income-tax',     name: 'reports-income-tax', component: () => import('@/pages/reports/IncomeTaxReport.vue') },
+      { path: 'accounting/nonprofit-dppo', name: 'accounting-nonprofit-dppo', component: () => import('@/views/NonprofitDppoView.vue'), meta: { requiresDoubleEntry: true, frameworkScope: 'nonprofit504' } },
       { path: 'reports/cnb-rate-audit', name: 'reports-cnb-rate-audit', component: () => import('@/pages/reports/CnbRateAudit.vue') },
       // FR3 (vendor audit 2026-08) — úplnost číselné řady vydaných dokladů (mezera = auditní signál pro FÚ).
       { path: 'reports/invoice-series-completeness', name: 'reports-invoice-series-completeness', component: () => import('@/pages/reports/InvoiceSeriesCompleteness.vue') },
@@ -403,16 +573,20 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       // pod mzdami: ze mzdy ani jedna povinnost nevzniká (viz komponenta).
       { path: 'reports/foreign-income', name: 'reports-foreign-income', component: () => import('@/pages/reports/ForeignIncomeNotices.vue') },
       { path: 'reports/submissions',    name: 'reports-submissions', component: () => import('@/pages/reports/TaxSubmissions.vue') },
+      { path: 'reports/submissions/:id(\\d+)/kh-evidence', name: 'reports-submissions-kh-evidence', component: () => import('@/pages/reports/KhSubmissionEvidence.vue') },
       { path: 'reports/monthly-export', name: 'reports-monthly-export', component: () => import('@/pages/reports/MonthlyExportReport.vue') },
       { path: 'reports/oss',            name: 'reports-oss', component: () => import('@/pages/reports/OssReport.vue'), meta: { requiresOss: true } },
+      { path: 'reports/oss-threshold',  name: 'reports-oss-threshold', component: () => import('@/pages/reports/OssThresholdReport.vue'), meta: { commercialOnly: true } },
       { path: 'tax',                    name: 'tax-optimizer',      component: () => import('@/pages/tax/TaxOptimizer.vue') },
       { path: 'admin/email-templates',  name: 'admin-email-templates', component: () => import('@/pages/admin/EmailTemplates.vue'), meta: {  } },
       // Sekce E-maily — záložky: Odeslané / Šablony / Elektronické podpisy (vzor Codebooks)
       { path: 'admin/emails',           name: 'admin-emails',    component: () => import('@/pages/admin/Emails.vue'), meta: {  } },
       { path: 'admin/approvals',        name: 'admin-approvals', component: () => import('@/pages/admin/Approvals.vue'), meta: {  } },
       { path: 'admin/price-list',       name: 'admin-price-list', component: () => import('@/pages/admin/PriceList.vue'), meta: { requiresSupplier: true, requiresNoStock: true } },
+      { path: 'admin/work-report-billing-templates', name: 'admin-work-report-billing-templates', component: () => import('@/pages/admin/WorkReportBillingTemplates.vue'), meta: { requiresSupplier: true } },
       { path: 'admin/price-list/new',   name: 'admin-price-list-new', component: () => import('@/pages/admin/PriceListForm.vue'), meta: { requiresSupplier: true, requiresNoStock: true } },
       { path: 'admin/price-list/:id(\\d+)/edit', name: 'admin-price-list-edit', component: () => import('@/pages/admin/PriceListForm.vue'), meta: { requiresSupplier: true, requiresNoStock: true } },
+      { path: 'admin/price-list/:id(\\d+)', name: 'admin-price-list-view', component: () => import('@/pages/admin/PriceListForm.vue'), meta: { requiresSupplier: true, requiresNoStock: true } },
       { path: 'recurring',              name: 'recurring',        component: () => import('@/pages/recurring/RecurringList.vue'), meta: {  } },
       { path: 'recurring/new',          name: 'recurring-new',    component: () => import('@/pages/recurring/RecurringForm.vue'), meta: { requiresSupplier: true } },
       { path: 'recurring/:id(\\d+)',    name: 'recurring-detail', component: () => import('@/pages/recurring/RecurringDetail.vue'), meta: {  } },
@@ -440,7 +614,9 @@ export function createWorkspaceRoutes(): RouteRecordRaw[] {
       // ale UI ho merge-uje do /profile/password (tabs). Redirect zachovává query stringy.
       { path: 'profile/totp',           name: 'profile-totp',          redirect: (to) => ({ path: '/profile/password', query: { ...to.query, tab: 'totp' } }) },
       { path: 'profile/password',       name: 'profile-password',      component: () => import('@/pages/PasswordChange.vue'), meta: {  } },
+      { path: 'profile/subscription',   name: 'profile-subscription',  component: () => import('@/components/layout/MyeetSubscriptionNotice.vue'), meta: { canonicalOnly: true } },
       { path: 'profile/shortcuts',      name: 'profile-shortcuts',     redirect: (to) => ({ path: '/profile/password', query: { ...to.query, tab: 'shortcuts' } }) },
+      { path: 'profile/display',        name: 'profile-display',       component: () => import('@/pages/DisplayPreferences.vue') },
       { path: 'profile/api-tokens',     name: 'profile-api-tokens',    component: () => import('@/pages/ApiTokens.vue') },
       { path: 'profile/mcp-server',     name: 'profile-mcp-server',    component: () => import('@/pages/McpServer.vue') },
       { path: 'profile/passkeys',       name: 'profile-passkeys',      redirect: (to) => ({ path: '/profile/password', query: { ...to.query, tab: 'passkeys' } }) },

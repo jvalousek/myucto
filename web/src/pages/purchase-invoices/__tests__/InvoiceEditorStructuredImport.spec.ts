@@ -1,4 +1,4 @@
-import { flushPromises, shallowMount } from '@vue/test-utils'
+import { config, flushPromises, shallowMount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
@@ -16,6 +16,12 @@ const m = vi.hoisted(() => ({
 
 // `locale` musí být v mocku taky: editor ho čte v computed formátování data,
 // takže bez něj render spadne na `locale.value` a wrapper zůstane prázdný.
+vi.mock('@/composables/useUserPrefs', () => ({
+  ensurePrefsLoaded: () => Promise.resolve(),
+  getPagePrefs: () => ({ value: {} }),
+  patchPagePrefs: vi.fn(),
+}))
+
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key, locale: ref('cs-CZ') }),
 }))
@@ -82,6 +88,9 @@ vi.mock('@/stores/supplier', () => ({
 
 import InvoiceEditor from '@/pages/purchase-invoices/InvoiceEditor.vue'
 
+// Stub bez slotu by schoval celý formulář; tady jde o něj, ne o rozložení s náhledem.
+config.global.stubs = { ...config.global.stubs, DocumentPreviewSplit: { template: '<div><slot /></div>' } }
+
 function importedInvoice() {
   return {
     id: 42,
@@ -89,6 +98,7 @@ function importedInvoice() {
     vendor_invoice_number: 'SYNTHETIC-42',
     varsymbol: '42',
     document_kind: 'invoice',
+    status: 'draft',
     issue_date: '2026-08-01',
     tax_date: '2026-08-01',
     due_date: '2026-08-15',
@@ -150,6 +160,7 @@ async function createEditorRouter(path = '/purchase-invoices/new') {
     routes: [
       { path: '/purchase-invoices/new', component: InvoiceEditor },
       { path: '/purchase-invoices/:id/edit', component: InvoiceEditor },
+      { path: '/purchase-invoices/:id', component: { render: () => null } },
       { path: '/portal/purchase-invoice-submissions', component: { render: () => null } },
     ],
   })
@@ -159,7 +170,14 @@ async function createEditorRouter(path = '/purchase-invoices/new') {
 }
 
 describe('InvoiceEditor — strukturovaný import', () => {
+  // Náhled odloženého PDF si na soubor říká o object URL. Shim, kterým ho
+  // vitest v jsdom nahrazuje, si sahá do vnitřku jsdom Blobu — a `File` je
+  // v Node globál, takže tam ten vnitřek není a shim spadne na `_buffer`
+  // mimo test (neodchycené odmítnutí = pád celé sady, i když testy projdou).
+  // V prohlížeči je to korektní volání, proto se stubuje test, ne komponenta.
   beforeEach(() => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:synthetic-pending-pdf')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
     m.importStructured.mockReset().mockResolvedValue({
       purchase_invoice_id: 42,
       purchase_invoice_ids: [42],
@@ -198,6 +216,24 @@ describe('InvoiceEditor — strukturovaný import', () => {
     expect(router.currentRoute.value.path).toBe('/purchase-invoices/42/edit')
     expect(m.get).toHaveBeenCalledWith(42)
     expect(wrapper.find('input[maxlength="50"]').element).toHaveProperty('value', 'SYNTHETIC-42')
+  })
+
+  it('doklad mimo koncept otevře na detailu, protože by ho editor neuložil', async () => {
+    m.get.mockResolvedValueOnce({ ...importedInvoice(), status: 'paid' })
+    const router = await createEditorRouter('/purchase-invoices/42/edit')
+    shallowMount(InvoiceEditor, { global: { plugins: [router], directives: { math: {} } } })
+    await flushPromises()
+
+    expect(router.currentRoute.value.path).toBe('/purchase-invoices/42')
+  })
+
+  it('doklad mimo koncept s ?force=1 nechá v editoru', async () => {
+    m.get.mockResolvedValueOnce({ ...importedInvoice(), status: 'paid' })
+    const router = await createEditorRouter('/purchase-invoices/42/edit?force=1')
+    shallowMount(InvoiceEditor, { global: { plugins: [router], directives: { math: {} } } })
+    await flushPromises()
+
+    expect(router.currentRoute.value.path).toBe('/purchase-invoices/42/edit')
   })
 
   it('předá běžné PDF účetní jedním klikem bez založení neúplné faktury', async () => {
@@ -293,6 +329,7 @@ describe('InvoiceEditor — strukturovaný import', () => {
     await flushPromises()
     const payload = m.updateInvoice.mock.calls[0][1]
     expect(payload.items[0]).toMatchObject({
+      id: 5,
       quantity: 1 / 3,
       duration_minutes: 20,
       unit_price_without_vat: 333.333333,

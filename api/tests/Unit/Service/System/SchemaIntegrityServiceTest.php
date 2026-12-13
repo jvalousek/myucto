@@ -106,6 +106,28 @@ final class SchemaIntegrityServiceTest extends TestCase
         );
     }
 
+    public function testImplicitCompressedJsonDefaultMatchesOnlyWhenBothChecksRejectIt(): void
+    {
+        $expected = self::snapshot();
+        $table = $expected['tables']['journal_entries'];
+        $type = 'longtext /*M!100301 COMPRESSED*/';
+        $table['columns']['payload'] = SchemaSnapshot::column($type, false, null);
+        $table['checks']['payload'] = 'json_valid(`payload`)';
+        $expected['tables']['journal_entries'] = $table;
+        $actual = $expected;
+        $actual['tables']['journal_entries']['columns']['payload'] = SchemaSnapshot::column($type, false, "''");
+
+        self::assertSame([], SchemaIntegrityService::compare($expected, $actual));
+        self::assertSame([], SchemaIntegrityService::compare($actual, $expected));
+
+        unset($actual['tables']['journal_entries']['checks']['payload']);
+        self::assertContains('warn column_attributes journal_entries.payload',
+            self::codes(SchemaIntegrityService::compare($expected, $actual)));
+        $actual = $expected;
+        $actual['tables']['journal_entries']['columns']['payload'] = SchemaSnapshot::column($type, false, "'{}'");
+        self::assertSame(['warn column_attributes journal_entries.payload'], self::codes(SchemaIntegrityService::compare($expected, $actual)));
+    }
+
     public function testMissingUniqueIndexFailsAndPlainIndexOnlyWarns(): void
     {
         $actual = self::snapshot();
@@ -127,6 +149,36 @@ final class SchemaIntegrityServiceTest extends TestCase
         self::assertSame(
             ['warn foreign_key_renamed journal_entries.fk_period'],
             self::codes(SchemaIntegrityService::compare(self::snapshot(), $actual)),
+        );
+    }
+
+    public function testAutomaticForeignKeyNameOfMariaDb12MatchesIbfkNameFromSnapshot(): void
+    {
+        $expected = self::snapshot();
+        $definition = $expected['tables']['journal_entries']['foreign_keys']['fk_period'];
+        unset($expected['tables']['journal_entries']['foreign_keys']['fk_period']);
+        $expected['tables']['journal_entries']['foreign_keys']['journal_entries_ibfk_3'] = $definition;
+        $actual = self::snapshot();
+        unset($actual['tables']['journal_entries']['foreign_keys']['fk_period']);
+        $actual['tables']['journal_entries']['foreign_keys']['2'] = $definition;
+
+        self::assertSame([], self::codes(SchemaIntegrityService::compare($expected, $actual)));
+        self::assertSame([], self::codes(SchemaIntegrityService::compare($actual, $expected)));
+    }
+
+    public function testAutomaticForeignKeyWithDifferentDefinitionIsStillReported(): void
+    {
+        $expected = self::snapshot();
+        $definition = $expected['tables']['journal_entries']['foreign_keys']['fk_period'];
+        unset($expected['tables']['journal_entries']['foreign_keys']['fk_period']);
+        $expected['tables']['journal_entries']['foreign_keys']['journal_entries_ibfk_1'] = $definition;
+        $actual = self::snapshot();
+        unset($actual['tables']['journal_entries']['foreign_keys']['fk_period']);
+        $actual['tables']['journal_entries']['foreign_keys']['1'] = str_replace('RESTRICT', 'CASCADE', $definition) . ' x';
+
+        self::assertSame(
+            ['fail foreign_key_missing journal_entries.journal_entries_ibfk_1', 'warn foreign_key_extra journal_entries.1'],
+            self::codes(SchemaIntegrityService::compare($expected, $actual)),
         );
     }
 

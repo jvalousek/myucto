@@ -10,6 +10,7 @@ use MyInvoice\Service\Document\DocumentStorage;
 use MyInvoice\Service\Import\AiPdfExtractor;
 use MyInvoice\Service\Import\InvoiceExtractionRouter;
 use MyInvoice\Service\Import\InvoiceImportService;
+use MyInvoice\Support\CompanyIdNormalizer;
 
 /** ISDOC-first zpracování staging originálu; při chybě se originál ani fronta neztratí. */
 final class PurchaseInvoiceSubmissionProcessingService
@@ -24,12 +25,19 @@ final class PurchaseInvoiceSubmissionProcessingService
         private readonly PurchaseInvoiceSubmissionCompletionService $completion,
     ) {}
 
-    /** @return array{purchase_invoice_id:int,source:string,duplicate:bool} */
-    public function extract(int $id, int $supplierId, int $userId, bool $allowAi): array
+    /**
+     * @param bool $withoutItems AI vytěžení bez rozpisu položek (jeden řádek na sazbu DPH);
+     *        strukturovaný ISDOC se zakládá vždy z vlastních položek.
+     * @return array{purchase_invoice_id:int,source:string,duplicate:bool}
+     */
+    public function extract(int $id, int $supplierId, int $userId, bool $allowAi, bool $withoutItems = false): array
     {
         $before = $this->submissions->find($id, $supplierId);
         if ($before === null) {
             throw new PurchaseInvoiceSubmissionException('not_found', 'Podání nebylo nalezeno.', 404);
+        }
+        if ($before['status'] === 'processed' && $before['extraction_source'] === 'pdf_split') {
+            return $this->splitResult($supplierId, $id);
         }
         if (!$this->submissions->claimForExtraction($id, $supplierId)) {
             if ((string) $before['status'] === 'processed' && (int) ($before['purchase_invoice_id'] ?? 0) > 0) {
@@ -47,6 +55,8 @@ final class PurchaseInvoiceSubmissionProcessingService
         }
 
         $source = 'unknown';
+        $buyer = null;
+        $conflictInvoiceId = null;
         try {
             $submission = $this->submissions->find($id, $supplierId);
             if ($submission === null) throw new \RuntimeException('Převzaté podání nebylo nalezeno.');
@@ -77,6 +87,7 @@ final class PurchaseInvoiceSubmissionProcessingService
                         422,
                     );
                 }
+                $buyer = (array) ($invoices[0]['client'] ?? []);
                 $report = $this->importer->importBundle(
                     [['name' => $name, 'content' => $bytes]],
                     $supplierId,
@@ -118,8 +129,18 @@ final class PurchaseInvoiceSubmissionProcessingService
                         403,
                     );
                 }
-                $result = $this->ai->extractAndCreate($supplierId, $userId, $bytes, null, $name);
+                $result = $this->ai->extractAndCreate(
+                    $supplierId, $userId, $bytes, null, $name,
+                    requireReview: !empty($submission['split_parent_id']), withoutItems: $withoutItems,
+                    uploadedOn: substr((string) $submission['created_at'], 0, 10),
+                );
+                $buyer = (array) (($result['ai_data'] ?? [])['customer'] ?? []);
                 if (!$result['ok'] || (int) ($result['purchase_invoice_id'] ?? 0) <= 0) {
+                    // Zdroj neúspěchu zůstane u podání (`ai_invalid` = AI odpověděla, ale
+                    // výsledek je nepoužitelný): hromadné vytěžení takový doklad znovu
+                    // neposílá, stejný vstup by dal stejný výsledek.
+                    $source = (string) ($result['source'] ?? 'ai_failed');
+                    $conflictInvoiceId = isset($result['conflict_invoice_id']) ? (int) $result['conflict_invoice_id'] : null;
                     throw new PurchaseInvoiceSubmissionException(
                         'extraction_failed',
                         (string) ($result['error'] ?? 'Vytěžení dokladu selhalo.'),
@@ -154,7 +175,14 @@ final class PurchaseInvoiceSubmissionProcessingService
                 'duplicate' => $duplicate,
             ];
         } catch (\Throwable $e) {
-            $this->submissions->extractionFailed($id, $supplierId, $source, $e->getMessage());
+            $this->submissions->extractionFailed($id, $supplierId, $source, $e->getMessage(), $conflictInvoiceId);
+            // Doklad jiné firmy poznáme až z vytěžených dat. Odběratel zůstane u podání,
+            // aby fronta nabídla přesun do firmy, které doklad patří.
+            $buyerIc = CompanyIdNormalizer::ic(isset($buyer['ic']) ? (string) $buyer['ic'] : null);
+            $buyerDic = CompanyIdNormalizer::dic(isset($buyer['dic']) ? (string) $buyer['dic'] : null);
+            if ($buyerIc !== null || $buyerDic !== null) {
+                $this->submissions->recordDetectedBuyer($id, $supplierId, $buyerIc, $buyerDic);
+            }
             if ($e instanceof PurchaseInvoiceSubmissionException) throw $e;
             throw new PurchaseInvoiceSubmissionException(
                 'extraction_failed',
@@ -163,4 +191,23 @@ final class PurchaseInvoiceSubmissionProcessingService
             );
         }
     }
+
+    public function splitResult(int $supplierId, int $parentId, array $errors = [], bool $duplicate = true): array
+    {
+        $parts = [];
+        $first = 0;
+        foreach ($this->submissions->splitChildren($supplierId, $parentId) as $child) {
+            $part = ['range' => $child['split_page_range'], 'submission_id' => (int) $child['id']];
+            $invoiceId = (int) $child['purchase_invoice_id'];
+            if ($child['status'] === 'processed' && $invoiceId > 0) {
+                $part['purchase_invoice_id'] = $invoiceId;
+                $first = $first ?: $invoiceId;
+            } else {
+                $part['error'] = $errors[(int) $child['id']] ?? $child['extraction_error'] ?? 'Část čeká na zpracování.';
+            }
+            $parts[] = $part;
+        }
+        return ['purchase_invoice_id' => $first, 'source' => 'pdf_split', 'duplicate' => $duplicate, 'pdf_parts' => $parts];
+    }
+
 }

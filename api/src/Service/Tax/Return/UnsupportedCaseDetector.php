@@ -63,6 +63,9 @@ final class UnsupportedCaseDetector
      */
     public function detect(int $supplierId, string $type, array $podklady = [], array $result = [], array $inputs = []): array
     {
+        if ($type === 'po' && isset($podklady['period']['starts_on'])) {
+            $podklady['accounting_decree'] = (new AccountingDecreeService($this->db))->forDate($supplierId, (string) $podklady['period']['starts_on']);
+        }
         return self::detectForSupplier($this->loadSupplier($supplierId), $type, $podklady, $result, $inputs);
     }
 
@@ -85,15 +88,28 @@ final class UnsupportedCaseDetector
         self::checkForeignSeat($supplier, $type, $findings);
 
         if ($type === 'po') {
-            self::checkTaxpayerType($supplier, $nace, $findings);
-            self::checkAccountingDecree($supplier, $findings);
-            self::checkPublicBenefit($supplier, $nace, $findings);
+            // Rámec podvojného účetnictví zná jen 500 a 504. Ručně nastavená vyhláška
+            // 501–503 (banky, pojišťovny) v něm vyjádřit nejde, proto má přednost.
+            $manualDecree = trim((string) ($supplier['tax_accounting_decree'] ?? ''));
+            $manualOutsideFramework = in_array($manualDecree, ['501', '502', '503'], true);
+            if (isset($podklady['accounting_decree'])
+                && !($manualOutsideFramework && $podklady['accounting_decree'] === TaxpayerTypeCodebook::SUPPORTED_DECREE)) {
+                $supplier['tax_accounting_decree'] = $podklady['accounting_decree'];
+            }
+            $native504 = ($podklady['accounting_decree'] ?? null) === '504' && is_array($podklady['nonprofit_calculation'] ?? null);
+            if ($native504) {
+                \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof::assertCalculation($result, $podklady['nonprofit_calculation']);
+            } else {
+                self::checkTaxpayerType($supplier, $nace, $findings);
+                self::checkAccountingDecree($supplier, $findings);
+                self::checkPublicBenefit($supplier, $nace, $findings);
+            }
             self::checkInvestmentIncentive($supplier, $findings);
             self::checkAtadCfc($supplier, $findings);
             self::checkPeriodShape($podklady, $findings);
             self::checkPhotovoltaic($nace, $findings);
+            self::checkPartnership($supplier, $inputs, $findings);
         } else {
-            self::checkFoDoubleEntry($podklady, $findings);
             self::checkCooperatingPerson($supplier, $findings);
             self::checkForeignIncomeCredit($supplier, $result, $inputs, $findings);
             self::checkManualUnsupportedCases($podklady, $findings);
@@ -388,10 +404,11 @@ final class UnsupportedCaseDetector
                 'severity' => self::SEVERITY_WARNING,
                 'message' => 'Poplatník má hospodářský rok (' . $period['starts_on'] . ' - '
                     . $period['ends_on'] . '), do přiznání jde typ zdaňovacího období „B" '
-                    . '(§ 21a písm. b) ZDP). Lhůty, zálohy a roční daňové konstanty aplikace '
-                    . 'odvozuje od kalendářního roku.',
-                'action' => 'Ověřte zdaňovací období, lhůtu pro podání a použité roční sazby '
-                    . 'proti hospodářskému roku poplatníka.',
+                    . '(§ 21a písm. b) ZDP). Sazba daně a roční konstanty přiznání se berou z roku, '
+                    . 've kterém zdaňovací období začalo (§ 21 odst. 7 ZDP), zálohy navazují na konec '
+                    . 'období. Lhůtu pro podání aplikace z hospodářského roku neodvozuje.',
+                'action' => 'Zadejte lhůtu pro podání (do konce 3. měsíce po skončení zdaňovacího '
+                    . 'období, § 136 daňového řádu, s poradcem nebo auditem později) a ověřte zálohy.',
             ];
 
             return;
@@ -412,6 +429,42 @@ final class UnsupportedCaseDetector
         ];
     }
 
+    /**
+     * Osobní společnost ({@see PartnershipTaxShare}). V.o.s. přiznání k DPPO podávat nemusí
+     * (§ 38mb písm. c) ZDP) a výpočet vrací nulovou daň se základem rozděleným společníkům.
+     * U k.s. bez zadaného podílu komplementářů se počítá se zákonnou polovinou; nález
+     * vede k zadání podílu podle společenské smlouvy.
+     *
+     * @param array<string,mixed> $supplier
+     * @param array<string,mixed> $inputs
+     * @param list<array{key:string,severity:string,message:string,action:string}> $findings
+     */
+    private static function checkPartnership(array $supplier, array $inputs, array &$findings): void
+    {
+        $form = PartnershipTaxShare::forLegalForm(isset($supplier['legal_form']) ? (string) $supplier['legal_form'] : null);
+        if ($form === PartnershipTaxShare::VOS) {
+            $findings[] = [
+                'key' => 'partnership_vos_no_return',
+                'severity' => self::SEVERITY_WARNING,
+                'message' => 'Veřejná obchodní společnost přiznání k dani z příjmů právnických osob podávat nemusí '
+                    . '(§ 38mb písm. c) ZDP). Daň ze zisku jí nevzniká, základ daně (ř. 200) se celý rozděluje mezi '
+                    . 'společníky podle podílu na zisku (§ 18b odst. 1, § 7 odst. 4 a § 20 odst. 5 ZDP).',
+                'action' => 'Přiznání nepodávejte. Podíly na základu daně z ř. 201 uveďte v přiznáních společníků; '
+                    . 'krok uzávěrky Daň z příjmů přeskočte.',
+            ];
+        } elseif ($form === PartnershipTaxShare::KS && !PartnershipTaxShare::partnersShare($form, $inputs)['explicit']) {
+            $findings[] = [
+                'key' => 'partnership_ks_share_default',
+                'severity' => self::SEVERITY_WARNING,
+                'message' => 'Komanditní společnost: část základu daně připadající komplementářům (ř. 201, § 20 odst. 4 ZDP) '
+                    . 'se počítá ze zákonného dělení zisku na polovinu (§ 126 odst. 1 ZOK), protože podíl komplementářů '
+                    . 'na zisku není zadaný.',
+                'action' => 'Zadejte u přiznání podíl komplementářů na zisku podle společenské smlouvy (pole „Podíl '
+                    . 'komplementářů na zisku"), nebo ponechte zákonnou polovinu.',
+            ];
+        }
+    }
+
     /** @param list<array{key:string,severity:string,message:string,action:string}> $findings */
     private static function checkPhotovoltaic(string $nace, array &$findings): void
     {
@@ -428,26 +481,6 @@ final class UnsupportedCaseDetector
                 . '§ 24 odst. 2 písm. v) ZDP) zůstanou prázdné.',
             'action' => 'Máte-li majetek v režimu § 30b nebo § 24 odst. 2 písm. v), doplňte '
                 . 'příslušné řádky tabulky B v portálu EPO.',
-        ];
-    }
-
-    /**
-     * @param array<string,mixed> $podklady
-     * @param list<array{key:string,severity:string,message:string,action:string}> $findings
-     */
-    private static function checkFoDoubleEntry(array $podklady, array &$findings): void
-    {
-        if (($podklady['accounting_mode'] ?? '') !== 'double_entry') {
-            return;
-        }
-        $findings[] = [
-            'key' => 'fo_double_entry_statements',
-            'severity' => self::SEVERITY_WARNING,
-            'message' => 'Fyzická osoba vede podvojné účetnictví (do přiznání jde uc_soust=2). '
-                . 'K takovému přiznání patří účetní výkazy (věty VetaUA-UE formuláře DPFDP7), '
-                . 'jenže rozvahu a výkaz zisku a ztráty pro fyzickou osobu aplikace nikde nesestavuje '
-                . '— podání by odešlo bez povinné přílohy.',
-            'action' => 'Účetní výkazy doplňte při odeslání v portálu EPO, nebo přiznání sestavte celé ručně.',
         ];
     }
 
@@ -559,7 +592,8 @@ final class UnsupportedCaseDetector
                     COALESCE(c.iso2, 'CZ') AS country_iso2,
                     s.epo_taxpayer_code, s.tax_entity_status, s.tax_entity_status_date,
                     s.tax_accounting_decree, s.tax_investment_incentive, s.tax_atad_cfc,
-                    s.tax_public_benefit, s.tax_cooperating_person, s.tax_foreign_income_credit
+                    s.tax_public_benefit, s.tax_cooperating_person, s.tax_foreign_income_credit,
+                    s.legal_form
                FROM supplier s
           LEFT JOIN countries c ON c.id = s.country_id
               WHERE s.id = ?"

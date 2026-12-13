@@ -38,7 +38,7 @@ final class PayrollJmhzXmlDryRunAction
         if (($denied = $this->authorize($request, $response)) !== null) {
             return $denied;
         }
-        $environment = $request->getQueryParams()['environment'] ?? 'test';
+        $environment = $request->getQueryParams()['environment'] ?? 'production';
         if (!in_array($environment, ['test', 'production'], true)) {
             return Json::error(
                 $response,
@@ -94,7 +94,7 @@ final class PayrollJmhzXmlDryRunAction
 
     private function authorize(Request $request, Response $response): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

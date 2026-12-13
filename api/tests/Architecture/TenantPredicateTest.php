@@ -63,6 +63,8 @@ final class TenantPredicateTest extends TestCase
         'pdf_signature_output_settings',
         'purchase_invoices',
         'purchase_invoice_counters',
+        // Schvalování manažerem střediska (1959, F6).
+        'purchase_invoice_approvals',
         'recurring_invoice_templates',
         'revenue_categories',
         'sample_data_entries',
@@ -133,6 +135,7 @@ final class TenantPredicateTest extends TestCase
         'cash_registers',
         'cash_documents',
         'bank_posting_rules',
+        'bank_posting_rule_dimensions',
         'bank_posting_suggestions',
         'supplier_bank_accounts',
         'bank_transfer_matches',
@@ -158,6 +161,8 @@ final class TenantPredicateTest extends TestCase
         // §DM (1093_expense_classification_rules.sql) — per-tenant pravidla klasifikace
         // druhu výdaje.
         'expense_classification_rules',
+        // Pravidla výnosů (2217): účet položky vydané faktury.
+        'revenue_classification_rules',
         // §DM (1094_small_assets.sql) — karty evidence drobného majetku (§28/5 ZoÚ).
         'small_assets',
         // NEMPRI/HZUPN (1654, 1655) — případy dávek nemocenského pojištění.
@@ -173,6 +178,16 @@ final class TenantPredicateTest extends TestCase
         'scan_matches',
         // Kontrola zaúčtovaných dokladů proti vytěžení příloh — výsledky a potvrzení.
         'attachment_checks',
+        // Dimenze (1860) — přiřazení hodnot řádkům deníku a dokladům. Číselníky
+        // `dimension_types`/`dimension_values` tu nejsou: globální řádek patří skupině
+        // firem (supplier_id NULL) a viditelnost hlídá DimensionRepository::visibleSql(),
+        // což pokrývá DimensionVisibilityTest.
+        'journal_entry_line_dimensions',
+        'document_dimensions',
+        // Výchozí dimenze klienta a zakázky (1861).
+        'dimension_defaults',
+        // Účtotvorná dimenze — mapa hodnota × syntetika → analytika je per firma (1952).
+        'dimension_account_map',
     ];
 
     /**
@@ -297,12 +312,6 @@ final class TenantPredicateTest extends TestCase
         $files = glob($dir . '/*.php');
         self::assertNotEmpty($files, 'Repository adresář nenalezen.');
 
-        // Regex per tabulka: FROM/JOIN/UPDATE/DELETE FROM následované jménem tabulky.
-        $patterns = [];
-        foreach (self::TENANT_TABLES as $table) {
-            $patterns[$table] = '/\b(?:FROM|JOIN|UPDATE)\s+`?' . preg_quote($table, '/') . '`?\b/i';
-        }
-
         $violations = [];
         foreach ($files as $file) {
             $raw = SourceCorpus::read($file);
@@ -336,10 +345,7 @@ final class TenantPredicateTest extends TestCase
                 if (preg_match('/\b(?:WHERE|AND)\s+\(?\s*(?:`?\w+`?\.)?\w+_id\s*(?:=\s*(?:\?|:\w+)|IN\s*\()/i', $chunk) === 1) {
                     continue;
                 }
-                foreach ($patterns as $table => $pattern) {
-                    if (preg_match($pattern, $chunk) !== 1) {
-                        continue;
-                    }
+                foreach ($this->tenantTablesInSql($chunk) as $table) {
                     if (isset(self::WHITELIST[$base . ':' . $table])) {
                         continue;
                     }
@@ -399,11 +405,16 @@ final class TenantPredicateTest extends TestCase
         'SummaryAction.php::receivableDocTypeSql'         => 'vrací SQL fragment, ne dotaz',
         'CrmAggregationService.php::advanceCostExclude'   => 'vrací SQL fragment, ne dotaz',
         'CrmAggregationService.php::receivableDocTypeSql' => 'vrací SQL fragment, ne dotaz',
+        'BankPaymentCandidateScope.php::sql' => 'fragment koreluje vazby na globálně unikátní bt.id; BankMatchSearch::payments omezuje rodičovský výpis přes BankStatementOwnershipResolver',
 
         // Instance-wide ZÁMĚRNĚ: kontrolují integritu CELÉ instance, ne jedné firmy.
         'LedgerInvariantService.php::ledgerIsEmpty' => 'invariant nad deníkem celé instance (viz docblock služby)',
         'LedgerInvariantService.php::i25AccumulatedNotAboveInputPrice' => 'invariant nad veškerým majetkem instance',
         'ActivityLogHashChain.php::verify' => 'hash chain auditního logu je jeden pro celou instanci',
+        'ActivityLogHashChain.php::redactionAttestations' => 'atestace redakcí pro verify() jediného hash chainu celé instance',
+        'ActivityLogHashChain.php::prune' => 'retence spravovaného provozu promazává jediný hash chain celé instance',
+        'ActivityLogHashChain.php::lastIdCreatedBefore' => 'hledá hranici retence v jediném hash chainu celé instance',
+        'AnonymizationService.php::resealAuditChain' => 'znovu zapečetí jediný hash chain celé anonymizované kopie instance',
         // Vrací POUZE bool „existuje někde práce?", žádná data nepřecházejí mezi
         // tenanty. Protějšek AiWorker::run(), který stejně tak jede přes všechny
         // dodavatele s opt-inem — cron nemá uživatelský kontext, na který by se
@@ -411,8 +422,8 @@ final class TenantPredicateTest extends TestCase
         // přestala by pouštět práci ostatním.
         'CronPreflight.php::hasAiWork' => 'instance-wide brána cronu, vrací jen bool',
         // Tentýž případ jako hasAiWork: vrací POUZE bool „má tahle instalace kde
-        // číst poštu?". Dodavatele vybírá až samotná úloha podle
-        // `app.scan_all_suppliers` — cron žádný uživatelský kontext nemá.
+        // číst poštu?". Dodavatele vybírá až samotná úloha podle zapnutých
+        // schránek — cron žádný uživatelský kontext nemá.
         // Zúžení na jednu firmu by bránu rozbilo: instalace skenující všechny
         // dodavatele by přestala skenovat ty ostatní.
         'CronPreflight.php::hasBankEmailNoticeAccounts' => 'instance-wide brána cronu, vrací jen bool',
@@ -421,6 +432,7 @@ final class TenantPredicateTest extends TestCase
         // zápisu nad pěti firmami je jedno licenční místo. Zúžit počítání na
         // jednu firmu by limit rozbilo — každá firma by měla vlastní počet.
         'SeatPolicy.php::seatConditionSql' => 'licenční místa se počítají za celou instalaci',
+        'SeatPolicy.php::activeWriteTokens' => 'tokeny se zápisem se do licenčních míst počítají za celou instalaci',
 
         // Superadmin-only endpointy (jinak 403) — globální rozsah je jejich smysl.
         'ListSentEmailsAction.php::__invoke'         => 'superadmin přehled odeslaných e-mailů napříč instancí',
@@ -435,6 +447,10 @@ final class TenantPredicateTest extends TestCase
 
         // Feature-detekce schématu, data nečte.
         'DemoProvisioner.php::assertSchemaReady' => 'kontrola existence tabulky, bez čtení dat',
+
+        // Kurzovní historie `exchange_rates` je jedna pro celou instanci (cron, aktualizace,
+        // Diagnostika superadmina), proto se hlídají měny všech firem. Vrací jen kódy měn.
+        'CnbRateGapFiller.php::currencies' => 'kódy měn všech firem pro sdílenou historii kurzů ČNB',
     ];
 
     /**
@@ -460,11 +476,6 @@ final class TenantPredicateTest extends TestCase
         self::assertNotEmpty($files, 'Service/Action adresáře nenalezeny.');
         sort($files);
 
-        $patterns = [];
-        foreach (self::TENANT_TABLES as $table) {
-            $patterns[$table] = '/\b(?:FROM|JOIN|UPDATE)\s+`?' . preg_quote($table, '/') . '`?\b/i';
-        }
-
         $violations = [];
         foreach ($files as $file) {
             $base = basename($file);
@@ -482,16 +493,23 @@ final class TenantPredicateTest extends TestCase
                 if (preg_match('/\b(?:WHERE|AND)\s+\(?\s*(?:`?\w+`?\.)?\w+_id\s*(?:=\s*(?:\?|:\w+)|IN\s*\()/i', $body) === 1) {
                     continue;
                 }
-                foreach ($patterns as $table => $pattern) {
-                    if (preg_match($pattern, $body) !== 1) {
-                        continue;
-                    }
+                foreach ($this->tenantTablesInSql($body) as $table) {
                     $violations[] = $base . '::' . $method['name'] . "() — SQL na tenant tabulce '" . $table . "' bez supplier_id";
                 }
             }
         }
 
         self::assertSame([], $violations, "Cross-tenant riziko ve Service/Action vrstvě:\n  " . implode("\n  ", $violations));
+    }
+
+    private function tenantTablesInSql(string $sql): array
+    {
+        static $pattern = null;
+        $pattern ??= '/\b(?:FROM|JOIN|UPDATE)\s+`?('
+            . implode('|', array_map(static fn (string $table): string => preg_quote($table, '/'), self::TENANT_TABLES))
+            . ')`?\b/i';
+        preg_match_all($pattern, $sql, $matches);
+        return array_values(array_intersect(self::TENANT_TABLES, array_map('strtolower', $matches[1])));
     }
 
     /**

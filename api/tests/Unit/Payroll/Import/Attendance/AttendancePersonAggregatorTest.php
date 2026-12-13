@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Unit\Payroll\Import\Attendance;
 
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceColumnMapper;
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceMyUctoSampleProfile;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendancePersonAggregator;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceRules;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceRuleSuggester;
@@ -44,6 +45,81 @@ final class AttendancePersonAggregatorTest extends TestCase
         self::assertSame(3, $sheets['podklady.xlsx#Přehled']['data_rows']);
         self::assertSame(2, $sheets['provoz.xlsx#vstup']['data_rows']);
         self::assertSame(1, $sheets['podklady.xlsx#Přehled']['person_column']);
+    }
+
+    /**
+     * Datum narození z textu i z buňky s datem skončí jako YYYY-MM-DD, kód
+     * pojišťovny jako text. Obojí zůstává jen interní, do náhledu nejde.
+     */
+    public function testBirthDateAndHealthInsurerFromSourceData(): void
+    {
+        $persons = $this->byKey($this->pipeline(AttendanceFixture::scenarioWithPersonalData())['persons']);
+
+        self::assertSame('1990-05-01', $persons['jana testovaci']['_birth_date']);
+        self::assertSame('211', $persons['jana testovaci']['_health_insurer_code']);
+        self::assertSame('1985-03-12', $persons['petr zkusebni']['_birth_date']);
+        self::assertSame('111', $persons['petr zkusebni']['_health_insurer_code']);
+        self::assertNull($persons['eva pokusna']['_birth_date']);
+        self::assertNull($persons['eva pokusna']['_health_insurer_code']);
+
+        $serial = (new \DateTimeImmutable('1899-12-30'))->diff(new \DateTimeImmutable('1992-02-29'))->days;
+        $workbook = AttendanceFixture::xlsx([
+            'Osoby' => [
+                'rows' => [
+                    1 => ['A' => 'Jméno', 'B' => 'Datum narození', 'C' => 'ZP'],
+                    2 => ['A' => 'Test Datový', 'B' => $serial, 'C' => 205],
+                    3 => ['A' => 'Test Chybný', 'B' => '31. 2. 1990', 'C' => null],
+                ],
+                'formats' => ['B2' => 'd.m.yyyy'],
+            ],
+        ]);
+        $persons = $this->byKey($this->pipeline([AttendanceFixture::file('osoby.xlsx', $workbook)])['persons']);
+
+        self::assertSame('1992-02-29', $persons['datovy test']['_birth_date']);
+        self::assertSame('205', $persons['datovy test']['_health_insurer_code']);
+        self::assertNull($persons['chybny test']['_birth_date'], 'Neexistující datum se nepoužije.');
+    }
+
+    /**
+     * Hodinová sazba zůstává text (čte ji až založení osoby), konec dohody se
+     * čte z data v buňce i z textu a číslo účtu zůstává jen interní.
+     */
+    public function testHourlyRateAgreedEndAndBankAccountFromSourceData(): void
+    {
+        $serial = (new \DateTimeImmutable('1899-12-30'))->diff(new \DateTimeImmutable('2026-12-31'))->days;
+        $workbook = AttendanceFixture::xlsx([
+            'Podklady' => [
+                'rows' => [
+                    1 => ['A' => 'Příjmení a jméno', 'B' => 'Hodinová sazba (Kč/h)', 'C' => 'Konec dohody', 'D' => 'Číslo účtu'],
+                    2 => ['A' => 'Sazbová Alena', 'B' => 180.5, 'C' => $serial, 'D' => '1000000005/0100'],
+                    3 => ['A' => 'Textová Běla', 'B' => '165,50 Kč', 'C' => '30. 9. 2026', 'D' => null],
+                    4 => ['A' => 'Chybná Cecílie', 'B' => null, 'C' => 'do odvolání', 'D' => '123'],
+                ],
+                'formats' => ['C2' => 'd.m.yyyy'],
+            ],
+        ]);
+        $persons = $this->byKey($this->pipeline(
+            [AttendanceFixture::file('podklady.xlsx', $workbook)],
+            AttendanceMyUctoSampleProfile::rules(),
+        )['persons']);
+
+        $alena = $persons['alena sazbova'];
+        self::assertSame('180.5', $alena['hourly_rate']);
+        self::assertSame('2026-12-31', $alena['agreed_end_on']);
+        self::assertNull($alena['end_on'], 'Sjednaný konec není ukončení z poznámky.');
+        self::assertSame('1000000005/0100', $alena['_bank_account']);
+        self::assertNull($alena['bank_account_masked'], 'Maskuje až služba importu.');
+        self::assertArrayNotHasKey('bank_account', $alena);
+
+        self::assertSame('165,50 Kč', $persons['bela textova']['hourly_rate']);
+        self::assertSame('2026-09-30', $persons['bela textova']['agreed_end_on']);
+        self::assertNull($persons['bela textova']['_bank_account']);
+
+        $cecilie = $persons['cecilie chybna'];
+        self::assertNull($cecilie['hourly_rate']);
+        self::assertNull($cecilie['agreed_end_on']);
+        self::assertSame('do odvolání', $cecilie['end_date']);
+        self::assertStringContainsString('Konec dohody „do odvolání“', implode(' ', $cecilie['warnings']));
     }
 
     public function testHoursDurationsAndEmptyCells(): void

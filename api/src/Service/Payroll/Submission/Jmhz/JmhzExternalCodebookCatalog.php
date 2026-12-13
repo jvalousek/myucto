@@ -4,22 +4,28 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
+use MyInvoice\Service\Payroll\CzIscoCodebook;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 
 final class JmhzExternalCodebookCatalog
 {
+    /**
+     * Původní otisk ze 13. 8. 2026. Soubory se nedistribuují (zdroje jsou bajtově
+     * shodné s pokrytím do 31. 8.) a k výběru podle data se nepoužívá; identita
+     * zůstává registrovaná kvůli uloženým proveniencím pracovišť.
+     */
     public const HISTORICAL_OVERLAY_KEY =
         'jmhz-external-codebooks-cisob-2026_czemalfa-2026-08-13-v1';
     public const HISTORICAL_MANIFEST_SHA256 =
-        '5e0806c21b9c0b94a70e21ca6b01a18997042ea169f2e37c0e030268d10c3e12';
+        '9135eb3396c7ee35268de74b7c3c0b0e330f44e8c918e3fd2f1540d3bff45f13';
     public const AUGUST_2026_OVERLAY_KEY =
         'jmhz-external-codebooks-cisob-511-2025-through-2026-08-31_czemalfa-2026-08-13-v1';
     public const AUGUST_2026_MANIFEST_SHA256 =
-        '3b721a584603c7c8bfae34956abf47841ef2732bbf1cf8b7e74f2d0c3099a5eb';
+        '8987287842a5ac9667e9fe1997f0cb8decc96c1967743e3de55e8e21567d64da';
     public const DEFAULT_OVERLAY_KEY =
         'jmhz-external-codebooks-cisob-145-2026_czemalfa-2026-08-26-v1';
     public const DEFAULT_MANIFEST_SHA256 =
-        '8eec649bd98bc35cc866b8e547efb99a9f96407c3e1a9cb245ee865b635c8853';
+        '933e3a31be700d9acc3f79ef449691cf8eef61c489c298249d40b7778c5cc976';
 
     /** @var array<string,array{manifest_sha256:string,directory:string,snapshot_date:string,effective_from:string,effective_to:?string,verified_through:string,selectable:bool}> */
     private const PACKAGES = [
@@ -106,8 +112,13 @@ final class JmhzExternalCodebookCatalog
         return $entry !== null && $this->entryCovers($entry, $validOn) ? $entry : null;
     }
 
-    /** @return array<string,mixed> */
-    public function requireMunicipality(string $code, string $name, string $validOn): array
+    /**
+     * Obec podle kódu s plnou chybou (nepokryté období, neznámý kód). Název
+     * se neporovnává — na to je {@see requireMunicipality()}.
+     *
+     * @return array<string,mixed>
+     */
+    public function requireMunicipalityCode(string $code, string $validOn): array
     {
         $package = $this->packageForDate($validOn);
         $this->assertCovered($package['manifest'], 'obce', $validOn);
@@ -115,6 +126,14 @@ final class JmhzExternalCodebookCatalog
         if ($entry === null || !$this->entryCovers($entry, $validOn)) {
             throw new JmhzCodebookValueException("Kód obce {$code} není v připnutém číselníku CISOB platný.");
         }
+
+        return $entry;
+    }
+
+    /** @return array<string,mixed> */
+    public function requireMunicipality(string $code, string $name, string $validOn): array
+    {
+        $entry = $this->requireMunicipalityCode($code, $validOn);
         if (!hash_equals($entry['label'], $name)) {
             throw new JmhzCodebookValueException(
                 "Název obce neodpovídá připnutému číselníku CISOB pro kód {$code}.",
@@ -177,27 +196,46 @@ final class JmhzExternalCodebookCatalog
         if ($limit < 1 || $limit > 50) {
             throw new \InvalidArgumentException('Limit vyhledávání obcí musí být od 1 do 50.');
         }
-        $needle = mb_strtolower(trim($query), 'UTF-8');
+        /*
+         * Hledá se bez diakritiky a nejlepší shody jdou dopředu. Dřív se
+         * řadilo jen abecedně a bralo prvních dvacet, takže „Praha" skončila
+         * za desítkami obcí s „praha" uprostřed názvu a „Plzen" bez háčku
+         * nenašla nic. Pořadí: shoda celého názvu, začátek názvu, začátek
+         * slova, kdekoli; kód obce se hledá doslova.
+         */
+        $needle = CzIscoCodebook::fold($query);
         if (mb_strlen($needle, 'UTF-8') < 2) {
             throw new \InvalidArgumentException('Pro vyhledání obce zadejte alespoň dva znaky.');
         }
         $result = [];
         foreach ($this->codebookEntries($package, 'obce') as $entry) {
-            if (!$this->entryCovers($entry, $validOn)
-                || (!str_contains($entry['item_code'], $needle)
-                    && !str_contains(mb_strtolower($entry['label'], 'UTF-8'), $needle))
-            ) {
+            if (!$this->entryCovers($entry, $validOn)) {
                 continue;
             }
-            $result[] = ['code' => $entry['item_code'], 'label' => $entry['label']];
+            $label = CzIscoCodebook::fold($entry['label']);
+            $rank = match (true) {
+                $label === $needle || $entry['item_code'] === $needle => 0,
+                str_starts_with($label, $needle) => 1,
+                preg_match('/(^|[\s\-])' . preg_quote($needle, '/') . '/u', $label) === 1 => 2,
+                str_contains($label, $needle) || str_contains($entry['item_code'], $needle) => 3,
+                default => null,
+            };
+            if ($rank === null) {
+                continue;
+            }
+            $result[] = ['code' => $entry['item_code'], 'label' => $entry['label'], 'rank' => $rank];
         }
         usort(
             $result,
-            static fn (array $left, array $right): int => strnatcasecmp($left['label'], $right['label'])
+            static fn (array $left, array $right): int => $left['rank'] <=> $right['rank']
+                ?: strnatcasecmp($left['label'], $right['label'])
                 ?: strcmp($left['code'], $right['code']),
         );
 
-        return array_slice($result, 0, $limit);
+        return array_map(
+            static fn (array $item): array => ['code' => $item['code'], 'label' => $item['label']],
+            array_slice($result, 0, $limit),
+        );
     }
 
     /** @return list<array{code:string,label:string}> */
@@ -232,8 +270,10 @@ final class JmhzExternalCodebookCatalog
      * Kdyby si pravidlo každý opsal, mohl by náhled slibovat „ověřeno" tam,
      * kde příprava podání zastaví.
      *
-     * Uložená provenience u podmínek je doklad navíc: když je, musí být
-     * načtitelná (a úplná — půl provenience není provenience). Když není,
+     * Uložená provenience u podmínek je doklad navíc: když je, musí patřit
+     * registrovanému balíčku (a být úplná — půl provenience není provenience);
+     * zastaralý otisk téhož balíčku po připnutí nové verze specifikace ověření
+     * pro období neruší. Když není,
      * rozhoduje jen platnost obce a státu v číselníku pro začátek i konec
      * období; vztah starší než číselníky ČSSZ ji mít nemůže.
      *
@@ -254,7 +294,14 @@ final class JmhzExternalCodebookCatalog
         if (($overlayKey === null) !== ($manifestSha256 === null)) {
             return null;
         }
+        // Otisk balíčku se mění s každým připnutím nové verze specifikace
+        // (řetěz otisků manifestů), obsah číselníku ne. Provenience, kterou
+        // zapsal starší otisk TÉHOŽ registrovaného balíčku, proto není podvrh,
+        // jen zastaralý otisk — a ověření pro období níž proběhne stejně
+        // proti číselníku, který období pokrývá. Jinak by každé přepnutí verze
+        // specifikace zablokovalo měsíční hlášení všem převzatým vztahům.
         if ($overlayKey !== null && $manifestSha256 !== null
+            && !isset(self::PACKAGES[$overlayKey])
             && !$this->hasLoadableIdentity($overlayKey, $manifestSha256)
         ) {
             return null;
@@ -276,6 +323,68 @@ final class JmhzExternalCodebookCatalog
         } catch (JmhzCodebookUnavailableException|JmhzCodebookValueException) {
             return null;
         }
+    }
+
+    /**
+     * Věta pro účetní, proč pracoviště za měsíc neprošlo CISOB: neplatný kód
+     * obce, nebo místo výkonu práce jiné než úřední název. `null` = příčinu
+     * neznáme konkrétně (chybí kód, číselník měsíc nepokrývá) a stačí obecné
+     * vysvětlení nálezu `jmhz_workplace_codebooks_unverified`.
+     */
+    public function workplaceMismatchMessage(
+        ?string $municipalityCode,
+        ?string $workPlace,
+        string $periodStart,
+        ?string $countryCode = null,
+    ): ?string {
+        $periodEnd = (new \DateTimeImmutable($periodStart))->modify('last day of this month')->format('Y-m-d');
+        if ($municipalityCode === null || $municipalityCode === ''
+            || !$this->coversDate($periodStart) || !$this->coversDate($periodEnd)
+        ) {
+            return null;
+        }
+        $official = $this->findMunicipality($municipalityCode, $periodStart)['label'] ?? null;
+        if (!is_string($official)) {
+            return sprintf(
+                'Kód obce pracoviště %s není v číselníku CISOB platný pro vykazovaný měsíc. '
+                    . 'Na kartě pracovního vztahu vyberte obec našeptávačem znovu, uložte a obnovte podklady mzdového běhu.',
+                $municipalityCode,
+            );
+        }
+        if ($workPlace !== null && !hash_equals($official, $workPlace)) {
+            return sprintf(
+                'Místo výkonu práce „%s" neodpovídá úřednímu názvu obce „%s" (kód %s) v číselníku CISOB. '
+                    . 'Na kartě pracovního vztahu ho opravte na „%s", uložte a obnovte podklady mzdového běhu.',
+                $workPlace,
+                $official,
+                $municipalityCode,
+                $official,
+            );
+        }
+        /*
+         * Obec, název i stát dnes za celý měsíc platí, a přesto snímek běhu
+         * nese „neověřeno": běh se spočítal dřív, než aplikace číselník pro
+         * období měla (typicky leden po vyhlášení číselníku na nový rok).
+         * Oprava na kartě nic nezmění, potřeba je nový snímek běhu.
+         */
+        if ($countryCode !== null
+            && $this->workplaceProvenanceForPeriod(
+                $municipalityCode,
+                $workPlace ?? $official,
+                $countryCode,
+                null,
+                null,
+                $periodStart,
+                $periodEnd,
+            ) !== null
+        ) {
+            return 'Obec i stát pracoviště v číselníku za celý měsíc platí, ale mzdový běh se spočítal dřív, '
+                . 'než aplikace číselník pro toto období měla. Údaje pracoviště neměňte: otevřete Mzdy → Mzdové '
+                . 'běhy, u běhu za tento měsíc zvolte „Vyžádat opravu" a „Otevřít opravu", spočítejte a schvalte ho znovu (částky '
+                . 'se nezmění) a hlášení připravte znovu.';
+        }
+
+        return null;
     }
 
     /** @param array{manifest_sha256:string,payload:array<string,mixed>} $manifest */
@@ -380,7 +489,8 @@ final class JmhzExternalCodebookCatalog
         }
         $root = $this->resourceRoot ?? dirname(__DIR__, 5) . '/resources/payroll/jmhz';
         $directory = $root . DIRECTORY_SEPARATOR . $descriptor['directory'];
-        $json = file_get_contents($directory . DIRECTORY_SEPARATOR . 'manifest.json');
+        $manifestPath = $directory . DIRECTORY_SEPARATOR . 'manifest.json';
+        $json = is_file($manifestPath) ? file_get_contents($manifestPath) : false;
         if ($json === false) {
             throw new JmhzCodebookUnavailableException('Manifest externích číselníků JMHZ nelze načíst.');
         }
@@ -408,6 +518,69 @@ final class JmhzExternalCodebookCatalog
             }
         }
         return $this->loaded[$overlayKey] = ['manifest' => $decoded, 'entries' => $entries];
+    }
+
+    /**
+     * Má aplikace pro CELÝ měsíc připnutý číselník obcí a států vůbec?
+     *
+     * Rozlišuje dvě příčiny neověřeného pracoviště, které účetní řeší úplně
+     * jinak: „kód obce či státu u vztahu chybí nebo v číselníku neplatí"
+     * (opraví ho na kartě vztahu, hromadné doplnění pomůže) a „číselník pro
+     * období ještě nevyšel" (pro období od 01/2027 do vyhlášení vyhlášky
+     * podle zákona o rozpočtovém určení daní a aktualizace aplikace se nedá
+     * udělat nic). Rozhoduje jen o připnutých balících, nečte soubory, takže
+     * se na ni smí ptát i místo, které katalog jako závislost nemá.
+     */
+    public static function publishedForPeriod(string $periodStart, string $periodEnd): bool
+    {
+        if (!self::date($periodStart) || !self::date($periodEnd) || $periodEnd < $periodStart) {
+            return false;
+        }
+        foreach ([$periodStart, $periodEnd] as $validOn) {
+            $covered = false;
+            foreach (self::PACKAGES as $descriptor) {
+                if ($descriptor['selectable']
+                    && $validOn >= $descriptor['effective_from']
+                    && ($descriptor['effective_to'] === null || $validOn <= $descriptor['effective_to'])
+                    && $validOn <= $descriptor['verified_through']
+                ) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if (!$covered) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Věta pro účetní, když se pracoviště má ověřit za měsíc, pro který
+     * číselník v aplikaci ještě není ({@see publishedForPeriod()}).
+     */
+    public static function unpublishedPeriodMessage(string $periodStart): string
+    {
+        return sprintf(
+            'Číselník obcí a států pro období %s ještě nebyl vyhlášen, pracoviště proto za tento měsíc '
+                . 'nejde ověřit ani hromadně doplnit (týká se i správně vyplněné obce). Údaje pracoviště '
+                . 'neměňte; ověří se samy po vyhlášení číselníku a aktualizaci aplikace.',
+            substr($periodStart, 5, 2) . '/' . substr($periodStart, 0, 4),
+        );
+    }
+
+    /** Poslední den, do kterého připnuté číselníky obcí a států sahají. */
+    public static function publishedThrough(): string
+    {
+        $through = '0000-00-00';
+        foreach (self::PACKAGES as $descriptor) {
+            if ($descriptor['selectable'] && $descriptor['verified_through'] > $through) {
+                $through = $descriptor['verified_through'];
+            }
+        }
+
+        return $through;
     }
 
     /**

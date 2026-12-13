@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Bank;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\BankStatementOwnershipResolver;
+use MyInvoice\Service\Bank\Connector\BankConnectionService;
 use PDO;
 
 final class StatementBalanceService
@@ -52,8 +53,9 @@ final class StatementBalanceService
                 }
                 $key = $selected['key'];
                 if (!isset($transactions[$key])) {
+                    $groups[$key] = $this->withDayEndBalances($groups[$key], $periods[$key]['from'], $periods[$key]['to']);
                     $ids = array_column($groups[$key], 'id');
-                    $query = $pdo->prepare("SELECT bt.id, bt.posted_at, bt.amount, bt.currency
+                    $query = $pdo->prepare("SELECT bt.id, bt.statement_id, bt.posted_at, bt.amount, bt.currency
                         FROM bank_transactions bt WHERE bt.statement_id IN (" . implode(',', array_map('intval', $ids)) . ")
                         AND bt.source = 'statement' AND bt.posted_at > ? AND bt.posted_at <= ? ORDER BY bt.posted_at, bt.id");
                     $query->execute([self::transactionLowerBound($groups[$key], $periods[$key]['from']), $periods[$key]['to']]);
@@ -111,7 +113,7 @@ final class StatementBalanceService
     private function loadStatements(int $supplierId): array
     {
         $query = $this->db->pdo()->prepare("SELECT bs.id, bs.source, bs.account_number, bs.bank_code, bs.currency,
-            bs.statement_date, bs.prev_balance, bs.credit_total, bs.debit_total, bs.curr_balance,
+            bs.statement_date, bs.statement_number, bs.prev_balance, bs.credit_total, bs.debit_total, bs.curr_balance, bs.imported_at,
             (bs.pdf_content IS NOT NULL) AS has_pdf, (bs.file_content IS NOT NULL) AS has_file,
             CASE WHEN bs.source = 'bank_api' AND bs.file_name LIKE 'csob-advice-%.json' AND JSON_VALID(bs.file_content)
                  THEN JSON_UNQUOTE(JSON_EXTRACT(bs.file_content, '$.advice.reference')) END AS advice_reference,
@@ -128,6 +130,34 @@ final class StatementBalanceService
             )) AS has_csob_advice
             FROM bank_statements bs WHERE " . BankStatementOwnershipResolver::sql() . ' ORDER BY bs.statement_date, bs.id');
         $query->execute(BankStatementOwnershipResolver::params($supplierId));
+        return $query->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    private function loadFioPdf(int $supplierId, array $statement): ?string
+    {
+        if ($statement['source'] !== 'gpc' || $statement['statement_number'] !== '000' || $statement['bank_code'] !== '2010'
+            || $statement['currency'] !== 'CZK' || !$statement['has_pdf']) {
+            return null;
+        }
+        $query = $this->db->pdo()->prepare(
+            'SELECT bs.pdf_content FROM bank_statements bs WHERE bs.id = ? AND ' . BankStatementOwnershipResolver::sql()
+        );
+        $query->execute([$statement['id'], ...BankStatementOwnershipResolver::params($supplierId)]);
+        $pdf = $query->fetchColumn();
+        return is_string($pdf) ? $pdf : null;
+    }
+
+    private function readTransactions(array $statements, string $after, string $to, ?int $fioStatementId = null): array
+    {
+        $ids = array_map(static fn (array $row): int => (int) $row['id'], $statements);
+        $fioFields = $fioStatementId === null ? '' : ', bt.match_status, '
+            . StatementTransactionScope::sql($fioStatementId) . ' AS in_selected_statement';
+        $query = $this->db->pdo()->prepare("SELECT bt.id, bt.statement_id, bt.posted_at, bt.amount, bt.currency, bt.bank_ref,
+            bt.variable_symbol, bt.constant_symbol, bt.specific_symbol, bt.counterparty_account,
+            bt.counterparty_bank, bt.counterparty_name, bt.description" . $fioFields . "
+            FROM bank_transactions bt WHERE bt.statement_id IN (" . implode(',', $ids) . ")
+            AND bt.source = 'statement' AND bt.posted_at > ? AND bt.posted_at <= ? ORDER BY bt.posted_at, bt.id");
+        $query->execute([$after, $to]);
         return $query->fetchAll(PDO::FETCH_ASSOC);
     }
 
@@ -213,9 +243,141 @@ final class StatementBalanceService
         foreach ($statements as $row) {
             $date = substr((string) $row['statement_date'], 0, 10);
             if ($date >= $from) break;
-            if (BankStatementSource::isBalanceAnchor((string) $row['source']) && $row['curr_balance'] !== null) $anchorDate = $date;
+            if (self::isAnchorRow($row) && $row['curr_balance'] !== null) $anchorDate = $date;
         }
         return $anchorDate ?? '1000-01-01';
+    }
+
+    /**
+     * Je tenhle řádek doložený stav účtu, kterým se smí kotvit zůstatek?
+     *
+     * Vedle zdrojů, které jsou kotvou vždycky ({@see BankStatementSource::isBalanceAnchor()}),
+     * sem patří i STAŽENÝ výpis z bankovního API, který nese OBA zůstatky. Strojový feed
+     * obvykle vrací jen přírůstek pohybů bez zůstatků — proto `bank_api` mezi zdroji-kotvami
+     * není. Když ale konektor předá skutečný výpis banky se zůstatky (KB Plus, ČSOB), je to
+     * stejně doložený stav jako ručně nahrané GPC. Bez toho nemá nově napojený účet čím
+     * kotvit: zůstatky se sice v řádku ukládají, ale nepoužily se, takže měsíc zůstal
+     * `missing_anchor` a export GPC navždy zablokovaný.
+     *
+     * Měsíční projekce zůstatky ani soubor sama nemá. Doloží je až přiložené PDF výpisu,
+     * jehož zůstatky přečetl parser: nese je jen tehdy, viz
+     * {@see \MyInvoice\Action\Bank\BankStatementAction::attachParsedPdf()}.
+     *
+     * @param array<string,mixed> $row
+     */
+    private static function isAnchorRow(array $row): bool
+    {
+        if (BankStatementSource::isBalanceAnchor((string) $row['source'])) return true;
+        return (string) $row['source'] === 'bank_api'
+            && (!empty($row['has_file']) || !empty($row['has_pdf']))
+            && $row['prev_balance'] !== null
+            && $row['curr_balance'] !== null;
+    }
+
+    /**
+     * Doplní konečný zůstatek výpisu staženého z API v průběhu dne na stav konce dne.
+     *
+     * Automatická synchronizace stahuje období do dneška a banka (Fio) vrací jako konečný
+     * zůstatek stav v okamžiku stažení. Pohyb, který přijde později téhož dne, už v něm
+     * není: dva výpisy téhož dne pak nesly různý „konečný“ stav (konflikt) a jediný ranní
+     * stav nesouhlasil s pohyby celého dne (falešný rozdíl). Pohyb se ukládá k výpisu, ve
+     * kterém se objevil poprvé, a stažení přibývají s rostoucím id. Pohyb dne výpisu, který
+     * poprvé přineslo až pozdější STAŽENÍ, proto ve staženém stavu chybí a přičte se k němu.
+     * Jen pohyb téhož dne: dřívější pohyb mohlo poprvé přinést pozdější stažení delšího
+     * období (ruční synchronizace), i když ho stav kratšího stažení už obsahoval. Nahrané
+     * GPC/PDF se nepřičítá: jeho pohyb mohl v API chybět, i když ho banka do stavu už
+     * započetla, a rozdíl má zůstat vidět.
+     *
+     * Doplňují se jen výpisy, které výpočet období `$from`–`$to` použije: od poslední kotvy
+     * před ním.
+     *
+     * @param list<array<string,mixed>> $statements výpisy jednoho účtu
+     * @return list<array<string,mixed>>
+     */
+    private function withDayEndBalances(array $statements, string $from, string $to): array
+    {
+        $start = $from;
+        foreach ($statements as $row) {
+            $date = substr((string) $row['statement_date'], 0, 10);
+            if ($date < $from && self::isAnchorRow($row) && $row['curr_balance'] !== null) $start = $date;
+        }
+        $intraday = [];
+        foreach ($statements as $index => $row) {
+            $date = substr((string) $row['statement_date'], 0, 10);
+            if ($date >= $start && $date <= $to && self::isIntradayDownload($row)) $intraday[$index] = $date;
+        }
+        if ($intraday === []) return $statements;
+        $firstId = min(array_map(static fn (int $index): int => (int) $statements[$index]['id'], array_keys($intraday)));
+        // Pozdější stažení, než dovoluje délka období synchronizace, pohyb období nepřinese.
+        $last = (new \DateTimeImmutable($to))->modify('+' . BankConnectionService::MAX_AUTOMATIC_DAYS . ' days')->format('Y-m-d');
+        $downloads = [];
+        foreach ($statements as $row) {
+            $date = substr((string) $row['statement_date'], 0, 10);
+            if ((int) $row['id'] > $firstId && (string) $row['source'] === 'bank_api' && !empty($row['has_file'])
+                && $date >= $start && $date <= $last) {
+                $downloads[] = (int) $row['id'];
+            }
+        }
+        if ($downloads === []) return $statements;
+        $query = $this->db->pdo()->prepare('SELECT bt.statement_id, bt.posted_at, SUM(bt.amount) AS amount
+            FROM bank_transactions bt
+            WHERE bt.statement_id IN (' . implode(',', $downloads) . ") AND bt.source = 'statement'
+              AND bt.posted_at >= ? AND bt.posted_at <= ?
+            GROUP BY bt.statement_id, bt.posted_at");
+        $query->execute([$start, $to]);
+        $later = $query->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($intraday as $index => $date) {
+            $id = (int) $statements[$index]['id'];
+            $balance = self::cents($statements[$index]['curr_balance']);
+            foreach ($later as $row) {
+                if ((int) $row['statement_id'] > $id && substr((string) $row['posted_at'], 0, 10) === $date) {
+                    $balance += self::cents($row['amount']);
+                }
+            }
+            $statements[$index]['curr_balance'] = number_format($balance / 100, 2, '.', '');
+        }
+        return $statements;
+    }
+
+    /**
+     * Stáhl se výpis z bankovního API se zůstatkem dřív, než jeho poslední den skončil?
+     *
+     * Výpis s vlastními obraty od banky se nedoplňuje: jeho rovnici zůstatků hlídá výpočet.
+     *
+     * @param array<string,mixed> $row
+     */
+    private static function isIntradayDownload(array $row): bool
+    {
+        $importedAt = (string) ($row['imported_at'] ?? '');
+        return (string) $row['source'] === 'bank_api'
+            && !empty($row['has_file'])
+            && $row['curr_balance'] !== null
+            && $row['credit_total'] === null && $row['debit_total'] === null
+            && $importedAt !== ''
+            && substr($importedAt, 0, 10) <= substr((string) $row['statement_date'], 0, 10);
+    }
+
+    /**
+     * Leží v měsíci pohyb PŘED tímhle výpisem, který výpis sám nepokrývá?
+     *
+     * Počáteční zůstatek výpisu platí k začátku JEHO období, ne nutně k prvnímu dni
+     * měsíce. Vlastní pohyby výpisu jsou v pořádku — leží uvnitř jeho období. Cizí pohyb
+     * před ním ale znamená, že výpis začíná až uvnitř měsíce, takže jeho počáteční
+     * zůstatek ty dřívější pohyby UŽ OBSAHUJE. Otevřít jím měsíc znamená započítat je
+     * dvakrát: přesně tak vznikl počáteční zůstatek 10 000 Kč u nově napojeného účtu,
+     * který reálně začínal na nule. Radši zůstaneme bez kotvy než s tiše posunutým
+     * počátečním stavem.
+     *
+     * @param list<array<string,mixed>> $transactions
+     */
+    private static function hasForeignMovementBefore(array $transactions, string $from, string $date, int $statementId): bool
+    {
+        foreach ($transactions as $row) {
+            $posted = substr((string) $row['posted_at'], 0, 10);
+            if ($posted < $from || $posted >= $date) continue;
+            if ((int) ($row['statement_id'] ?? 0) !== $statementId) return true;
+        }
+        return false;
     }
 
     private function readSnapshot(int $supplierId, int $statementId): array
@@ -231,7 +393,9 @@ final class StatementBalanceService
         $statements = array_values(array_filter($statements, static fn (array $row): bool =>
             $row['currency'] === $selected['currency'] && BankStatementSource::isStatement((string) $row['source'])
             && AuthoritativeTransactionReconciler::account((string) $row['account_number'], (string) $row['bank_code']) === $key));
-        return $this->calculateSnapshot($selected, $statements, null, $this->adviceMemberships($statements));
+        $to = substr((string) $selected['statement_date'], 0, 10);
+        $statements = $this->withDayEndBalances($statements, substr($to, 0, 7) . '-01', $to);
+        return $this->calculateSnapshot($selected, $statements, null, $this->adviceMemberships($statements), $this->loadFioPdf($supplierId, $selected));
     }
 
     private function calculateSnapshot(
@@ -239,11 +403,43 @@ final class StatementBalanceService
         array $statements,
         ?array $preloadedTransactions = null,
         array $adviceMemberships = [],
+        ?string $fioPdf = null,
     ): array
     {
         $key = AuthoritativeTransactionReconciler::account((string) $selected['account_number'], (string) $selected['bank_code']);
         $to = substr((string) $selected['statement_date'], 0, 10);
         $from = substr($to, 0, 7) . '-01';
+        $monthOpening = null;
+        $fioBalanceDifference = null;
+        if ($fioPdf !== null) {
+            $previousDay = (new \DateTimeImmutable($from))->modify('-1 day')->format('Y-m-d');
+            $fioTransactions = $preloadedTransactions ?? $this->readTransactions($statements, $previousDay, $to, (int) $selected['id']);
+            $verified = FioMonthlyStatementEvidence::verify($selected, $fioPdf, $fioTransactions, $from, $to);
+            if ($verified !== null) {
+                $monthOpening = self::cents($verified['statement']['prev_balance']);
+                if ($selected['curr_balance'] !== null) {
+                    $closingDifference = self::cents($selected['curr_balance']) - self::cents($verified['statement']['curr_balance']);
+                    $fioBalanceDifference = $closingDifference === 0 ? null : $closingDifference;
+                }
+                foreach ($statements as $row) {
+                    if ($row['statement_date'] !== $previousDay || $row['curr_balance'] === null || !self::isAnchorRow($row)
+                        || $row['source'] === 'import'
+                        || ($row['source'] === 'gpc' && (empty($row['statement_number']) || $row['statement_number'] === '000'))) {
+                        continue;
+                    }
+                    $previousClosing = self::cents($row['curr_balance']);
+                    if ($previousClosing !== $monthOpening) {
+                        $fioBalanceDifference = $previousClosing - $monthOpening;
+                        break;
+                    }
+                }
+                $statements = array_map(
+                    static fn (array $row) => (int) $row['id'] === (int) $selected['id'] ? $verified['statement'] : $row,
+                    array_filter($statements, static fn (array $row) => $row['statement_date'] >= $from),
+                );
+                $preloadedTransactions = $verified['transactions'];
+            }
+        }
         $anchorDate = null;
         $anchor = null;
         $confirmed = null;
@@ -251,16 +447,28 @@ final class StatementBalanceService
         $checkpoints = [];
         $unverifiedPdf = false;
         $hasKnownBalance = false;
+        // Existoval účet v evidenci UŽ PŘED tímhle měsícem? Když ne, jeho historie tímhle
+        // měsícem začíná a měsíc se otevírá na nule — a to i tehdy, když nějaký zůstatek
+        // známe zevnitř měsíce. Přesně tak vypadá první výpis po napojení účtu: banka
+        // pošle výpis za JEDEN den uprostřed měsíce, jeho počáteční zůstatek je stav
+        // uprostřed měsíce (ne na začátku), a bez tohohle rozlišení zůstal měsíc bez kotvy
+        // a export GPC zablokovaný navždy.
+        $historyBefore = false;
         $latestBalanceDate = null;
         foreach ($statements as $row) {
             $date = substr($row['statement_date'], 0, 10);
             if ($date > $to) continue;
             if ($row['curr_balance'] !== null || $row['prev_balance'] !== null) $hasKnownBalance = true;
-            if ($row['source'] === 'bank_api' && $row['has_pdf'] && $date >= $from) $unverifiedPdf = true;
-            if (!BankStatementSource::isBalanceAnchor((string) $row['source']) || $row['curr_balance'] === null) continue;
+            if ($date < $from) $historyBefore = true;
+            // PDF bez přečtených zůstatků nejde s pohyby porovnat. Přečtené je kontrolní bod níže.
+            if ($row['source'] === 'bank_api' && $row['has_pdf'] && $row['curr_balance'] === null && $date >= $from) $unverifiedPdf = true;
+            if (!self::isAnchorRow($row) || $row['curr_balance'] === null) continue;
             $latestBalanceDate = $date;
             $balance = self::cents($row['curr_balance']);
-            if ($row['prev_balance'] !== null && $row['credit_total'] !== null && $row['debit_total'] !== null
+            // Obraty měsíční projekce počítáme z pohybů, nejsou údajem banky. Rozdíl proti
+            // zůstatkům z PDF je chybějící pohyb a má se ukázat jako rozdíl, ne jako konflikt.
+            $ownTotals = $row['source'] !== 'bank_api' || !empty($row['has_file']);
+            if ($ownTotals && $row['prev_balance'] !== null && $row['credit_total'] !== null && $row['debit_total'] !== null
                 && self::cents($row['prev_balance']) + self::cents($row['credit_total']) - self::cents($row['debit_total']) !== $balance) {
                 throw new \InvalidArgumentException('balance_conflict');
             }
@@ -281,29 +489,24 @@ final class StatementBalanceService
         }
         if ($conflict) throw new \InvalidArgumentException('balance_conflict');
         $after = self::transactionLowerBound($statements, $from);
-        if ($preloadedTransactions === null) {
-            $ids = array_map(static fn (array $row): int => (int) $row['id'], $statements);
-            $tx = $this->db->pdo()->prepare("SELECT bt.id, bt.statement_id, bt.posted_at, bt.amount, bt.currency, bt.bank_ref,
-            bt.variable_symbol, bt.constant_symbol, bt.specific_symbol, bt.counterparty_account,
-            bt.counterparty_bank, bt.counterparty_name, bt.description
-            FROM bank_transactions bt WHERE bt.statement_id IN (" . implode(',', $ids) . ")
-            AND bt.source = 'statement' AND bt.posted_at > ? AND bt.posted_at <= ? ORDER BY bt.posted_at, bt.id");
-            $tx->execute([$after, $to]);
-            $preloadedTransactions = $tx->fetchAll(PDO::FETCH_ASSOC);
-        }
+        $preloadedTransactions ??= $this->readTransactions($statements, $after, $to);
         // Bez stavu z dřívějška: historie účtu začíná prvním výpisem se stavem. Leží-li v tomto
         // měsíci, počáteční stav nese on sám (typicky první výpis převzatý z jiného programu).
         $firstOpening = null;
-        if ($anchor === null) {
+        if ($anchor === null && $monthOpening === null) {
             foreach ($statements as $row) {
-                if (!BankStatementSource::isBalanceAnchor((string) $row['source']) || $row['prev_balance'] === null) continue;
+                if (!self::isAnchorRow($row) || $row['prev_balance'] === null) continue;
                 $date = substr((string) $row['statement_date'], 0, 10);
-                if ($date >= $from && $date <= $to) $firstOpening = self::cents($row['prev_balance']);
+                if ($date >= $from && $date <= $to
+                    && !self::hasForeignMovementBefore($preloadedTransactions, $from, $date, (int) $row['id'])) {
+                    $firstOpening = self::cents($row['prev_balance']);
+                }
                 break;
             }
         }
-        $opening = $anchor ?? $firstOpening ?? (
-            $selected['source'] === 'bank_api' && !$hasKnownBalance && empty($selected['has_csob_advice']) ? 0 : null
+        $opening = $monthOpening ?? $anchor ?? $firstOpening ?? (
+            $selected['source'] === 'bank_api' && (!$hasKnownBalance || !$historyBefore)
+                && empty($selected['has_csob_advice']) ? 0 : null
         );
         $adviceCheckpoint = null;
         if ($confirmed === null && !empty($selected['has_csob_advice'])) {
@@ -337,6 +540,7 @@ final class StatementBalanceService
             if ($amount >= 0) $credit += $amount; else $debit -= $amount;
             $transactions[] = $row;
         }
+        $unexplained = null;
         $closing = $opening === null ? null : $opening + $credit - $debit;
         if ($closing === null && $confirmed !== null && !empty($selected['has_csob_advice'])) {
             $closing = $confirmed;
@@ -358,12 +562,19 @@ final class StatementBalanceService
                     $adviceClosing += self::cents($row['amount']);
                 }
             }
+            // Banka v avízu hlásí svůj vlastní zůstatek. Liší-li se od zůstatku
+            // dopočteného z evidovaných pohybů, něco v evidenci chybí (nebo přebývá) —
+            // typicky pohyb, který se nenačetl. Dřív se rozdíl jen tiše spolkl
+            // zahozením počátečního stavu a výpis tvářil, že je vše v pořádku.
+            if ($closing !== null && $adviceClosing !== null && $closing !== $adviceClosing) {
+                $unexplained = $adviceClosing - $closing;
+            }
             if ($closing !== $adviceClosing) $opening = null;
             $closing = $adviceClosing;
         }
-        $difference = $closing === null || $confirmed === null ? null : $confirmed - $closing;
-        $checkpointMismatch = false;
-        if ($opening !== null) {
+        $difference = $fioBalanceDifference ?? ($closing === null || $confirmed === null ? null : $confirmed - $closing);
+        $checkpointMismatch = $fioBalanceDifference !== null;
+        if ($opening !== null && !$checkpointMismatch) {
             foreach ($checkpoints as $date => $balance) {
                 $calculated = $opening;
                 foreach ($transactions as $row) {
@@ -387,14 +598,16 @@ final class StatementBalanceService
                 if ((int) $covered === count($transactionIds)) $bankStatementId = (int) $row['id'];
             }
         }
-        if ($unverifiedPdf && $bankStatementId === null) throw new \InvalidArgumentException('balance_pdf_unverified');
+        if ($unverifiedPdf && $bankStatementId === null && $monthOpening === null) throw new \InvalidArgumentException('balance_pdf_unverified');
         return ['account_number' => substr($key, 5), 'bank_code' => substr($key, 0, 4), 'currency' => $selected['currency'],
             'from' => $from, 'to' => $to, 'anchor_date' => $anchorDate,
             'opening' => $opening === null ? null : $opening / 100, 'closing' => $closing === null ? null : $closing / 100,
             'credit' => $credit / 100, 'debit' => $debit / 100,
             'confirmed_closing' => $confirmed === null ? null : $confirmed / 100,
             'bank_statement_id' => $bankStatementId,
+            ...($monthOpening === null ? [] : ['fio_month_verified' => true]),
             'difference' => $difference === null ? null : $difference / 100,
+            'unexplained_difference' => $unexplained === null ? null : $unexplained / 100,
             'status' => $closing === null ? 'missing_anchor' : ($checkpointMismatch ? 'mismatch' : ($confirmed === null ? 'calculated' : 'confirmed')),
             'transactions' => $transactions];
     }

@@ -14,16 +14,34 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlOutcome;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlPassability;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlSourceCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1ControlEvaluator;
-use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1ControlValidator;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
+use MyInvoice\Tests\Support\JmhzControlValidatorFactory;
 use PHPUnit\Framework\TestCase;
 
 final class JmhzScenario1ControlValidatorTest extends TestCase
 {
-    public function testCleanSubmissionHasNoFailedControl(): void
+    public function testBaselineControlReport(): void
     {
         $report = $this->validate(JmhzXmlSample::minimal());
 
+        $this->assertCleanSubmissionHasNoFailedControl($report);
+        $this->assertUnimplementedBlockingControlKeepsSubmissionUnready($report);
+        $this->assertControl333IsEvaluatedByItsRule($report);
+        $this->assertFullMonthOfInsuranceDaysPassesDespiteLiteralFormula($report);
+        $this->assertGovTalkVariableSymbolIsNotEvaluatedWithoutEnvelope($report);
+        $this->assertRegistryControlsAreReportedAsNotEvaluable($report);
+        $this->assertControlWithoutAnyPresentAttributeIsNotApplicable($report);
+        $this->assertEveryCatalogControlGetsExactlyOneDisposition($report);
+        $this->assertCatalogPinIsCarriedIntoTheReport($report);
+        $this->assertZeroTaxBonusWithoutDeclarationIsAccepted($report);
+        $this->assertControlThatReadsNothingIsNotReportedAsPassed($report);
+        $this->assertControlStandingOnAnUnmappedAttributeIsNotEvaluable($report);
+    }
+
+    private function assertCleanSubmissionHasNoFailedControl(JmhzControlEvaluationReport $report): void
+    {
         self::assertSame([], array_map(
             static fn (JmhzControlFinding $finding): int => $finding->controlId,
             $report->blocking(),
@@ -38,10 +56,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
      * kterou na podání umíme vztáhnout a neumíme vyhodnotit, podání není
      * připravené k odeslání.
      */
-    public function testUnimplementedBlockingControlKeepsSubmissionUnready(): void
+    private function assertUnimplementedBlockingControlKeepsSubmissionUnready(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         if ($report->coverageGaps() === []) {
             self::assertTrue($report->submittable());
 
@@ -57,17 +73,15 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         }
     }
 
-    public function testOfficialControl333SourceAnomalyIsLeftToTheCsszProtocol(): void
+    /**
+     * Katalog 1.4.2.11 sjednotil atributy kontroly 333 s pravidlem, takže se
+     * vyhodnocuje lokálně a nad bezvadným podáním projde.
+     */
+    private function assertControl333IsEvaluatedByItsRule(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-        $finding = array_values(array_filter(
-            $report->findings,
-            static fn (JmhzControlFinding $finding): bool => $finding->controlId === 333,
-        ))[0];
-
-        self::assertSame(JmhzControlOutcome::NotEvaluable, $finding->outcome);
-        self::assertStringContainsString('rozporné odkazy', $finding->message);
-        self::assertNotContains($finding, $report->coverageGaps());
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($report, 333)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($report, 368)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($report, 369)->outcome);
     }
 
     /**
@@ -282,6 +296,187 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         self::assertSame(JmhzControlOutcome::Passed, $this->finding($report, 215)->outcome);
     }
 
+    /**
+     * Kontroly 126, 214, 230 a 312 — roční obdoby měsíčních kontrol dětí nad
+     * výsledkem ročního zúčtování. Neměly implementaci, takže každé podání
+     * s ročním zvýhodněním na dítě skončilo na mezeře v pokrytí.
+     */
+    public function testCompleteAnnualChildCreditPassesItsControls(): void
+    {
+        $report = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '2015-04-11', '111111111111'),
+            $this->annualChild('Petr', 'Novák', '2017-06-03', 'NN2222222222'),
+            $this->annualChild('Eva', 'Nováková', '2019-08-05', 'NNNNNNNNNNNN'),
+        ]));
+
+        foreach ([126, 214, 230, 312] as $controlId) {
+            self::assertSame(
+                JmhzControlOutcome::Passed,
+                $this->finding($report, $controlId)->outcome,
+                "Kontrola {$controlId} neprošla nad úplným ročním blokem dětí.",
+            );
+        }
+    }
+
+    public function testAnnualChildOrderMustFormASequenceInEveryMonth(): void
+    {
+        $gap = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '2015-04-11', '111111222222'),
+        ]));
+        self::assertContains(312, $this->failedIds($gap));
+        self::assertStringContainsString('7. měsíci', $this->finding($gap, 312)->message);
+
+        $unclaimed = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '2015-04-11', '111111NNNNNN'),
+            $this->annualChild('Petr', 'Novák', '2017-06-03', '222222222222'),
+        ]));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($unclaimed, 312)->outcome);
+    }
+
+    public function testAnnualChildOrderCollisionInOneMonthIsReported(): void
+    {
+        $report = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '2015-04-11', '111111111111'),
+            $this->annualChild('Petr', 'Novák', '2017-06-03', 'NNNNNNNNNNN1'),
+        ]));
+
+        self::assertContains(230, $this->failedIds($report));
+        self::assertStringContainsString('12. měsíci', $this->finding($report, 230)->message);
+        self::assertSame(JmhzControlPassability::Passable, $this->finding($report, 230)->passability);
+    }
+
+    /**
+     * Rok zúčtování je rok před únorovým hlášením (2025). Dítě narozené
+     * 1. 3. 1999 má 26. narozeniny 1. 3. 2025, takže za březen už uplatnit
+     * nejde, za únor ještě ano.
+     */
+    public function testAnnualChildAgedTwentySixOnFirstDayOfClaimedMonthIsRefused(): void
+    {
+        $february = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '1999-03-01', '11NNNNNNNNNN'),
+        ]));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($february, 214)->outcome);
+
+        $march = $this->validate($this->annualChildCreditXml([
+            $this->annualChild('Jana', 'Nováková', '1999-03-01', '111NNNNNNNNN'),
+        ]));
+        self::assertContains(214, $this->failedIds($march));
+        self::assertStringContainsString('3. měsíce', $this->finding($march, 214)->message);
+    }
+
+    public function testAnnualOtherHouseholdCaregiverRequiresCompleteIdentity(): void
+    {
+        $caregiver = static fn (string $birth): string => '<form:jineOsoby><form:jinaOsoba>'
+            . '<form:osoba><form:jmeno>Petr</form:jmeno><form:prijmeni>Novák</form:prijmeni>'
+            . $birth . '</form:osoba>'
+            . '<form:mesiceVyzivovani>AAAAAAAAAAAA</form:mesiceVyzivovani>'
+            . '</form:jinaOsoba></form:jineOsoby>';
+
+        $incomplete = $this->validate($this->annualChildCreditXml(
+            otherCaregiver: true,
+            caregiverXml: $caregiver(''),
+        ));
+        self::assertContains(126, $this->failedIds($incomplete));
+
+        $complete = $this->validate($this->annualChildCreditXml(
+            otherCaregiver: true,
+            caregiverXml: $caregiver('<form:datumNarozeni>1985-03-07</form:datumNarozeni>'),
+        ));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($complete, 126)->outcome);
+    }
+
+    /**
+     * Kontrola 7 — 10023 je součet 10478 (u `cinnostKS` a pěstouna 10477)
+     * přes součásti. Propustná (cJMHZ), takže nesoulad je varování.
+     */
+    public function testEmployerBaseMustMatchTheSumOfAffectedForms(): void
+    {
+        self::assertSame(
+            JmhzControlOutcome::Passed,
+            $this->finding($this->validate(JmhzXmlSample::minimal()), 7)->outcome,
+        );
+
+        $twoForms = $this->validate(JmhzXmlSample::twoForms());
+        self::assertContains(7, $this->failedIds($twoForms));
+        self::assertSame(JmhzControlPassability::Passable, $this->finding($twoForms, 7)->passability);
+
+        $statutory = str_replace(
+            ['<form:bezPriznaku>', '</form:bezPriznaku>'],
+            ['<form:cinnostKS>', '</form:cinnostKS>'],
+            preg_replace(
+                '~\s*<form:vymerovaciZakladParagraf5>.*?</form:vymerovaciZakladParagraf5>~s',
+                '',
+                JmhzXmlSample::minimal(),
+            ) ?? '',
+        );
+        self::assertSame(
+            JmhzControlOutcome::Passed,
+            $this->finding($this->validate($statutory), 7)->outcome,
+        );
+    }
+
+    /**
+     * Kontrola 59 — vyměřovací základ ELDP podle kódu a dob. Dřív stála mezi
+     * nevyhodnotitelnými s odůvodněním, že první profil nevykazuje vyloučené
+     * doby, přestože je serializér vykazuje.
+     */
+    public function testEldpAssessmentBaseFollowsTheCodeAndDays(): void
+    {
+        $section = static fn (
+            string $code,
+            string $from,
+            string $to,
+            int $days,
+            ?int $base,
+            string $tail = '',
+        ): string => '<form:eldp><form:kod>' . $code . '</form:kod>'
+            . '<form:platnostOd>' . $from . '</form:platnostOd>'
+            . '<form:platnostDo>' . $to . '</form:platnostDo>'
+            . '<form:pocetDnu>' . $days . '</form:pocetDnu>'
+            . ($base === null ? '' : '<form:vymerovaciZaklad>' . $base . '</form:vymerovaciZaklad>')
+            . $tail . '</form:eldp>';
+        $report = fn (string $sections): JmhzControlEvaluationReport => $this->validate(
+            JmhzXmlSample::document(JmhzXmlSample::form(
+                '1000000001',
+                '2000000000000000000001',
+                eldp: $sections,
+            )),
+        );
+
+        self::assertSame(
+            JmhzControlOutcome::Passed,
+            $this->finding($report($section('1++', '2026-07-01', '2026-07-31', 31, 1000)), 59)->outcome,
+        );
+
+        $withoutBase = $report($section('1P+', '2026-07-01', '2026-07-31', 0, null));
+        self::assertContains(59, $this->failedIds($withoutBase));
+        self::assertStringContainsString('1. část', $this->finding($withoutBase, 59)->message);
+
+        $wholeMonthExcluded = $report($section(
+            '1++',
+            '2026-07-01',
+            '2026-07-31',
+            31,
+            1000,
+            '<form:vylouceneDny><form:vylouceneDobyCelkem>31</form:vylouceneDobyCelkem>'
+                . '<form:docasNeschopnost>31</form:docasNeschopnost></form:vylouceneDny>',
+        ));
+        self::assertStringContainsString('2. část', $this->finding($wholeMonthExcluded, 59)->message);
+
+        $zeroDays = $report($section('1++', '2026-07-01', '2026-07-31', 0, 500));
+        self::assertStringContainsString('5. část', $this->finding($zeroDays, 59)->message);
+
+        $pensionAge = static fn (int $before, int $after): string
+            => $section('1++', '2026-07-01', '2026-07-15', 15, $before)
+                . $section('1D+', '2026-07-16', '2026-07-31', 16, $after);
+        $split = $report($pensionAge(500, 500));
+        self::assertStringContainsString('3. část', $this->finding($split, 59)->message);
+        self::assertSame(
+            JmhzControlOutcome::Passed,
+            $this->finding($report($pensionAge(0, 1000)), 59)->outcome,
+        );
+    }
+
     public function testPersonIdentifierChecksumIsEnforced(): void
     {
         $report = $this->validate(str_replace(
@@ -339,10 +534,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
      * ale 31 dnů pojištění, ne 30 — doslovné znění by neprošlo ani bezvadné
      * hlášení za celý měsíc, takže se interval počítá včetně krajních dnů.
      */
-    public function testFullMonthOfInsuranceDaysPassesDespiteLiteralFormula(): void
+    private function assertFullMonthOfInsuranceDaysPassesDespiteLiteralFormula(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         self::assertNotContains(134, $this->blockingIds($report));
     }
 
@@ -394,9 +587,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         self::assertContains(90, $this->blockingIds($report));
     }
 
-    public function testGovTalkVariableSymbolIsNotEvaluatedWithoutEnvelope(): void
+    private function assertGovTalkVariableSymbolIsNotEvaluatedWithoutEnvelope(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
         $finding = $this->finding($report, 355);
 
         self::assertSame(JmhzControlOutcome::NotEvaluable, $finding->outcome);
@@ -426,10 +618,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
      * Kontroly proti registru ČSSZ se nesmí vydávat za splněné. Pro uživatele
      * je rozdíl mezi „ověřeno" a „ověří až ČSSZ" podstatný.
      */
-    public function testRegistryControlsAreReportedAsNotEvaluable(): void
+    private function assertRegistryControlsAreReportedAsNotEvaluable(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         foreach ([143, 261, 262, 263, 264, 326] as $controlId) {
             self::assertSame(
                 JmhzControlOutcome::NotEvaluable,
@@ -439,9 +629,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         }
     }
 
-    public function testControlWithoutAnyPresentAttributeIsNotApplicable(): void
+    private function assertControlWithoutAnyPresentAttributeIsNotApplicable(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
         $projection = \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzAttributeProjection
             ::fromXml(JmhzXmlSample::minimal());
         // Vlastní implementace smí prohlásit kontrolu za nedopadající i z jiného
@@ -470,9 +659,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         }
     }
 
-    public function testEveryCatalogControlGetsExactlyOneDisposition(): void
+    private function assertEveryCatalogControlGetsExactlyOneDisposition(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
         $catalog = JmhzControlSourceCatalog::load();
         $seen = [];
         foreach ($report->findings as $finding) {
@@ -549,10 +737,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         }
     }
 
-    public function testCatalogPinIsCarriedIntoTheReport(): void
+    private function assertCatalogPinIsCarriedIntoTheReport(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         self::assertSame(JmhzControlSourceCatalog::CATALOG_KEY, $report->catalogKey);
         self::assertSame(
             JmhzControlSourceCatalog::MANIFEST_SHA256,
@@ -675,10 +861,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
      * Vykázaná nula slevu neuplatňuje. Katalog zakazuje „nabývat hodnot",
      * ne uvést nulu — jinak by neprošel ani zaměstnanec bez prohlášení.
      */
-    public function testZeroTaxBonusWithoutDeclarationIsAccepted(): void
+    private function assertZeroTaxBonusWithoutDeclarationIsAccepted(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         self::assertNotContains(244, $this->failedIds($report));
     }
 
@@ -691,6 +875,37 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         ));
 
         self::assertContains(248, $this->failedIds($report));
+    }
+
+    /** @return iterable<string,array{string}> */
+    public static function nonPrimaryFormTypes(): iterable
+    {
+        yield 'činnost KS' => ['cinnostKS'];
+        yield 'odložený příjem' => ['odlozenyPrijem'];
+    }
+
+    /**
+     * IN37 (10495 = NE) odebírá souhrnná data zaměstnance i z formulářů
+     * činnosti KS a odloženého příjmu: kontrola 248 je u druhého vztahu
+     * téže osoby odmítne, u primárního vztahu je ponechá.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('nonPrimaryFormTypes')]
+    public function testSummaryDataOnNonPrimaryEmploymentIsRefusedOnOtherForms(string $formType): void
+    {
+        $secondary = str_replace(
+            ['<form:bezPriznaku>', '</form:bezPriznaku>'],
+            ["<form:{$formType}>", "</form:{$formType}>"],
+            JmhzXmlSample::form('1000000012', '2000000000000000000002', primary: false),
+        );
+        $report = $this->validate(JmhzXmlSample::document(
+            JmhzXmlSample::form('1000000001', '2000000000000000000001') . $secondary,
+            formCount: 4,
+        ));
+        self::assertContains(248, $this->failedIds($report));
+
+        $primary = str_replace('<primarniPpv>false</primarniPpv>', '<primarniPpv>true</primarniPpv>', $secondary);
+        $report = $this->validate(JmhzXmlSample::document($primary, formCount: 2));
+        self::assertNotContains(248, $this->failedIds($report));
     }
 
     public function testDeclaredFormCountMustMatchReality(): void
@@ -964,13 +1179,35 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
     }
 
     /**
+     * Kontroly 103 a 81 — uživatel dočasného přidělení identifikovaný rodným
+     * číslem (10457) je třetí přípustná identifikace a rodné číslo musí
+     * splnit modulo. Kontrola 81 dřív implementaci neměla.
+     */
+    public function testTemporaryAssignmentUserBirthNumberMustSatisfyModulo(): void
+    {
+        $xml = static fn (string $birthNumber): string => str_replace(
+            '<form:docasnePrideleniEvidovano>false</form:docasnePrideleniEvidovano>',
+            '<form:docasnePrideleniEvidovano>true</form:docasnePrideleniEvidovano>'
+                . '<form:docasnePrideleni><form:uzivatel><form:rodneCislo>' . $birthNumber
+                . '</form:rodneCislo></form:uzivatel></form:docasnePrideleni>',
+            JmhzXmlSample::minimal(),
+        );
+
+        $valid = $this->validate($xml('1504110003'));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($valid, 81)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($valid, 103)->outcome);
+
+        $invalid = $this->validate($xml('1504110004'));
+        self::assertContains(81, $this->failedIds($invalid));
+        self::assertStringNotContainsString('1504110004', $this->finding($invalid, 81)->message);
+    }
+
+    /**
      * Kontrola, jejíž vstupy v podání nejsou, se nesmí hlásit jako splněná.
      * „Prošlo" a „nebylo co číst" jsou dvě různé odpovědi.
      */
-    public function testControlThatReadsNothingIsNotReportedAsPassed(): void
+    private function assertControlThatReadsNothingIsNotReportedAsPassed(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         // 23 porovnává neodpracované hodiny s dovolenou; první profil ani
         // jedno nevykazuje, takže kontrola nemá co číst.
         self::assertSame(
@@ -984,10 +1221,8 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
      * takže se z podání nedá přečíst. Kontrola 133 se proto nesmí tvářit,
      * že něco ověřila.
      */
-    public function testControlStandingOnAnUnmappedAttributeIsNotEvaluable(): void
+    private function assertControlStandingOnAnUnmappedAttributeIsNotEvaluable(JmhzControlEvaluationReport $report): void
     {
-        $report = $this->validate(JmhzXmlSample::minimal());
-
         self::assertSame(
             JmhzControlOutcome::NotEvaluable,
             $this->finding($report, 133)->outcome,
@@ -1326,6 +1561,241 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
     }
 
     /**
+     * Kontrola 22 (katalog 1.4.2.10) je nepropustná DIS kontrola bez
+     * atributu, který by v podání chyběl, takže dopadá na KAŽDÉ podání. Bez
+     * vědomého zařazení mezi lokálně neověřitelné by skončila jako nepokrytá
+     * a zablokovala by odeslání všeho.
+     */
+    /**
+     * Kontrola 368 (katalog 1.4.2.11): dny pojištění ELDP sekce nesmí
+     * přesáhnout platnost jejího kódu. Interval se počítá včetně krajních
+     * dnů jako ve vzoru Pokynů 1.4.14, Příloha A (1. 2. až 28. 2. = 28 dnů),
+     * takže 15 dnů za 1. až 15. 7. projde a 16 dnů ne. Je to jediné čtení
+     * katalogu, se kterým projdou vzory, proto není mezi odchylkami.
+     */
+    public function testEldpDaysMustFitTheCodeValidityIncludingBothEnds(): void
+    {
+        $sections = static fn (int $days): string => <<<XML
+                              <form:eldp>
+                                <form:kod>1++</form:kod>
+                                <form:platnostOd>2026-07-01</form:platnostOd>
+                                <form:platnostDo>2026-07-15</form:platnostDo>
+                                <form:pocetDnu>{$days}</form:pocetDnu>
+                                <form:vymerovaciZaklad>1000</form:vymerovaciZaklad>
+                              </form:eldp>
+            XML;
+        $xml = static fn (int $days): string => JmhzXmlSample::document(
+            JmhzXmlSample::form('1000000001', '2000000000000000000001', eldp: $sections($days)),
+            formCount: 1,
+        );
+
+        $exact = $this->finding($this->validate($xml(15)), 368);
+        self::assertSame(JmhzControlOutcome::Passed, $exact->outcome);
+
+        $report = $this->validate($xml(16));
+        $finding = $this->finding($report, 368);
+        self::assertSame(JmhzControlOutcome::Failed, $finding->outcome);
+        self::assertSame(JmhzControlPassability::Blocking, $finding->passability);
+        self::assertSame(20368, $finding->errorCode);
+        self::assertStringContainsString('2026-07-01 až 2026-07-15 (15 dnů)', $finding->message);
+        self::assertContains(368, $this->blockingIds($report));
+        $evaluator = new JmhzScenario1ControlEvaluator(
+            JmhzControlSourceCatalog::load()->parameters(),
+            new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+        );
+        self::assertArrayNotHasKey(368, $evaluator->documentedDeviations());
+        self::assertArrayNotHasKey(134, $evaluator->documentedDeviations());
+    }
+
+    /**
+     * Kontrola 82 (katalog 1.4.2.11): při jakékoli specifické právní
+     * skutečnosti (10408) musí mít výplatní termín (10410) každá součást.
+     * Aplikace IN13 nevykazuje; kontrola je pojistka pro budoucí implementaci.
+     */
+    public function testPayoutDateRequiredForAnySpecificLegalFact(): void
+    {
+        $xml = static function (?string $fact, bool $payoutDate): string {
+            $document = JmhzXmlSample::minimal();
+            if ($fact !== null) {
+                $document = str_replace(
+                    '</so:souhrn>',
+                    "<so:specifickaSkutecnost><so:typ>{$fact}</so:typ><so:datum>2026-07-20</so:datum></so:specifickaSkutecnost></so:souhrn>",
+                    $document,
+                );
+            }
+            if ($payoutDate) {
+                $document = str_replace(
+                    '</form:dan>',
+                    '</form:dan><form:specifickaSkutecnost><form:vyplatniTermin>2026-07-15</form:vyplatniTermin></form:specifickaSkutecnost>',
+                    $document,
+                );
+            }
+
+            return $document;
+        };
+
+        self::assertSame(JmhzControlOutcome::NotApplicable, $this->finding($this->validate($xml(null, false)), 82)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($this->validate($xml('1', true)), 82)->outcome);
+        $missing = $this->finding($this->validate($xml('1', false)), 82);
+        self::assertSame(JmhzControlOutcome::Failed, $missing->outcome);
+        self::assertSame('Výplatní termín musí být uveden.', $missing->message);
+    }
+
+    /**
+     * Kontrola 369 (katalog 1.4.2.11): sekce s kódem ELDP musí mít platnost
+     * od i do. Chybějící konec platnosti podání zablokuje.
+     */
+    public function testEldpCodeRequiresBothValidityDates(): void
+    {
+        $section = <<<'XML'
+                              <form:eldp>
+                                <form:kod>1++</form:kod>
+                                <form:platnostOd>2026-07-01</form:platnostOd>
+                                <form:pocetDnu>31</form:pocetDnu>
+                                <form:vymerovaciZaklad>1000</form:vymerovaciZaklad>
+                              </form:eldp>
+            XML;
+        $report = $this->validate(JmhzXmlSample::document(
+            JmhzXmlSample::form('1000000001', '2000000000000000000001', eldp: $section),
+            formCount: 1,
+        ));
+        $finding = $this->finding($report, 369);
+
+        self::assertSame(JmhzControlOutcome::Failed, $finding->outcome);
+        self::assertSame(20369, $finding->errorCode);
+        self::assertStringContainsString('10242', $finding->message);
+        self::assertContains(369, $this->blockingIds($report));
+    }
+
+    /**
+     * Kontrola 333 má od katalogu 1.4.2.11 atributy 10495 a 10016 a pravidlo
+     * kontroly 332: chybějící příznak primárního vztahu u řádného formuláře
+     * je chyba (cJMHZ 40333), u stornujícího formuláře ne.
+     */
+    public function testControl333RequiresThePrimaryEmploymentFlag(): void
+    {
+        $withoutFlag = str_replace(
+            '<primarniPpv>true</primarniPpv>',
+            '',
+            JmhzXmlSample::minimal(),
+        );
+        $report = $this->validate($withoutFlag);
+        $finding = $this->finding($report, 333);
+
+        self::assertSame(JmhzControlOutcome::Failed, $finding->outcome);
+        self::assertSame(40333, $finding->errorCode);
+        self::assertContains(333, $this->blockingIds($report));
+        self::assertContains(332, $this->failedIds($report));
+
+        $cancelled = str_replace(
+            '<typFormulare>R</typFormulare>',
+            '<typFormulare>S</typFormulare>',
+            $withoutFlag,
+        );
+        self::assertNotContains(333, $this->failedIds($this->validate($cancelled)));
+    }
+
+    /**
+     * Kontrola 371 (katalog 1.4.2.11) je informativní výzva cJMHZ nad
+     * registrem zaměstnanců. Lokálně ji vyhodnotit nejde a podání nesmí
+     * blokovat ani hlásit jako varování.
+     */
+    public function testForeignWorkerRegistryNoticeIsLeftToTheCssz(): void
+    {
+        $report = $this->validate(JmhzXmlSample::minimal());
+        $finding = $this->finding($report, 371);
+
+        self::assertSame(JmhzControlOutcome::NotEvaluable, $finding->outcome);
+        self::assertSame(JmhzControlPassability::Passable, $finding->passability);
+        self::assertSame(40371, $finding->errorCode);
+        self::assertNotContains($finding, $report->coverageGaps());
+        self::assertNotContains($finding, $report->warnings());
+        self::assertStringContainsString('REGZEC A3', $finding->message);
+    }
+
+    public function testDuplicateSubmissionGuidControlIsLeftToTheCsszRegistry(): void
+    {
+        $report = $this->validate(
+            JmhzXmlSample::minimal(),
+            new JmhzControlContext('2026-08-14', schemaValidated: true),
+        );
+        $finding = $this->finding($report, 22);
+
+        self::assertSame(JmhzControlOutcome::NotEvaluable, $finding->outcome);
+        self::assertSame(JmhzControlPassability::Blocking, $finding->passability);
+        self::assertSame(20022, $finding->errorCode);
+        self::assertNotContains($finding, $report->coverageGaps());
+        self::assertTrue($report->submittable());
+    }
+
+    /**
+     * Kontrola 290 (katalog 1.4.2.10) dopadá na jakékoli hlášení po splatnosti
+     * pojistného. V lhůtě projde, po ní se sleva hlásí jako varování, které
+     * podání neblokuje, ale před zmrazením se musí potvrdit.
+     */
+    public function testLateSubmissionWithEmployerDiscountWarnsAboutControl290(): void
+    {
+        $inTime = $this->validate(
+            JmhzXmlSample::withEmployerDiscount(),
+            new JmhzControlContext('2026-08-14'),
+        );
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($inTime, 290)->outcome);
+
+        $late = $this->validate(
+            JmhzXmlSample::withEmployerDiscount(),
+            new JmhzControlContext('2026-09-25'),
+        );
+        $finding = $this->finding($late, 290);
+        self::assertSame(JmhzControlOutcome::Failed, $finding->outcome);
+        self::assertTrue($finding->warnsOnly());
+        self::assertContains($finding, $late->warnings());
+        self::assertStringContainsString('po lhůtě', $finding->message);
+        self::assertNotContains(290, $this->blockingIds($late));
+    }
+
+    /**
+     * Varování 290 se nesmí zmrazit mlčky: zmrazení bez výslovného potvrzení
+     * skončí kódem, podle kterého obrazovka nabídne potvrzení, s potvrzením
+     * projde. Hlášení v lhůtě ani bez slevy se na nic neptá.
+     */
+    public function testFreezingLateDiscountRequiresExplicitConfirmation(): void
+    {
+        $late = $this->validate(
+            JmhzXmlSample::withEmployerDiscount(),
+            new JmhzControlContext('2026-09-25', schemaValidated: true),
+        );
+        try {
+            JmhzSubmissionBridgeService::assertLateDiscountConfirmed($late, false);
+            self::fail('Sleva po lhůtě se nesmí zmrazit bez potvrzení.');
+        } catch (JmhzXmlException $exception) {
+            self::assertSame(
+                JmhzSubmissionBridgeService::LATE_DISCOUNT_CONFIRMATION_CODE,
+                $exception->validationCode,
+            );
+            self::assertStringContainsString('po lhůtě', $exception->getMessage());
+        }
+        JmhzSubmissionBridgeService::assertLateDiscountConfirmed($late, true);
+
+        $inTime = $this->validate(
+            JmhzXmlSample::withEmployerDiscount(),
+            new JmhzControlContext('2026-08-14', schemaValidated: true),
+        );
+        JmhzSubmissionBridgeService::assertLateDiscountConfirmed($inTime, false);
+        self::assertTrue($inTime->submittable());
+    }
+
+    public function testLateSubmissionWithoutEmployerDiscountDoesNotWarn(): void
+    {
+        $report = $this->validate(
+            JmhzXmlSample::minimal(),
+            new JmhzControlContext('2026-09-25'),
+        );
+
+        self::assertNotSame(JmhzControlOutcome::Failed, $this->finding($report, 290)->outcome);
+        self::assertNotContains(290, $this->failedIds($report));
+    }
+
+    /**
      * Sleva pracujícího důchodce (§ 7d a § 7e ZPSZ) se vykazuje příznakem
      * 10490 a výší 10491 u součásti a úhrny 10485 až 10487 v pojistné části.
      * Když sedí, projdou všechny kontroly, které se na ni vážou.
@@ -1399,6 +1869,90 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         self::assertContains(297, $this->failedIds($report));
     }
 
+    /**
+     * Příznak slevy v ovocnářství (10546) vykazujeme u každé součásti, i když
+     * jako NE. Kontroly 269 a 298, které se jím spouštějí, proto nesmí končit
+     * jako mezera v pokrytí, ale jako nevyhodnocené pro nepřítomnou slevu.
+     */
+    public function testOrchardDiscountControlsAreEvaluatedWhenTheFlagIsNo(): void
+    {
+        $report = $this->validate(JmhzXmlSample::withEmployeeDiscount());
+
+        foreach ([269, 298] as $controlId) {
+            self::assertSame(
+                JmhzControlOutcome::NotApplicable,
+                $this->finding($report, $controlId)->outcome,
+                "Kontrola {$controlId} se nevyhodnotila.",
+            );
+        }
+    }
+
+    /**
+     * Kontroly 269 a 298 — úhrn vyměřovacích základů 10544 je součet 10477
+     * součástí s 10546 = ANO a počet zaměstnanců 10543 nesmí převýšit počet
+     * těch součástí.
+     */
+    public function testOrchardDiscountTotalsMustMatchClaimingForms(): void
+    {
+        $pvpoj = static fn (int $headcount, int $base): string => str_replace(
+            '<pvpoj:pojistneUhrada>',
+            "<pvpoj:slevyZamestnancuOvoZel>\n"
+                . "<pvpoj:pocetZamestnancu>{$headcount}</pvpoj:pocetZamestnancu>\n"
+                . "<pvpoj:uhrnVymerovacichZakladu>{$base}</pvpoj:uhrnVymerovacichZakladu>\n"
+                . "<pvpoj:pojistneSleva>71</pvpoj:pojistneSleva>\n"
+                . "</pvpoj:slevyZamestnancuOvoZel>\n<pvpoj:pojistneUhrada>",
+            JmhzXmlSample::defaultPvpoj(),
+        );
+        $form = JmhzXmlSample::form(
+            '1000000001',
+            '2000000000000000000001',
+            employeeDiscount: JmhzXmlSample::employeeDiscountBlock(
+                amount: null,
+                claimed: false,
+                orchard: true,
+            ),
+        );
+
+        $matching = $this->validate(JmhzXmlSample::document($form, pvpoj: $pvpoj(1, 1_000)));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($matching, 269)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($matching, 298)->outcome);
+
+        $wrong = $this->validate(JmhzXmlSample::document($form, pvpoj: $pvpoj(2, 900)));
+        self::assertContains(269, $this->failedIds($wrong));
+        self::assertContains(298, $this->failedIds($wrong));
+    }
+
+    /**
+     * Kontroly 9 a 142 — úhrn dílčích základů zaměstnavatele podle § 5a
+     * odst. 1 písm. b) a c) (10025, 10483) je součet týchž dílčích základů
+     * zaměstnanců (10479, 10480).
+     */
+    public function testEmployerPartialBasesMustMatchTheSumOfForms(): void
+    {
+        $form = str_replace(
+            '<form:pismenoA>1000</form:pismenoA>',
+            "<form:pismenoA>500</form:pismenoA>\n"
+                . "<form:pismenoB>300</form:pismenoB>\n"
+                . '<form:pismenoC>200</form:pismenoC>',
+            JmhzXmlSample::form('1000000001', '2000000000000000000001'),
+        );
+        $pvpoj = static fn (int $letterB, int $letterC): string => str_replace(
+            '<pvpoj:pojistneZamestnavateleCelkem>',
+            "<pvpoj:zakladZamestnavateleB>{$letterB}</pvpoj:zakladZamestnavateleB>\n"
+                . "<pvpoj:zakladZamestnavateleC>{$letterC}</pvpoj:zakladZamestnavateleC>\n"
+                . '<pvpoj:pojistneZamestnavateleCelkem>',
+            JmhzXmlSample::defaultPvpoj(),
+        );
+
+        $matching = $this->validate(JmhzXmlSample::document($form, pvpoj: $pvpoj(300, 200)));
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($matching, 9)->outcome);
+        self::assertSame(JmhzControlOutcome::Passed, $this->finding($matching, 142)->outcome);
+
+        $wrong = $this->validate(JmhzXmlSample::document($form, pvpoj: $pvpoj(250, 150)));
+        self::assertContains(9, $this->failedIds($wrong));
+        self::assertContains(142, $this->failedIds($wrong));
+    }
+
     /** Kontrola 208 — výše slevy 10491 jen při 10490 = ANO. */
     public function testEmployeeDiscountAmountWithoutFlagIsRefused(): void
     {
@@ -1446,9 +2000,7 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
         string $xml,
         ?JmhzControlContext $context = null,
     ): JmhzControlEvaluationReport {
-        return JmhzScenario1ControlValidator::create(
-            CzechPayrollRulesets2026::provider(),
-        )->validate(
+        return JmhzControlValidatorFactory::create()->validate(
             $xml,
             $context ?? new JmhzControlContext('2026-08-14'),
         );
@@ -1535,6 +2087,61 @@ final class JmhzScenario1ControlValidatorTest extends TestCase
             . '<form:datumNarozeni>' . $birthDate . '</form:datumNarozeni>'
             . '</form:dite><form:prukazZtpp>false</form:prukazZtpp>'
             . '<form:poradi>' . $order . '</form:poradi></form:vyzivovaneDite>';
+    }
+
+    /**
+     * Únorové hlášení s provedeným ročním zúčtováním za předchozí rok
+     * a uplatněným zvýhodněním na děti.
+     *
+     * @param list<string>|null $children
+     */
+    private function annualChildCreditXml(
+        ?array $children = null,
+        bool $otherCaregiver = false,
+        string $caregiverXml = '',
+    ): string {
+        $children ??= [$this->annualChild('Jana', 'Nováková', '2015-04-11', '111111111111')];
+        $flag = $otherCaregiver ? 'true' : 'false';
+        $annual = '<form:rocniUhrny>'
+            . '<form:rocniZuctovaniProvedeno>true</form:rocniZuctovaniProvedeno>'
+            . '<form:vysledekRocnihoZuctovani>'
+            . '<form:preplatekRok>0</form:preplatekRok>'
+            . '<form:danPreplatekRok>0</form:danPreplatekRok>'
+            . '<form:danBonusPreplatekRok>0</form:danBonusPreplatekRok>'
+            . '<form:uplatnenaSlevaNaPartnera>false</form:uplatnenaSlevaNaPartnera>'
+            . '<form:uplatnenoZvyhodneniNaDeti>true</form:uplatnenoZvyhodneniNaDeti>'
+            . '<form:zvyhodneniNaDeti><form:vyzivujeJinaOsoba>' . $flag
+            . '</form:vyzivujeJinaOsoba>' . $caregiverXml
+            . '<form:vyzivovaneDeti>' . implode('', $children) . '</form:vyzivovaneDeti>'
+            . '</form:zvyhodneniNaDeti>'
+            . '</form:vysledekRocnihoZuctovani>'
+            . '</form:rocniUhrny>';
+
+        $xml = str_replace(
+            '<form:prohlaseniPoplatnika>false</form:prohlaseniPoplatnika>',
+            '<form:prohlaseniPoplatnika>false</form:prohlaseniPoplatnika>' . $annual,
+            JmhzXmlSample::document(
+                JmhzXmlSample::form('1000000001', '2000000000000000000001'),
+                month: '2',
+            ),
+        );
+        $this->assertSchemaValid($xml);
+
+        return $xml;
+    }
+
+    private function annualChild(
+        string $givenName,
+        string $familyName,
+        string $birthDate,
+        string $orderMask,
+    ): string {
+        return '<form:vyzivovaneDite><form:dite>'
+            . '<form:jmeno>' . $givenName . '</form:jmeno>'
+            . '<form:prijmeni>' . $familyName . '</form:prijmeni>'
+            . '<form:datumNarozeni>' . $birthDate . '</form:datumNarozeni>'
+            . '</form:dite>'
+            . '<form:poradi>' . $orderMask . '</form:poradi></form:vyzivovaneDite>';
     }
 
     private function assertSchemaValid(string $xml): void

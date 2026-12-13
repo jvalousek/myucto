@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Document;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Config\RuntimePaths;
 use MyInvoice\Repository\DocumentFolderRepository;
 use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\BackgroundProcess;
+use MyInvoice\Service\BackgroundSpawnFailure;
 use MyInvoice\Service\Document\DocumentStorage;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -84,7 +84,10 @@ final class DocumentJobsAction
             @unlink($zipPath);
             return $this->migrationError($response);
         }
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            @unlink($zipPath);
+            return $failure->respond($response);
+        }
         $this->logger->log('document.zip_import_started', $userId, 'document', null,
             ['job_id' => $jobId, 'zip' => $name], $this->clientIp($request), $request->getHeaderLine('User-Agent'), $sid);
 
@@ -113,7 +116,9 @@ final class DocumentJobsAction
         if ($this->jobSourceMissing($jobId, $sid, 'document_zip_export')) {
             return $this->migrationError($response);
         }
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
         $this->logger->log('document.zip_export_started', $userId, 'document', null,
             ['job_id' => $jobId, 'count' => count($ids), 'folders' => count($folderIds)],
             $this->clientIp($request), $request->getHeaderLine('User-Agent'), $sid);
@@ -145,10 +150,19 @@ final class DocumentJobsAction
             return Json::error($response, 'folder_not_found', 'Cílová složka nenalezena.', 404);
         }
 
+        $declaredSize = max(0, (int) ($body['size'] ?? 0));
+        $sizeLimit = $mode === 'single' ? $this->storage->maxFileBytes() : self::MAX_CHUNKED_BYTES;
+        if ($mode !== 'folder' && $declaredSize > $sizeLimit) {
+            return $this->tooLarge($response, $sizeLimit);
+        }
+
         $source = $mode === 'zip-explode' ? 'document_zip_import' : 'document_folder_import';
         $params = ['folder_id' => $folderId, 'chunked' => true, 'mode' => $mode];
         if ($mode === 'single') {
             $params['single_name'] = mb_substr(trim((string) ($body['name'] ?? 'soubor')), 0, 255) ?: 'soubor';
+        } elseif ($mode === 'zip-explode' && trim((string) ($body['name'] ?? '')) !== '') {
+            // Pod tímto jménem se ZIP uloží, když se z něj některý soubor nerozbalí.
+            $params['zip_name'] = mb_substr(trim((string) $body['name']), 0, 255);
         }
         $jobId = $this->jobs->create($sid, $source, $params, $userId ?? 0);
         if ($this->jobSourceMissing($jobId, $sid, $source)) {
@@ -184,11 +198,21 @@ final class DocumentJobsAction
                 return Json::error($response, 'write_failed', 'Zápis chunku selhal.', 500);
             }
         }
-        if ((int) @filesize($blob) > self::MAX_CHUNKED_BYTES) {
+        $params = is_array($job['params'] ?? null) ? $job['params'] : [];
+        $sizeLimit = ($params['mode'] ?? '') === 'single' ? $this->storage->maxFileBytes() : self::MAX_CHUNKED_BYTES;
+        if ((int) @filesize($blob) > $sizeLimit) {
             @unlink($blob);
-            return Json::error($response, 'too_large', 'Soubor je příliš velký.', 413);
+            return $this->tooLarge($response, $sizeLimit);
         }
         return Json::ok($response, ['size' => (int) @filesize($blob)]);
+    }
+
+    private function tooLarge(Response $response, int $limit): Response
+    {
+        return Json::error($response, 'file_too_large', sprintf(
+            'Soubor je příliš velký, limit jednoho dokumentu je %d MB. Pošlete ho jinou cestou, nebo požádejte správce o zvýšení limitu.',
+            (int) floor($limit / 1_048_576),
+        ), 413);
     }
 
     /** POST /api/documents/upload/chunk-files?job_id=N  (multipart file[]+relpaths[]) — folder. */
@@ -255,7 +279,9 @@ final class DocumentJobsAction
             ) . "\n");
         }
 
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
         $this->logger->log('document.chunked_upload_finished', $this->userId($request), 'document', null,
             ['job_id' => $jobId, 'source' => $job['source']], $this->clientIp($request), $request->getHeaderLine('User-Agent'), $sid);
         return Json::ok($response, ['job_id' => $jobId, 'status' => 'queued']);
@@ -306,7 +332,7 @@ final class DocumentJobsAction
         $sid = $this->supplierId($request);
         $job = $this->jobs->find((int) ($args['id'] ?? 0), $sid);
         if ($job === null || ($job['status'] ?? '') !== 'completed' || empty($job['result_path'])
-            || !$this->canAccessJob($job, $request)) {
+            || !in_array($job['source'], self::SOURCES, true) || !$this->canAccessJob($job, $request)) {
             return Json::error($response, 'not_found', 'Výsledek není k dispozici.', 404);
         }
         $base = RuntimePaths::storage('documents');
@@ -378,19 +404,15 @@ final class DocumentJobsAction
             'Chybí databázová migrace pro tento typ úlohy — spusťte `php api/bin/migrate.php`.', 500);
     }
 
-    private function spawnWorker(int $jobId): void
+    private function spawnWorker(int $jobId): ?BackgroundSpawnFailure
     {
-        BackgroundProcess::spawnPhp(
-            Bootstrap::rootDir() . '/api/bin/import-worker.php',
-            ['--job-id=' . $jobId],
-            RuntimePaths::log('import-worker.log'),
-            Bootstrap::rootDir(),
-        );
+        return BackgroundProcess::startImportWorker($this->jobs, $jobId);
     }
 
     /** @param array<string,mixed> $j */
     private function jobView(array $j): array
     {
+        $report = is_array($j['report'] ?? null) ? $j['report'] : [];
         return [
             'id'               => (int) $j['id'],
             'source'           => (string) $j['source'],
@@ -407,6 +429,28 @@ final class DocumentJobsAction
             'result_size'      => $j['result_size'] ?? null,
             'created_at'       => (string) ($j['created_at'] ?? ''),
             'finished_at'      => $j['finished_at'] ?? null,
+            // Přeskočené soubory importu ZIP s důvodem a ZIP uložený jako celek.
+            'skipped'          => self::skippedView($report['skipped'] ?? null),
+            'max_file_bytes'   => isset($report['max_file_bytes']) ? (int) $report['max_file_bytes'] : null,
+            'archive_name'     => isset($report['archive_name']) && is_string($report['archive_name']) ? $report['archive_name'] : null,
         ];
+    }
+
+    /** @return list<array{name:string,reason:string,size:?int}> */
+    private static function skippedView(mixed $skipped): array
+    {
+        if (!is_array($skipped)) {
+            return [];
+        }
+        $out = [];
+        foreach ($skipped as $entry) {
+            if (!is_array($entry)) continue;
+            $out[] = [
+                'name'   => (string) ($entry['name'] ?? ''),
+                'reason' => (string) ($entry['reason'] ?? ''),
+                'size'   => isset($entry['size']) ? (int) $entry['size'] : null,
+            ];
+        }
+        return $out;
     }
 }

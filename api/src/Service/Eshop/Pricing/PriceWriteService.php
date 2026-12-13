@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Eshop\Pricing;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockItemPriceRepository;
 use MyInvoice\Service\Eshop\EshopException;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 
 final class PriceWriteService
 {
@@ -16,9 +17,9 @@ final class PriceWriteService
         private readonly PriceCalculationService $calculation,
     ) {}
 
-    public function save(int $supplierId, int $itemId, array $rows, bool $replace = false): array
+    public function save(int $supplierId, int $itemId, array $rows, bool $replace = false, bool $mergeExisting = false): array
     {
-        $prepared = $this->normalizeRows($rows);
+        $prepared = $this->normalizeRows($rows, $mergeExisting ? $this->storedByCurrency($supplierId, $itemId) : []);
         return $this->write($supplierId, $itemId, function () use ($supplierId, $itemId, $prepared, $replace): void {
             $this->savePrepared($supplierId, $itemId, $prepared, $replace);
         })['prices'];
@@ -34,11 +35,12 @@ final class PriceWriteService
         int $expectedVersion,
         array $rows,
         bool $replace = false,
+        bool $mergeExisting = false,
     ): array {
         if ($expectedVersion <= 0) {
             throw new EshopException('version_required', 'Pro uložení je nutná verze karty.', 400);
         }
-        $prepared = $this->normalizeRows($rows);
+        $prepared = $this->normalizeRows($rows, $mergeExisting ? $this->storedByCurrency($supplierId, $itemId) : []);
         return $this->write(
             $supplierId,
             $itemId,
@@ -49,8 +51,23 @@ final class PriceWriteService
         );
     }
 
-    /** @param list<array<string,mixed>> $rows @return array<string,array<string,mixed>> */
-    public function normalizeRows(array $rows): array
+    /** @return array<string,array<string,mixed>> */
+    private function storedByCurrency(int $supplierId, int $itemId): array
+    {
+        $stored = [];
+        foreach ($this->prices->listForItem($supplierId, $itemId) as $row) {
+            $stored[(string) $row['currency_code']] = $row;
+        }
+        return $stored;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows
+     * @param array<string,array<string,mixed>> $existingByCurrency uložené řádky karty; vynechaný klíč
+     *        u měny, která už na kartě je, převezme uloženou hodnotu (prázdné pole = čistý zápis)
+     * @return array<string,array<string,mixed>>
+     */
+    public function normalizeRows(array $rows, array $existingByCurrency = []): array
     {
         $prepared = [];
         foreach ($rows as $row) {
@@ -61,6 +78,16 @@ final class PriceWriteService
             if (!preg_match('/^[A-Z]{3}$/D', $currency) || isset($prepared[$currency])) {
                 throw new \InvalidArgumentException('Neplatná nebo duplicitní měna.');
             }
+            if (isset($existingByCurrency[$currency])) {
+                $stored = $existingByCurrency[$currency];
+                if (array_key_exists('price_mode', $row) && (string) $row['price_mode'] !== (string) $stored['price_mode']) {
+                    // Změna režimu nepřebírá parametry starého režimu.
+                    unset($stored['markup_pct'], $stored['fixed_price']);
+                }
+                $row += array_intersect_key($stored, array_flip(
+                    ['price_mode', 'markup_pct', 'fixed_price', 'rounding', 'is_manual_override', 'use_pricing_rules'],
+                ));
+            }
             $mode = (string) ($row['price_mode'] ?? 'markup');
             $rounding = (string) ($row['rounding'] ?? 'none');
             $useRules = (bool) ($row['use_pricing_rules'] ?? false);
@@ -69,11 +96,14 @@ final class PriceWriteService
                 throw new \InvalidArgumentException('Neplatné cenové pravidlo.');
             }
             $markup = $this->decimal($row['markup_pct'] ?? null, 4, 3);
-            $fixed = $this->decimal($row['fixed_price'] ?? null, 10, 2);
+            if (!UnitPricePrecision::isWithinPrecision($row['fixed_price'] ?? null)) {
+                throw new \InvalidArgumentException('Pevná cena smí mít nejvýše šest desetinných míst.');
+            }
+            $fixed = $this->decimal($row['fixed_price'] ?? null, 10, UnitPricePrecision::DECIMALS);
             if (!$useRules && $mode === 'fixed' && $fixed === null) {
                 throw new \InvalidArgumentException('Pevná cena musí být zadaná.');
             }
-            if (($fixed !== null && bccomp($fixed, '0', 2) < 0)
+            if (($fixed !== null && bccomp($fixed, '0', UnitPricePrecision::DECIMALS) < 0)
                 || ($markup !== null && bccomp($markup, '-100', 4) < 0)) {
                 throw new \InvalidArgumentException('Cena ani přirážka nesmí vytvářet zápornou cenu.');
             }

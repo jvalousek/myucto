@@ -38,6 +38,7 @@
     .col-num { width: 28mm; }
     .checks-title { font-size: 9pt; font-weight: bold; margin-top: 4mm; margin-bottom: 1mm; }
     .check-line { font-size: 8pt; margin-top: 0.5mm; }
+{% include '_year_end_estimate_style.twig' %}
 </style>
 </head>
 <body>
@@ -62,6 +63,8 @@
             <div class="header-meta">ke dni {{ as_of|cz_date }} (v celých tisících Kč)</div>
             <div class="header-meta">Fiskální rok {{ period.fiscal_year }}{% if prev_period %}, minulé období: fiskální rok {{ prev_period.fiscal_year }}{% endif %}</div>
             <div class="header-meta">Okamžik sestavení: {{ entity.prepared_at }} · verze výkazu: {{ version_code }}</div>
+            {% if dimension is defined and dimension and dimension.label %}<div class="header-scope"><strong>Dimenze: {{ dimension.label }}</strong> (jen řádky s touto hodnotou, rozpad poměrem)</div>{% endif %}
+            {% include '_accrual_spread_note.twig' %}
         </td>
         <td style="width:45%;" class="entity-info">
             <strong>{{ entity.name }}</strong><br>
@@ -99,6 +102,7 @@
     Hodnoty jsou v celých tisících Kč, zaokrouhleny po řádcích (§4 odst. 3 vyhl. č. 500/2002 Sb.);
     součtové řádky se počítají z hodnot v Kč — proti součtu zaokrouhlených položek může vzniknout rozdíl ±1 tis. Kč.
 </div>
+{% if estimate is defined and estimate and estimate.applicable %}{% set part = 'profit_loss' %}{% include '_year_end_estimate.twig' %}{% endif %}
 
 </body>
 </html>

@@ -11,6 +11,11 @@ use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\ClientEmailContactRepository;
 use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\ClientRepository;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\AdvancePaidAccount;
+use MyInvoice\Service\Accounting\PartnerSettlementAccount;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Ares\ClientBankAccountRegistrySynchronizer;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
@@ -30,7 +35,11 @@ final class UpdateClientAction
         private readonly ClientBankAccountRepository $bankAccounts,
         private readonly ClientBankAccountRegistrySynchronizer $bankAccountRegistry,
         private readonly StockPriceLevelService $priceLevels,
+        private readonly AdvancePaidAccount $advanceAccounts,
+        private readonly PartnerSettlementAccount $settlementAccounts,
     ) {}
+
+    public const SETTLEMENT_FORBIDDEN = 'Účet závazku a pohledávky na kartě partnera mění jen účetní.';
 
     public function __invoke(Request $request, Response $response, array $args): Response
     {
@@ -41,7 +50,10 @@ final class UpdateClientAction
         }
 
         $body = (array) ($request->getParsedBody() ?? []);
-        $errors = Validation::client($body);
+        // Validuje se karta po sloučení s uloženými hodnotami — chybějící klíč = beze změny (#113).
+        $merged = $this->repo->mergeWithStored($existing, $body);
+        $merged['is_vendor'] = array_key_exists('is_vendor', $body) ? $body['is_vendor'] : $existing['is_vendor'];
+        $errors = Validation::client($merged);
         if (!empty($errors)) {
             return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $errors]);
         }
@@ -60,6 +72,29 @@ final class UpdateClientAction
             }
         }
 
+        // Účty poskytnutých záloh dodavatele se zapisují jen když je tělo obsahuje.
+        try {
+            $advanceAccounts = $this->advanceAccounts->vendorSettingsFromBody((int) $existing['supplier_id'], $body, $existing);
+        } catch (PostingException $e) {
+            return self::accountError($response, $e);
+        }
+        if ($advanceAccounts !== [] && !RequestAuthorization::allows($request, 'accounting', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403, [
+                'fields' => array_fill_keys(array_keys($advanceAccounts), ['Účty záloh na kartě dodavatele mění jen účetní.']),
+            ]);
+        }
+        // Účet závazku a pohledávky partnera stejně: jen když je tělo obsahuje a liší se.
+        try {
+            $settlementAccounts = $this->settlementAccounts->partnerSettingsFromBody((int) $existing['supplier_id'], $body, $existing);
+        } catch (PostingException $e) {
+            return self::accountError($response, $e);
+        }
+        if ($settlementAccounts !== [] && !RequestAuthorization::allows($request, 'accounting', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403, [
+                'fields' => array_fill_keys(array_keys($settlementAccounts), [self::SETTLEMENT_FORBIDDEN]),
+            ]);
+        }
+
         try {
             $backfilled = $this->repo->update($id, $body);
         } catch (\InvalidArgumentException $e) {
@@ -68,6 +103,8 @@ final class UpdateClientAction
         if ($writePriceLevel) {
             $this->repo->setPriceLevel($id, (int) $existing['supplier_id'], $priceLevelId);
         }
+        $this->repo->setAdvancePaidAccounts($id, (int) $existing['supplier_id'], $advanceAccounts);
+        $this->repo->setPartnerSettlementAccounts($id, (int) $existing['supplier_id'], $settlementAccounts);
 
         $supplierId = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
         // E-mailové kontakty dle účelu (#86) — replace-all, jen pokud klíč v payloadu je
@@ -81,9 +118,9 @@ final class UpdateClientAction
                 return Json::error($response, 'invalid_email_contacts', $e->getMessage(), 422);
             }
         }
-        if (!empty($body['is_vendor']) && !empty($body['dic'])) {
+        if (!empty($merged['is_vendor']) && !empty($merged['dic'])) {
             try {
-                $this->bankAccountRegistry->sync($id, $supplierId, (string) $body['dic']);
+                $this->bankAccountRegistry->sync($id, $supplierId, (string) $merged['dic']);
             } catch (\Throwable) {
             }
         }
@@ -103,18 +140,33 @@ final class UpdateClientAction
         $client['revenue_category_backfilled'] = $backfilled['revenue'];
 
         // Non-blocking varování (IČO mod 11 / DIČ formát — audit 2026-07).
-        $warnings = Validation::clientWarnings($body);
+        $warnings = Validation::clientWarnings($merged);
         if (!empty($warnings)) {
             $client['_warnings'] = $warnings;
         }
 
+        // Změna DIČ na kartě se do hotových dokladů nepropíše (Kniha DPH a KH berou DIČ ze
+        // snapshotu dokladu). Formulář po uložení nabídne aktualizaci dokladů se starým DIČ
+        // ({@see ClientDocumentDicAction}); nic se nemění bez potvrzení.
+        $oldDic = trim((string) ($existing['dic'] ?? ''));
+        if ($oldDic !== '' && !\MyInvoice\Service\Vat\CounterpartyDic::same($oldDic, (string) ($client['dic'] ?? ''))) {
+            $client['_dic_change'] = ['old_dic' => $oldDic, 'new_dic' => $client['dic'] ?? null];
+        }
+
         // FR 2 (vendor bugreport 2026-08-06) — non-blocking upozornění na JINOU kartu
         // se stejným IČO/DIČ po normalizaci (sama editovaná karta je vyřazená).
-        $duplicates = $this->repo->findDuplicateCandidates($supplierId, $body['ic'] ?? null, $body['dic'] ?? null, $id);
+        $duplicates = $this->repo->findDuplicateCandidates($supplierId, $merged['ic'] ?? null, $merged['dic'] ?? null, $id);
         if (!empty($duplicates)) {
             $client['_duplicate_candidates'] = $duplicates;
         }
 
         return Json::ok($response, $client);
+    }
+
+    public static function accountError(Response $response, PostingException $e): Response
+    {
+        $field = (string) ($e->context['field'] ?? '');
+        return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus,
+            $field !== '' ? ['fields' => [$field => [$e->getMessage()]]] : []);
     }
 }

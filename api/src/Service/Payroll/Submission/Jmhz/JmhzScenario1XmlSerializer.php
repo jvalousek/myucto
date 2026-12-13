@@ -6,6 +6,8 @@ namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
 use DOMDocument;
 use DOMElement;
+use MyInvoice\Service\Payroll\IncomeTax\TaxResidence;
+use MyInvoice\Service\Payroll\PayrollEmploymentJmhzActivityFamily;
 
 /**
  * Serializér podporovaných běžných profilů měsíčního hlášení: `scenario_1`
@@ -20,6 +22,10 @@ use DOMElement;
  */
 final class JmhzScenario1XmlSerializer
 {
+    public function __construct(
+        private readonly JmhzPackageSplitter $packageSplitter = new JmhzPackageSplitter(),
+    ) {}
+
     private const XMLNS = 'http://www.w3.org/2000/xmlns/';
 
     /**
@@ -103,6 +109,18 @@ final class JmhzScenario1XmlSerializer
         $vendor->setAttribute('productName', $envelope->productName);
         $vendor->setAttribute('productVersion', $envelope->productVersion);
         $root->appendChild($vendor);
+        /*
+         * `SENDER` (XSD ho má nepovinný, i s `ISDSreport`) se u JMHZ záměrně
+         * neposílá, na rozdíl od NEMPRI, HZUPN a OZUSPOJ, kde `ISDSreport="3"`
+         * zajišťuje strojově čitelnou odpověď v datové schránce. U JMHZ to
+         * nic nedokládá: pokyny ani pravidla podání JMHZ atribut nezmiňují,
+         * vzorový soubor MPSV ho má jen se zástupnými hodnotami a dílčí
+         * protokol ČSSZ chodí do schránky jako XML (JMH-DILCI-PROTOKOL-…),
+         * který zpracování čte podle obsahu. Přidat ho by změnilo zmrazenou
+         * datovou větu bez doloženého přínosu; e-mailovou notifikaci aplikace
+         * u JMHZ nesbírá. Změnit se to má, až ČSSZ pro JMHZ doloží, že bez
+         * `ISDSreport` odpověď strojově čitelná není.
+         */
         $root->appendChild($this->header($dom, $payload, $envelope, $people));
         $root->appendChild($this->summary($dom, $payload));
         $root->appendChild($this->pvpoj($dom, $payload));
@@ -119,60 +137,236 @@ final class JmhzScenario1XmlSerializer
         return rtrim($xml, "\r\n");
     }
 
+    /**
+     * Nejvýš tolik součástí individualizované části nese jeden dílčí balík
+     * (kontroly 300 a 301); první balík k nim přidává souhrn a pojistnou část.
+     */
+    public const PACKAGE_FORM_LIMIT = JmhzPackageSplitter::DEFAULT_FORM_LIMIT;
+
+    public function packageFormLimit(): int
+    {
+        return $this->packageSplitter->formLimit;
+    }
+
+    /**
+     * Řádné hlášení rozdělené do dílčích balíků.
+     *
+     * Do 1500 formulářů je to jediný balík, bajtově shodný se {@see self::serialize()}.
+     * Nad 1500 vzniká víc balíků podle pravidel ČSSZ: všechny nesou tentýž GUID
+     * podání i datum a čas vyplnění (obálka), liší se pořadím balíku;
+     * souhrn a pojistnou část nese jen první balík (kontrola 235), počet
+     * formulářů v balíku je 1500 (+ 2 v prvním) a počet formulářů celkem
+     * je součet všech součástí + 2 (kontrola 227).
+     *
+     * @return list<string>
+     */
+    public function serializePackages(
+        JmhzScenario1NormalizedDocument $document,
+        JmhzSubmissionEnvelope $envelope,
+    ): array {
+        $payload = $document->payload;
+        $forms = $this->employmentForms($this->rows($payload['people'] ?? null));
+        if (!$this->packageSplitter->requiresSplit(count($forms))) {
+            return [$this->serialize($document, $envelope->forPackage(1, 1))];
+        }
+        $this->assertProfile($payload, $envelope, true);
+        $chunks = $this->packageSplitter->split($forms);
+        $total = count($forms) + 2;
+        $packages = [];
+        foreach ($chunks as $index => $chunk) {
+            $packageEnvelope = $envelope->forPackage($index + 1, count($chunks));
+            $dom = new DOMDocument('1.0', 'UTF-8');
+            $dom->formatOutput = true;
+            $root = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'jmhz');
+            $dom->appendChild($root);
+            $root->setAttribute(
+                'verze',
+                (new JmhzSchemaCatalog())->entryPoint()['data_version'],
+            );
+            foreach ([
+                'xmlns:so' => JmhzSchemaCatalog::NS_SOUHRN,
+                'xmlns:pvpoj' => JmhzSchemaCatalog::NS_PVPOJ,
+                'xmlns:form' => JmhzSchemaCatalog::NS_FORM,
+            ] as $name => $namespace) {
+                $root->setAttributeNS(self::XMLNS, $name, $namespace);
+            }
+            $vendor = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'VENDOR');
+            $vendor->setAttribute('productName', $packageEnvelope->productName);
+            $vendor->setAttribute('productVersion', $packageEnvelope->productVersion);
+            $root->appendChild($vendor);
+            $root->appendChild($this->header(
+                $dom,
+                $payload,
+                $packageEnvelope,
+                [],
+                count($chunk) + ($index === 0 ? 2 : 0),
+                $total,
+            ));
+            if ($index === 0) {
+                $root->appendChild($this->summary($dom, $payload));
+                $root->appendChild($this->pvpoj($dom, $payload));
+            }
+            $root->appendChild($this->formsFromPairs($dom, $chunk, $packageEnvelope));
+            $xml = $dom->saveXML();
+            if ($xml === false) {
+                throw new JmhzXmlException(
+                    'jmhz_xml_serialization_failed',
+                    'XML měsíčního hlášení nelze serializovat.',
+                );
+            }
+            $packages[] = rtrim($xml, "\r\n");
+        }
+
+        return $packages;
+    }
+
+    /**
+     * Zkusí sestavit každý formulář zvlášť a vrátí vady s vazbou na vztah.
+     *
+     * Používá ji resolver: vadu, kterou pozná až serializér, tak převede na
+     * nález u konkrétního pracovního vztahu - dá se na něj prokliknout
+     * a vztah se dá odložit z řádného hlášení. Celé XML by spadlo na první
+     * vadě a neřeklo by, u koho.
+     *
+     * @return list<array{
+     *   employment_id:?int,employee_id:?int,code:string,message:string,
+     *   attribute_ids:list<string>
+     * }>
+     */
+    public function probeForms(JmhzScenario1NormalizedDocument $document): array
+    {
+        $failures = [];
+        foreach ($this->rows($document->payload['people'] ?? null) as $person) {
+            $summary = $this->object($person['summary'] ?? null);
+            $employeeId = is_int($person['employee_id'] ?? null)
+                ? $person['employee_id']
+                : null;
+            foreach ($this->rows($person['employments'] ?? null) as $employment) {
+                $employmentId = is_int($employment['employment_id'] ?? null)
+                    ? $employment['employment_id']
+                    : null;
+                try {
+                    $this->bool($employment['primary'] ?? null, '10495');
+                    $this->formBody(new DOMDocument('1.0', 'UTF-8'), $summary, $employment);
+                } catch (JmhzXmlException $exception) {
+                    preg_match_all('/\b(1\d{4})\b/', $exception->getMessage(), $matches);
+                    $attributes = array_values(array_unique($matches[1]));
+                    sort($attributes, SORT_STRING);
+                    $failures[] = [
+                        'employment_id' => $employmentId,
+                        'employee_id' => $employeeId,
+                        'code' => $exception->validationCode,
+                        'message' => $exception->getMessage(),
+                        'attribute_ids' => $attributes,
+                    ];
+                }
+            }
+        }
+
+        return $failures;
+    }
+
+    /**
+     * Obsahová oprava v jediném balíku. Nad limit součástí balíku se oprava
+     * dělí, viz {@see self::serializeCorrectionPackages()}.
+     */
     public function serializeCorrection(
         JmhzScenario1NormalizedDocument $document,
         JmhzSubmissionEnvelope $envelope,
         JmhzContentCorrectionPlan $plan,
     ): string {
-        $payload = $document->payload;
-        $this->assertProfile($payload, $envelope);
-        $forms = $this->correctionPeople($payload, $envelope, $plan);
-
-        $dom = new DOMDocument('1.0', 'UTF-8');
-        $dom->formatOutput = true;
-        $root = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'jmhz');
-        $dom->appendChild($root);
-        $root->setAttribute(
-            'verze',
-            (new JmhzSchemaCatalog())->entryPoint()['data_version'],
-        );
-        foreach ([
-            'xmlns:so' => JmhzSchemaCatalog::NS_SOUHRN,
-            'xmlns:pvpoj' => JmhzSchemaCatalog::NS_PVPOJ,
-            'xmlns:form' => JmhzSchemaCatalog::NS_FORM,
-        ] as $name => $namespace) {
-            $root->setAttributeNS(self::XMLNS, $name, $namespace);
+        if ($envelope->packageCount !== 1) {
+            $this->invalid(
+                'jmhz_xml_split_submission_unsupported',
+                'Jediný balík se staví s pořadím 1 z 1; dílčí balíky staví serializeCorrectionPackages.',
+            );
         }
-
-        $vendor = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'VENDOR');
-        $vendor->setAttribute('productName', $envelope->productName);
-        $vendor->setAttribute('productVersion', $envelope->productVersion);
-        $root->appendChild($vendor);
-        $root->appendChild($this->correctionHeader(
-            $dom,
-            $payload,
-            $envelope,
-            count($forms)
-                + ($plan->includeSummary ? 1 : 0)
-                + ($plan->includePvpoj ? 1 : 0),
-        ));
-        if ($plan->includeSummary) {
-            $root->appendChild($this->summary($dom, $payload));
-        }
-        if ($plan->includePvpoj) {
-            $root->appendChild($this->pvpoj($dom, $payload));
-        }
-        $root->appendChild($this->correctionForms($dom, $forms, $envelope, $plan));
-
-        $xml = $dom->saveXML();
-        if ($xml === false) {
-            throw new JmhzXmlException(
-                'jmhz_xml_serialization_failed',
-                'XML obsahové opravy měsíčního hlášení nelze serializovat.',
+        $packages = $this->serializeCorrectionPackages($document, $envelope, $plan);
+        if (count($packages) !== 1) {
+            $this->invalid(
+                'jmhz_xml_form_limit_exceeded',
+                'Nad 1500 opravených součástí se opravné hlášení dělí do dílčích balíků'
+                    . ' (serializeCorrectionPackages).',
             );
         }
 
-        return rtrim($xml, "\r\n");
+        return $packages[0];
+    }
+
+    /**
+     * Obsahová oprava rozdělená do dílčích balíků.
+     *
+     * Pravidla podání JMHZ 1.4.5, kap. 3: opravné hlášení s více než 1500
+     * opravenými nebo stornovanými součástmi se dělí do více dílčích podání
+     * stejně jako řádné ({@see self::serializePackages()}). Všechny balíky
+     * nesou GUID řádného podání a týž čas vyplnění, liší se pořadím; souhrn
+     * a pojistnou část, opravují-li se, nese jen první balík. Limit se poměřuje
+     * s opravovanými součástmi, ne s celou přípravou: oprava jediného vztahu
+     * ve firmě s 2 000 zaměstnanci je jeden balík.
+     *
+     * @return list<string>
+     */
+    public function serializeCorrectionPackages(
+        JmhzScenario1NormalizedDocument $document,
+        JmhzSubmissionEnvelope $envelope,
+        JmhzContentCorrectionPlan $plan,
+    ): array {
+        $payload = $document->payload;
+        $this->assertProfile($payload, $envelope, true);
+        $forms = $this->correctionPeople($payload, $envelope, $plan);
+        $layers = ($plan->includeSummary ? 1 : 0) + ($plan->includePvpoj ? 1 : 0);
+        $chunks = $this->packageSplitter->split($forms);
+        $total = count($forms) + $layers;
+        $packages = [];
+        foreach ($chunks as $index => $chunk) {
+            $first = $index === 0;
+            $packageEnvelope = $envelope->forPackage($index + 1, count($chunks));
+            $dom = new DOMDocument('1.0', 'UTF-8');
+            $dom->formatOutput = true;
+            $root = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'jmhz');
+            $dom->appendChild($root);
+            $root->setAttribute(
+                'verze',
+                (new JmhzSchemaCatalog())->entryPoint()['data_version'],
+            );
+            foreach ([
+                'xmlns:so' => JmhzSchemaCatalog::NS_SOUHRN,
+                'xmlns:pvpoj' => JmhzSchemaCatalog::NS_PVPOJ,
+                'xmlns:form' => JmhzSchemaCatalog::NS_FORM,
+            ] as $name => $namespace) {
+                $root->setAttributeNS(self::XMLNS, $name, $namespace);
+            }
+
+            $vendor = $dom->createElementNS(JmhzSchemaCatalog::NS_PODANI, 'VENDOR');
+            $vendor->setAttribute('productName', $packageEnvelope->productName);
+            $vendor->setAttribute('productVersion', $packageEnvelope->productVersion);
+            $root->appendChild($vendor);
+            $root->appendChild($this->correctionHeader(
+                $dom,
+                $payload,
+                $packageEnvelope,
+                count($chunk) + ($first ? $layers : 0),
+                $total,
+            ));
+            if ($first && $plan->includeSummary) {
+                $root->appendChild($this->summary($dom, $payload));
+            }
+            if ($first && $plan->includePvpoj) {
+                $root->appendChild($this->pvpoj($dom, $payload));
+            }
+            $root->appendChild($this->correctionForms($dom, $chunk, $packageEnvelope, $plan));
+
+            $xml = $dom->saveXML();
+            if ($xml === false) {
+                throw new JmhzXmlException(
+                    'jmhz_xml_serialization_failed',
+                    'XML obsahové opravy měsíčního hlášení nelze serializovat.',
+                );
+            }
+            $packages[] = rtrim($xml, "\r\n");
+        }
+
+        return $packages;
     }
 
     /**
@@ -181,6 +375,7 @@ final class JmhzScenario1XmlSerializer
     private function assertProfile(
         array $payload,
         JmhzSubmissionEnvelope $envelope,
+        bool $split = false,
     ): void {
         if (($payload['schema_reference'] ?? null)
             !== JmhzScenario1NormalizedDocument::SCHEMA_REFERENCE
@@ -215,16 +410,16 @@ final class JmhzScenario1XmlSerializer
             );
         }
         $formCount = count($this->employmentForms($people));
-        if ($formCount > 1500) {
+        if (!$split && $formCount > self::PACKAGE_FORM_LIMIT) {
             $this->invalid(
                 'jmhz_xml_form_limit_exceeded',
-                'Nad 1500 součástí je dělení podání povinné; serializér zatím staví jen jeden balík.',
+                'Nad 1500 součástí se hlášení dělí do dílčích balíků (serializePackages).',
             );
         }
-        if ($envelope->packageCount !== 1) {
+        if (!$split && $envelope->packageCount !== 1) {
             $this->invalid(
                 'jmhz_xml_split_submission_unsupported',
-                'Dělené podání zatím serializér nestaví.',
+                'Jediný balík se staví s pořadím 1 z 1; dílčí balíky staví serializePackages.',
             );
         }
         // Řádná cesta staví souhrnnou i pojistnou část vždy. Obsahová oprava
@@ -246,6 +441,8 @@ final class JmhzScenario1XmlSerializer
         array $payload,
         JmhzSubmissionEnvelope $envelope,
         array $people,
+        ?int $packageFormCount = null,
+        ?int $totalFormCount = null,
     ): DOMElement {
         $header = $this->object($payload['header'] ?? null);
         $node = $this->node($dom, JmhzSchemaCatalog::NS_PODANI, 'hlavicka');
@@ -278,7 +475,7 @@ final class JmhzScenario1XmlSerializer
         // Počítá se ze skutečně vypsaných součástí plus souhrn a PVPOJ, ne
         // z hodnoty uložené v dokumentu — jinak by se obě vrstvy mohly rozejít.
         // Součást vzniká za pracovní vztah, takže osoba v souběhu jich má víc.
-        $formCount = count($this->employmentForms($people)) + 2;
+        $formCount = $packageFormCount ?? count($this->employmentForms($people)) + 2;
         if ($formCount > 1502) {
             $this->invalid(
                 'jmhz_xml_form_limit_exceeded',
@@ -286,7 +483,13 @@ final class JmhzScenario1XmlSerializer
             );
         }
         $this->text($dom, $node, JmhzSchemaCatalog::NS_PODANI, 'formularePocetVBaliku', (string) $formCount);
-        $this->text($dom, $node, JmhzSchemaCatalog::NS_PODANI, 'formularePocetCelkem', (string) $formCount);
+        $this->text(
+            $dom,
+            $node,
+            JmhzSchemaCatalog::NS_PODANI,
+            'formularePocetCelkem',
+            (string) ($totalFormCount ?? $formCount),
+        );
 
         return $node;
     }
@@ -297,6 +500,7 @@ final class JmhzScenario1XmlSerializer
         array $payload,
         JmhzSubmissionEnvelope $envelope,
         int $formCount,
+        ?int $totalFormCount = null,
     ): DOMElement {
         $header = $this->object($payload['header'] ?? null);
         if ($formCount > 1502) {
@@ -337,7 +541,7 @@ final class JmhzScenario1XmlSerializer
             'balikPoradi' => (string) $envelope->packageOrdinal,
             'balikyPocet' => (string) $envelope->packageCount,
             'formularePocetVBaliku' => (string) $formCount,
-            'formularePocetCelkem' => (string) $formCount,
+            'formularePocetCelkem' => (string) ($totalFormCount ?? $formCount),
         ] as $name => $value) {
             $this->text($dom, $node, JmhzSchemaCatalog::NS_PODANI, $name, $value);
         }
@@ -533,8 +737,17 @@ final class JmhzScenario1XmlSerializer
         array $people,
         JmhzSubmissionEnvelope $envelope,
     ): DOMElement {
+        return $this->formsFromPairs($dom, $this->employmentForms($people), $envelope);
+    }
+
+    /** @param list<array{0:array<string,mixed>,1:array<string,mixed>}> $pairs */
+    private function formsFromPairs(
+        DOMDocument $dom,
+        array $pairs,
+        JmhzSubmissionEnvelope $envelope,
+    ): DOMElement {
         $node = $this->node($dom, JmhzSchemaCatalog::NS_PODANI, 'formulareOsob');
-        foreach ($this->employmentForms($people) as [$summary, $employment]) {
+        foreach ($pairs as [$summary, $employment]) {
             $form = $this->node($dom, JmhzSchemaCatalog::NS_PODANI, 'formularOsoby');
             $header = $this->node($dom, JmhzSchemaCatalog::NS_PODANI, 'hlavicka');
             $employmentId = $employment['employment_id'] ?? null;
@@ -733,11 +946,51 @@ final class JmhzScenario1XmlSerializer
         return match ($selector['scenario_key'] ?? null) {
             'scenario_1' => $this->bezPriznaku($dom, $summary, $employment),
             'scenario_3' => $this->cinnostKs($dom, $summary, $employment),
+            'scenario_4' => $this->vezen($dom, $summary, $employment),
+            'scenario_5' => $this->jinyPrijem($dom, $summary, $employment),
+            'scenario_6' => $this->mezinarodniPronajemSily($dom, $summary, $employment),
+            'scenario_8' => $this->odlozenyPrijem($dom, $summary, $employment),
             default => $this->invalid(
                 'jmhz_xml_scenario_unsupported',
                 'Součást nepatří do podporovaného scénáře JMHZ.',
             ),
         };
+    }
+
+    /**
+     * Odložený příjem (scénář 8, `formOdlozenyPrijem.xsd`): příjem zúčtovaný
+     * po skončení pracovního vztahu. Formulář nemá vykonávanou pozici, průběh
+     * zaměstnání ani mzdu; souhrnná data (na primárním formuláři), pojištění
+     * s ELDP po obdobích (10537/10538) a daň ano. Typ 10548 je první element.
+     *
+     * @param array<string,mixed> $summary
+     * @param array<string,mixed> $employment
+     */
+    private function odlozenyPrijem(
+        DOMDocument $dom,
+        array $summary,
+        array $employment,
+    ): DOMElement {
+        $deferred = $this->object(
+            $this->object($employment['eldp'] ?? null)['deferred_income'] ?? null,
+        );
+        $type = $this->string($deferred['type'] ?? null, '10548');
+        if (!in_array($type, ['1', '2', '3', '4', '5', '6'], true)) {
+            $this->invalid(
+                'jmhz_xml_deferred_income_type_invalid',
+                'Typ odloženého příjmu musí být z číselníku ČSSZ (1 až 6).',
+            );
+        }
+        $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:odlozenyPrijem');
+        $this->text($dom, $node, JmhzSchemaCatalog::NS_FORM, 'form:typ', $type);
+        $node->appendChild($this->identification($dom, $employment));
+        if ($this->bool($employment['primary'] ?? null, '10495')) {
+            $node->appendChild($this->employeeSummary($dom, $summary));
+        }
+        $node->appendChild($this->insurance($dom, $summary, $employment, false, $deferred));
+        $node->appendChild($this->income($dom, $summary, $employment));
+
+        return $node;
     }
 
     /**
@@ -750,24 +1003,163 @@ final class JmhzScenario1XmlSerializer
         array $employment,
     ): DOMElement {
         $selector = $this->object($employment['selector'] ?? null);
-        if (($selector['activity_code'] ?? null) !== 'S'
+        if (!PayrollEmploymentJmhzActivityFamily::isCorporateBodyActivity(
+            $selector['activity_code'] ?? null,
+        )
             || ($selector['relationship_detail_code'] ?? null) !== '1'
         ) {
             $this->invalid(
                 'jmhz_xml_scenario_3_profile_unsupported',
-                'Větev činnost K–S podporuje pouze statutární profil S/detail 1.',
+                'Větev činnost K–S podporuje druhy činnosti K a N až S'
+                    . ' s bližším určením „žádné“.',
             );
         }
         $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:cinnostKS');
         $node->appendChild($this->identification($dom, $employment));
         if ($this->bool($employment['primary'] ?? null, '10495')) {
-            $node->appendChild($this->employeeSummary($dom, $summary, true));
+            $node->appendChild($this->employeeSummary($dom, $summary, 'cinnostKS'));
         }
         $node->appendChild($this->insurance($dom, $summary, $employment, true));
         $node->appendChild($this->position($dom, $employment));
         $node->appendChild($this->income($dom, $summary, $employment));
 
         return $node;
+    }
+
+    /**
+     * Vězeň (scénář 4, `formVezen.xsd`): druh činnosti 1 až 9 s bližším
+     * určením 10502 = výkon trestu odnětí svobody nebo zabezpečovací detence.
+     *
+     * Matice „1 až 9 výkon trestu" (Datové scénáře 1.4.0.2) vede podmnožinu
+     * scénáře 1: souhrn s čistou mzdou, ale bez zdravotního pojištění;
+     * pojištění s trváním, ELDP a slevou zaměstnance, ale bez vyměřovacích
+     * základů a pojistného (ty nese jen pojistná část); z průběhu zaměstnání
+     * odpracované hodiny; ze mzdy jen náhradu při DPN. Pozici, fond pracovní
+     * doby ani rozpad mzdy formulář nemá.
+     *
+     * @param array<string,mixed> $summary
+     * @param array<string,mixed> $employment
+     */
+    private function vezen(
+        DOMDocument $dom,
+        array $summary,
+        array $employment,
+    ): DOMElement {
+        $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:vezen');
+        $node->appendChild($this->identification($dom, $employment));
+        if ($this->bool($employment['primary'] ?? null, '10495')) {
+            $node->appendChild($this->employeeSummary($dom, $summary, 'vezen'));
+        }
+        $insurance = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:pojisteni');
+        $insurance->appendChild($this->insuranceDuration($dom, $employment));
+        $insurance->appendChild($this->eldpList($dom, $employment, true));
+        $insurance->appendChild($this->employeeDiscounts($dom, $employment));
+        $node->appendChild($insurance);
+        $work = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:prubehZamestnani');
+        $work->appendChild($this->workedHours(
+            $dom,
+            $employment,
+            self::reportedWorkedHours(
+                $this->reportedUnworkedHours($this->workSummaryValues($employment)),
+            ),
+        ));
+        $node->appendChild($work);
+        $node->appendChild($this->income($dom, $summary, $employment));
+        $earnings = $this->object($employment['earnings_by_attribute_czk'] ?? null);
+        $wage = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:mzda');
+        $sickness = $this->earning($earnings, '10342');
+        if ($sickness !== null) {
+            $compensation = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:nahrady');
+            $this->text(
+                $dom,
+                $compensation,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:docasnaNeschopnost',
+                (string) $this->int($sickness, '10342'),
+            );
+            $wage->appendChild($compensation);
+        }
+        $node->appendChild($wage);
+
+        return $node;
+    }
+
+    /**
+     * Jiný příjem (scénář 5, `formJinyPrijem.xsd`): druh činnosti 11, 13
+     * nebo 14. Formulář nese identifikaci, souhrn za osobu (na primárním
+     * vztahu) a daňový základ. Pojištění nemá: takový příjem u plátce účast
+     * nezakládá ({@see self::assertWithoutInsurance()}).
+     *
+     * @param array<string,mixed> $summary
+     * @param array<string,mixed> $employment
+     */
+    private function jinyPrijem(
+        DOMDocument $dom,
+        array $summary,
+        array $employment,
+    ): DOMElement {
+        $this->assertWithoutInsurance($employment);
+        $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:jinyPrijem');
+        $node->appendChild($this->identification($dom, $employment));
+        if ($this->bool($employment['primary'] ?? null, '10495')) {
+            $node->appendChild($this->employeeSummary($dom, $summary, 'jinyPrijem'));
+        }
+        $node->appendChild($this->income($dom, $summary, $employment));
+
+        return $node;
+    }
+
+    /**
+     * Mezinárodní pronájem pracovní síly (scénář 6,
+     * `formMezinarodniPronajemSily.xsd`): druh činnosti 12. Souhrn je zúžený
+     * (`souhrnDataZecMpsType`): úhrn příjmu bez osvobozené části, záloha bez
+     * bonusu, ze slev jen základní sleva na poplatníka a z výsledku ročního
+     * zúčtování jen celkový přeplatek (kontroly 78 a 79 pro scénář 12).
+     *
+     * @param array<string,mixed> $summary
+     * @param array<string,mixed> $employment
+     */
+    private function mezinarodniPronajemSily(
+        DOMDocument $dom,
+        array $summary,
+        array $employment,
+    ): DOMElement {
+        $this->assertWithoutInsurance($employment);
+        $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:mezinarodniPronajemSily');
+        $node->appendChild($this->identification($dom, $employment));
+        if ($this->bool($employment['primary'] ?? null, '10495')) {
+            $node->appendChild($this->employeeSummary($dom, $summary, 'mezinarodniPronajemSily'));
+        }
+        $node->appendChild($this->income($dom, $summary, $employment));
+
+        return $node;
+    }
+
+    /**
+     * Formuláře scénářů 5 a 6 blok `pojisteni` nemají. Vztah, za který se
+     * vyměřovací základ nebo pojistné odvádí, by v nich pojistné zamlčel
+     * a pojistná část by se s formuláři rozešla.
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function assertWithoutInsurance(array $employment): void
+    {
+        $social = $this->object($employment['social_base'] ?? null);
+        $contributions = $this->object($employment['social_contributions'] ?? null);
+        foreach ([
+            $social['assessment_base_czk'] ?? null,
+            $contributions['employee_social_czk'] ?? null,
+            $contributions['employer_social_czk'] ?? null,
+        ] as $amount) {
+            if (is_int($amount) && $amount !== 0) {
+                $this->invalid(
+                    'jmhz_scenario_social_insurance_unreportable',
+                    'Formulář jiného příjmu a mezinárodního pronájmu pracovní síly'
+                        . ' nenese pojištění (atributy 10477, 10370, 10481), vztah ale'
+                        . ' vyměřovací základ nebo pojistné má.',
+                );
+            }
+        }
     }
 
     /**
@@ -894,12 +1286,25 @@ final class JmhzScenario1XmlSerializer
         );
     }
 
-    /** @param array<string,mixed> $summary */
+    /**
+     * Souhrnná data zaměstnance podle typu formuláře součásti.
+     *
+     * Typy se liší jen ubíráním prvků: `bezPriznaku` (a odložený příjem) má
+     * celý souhrn včetně příspěvků zaměstnavatele, čisté mzdy a zdravotního
+     * pojištění; `cinnostKS` nemá čistou mzdu ani zdravotní pojištění
+     * zaměstnavatele; `vezen` má společný souhrn a čistou mzdu; `jinyPrijem`
+     * jen společný souhrn (`souhrnDataZecType`); `mezinarodniPronajemSily`
+     * zúžený souhrn (`souhrnDataZecMpsType`).
+     *
+     * @param array<string,mixed> $summary
+     */
     private function employeeSummary(
         DOMDocument $dom,
         array $summary,
-        bool $cinnostKs = false,
+        string $form = 'bezPriznaku',
     ): DOMElement {
+        $cinnostKs = $form === 'cinnostKS';
+        $international = $form === 'mezinarodniPronajemSily';
         $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:souhrnDataZec');
         $income = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:prijmy');
         $incomeTotal = $this->int($summary['income_total_czk'] ?? null, '10286');
@@ -922,7 +1327,9 @@ final class JmhzScenario1XmlSerializer
          * Kontrola 283: při nulovém úhrnu 10286 nesmí být 10289 vyplněné ani
          * nulou; měsíc bez příjmu ho proto vynechá stejně jako přijatá hlášení.
          */
-        $exemptIncome = $summary['exempt_income_czk'] ?? null;
+        // Zúžený souhrn pronájmu síly osvobozený příjem nevede (matice
+        // scénáře 12 atribut 10289 nemá), takže se tam neuvádí vůbec.
+        $exemptIncome = $international ? null : ($summary['exempt_income_czk'] ?? null);
         if ($exemptIncome !== null && $incomeTotal !== 0) {
             $exemptIncome = $this->int($exemptIncome, '10289');
             if ($exemptIncome > $incomeTotal) {
@@ -940,7 +1347,14 @@ final class JmhzScenario1XmlSerializer
                 (string) $exemptIncome,
             );
         }
-        $this->appendEmployerContributions($dom, $income, $summary);
+        // Příspěvky zaměstnavatele (10417 a rozpad) jsou rozšíření příjmů jen
+        // formulářů bez příznaku a činnosti K–S; matice scénářů 4 až 6 je
+        // nevedou a příspěvek zůstává součástí osvobozeného úhrnu 10289.
+        // Při nulovém úhrnu je interakce IN34 odebírá stejně jako 10289
+        // (kontrola 283 bere za vyplněnou i nulu).
+        if (($form === 'bezPriznaku' || $cinnostKs) && $incomeTotal !== 0) {
+            $this->appendEmployerContributions($dom, $income, $summary);
+        }
         $node->appendChild($income);
 
         $declarationSigned = $this->bool(
@@ -967,7 +1381,9 @@ final class JmhzScenario1XmlSerializer
                 break;
             }
         }
-        $skipAdvance = $withholding !== null && $advanceIsEmpty;
+        // Měsíc bez zdanitelného příjmu (rodičovská, nemoc po celý měsíc)
+        // zálohu také nemá; PAMICA ji v přijatých hlášeních neuvádí.
+        $skipAdvance = $advanceIsEmpty;
         $tax = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:zalohaNaDan');
         foreach ($skipAdvance ? [] : [
             'form:zakladDane' => ['base', '10297'],
@@ -975,7 +1391,24 @@ final class JmhzScenario1XmlSerializer
             'form:danZalohaPoSleve' => ['after_credits', '10305'],
             'form:danBonus' => ['bonus', '10306'],
         ] as $element => [$key, $attributeId]) {
-            if ($element === 'form:danBonus' && !$declarationSigned) {
+            if ($element === 'form:danBonus' && $international) {
+                // `souhrnDataZecMpsType` měsíční bonus (10306) nevede.
+                if ($this->int($advance[$key] ?? null, $attributeId) !== 0) {
+                    $this->invalid(
+                        'jmhz_xml_international_hire_attribute_unsupported',
+                        'Formulář mezinárodního pronájmu pracovní síly nemá kam'
+                            . ' zapsat měsíční daňový bonus (10306).',
+                    );
+                }
+
+                continue;
+            }
+            // Kontrola 243 zakazuje 10306 nerezidentovi s prohlášením stejně,
+            // jako kontrola 244 zaměstnanci bez prohlášení: za vyplněný bere
+            // i nulu (zamítnutí 40244 u 244). Bonus nerezident mít nemůže,
+            // výpočet mu zvýhodnění na děti odmítne.
+            $nonResident = ($summary['tax_residence'] ?? null) === TaxResidence::NonResident->value;
+            if ($element === 'form:danBonus' && ($nonResident || !$declarationSigned)) {
                 // Kontrola 244 bere za „vyplněný" atribut samotnou přítomnost
                 // elementu, ne až nenulovou částku — nulový bonus u zaměstnance
                 // bez prohlášení nechal ČSSZ celý formulář odmítnout (40244,
@@ -989,6 +1422,12 @@ final class JmhzScenario1XmlSerializer
                     );
                 }
 
+                continue;
+            }
+            // Nulový bonus se nepíše ani u zaměstnance s prohlášením: XSD ho
+            // má `minOccurs="0"`, PAMICA ho v přijatých hlášeních vynechává
+            // a ČSSZ bere za vyplněný už samotný element (třída chyb 40244).
+            if ($element === 'form:danBonus' && $this->int($advance[$key] ?? null, $attributeId) === 0) {
                 continue;
             }
             $this->text(
@@ -1044,6 +1483,17 @@ final class JmhzScenario1XmlSerializer
         );
         $childCredit = $summary['child_credit'] ?? null;
         $childCredit = $childCredit === null ? null : $this->object($childCredit);
+        // Zúžený souhrn pronájmu síly zná ze slev jen základní slevu na
+        // poplatníka (10299); jiná sleva nebo zvýhodnění na děti by se ztratily.
+        if ($international
+            && ($childCredit !== null || array_diff(array_keys($claimed), ['form:zakladniSleva']) !== [])
+        ) {
+            $this->invalid(
+                'jmhz_xml_international_hire_attribute_unsupported',
+                'Formulář mezinárodního pronájmu pracovní síly nese ze slev'
+                    . ' jen základní slevu na poplatníka (10299).',
+            );
+        }
         if ($claimed !== [] || $childCredit !== null) {
             if (!$declarationSigned) {
                 // Slevu lze uplatnit jen s podepsaným prohlášením; kdyby to
@@ -1127,18 +1577,37 @@ final class JmhzScenario1XmlSerializer
                     JmhzSchemaCatalog::NS_FORM,
                     'form:vysledekRocnihoZuctovani',
                 );
-                foreach ([
-                    'form:preplatekRok' => ['settlement_difference_czk', '10321'],
-                    'form:danPreplatekRok' => ['tax_difference_czk', '10322'],
-                ] as $element => [$key, $attributeId]) {
-                    $this->text(
-                        $dom,
-                        $resultNode,
-                        JmhzSchemaCatalog::NS_FORM,
-                        $element,
-                        (string) $this->int($result[$key] ?? null, $attributeId),
-                    );
+                /*
+                 * 10321 je součet 10322 + 10323 (kontrola 78) a 10323 nese
+                 * přeplacený bonus záporně, takže výsledek smí být záporný
+                 * (Pokyny MH 1.4.14 kap. 2.4.8, `cisloN14Type`). Nedoplatek
+                 * na dani se v 10322 vykazuje nulou, proto zůstává nezáporný.
+                 */
+                $this->text(
+                    $dom,
+                    $resultNode,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:preplatekRok',
+                    (string) $this->signedInt(
+                        $result['settlement_difference_czk'] ?? null,
+                        '10321',
+                    ),
+                );
+                // Pronájem síly vede z výsledku ročního zúčtování jen 10321
+                // (kontrola 79 pro scénář 12, kontrolu 78 neuplatňuje).
+                if ($international) {
+                    $annualNode->appendChild($resultNode);
+                    $node->appendChild($annualNode);
+
+                    return $node;
                 }
+                $this->text(
+                    $dom,
+                    $resultNode,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:danPreplatekRok',
+                    (string) $this->int($result['tax_difference_czk'] ?? null, '10322'),
+                );
                 $this->text(
                     $dom,
                     $resultNode,
@@ -1158,6 +1627,9 @@ final class JmhzScenario1XmlSerializer
                         ? 'true'
                         : 'false',
                 );
+                if (($result['spouse_credit_claimed'] ?? null) === true) {
+                    $this->annualSpouseCredit($dom, $resultNode, $result);
+                }
                 $this->text(
                     $dom,
                     $resultNode,
@@ -1175,7 +1647,7 @@ final class JmhzScenario1XmlSerializer
             $node->appendChild($annualNode);
         }
 
-        if (!$cinnostKs) {
+        if (in_array($form, ['bezPriznaku', 'vezen'], true)) {
             $net = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:mzdaCista');
             $this->text(
                 $dom,
@@ -1193,15 +1665,21 @@ final class JmhzScenario1XmlSerializer
                     ? 'true'
                     : 'false',
             );
+            JmhzOzpWageXmlWriter::append($dom, $net, $summary, $form);
             $node->appendChild($net);
+        } else {
+            // Formulář bez čisté mzdy výdělek OZP vést nemůže; writer to zastaví.
+            JmhzOzpWageXmlWriter::append($dom, $node, $summary, $form);
         }
 
-        $healthAmounts = $cinnostKs
-            ? ['form:zdravPojZamestnanec' => ['employee_health_czk', '10371']]
-            : [
+        $healthAmounts = match ($form) {
+            'bezPriznaku' => [
                 'form:zdravPojZamestnavatel' => ['employer_health_czk', '10482'],
                 'form:zdravPojZamestnanec' => ['employee_health_czk', '10371'],
-            ];
+            ],
+            'cinnostKS' => ['form:zdravPojZamestnanec' => ['employee_health_czk', '10371']],
+            default => [],
+        };
         foreach ($healthAmounts as $element => [$key, $attributeId]) {
             $wrapper = $this->node($dom, JmhzSchemaCatalog::NS_FORM, $element);
             $this->text(
@@ -1222,7 +1700,7 @@ final class JmhzScenario1XmlSerializer
      * dlouhodobé péče (10417 a rozpad 10418, 10292–10296).
      *
      * Stojí uvnitř `prijmy` za osvobozeným úhrnem a je jeho ČÁSTÍ: příspěvek
-     * na penzijní produkt je osvobozený příjem podle § 6 odst. 9 písm. p) ZDP,
+     * na penzijní produkt je osvobozený příjem podle § 6 odst. 9 písm. m) ZDP,
      * takže se objeví jednou v 10289 a podruhé tady, rozepsaný podle druhu
      * produktu. Není to dvojí vykázání částky, ale dva pohledy na tutéž.
      *
@@ -1285,6 +1763,68 @@ final class JmhzScenario1XmlSerializer
     }
 
     /** @param array<string,mixed> $result */
+    /**
+     * Blok slevaNaPartnera (IN19): manžel, dítě do 3 let, průkaz ZTP/P
+     * a počty měsíců slevy (10421 až 10426, 10430, 10539 až 10542).
+     *
+     * @param array<string,mixed> $result
+     */
+    private function annualSpouseCredit(
+        DOMDocument $dom,
+        DOMElement $resultNode,
+        array $result,
+    ): void {
+        $details = $this->object($result['spouse_credit_details'] ?? null);
+        $children = $this->rows($details['children'] ?? null);
+        if ($details === [] || $children === []) {
+            $this->unresolved('10421');
+        }
+        $block = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:slevaNaPartnera');
+        $partner = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:partner');
+        $partner->appendChild($this->annualPerson(
+            $dom,
+            $this->object($details['partner'] ?? null),
+            'form:partnerUdaje',
+            ['10421', '10422', '10423', '10424'],
+        ));
+        $childList = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:deti');
+        foreach ($children as $child) {
+            $childList->appendChild($this->annualPerson(
+                $dom,
+                $child,
+                'form:dite',
+                ['10539', '10540', '10541', '10542'],
+            ));
+        }
+        $partner->appendChild($childList);
+        $ztpP = $this->bool($details['ztp_p'] ?? null, '10425');
+        $this->text(
+            $dom,
+            $partner,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:prukazZtpp',
+            $ztpP ? 'true' : 'false',
+        );
+        $this->text(
+            $dom,
+            $partner,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:slevaPocetMesicu',
+            (string) $this->int($details['months'] ?? null, '10426'),
+        );
+        if ($ztpP) {
+            $this->text(
+                $dom,
+                $partner,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:slevaPocetMesicuZtpp',
+                (string) $this->int($details['ztp_p_months'] ?? null, '10430'),
+            );
+        }
+        $block->appendChild($partner);
+        $resultNode->appendChild($block);
+    }
+
     private function annualChildCredit(
         DOMDocument $dom,
         DOMElement $resultNode,
@@ -1540,32 +2080,20 @@ final class JmhzScenario1XmlSerializer
     /**
      * @param array<string,mixed> $summary
      * @param array<string,mixed> $employment
+     * @param array<string,mixed>|null $deferred odložený příjem (scénář 8)
      */
     private function insurance(
         DOMDocument $dom,
         array $summary,
         array $employment,
         bool $cinnostKs = false,
+        ?array $deferred = null,
     ): DOMElement {
-        $eldp = $this->object($employment['eldp'] ?? null);
-        $interval = $this->object($eldp['insurance_interval'] ?? null);
         $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:pojisteni');
-        $duration = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:trvani');
-        $this->text(
-            $dom,
-            $duration,
-            JmhzSchemaCatalog::NS_FORM,
-            'form:pojisteniOd',
-            $this->date($interval['insurance_from'] ?? null, '10354'),
-        );
-        $this->text(
-            $dom,
-            $duration,
-            JmhzSchemaCatalog::NS_FORM,
-            'form:pojisteniDo',
-            $this->date($interval['insurance_to'] ?? null, '10355'),
-        );
-        $node->appendChild($duration);
+        // Odložený příjem trvání pojištění nevykazuje: vztah v měsíci netrvá.
+        if ($deferred === null) {
+            $node->appendChild($this->insuranceDuration($dom, $employment));
+        }
 
         $social = $this->object($employment['social_base'] ?? null);
         $amount = is_int($social['assessment_base_czk'] ?? null)
@@ -1626,68 +2154,78 @@ final class JmhzScenario1XmlSerializer
             $node->appendChild($split);
         }
 
-        $sections = $this->rows($eldp['eldp_sections'] ?? null);
-        if ($sections === []) {
-            $this->invalid(
-                'jmhz_xml_eldp_missing',
-                'Součást musí obsahovat alespoň jednu ELDP sekci.',
-            );
-        }
-        $list = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:eldpSeznam');
-        foreach ($sections as $section) {
-            $entry = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:eldp');
-            $code = $section['code'] ?? null;
-            if (is_string($code) && $code !== '') {
-                $this->text($dom, $entry, JmhzSchemaCatalog::NS_FORM, 'form:kod', $code);
-                $this->text(
-                    $dom,
-                    $entry,
-                    JmhzSchemaCatalog::NS_FORM,
-                    'form:platnostOd',
-                    $this->date($section['valid_from'] ?? null, '10241'),
-                );
-                $this->text(
-                    $dom,
-                    $entry,
-                    JmhzSchemaCatalog::NS_FORM,
-                    'form:platnostDo',
-                    $this->date($section['valid_to'] ?? null, '10242'),
-                );
-            }
-            $days = $this->int($section['insurance_days'] ?? null, '10356');
-            $this->text($dom, $entry, JmhzSchemaCatalog::NS_FORM, 'form:pocetDnu', (string) $days);
-            // 10240 je povinný právě když 10356 > 0; opačně by kód bez dnů
-            // vykázal neexistující dobu pojištění.
-            if ($days > 0 && !(is_string($code) && $code !== '')) {
+        $list = $this->eldpList($dom, $employment);
+        if ($deferred === null) {
+            $node->appendChild($list);
+        } else {
+            /*
+             * Odložený příjem vykazuje ELDP po obdobích: měsíc (10537) a rok
+             * (10538), za který je hlášeno, a jeho ELDP. Typ 1 má jediné
+             * období, měsíc zúčtování (pravidla podání JMHZ, kap. 6).
+             */
+            $periods = $this->rows($deferred['periods'] ?? null);
+            if (count($periods) !== 1) {
                 $this->invalid(
-                    'jmhz_xml_eldp_code_required',
-                    'ELDP sekce s nenulovým počtem dnů musí mít kód ELDP.',
+                    'jmhz_xml_deferred_income_periods_unsupported',
+                    'Odložený příjem typu 1 nese právě jedno období ELDP.',
                 );
             }
-            if (is_int($section['assessment_base_czk'] ?? null)) {
-                $this->text(
-                    $dom,
-                    $entry,
-                    JmhzSchemaCatalog::NS_FORM,
-                    'form:vymerovaciZaklad',
-                    (string) $this->int($section['assessment_base_czk'], '10245'),
+            $block = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:eldpObdobi');
+            $period = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:obdobi');
+            $month = $this->int($periods[0]['month'] ?? null, '10537');
+            if ($month < 1 || $month > 12) {
+                $this->invalid(
+                    'jmhz_xml_deferred_income_period_invalid',
+                    'Měsíc odloženého příjmu musí být 1 až 12.',
                 );
             }
-            $this->appendEldpExcludedDays($dom, $entry, $section, $code);
-            $list->appendChild($entry);
+            $this->text($dom, $period, JmhzSchemaCatalog::NS_FORM, 'form:mesic', (string) $month);
+            $this->text(
+                $dom,
+                $period,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:rok',
+                (string) $this->int($periods[0]['year'] ?? null, '10538'),
+            );
+            $period->appendChild($list);
+            $block->appendChild($period);
+            $node->appendChild($block);
         }
-        $node->appendChild($list);
 
-        // Pojistné je výsledek za OSOBU a nese ho nejvýš jeden její formulář
-        // (JmhzScenario1DocumentResolver::socialContributionEmployment()), jinak
-        // by kontrola 12 napočítala 10370 dvakrát. Dokument bez příznaku vznikl
-        // v době, kdy měla osoba vždy jen jeden formulář.
+        // Výsledek s pojistným po vztazích: každý účastný vztah nese své
+        // pojistné na svém formuláři (`social_contributions`), kontrola 12 pak
+        // sčítá 10370 přes formuláře. Starší dokument nese pojistné za OSOBU
+        // v souhrnu a vykazuje ho nejvýš jeden její formulář
+        // (JmhzScenario1DocumentResolver::socialContributionEmployment()).
+        // Dokument bez příznaku vznikl v době, kdy měla osoba vždy jen jeden
+        // formulář.
+        //
+        // 10370 a 10481 jsou povinné na KAŽDÉM formuláři s blokem pojištění:
+        // matice datových scénářů 1.4.0.2 je vede jako „P" bez podmínky ve
+        // všech listech (1 až 9, M, K/N–S, odložený příjem), Pokyny MH 1.4.14
+        // (kap. 3.6.7 a 3.6.8) jako „Povinný údaj" a chybějící povinný údaj
+        // odmítá kontrola 341 v prevalidaci ePortálu. Formulář bez účasti na pojištění (DPP nebo
+        // DPČ pod hranicí, vztah v souběhu, který pojistné osoby nenese) je
+        // proto vykazuje nulou, stejně jako ukázka MPSV „Jedna DPP do 11499".
+        // Kontroly 118 a 315 berou chybějící 10477 jako nulu, nula pojistného
+        // jim tedy odpovídá, a součet kontroly 12 se nezmění.
+        //
+        // Vzor ShopNow (příklad Přikryl v Pokynech 1.4.14, str. 121-129, PPV3
+        // DPP bez účasti) oba prvky vynechává. Aplikace se jím neřídí:
+        // normativní je matice scénářů a Pokyny („Povinný údaj"); DIS i cJMHZ
+        // přijmou obě varianty, nula tedy nic neriskuje.
         $reportsSocial = ($employment['reports_social_contributions'] ?? true) === true;
+        $ownContributions = $this->object($employment['social_contributions'] ?? null);
         foreach ([
             'form:pojisteniZamestnanec' => ['employee_social_czk', '10370'],
             'form:pojisteniZamestnavatel' => ['employer_social_czk', '10481'],
         ] as $element => [$key, $attributeId]) {
-            if (!$reportsSocial || !is_int($summary[$key] ?? null) || $amount === null) {
+            $value = match (true) {
+                $ownContributions !== [] => $ownContributions[$key] ?? null,
+                $reportsSocial => $summary[$key] ?? null,
+                default => 0,
+            };
+            if (!is_int($value)) {
                 continue;
             }
             $wrapper = $this->node($dom, JmhzSchemaCatalog::NS_FORM, $element);
@@ -1696,87 +2234,12 @@ final class JmhzScenario1XmlSerializer
                 $wrapper,
                 JmhzSchemaCatalog::NS_FORM,
                 'form:socialniPojisteni',
-                (string) $this->int($summary[$key] ?? null, $attributeId),
+                (string) $this->int($value, $attributeId),
             );
             $node->appendChild($wrapper);
         }
 
-        /*
-         * Sleva na pojistném ZAMĚSTNANCE — 10490 (pracující důchodci, § 7d
-         * ZPSZ) a 10546 (ovocnářství a pěstování zeleniny). Matice povinností
-         * 1.4.0.2 vede oba příznaky jako povinné jádro scénáře, ne jako údaj
-         * podmíněný interakcí, a `slevaZamestnanceType` je má oba v jednom
-         * bloku před slevou zaměstnavatele.
-         *
-         * 10490 = ANO a výši slevy 10491 nese jen vztah, kterému resolver
-         * slevu přiřadil
-         * ({@see JmhzScenario1DocumentResolver::employeeSocialDiscount()}):
-         * tentýž, který nese pojistné osoby. Ostatní vztahy vykazují NE.
-         * Pořadí prvků určuje `slevaZamestnanceType`: příznak, výše slevy,
-         * teprve potom příznak ovocnářů.
-         *
-         * Vykázat příznak je nutné i jako NE: kontrola 297 poměřuje počet
-         * zaměstnanců v `pvpoj:slevyZamestnancu` s počtem vztahů, u nichž je
-         * 10490 = ANO, a kontrola 213 stejně tak úhrn vyměřovacích základů.
-         * Mlčení na formulářích při vyplněné pojistné části je proto rozpor
-         * uvnitř jednoho podání.
-         *
-         * 10546 zůstává NE: sezónní slevu běžný profil nepodporuje a příprava
-         * ji potvrdit nedovolí. ANO u obou na jednom formuláři zakazuje
-         * kontrola 275 a resolver takovou kombinaci zablokuje dřív.
-         */
-        $employeeDiscount = $this->object($employment['employee_social_discount'] ?? null);
-        if ($employeeDiscount !== [] && !$reportsSocial) {
-            $this->invalid(
-                'jmhz_xml_employee_social_discount_misplaced',
-                'Slevu na pojistném zaměstnance smí nést jen formulář,'
-                    . ' který vykazuje pojistné osoby.',
-            );
-        }
-        $employeeDiscounts = $this->node(
-            $dom,
-            JmhzSchemaCatalog::NS_FORM,
-            'form:slevaZamestnance',
-        );
-        $this->text(
-            $dom,
-            $employeeDiscounts,
-            JmhzSchemaCatalog::NS_FORM,
-            'form:slevaZamestnanceEvidovana',
-            $employeeDiscount === [] ? 'false' : 'true',
-        );
-        if ($employeeDiscount !== []) {
-            $discountCzk = $this->int($employeeDiscount['amount_czk'] ?? null, '10491');
-            // 10490 = ANO jen při nenulové slevě; nula s příznakem by tvrdila
-            // uplatněnou slevu, která se neuplatnila.
-            if ($discountCzk === 0) {
-                $this->invalid(
-                    'jmhz_xml_employee_social_discount_zero',
-                    'Sleva na pojistném zaměstnance s příznakem ANO nesmí být nulová.',
-                );
-            }
-            $amountNode = $this->node(
-                $dom,
-                JmhzSchemaCatalog::NS_FORM,
-                'form:slevaZamestnance',
-            );
-            $this->text(
-                $dom,
-                $amountNode,
-                JmhzSchemaCatalog::NS_FORM,
-                'form:vyseSlevy',
-                (string) $discountCzk,
-            );
-            $employeeDiscounts->appendChild($amountNode);
-        }
-        $this->text(
-            $dom,
-            $employeeDiscounts,
-            JmhzSchemaCatalog::NS_FORM,
-            'form:slevaZamestnanceOvoZelEvidovana',
-            'false',
-        );
-        $node->appendChild($employeeDiscounts);
+        $node->appendChild($this->employeeDiscounts($dom, $employment));
 
         /*
          * Sleva na pojistném ZAMĚSTNAVATELE podle § 7a stojí v sekvenci
@@ -1845,6 +2308,334 @@ final class JmhzScenario1XmlSerializer
         return $node;
     }
 
+    /**
+     * Trvání pojištění v měsíci (10354, 10355), společné všem formulářům
+     * s blokem `pojisteni` kromě odloženého příjmu.
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function insuranceDuration(DOMDocument $dom, array $employment): DOMElement
+    {
+        $eldp = $this->object($employment['eldp'] ?? null);
+        $interval = $this->object($eldp['insurance_interval'] ?? null);
+        $duration = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:trvani');
+        $this->text(
+            $dom,
+            $duration,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:pojisteniOd',
+            $this->date($interval['insurance_from'] ?? null, '10354'),
+        );
+        $this->text(
+            $dom,
+            $duration,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:pojisteniDo',
+            $this->date($interval['insurance_to'] ?? null, '10355'),
+        );
+
+        return $duration;
+    }
+
+    /**
+     * Seznam ELDP sekcí vztahu (`eldpSeznam`). Vězeň má zúžený typ sekce
+     * (`eldpVezenType`), proto se vyloučené doby píší jiným rozpadem.
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function eldpList(DOMDocument $dom, array $employment, bool $prisoner = false): DOMElement
+    {
+        $eldp = $this->object($employment['eldp'] ?? null);
+        $sections = $this->rows($eldp['eldp_sections'] ?? null);
+        if ($sections === []) {
+            $this->invalid(
+                'jmhz_xml_eldp_missing',
+                'Součást musí obsahovat alespoň jednu ELDP sekci.',
+            );
+        }
+        $list = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:eldpSeznam');
+        foreach ($sections as $section) {
+            $entry = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:eldp');
+            $code = $section['code'] ?? null;
+            if (is_string($code) && $code !== '') {
+                $this->text($dom, $entry, JmhzSchemaCatalog::NS_FORM, 'form:kod', $code);
+                $this->text(
+                    $dom,
+                    $entry,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:platnostOd',
+                    $this->date($section['valid_from'] ?? null, '10241'),
+                );
+                $this->text(
+                    $dom,
+                    $entry,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:platnostDo',
+                    $this->date($section['valid_to'] ?? null, '10242'),
+                );
+            }
+            $days = $this->int($section['insurance_days'] ?? null, '10356');
+            $this->text($dom, $entry, JmhzSchemaCatalog::NS_FORM, 'form:pocetDnu', (string) $days);
+            // 10240 je povinný právě když 10356 > 0; opačně by kód bez dnů
+            // vykázal neexistující dobu pojištění.
+            if ($days > 0 && !(is_string($code) && $code !== '')) {
+                $this->invalid(
+                    'jmhz_xml_eldp_code_required',
+                    'ELDP sekce s nenulovým počtem dnů musí mít kód ELDP.',
+                );
+            }
+            if (is_int($section['assessment_base_czk'] ?? null)) {
+                $this->text(
+                    $dom,
+                    $entry,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:vymerovaciZaklad',
+                    (string) $this->int($section['assessment_base_czk'], '10245'),
+                );
+            }
+            if ($prisoner) {
+                $this->appendPrisonerEldpExcludedDays($dom, $entry, $section, $code);
+            } else {
+                $this->appendEldpExcludedDays($dom, $entry, $section, $code);
+            }
+            // Pořadí XSD (`eldpType`, `eldpVezenType`): vylouceneDny, pak odecitaneDny.
+            $this->appendEldpDeductedDays($dom, $entry, $section, $code, $prisoner);
+            $list->appendChild($entry);
+        }
+
+        return $list;
+    }
+
+    /**
+     * Odečítané doby ELDP sekce (`odecitaneDny`, 10375 a 10462–10469,
+     * interakce IN04).
+     *
+     * Nese je jen sekce s kódem D, které builder odvodil nenulový úhrn
+     * (`deducted_days_total`); `null` znamená NEUVEDENO a element se nezapíše
+     * (Pravidla podání kap. 4: při nule se atributy nezobrazují, kontrola 328).
+     * Zapisuje se úhrn 10375 a nenulové složky v pořadí XSD. Součet složek se
+     * musí rovnat úhrnu (Pravidla podání kap. 4) a při kladném úhrnu musí být
+     * aspoň jedna složka (Pokyny MH k 10462–10469); obojí se ověří dřív, než
+     * se cokoliv zapíše. Formulář vězně (`odecitaneDnyVezenType`) vede jen
+     * pracovní neschopnost a mateřství; jiná nenulová složka by se tiše
+     * ztratila, proto je to vada jako u vyloučených dob vězně.
+     *
+     * @param array<string,mixed> $section
+     */
+    private function appendEldpDeductedDays(
+        DOMDocument $dom,
+        DOMElement $entry,
+        array $section,
+        mixed $code,
+        bool $prisoner,
+    ): void {
+        $total = $section['deducted_days_total'] ?? null;
+        if ($total === null) {
+            return;
+        }
+        $total = $this->int($total, '10375');
+        if ($total === 0) {
+            return;
+        }
+        if (!is_string($code) || strlen($code) < 2 || $code[strlen($code) - 2] !== 'D') {
+            $this->invalid(
+                'jmhz_xml_eldp_deducted_days_without_code',
+                'Odečítané doby patří jen do ELDP sekce s kódem D (po dovršení důchodového věku).',
+            );
+        }
+        $attributes = [
+            'pracovniNeschopnost' => '10462',
+            'materstvi' => '10463',
+            'osetrovaniSNarokem' => '10464',
+            'osetrovaniBezNaroku' => '10465',
+            'otcovska' => '10466',
+            'neplaceneVolno' => '10468',
+            'neomluveneAbsence' => '10469',
+        ];
+        $components = $section['deducted_days'] ?? null;
+        if (!is_array($components) || array_is_list($components)
+            || array_diff_key($components, $attributes) !== []
+        ) {
+            $this->unresolved('10375');
+        }
+        $values = [];
+        foreach ($attributes as $key => $attributeId) {
+            $value = $this->int($components[$key] ?? 0, $attributeId);
+            if ($value === 0) {
+                continue;
+            }
+            if ($prisoner && !in_array($key, ['pracovniNeschopnost', 'materstvi'], true)) {
+                $this->invalid(
+                    'jmhz_xml_prisoner_deducted_days_unsupported',
+                    "Formulář vězně nemá kam zapsat odečítané doby atributu {$attributeId}.",
+                );
+            }
+            $values[$key] = $value;
+        }
+        if ($values === [] || array_sum($values) !== $total) {
+            $this->invalid(
+                'jmhz_xml_eldp_deducted_days_sum_mismatch',
+                'Úhrn odečítaných dob (10375) neodpovídá součtu složek 10462–10469.',
+            );
+        }
+        $block = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:odecitaneDny');
+        $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:odecitaneDobyCelkem', (string) $total);
+        foreach ($values as $key => $value) {
+            $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:' . $key, (string) $value);
+        }
+        $entry->appendChild($block);
+    }
+
+    /**
+     * Vyloučené doby ELDP vězně (`vylouceneDnyVezenType`): úhrn 10357, DPN
+     * 10358, PPM 10359 a úhrn § 18 odst. 7 (10366) - bez ošetřování,
+     * otcovské, § 16 odst. 4 písm. j) a bez rozpadu § 18. Matice „1 až 9
+     * výkon trestu" je nevede, takže je formulář nemá kam zapsat; nenulová
+     * hodnota by se tiše ztratila, proto je to vada.
+     *
+     * @param array<string,mixed> $section
+     */
+    private function appendPrisonerEldpExcludedDays(
+        DOMDocument $dom,
+        DOMElement $entry,
+        array $section,
+        mixed $code,
+    ): void {
+        $total = $section['excluded_days_total'] ?? null;
+        $components = $this->object($section['excluded_days'] ?? null);
+        $section18 = $section['section18_days_total'] ?? null;
+        foreach (['osetrovaniClenaRodiny' => '10360', 'otcovska' => '10362', 'vyloucenePar16' => '10536'] as $key => $attributeId) {
+            if (($components[$key] ?? 0) !== 0) {
+                $this->invalid(
+                    'jmhz_xml_prisoner_excluded_days_unsupported',
+                    "Formulář vězně nemá kam zapsat vyloučené doby atributu {$attributeId}.",
+                );
+            }
+        }
+        $hasCode = is_string($code) && $code !== '';
+        $total = $total === null ? null : $this->int($total, '10357');
+        $section18 = $section18 === null ? null : $this->int($section18, '10366');
+        if (!$hasCode) {
+            if (($total ?? 0) !== 0) {
+                $this->invalid(
+                    'jmhz_xml_eldp_excluded_days_without_code',
+                    'Vyloučené doby nelze vykázat v ELDP sekci bez kódu ELDP.',
+                );
+            }
+            if (($section18 ?? 0) === 0) {
+                return;
+            }
+        }
+        if ($total === null && ($section18 ?? 0) === 0) {
+            return;
+        }
+        $block = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:vylouceneDny');
+        if ($hasCode && $total !== null) {
+            $sickness = $this->int($components['docasNeschopnost'] ?? 0, '10358');
+            $maternity = $this->int($components['penezitaPomocMaterstvi'] ?? 0, '10359');
+            if ($sickness + $maternity !== $total) {
+                $this->invalid(
+                    'jmhz_xml_eldp_excluded_days_sum_mismatch',
+                    'Úhrn vyloučených dob neodpovídá rozpadu podle § 16 odst. 4'
+                        . ' zákona č. 155/1995 Sb.',
+                );
+            }
+            $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:vylouceneDobyCelkem', (string) $total);
+            if ($total > 0) {
+                $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:docasNeschopnost', (string) $sickness);
+                $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:penezitaPomocMaterstvi', (string) $maternity);
+            }
+        }
+        if ($section18 !== null) {
+            $this->text($dom, $block, JmhzSchemaCatalog::NS_FORM, 'form:vyloucenePar18', (string) $section18);
+        }
+        $entry->appendChild($block);
+    }
+
+    /**
+     * Sleva na pojistném ZAMĚSTNANCE — 10490 (pracující důchodci, § 7d
+     * ZPSZ) a 10546 (ovocnářství a pěstování zeleniny). Matice povinností
+     * 1.4.0.2 vede oba příznaky jako povinné jádro scénáře, ne jako údaj
+     * podmíněný interakcí, a `slevaZamestnanceType` je má oba v jednom
+     * bloku před slevou zaměstnavatele.
+     *
+     * 10490 = ANO a výši slevy 10491 nese jen vztah, kterému resolver
+     * slevu přiřadil
+     * ({@see JmhzScenario1DocumentResolver::employeeSocialDiscount()}):
+     * tentýž, který nese pojistné osoby. Ostatní vztahy vykazují NE.
+     * Pořadí prvků určuje `slevaZamestnanceType`: příznak, výše slevy,
+     * teprve potom příznak ovocnářů.
+     *
+     * Vykázat příznak je nutné i jako NE: kontrola 297 poměřuje počet
+     * zaměstnanců v `pvpoj:slevyZamestnancu` s počtem vztahů, u nichž je
+     * 10490 = ANO, a kontrola 213 stejně tak úhrn vyměřovacích základů.
+     * Mlčení na formulářích při vyplněné pojistné části je proto rozpor
+     * uvnitř jednoho podání.
+     *
+     * 10546 zůstává NE: sezónní slevu běžný profil nepodporuje a příprava
+     * ji potvrdit nedovolí. ANO u obou na jednom formuláři zakazuje
+     * kontrola 275 a resolver takovou kombinaci zablokuje dřív.
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function employeeDiscounts(DOMDocument $dom, array $employment): DOMElement
+    {
+        $reportsSocial = ($employment['reports_social_contributions'] ?? true) === true;
+        $employeeDiscount = $this->object($employment['employee_social_discount'] ?? null);
+        if ($employeeDiscount !== [] && !$reportsSocial) {
+            $this->invalid(
+                'jmhz_xml_employee_social_discount_misplaced',
+                'Slevu na pojistném zaměstnance smí nést jen formulář,'
+                    . ' který vykazuje pojistné osoby.',
+            );
+        }
+        $employeeDiscounts = $this->node(
+            $dom,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:slevaZamestnance',
+        );
+        $this->text(
+            $dom,
+            $employeeDiscounts,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:slevaZamestnanceEvidovana',
+            $employeeDiscount === [] ? 'false' : 'true',
+        );
+        if ($employeeDiscount !== []) {
+            $discountCzk = $this->int($employeeDiscount['amount_czk'] ?? null, '10491');
+            // 10490 = ANO jen při nenulové slevě; nula s příznakem by tvrdila
+            // uplatněnou slevu, která se neuplatnila.
+            if ($discountCzk === 0) {
+                $this->invalid(
+                    'jmhz_xml_employee_social_discount_zero',
+                    'Sleva na pojistném zaměstnance s příznakem ANO nesmí být nulová.',
+                );
+            }
+            $amountNode = $this->node(
+                $dom,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:slevaZamestnance',
+            );
+            $this->text(
+                $dom,
+                $amountNode,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:vyseSlevy',
+                (string) $discountCzk,
+            );
+            $employeeDiscounts->appendChild($amountNode);
+        }
+        $this->text(
+            $dom,
+            $employeeDiscounts,
+            JmhzSchemaCatalog::NS_FORM,
+            'form:slevaZamestnanceOvoZelEvidovana',
+            'false',
+        );
+
+        return $employeeDiscounts;
+    }
+
     /** @param array<string,mixed> $employment */
     private function position(DOMDocument $dom, array $employment): DOMElement
     {
@@ -1906,21 +2697,18 @@ final class JmhzScenario1XmlSerializer
             'jmhz_temporary_assignment_status',
             '10251',
         );
-        if ($assignment) {
-            // Identity uživatele (10252/10457/10492-10494) zmrazené nemáme,
-            // takže by se `docasnePrideleni` nedalo naplnit.
-            $this->invalid(
-                'jmhz_xml_temporary_assignment_unsupported',
-                'Dočasné přidělení zatím serializér nestaví.',
-            );
-        }
         $this->text(
             $dom,
             $node,
             JmhzSchemaCatalog::NS_FORM,
             'form:docasnePrideleniEvidovano',
-            'false',
+            $assignment ? 'true' : 'false',
         );
+        if ($assignment) {
+            // Kontrola 103: s 10251 = ANO právě jedna identifikace uživatele,
+            // IČO (10252), nebo zahraniční osoba (10492 + 10493 + 10494).
+            $node->appendChild($this->temporaryAssignment($dom, $term));
+        }
 
         $values = $this->workSummaryValues($employment);
         $fund = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:fondPracovniDoby');
@@ -1950,10 +2738,66 @@ final class JmhzScenario1XmlSerializer
         return $node;
     }
 
+    /**
+     * Uživatel dočasného přidělení (§ 43a ZP) podle podmínek vztahu.
+     *
+     * @param array<string,mixed> $term
+     */
+    private function temporaryAssignment(DOMDocument $dom, array $term): DOMElement
+    {
+        $wrapper = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:docasnePrideleni');
+        $user = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:uzivatel');
+        $kind = $term['jmhz_assignment_user_kind'] ?? null;
+        if ($kind === 'ico') {
+            $ico = $this->string($term['jmhz_assignment_user_ico'] ?? null, '10252');
+            if (preg_match('/^[0-9]{8}$/', $ico) !== 1) {
+                $this->invalid(
+                    'jmhz_xml_temporary_assignment_user_invalid',
+                    'IČO uživatele dočasného přidělení musí mít osm číslic.',
+                );
+            }
+            $this->text($dom, $user, JmhzSchemaCatalog::NS_FORM, 'form:ico', $ico);
+        } elseif ($kind === 'foreign') {
+            $foreign = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:zahranicniOsoba');
+            $this->text(
+                $dom,
+                $foreign,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:kodStatu',
+                $this->string($term['jmhz_assignment_user_country_code'] ?? null, '10492'),
+            );
+            $this->text(
+                $dom,
+                $foreign,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:identifikace',
+                $this->string($term['jmhz_assignment_user_foreign_id'] ?? null, '10493'),
+            );
+            $this->text(
+                $dom,
+                $foreign,
+                JmhzSchemaCatalog::NS_FORM,
+                'form:nazev',
+                $this->string($term['jmhz_assignment_user_name'] ?? null, '10494'),
+            );
+            $user->appendChild($foreign);
+        } else {
+            $this->invalid(
+                'jmhz_xml_temporary_assignment_user_invalid',
+                'Dočasné přidělení nemá vyplněného uživatele.',
+            );
+        }
+        $wrapper->appendChild($user);
+
+        return $wrapper;
+    }
+
     /** @param array<string,mixed> $employment */
     private function workMonth(DOMDocument $dom, array $employment): DOMElement
     {
-        $values = $this->workSummaryValues($employment);
+        $values = self::reportedWorkedHours(
+            $this->reportedUnworkedHours($this->workSummaryValues($employment)),
+        );
         $node = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:prubehZamestnani');
         $days = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:odpracovaneDny');
         $this->text(
@@ -1981,6 +2825,21 @@ final class JmhzScenario1XmlSerializer
             );
         }
         $node->appendChild($days);
+        $node->appendChild($this->workedHours($dom, $employment, $values));
+        $this->appendUnworkedHoursAndObstacles($dom, $node, $values);
+
+        return $node;
+    }
+
+    /**
+     * Odpracované hodiny (10268) s rozpadem přesčasu a rizikové práce
+     * (`odpracovaneHodinyType`), společné formuláři bez příznaku i vězni.
+     *
+     * @param array<string,mixed> $employment
+     * @param array<string,mixed> $values
+     */
+    private function workedHours(DOMDocument $dom, array $employment, array $values): DOMElement
+    {
         $hours = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:odpracovaneHodiny');
         $this->text(
             $dom,
@@ -1994,32 +2853,89 @@ final class JmhzScenario1XmlSerializer
          * rozpad (10269–10274) vyplněný ani nulou. Měsíc celého neplaceného
          * volna nebo PPM proto rozpad vynechá; přijatá hlášení to tak mají.
          */
-        if (($values['overtime_millihours'] ?? null) !== null
+        $risk = $this->object($employment['risk_work'] ?? null);
+        $riskCodes = is_array($risk['categorization_codes'] ?? null)
+            ? array_values($risk['categorization_codes'])
+            : [];
+        $hasOvertime = ($values['overtime_millihours'] ?? null) !== null;
+        if (($hasOvertime || $riskCodes !== [])
             && ($values['worked_millihours'] ?? null) !== 0
         ) {
-            // Kontrola ČSSZ hlídá, že přesčas není vyšší než odpracované
-            // hodiny — je to jejich PODMNOŽINA, ne přičtený čas navíc.
-            $overtime = $this->int($values['overtime_millihours'], '10269');
             $worked = $this->int($values['worked_millihours'] ?? null, '10268');
-            if ($overtime > $worked) {
-                $this->invalid(
-                    'jmhz_xml_overtime_exceeds_worked_hours',
-                    'Přesčasové hodiny nesmějí být vyšší než počet'
-                        . ' odpracovaných hodin.',
+            $breakdown = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:rozpad');
+            if ($hasOvertime) {
+                // Kontrola ČSSZ hlídá, že přesčas není vyšší než odpracované
+                // hodiny — je to jejich PODMNOŽINA, ne přičtený čas navíc.
+                $overtime = $this->int($values['overtime_millihours'], '10269');
+                if ($overtime > $worked) {
+                    $this->invalid(
+                        'jmhz_xml_overtime_exceeds_worked_hours',
+                        'Přesčasové hodiny nesmějí být vyšší než počet'
+                            . ' odpracovaných hodin.',
+                    );
+                }
+                $this->text(
+                    $dom,
+                    $breakdown,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:prescas',
+                    $this->decimal($overtime, 3, '10269'),
                 );
             }
-            $breakdown = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:rozpad');
-            $this->text(
-                $dom,
-                $breakdown,
-                JmhzSchemaCatalog::NS_FORM,
-                'form:prescas',
-                $this->decimal($overtime, 3, '10269'),
-            );
+            if ($riskCodes !== []) {
+                /*
+                 * IN29: hodiny v rizikovém zaměstnání, práci záchranáře nebo
+                 * člena HZS podniku (10273) a kategorizace rizika (10274).
+                 * Zařazení platí pro celý vztah, takže hodiny jsou odpracované
+                 * hodiny vztahu (kontrola 57: nepřekročí 10268). Při nule
+                 * odpracovaných hodin se blok nevykazuje (kontrola 282).
+                 *
+                 * Pokyny k vyplnění MH 1.4.14 (revize) u 10273: „celé nezáporné
+                 * číslo (případný zbytek minut nižší než 60 se považuje za
+                 * 1 hodinu)“, stejně jako evidence doby rizikových prací podle
+                 * zákona č. 582/1991 Sb. Hodiny se proto zaokrouhlují NAHORU na celé.
+                 * Kontrolu 57 to neporuší: katalog kontrol 1.4.2.10 pro ni
+                 * desetinné 10268 také zaokrouhluje nahoru.
+                 */
+                $riskNode = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:riziko');
+                $this->text(
+                    $dom,
+                    $riskNode,
+                    JmhzSchemaCatalog::NS_FORM,
+                    'form:hodinyOdpracovanePocet',
+                    (string) JmhzWholeHours::fromMillihours($worked),
+                );
+                foreach ($riskCodes as $code) {
+                    if (!in_array($code, ['1', '6', '7'], true)) {
+                        $this->invalid(
+                            'jmhz_xml_risk_categorization_invalid',
+                            'Kategorizace rizika musí být z číselníku ČSSZ (1, 6 nebo 7).',
+                        );
+                    }
+                    $this->text(
+                        $dom,
+                        $riskNode,
+                        JmhzSchemaCatalog::NS_FORM,
+                        'form:kategorizaceRizika',
+                        $code,
+                    );
+                }
+                $breakdown->appendChild($riskNode);
+            }
             $hours->appendChild($breakdown);
         }
-        $node->appendChild($hours);
 
+        return $hours;
+    }
+
+    /**
+     * Neodpracované hodiny (10275–10280) a překážky v práci (10471, 10472)
+     * formuláře bez příznaku.
+     *
+     * @param array<string,mixed> $values
+     */
+    private function appendUnworkedHoursAndObstacles(DOMDocument $dom, DOMElement $node, array $values): void
+    {
         $unworked = [
             'form:hodinyNeodpracCelkem' => ['unworked_total_millihours', '10275'],
             'form:hodinyNeodpracNahrada' => ['unworked_paid_millihours', '10276'],
@@ -2072,14 +2988,101 @@ final class JmhzScenario1XmlSerializer
             }
             $node->appendChild($block);
         }
-
-        return $node;
     }
 
     /**
-     * 10535 je zdanitelný příjem TOHOTO vztahu; resolver ho bere z rozpadu
-     * výsledku daně po vztazích a součet přes formuláře osoby se rovná
-     * základu zálohy v souhrnu. Dokument bez per-vztahové hodnoty vznikl
+     * Hodiny nemoci s náhradou mzdy (§ 192 ZP) v atributech 10276 a 10471.
+     *
+     * Pracovní souhrn vede v `unworked_paid_millihours` všechny neodpracované
+     * hodiny, za které náleží náhrada mzdy, včetně nemoci v okně § 192 ZP.
+     * Tak je potřebuje sleva zaměstnavatele podle § 7a ZPSZ („hodina, za
+     * kterou náleží náhrada mzdy") a tak je souhrn potvrzuje účetní. ELDP
+     * builder to vynucuje: úhrn se musí rovnat součtu dovolené, nemoci
+     * s náhradou a obou překážek.
+     *
+     * Hlášení je ale chce jinak. Pokyny MPSV k vyplnění MH 1.4.13 u 10276:
+     * „Neuvádí se hodiny neodpracované z důvodu dočasné pracovní neschopnosti
+     * a ošetřování člena rodiny." A 10471 jsou překážky na straně zaměstnance
+     * podle zákoníku práce části osmé, hlavy I a II, tedy včetně dočasné
+     * pracovní neschopnosti (§ 191 a 192). Oficiální vzorový příklad (nemoc
+     * v okně náhrady): 10275 = 80, 10276 = 0, 10278 = 80, 10471 = 80.
+     *
+     * Proto se tady, a jen tady, hodiny nemoci s náhradou z 10276 odečtou
+     * a k 10471 přičtou. Nulové 10276 se vynechá stejně jako u měsíce bez
+     * placených hodin (XSD ho má nepovinné).
+     *
+     * @param array<string,mixed> $values
+     * @return array<string,mixed>
+     */
+    private function reportedUnworkedHours(array $values): array
+    {
+        $sickness = $values['dpn_with_employer_compensation_millihours'] ?? null;
+        if (!is_int($sickness) || $sickness <= 0) {
+            return $values;
+        }
+        $paid = $this->int($values['unworked_paid_millihours'] ?? null, '10276') - $sickness;
+        if ($paid < 0) {
+            $this->invalid(
+                'jmhz_xml_paid_unworked_hours_below_sickness',
+                'Placené neodpracované hodiny pracovního souhrnu nezahrnují hodiny'
+                    . ' nemoci s náhradou mzdy.',
+            );
+        }
+        $obstacle = $values['employee_obstacle_paid_millihours'] ?? null;
+        $values['unworked_paid_millihours'] = $paid === 0 ? null : $paid;
+        $values['employee_obstacle_paid_millihours']
+            = ($obstacle === null ? 0 : $this->int($obstacle, '10471')) + $sickness;
+
+        return $values;
+    }
+
+    /**
+     * Odpracované hodiny 10268 a přesčas 10269 v měsíci čerpání náhradního
+     * volna za přesčas (§ 114 odst. 1 ZP).
+     *
+     * Pokyny MPSV k vyplnění MH k 10269: „V měsíci, kdy byly přesčasy
+     * odpracované, se vykáže celkový počet odpracovaných přesčasových hodin
+     * a odečtou se přesčasové hodiny, za které bylo poskytnuto náhradní volno
+     * (bez ohledu na to, zda … za hodiny odpracované v aktuálním měsíci, nebo
+     * … z předchozích měsíců). Stejný princip platí … do 10268. … záporný …
+     * uvedou se nuly." K 10268: „za hodiny odpracované v přesčase se
+     * nepovažují hodiny, za které bylo poskytnuto náhradní volno."
+     *
+     * VÝKLAD POKYNU, dokud MPSV neodpoví na dotaz: hodiny náhradního volna
+     * čerpaného v měsíci se odečtou od přesčasu (záporný → 0) i od
+     * odpracovaných hodin, přičemž 10268 neklesne pod 10269 (kontrola ČSSZ
+     * 10268 ≥ 10269). Hodiny volna zůstávají v úhrnu neodpracovaných 10275
+     * (ne v 10276), takže za měsíc přesčasu a měsíc čerpání dohromady
+     * nevznikne dvojí započtení. Fond 160 h: březen přesčas 8 h → 10268 = 168,
+     * 10269 = 8; duben volno 8 h a v práci 152 h → 10268 = 144, 10269 = 0,
+     * 10275 = 8; úhrn 168 + 144 + 8 = 320 = 2 × 160.
+     *
+     * Jen reportovací převod: pracovní souhrn i výpočet mzdy nesou dál
+     * skutečně odpracované hodiny, stejně jako {@see reportedUnworkedHours()}.
+     *
+     * @param array<string,mixed> $values
+     * @return array<string,mixed>
+     */
+    private static function reportedWorkedHours(array $values): array
+    {
+        $timeOff = $values['compensatory_time_off_millihours'] ?? null;
+        $worked = $values['worked_millihours'] ?? null;
+        if (!is_int($timeOff) || $timeOff <= 0 || !is_int($worked)) {
+            return $values;
+        }
+        $overtime = $values['overtime_millihours'] ?? null;
+        $reportedOvertime = is_int($overtime) ? max(0, $overtime - $timeOff) : null;
+        $values['overtime_millihours'] = $reportedOvertime;
+        $values['worked_millihours'] = max($reportedOvertime ?? 0, $worked - $timeOff);
+
+        return $values;
+    }
+
+    /**
+     * 10535 je zdanitelný příjem TOHOTO vztahu (základ zálohy, nebo základ
+     * srážkové daně); resolver ho bere z rozpadu výsledku daně po vztazích
+     * a součet vztahů v režimu zálohy se rovná základu zálohy v souhrnu.
+     * Dokument bez per-vztahové hodnoty vznikl
      * v době, kdy měla osoba vždy jen jeden formulář, a tam je to základ osoby.
      *
      * @param array<string,mixed> $summary
@@ -2137,7 +3140,10 @@ final class JmhzScenario1XmlSerializer
          * a jeho tři složky jsou uvnitř povinné, takže je to celý blok, nebo nic.
          * Nenulová složka při nulovém úhrnu je rozpor ve zdrojových datech.
          */
-        $surcharges = $this->wageSurcharges($earnings);
+        $surcharges = $this->wageSurcharges(
+            $earnings,
+            $this->reportsOvertime($this->workSummaryValues($employment)),
+        );
         if ($wageTotal === 0) {
             foreach ([...array_values($components), ...array_values($surcharges)] as $amount) {
                 if ($amount !== 0) {
@@ -2202,10 +3208,18 @@ final class JmhzScenario1XmlSerializer
      * detailů se s úhrnem NEporovnává: datový slovník mezi nimi žádný vzorec
      * nemá a v přijatých hlášeních se rozchází.
      *
+     * Výjimkou je přesčas. Kontrola 36 (blokující) chce při 10269 > 0 vyplněný
+     * i příplatek za práci přesčas 10333 a pokyny MPSV u něj říkají, že
+     * „pokud nebyly v daném měsíci příplatky proplaceny, je nutné uvést 0".
+     * Firma bez složky příplatku za přesčas (přesčas zahrnutý ve mzdě podle
+     * § 114 odst. 3 ZP, nebo náhradní volno) proto dostane 10333 = 0, a protože
+     * `celkem` je v `priplatkyType` povinný, i úhrn 10332 = 0, pokud ho vektor
+     * nenese. Nula tu není dopočet, ale předepsaný zápis „nic se neproplatilo".
+     *
      * @param array<array-key,mixed> $earnings
      * @return array<string,int>
      */
-    private function wageSurcharges(array $earnings): array
+    private function wageSurcharges(array $earnings, bool $overtimeReported = false): array
     {
         $surcharges = [];
         foreach ([
@@ -2220,6 +3234,15 @@ final class JmhzScenario1XmlSerializer
                 continue;
             }
             $surcharges[$element] = $this->int($value, $attributeId);
+        }
+        if ($overtimeReported && !array_key_exists('form:prescas', $surcharges)) {
+            if ($surcharges === []) {
+                $surcharges['form:celkem'] = 0;
+            }
+            // Pořadí prvků určuje `priplatkyType`: úhrn, přesčas, zbytek.
+            $surcharges = array_slice($surcharges, 0, 1, true)
+                + ['form:prescas' => 0]
+                + array_slice($surcharges, 1, null, true);
         }
         if ($surcharges === []) {
             return [];
@@ -2351,6 +3374,22 @@ final class JmhzScenario1XmlSerializer
     }
 
     /**
+     * Vykáže formulář kladné přesčasové hodiny (10269)? Táž podmínka jako
+     * zápis rozpadu v {@see workMonth()}, aby kontrola 36 a příplatek četly
+     * jeden údaj.
+     *
+     * @param array<string,mixed> $values
+     */
+    private function reportsOvertime(array $values): bool
+    {
+        $overtime = $values['overtime_millihours'] ?? null;
+
+        return is_int($overtime)
+            && $overtime > 0
+            && ($values['worked_millihours'] ?? null) !== 0;
+    }
+
+    /**
      * @param array<string,mixed> $employment
      * @return array<string,mixed>
      */
@@ -2373,9 +3412,10 @@ final class JmhzScenario1XmlSerializer
     /**
      * Vyloučené doby ELDP podle § 16 odst. 4 písm. a) zákona č. 155/1995 Sb.
      *
-     * Blok se zapisuje jen tam, kde sekce nese kód ELDP: bez kódu ho kontrola
-     * ČSSZ (atributy 10357 a 10358–10536 bez 10240) odmítne — vyloučená doba
-     * bez doby pojištění nedává smysl.
+     * Vyloučené doby se zapisují jen tam, kde sekce nese kód ELDP: bez kódu je
+     * kontrola 307 ČSSZ (atributy 10357 a 10358–10536 bez 10240) odmítne —
+     * vyloučená doba bez doby pojištění nedává smysl. Vyloučené dny § 18
+     * odst. 7 do výčtu kontroly 307 nepatří a sekce bez kódu je nese také.
      *
      * Rozpad na složky se uvádí jen při nenulovém úhrnu. Kontrola 329 říká, že
      * při 10357 = 0 nesmí být složky vyplněné nenulově, a nulový rozpad nenese
@@ -2389,9 +3429,8 @@ final class JmhzScenario1XmlSerializer
      * Blok se pro něj nezapíše (element je v XSD nepovinný), místo aby se
      * doplnila nula, kterou zdroj netvrdí.
      *
-     * Odečítané doby (10375, 10462–10469) se nezapisují vůbec: týkají se dob
-     * po dosažení důchodového věku, který aplikace nezná, a builder je proto
-     * nechává neuvedené.
+     * Odečítané doby (10375, 10462–10469) zapisuje samostatně
+     * {@see appendEldpDeductedDays()}.
      *
      * @param array<string,mixed> $section
      */
@@ -2409,12 +3448,16 @@ final class JmhzScenario1XmlSerializer
         // § 16 odst. 4), je proto pořád řez, který má co vykázat.
         $hasSection18 = ($section['section18_days_total'] ?? null) !== null;
         if ($total === null && ($components === null || $components === [])) {
-            if (!$hasSection18) {
+            // Bez vyloučených dob a bez vyloučeného dne není co uvést; nulový
+            // blok by v sekci bez kódu nic netvrdil.
+            if (!$hasSection18 || $section['section18_days_total'] === 0) {
                 return;
             }
-            if (!is_string($code) || $code === '') {
-                return;
-            }
+            // Sekce bez kódu ELDP (poživatel starobního důchodu) nese § 18
+            // dál: jsou to údaje nemocenského pojištění, ne třída ELDP, a
+            // kontrola 307 je v sekci bez kódu nezakazuje (MPSV v diskuzi
+            // k JMHZ: u důchodce „vyloučené dny § 18 pro nemocenské se mají
+            // uvádět").
             $block = $this->node($dom, JmhzSchemaCatalog::NS_FORM, 'form:vylouceneDny');
             $this->appendEldpSection18Days($dom, $block, $section);
             $entry->appendChild($block);

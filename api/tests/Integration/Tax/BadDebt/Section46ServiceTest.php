@@ -47,7 +47,7 @@ final class Section46ServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db      = $c->get(Connection::class);
             $this->service = $c->get(Section46Service::class);
         } catch (\Throwable $e) {
@@ -211,6 +211,31 @@ final class Section46ServiceTest extends TestCase
         $this->service->registerCorrection($this->supplierId, $third, 'small_receivable', '2025-08-20', null, null, $this->userId);
     }
 
+    /**
+     * Od 1. 1. 2027 (zák. č. 180/2026 Sb.) je malá pohledávka do 20 000 Kč a stačí
+     * 3 měsíce po splatnosti. O znění rozhoduje rok opravy (§ 33 bod 2 téhož zákona),
+     * takže 12 100 Kč tři měsíce po splatnosti projde v lednu 2027, ale ne v prosinci 2026.
+     */
+    public function testSmallReceivableFollows2027LimitsByCorrectionYear(): void
+    {
+        $id = $this->seed('2026101', '2026-09-15', vat: 2100.0, withVat: 12100.0);
+
+        try {
+            $this->service->registerCorrection(
+                $this->supplierId, $id, 'small_receivable', '2026-12-20', null, null, $this->userId
+            );
+            self::fail('V roce 2026 platí limit 10 000 Kč a lhůta 6 měsíců.');
+        } catch (\RuntimeException $e) {
+            self::assertMatchesRegularExpression('/nejvýše 10 000/u', $e->getMessage());
+        }
+
+        $res = $this->service->registerCorrection(
+            $this->supplierId, $id, 'small_receivable', '2027-01-20', null, null, $this->userId
+        );
+
+        self::assertSame(2100.0, $res['vat_amount']);
+    }
+
     // ── obnova po úhradě (§ 46e) ─────────────────────────────────────────────
 
     /** Bez úhrady není co obnovovat. */
@@ -238,6 +263,28 @@ final class Section46ServiceTest extends TestCase
         self::assertCount(1, $preview['rows']);
         self::assertEqualsWithDelta(1050.0, $preview['total'], 0.01);
         self::assertSame('restoration', $preview['rows'][0]['movement']);
+    }
+
+    /**
+     * Oprava převzatá z jiného systému v jiné výši, než by ji spočetl tento modul (zdroj
+     * opravil celou daň, přestože dlužník část uhradil). Bez další úhrady se nenavrhuje
+     * žádná obnova; úhrada po opravě vrátí daň v poměru, v jakém klesla neuhrazená část.
+     */
+    public function testTakenOverCorrectionRestoresOnlyFromLaterPayments(): void
+    {
+        $id = $this->seed('2025016', '2025-01-15', vat: 2100.0, withVat: 12100.0);
+        $this->pay($id, 2100.0);
+        (new \MyInvoice\Repository\Section46CorrectionRepository($this->db))->recordMovement(
+            $this->supplierId, $id, 2025, 9, 'correction', 2100.0, 2100.0, round(10000 / 12100, 6), 'insolvency',
+            'SYN-ID-1', '2025-09-20', 'Převzato z jiného systému', $this->userId);
+
+        self::assertSame([], $this->service->previewRestorations($this->supplierId, 2025, 10)['rows']);
+
+        $this->pay($id, 5000.0);
+        $preview = $this->service->previewRestorations($this->supplierId, 2025, 10);
+
+        self::assertCount(1, $preview['rows']);
+        self::assertEqualsWithDelta(1050.0, $preview['total'], 0.01);
     }
 
     /** Úplná úhrada vrátí celou opravu; zaevidování vynuluje čistý stav. */

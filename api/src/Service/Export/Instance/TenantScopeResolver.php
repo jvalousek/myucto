@@ -58,6 +58,8 @@ final class TenantScopeResolver
         'password_resets', 'login_attempts', 'login_otps',
         'mfa_recovery_codes', 'mfa_step_up_proofs',
         'api_tokens', 'api_token_ips', 'api_request_log',
+        'mcp_server_settings', 'mcp_oauth_clients', 'mcp_oauth_codes', 'mcp_oauth_grants',
+        'oauth_sessions', 'bank_oauth_sessions',
         'sessions', 'activity_log_chain_head',
         'countries', 'vat_rates',
         'ares_cache', 'crpdph_cache',
@@ -67,6 +69,7 @@ final class TenantScopeResolver
         'epo_signing_credentials', 'epo_signing_credential_suppliers',
         'submission_channel_credentials',
         'submission_isds_mobile_credentials', 'submission_isds_auth_flows',
+        'isds_access_profiles', 'isds_access_profile_suppliers', 'isds_access_inbox_owners',
         'payroll_ruleset_audit',
         'payroll_submission_signing_profiles',
         'payroll_document_download_grants',
@@ -100,7 +103,7 @@ final class TenantScopeResolver
     private const SECRET_COLUMN_PATTERNS = [
         '_enc', 'password', 'secret', 'access_token', 'refresh_token',
         'api_key', 'private_key', 'token_hash', 'totp_', 'ai_pseudo_salt',
-        'certificate_ciphertext', 'pfx_ciphertext', 'passphrase',
+        'certificate_ciphertext', 'pfx_ciphertext', 'passphrase', 'preview_ciphertext',
     ];
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Submission;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Submission\AnonymizedCloneSubmissionProvenance;
 use PDO;
 use PDOException;
 use MyInvoice\Support\PeriodFilter;
@@ -18,6 +19,18 @@ use MyInvoice\Support\PeriodFilter;
  *
  * Všechny mutace jdou přes {@see mutate()} s optimistickým zámkem
  * (`row_version`), protože DB trigger vyžaduje posun právě o jedničku.
+ *
+ * ── Časy jsou v čase aplikace ───────────────────────────────────────────────
+ * Všechny sloupce `*_at` nese fronta v čase aplikace (`app.timezone`, tedy
+ * v zóně, kterou {@see Connection} nastavuje spojení), stejně jako výchozí
+ * `created_at`. Události se proto zapisují přes `NOW()` a časy z kanálu
+ * (doručenka, ruční odeslání) se před zápisem převedou do zóny aplikace.
+ * Dřív se události psaly přes `UTC_TIMESTAMP()`: řádek pak vypadal odeslaný
+ * hodinu před založením, den podání daňového tvrzení
+ * ({@see \MyInvoice\Service\Epo\Isds\TaxSubmissionDispatchProjection}) četl
+ * UTC jako místní čas a odeslání krátce po půlnoci posledního dne lhůty
+ * vypadalo jako podané včas. Řádky z té doby převedla migrace 2339; značka
+ * `time_basis` (výchozí `app`) říká, že řádek už je v čase aplikace.
  */
 final class SubmissionOutboxRepository
 {
@@ -31,7 +44,7 @@ final class SubmissionOutboxRepository
     public const LIST_MAX_LIMIT = 200;
 
     private const COLUMNS = 'id, supplier_id, environment, channel, dispatch_mode, agenda_code, recipient_id,
-        recipient_box_id, subject, artifact_kind, artifact_id, artifact_filename, artifact_sha256,
+        recipient_box_id, isds_sender_box_id, subject, artifact_kind, artifact_id, artifact_filename, artifact_sha256,
         dispatch_state, acceptance_state, acceptance_evidence_kind, acceptance_note,
         correlation_reference, external_message_id, artifact_validation_status, artifact_validated_at,
         recipient_box_verified_at, receipt_document_id, receipt_signature_status,
@@ -71,6 +84,9 @@ final class SubmissionOutboxRepository
     public function enqueue(array $data, string $idempotencyKey): array
     {
         $this->assertAvailable();
+        if ($data['artifact_kind'] === 'tax_submission') {
+            (new AnonymizedCloneSubmissionProvenance($this->db))->assertDispatchable($data['supplier_id'], $data['artifact_id']);
+        }
         $hash = hash('sha256', $idempotencyKey, true);
 
         try {
@@ -164,6 +180,28 @@ final class SubmissionOutboxRepository
         return $row !== false ? self::normalize($row) : null;
     }
 
+    /**
+     * Zprávy fronty, které nesou dané artefakty, od nejnovější.
+     *
+     * @param list<int> $artifactIds
+     * @return list<array<string,mixed>>
+     */
+    public function listForArtifacts(int $supplierId, string $artifactKind, array $artifactIds): array
+    {
+        $ids = array_values(array_unique(array_filter($artifactIds, static fn (int $id): bool => $id > 0)));
+        if ($ids === [] || !$this->isAvailable()) {
+            return [];
+        }
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . "
+              WHERE supplier_id = ? AND artifact_kind = ? AND artifact_id IN ($placeholders)
+              ORDER BY id DESC"
+        );
+        $stmt->execute([$supplierId, $artifactKind, ...$ids]);
+        return array_values(array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []));
+    }
+
     /** @return list<array<string,mixed>> */
     public function listForSupplier(int $supplierId, string $environment, int $limit = 100): array
     {
@@ -176,6 +214,29 @@ final class SubmissionOutboxRepository
         );
         $stmt->execute([$supplierId, $environment]);
         return array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /** @param non-empty-list<string> $agendaCodes @return list<array<string,mixed>> */
+    public function sentPayrollIsdsCandidates(int $supplierId, string $environment, string $periodStart, array $agendaCodes): array
+    {
+        $codes = implode(', ', array_fill(0, count($agendaCodes), '?'));
+        $statement = $this->db->pdo()->prepare(
+            'SELECT x.id, x.artifact_id, x.recipient_box_id, x.external_message_id, x.sent_at
+               FROM payroll_obligations o
+               JOIN payroll_submissions s ON s.supplier_id = o.supplier_id
+                AND s.environment = o.environment AND s.obligation_id = o.id
+               JOIN payroll_submission_artifacts a ON a.supplier_id = s.supplier_id
+                AND a.environment = s.environment AND a.submission_id = s.id AND a.direction = "outbound"
+               JOIN ' . self::TABLE . ' x ON x.supplier_id = a.supplier_id AND x.environment = a.environment
+                AND x.artifact_kind = "payroll_submission" AND x.artifact_id = a.id
+              WHERE o.supplier_id = ? AND o.environment = ? AND o.period_start = ?
+                AND o.agenda_code IN (' . $codes . ') AND x.agenda_code IN (' . $codes . ')
+                AND x.channel = "isds" AND x.dispatch_state IN ("sent", "delivered")
+                AND x.sent_at IS NOT NULL AND x.external_message_id IS NOT NULL',
+        );
+        $statement->execute([$supplierId, $environment, $periodStart, ...$agendaCodes, ...$agendaCodes]);
+
+        return $statement->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**
@@ -285,30 +346,38 @@ final class SubmissionOutboxRepository
      * odešla, a druhý pokus by mohl založit druhé podání. Ten se řeší
      * rekonciliací (`resolveUncertain`), ne opakováním.
      */
-    public function claimForSending(int $supplierId, int $id, int $confirmedBy): ?array
+    public function claimForSending(int $supplierId, int $id, int $confirmedBy, ?string $isdsSenderBoxId = null): ?array
     {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
             'UPDATE ' . self::TABLE . '
-                SET dispatch_state = \'sending\', confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
-                    row_version = row_version + 1
+                SET dispatch_state = \'sending\', confirmed_by = ?, confirmed_at = NOW(),
+                    isds_sender_box_id = ?, row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state IN (\'ready\', \'failed\')'
         );
-        $stmt->execute([$confirmedBy, $supplierId, $id]);
+        $stmt->execute([$confirmedBy, $isdsSenderBoxId, $supplierId, $id]);
         if ($stmt->rowCount() !== 1) {
             return null;
         }
         return $this->find($supplierId, $id);
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * `failed_at` se maže spolu s kódem a textem chyby: všechny tři popisují
+     * TRVAJÍCÍ selhání zprávy (CHECK `chk_submission_outbox_failed` je váže na
+     * stav `failed`), ne historii. Historii neúspěšných pokusů nese
+     * `submission_outbox_attempts`. Dřív odeslaná zpráva nesla čas
+     * předchozího selhání a vypadala jako odeslaná i selhaná zároveň.
+     *
+     * @return array<string,mixed>
+     */
     public function markSent(int $supplierId, int $id, string $externalMessageId, int $expectedVersion): array
     {
         return $this->mutate(
             $supplierId,
             $id,
-            'dispatch_state = \'sent\', external_message_id = ?, sent_at = UTC_TIMESTAMP(),
-             last_error_code = NULL, last_error_message = NULL',
+            'dispatch_state = \'sent\', external_message_id = ?, sent_at = NOW(),
+             failed_at = NULL, last_error_code = NULL, last_error_message = NULL',
             [$externalMessageId],
             $expectedVersion,
         );
@@ -332,7 +401,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'dispatch_state = \'failed\', failed_at = UTC_TIMESTAMP(), last_error_code = ?, last_error_message = ?',
+            'dispatch_state = \'failed\', failed_at = NOW(), last_error_code = ?, last_error_message = ?',
             [$errorCode, mb_substr($errorMessage, 0, 500)],
             $expectedVersion,
         );
@@ -352,7 +421,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'dispatch_state = \'delivered\', delivered_at = ?',
-            [$deliveredAt->format('Y-m-d H:i:s')],
+            [self::appTime($deliveredAt)],
             $expectedVersion,
         );
     }
@@ -376,7 +445,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'acceptance_state = ?, acceptance_evidence_kind = ?, acceptance_note = ?, '
-            . $timeColumn . ' = UTC_TIMESTAMP()',
+            . $timeColumn . ' = NOW()',
             [$acceptanceState, $evidenceKind, $note !== null ? mb_substr($note, 0, 500) : null],
             $expectedVersion,
         );
@@ -393,7 +462,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'artifact_validation_status = ?, artifact_validated_at = UTC_TIMESTAMP()',
+            'artifact_validation_status = ?, artifact_validated_at = NOW()',
             [$status],
             $expectedVersion,
         );
@@ -409,7 +478,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'recipient_box_verified_at = UTC_TIMESTAMP()',
+            'recipient_box_verified_at = NOW()',
             [],
             $expectedVersion,
         );
@@ -441,7 +510,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'receipt_document_id = ?, receipt_inbox_message_id = ?, receipt_matched_by = ?,
-             receipt_attached_at = UTC_TIMESTAMP()',
+             receipt_attached_at = NOW()',
             [$documentId, $inboxMessageId, $matchedBy],
             $expectedVersion,
         );
@@ -464,7 +533,7 @@ final class SubmissionOutboxRepository
         $stmt = $this->db->pdo()->prepare(
             'UPDATE ' . self::TABLE . '
                 SET dispatch_state = \'sending\', dispatch_mode = \'manual\',
-                    confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
+                    confirmed_by = ?, confirmed_at = NOW(),
                     row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state = \'ready\''
         );
@@ -498,7 +567,7 @@ final class SubmissionOutboxRepository
         $stmt = $this->db->pdo()->prepare(
             'UPDATE ' . self::TABLE . '
                 SET dispatch_state = \'sending\', dispatch_mode = \'gateway\',
-                    confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
+                    confirmed_by = ?, confirmed_at = NOW(),
                     row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state = \'ready\''
         );
@@ -531,8 +600,8 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'dispatch_state = \'sent\', external_message_id = ?, sent_at = ?,
-             last_error_code = NULL, last_error_message = NULL',
-            [$externalMessageId, $sentAt->format('Y-m-d H:i:s')],
+             failed_at = NULL, last_error_code = NULL, last_error_message = NULL',
+            [$externalMessageId, self::appTime($sentAt)],
             $expectedVersion,
         );
     }
@@ -578,8 +647,8 @@ final class SubmissionOutboxRepository
             // Dopředná tolerance kryje i to, že `created_at` je serverový čas,
             // kdežto čas v doručence nese vlastní posun.
             $sql .= ' AND created_at BETWEEN DATE_SUB(?, INTERVAL 400 DAY) AND DATE_ADD(?, INTERVAL 7 DAY)';
-            $params[] = $around->format('Y-m-d H:i:s');
-            $params[] = $around->format('Y-m-d H:i:s');
+            $params[] = self::appTime($around);
+            $params[] = self::appTime($around);
         }
         $sql .= ' ORDER BY created_at DESC, id DESC LIMIT ' . $limit;
 
@@ -607,9 +676,11 @@ final class SubmissionOutboxRepository
         int $supplierId,
         string $environment,
         int $limit = 50,
+        ?string $isdsSenderBoxId = null,
     ): array {
         $this->assertAvailable();
         $limit = max(1, min(100, $limit));
+        $boxFilter = $isdsSenderBoxId === null ? '' : ' AND (isds_sender_box_id IS NULL OR isds_sender_box_id = ?)';
         $stmt = $this->db->pdo()->prepare(
             'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
               WHERE supplier_id = ? AND environment = ? AND channel = \'isds\'
@@ -617,10 +688,15 @@ final class SubmissionOutboxRepository
                 AND external_message_id IS NOT NULL
                 AND external_message_id <> \'\'
                 AND dispatch_state IN (\'sent\', \'delivered\')
+              ' . $boxFilter . '
               ORDER BY sent_at DESC, id DESC
               LIMIT ' . $limit,
         );
-        $stmt->execute([$supplierId, $environment]);
+        $params = [$supplierId, $environment];
+        if ($isdsSenderBoxId !== null) {
+            $params[] = $isdsSenderBoxId;
+        }
+        $stmt->execute($params);
 
         return array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
@@ -877,6 +953,16 @@ final class SubmissionOutboxRepository
             throw new \RuntimeException('Podání se změnilo, ale nepodařilo se ho načíst.');
         }
         return $row;
+    }
+
+    /**
+     * Okamžik z kanálu (ISDS uvádí offset, ruční zadání ho mít nemusí) jako
+     * čas aplikace, ve kterém fronta drží všechny sloupce — viz hlavička třídy.
+     */
+    private static function appTime(\DateTimeImmutable $at): string
+    {
+        return $at->setTimezone(new \DateTimeZone(date_default_timezone_get()))
+            ->format('Y-m-d H:i:s');
     }
 
     private function assertAvailable(): void

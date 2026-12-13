@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { ref, computed, reactive, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, type RouteLocationRaw } from 'vue-router'
@@ -7,12 +8,16 @@ import { closingApi, periodLockApi, type MonthlyCheckResult, type PrecheckItem }
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { formatMoney, formatDate } from '@/composables/useFormat'
+import { useAccountBalance } from '@/composables/useAccountBalance'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import AccrualAgendaCheckValue from '@/components/accounting/AccrualAgendaCheckValue.vue'
 import CheckFindings from '@/components/accounting/CheckFindings.vue'
+import PriorPeriodStrayHint from '@/components/accounting/PriorPeriodStrayHint.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 
 const { t } = useI18n()
+const { formatBalance } = useAccountBalance()
 const auth = useAuthStore()
 const toast = useToast()
 
@@ -146,6 +151,12 @@ const DOC_CHECK_LIST: Record<string, RouteLocationRaw> = {
   attachment_mismatch: { name: 'scan-attach', hash: '#attachment-discrepancies' },
   card_payments_unmatched: { name: 'payment-cards', query: { tab: 'unmatched' } },
   card_clearing_open: { name: 'payment-cards', query: { tab: 'unmatched' } },
+  asset_sale_without_derecognition: { name: 'accounting-internal-documents' },
+  draft_assets_551: { name: 'accounting-assets', query: { status: 'taken_over_draft' } },
+  depreciation_import_ending: { name: 'accounting-assets' },
+  depreciation_duplicate_risk: { name: 'accounting-assets' },
+  deferrals_agenda_empty: { name: 'accounting-accruals-takeover' },
+  recurring_manual_entries: { name: 'accounting-internal-documents', query: { tab: 'offers' } },
 }
 
 const BALANCE_CHECK_CODES: Record<string, string[]> = {
@@ -156,6 +167,8 @@ const BALANCE_CHECK_CODES: Record<string, string[]> = {
   procurement_111_131_open: ['111', '131'],
   estimates_balances: ['388', '389'],
   deferrals_balances: ['381', '382', '383', '384', '385'],
+  deposits_314_324_open: ['314', '324'],
+  voucher_balance_negative: [],
 }
 function balanceEntries(key: string, value: unknown): { code: string; amount: number }[] {
   const codes = BALANCE_CHECK_CODES[key]
@@ -164,7 +177,13 @@ function balanceEntries(key: string, value: unknown): { code: string; amount: nu
   if ('account' in v && 'balance' in v) {
     return [{ code: String(v.account), amount: Number(v.balance) }]
   }
-  return codes.filter(c => c in v).map(c => ({ code: c, amount: Number(v[c]) }))
+  const entries = codes.filter(c => c in v).map(c => ({ code: c, amount: Number(v[c]) }))
+  // Zůstatek prodaných poukazů a kreditu se u záloh jen ukazuje, za zálohu se nepočítá.
+  const vouchers = v.vouchers as { account?: unknown; balance?: unknown } | undefined
+  if (vouchers && typeof vouchers === 'object' && 'account' in vouchers) {
+    entries.push({ code: String(vouchers.account), amount: Number(vouchers.balance) })
+  }
+  return entries
 }
 
 function accountIdForCode(code: string): number | null {
@@ -195,7 +214,7 @@ function checkExportUrl(key: string): string | undefined {
   const q = new URLSearchParams()
   if (filters.from) q.set('date_from', filters.from)
   if (filters.to) q.set('date_to', filters.to)
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   if (sid) q.set('supplier_id', sid)
   return `/api/accounting/periods/${p.id}/checks/${key}/export?${q.toString()}`
 }
@@ -233,7 +252,7 @@ function openLockDialog() {
 }
 async function saveLock() {
   const date = lockDialog.date || null
-  if (lockDialog.reason.trim().length < 5) {
+  if (!lockDialog.reason.trim()) {
     toast.warning(t('accounting.monthly_check.lock_reason_label'))
     return
   }
@@ -257,7 +276,7 @@ async function saveLock() {
         <h1 class="text-2xl font-semibold">{{ t('accounting.monthly_check.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.monthly_check.subtitle') }}</p>
       </div>
-      <button v-if="auth.canWrite('accounting.periods.close')" :class="btnOutline('primary')" @click="openLockDialog">
+      <button v-if="auth.canWrite('accounting.periods.manage') || auth.canWrite('accounting.period_lock')" :class="btnOutline('primary')" @click="openLockDialog">
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" /></svg>
         {{ t('accounting.monthly_check.lock_button') }}
       </button>
@@ -366,13 +385,15 @@ async function saveLock() {
                       <template v-for="e in balanceEntries(c.key, c.value)" :key="e.code">
                         <RouterLink v-if="accountLink(e.code)" :to="accountLink(e.code)!"
                           class="font-mono text-primary-600 hover:underline" :class="{ 'text-neutral-400 hover:no-underline': Math.abs(e.amount) < 0.005 }">
-                          {{ e.code }}: {{ formatMoney(e.amount) }}
+                          {{ e.code }}: {{ formatBalance(e.amount) }}
                         </RouterLink>
-                        <span v-else class="font-mono">{{ e.code }}: {{ formatMoney(e.amount) }}</span>
+                        <span v-else class="font-mono">{{ e.code }}: {{ formatBalance(e.amount) }}</span>
                       </template>
                     </span>
                   </template>
 
+
+                  <AccrualAgendaCheckValue v-else-if="c.key === 'deferrals_agenda_difference'" :value="c.value" />
 
                   <!-- ostatní (info/číselné) -->
                   <template v-else>
@@ -386,6 +407,7 @@ async function saveLock() {
                       :value="c.value" :export-url="checkExportUrl(c.key)"
                       :period-id="result?.period?.id ?? null"
                       :date-from="result?.range_from" :date-to="result?.range_to" />
+                    <PriorPeriodStrayHint v-if="c.key === 'prior_period_open' && !c.ok" :value="c.value" />
                   </template>
                 </td>
               </tr>

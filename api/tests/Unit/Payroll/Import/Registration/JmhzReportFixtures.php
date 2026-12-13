@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Import\Registration;
 
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1NormalizedDocument;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1XmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionEnvelope;
@@ -62,6 +63,17 @@ final class JmhzReportFixtures
             'average_minor' => 23_810,
             'irregular' => 0,
             'withholding' => null,
+            'insurance_from' => null,
+            'insurance_to' => null,
+            'standard_fund' => 168_000,
+            'agreed_fund' => 168_000,
+            'unworked' => [],
+            'deductions_recorded' => false,
+            // Příspěvky zaměstnavatele z osvobozených příjmů: ID atributu (10292 až 10296, 10418, 10417) => Kč.
+            'contributions' => [],
+            // Zařazení scénáře součásti: formulář vězně, jiného příjmu nebo
+            // pronájmu síly místo `bezPriznaku`.
+            'selector' => ['scenario_key' => 'scenario_1', 'activity_code' => '1', 'relationship_detail_code' => '1'],
         ];
         $childCredit = null;
         if ($o['declaration'] && $o['children'] !== []) {
@@ -75,12 +87,14 @@ final class JmhzReportFixtures
         }
 
         return [
+            'insurance_from' => $o['insurance_from'],
+            'insurance_to' => $o['insurance_to'],
             'summary' => [
                 'income_total_czk' => $o['wage'],
                 'exempt_income_czk' => null,
-                'employer_contributions_czk' => [],
+                'employer_contributions_czk' => $o['contributions'],
                 'net_income_czk' => (int) round($o['wage'] * 0.78),
-                'deductions_recorded' => false,
+                'deductions_recorded' => $o['deductions_recorded'],
                 'employee_health_czk' => (int) ceil($o['wage'] * 0.045),
                 'employer_health_czk' => (int) ceil($o['wage'] * 0.09),
                 'employee_social_czk' => (int) ceil($o['social_base'] * 0.071),
@@ -110,7 +124,7 @@ final class JmhzReportFixtures
                     'person_external_identifier' => $o['oic'],
                     'employment_external_identifier' => $o['id_ppv'],
                 ],
-                'selector' => ['scenario_key' => 'scenario_1', 'activity_code' => '1', 'relationship_detail_code' => '1'],
+                'selector' => $o['selector'],
                 'term' => [
                     'work_place' => $o['work_place'],
                     'jmhz_workplace_municipality_code' => $o['municipality'],
@@ -121,9 +135,9 @@ final class JmhzReportFixtures
                     'jmhz_temporary_assignment_status' => 'no',
                 ],
                 'jmhz_default_interpretations' => null,
-                'work_month' => ['jmhz_work_summary' => ['values' => [
-                    'standard_fund_millihours' => 168_000,
-                    'agreed_fund_millihours' => 168_000,
+                'work_month' => ['jmhz_work_summary' => ['values' => $o['unworked'] + [
+                    'standard_fund_millihours' => $o['standard_fund'],
+                    'agreed_fund_millihours' => $o['agreed_fund'],
                     'weekly_work_centihours' => 4_000,
                     'evidence_days' => 30,
                     'worked_millihours' => $o['worked_millihours'],
@@ -169,7 +183,6 @@ final class JmhzReportFixtures
         ];
         $monthStart = sprintf('%04d-%02d-01', $year, $month);
         $monthEnd = (new \DateTimeImmutable($monthStart))->modify('last day of this month')->format('Y-m-d');
-        $days = (int) substr($monthEnd, 8, 2);
 
         $byPerson = [];
         $formGuids = [];
@@ -177,14 +190,16 @@ final class JmhzReportFixtures
         $bonus = 0;
         foreach ($people as $person) {
             $employment = $person['employment'];
+            $insuranceFrom = $person['insurance_from'] ?? $monthStart;
+            $insuranceTo = $person['insurance_to'] ?? $monthEnd;
             $employment['eldp'] = [
-                'insurance_interval' => ['insurance_from' => $monthStart, 'insurance_to' => $monthEnd],
+                'insurance_interval' => ['insurance_from' => $insuranceFrom, 'insurance_to' => $insuranceTo],
                 'eldp_sections' => [[
                     'ordinal' => 1,
                     'code' => '1++',
-                    'valid_from' => $monthStart,
-                    'valid_to' => $monthEnd,
-                    'insurance_days' => $days,
+                    'valid_from' => $insuranceFrom,
+                    'valid_to' => $insuranceTo,
+                    'insurance_days' => (int) substr($insuranceTo, 8, 2) - (int) substr($insuranceFrom, 8, 2) + 1,
                     'assessment_base_czk' => $employment['social_base']['assessment_base_czk'],
                     'excluded_days' => null,
                 ]],
@@ -240,6 +255,159 @@ final class JmhzReportFixtures
         }
 
         return $xml;
+    }
+
+    /**
+     * Formulář vztahu s daným ID PPV přepíše na dohodu bez účasti na pojištění
+     * tak, jak ji hlásí cizí programy: ELDP bez kódu s nula dny, nulový
+     * vyměřovací základ, příjem z nepojištěné činnosti (10476), „missingová"
+     * týdenní doba 99 (10261) a bez druhu činnosti v identifikaci.
+     */
+    public static function uninsuredAgreement(string $xml, string $idPpv, int $income): string
+    {
+        return self::editForm($xml, $idPpv, static function (\DOMXPath $xpath, \DOMElement $body): void {
+            $f = JmhzSchemaCatalog::NS_FORM;
+            foreach ($xpath->query('f:identifikace/f:druhCinnosti', $body) ?: [] as $node) {
+                $node->parentNode?->removeChild($node);
+            }
+            $base = $xpath->query('f:pojisteni/f:vymerovaciZaklad', $body)?->item(0);
+            if ($base instanceof \DOMElement) {
+                while ($base->firstChild !== null) {
+                    $base->removeChild($base->firstChild);
+                }
+                $base->appendChild($base->ownerDocument->createElementNS($f, 'form:castkaOdvodPojistneho', '0'));
+                $base->appendChild($base->ownerDocument->createElementNS($f, 'form:prijemNepojistenaCinnost', '__INCOME__'));
+            }
+            $list = $xpath->query('f:pojisteni/f:eldpSeznam', $body)?->item(0);
+            if ($list instanceof \DOMElement) {
+                while ($list->firstChild !== null) {
+                    $list->removeChild($list->firstChild);
+                }
+                $eldp = $list->appendChild($list->ownerDocument->createElementNS($f, 'form:eldp'));
+                $eldp->appendChild($list->ownerDocument->createElementNS($f, 'form:pocetDnu', '0'));
+            }
+            foreach ($xpath->query('f:vykonavanaPozice/f:fondPracovniDoby/f:stanovenaTydenniDoba', $body) ?: [] as $node) {
+                $node->textContent = '99';
+            }
+        }, ['__INCOME__' => (string) $income]);
+    }
+
+    /**
+     * Formulář pracujícího důchodce: ELDP se za něj nehlásí (MPSV) — seznam má
+     * jen povinnou sekci bez kódu s nula dny —, vyměřovací základ a pojistné ano.
+     */
+    public static function withoutEldp(string $xml, string $idPpv): string
+    {
+        return self::editForm($xml, $idPpv, static function (\DOMXPath $xpath, \DOMElement $body): void {
+            $list = $xpath->query('f:pojisteni/f:eldpSeznam', $body)?->item(0);
+            if ($list instanceof \DOMElement) {
+                while ($list->firstChild !== null) {
+                    $list->removeChild($list->firstChild);
+                }
+                $eldp = $list->appendChild($list->ownerDocument->createElementNS(JmhzSchemaCatalog::NS_FORM, 'form:eldp'));
+                $eldp->appendChild($list->ownerDocument->createElementNS(JmhzSchemaCatalog::NS_FORM, 'form:pocetDnu', '0'));
+            }
+        });
+    }
+
+    /**
+     * ELDP s kódem, nulou dnů a vyloučenými dny jen v podpoložkách (bez úhrnu
+     * 10357) — tak hlásí cizí programy měsíc celý v dávkách.
+     */
+    public static function eldpOnBenefits(string $xml, string $idPpv, int $benefitDays): string
+    {
+        return self::editForm($xml, $idPpv, static function (\DOMXPath $xpath, \DOMElement $body): void {
+            $f = JmhzSchemaCatalog::NS_FORM;
+            foreach ($xpath->query('f:pojisteni/f:eldpSeznam/f:eldp', $body) ?: [] as $eldp) {
+                if (!$eldp instanceof \DOMElement) {
+                    continue;
+                }
+                foreach ($xpath->query('f:pocetDnu', $eldp) ?: [] as $node) {
+                    $node->textContent = '0';
+                }
+                foreach ($xpath->query('f:vymerovaciZaklad|f:vylouceneDny|f:odecitaneDny', $eldp) ?: [] as $node) {
+                    $node->parentNode?->removeChild($node);
+                }
+                $excluded = $eldp->appendChild($eldp->ownerDocument->createElementNS($f, 'form:vylouceneDny'));
+                foreach (['vyloucenePar18' => '__DAYS__', 'omluvenaNepritomnost' => '0', 'pracovniNeschopnost' => '0', 'vyplaceniDavek' => '__DAYS__'] as $name => $value) {
+                    $excluded->appendChild($eldp->ownerDocument->createElementNS($f, 'form:' . $name, $value));
+                }
+            }
+            foreach ($xpath->query('f:pojisteni/f:vymerovaciZaklad/f:castkaOdvodPojistneho', $body) ?: [] as $node) {
+                $node->textContent = '0';
+            }
+        }, ['__DAYS__' => (string) $benefitDays]);
+    }
+
+    /**
+     * Vyloučené dny první sekce ELDP formuláře přepíše na zadané prvky (v pořadí
+     * XSD) a volitelně vyměřovací základ 10477 a příjem 10476.
+     *
+     * @param array<string,int> $excluded prvek `vylouceneDny` => dny
+     */
+    public static function withExcludedDays(
+        string $xml,
+        string $idPpv,
+        array $excluded,
+        ?int $socialBase = null,
+        ?int $uninsuredIncome = null,
+    ): string {
+        return self::editForm($xml, $idPpv, static function (\DOMXPath $xpath, \DOMElement $body) use ($excluded, $socialBase, $uninsuredIncome): void {
+            $f = JmhzSchemaCatalog::NS_FORM;
+            $eldp = $xpath->query('f:pojisteni/f:eldpSeznam/f:eldp', $body)?->item(0);
+            if (!$eldp instanceof \DOMElement) {
+                throw new \LogicException('Formulář nemá sekci ELDP.');
+            }
+            foreach ($xpath->query('f:vylouceneDny|f:odecitaneDny', $eldp) ?: [] as $node) {
+                $node->parentNode?->removeChild($node);
+            }
+            $block = $eldp->ownerDocument->createElementNS($f, 'form:vylouceneDny');
+            foreach ([
+                'vylouceneDobyCelkem', 'docasNeschopnost', 'penezitaPomocMaterstvi',
+                'osetrovaniClenaRodiny', 'otcovska', 'vyloucenePar16', 'vyloucenePar18',
+                'omluvenaNepritomnost', 'pracovniNeschopnost', 'vyplaceniDavek',
+            ] as $name) {
+                if (array_key_exists($name, $excluded)) {
+                    $block->appendChild($eldp->ownerDocument->createElementNS($f, 'form:' . $name, (string) $excluded[$name]));
+                }
+            }
+            $eldp->appendChild($block);
+            if ($socialBase !== null) {
+                foreach ($xpath->query('f:pojisteni/f:vymerovaciZaklad/f:castkaOdvodPojistneho', $body) ?: [] as $node) {
+                    $node->textContent = (string) $socialBase;
+                }
+            }
+            if ($uninsuredIncome !== null) {
+                $base = $xpath->query('f:pojisteni/f:vymerovaciZaklad', $body)?->item(0);
+                if ($base instanceof \DOMElement) {
+                    foreach ($xpath->query('f:prijemNepojistenaCinnost', $base) ?: [] as $node) {
+                        $node->parentNode?->removeChild($node);
+                    }
+                    $base->appendChild($base->ownerDocument->createElementNS($f, 'form:prijemNepojistenaCinnost', (string) $uninsuredIncome));
+                }
+            }
+        });
+    }
+
+    /**
+     * @param callable(\DOMXPath,\DOMElement):void $edit
+     * @param array<string,string> $replace
+     */
+    private static function editForm(string $xml, string $idPpv, callable $edit, array $replace = []): string
+    {
+        $document = new \DOMDocument();
+        $document->preserveWhiteSpace = false;
+        $document->loadXML($xml);
+        $xpath = new \DOMXPath($document);
+        $xpath->registerNamespace('f', JmhzSchemaCatalog::NS_FORM);
+        $identification = $xpath->query("//f:identifikace[f:idPpv='{$idPpv}']")?->item(0);
+        $body = $identification?->parentNode;
+        if (!$body instanceof \DOMElement) {
+            throw new \LogicException("Formulář s ID PPV {$idPpv} v hlášení není.");
+        }
+        $edit($xpath, $body);
+
+        return strtr((string) $document->saveXML(), $replace);
     }
 
     /** Syntetický UUIDv7 (jen tvar); `index` 0 je GUID podání, jinak vztah. */

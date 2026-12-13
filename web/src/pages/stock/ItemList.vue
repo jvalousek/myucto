@@ -1,5 +1,8 @@
 <script setup lang="ts">
+import ClientItems from './ClientItems.vue'
 import { ref, reactive, computed, onMounted, watch, onBeforeUnmount } from 'vue'
+import StockSearchMatchHint from '@/components/stock/StockSearchMatchHint.vue'
+import { indentedCategoryLabel } from '@/utils/categoryLabel'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { stockApi, type StockItem, type StockItemType, type Warehouse, type StockItemAttributeFilter, type StockItemListFilters, type StockItemNeighborsOptions } from '@/api/stock'
@@ -7,12 +10,13 @@ import { eshopApi, type Manufacturer, type Category, type Tag, type Attribute, t
 import { clientsApi, type Client } from '@/api/clients'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
-import { formatMoney } from '@/composables/useFormat'
+import { formatMoney, formatUnitPrice } from '@/composables/useFormat'
 import { useRowLink } from '@/composables/useRowLink'
 import FilterBar, { type FilterChip } from '@/components/ui/FilterBar.vue'
 import SavedFiltersMenu from '@/components/ui/SavedFiltersMenu.vue'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
+import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import SortableTh from '@/components/ui/SortableTh.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
@@ -33,9 +37,11 @@ const route = useRoute()
 const navigate = useRowLink()
 
 const PER_PAGE = 50
+const VENDOR_SEARCH_LIMIT = 50
+type VendorOption = { value: number; label: string; secondary?: string }
 
 const items = ref<StockItem[]>([])
-const loading = ref(false)
+const loading = ref(true)
 const loadingMore = ref(false)
 const page = ref(1)
 const pages = ref(1)
@@ -45,8 +51,14 @@ const manufacturers = ref<Manufacturer[]>([])
 const categories = ref<Category[]>([])
 const tags = ref<Tag[]>([])
 const attributes = ref<Attribute[]>([])
+// Všechny nearchivované parametry: sloupec smí ukázat i parametr, podle kterého se nefiltruje.
+const displayAttributes = ref<Attribute[]>([])
+const displayAttributesLoaded = ref(false)
 const attributeOptions = ref<Record<number, AttributeOption[]>>({})
-const vendors = ref<Client[]>([])
+const vendorOptions = ref<VendorOption[]>([])
+const selectedVendor = ref<VendorOption | null>(null)
+const vendorLoading = ref(false)
+const vendorResultsTruncated = ref(false)
 const selectedIds = ref(new Set<number>())
 const excludedIds = ref(new Set<number>())
 const allMatching = ref(false)
@@ -78,12 +90,14 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 let requestController: AbortController | undefined
 let requestVersion = 0
 let attributeOptionVersion = 0
+let vendorSearchVersion = 0
+let attributesReady: Promise<void> | undefined
+let initialized = false
+let unmounted = false
 
 const selectedAttribute = computed(() => attributes.value.find(a => a.id === filters.attribute_id))
 const selectedAttributeOptions = computed(() => filters.attribute_id === '' ? [] : (attributeOptions.value[filters.attribute_id] ?? []))
-function categoryLabel(category: Category): string {
-  return `${'\u00a0\u00a0'.repeat(category.depth)}${category.name}`
-}
+const categoryLabel = indentedCategoryLabel
 const attributeFilters = computed<StockItemAttributeFilter[]>(() => {
   const attribute = selectedAttribute.value
   if (!attribute || filters.attribute_value === '') return []
@@ -218,8 +232,7 @@ const filterChips = computed<FilterChip[]>(() => {
     if (category) chips.push({ key: 'category', label: t('stock.items.filter_category'), value: category.name })
   }
   if (filters.vendor_id !== '') {
-    const vendor = vendors.value.find(x => x.id === filters.vendor_id)
-    if (vendor) chips.push({ key: 'vendor', label: t('stock.items.filter_vendor'), value: vendor.company_name })
+    chips.push({ key: 'vendor', label: t('stock.items.filter_vendor'), value: selectedVendor.value?.label ?? `#${filters.vendor_id}` })
   }
   if (filters.tag_ids.length) chips.push({ key: 'tags', label: t('stock.items.filter_tags'), value: filters.tag_ids.map(id => tags.value.find(x => x.id === id)?.name).filter(Boolean).join(', ') })
   if (filters.missing) chips.push({ key: 'missing', label: t('stock.items.filter_missing'), value: t(`stock.items.missing_${filters.missing}`) })
@@ -250,6 +263,7 @@ function clearFilter(key: string) {
 }
 
 async function load(reset = true) {
+  if (auth.isClientRole || unmounted) return
   const version = ++requestVersion
   requestController?.abort()
   requestController = new AbortController()
@@ -260,7 +274,14 @@ async function load(reset = true) {
     loadingMore.value = true
   }
   try {
-    const res = await stockApi.listItems({ ...currentListFilters(), page: targetPage, per_page: PER_PAGE }, { signal: requestController.signal })
+    if (filters.attribute_id !== '' && filters.attribute_value !== '') await loadAttributes()
+    if (version !== requestVersion) return
+    const res = await stockApi.listItems({
+      ...currentListFilters(),
+      display_attribute_id: displayAttributeRequestId.value,
+      page: targetPage,
+      per_page: PER_PAGE,
+    }, { signal: requestController.signal })
     if (version !== requestVersion) return
     page.value = targetPage
     items.value = reset ? res.data : items.value.concat(res.data)
@@ -288,6 +309,39 @@ function scheduleSearch() {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => applyFilters(), 300)
 }
+
+function vendorOption(vendor: Client): VendorOption {
+  return { value: vendor.id, label: vendor.company_name, secondary: vendor.ic ?? undefined }
+}
+
+async function searchVendors(q: string) {
+  const version = ++vendorSearchVersion
+  vendorLoading.value = true
+  vendorOptions.value = []
+  vendorResultsTruncated.value = false
+  const result = await clientsApi.list({ q: q.trim() || undefined, role: 'vendors', per_page: VENDOR_SEARCH_LIMIT, sort: 'name' }).catch(() => null)
+  if (version !== vendorSearchVersion) return
+  vendorOptions.value = result?.data.map(vendorOption) ?? []
+  vendorResultsTruncated.value = (result?.meta.pages ?? 0) > 1
+  vendorLoading.value = false
+}
+
+function changeVendor(id: number | null) {
+  selectedVendor.value = vendorOptions.value.find(option => option.value === id) ?? null
+  filters.vendor_id = id ?? ''
+  applyFilters()
+}
+
+watch(() => filters.vendor_id, async (id, _previous, onCleanup) => {
+  if (selectedVendor.value?.value === id) return
+  selectedVendor.value = id === '' ? null : { value: id, label: `#${id}` }
+  if (id === '') return
+  let active = true
+  onCleanup(() => { active = false })
+  const vendor = await clientsApi.get(id).catch(() => null)
+  if (active && vendor) selectedVendor.value = vendorOption(vendor)
+}, { flush: 'sync' })
+
 async function ensureAttributeOptions(attributeId: number) {
   if (attributeOptions.value[attributeId]) return
   const version = ++attributeOptionVersion
@@ -367,9 +421,40 @@ const COLUMNS: ColumnDef[] = [
   { key: 'avg_cost', labelKey: 'stock.items.col_avg_cost' },
   { key: 'sale_price', labelKey: 'stock.items.col_sale_price', defaultHidden: true },
   { key: 'min_qty', labelKey: 'stock.items.col_min_qty', defaultHidden: true },
+  { key: 'attribute', labelKey: 'stock.items.col_attribute', defaultHidden: true },
   { key: 'active', labelKey: 'stock.items.col_active', defaultHidden: true },
 ]
 const tbl = useTablePrefs('stock-items', COLUMNS)
+
+// Sloupec Parametr: zvolený parametr se pamatuje v předvolbách tabulky. Hodnoty
+// se ze serveru berou jen při viditelném sloupci, jinak by dotaz zbytečně rostl.
+const displayAttributeId = computed<number | null>(() => {
+  const value = tbl.option<number | null>('display_attribute_id', null)
+  return typeof value === 'number' && value > 0 ? value : null
+})
+const displayAttribute = computed(() => displayAttributes.value.find(a => a.id === displayAttributeId.value) ?? null)
+const displayAttributeRequestId = computed(() => (tbl.isVisible('attribute') && displayAttributeId.value != null) ? displayAttributeId.value : undefined)
+// Uložený parametr, který mezitím z číselníku zmizel (smazaný, archivovaný), se zahodí:
+// jinak by sloupec ukazoval hodnoty bez typu (ano/ne jako 1/0) a výběr by byl prázdný.
+function dropMissingDisplayAttribute() {
+  if (!displayAttributesLoaded.value || displayAttributeId.value == null) return
+  if (!displayAttributes.value.some(a => a.id === displayAttributeId.value)) tbl.setOption('display_attribute_id', null)
+}
+watch(displayAttributeId, dropMissingDisplayAttribute)
+function onDisplayAttributeChange(event: Event) {
+  const value = Number((event.target as HTMLSelectElement).value)
+  tbl.setOption('display_attribute_id', value > 0 ? value : null)
+}
+function displayAttributeText(item: StockItem): string {
+  const raw = item.display_attribute_value
+  if (raw == null || raw === '') return '—'
+  const attribute = displayAttribute.value
+  if (attribute?.data_type === 'bool') {
+    return raw.split(', ').map(v => v === 'true' ? t('common.yes') : v === 'false' ? t('common.no') : v).join(', ')
+  }
+  if (attribute?.data_type === 'number' && attribute.unit) return `${raw} ${attribute.unit}`
+  return raw
+}
 const saved = useSavedFilters('stock-items', { getQuery: buildQuery, applyQuery: applyQueryToPage })
 
 /**
@@ -390,8 +475,8 @@ function onViewClick(f: SavedFilter) {
   else saved.apply(f)
 }
 
-watch(() => tbl.sort.value, () => void load())
-watch(() => filters.q, scheduleSearch)
+watch([tbl.sort, displayAttributeRequestId], () => { if (initialized) void load() })
+watch(() => filters.q, scheduleSearch, { flush: 'sync' })
 
 function qty(i: StockItem): number { return Number(i.qty ?? 0) }
 function value(i: StockItem): number { return Number(i.value_total ?? 0) }
@@ -402,6 +487,7 @@ const TYPE_BADGE: Record<StockItemType, string> = {
   material: 'bg-neutral-100 text-neutral-600',
   goods: 'bg-primary-50 text-primary-700',
   product: 'bg-success-50 text-success-600',
+  service: 'bg-warning-50 text-warning-700',
 }
 
 function openDetail(i: StockItem, e?: MouseEvent) {
@@ -426,39 +512,42 @@ function navigateQuickDetail(id: number) {
   quickDetailInitialItem.value = listItem ?? null
 }
 
+function loadAttributes(): Promise<void> {
+  return attributesReady ??= eshopApi.listAttributes().then(rows => {
+    if (unmounted) return
+    displayAttributes.value = rows.filter(x => !x.archived)
+    attributes.value = displayAttributes.value.filter(x => x.is_filterable)
+    displayAttributesLoaded.value = true
+    dropMissingDisplayAttribute()
+    if (selectedAttribute.value?.data_type === 'enum') void ensureAttributeOptions(selectedAttribute.value.id)
+  }).catch(() => undefined)
+}
+
 onMounted(async () => {
-  const [wh, mf, cat, tg, attr] = await Promise.all([
-    stockApi.listWarehouses(true).catch(() => [] as Warehouse[]),
-    eshopApi.listManufacturers().catch(() => [] as Manufacturer[]),
-    eshopApi.listCategories().catch(() => [] as Category[]),
-    eshopApi.listTags().catch(() => [] as Tag[]),
-    eshopApi.listAttributes().catch(() => [] as Attribute[]),
-  ])
-  warehouses.value = wh
-  manufacturers.value = mf.filter(x => !x.archived)
-  categories.value = cat.filter(x => !x.archived)
-  tags.value = tg.filter(x => !x.archived)
-  attributes.value = attr.filter(x => !x.archived && x.is_filterable)
-  const loadedVendors: Client[] = []
-  for (let vendorPage = 1; ; vendorPage++) {
-    const result = await clientsApi.list({ role: 'vendors', per_page: 500, page: vendorPage, sort: 'name' }).catch(() => null)
-    if (!result) break
-    loadedVendors.push(...result.data)
-    if (vendorPage >= result.meta.pages) break
-  }
-  vendors.value = loadedVendors
-  if (Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()) return
-  await load()
+  if (auth.isClientRole) return
+  const hasDefault = Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()
+  if (unmounted) return
+  initialized = true
+  if (!hasDefault) void load()
+  void stockApi.listWarehouses(true).then(rows => { warehouses.value = rows }).catch(() => undefined)
+  void eshopApi.listManufacturers().then(rows => { manufacturers.value = rows.filter(x => !x.archived) }).catch(() => undefined)
+  void eshopApi.listCategories().then(rows => { categories.value = rows.filter(x => !x.archived) }).catch(() => undefined)
+  void eshopApi.listTags().then(rows => { tags.value = rows.filter(x => !x.archived) }).catch(() => undefined)
+  void loadAttributes()
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  ++requestVersion
+  ++vendorSearchVersion
   if (searchTimer) clearTimeout(searchTimer)
   requestController?.abort()
 })
 </script>
 
 <template>
-  <div>
+  <ClientItems v-if="auth.isClientRole" mode="list" />
+  <div v-else>
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
       <div>
         <h1 class="text-2xl font-semibold">{{ t('stock.items.title') }}</h1>
@@ -533,11 +622,24 @@ onBeforeUnmount(() => {
           <option value="">{{ t('stock.items.filter_manufacturer') }}: {{ t('common.all') }}</option>
           <option v-for="manufacturer in manufacturers" :key="manufacturer.id" :value="manufacturer.id">{{ manufacturer.name }}</option>
         </select>
-        <select v-model="filters.vendor_id" @change="applyFilters" class="h-9 min-w-32 max-w-44 px-3 border border-neutral-300 rounded-md text-sm bg-surface"
-          :title="t('stock.items.filter_vendor')">
-          <option value="">{{ t('stock.items.filter_vendor') }}: {{ t('common.all') }}</option>
-          <option v-for="vendor in vendors" :key="vendor.id" :value="vendor.id">{{ vendor.company_name }}</option>
-        </select>
+        <SearchableSelect
+          :model-value="filters.vendor_id === '' ? null : filters.vendor_id"
+          :selected-option="selectedVendor"
+          :options="vendorOptions"
+          :loading="vendorLoading"
+          :truncated="vendorResultsTruncated"
+          :truncated-label="t('stock.items.vendor_results_truncated')"
+          :aria-label="t('stock.items.filter_vendor')"
+          :placeholder="`${t('stock.items.filter_vendor')}: ${t('common.all')}`"
+          :loading-label="t('common.loading')"
+          :no-results-label="t('common.no_results')"
+          :clear-label="t('common.empty_state.clear_filters')"
+          class="w-44 min-w-32"
+          input-class="!h-9"
+          remote
+          @search="searchVendors"
+          @update:model-value="changeVendor"
+        />
         <select v-model="filters.category_id" @change="applyFilters" class="h-9 min-w-36 max-w-52 px-3 border border-neutral-300 rounded-md text-sm bg-surface"
           :title="t('stock.items.filter_category')">
           <option value="">{{ t('stock.items.filter_category') }}: {{ t('common.all') }}</option>
@@ -558,6 +660,7 @@ onBeforeUnmount(() => {
         <option value="material">{{ t('stock.item_type.material') }}</option>
         <option value="goods">{{ t('stock.item_type.goods') }}</option>
         <option value="product">{{ t('stock.item_type.product') }}</option>
+        <option value="service">{{ t('stock.item_type.service') }}</option>
       </select>
       <select v-model="filters.warehouse_id" @change="applyFilters" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface"
         :title="t('stock.documents.filter_warehouse')">
@@ -652,7 +755,7 @@ onBeforeUnmount(() => {
     <!-- Desktop -->
     <div v-else class="hidden md:block bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
       <div class="overflow-x-auto">
-        <table class="w-full text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="w-10 px-3 py-2"><input type="checkbox" :checked="allCurrentPageSelected" :aria-label="bulkT('select_page')" @click.stop @change="togglePage" /></th>
@@ -665,6 +768,13 @@ onBeforeUnmount(() => {
               <th v-if="tbl.isVisible('avg_cost')" class="px-3 py-2 text-right font-medium w-28">{{ t('stock.items.col_avg_cost') }}</th>
               <th v-if="tbl.isVisible('sale_price')" class="px-3 py-2 text-right font-medium w-28">{{ t('stock.items.col_sale_price') }}</th>
               <th v-if="tbl.isVisible('min_qty')" class="px-3 py-2 text-right font-medium w-24">{{ t('stock.items.col_min_qty') }}</th>
+              <th v-if="tbl.isVisible('attribute')" class="px-3 py-1 text-left font-medium normal-case tracking-normal" @click.stop>
+                <select data-test="display-attribute" :value="displayAttributeId ?? ''" :aria-label="t('stock.items.col_attribute_choose')" :title="t('stock.items.col_attribute_choose')"
+                  class="h-8 max-w-44 px-2 border border-neutral-300 rounded-md text-xs bg-surface" @change="onDisplayAttributeChange">
+                  <option value="">{{ t('stock.items.col_attribute_choose') }}</option>
+                  <option v-for="attribute in displayAttributes" :key="attribute.id" :value="attribute.id">{{ attribute.name }}</option>
+                </select>
+              </th>
               <th v-if="tbl.isVisible('active')" class="px-3 py-2 text-center font-medium w-20">{{ t('stock.items.col_active') }}</th>
             </tr>
           </thead>
@@ -680,7 +790,7 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </td>
-              <td v-if="tbl.isVisible('name')" class="px-3 py-2">{{ i.name }}</td>
+              <td v-if="tbl.isVisible('name')" class="px-3 py-2">{{ i.name }}<StockSearchMatchHint :match="i.search_match" /></td>
               <td v-if="tbl.isVisible('type')" class="px-3 py-2">
                 <span class="text-xs px-2 py-0.5 rounded font-medium" :class="TYPE_BADGE[i.item_type]">{{ t(`stock.item_type.${i.item_type}`) }}</span>
               </td>
@@ -693,12 +803,13 @@ onBeforeUnmount(() => {
               <!-- Platná cena = effective_price (akční cena nad cenotvorbou); původní hladina se ukáže přeškrtnutá. -->
               <td v-if="tbl.isVisible('sale_price')" class="px-3 py-2 text-right font-mono whitespace-nowrap">
                 <template v-if="i.promo_price != null">
-                  <span class="line-through text-neutral-400 mr-1">{{ i.sale_price_without_vat != null ? formatMoney(Number(i.sale_price_without_vat)) : '—' }}</span>
-                  <span class="text-success-600 font-semibold" :title="i.promo_label ?? t('eshop.promo.title')">{{ formatMoney(Number(i.promo_price)) }}</span>
+                  <span class="line-through text-neutral-400 mr-1">{{ i.sale_price_without_vat != null ? formatUnitPrice(Number(i.sale_price_without_vat)) : '—' }}</span>
+                  <span class="text-success-600 font-semibold" :title="i.promo_label ?? t('eshop.promo.title')">{{ formatUnitPrice(Number(i.promo_price)) }}</span>
                 </template>
-                <template v-else>{{ i.effective_price != null ? formatMoney(Number(i.effective_price)) : (i.sale_price_without_vat != null ? formatMoney(Number(i.sale_price_without_vat)) : '—') }}</template>
+                <template v-else>{{ i.effective_price != null ? formatUnitPrice(Number(i.effective_price)) : (i.sale_price_without_vat != null ? formatUnitPrice(Number(i.sale_price_without_vat)) : '—') }}</template>
               </td>
               <td v-if="tbl.isVisible('min_qty')" class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ i.min_qty ?? '—' }}</td>
+              <td v-if="tbl.isVisible('attribute')" data-test="display-attribute-value" class="px-3 py-2">{{ displayAttributeText(i) }}</td>
               <td v-if="tbl.isVisible('active')" class="px-3 py-2 text-center">
                 <span class="text-xs px-2 py-0.5 rounded font-medium" :class="i.is_active ? 'bg-success-50 text-success-600' : 'bg-neutral-100 text-neutral-500'">
                   {{ i.is_active ? t('common.yes') : t('common.no') }}
@@ -722,6 +833,7 @@ onBeforeUnmount(() => {
           <span class="text-xs px-2 py-0.5 rounded font-medium" :class="TYPE_BADGE[i.item_type]">{{ t(`stock.item_type.${i.item_type}`) }}</span>
         </div>
         <div class="font-medium mt-0.5">{{ i.name }}</div>
+        <StockSearchMatchHint :match="i.search_match" />
         <div class="flex items-center justify-between mt-1.5 text-sm">
           <span :class="belowMin(i) ? 'text-danger-500 font-semibold' : 'text-neutral-600'">{{ qty(i) }} {{ i.unit }}</span>
           <span class="font-mono text-neutral-700">{{ formatMoney(value(i)) }}</span>

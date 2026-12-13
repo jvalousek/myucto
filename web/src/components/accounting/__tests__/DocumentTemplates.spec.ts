@@ -8,6 +8,8 @@ vi.mock('@/api/expenseRules', () => ({ expenseRulesApi: { createRule: m.createRu
 vi.mock('@/composables/useFormat', () => ({ formatMoney: String, formatDate: String }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn() }) }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: () => true }) }))
+const supplierState = vi.hoisted(() => ({ currentSupplier: { accounting_mode: 'double_entry' } }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => supplierState }))
 vi.mock('@/composables/useHotkey', () => ({ useHotkey: () => {} }))
 vi.mock('@/api/settings', () => ({ settingsApi: { listCurrencies: async () => [{ code: 'EUR', is_active: true }] } }))
 vi.mock('@/api/bankPosting', () => ({ bankPostingApi: { createRule: m.createBankRule }, bankPostingErrorMessage: () => 'error' }))
@@ -25,6 +27,7 @@ const global = { stubs: {
 describe('templates from source documents', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    supplierState.currentSupplier.accounting_mode = 'double_entry'
     m.listAccounts.mockResolvedValue([])
     m.listCostCenters.mockResolvedValue([])
     m.createRule.mockResolvedValue({ rule: { id: 1 } })
@@ -57,6 +60,40 @@ describe('templates from source documents', () => {
     expect(wrapper.emitted('saved')).toHaveLength(1)
   })
 
+  it('keeps a too long item text for the user to shorten and blocks saving until it fits 120 characters', async () => {
+    const long = 'Žluťoučký kůň úpěl ďábelské ódy '.repeat(9).trim()
+    expect([...long].length).toBeGreaterThan(120)
+    const wrapper = mount(ExpenseRules, { props: { initialDraft: { vendorId: 7, vendorName: 'Synthetic vendor', description: long } }, global })
+    await flushPromises()
+    const input = wrapper.find('input[id$="-description"]')
+    expect((input.element as HTMLInputElement).value).toBe(long)
+    expect(input.attributes('maxlength')).toBe('120')
+    expect(wrapper.find('[data-test="expense-rule-description-too-long"]').exists()).toBe(true)
+    const save = () => wrapper.findAll('button').find(button => button.text() === 'common.save')!
+    expect(save().attributes('disabled')).toBeDefined()
+
+    await input.setValue('ďábelské ódy')
+    expect(wrapper.find('[data-test="expense-rule-description-too-long"]').exists()).toBe(false)
+    await save().trigger('click')
+    await flushPromises()
+    expect(m.createRule).toHaveBeenCalledWith(expect.objectContaining({ description_contains: 'ďábelské ódy' }))
+  })
+
+  it('in tax evidence sets deductibility instead of an account and never loads the chart of accounts', async () => {
+    supplierState.currentSupplier.accounting_mode = 'tax_evidence'
+    const wrapper = mount(ExpenseRules, { props: { initialDraft: { vendorId: 7, description: 'pokuta' } }, global })
+    await flushPromises()
+    expect(m.listAccounts).not.toHaveBeenCalled()
+    expect(wrapper.findComponent({ name: 'ChartAccountSelect' }).exists()).toBe(false)
+    await wrapper.find('input[id$="-name"]').setValue('Pokuty')
+    await wrapper.find('select[id$="-deductible"]').setValue('false')
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click')
+    await flushPromises()
+    expect(m.createRule).toHaveBeenCalledWith(expect.objectContaining({
+      target_account_code: null, tax_deductible: false, description_contains: 'pokuta',
+    }))
+  })
+
   it('loads a recommended rule fresh and updates it without losing mode or priority', async () => {
     const wrapper = mount(ExpenseRules, { props: { initialDraft: { vendorId: null, ruleId: 42 } }, global })
     await flushPromises()
@@ -86,9 +123,25 @@ describe('templates from source documents', () => {
     expect(wrapper.emitted('saved')).toHaveLength(1)
   })
 
+  it('offers invoice item texts and fills the matching text from the pick', async () => {
+    const wrapper = mount(ExpenseRuleTemplateModal, { props: { vendorId: 12, vendorName: 'Synthetic vendor', descriptionOptions: ['Hosting  web', 'Licence', 'Licence', ' '] }, global })
+    await flushPromises()
+    const pick = wrapper.find('select[id$="-description-pick"]')
+    expect(pick.findAll('option').map(o => o.attributes('value'))).toEqual(['', 'Hosting web', 'Licence'])
+    expect((wrapper.find('input[id$="-description"]').element as HTMLInputElement).value).toBe('')
+    await pick.setValue('Licence')
+    expect((wrapper.find('input[id$="-description"]').element as HTMLInputElement).value).toBe('Licence')
+  })
+
+  it('prefills the only invoice item text', async () => {
+    const wrapper = mount(ExpenseRuleTemplateModal, { props: { vendorId: 12, vendorName: 'Synthetic vendor', descriptionOptions: ['Kancelářský materiál'] }, global })
+    await flushPromises()
+    expect((wrapper.find('input[id$="-description"]').element as HTMLInputElement).value).toBe('Kancelářský materiál')
+  })
+
   it.each(['invoices', 'purchase-invoices'])('connects the %s menu to the original posting rule dialog and permission', source => {
     const page = readFileSync(`src/pages/${source}/InvoiceDetail.vue`, 'utf8')
-    expect(page).toContain("import RuleFormModal from '@/components/bank/RuleFormModal.vue'")
+    expect(page).toContain("const RuleFormModal = defineAsyncComponent(() => import('@/components/bank/RuleFormModal.vue'))")
     expect(page).toMatch(/key: 'posting-rule'[\s\S]*?tier: 'overflow'[\s\S]*?auth.canWrite\('bank.rules'\)/)
     expect(page).toContain('<RuleFormModal v-if="postingRuleOpen && invoice"')
     expect(page).not.toContain('SaveJournalTemplateModal')
@@ -169,5 +222,20 @@ describe('templates from source documents', () => {
     expect(save.attributes('disabled')).toBeDefined()
     await save.trigger('click')
     expect(m.createRule).not.toHaveBeenCalled()
+  })
+
+  it('offers the same target accounts as revenue rules, including 131 and 395', async () => {
+    const acc = (id: number, code: string, parentId: number | null = null, isActive = true) => ({
+      id, supplier_id: 1, account_code: code, name: 'Účet ' + code, account_type: code.startsWith('5') ? 'expense' : 'asset',
+      normal_side: 'debit', is_synthetic: parentId === null, parent_id: parentId, is_active: isActive, created_at: '2026-01-01 00:00:00',
+    })
+    m.listAccounts.mockResolvedValue([
+      acc(1, '042'), acc(2, '131'), acc(3, '311'), acc(4, '321'), acc(5, '343'), acc(6, '221'),
+      acc(7, '395'), acc(8, '518'), acc(9, '518.990', 8), acc(10, '548', null, false),
+    ])
+    const wrapper = mount(ExpenseRules, { props: { initialDraft: { vendorId: 7, description: 'zboží' } }, global })
+    await flushPromises()
+    const accounts = wrapper.findComponent({ name: 'ChartAccountSelect' }).props('accounts') as { account_code: string }[]
+    expect(accounts.map(a => a.account_code).sort()).toEqual(['042', '131', '395', '518', '518.990'])
   })
 })

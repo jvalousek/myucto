@@ -95,9 +95,9 @@ final class HzupnXmlSerializer
             $this->text($document, $namespace, $node, 'nazevOSSZ', $payload->osszName);
         }
         $this->text($document, $namespace, $node, 'datumVystaveni', $payload->issuedOn);
-        if ($payload->correction) {
-            $this->flag($document, $namespace, $node, 'opravnePodani', true);
-        }
+        // XSD HZUPN20 v1.2 prvek připouští vynechat, DV_HZUPN20_v12 ho vede
+        // jako povinný; ČSSZ přijala všech 12 řádných hlášení Premier s „N".
+        $this->flag($document, $namespace, $node, 'opravnePodani', $payload->correction);
 
         return $node;
     }
@@ -191,7 +191,9 @@ final class HzupnXmlSerializer
                 $payload->returnedToWork,
             );
         }
-        if ($payload->returnReason !== null) {
+        // DV HZUPN20: důvod patří jen k „nevrátil se“ (při nevyplněném
+        // návratu je zakázaný), datum a hodiny jen k „vrátil se“.
+        if ($payload->returnedToWork === false && $payload->returnReason !== null) {
             $this->text(
                 $document,
                 $namespace,
@@ -200,7 +202,7 @@ final class HzupnXmlSerializer
                 $payload->returnReason,
             );
         }
-        if ($payload->returnedOn !== null) {
+        if ($payload->returnedToWork === true && $payload->returnedOn !== null) {
             $this->text(
                 $document,
                 $namespace,
@@ -209,7 +211,7 @@ final class HzupnXmlSerializer
                 $payload->returnedOn,
             );
         }
-        if ($payload->hoursWorkedLastDay !== null) {
+        if ($payload->returnedToWork === true && $payload->hoursWorkedLastDay !== null) {
             $this->text(
                 $document,
                 $namespace,
@@ -218,7 +220,7 @@ final class HzupnXmlSerializer
                 $payload->hoursWorkedLastDay,
             );
         }
-        if ($payload->shiftHoursLastDay !== null) {
+        if ($payload->returnedToWork === true && $payload->shiftHoursLastDay !== null) {
             $this->text(
                 $document,
                 $namespace,

@@ -11,14 +11,26 @@ import type {
 import {
   autoCreatablePersons,
   autoPersonCreateDefaults,
+  existingPersonNeedsConfirmation,
   personHasIdentifier,
   buildAttendanceLinks,
   buildPersonsPayload,
+  personCreateDetails,
   buildRegistrationPairs,
+  buildRelationChoices,
   chunk,
+  hasTakeoverItem,
+  pruneRelationChoices,
+  recordNeedsRelationChoice,
+  setRelationChoice,
   creatablePersonKeys,
   hasReadyItem,
   isRegistrationApplicable,
+  buildReceivedOn,
+  isBenefitRecord,
+  pruneReceivedOn,
+  recordAcceptsReceivedOn,
+  setReceivedOn,
   minutesToHours,
   openingBalanceTotals,
   personCanBeCreated,
@@ -40,6 +52,7 @@ import {
   emptyRuleDraft,
   formatHours,
   guessRelationType,
+  IMPORT_XML_LIMITS,
   isValidPeriod,
   mergeImportFiles,
   moveItem,
@@ -165,6 +178,14 @@ describe('soubory importu', () => {
     expect(result.rejected.map(item => item.reason)).toEqual(['file_too_large', 'total_too_large', 'too_many_files'])
   })
 
+  it('XML registrací a hlášení připustí balík JMHZ do 20 MB, obecný limit zůstává 5 MB', () => {
+    const bundle = file('jmhz-1500.xml', 9_000_000)
+    expect(mergeImportFiles([], [bundle], ['xml']).rejected).toEqual([{ name: 'jmhz-1500.xml', reason: 'file_too_large' }])
+    const result = mergeImportFiles([], [bundle, file('obri.xml', 20_000_001)], ['xml'], IMPORT_XML_LIMITS)
+    expect(result.files.map(item => item.name)).toEqual(['jmhz-1500.xml'])
+    expect(result.rejected).toEqual([{ name: 'obri.xml', reason: 'file_too_large' }])
+  })
+
   it('převede data URL i soubor na holé base64', async () => {
     expect(dataUrlToBase64('data:text/plain;base64,YWhvag==')).toBe('YWhvag==')
     expect(dataUrlToBase64('YWhvag==')).toBe('YWhvag==')
@@ -182,6 +203,56 @@ describe('registrace', () => {
   })
 })
 
+describe('podání dávek předchozího programu', () => {
+  const benefit = (
+    key: string,
+    operation: RegistrationRecord['operation'],
+    needsReceivedOn = false,
+  ) => ({
+    key,
+    selectable: true,
+    operation,
+    benefit: {
+      document: needsReceivedOn ? 'OZUSPOJ' : 'NEMPRI',
+      benefit_kind: null,
+      decision_number: null,
+      incapacity_from: null,
+      incapacity_to: null,
+      case_id: null,
+      case_source: null,
+      received_on: null,
+      needs_received_on: needsReceivedOn,
+    },
+  }) as RegistrationRecord
+
+  it('pozná podání dávky a nabídne u něj den doručení', () => {
+    const nempri = benefit('a:1', 'update_case')
+    const none = benefit('a:2', 'none')
+    const plain = { key: 'a:3', operation: 'update', selectable: true } as RegistrationRecord
+    expect(isBenefitRecord(nempri)).toBe(true)
+    expect(isBenefitRecord(plain)).toBe(false)
+    expect(recordAcceptsReceivedOn(nempri)).toBe(true)
+    expect(recordAcceptsReceivedOn(none)).toBe(false)
+    expect(recordAcceptsReceivedOn(plain)).toBe(false)
+    expect(recordAcceptsReceivedOn(benefit('a:4', 'none', true)), 'OZUSPOJ bez dne doručení ho musí nabídnout.').toBe(true)
+  })
+
+  it('dny doručení posílá jen platné a po novém náhledu nechá jen u podání dávek', () => {
+    let map = setReceivedOn({}, 'a:1', '2026-09-30')
+    map = setReceivedOn(map, 'a:2', 'rozepsáno')
+    map = setReceivedOn(map, 'x:9', '2026-10-01')
+    expect(buildReceivedOn(map)).toEqual([
+      { key: 'a:1', received_on: '2026-09-30' },
+      { key: 'x:9', received_on: '2026-10-01' },
+    ])
+    expect(pruneReceivedOn(map, [benefit('a:1', 'update_case'), benefit('a:2', 'none')])).toEqual({
+      'a:1': '2026-09-30',
+      'a:2': 'rozepsáno',
+    })
+    expect(setReceivedOn(map, 'a:1', '')).not.toHaveProperty('a:1')
+  })
+})
+
 describe('měsíční hlášení JMHZ', () => {
   const jmhz = (key: string, overrides: Partial<RegistrationRecord> = {}): RegistrationRecord => ({
     key,
@@ -193,7 +264,16 @@ describe('měsíční hlášení JMHZ', () => {
     prepared_on: null,
     effective_on: '2026-03-01',
     person: { full_name: 'Testovací Jana', first_name: null, last_name: null, birth_date: null, birth_number_masked: null, has_oic: false },
-    employment: { start_on: null, end_on: null, activity_code: null, relation_type: null, position_name: null, has_id_ppv: false },
+    employment: {
+      start_on: null,
+      end_on: null,
+      activity_code: null,
+      relation_type: null,
+      relation_type_options: [],
+      start_estimated: false,
+      position_name: null,
+      has_id_ppv: false,
+    },
     match: { status: 'not_found', matched_by: null, employee_id: null, employee_name: null, employment_id: null, employment_code: null, candidates: [] },
     operation: 'pair_required',
     changes: [],
@@ -246,6 +326,39 @@ describe('měsíční hlášení JMHZ', () => {
     expect(registrationNeedsPairSelect(matchedManual, {})).toBe(true)
     expect(registrationNeedsPairSelect(refused, { 'f:4': 5 })).toBe(true)
     expect(registrationNeedsPairSelect(jmhz('r:1', { document_type: 'PREZEC26' }), {})).toBe(false)
+  })
+
+  it('formulář dalšího vztahu téže osoby jde vybrat a výběr vztahu nenabízí', () => {
+    const concurrent = jmhz('f:5', {
+      operation: 'create_employment',
+      match: { status: 'new', matched_by: null, employee_id: 50, employee_name: 'Testovací Jana', employment_id: null, employment_code: null, candidates: [] },
+    })
+    expect(isRegistrationApplicable(concurrent)).toBe(true)
+    expect(registrationNeedsPairSelect(concurrent, {})).toBe(false)
+  })
+
+  it('volbu DPP/DPČ nabídne jen věta s víc druhy a volbu mimo nabídku zahodí', () => {
+    const derived = jmhz('d:1', {
+      document_type: 'JMHZ_DERIVED',
+      operation: 'create_employment',
+      employment: { ...jmhz('x').employment, relation_type: 'dpp', relation_type_options: ['dpp', 'dpc'] },
+    })
+    expect(recordNeedsRelationChoice(derived)).toBe(true)
+    expect(recordNeedsRelationChoice(jmhz('f:1'))).toBe(false)
+
+    let choices = setRelationChoice({}, derived, 'dpc')
+    expect(buildRelationChoices(choices)).toEqual([{ key: 'd:1', relation_type: 'dpc' }])
+    expect(setRelationChoice(choices, derived, 'dpp'), 'Výchozí druh se neposílá.').toEqual({})
+    expect(setRelationChoice({}, derived, 'employment'), 'Druh mimo nabídku se nepřijme.').toEqual({})
+
+    choices = { 'd:1': 'dpc', 'd:2': 'dpc' }
+    expect(pruneRelationChoices(choices, [derived])).toEqual({ 'd:1': 'dpc' })
+  })
+
+  it('převzetí historie jde zapnout i u měsíce převzatého jen částečně', () => {
+    expect(hasTakeoverItem([{ status: 'blocked' }, { status: 'partial' }])).toBe(true)
+    expect(hasTakeoverItem([{ status: 'blocked' }, { status: 'computed' }])).toBe(false)
+    expect(hasReadyItem([{ status: 'partial' }]), 'Počáteční stavy a průměry „částečně" neznají.').toBe(false)
   })
 
   it('převzetí historie je výchozí jen s připravenou položkou a vědomé vypnutí se drží', () => {
@@ -303,6 +416,7 @@ describe('pravidla mapování', () => {
     expect(ruleUnitForMeaning('sick_hours', 'excel_duration')).toBe('excel_duration')
     expect(ruleUnitForMeaning('sick_hours', 'hours')).toBe('hours')
     expect(ruleUnitForMeaning('sick_hours', 'text')).toBeNull()
+    expect(ruleUnitForMeaning('worked_days', null)).toBe('text')
   })
 
   it('kód složky převede na velká písmena a hvězdičku zachová', () => {
@@ -544,12 +658,47 @@ describe('osoby a vazby', () => {
     expect(payload).toEqual([
       {
         person_key: 'eva', full_name: 'Eva Vzorová', first_name: 'Eva', last_name: 'Vzorová', birth_number: null,
-        relation_type: 'dpp', weekly_hours: '37.5', monthly_gross: 42000, planned_start_on: '2026-06-01', personal_number: 'Z001', activate: true,
+        relation_type: 'dpp', weekly_hours: '37.5', monthly_gross: 42000, planned_start_on: '2026-06-01',
+        hourly_rate: null, fixed_term_end_on: null, personal_number: 'Z001', activate: true,
       },
       {
         person_key: 'petr', full_name: 'Petr Zkušební', first_name: 'Petr', last_name: 'Zkušební', birth_number: null,
-        relation_type: 'dpp', weekly_hours: '40', monthly_gross: null, planned_start_on: '2026-06-01', personal_number: null, activate: true,
+        relation_type: 'dpp', weekly_hours: '40', monthly_gross: null, planned_start_on: '2026-06-01',
+        hourly_rate: null, fixed_term_end_on: null, personal_number: null, activate: true,
       },
+    ])
+  })
+
+  it('předá hodinovou sazbu a konec dohody tak, jak jsou v podkladech; číslo účtu ne', () => {
+    const dpp = person('alena', {
+      display_name: 'Sazbová Alena', hourly_rate: ' 180,50 ', end_date: '31. 12. 2026', agreed_end_on: '2026-12-31',
+      bank_account_masked: '••••••0005/0100',
+    })
+    const [payload] = buildPersonsPayload(
+      [dpp],
+      {},
+      { relation_type: 'dpp', weekly_hours: '', planned_start_on: '2026-06-01', activate: true },
+    )
+    expect(payload).toMatchObject({ hourly_rate: '180,50', fixed_term_end_on: '31. 12. 2026' })
+    expect(payload).not.toHaveProperty('bank_account')
+  })
+
+  it('náhled zakládání ukáže převzaté údaje a nečitelné označí', () => {
+    const dpp = person('alena', {
+      display_name: 'Sazbová Alena', hourly_rate: '180,50 Kč', end_date: '31. 12. 2026', agreed_end_on: '2026-12-31',
+      monthly_wage: null, bank_account_masked: '••••••0005/0100',
+    })
+    expect(personCreateDetails(dpp, '2026-06-01')).toEqual([
+      { key: 'start_on', value: '2026-06-01', invalid: false },
+      { key: 'agreed_end_on', value: '2026-12-31', invalid: false },
+      { key: 'hourly_rate', value: '180.5', invalid: false },
+      { key: 'bank_account', value: '••••••0005/0100', invalid: false },
+    ])
+    const unreadable = person('bela', { display_name: 'Chybná Běla', hourly_rate: 'dle dohody', end_date: 'do odvolání', agreed_end_on: null, start_on: '2026-06-15' })
+    expect(personCreateDetails(unreadable, '2026-06-01')).toEqual([
+      { key: 'start_on', value: '2026-06-15', invalid: false },
+      { key: 'agreed_end_on', value: 'do odvolání', invalid: true },
+      { key: 'hourly_rate', value: 'dle dohody', invalid: true },
     ])
   })
 
@@ -573,6 +722,14 @@ describe('osoby a vazby', () => {
     expect(creatablePersonKeys([matched, missing, ambiguous], {})).toEqual(['petr'])
   })
 
+  it('osobu s chybou řádku (neplatné rodné číslo) k založení nenabídne, přiřadit ke vztahu ji jde', () => {
+    const invalid = person('ivana', { errors: ['Rodné číslo: v podkladech není platné.'] })
+    expect(personCanBeCreated(invalid, {})).toBe(false)
+    expect(creatablePersonKeys([missing, invalid], {})).toEqual(['petr'])
+    expect(autoCreatablePersons([missing, invalid], {}).map(item => item.key)).toEqual(['petr'])
+    expect(effectiveEmploymentId(invalid, { ivana: 7 })).toBe(7)
+  })
+
   it('automaticky zakládá jen osoby s číslem, nesou-li podklady čísla', () => {
     const numbered = person('karel', { personal_number: 'Z010' })
     const masked = person('jitka', { birth_number_masked: '••••••/1234' })
@@ -581,6 +738,33 @@ describe('osoby a vazby', () => {
     expect(autoCreatablePersons([missing, numbered, masked, matched], {}).map(item => item.key)).toEqual(['karel', 'jitka'])
     // Podklady bez čísel vůbec: zakládá se jako dřív každý nenalezený.
     expect(autoCreatablePersons([missing, matched], {}).map(item => item.key)).toEqual(['petr'])
+  })
+
+  it('rozpor rodného a osobního čísla osobu nezaloží; shodu jména a data narození potvrzuje uživatel', () => {
+    const conflict = person('rozpor', {
+      personal_number: '1',
+      match: { ...missing.match, status: 'conflict', conflict: 'Rozpor v podkladech.' },
+      errors: ['Rozpor v podkladech.'],
+    })
+    expect(personCanBeCreated(conflict, {})).toBe(false)
+    expect(effectiveEmploymentId(conflict, { rozpor: 9 })).toBe(9)
+
+    const suggested = person('jmeno', {
+      birth_number_masked: null,
+      personal_number: 'B9',
+      existing_person: { employee_id: 42, employee_name: 'Shodná Eva', matched_by: 'name_birth_date', relation_type: 'dpp', requires_confirmation: true },
+    })
+    expect(existingPersonNeedsConfirmation(suggested)).toBe(true)
+    expect(autoCreatablePersons([suggested], {})).toEqual([])
+    const defaults = { relation_type: 'dpp' as const, weekly_hours: '', planned_start_on: '2026-04-01', activate: true }
+    const [unchosen] = buildPersonsPayload([suggested], {}, defaults)
+    expect(unchosen.confirm_existing_person).toBeUndefined()
+    expect(unchosen.create_new_person).toBeUndefined()
+    const [confirmed] = buildPersonsPayload([suggested], {}, defaults, undefined, new Set(), { jmeno: 'existing' })
+    expect(confirmed.confirm_existing_person).toBe(42)
+    const [fresh] = buildPersonsPayload([suggested], {}, defaults, undefined, new Set(), { jmeno: 'new' })
+    expect(fresh.create_new_person).toBe(true)
+    expect(fresh.confirm_existing_person).toBeUndefined()
   })
 
   it('nástup z poznámky v podkladech má přednost před dnem pro celou dávku', () => {

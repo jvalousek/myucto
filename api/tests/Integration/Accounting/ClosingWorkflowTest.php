@@ -7,10 +7,13 @@ namespace MyInvoice\Tests\Integration\Accounting;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\DimensionAssignmentRepository;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\Closing\ClosingException;
 use MyInvoice\Service\Accounting\Closing\ClosingService;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\Accounting\Dimension\DimensionSplitAllocation;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Accounting\Reports\EntityCategoryService;
 use PDO;
@@ -35,6 +38,7 @@ final class ClosingWorkflowTest extends TestCase
     private Connection $db;
     private PostingService $posting;
     private ClosingService $closing;
+    private DimensionService $dimensions;
     private AccountingPeriodRepository $periods;
     private JournalEntryRepository $journal;
     private EntityCategoryService $categories;
@@ -51,10 +55,11 @@ final class ClosingWorkflowTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db      = $container->get(Connection::class);
             $this->posting = $container->get(PostingService::class);
             $this->closing = $container->get(ClosingService::class);
+            $this->dimensions = $container->get(DimensionService::class);
             $this->periods = $container->get(AccountingPeriodRepository::class);
             $this->journal = $container->get(JournalEntryRepository::class);
             $this->categories = $container->get(EntityCategoryService::class);
@@ -92,6 +97,228 @@ final class ClosingWorkflowTest extends TestCase
     }
 
     // ── I1: celý řetěz do closeBooks ─────────────────────────────────────────
+
+    public function testClosingAndOpeningPreserveCombinedDimensions(): void
+    {
+        [$firstType, $a, $b, $secondType, $c, $d] = $this->createClosingDimensions();
+        $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$firstType => $a, $secondType => $c]],
+            self::l('378', 'debit', 200.00) + ['dimensions' => [$firstType => $b, $secondType => $d]],
+            self::l('379', 'credit', 300.00),
+        ], self::YEAR . '-04-01');
+
+        $this->assertClosingDimensionContinuity([
+            $firstType => [$a => 10000, $b => 20000],
+            $secondType => [$c => 10000, $d => 20000],
+        ]);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT d.dimension_value_id AS first_value, p.dimension_value_id AS second_value,
+                    SUM(IF(l.side = 'debit', l.signed_amount, -l.signed_amount)) AS balance
+               FROM journal_entry_lines l
+               JOIN journal_entries e ON e.id = l.entry_id AND e.supplier_id = l.supplier_id
+               JOIN chart_of_accounts a ON a.id = l.account_id
+               JOIN journal_entry_line_dimensions d ON d.line_id = l.id AND d.dimension_type_id = ?
+               JOIN journal_entry_line_dimensions p ON p.line_id = l.id AND p.dimension_type_id = ?
+              WHERE l.supplier_id = ? AND e.source_type = 'opening' AND a.account_code = '378'
+              GROUP BY d.dimension_value_id, p.dimension_value_id ORDER BY first_value, second_value"
+        );
+        $stmt->execute([$firstType, $secondType, $this->supplierId]);
+        $combined = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $combined[$row['first_value'] . '|' . $row['second_value']] = self::cents((float) $row['balance']);
+        }
+        self::assertSame([$a . '|' . $c => 10000, $b . '|' . $d => 20000], $combined);
+    }
+
+    public function testClosingAndOpeningPreserveDimensionBalancesWhenAccountIsZero(): void
+    {
+        [$typeId, $a, $b] = $this->createClosingDimensions();
+        $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('378', 'credit', 100.00) + ['dimensions' => [$typeId => $b]],
+        ], self::YEAR . '-04-01');
+
+        $this->assertClosingDimensionContinuity([$typeId => [$a => 10000, $b => -10000]]);
+    }
+
+    public function testClosingAndOpeningPreserveSplitRoundingForEachType(): void
+    {
+        [$firstType, $a, $b, $secondType, $c, $d] = $this->createClosingDimensions();
+        $splits = ['dimension_splits' => [
+            $firstType => [$a => 0.5, $b => 0.5],
+            $secondType => [$c => 0.25, $d => 0.75],
+        ]];
+        $this->manual([
+            self::l('378', 'debit', 0.01) + $splits,
+            self::l('378', 'debit', 0.01) + $splits,
+            self::l('379', 'credit', 0.02),
+        ], self::YEAR . '-04-01');
+
+        $this->assertClosingDimensionContinuity([
+            $firstType => [$b => 2],
+            $secondType => [$d => 2],
+        ]);
+    }
+
+    public function testClosingAndOpeningPreserveRedStornoSplitBalances(): void
+    {
+        [$typeId, $a, $b] = $this->createClosingDimensions();
+        $split = ['dimension_splits' => [$typeId => [$a => 0.5, $b => 0.5]]];
+        $this->manual([
+            self::l('378', 'debit', 100.00) + $split,
+            self::l('379', 'credit', 100.00),
+        ], self::YEAR . '-04-01');
+        $this->manual([
+            self::l('378', 'debit', 20.00) + $split + ['is_red_storno' => true],
+            self::l('379', 'credit', 20.00) + ['is_red_storno' => true],
+        ], self::YEAR . '-05-01');
+
+        $this->assertClosingDimensionContinuity([$typeId => [$a => 4000, $b => 4000]]);
+    }
+
+    /** Převzatá rozvaha, která dimenze nese, se porovnává i po dimenzích. */
+    public function testOpeningTakeoverRefusesMatchingAccountsWithoutDimensions(): void
+    {
+        [$typeId, $a, , $projectType, $c] = $this->createClosingDimensions();
+        $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('379', 'credit', 100.00),
+        ], self::YEAR . '-04-01');
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $nextId = $this->periods->create($this->supplierId, self::YEAR + 1, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'opening', null, [
+            self::l('378', 'debit', 100.00),
+            self::l('379', 'credit', 100.00) + ['dimensions' => [$projectType => $c]],
+        ], ['entry_date' => (self::YEAR + 1) . '-01-01', 'period_id' => $nextId] + $this->meta());
+
+        $takeover = $this->closing->state($this->supplierId, $this->periodId)['opening_takeover'];
+        self::assertSame('mismatch', $takeover['status']);
+        self::assertStringContainsString('CLOSE-A', implode(' ', array_merge(...array_column($takeover['diff'], 'dimension_labels'))));
+        try {
+            $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+            self::fail('Převzaté stavy nesmějí tiše ztratit dimenze.');
+        } catch (ClosingException $e) {
+            self::assertSame('opening_takeover_mismatch', $e->errorCode);
+        }
+    }
+
+    /**
+     * Rozvaha převzatá z Money S3 a jiných systémů dimenze nenese, zůstatky roku v MyÚčtu ano
+     * (střediska, vozidla). Sedí-li každý účet, převezme se po účtech, jinak by rok nešlo
+     * otevřít nikdy (rozdíl u každé hodnoty dimenze).
+     */
+    public function testOpeningTakeoverWithoutAnyDimensionsComparesByAccount(): void
+    {
+        [$typeId, $a, $b] = $this->createClosingDimensions();
+        $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('378', 'debit', 50.00) + ['dimensions' => [$typeId => $b]],
+            self::l('379', 'credit', 150.00),
+        ], self::YEAR . '-04-01');
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $nextId = $this->periods->create($this->supplierId, self::YEAR + 1, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31');
+        $opening = $this->posting->postDocument($this->supplierId, 'opening', null, [
+            self::l('378', 'debit', 150.00),
+            self::l('379', 'credit', 150.00),
+        ], ['entry_date' => (self::YEAR + 1) . '-01-01', 'period_id' => $nextId] + $this->meta());
+
+        $takeover = $this->closing->state($this->supplierId, $this->periodId)['opening_takeover'];
+        self::assertSame('match', $takeover['status']);
+        self::assertSame('account', $takeover['compare_level']);
+        self::assertSame('opening_without_dimensions', $takeover['compare_reason']);
+
+        $result = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertSame('taken_over', $result['opening_source']);
+        self::assertSame([$opening], $result['taken_over_entry_ids']);
+        self::assertSame('opening_without_dimensions', $result['taken_over_compare_reason']);
+    }
+
+    /** Rozdíl na účtu se po účtech pozná i u rozvahy bez dimenzí. */
+    public function testOpeningTakeoverWithoutDimensionsStillRefusesAccountDifference(): void
+    {
+        [$typeId, $a] = $this->createClosingDimensions();
+        $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('379', 'credit', 100.00),
+        ], self::YEAR . '-04-01');
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $nextId = $this->periods->create($this->supplierId, self::YEAR + 1, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'opening', null, [
+            self::l('378', 'debit', 90.00),
+            self::l('379', 'credit', 90.00),
+        ], ['entry_date' => (self::YEAR + 1) . '-01-01', 'period_id' => $nextId] + $this->meta());
+
+        try {
+            $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+            self::fail('Rozdíl na účtu musí otevření zastavit.');
+        } catch (ClosingException $e) {
+            self::assertSame('opening_takeover_mismatch', $e->errorCode);
+        }
+    }
+
+    public function testOpeningTakeoverAcceptsMatchingDimensions(): void
+    {
+        [$typeId, $a] = $this->createClosingDimensions();
+        $lines = [
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('379', 'credit', 100.00),
+        ];
+        $this->manual($lines, self::YEAR . '-04-01');
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $nextId = $this->periods->create($this->supplierId, self::YEAR + 1, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'opening', null, $lines,
+            ['entry_date' => (self::YEAR + 1) . '-01-01', 'period_id' => $nextId] + $this->meta());
+
+        $result = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertSame('taken_over', $result['opening_source']);
+        self::assertSame([$a => 10000], $this->dimensionBalances($typeId, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31'));
+    }
+
+    public function testRepeatedClosingDoesNotMultiplySplitOpeningLines(): void
+    {
+        [$typeId, $a, $b] = $this->createClosingDimensions();
+        $splits = ['dimension_splits' => [$typeId => [$a => 0.5, $b => 0.5]]];
+        $this->manual([
+            self::l('378', 'debit', 0.01) + $splits,
+            self::l('378', 'debit', 0.01) + $splits,
+            self::l('379', 'credit', 0.02),
+        ], self::YEAR . '-04-01');
+        $this->assertClosingDimensionContinuity([$typeId => [$b => 2]]);
+        $this->periodId = (int) $this->periods->findByYear($this->supplierId, self::YEAR + 1)['id'];
+        $opening = $this->journal->findBySource($this->supplierId, 'opening', $this->periodId);
+        $lineCount = count($this->journal->linesForEntry((int) $opening['id'], $this->supplierId));
+
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $result = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertSame($lineCount, count($this->journal->linesForEntry((int) $result['entry_id'], $this->supplierId)));
+        self::assertSame([$b => 2], $this->dimensionBalances($typeId, (self::YEAR + 2) . '-01-01', (self::YEAR + 2) . '-12-31'));
+    }
+
+    public function testFollowingClosingUsesOpeningAnchorAfterHistoricalDimensionEdit(): void
+    {
+        [$typeId, $a, $b] = $this->createClosingDimensions();
+        $entryId = $this->manual([
+            self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]],
+            self::l('379', 'credit', 100.00),
+        ], self::YEAR . '-04-01');
+        $this->assertClosingDimensionContinuity([$typeId => [$a => 10000]]);
+        $sourceLines = $this->journal->linesForEntry($entryId, $this->supplierId);
+        (new DimensionAssignmentRepository($this->db))->replaceLineDimensions(
+            $this->supplierId, (int) $sourceLines[0]['id'], [$typeId => $b],
+        );
+        $this->periodId = (int) $this->periods->findByYear($this->supplierId, self::YEAR + 1)['id'];
+        self::assertSame([$a => 10000], $this->dimensionBalances($typeId, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31'));
+
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertSame([$a => 10000], $this->dimensionBalances($typeId, (self::YEAR + 2) . '-01-01', (self::YEAR + 2) . '-12-31'));
+    }
 
     public function testI1FullChainClosesBooksWithBalancedClosingEntry(): void
     {
@@ -141,10 +368,34 @@ final class ClosingWorkflowTest extends TestCase
 
         self::assertTrue($result['category_frozen'], 'Uzavření knih zmrazí kategorii ÚJ.');
         self::assertArrayNotHasKey('warning', $result, 'Bez selhání zmražení není warning.');
+        self::assertTrue($result['notes_frozen'], 'Uzavření knih zmrazí přílohu k závěrce.');
+        self::assertArrayNotHasKey('notes_warning', $result);
         self::assertTrue(
             $this->categories->isFrozen($this->supplierId, $this->periodId),
             'Po uzavření je historická kategorie uložená (předpoklad schválení).',
         );
+    }
+
+    /**
+     * Selhání zmražení přílohy k závěrce knihy nezastaví, ale nesmí se spolknout: krok
+     * close_books vrací varování stejně jako u kategorie ÚJ (schválení ho pak zopakuje).
+     */
+    public function testCloseBooksReportsFailedStatementNotesFreeze(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $this->db->pdo()->exec("UPDATE statement_versions SET valid_from = '2999-01-01' WHERE statement_type = 'balance_sheet' AND framework = 'cz_500'");
+
+        $result = $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+
+        self::assertSame('closed', $this->period()['status'], 'Knihy jsou uzavřené i bez zmražené přílohy.');
+        self::assertFalse($result['notes_frozen']);
+        self::assertSame('statement_notes_freeze_failed', $result['notes_warning'] ?? null);
+        self::assertStringContainsString('přílohy', (string) ($result['notes_warning_detail'] ?? ''));
+        $step = $this->db->pdo()->prepare("SELECT payload FROM accounting_closing_steps WHERE supplier_id = ? AND period_id = ? AND step_key = 'close_books'");
+        $step->execute([$this->supplierId, $this->periodId]);
+        $payload = json_decode((string) $step->fetchColumn(), true);
+        self::assertSame('statement_notes_freeze_failed', $payload['notes_warning'] ?? null, 'Varování zůstává v kroku pro průvodce.');
     }
 
     public function testReviewedPeriodAllowsOpeningAndFollowingClosing(): void
@@ -183,6 +434,139 @@ final class ClosingWorkflowTest extends TestCase
             (int) $next['id'], $this->supplierId, 'reviewed', (int) $next['row_version'], $this->userId,
         ));
         self::assertFalse($this->closing->state($this->supplierId, $this->periodId)['can_revert_open_next']);
+    }
+
+    /**
+     * Přiznání DPH za leden bývá podané dřív, než se uzavře minulý rok, takže zámek k datu
+     * leží už na 1. dni nového roku. Otevření nového roku i se zásobami musí přesto projít.
+     */
+    public function testOpenNextPostsStockReleaseIntoDateLockedNextYear(): void
+    {
+        $this->seedScenario();
+        $this->manual([self::l('112', 'debit', 3000.00), self::l('321', 'credit', 3000.00)], self::YEAR . '-04-01');
+        $this->runStepsUntilCloseReady();
+        $this->posting->postDocument($this->supplierId, 'closing', \MyInvoice\Service\Accounting\Closing\ClosingSourceId::stockClosing($this->periodId), [
+            self::l('112', 'debit', 500.00),
+            self::l('501', 'credit', 500.00),
+        ], ['entry_date' => self::ENDS_ON, 'allow_closing_period' => true] + $this->meta());
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->db->pdo()->prepare('INSERT INTO accounting_supplier_settings (supplier_id, locked_until) VALUES (?, ?) ON DUPLICATE KEY UPDATE locked_until = VALUES(locked_until)')
+            ->execute([$this->supplierId, (self::YEAR + 1) . '-01-31']);
+
+        $result = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+
+        self::assertNotNull($result['entry_id']);
+        self::assertNotNull($result['stock_release_entry_id'], 'Počáteční stav zásob se musí vrátit do spotřeby i v zamčeném dni.');
+        $release = $this->linesByAccountCode((int) $result['stock_release_entry_id']);
+        self::assertEqualsWithDelta(500.0, $release['501']['debit'], 0.001);
+        self::assertEqualsWithDelta(500.0, $release['112']['credit'], 0.001);
+    }
+
+    /**
+     * Nastavení čistého obratu vybírá řádek jen v druhovém členění výsledovky, takže kategorii
+     * účetní jednotky nejde určit. Precheck musí doběhnout a důvod ohlásit jako varování.
+     */
+    public function testPrecheckReportsUndeterminableEntityCategory(): void
+    {
+        $this->seedScenario();
+        $this->manual([self::l('221', 'debit', 100.00), self::l('648', 'credit', 100.00)], self::YEAR . '-03-01');
+        (new \MyInvoice\Repository\AccountingSupplierSettingsRepository($this->db))->setNetTurnoverExtraRows($this->supplierId, [
+            'income_statement' => ['III.3.'], 'income_statement_purpose' => [],
+        ]);
+        try {
+            $this->categories->evaluate($this->supplierId, $this->periodId);
+            self::fail('Předpoklad testu: kategorie nejde určit.');
+        } catch (\MyInvoice\Service\Accounting\Reports\ReportException $e) {
+            self::assertSame('net_turnover_membership_conflict', $e->errorCode);
+        }
+
+        $this->closing->start($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $precheck = $this->closing->runPrecheck($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+
+        $check = $this->findCheck($precheck['checks'], 'entity_category_unavailable');
+        self::assertNotNull($check);
+        self::assertSame('warning', $check['severity']);
+        self::assertFalse($check['ok']);
+        self::assertIsArray($check['value']);
+        self::assertSame('account', $check['value']['kind']);
+        self::assertSame(1, $check['value']['count']);
+        self::assertSame('648', $check['value']['findings'][0]['account_code']);
+        self::assertSame(['turnover_only_nature'], $check['value']['findings'][0]['issues']);
+        self::assertNull($this->findCheck($precheck['checks'], 'section18_statements_required'));
+        self::assertNotNull($this->findCheck($precheck['checks'], 'unposted_invoices'), 'Ostatní kontroly doběhnou.');
+
+        $nextYear = self::YEAR + 1;
+        $nextPeriod = $this->periods->create($this->supplierId, $nextYear, $nextYear . '-01-01', $nextYear . '-12-31');
+        $historicalConflict = $this->closing->checkFindings($this->supplierId, $nextPeriod, 'entity_category_unavailable');
+        self::assertArrayHasKey('mapping_period_id', $historicalConflict['value']);
+        self::assertSame($this->periodId, $historicalConflict['value']['mapping_period_id']);
+        self::assertSame(self::YEAR, $historicalConflict['value']['mapping_fiscal_year']);
+    }
+
+    public function testPrecheckDoesNotRequireSupplementaryStatementsForAuditedMicroEntity(): void
+    {
+        (new \MyInvoice\Repository\AccountingSupplierSettingsRepository($this->db))
+            ->upsert($this->supplierId, 0, null, statutoryAudit: true);
+        $category = $this->categories->evaluate($this->supplierId, $this->periodId);
+        self::assertSame('micro', $category['category']);
+        self::assertSame('full', $category['scope']);
+
+        $period = $this->periods->findById($this->supplierId, $this->periodId);
+        $checks = $this->closing->buildChecks($this->supplierId, $period, onlyKeys: ['section18_statements_required']);
+
+        self::assertSame([], $checks);
+    }
+
+    /**
+     * Plátcovství z dolního limitu vzniká až 1. ledna dalšího roku. Uzávěrka roku, v němž
+     * firma limit překročila, ho hodnotí k rozvahovému dni (varování), ne k dnešku, kdy už
+     * plátcovství běží. Vznik plátcovství uvnitř uzavíraného roku zůstává chybou.
+     */
+    public function testVatRegistrationDueIsGradedAgainstPeriodEnd(): void
+    {
+        $year = (int) date('Y') - 1;
+        $periodId = $this->periods->create($this->supplierId, $year, $year . '-01-01', $year . '-12-31');
+        $period = $this->periods->findById($this->supplierId, $periodId);
+        $this->db->pdo()->prepare('UPDATE supplier SET is_vat_payer = 0 WHERE id = ?')->execute([$this->supplierId]);
+        $this->issuedInvoice(2100000.00, $year . '-06-01');
+
+        $check = $this->findCheck($this->closing->buildChecks($this->supplierId, $period, onlyKeys: ['vat_registration_due']), 'vat_registration_due');
+        self::assertSame(($year + 1) . '-01-01', $check['value']['becomes_payer_on']);
+        self::assertSame('warning', $check['severity'], 'Povinnost začíná až po konci období.');
+
+        $this->issuedInvoice(600000.00, $year . '-07-01');
+        $check = $this->findCheck($this->closing->buildChecks($this->supplierId, $period, onlyKeys: ['vat_registration_due']), 'vat_registration_due');
+        self::assertSame($year . '-07-02', $check['value']['becomes_payer_on']);
+        self::assertSame('error', $check['severity'], 'Plátcovství vzniklo uvnitř období.');
+    }
+
+    /** Rozdělaná uzávěrka dalšího roku: hláška řekne, že ji je potřeba nejdřív přerušit. */
+    public function testOpenNextIntoClosingNextYearTellsToAbortIt(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $nextId = $this->periods->create($this->supplierId, self::YEAR + 1, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31');
+        $this->db->pdo()->prepare("UPDATE accounting_periods SET status = 'closing' WHERE id = ?")->execute([$nextId]);
+
+        try {
+            $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+            self::fail('Do rozdělané uzávěrky dalšího roku se otevírat nesmí.');
+        } catch (ClosingException $e) {
+            self::assertSame('next_period_not_open', $e->errorCode);
+            self::assertStringContainsString('Přerušit uzávěrku', $e->getMessage());
+            self::assertStringNotContainsString('vezměte zpět', $e->getMessage());
+        }
+
+        $this->posting->postDocument($this->supplierId, 'income_tax', $nextId, [
+            self::l('591', 'debit', 10.00), self::l('341', 'credit', 10.00),
+        ], ['entry_date' => (self::YEAR + 1) . '-12-31', 'allow_closing_period' => true] + $this->meta());
+        try {
+            $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+            self::fail('Do rozdělané uzávěrky dalšího roku se otevírat nesmí.');
+        } catch (ClosingException $e) {
+            self::assertStringContainsString('vezměte zpět její kroky', $e->getMessage());
+        }
     }
 
     // ── I2: bilanční kontinuita 702↔701 ─────────────────────────────────────
@@ -406,6 +790,419 @@ final class ClosingWorkflowTest extends TestCase
     }
 
     /**
+     * Vrácení kroku, který mění výsledek hospodaření, po zaúčtování daně z příjmů označí
+     * daň k přepočtu. Knihy nejde uzavřít, dokud se daň znovu nepotvrdí nebo nespustí.
+     */
+    public function testRevertingProfitStepAfterIncomeTaxMarksTaxStale(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+        $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta());
+
+        $reverted = $this->closing->revertStep($sid, $pid, 'estimates', $this->rv(), $this->meta());
+        self::assertTrue($reverted['income_tax_stale'] ?? false);
+        $this->closing->confirmStep($sid, $pid, 'estimates', 'skipped', null, $this->rv(), $this->meta());
+
+        $state = $this->closing->state($sid, $pid);
+        self::assertSame(['estimates'], $state['income_tax_stale']['caused_by'] ?? null);
+        self::assertSame('done', $this->stepStatus($state, 'income_tax'), 'Krok daně zůstává hotový, jen se označí k přepočtu.');
+        self::assertFalse($state['can_close']);
+        try {
+            $this->closing->closeBooks($sid, $pid, $this->rv(), $this->meta());
+            self::fail('Daň označená k přepočtu musí uzavření knih blokovat.');
+        } catch (ClosingException $e) {
+            self::assertSame('income_tax_stale', $e->errorCode);
+        }
+
+        // Vrácení kroku, který výsledek nemění, daň neoznačí.
+        $this->closing->revertStep($sid, $pid, 'precheck', $this->rv(), $this->meta());
+        self::assertSame(['estimates'], $this->closing->state($sid, $pid)['income_tax_stale']['caused_by'] ?? null);
+        $this->closing->runPrecheck($sid, $pid, $this->rv(), $this->meta());
+
+        $this->closing->reconfirmIncomeTax($sid, $pid, null, $this->rv(), $this->meta());
+        $state = $this->closing->state($sid, $pid);
+        self::assertNull($state['income_tax_stale']);
+        self::assertTrue($state['can_close']);
+        $this->completeInventory($sid, $pid, $this->userId);
+        self::assertSame('closed', $this->closing->closeBooks($sid, $pid, $this->rv(), $this->meta())['status']);
+    }
+
+    /**
+     * Zaúčtovaná daň 591 proti spočtené dani: rozdíl nad zaokrouhlení je varování (nikdy
+     * blok), shoda prochází, nezaúčtovaná daň u nehotového kroku jen informuje.
+     */
+    public function testIncomeTaxCheckWarnsWhenPosted591DiffersFromComputedTax(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+        $check = fn (): ?array => $this->findCheck($this->closing->buildChecks($sid, $this->period()), 'income_tax_591_mismatch');
+
+        $suggested = (float) $this->closing->incomeTaxPreview($sid, $pid)['suggested_amount'];
+        self::assertGreaterThan(0.0, $suggested);
+        $this->closing->runIncomeTax($sid, $pid, $suggested + 500.0, $this->rv(), $this->meta());
+        $mismatch = $check();
+        self::assertNotNull($mismatch);
+        self::assertSame('warning', $mismatch['severity']);
+        self::assertFalse($mismatch['ok']);
+        self::assertEqualsWithDelta(500.0, (float) $mismatch['value']['difference'], 0.001);
+        self::assertEqualsWithDelta($suggested + 500.0, (float) $mismatch['value']['posted'], 0.001);
+
+        // Varování neblokuje uzavření knih a uzavření knih kontrolu nevynuluje (591 → 710 se nepočítá).
+        $this->completeInventory($sid, $pid, $this->userId);
+        $this->closing->closeBooks($sid, $pid, $this->rv(), $this->meta());
+        self::assertEqualsWithDelta(500.0, (float) $check()['value']['difference'], 0.001);
+    }
+
+    public function testIncomeTaxCheckPassesWhenPostedTaxMatchesAndInformsWhilePending(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+        $check = fn (): ?array => $this->findCheck($this->closing->buildChecks($sid, $this->period()), 'income_tax_591_mismatch');
+
+        // runStepsUntilCloseReady daň přeskočí; zisková firma bez 591 tedy varuje.
+        self::assertFalse($check()['ok']);
+        $this->closing->revertStep($sid, $pid, 'income_tax', $this->rv(), $this->meta());
+        $pending = $check();
+        self::assertSame(['info', true, 'not_posted_yet'], [$pending['severity'], $pending['ok'], $pending['value']['reason']]);
+
+        $suggested = (float) $this->closing->incomeTaxPreview($sid, $pid)['suggested_amount'];
+        $this->closing->runIncomeTax($sid, $pid, $suggested + 0.4, $this->rv(), $this->meta());
+        self::assertTrue($check()['ok'], 'Haléřový rozdíl pod korunu nevaruje.');
+    }
+
+    public function testIncomeTaxCheckDoesNotWarnLossMakingCompanyWithout591(): void
+    {
+        $this->manual([self::l('518', 'debit', 4000.00), self::l('321', 'credit', 4000.00)], self::YEAR . '-03-05');
+        $this->runStepsUntilCloseReady();
+        $check = $this->findCheck($this->closing->buildChecks($this->supplierId, $this->period()), 'income_tax_591_mismatch');
+        self::assertNotNull($check);
+        self::assertTrue($check['ok']);
+        self::assertEqualsWithDelta(0.0, (float) $check['value']['computed'], 0.001);
+    }
+
+    /**
+     * @param list<array<string,mixed>> $checks
+     * @return array<string,mixed>|null
+     */
+    private function findCheck(array $checks, string $key): ?array
+    {
+        foreach ($checks as $c) {
+            if (($c['key'] ?? null) === $key) {
+                return $c;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Rok převedený i s uzávěrkou původního systému (zápisy `closing` bez source_id) a
+     * s převzatou otevírací rozvahou dalšího roku: uzavření knih nic znovu nezaúčtuje,
+     * uloží skutečný výsledek hospodaření (bez převzaté uzávěrky, ne nulu) a otevření
+     * roku převzaté počáteční stavy přijme.
+     */
+    public function testTakenOverClosingStoresRealProfitAndAcceptsTakenOverOpening(): void
+    {
+        $this->seedScenario();
+        // Zůstatek s dimenzí: původní systém otevírací rozvahu převádí bez dimenzí, převzetí
+        // se proto po převzaté uzávěrce porovnává po účtech.
+        [$typeId, $a] = $this->createClosingDimensions();
+        $this->manual([self::l('378', 'debit', 100.00) + ['dimensions' => [$typeId => $a]], self::l('379', 'credit', 100.00)], self::YEAR . '-04-01');
+        $takenOverIds = $this->postTakenOverClosingAndOpening(
+            [self::l('702', 'debit', 100.00), self::l('378', 'credit', 100.00), self::l('379', 'debit', 100.00), self::l('702', 'credit', 100.00)],
+            [self::l('378', 'debit', 100.00), self::l('701', 'credit', 100.00), self::l('701', 'debit', 100.00), self::l('379', 'credit', 100.00)],
+        );
+
+        self::assertTrue($this->closing->state($this->supplierId, $this->periodId)['closing_taken_over']);
+        self::assertSame($takenOverIds, $this->closing->takenOverClosingEntryIds($this->supplierId, $this->periodId));
+        $this->runStepsUntilCloseReady();
+        $state = $this->closing->state($this->supplierId, $this->periodId);
+        self::assertTrue($state['can_close'], json_encode($state['close_blockers']));
+        self::assertSame([], $state['taken_over_residual_accounts']);
+        $preview = $state['opening_takeover'];
+        self::assertSame('match', $preview['status'], json_encode($preview['diff'] ?? null));
+        self::assertSame('account', $preview['compare_level'] ?? null);
+
+        $closed = $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertNull($closed['entry_id'], 'Převzatá uzávěrka se znovu neúčtuje.');
+        self::assertSame(0, $closed['lines_count']);
+        self::assertSame(self::cents(6000.00), self::cents((float) $closed['profit']), 'Skutečný VH bez převzatých zápisů, ne nula.');
+        self::assertTrue($closed['closing_taken_over']);
+        self::assertNull($this->journal->findBySource($this->supplierId, 'closing', $this->periodId));
+
+        $opened = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        self::assertSame('taken_over', $opened['opening_source'] ?? null);
+        $nextId = (int) $this->periods->nextPeriod($this->supplierId, self::ENDS_ON)['id'];
+        self::assertCount(1, $this->closing->state($this->supplierId, $this->periodId)['steps'][array_search('open_next', array_column($this->closing->state($this->supplierId, $this->periodId)['steps'], 'step_key'), true)]['payload']['taken_over_entry_ids']);
+        self::assertSame(1, (int) $this->db->pdo()->query('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ' . $this->supplierId . " AND source_type = 'opening' AND period_id = " . $nextId)->fetchColumn());
+    }
+
+    /** Kurzové rozdíly a zásoby jde přeskočit jen v roce s převzatou uzávěrkou. */
+    public function testFxAndStockCanBeSkippedOnlyWithTakenOverClosing(): void
+    {
+        $this->seedScenario();
+        $this->closing->start($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        try {
+            $this->closing->confirmStep($this->supplierId, $this->periodId, 'fx_revaluation', 'skipped', null, $this->rv(), $this->meta());
+            self::fail('Bez převzaté uzávěrky se kurzové rozdíly nepřeskakují.');
+        } catch (ClosingException $e) {
+            self::assertSame('step_not_skippable', $e->errorCode);
+        }
+
+        $this->closing->abort($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->postTakenOverClosingAndOpening();
+        $this->closing->start($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->closing->confirmStep($this->supplierId, $this->periodId, 'fx_revaluation', 'skipped', null, $this->rv(), $this->meta());
+        $this->closing->confirmStep($this->supplierId, $this->periodId, 'stock', 'skipped', null, $this->rv(), $this->meta());
+        $state = $this->closing->state($this->supplierId, $this->periodId);
+        self::assertSame(['skipped', 'skipped'], [$this->stepStatus($state, 'fx_revaluation'), $this->stepStatus($state, 'stock')]);
+    }
+
+    /** Převzatá uzávěrka a za ní zápis z doby po převodu: nesmíšené uzávěrky se odmítnou. */
+    public function testTakenOverClosingWithLaterEntryRefusesToCloseBooks(): void
+    {
+        $this->seedScenario();
+        $this->postTakenOverClosingAndOpening();
+        $this->manual([self::l('518', 'debit', 100.00), self::l('321', 'credit', 100.00)], self::ENDS_ON);
+        $this->runStepsUntilCloseReady();
+        // Průvodce uzavření nenabízí a řekne proč (stejná kontrola jako closeBooks).
+        $state = $this->closing->state($this->supplierId, $this->periodId);
+        self::assertFalse($state['can_close']);
+        self::assertContains('closing_taken_over_residual', $state['close_blockers']);
+        self::assertSame(['518', '321'], $state['taken_over_residual_accounts']);
+        try {
+            $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+            self::fail('Zůstatek po převzaté uzávěrce musí uzavření knih odmítnout.');
+        } catch (ClosingException $e) {
+            self::assertSame('closing_taken_over_residual', $e->errorCode);
+        }
+    }
+
+    /**
+     * Daň z příjmů zaúčtovaná v původním systému ručním zápisem a uzavřená převzatou
+     * uzávěrkou: náhled kroku ji ukáže jako zaúčtovanou (ne nulu), nový předpis odmítne
+     * a krok jde potvrdit jako zaúčtovaný. Uzavření knih pak projde se skutečným VH po dani.
+     */
+    public function testTakenOverYearIncomeTaxIsConfirmedNotPostedAgain(): void
+    {
+        $this->seedScenario();
+        $this->manual([self::l('591', 'debit', 1260.00), self::l('341', 'credit', 1260.00)], self::ENDS_ON);
+        $this->postTakenOverClosingAndOpening(
+            [self::l('710', 'debit', 1260.00), self::l('591', 'credit', 1260.00), self::l('702', 'debit', 1260.00), self::l('710', 'credit', 1260.00),
+             self::l('341', 'debit', 1260.00), self::l('702', 'credit', 1260.00)],
+            [self::l('701', 'debit', 1260.00), self::l('341', 'credit', 1260.00), self::l('431', 'debit', 1260.00), self::l('701', 'credit', 1260.00)],
+        );
+        $this->runStepsUntilIncomeTax();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+
+        $preview = $this->closing->incomeTaxPreview($sid, $pid);
+        self::assertTrue($preview['closing_taken_over']);
+        self::assertSame(self::cents(1260.00), self::cents((float) $preview['booked_amount']));
+        self::assertSame(self::cents(1260.00), self::cents((float) $preview['booked_outside_wizard']));
+        self::assertSame(self::cents(1260.00), self::cents((float) $preview['balance_591']), 'Zůstatek před převzatou uzávěrkou, ne nula.');
+        self::assertSame(self::cents(-1260.00), self::cents((float) $preview['balance_341']));
+
+        try {
+            $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta());
+            self::fail('V roce s převzatou uzávěrkou se daň znovu neúčtuje.');
+        } catch (ClosingException $e) {
+            self::assertSame('closing_taken_over', $e->errorCode);
+        }
+        self::assertNull($this->journal->findBySource($sid, 'income_tax', $pid));
+
+        $confirmed = $this->closing->reconfirmIncomeTax($sid, $pid, null, $this->rv(), $this->meta());
+        self::assertSame('taken_over', $confirmed['booked_outside']);
+        $state = $this->closing->state($sid, $pid);
+        self::assertSame('done', $this->stepStatus($state, 'income_tax'));
+        self::assertTrue($state['can_close'], json_encode($state['close_blockers']));
+
+        $closed = $this->closing->closeBooks($sid, $pid, $this->rv(), $this->meta());
+        self::assertSame(self::cents(4740.00), self::cents((float) $closed['profit']));
+    }
+
+    /**
+     * Daň zadaná ručním zápisem v běžném roce: krok ji nezdvojí. Nový předpis odmítne
+     * s jasnou hláškou a nabídne potvrzení zaúčtované daně.
+     */
+    public function testIncomeTaxBookedByManualEntryIsNotDoubled(): void
+    {
+        $this->seedScenario();
+        $this->manual([self::l('591', 'debit', 1260.00), self::l('341', 'credit', 1260.00)], self::ENDS_ON);
+        $this->runStepsUntilIncomeTax();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+
+        $preview = $this->closing->incomeTaxPreview($sid, $pid);
+        self::assertFalse($preview['closing_taken_over']);
+        self::assertSame(self::cents(1260.00), self::cents((float) $preview['booked_outside_wizard']));
+        try {
+            $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta());
+            self::fail('Daň zaúčtovaná ručním zápisem se nesmí zdvojit.');
+        } catch (ClosingException $e) {
+            self::assertSame('income_tax_booked_outside', $e->errorCode);
+        }
+        self::assertNull($this->journal->findBySource($sid, 'income_tax', $pid));
+
+        $this->closing->reconfirmIncomeTax($sid, $pid, null, $this->rv(), $this->meta());
+        $step = $this->closing->state($sid, $pid)['steps'][array_search('income_tax', array_column($this->closing->state($sid, $pid)['steps'], 'step_key'), true)];
+        self::assertSame('done', $step['status']);
+        self::assertSame('other_entries', $step['payload']['booked_outside']);
+        self::assertSame(self::cents(1260.00), self::cents((float) $step['payload']['amount']));
+        self::assertSame('other_entries', $this->closing->incomeTaxPreview($sid, $pid)['existing_booked_outside']);
+    }
+
+    /**
+     * Vratka z dodatečného přiznání za minulý rok zaúčtovaná během roku na 591 není daň
+     * tohoto roku. Bez potvrzení krok předpis odmítne (mohla by to být daň roku), s výslovným
+     * potvrzením „daň minulých let" předpis roku zaúčtuje vedle ní a zápis eviduje.
+     */
+    public function testPriorYearTaxOn591DoesNotReplaceCurrentYearTax(): void
+    {
+        $this->seedScenario();
+        $refundId = $this->manual([self::l('341', 'debit', 300.00), self::l('591', 'credit', 300.00)], self::YEAR . '-07-02');
+        $this->runStepsUntilIncomeTax();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+
+        $preview = $this->closing->incomeTaxPreview($sid, $pid);
+        self::assertSame(self::cents(-300.00), self::cents((float) $preview['booked_outside_wizard']));
+        self::assertSame([$refundId], array_column($preview['booked_outside_entries'], 'entry_id'));
+        self::assertSame(self::cents(-300.00), self::cents((float) $preview['booked_outside_entries'][0]['amount']));
+
+        try {
+            $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta());
+            self::fail('Bez potvrzení se předpis vedle jiného zápisu na 591 neúčtuje.');
+        } catch (ClosingException $e) {
+            self::assertSame('income_tax_booked_outside', $e->errorCode);
+        }
+
+        $booked = $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta(), null, null, true);
+        self::assertSame(self::cents(1260.00), self::cents((float) $booked['amount']));
+        $step = $this->closing->state($sid, $pid)['steps'][array_search('income_tax', array_column($this->closing->state($sid, $pid)['steps'], 'step_key'), true)];
+        self::assertSame('done', $step['status']);
+        self::assertSame(self::cents(-300.00), self::cents((float) $step['payload']['prior_year_outside']));
+        self::assertSame(self::cents(-300.00), self::cents((float) $this->closing->incomeTaxPreview($sid, $pid)['existing_prior_year_outside']));
+        self::assertNotNull($this->journal->findBySource($sid, 'income_tax', $pid));
+    }
+
+    /**
+     * Otevírací rozvaha převzatá z jiného programu s haléřovým zbytkem na 701: uzavření
+     * knih skončilo chybou 500 (closing_unbalanced_702) a rok nešel uzavřít. Zbytek se nese
+     * do uzávěrky i do otevření dalšího roku jako v původním programu a kontrola na něj upozorní.
+     */
+    public function testOpeningResidueOn701IsCarriedIntoNextYear(): void
+    {
+        $this->posting->postDocument($this->supplierId, 'opening', null, [
+            self::l('221', 'debit', 1000.00),
+            self::l('701', 'debit', 0.03),
+            self::l('411', 'credit', 1000.03),
+        ], ['entry_date' => self::YEAR . '-01-01', 'period_id' => $this->periodId] + $this->meta());
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+
+        $period = $this->periods->findById($this->supplierId, $this->periodId);
+        $check = array_column($this->closing->buildChecks($this->supplierId, $period, null, null, 50, ['opening_balance_residue']), null, 'key')['opening_balance_residue'];
+        self::assertSame(['warning', false, 0.03], [$check['severity'], $check['ok'], $check['value']['balance']]);
+
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $next = $this->periods->nextPeriod($this->supplierId, self::ENDS_ON);
+        $q = $this->db->pdo()->prepare(
+            "SELECT ROUND(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 2)
+               FROM journal_entry_lines l JOIN journal_entries e ON e.id = l.entry_id JOIN chart_of_accounts a ON a.id = l.account_id
+              WHERE l.supplier_id = ? AND e.period_id = ? AND a.account_code LIKE '701%'"
+        );
+        $q->execute([$this->supplierId, (int) $next['id']]);
+        self::assertSame(self::cents(0.03), self::cents((float) $q->fetchColumn()));
+    }
+
+    /** Bez zaúčtované daně potvrzení „zaúčtováno" odmítne. */
+    public function testIncomeTaxConfirmWithoutBookedTaxIsRefused(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilIncomeTax();
+        try {
+            $this->closing->reconfirmIncomeTax($this->supplierId, $this->periodId, null, $this->rv(), $this->meta());
+            self::fail('Nezaúčtovanou daň nejde potvrdit.');
+        } catch (ClosingException $e) {
+            self::assertSame('income_tax_not_posted', $e->errorCode);
+        }
+    }
+
+    /** Stornovaný převzatý zápis ani storno samo převzatou uzávěrkou nejsou. */
+    public function testReversedClosingEntryIsNotTakenOverClosing(): void
+    {
+        $this->seedScenario();
+        $entryId = $this->posting->postDocument($this->supplierId, 'closing', null, [
+            self::l('602', 'debit', 10000.00), self::l('710', 'credit', 10000.00),
+        ], ['entry_date' => self::ENDS_ON, 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $this->posting->reverse($this->supplierId, $entryId, ['entry_date' => self::ENDS_ON, 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        self::assertSame([], $this->closing->takenOverClosingEntryIds($this->supplierId, $this->periodId));
+        self::assertFalse($this->closing->state($this->supplierId, $this->periodId)['closing_taken_over']);
+    }
+
+    /**
+     * Uzávěrka a otevírací rozvaha tak, jak je převede import z jiného systému
+     * (bez source_id). VH scénáře je 6 000.
+     *
+     * @return list<int> id převzatých uzávěrkových zápisů
+     */
+    private function postTakenOverClosingAndOpening(array $extraClosing = [], array $extraOpening = []): array
+    {
+        $meta = ['entry_date' => self::ENDS_ON, 'posted_by' => $this->userId, 'user_id' => $this->userId];
+        $ids = [
+            $this->posting->postDocument($this->supplierId, 'closing', null, [
+                self::l('602', 'debit', 10000.00), self::l('710', 'credit', 10000.00),
+                self::l('710', 'debit', 4000.00), self::l('518', 'credit', 4000.00),
+                self::l('710', 'debit', 6000.00), self::l('702', 'credit', 6000.00),
+            ], $meta),
+            $this->posting->postDocument($this->supplierId, 'closing', null, [
+                self::l('702', 'debit', 7100.00), self::l('311', 'credit', 7100.00),
+                self::l('702', 'debit', 5000.00), self::l('221', 'credit', 5000.00),
+                self::l('321', 'debit', 4840.00), self::l('702', 'credit', 4840.00),
+                self::l('343', 'debit', 1260.00), self::l('702', 'credit', 1260.00),
+                ...$extraClosing,
+            ], $meta),
+        ];
+        $nextYear = self::YEAR + 1;
+        $this->periods->create($this->supplierId, $nextYear, $nextYear . '-01-01', $nextYear . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'opening', null, [
+            self::l('311', 'debit', 7100.00), self::l('701', 'credit', 7100.00),
+            self::l('221', 'debit', 5000.00), self::l('701', 'credit', 5000.00),
+            self::l('701', 'debit', 4840.00), self::l('321', 'credit', 4840.00),
+            self::l('701', 'debit', 1260.00), self::l('343', 'credit', 1260.00),
+            self::l('701', 'debit', 6000.00), self::l('431', 'credit', 6000.00),
+            ...$extraOpening,
+        ], ['entry_date' => $nextYear . '-01-01', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        sort($ids);
+        return $ids;
+    }
+
+    /** Nové zaúčtování daně po vrácení kroku příznak přepočtu také zruší. */
+    public function testRerunningIncomeTaxClearsStaleFlag(): void
+    {
+        $this->seedScenario();
+        $this->runStepsUntilCloseReady();
+        $sid = $this->supplierId;
+        $pid = $this->periodId;
+        $this->closing->confirmStep($sid, $pid, 'provisions', 'done', null, $this->rv(), $this->meta());
+        $this->closing->runIncomeTax($sid, $pid, 1260.0, $this->rv(), $this->meta());
+        $this->closing->revertStep($sid, $pid, 'provisions', $this->rv(), $this->meta());
+        $this->closing->confirmStep($sid, $pid, 'provisions', 'skipped', null, $this->rv(), $this->meta());
+        self::assertSame(['provisions'], $this->closing->state($sid, $pid)['income_tax_stale']['caused_by'] ?? null);
+
+        $this->closing->runIncomeTax($sid, $pid, 1300.0, $this->rv(), $this->meta());
+        self::assertNull($this->closing->state($sid, $pid)['income_tax_stale']);
+    }
+
+    /**
      * Nerozdělený zůstatek 431 už PŘED zahájením blokuje start() (uživatel by se jinak
      * zasekl uprostřed uzávěrky). Pojistka u uzavření knih ale musí zůstat funkční pro
      * případ, kdy 431 vznikne až v průběhu — proto ho sem vpravíme až po zahájení.
@@ -623,6 +1420,106 @@ final class ClosingWorkflowTest extends TestCase
      * Syntetická data I1: výnos 602 10 000, náklad 518 4 000, zůstatky 311/321/221/343.
      * BS: 311 = 7 100, 343 = −1 260, 221 = 5 000, 321 = −4 840; VH = 6 000.
      */
+    private function issuedInvoice(float $amount, string $date): void
+    {
+        $pdo = $this->db->pdo();
+        $clientId = (int) ($pdo->query('SELECT id FROM clients WHERE supplier_id = ' . $this->supplierId . ' ORDER BY id LIMIT 1')->fetchColumn() ?: 0);
+        $currencyId = (int) $pdo->query("SELECT id FROM currencies WHERE code = 'CZK' ORDER BY id LIMIT 1")->fetchColumn();
+        if ($clientId === 0) {
+            $czId = (int) $pdo->query("SELECT id FROM countries WHERE iso2 = 'CZ' LIMIT 1")->fetchColumn();
+            $pdo->prepare(
+                'INSERT INTO clients (supplier_id, company_name, street, city, zip, country_id, main_email, currency_default_id)
+                 VALUES (?, "Odběratel test s.r.o.", "Testovací 1", "Praha", "11000", ?, "odberatel@example.com", ?)'
+            )->execute([$this->supplierId, $czId, $currencyId]);
+            $clientId = (int) $pdo->lastInsertId();
+        }
+        $pdo->prepare(
+            'INSERT INTO invoices
+                (supplier_id, client_id, invoice_type, varsymbol, issue_date, tax_date, due_date,
+                 currency_id, reverse_charge, client_snapshot, supplier_snapshot,
+                 total_without_vat, total_vat, total_with_vat, status, created_by)
+             VALUES (?, ?, "invoice", ?, ?, ?, ?, ?, 0, "{}", "{}", ?, 0, ?, "issued", ?)'
+        )->execute([$this->supplierId, $clientId, (string) random_int(10000000, 99999999), $date, $date, $date, $currencyId, $amount, $amount, $this->userId]);
+    }
+
+    private function createClosingDimensions(): array
+    {
+        $dimensions = $this->dimensions;
+        $dimensions->setEnabled($this->supplierId, true);
+        $types = $dimensions->ensureDefaultTypes($this->supplierId, ['stredisko', 'projekt']);
+        $value = fn (int $typeId, string $code): int => (int) $dimensions->createValue(
+            $this->supplierId,
+            $typeId,
+            ['code' => $code, 'name' => $code],
+        )['id'];
+        return [
+            $types['cost_center'],
+            $value($types['cost_center'], 'CLOSE-A'),
+            $value($types['cost_center'], 'CLOSE-B'),
+            $types['project'],
+            $value($types['project'], 'CLOSE-C'),
+            $value($types['project'], 'CLOSE-D'),
+        ];
+    }
+
+    private function assertClosingDimensionContinuity(array $expected): void
+    {
+        foreach ($expected as $typeId => $balances) {
+            ksort($balances);
+            self::assertSame($balances, $this->dimensionBalances($typeId, self::YEAR . '-01-01', self::ENDS_ON));
+        }
+        $this->runStepsUntilCloseReady();
+        $this->closing->closeBooks($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $closing = $this->journal->findBySource($this->supplierId, 'closing', $this->periodId);
+        $this->assertPairDimensions((int) $closing['id']);
+        foreach ($expected as $typeId => $balances) {
+            self::assertSame([], $this->dimensionBalances($typeId, self::YEAR . '-01-01', self::ENDS_ON), 'Uzávěrka vyrovná i jednotlivé dimenze.');
+        }
+        $opening = $this->closing->openNext($this->supplierId, $this->periodId, $this->rv(), $this->meta());
+        $this->assertPairDimensions((int) $opening['entry_id']);
+        foreach ($expected as $typeId => $balances) {
+            ksort($balances);
+            self::assertSame($balances, $this->dimensionBalances($typeId, (self::YEAR + 1) . '-01-01', (self::YEAR + 1) . '-12-31'), 'Otevření zachová saldo každé dimenze.');
+        }
+    }
+
+    private function dimensionBalances(int $typeId, string $from, string $to): array
+    {
+        [$splitSql, $splitParams] = DimensionSplitAllocation::partsSql($typeId, null, $this->supplierId);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT COALESCE(d.dimension_value_id, s.value_id) AS value_id,
+                    SUM(IF(l.side = 'debit', 1, -1) * IF(l.is_red_storno, -1, 1)
+                        * COALESCE(s.amount, l.amount)) AS balance
+               FROM journal_entry_lines l
+               JOIN journal_entries e ON e.id = l.entry_id AND e.supplier_id = l.supplier_id
+               JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
+               LEFT JOIN journal_entry_line_dimensions d ON d.line_id = l.id AND d.dimension_type_id = ?
+               LEFT JOIN ({$splitSql}) s ON s.line_id = l.id
+              WHERE l.supplier_id = ? AND e.posted_at IS NOT NULL
+                AND e.entry_date BETWEEN ? AND ? AND a.account_code = '378'
+                AND COALESCE(d.dimension_value_id, s.value_id) IS NOT NULL
+              GROUP BY COALESCE(d.dimension_value_id, s.value_id) HAVING balance <> 0 ORDER BY value_id"
+        );
+        $stmt->execute([$typeId, ...$splitParams, $this->supplierId, $from, $to]);
+        $result = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $result[(int) $row['value_id']] = self::cents((float) $row['balance']);
+        }
+        return $result;
+    }
+
+    private function assertPairDimensions(int $entryId): void
+    {
+        $assignments = new DimensionAssignmentRepository($this->db);
+        $dimensions = $assignments->entryLineDimensions($this->supplierId, $entryId);
+        $splits = $assignments->entryLineSplits($this->supplierId, $entryId);
+        $lines = $this->journal->linesForEntry($entryId, $this->supplierId);
+        foreach (array_chunk($lines, 2) as [$first, $second]) {
+            self::assertSame($dimensions[$first['id']] ?? [], $dimensions[$second['id']] ?? []);
+            self::assertSame($splits[$first['id']] ?? [], $splits[$second['id']] ?? []);
+        }
+    }
+
     private function seedScenario(): void
     {
         $this->manual([
@@ -644,6 +1541,13 @@ final class ClosingWorkflowTest extends TestCase
     /** start → precheck → všechny povinné kroky done/skipped. */
     private function runStepsUntilCloseReady(?string $allowedFailingError = null): void
     {
+        $this->runStepsUntilIncomeTax($allowedFailingError);
+        $this->closing->confirmStep($this->supplierId, $this->periodId, 'income_tax', 'skipped', null, $this->rv(), $this->meta());
+    }
+
+    /** start → precheck → kroky před daní z příjmů done/skipped. */
+    private function runStepsUntilIncomeTax(?string $allowedFailingError = null): void
+    {
         $sid = $this->supplierId;
         $pid = $this->periodId;
         $this->closing->start($sid, $pid, $this->rv(), $this->meta());
@@ -664,7 +1568,6 @@ final class ClosingWorkflowTest extends TestCase
         $this->closing->confirmStep($sid, $pid, 'estimates', 'skipped', null, $this->rv(), $this->meta());
         $this->closing->confirmStep($sid, $pid, 'deferrals', 'skipped', null, $this->rv(), $this->meta());
         $this->closing->confirmStep($sid, $pid, 'provisions', 'skipped', null, $this->rv(), $this->meta());
-        $this->closing->confirmStep($sid, $pid, 'income_tax', 'skipped', null, $this->rv(), $this->meta());
     }
 
     /** EP-6: dokončí inventarizaci rozvahových účtů (skutečný = účetní → resolved), aby closeBooks neblokoval. */

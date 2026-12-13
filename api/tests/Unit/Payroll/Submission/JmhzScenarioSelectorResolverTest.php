@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission;
 
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzBlockerCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenarioSelectorResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class JmhzScenarioSelectorResolverTest extends TestCase
 {
-    public function testSelectorsShareOneValidatedCatalogWithinEachLoad(): void
+    public function testSelectorsShareOneValidatedCatalog(): void
     {
         $resolver = JmhzScenarioSelectorResolver::load();
         $scenarios = new \ReflectionProperty($resolver, 'scenarios');
@@ -18,7 +19,8 @@ final class JmhzScenarioSelectorResolverTest extends TestCase
         $nestedScenarios = new \ReflectionProperty($scenarioOne, 'scenarios');
 
         self::assertSame($scenarios->getValue($resolver), $nestedScenarios->getValue($scenarioOne));
-        self::assertNotSame(
+        // Katalog z přibalených zdrojů se ověří jednou za proces a další načtení ho sdílí.
+        self::assertSame(
             $scenarios->getValue($resolver),
             $scenarios->getValue(JmhzScenarioSelectorResolver::load()),
         );
@@ -30,13 +32,7 @@ final class JmhzScenarioSelectorResolverTest extends TestCase
     public static function pinnedSelectors(): iterable
     {
         yield 'foster-carer' => ['M', '1', null, 'scenario_2', 'formPestoun.xsd'];
-        yield 'specific-activity' => ['K', '1', null, 'scenario_3', 'formCinnostKS.xsd'];
         yield 'specific-relationship' => ['1', '3', null, 'scenario_3', 'formCinnostKS.xsd'];
-        yield 'prison-service' => ['1', '2', null, 'scenario_4', 'formVezen.xsd'];
-        yield 'other-income-11' => ['11', '1', null, 'scenario_5', 'formJinyPrijem.xsd'];
-        yield 'other-income-13' => ['13', '1', null, 'scenario_5', 'formJinyPrijem.xsd'];
-        yield 'other-income-14' => ['14', '1', null, 'scenario_5', 'formJinyPrijem.xsd'];
-        yield 'international-hire' => ['12', '1', null, 'scenario_6', 'formMezinarodniPronajemSily.xsd'];
         yield 'disability-training' => ['10', null, null, 'scenario_7', 'formOzpTpp.xsd'];
         yield 'explicit-deferred-income' => ['A', null, 'scenario_8', 'scenario_8', 'formOdlozenyPrijem.xsd'];
     }
@@ -65,6 +61,15 @@ final class JmhzScenarioSelectorResolverTest extends TestCase
                 : "jmhz_{$scenarioKey}_preparation_unsupported",
             $resolution['readiness_issue_code'],
         );
+        if ($scenarioKey !== 'scenario_8') {
+            // Formulář aplikace nevydává: nález musí účetní poslat podat
+            // hlášení ručně, ne skončit jako „neznámá blokace".
+            self::assertTrue(JmhzBlockerCatalog::knows((string) $resolution['readiness_issue_code']));
+            self::assertSame(
+                'manual',
+                JmhzBlockerCatalog::remediation((string) $resolution['readiness_issue_code'])['kind'],
+            );
+        }
         self::assertNotEmpty($resolution['readiness_attribute_ids']);
         self::assertMatchesRegularExpression(
             '/^[0-9a-f]{64}$/',
@@ -76,6 +81,40 @@ final class JmhzScenarioSelectorResolverTest extends TestCase
         );
     }
 
+    /**
+     * Datové scénáře 4 až 6 (vězeň, jiný příjem, mezinárodní pronájem síly)
+     * aplikace sestaví: zařazení nese důkaz katalogu a žádný nález
+     * připravenosti.
+     *
+     * @return iterable<string,array{string,string,string,string}>
+     */
+    public static function preparedSpecialSelectors(): iterable
+    {
+        yield 'prison-service' => ['1', '2', 'scenario_4', 'formVezen.xsd'];
+        yield 'prison-service-9' => ['9', '2', 'scenario_4', 'formVezen.xsd'];
+        yield 'other-income-11' => ['11', '1', 'scenario_5', 'formJinyPrijem.xsd'];
+        yield 'other-income-13' => ['13', '1', 'scenario_5', 'formJinyPrijem.xsd'];
+        yield 'other-income-14' => ['14', '1', 'scenario_5', 'formJinyPrijem.xsd'];
+        yield 'international-hire' => ['12', '1', 'scenario_6', 'formMezinarodniPronajemSily.xsd'];
+    }
+
+    #[DataProvider('preparedSpecialSelectors')]
+    public function testPreparesPrisonerOtherIncomeAndInternationalHireScenarios(
+        string $activityCode,
+        string $detailCode,
+        string $scenarioKey,
+        string $entrypoint,
+    ): void {
+        $resolution = JmhzScenarioSelectorResolver::load()->resolve($activityCode, $detailCode);
+
+        self::assertTrue($resolution['supported']);
+        self::assertSame($scenarioKey, $resolution['evidence']['scenario_key'] ?? null);
+        self::assertSame($entrypoint, $resolution['evidence']['xsd_entrypoint'] ?? null);
+        self::assertTrue($resolution['preparation_supported']);
+        self::assertNull($resolution['readiness_issue_code']);
+        self::assertSame([], $resolution['readiness_attribute_ids']);
+    }
+
     public function testDoesNotInferManualDeferredIncomeScenario(): void
     {
         $resolution = JmhzScenarioSelectorResolver::load()->resolve('A', null);
@@ -83,16 +122,39 @@ final class JmhzScenarioSelectorResolverTest extends TestCase
         self::assertSame('scenario_1', $resolution['evidence']['scenario_key'] ?? null);
     }
 
-    public function testEnablesOnlyPinnedStatutoryBodySelectorForScenarioThreePreparation(): void
+    /**
+     * Kontrola 343 řadí do `cinnostKS` druhy K a N až S. Prokurista (P),
+     * člen kolektivního orgánu (Q) nebo likvidátor (R) se vykazují stejným
+     * formulářem jako jednatel (S); přijatá hlášení jiného systému nesou P.
+     * Specifická skupina u pracovního poměru (1–9 s bližším určením 3) ale
+     * profil statutára není a zůstává nepodporovaná.
+     *
+     * @return iterable<string,array{string}>
+     */
+    public static function corporateBodyActivities(): iterable
     {
-        $supported = JmhzScenarioSelectorResolver::load()->resolve('S', '1');
-        $otherScenarioThree = JmhzScenarioSelectorResolver::load()->resolve('K', '1');
+        foreach (['K', 'N', 'O', 'P', 'Q', 'R', 'S'] as $code) {
+            yield $code => [$code];
+        }
+    }
+
+    #[DataProvider('corporateBodyActivities')]
+    public function testEnablesCorporateBodyActivitiesForScenarioThreePreparation(string $activityCode): void
+    {
+        $supported = JmhzScenarioSelectorResolver::load()->resolve($activityCode, '1');
 
         self::assertSame('scenario_3', $supported['evidence']['scenario_key'] ?? null);
         self::assertSame('formCinnostKS.xsd', $supported['evidence']['xsd_entrypoint'] ?? null);
         self::assertTrue($supported['preparation_supported']);
         self::assertNull($supported['readiness_issue_code']);
         self::assertSame([], $supported['readiness_attribute_ids']);
+    }
+
+    public function testSpecificGroupEmploymentStaysOutsideScenarioThreePreparation(): void
+    {
+        $otherScenarioThree = JmhzScenarioSelectorResolver::load()->resolve('1', '3');
+
+        self::assertSame('scenario_3', $otherScenarioThree['evidence']['scenario_key'] ?? null);
         self::assertFalse($otherScenarioThree['preparation_supported']);
         self::assertSame(
             'jmhz_scenario_3_preparation_unsupported',

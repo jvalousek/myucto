@@ -8,6 +8,7 @@ use MyInvoice\Repository\Submission\SubmissionOutboxAttemptRepository;
 use MyInvoice\Repository\Submission\SubmissionOutboxRepository;
 use MyInvoice\Support\PeriodFilter;
 use MyInvoice\Repository\Submission\SubmissionRecipientRepository;
+use MyInvoice\Service\Epo\Isds\TaxSubmissionDispatchProjection;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionDispatchProjection;
 use MyInvoice\Service\Submission\Channel\AcceptanceState;
 use MyInvoice\Service\Submission\Channel\AcceptanceEvidence;
@@ -43,7 +44,10 @@ use Psr\Log\LoggerInterface;
  */
 final readonly class SubmissionOutboxService
 {
-    private const ARTIFACT_KINDS = ['payroll_submission', 'tax_submission', 'document', 'payroll_xmlzam'];
+    private const ARTIFACT_KINDS = [
+        'payroll_submission', 'tax_submission', 'document', 'payroll_xmlzam',
+        'payroll_enforcement_notice',
+    ];
     private const ENVIRONMENTS = ['production', 'test'];
 
     /**
@@ -70,6 +74,7 @@ final readonly class SubmissionOutboxService
         private SubmissionArtifactValidator $validator,
         private LoggerInterface $logger,
         private ?PayrollSubmissionDispatchProjection $payrollProjection,
+        private ?TaxSubmissionDispatchProjection $taxProjection = null,
     ) {}
 
     /**
@@ -77,6 +82,9 @@ final readonly class SubmissionOutboxService
      *
      * Idempotentní přes `$idempotencyKey`: opakované zařazení téhož artefaktu
      * pro téhož příjemce vrátí existující řádek.
+     *
+     * @param ?int $generation pořadí pokusu u artefaktu, který se smí po zrušení
+     *                         nebo neúspěšném odeslání zařadit znovu (daňový snapshot)
      *
      * @return array{row:array<string,mixed>,created:bool}
      */
@@ -90,6 +98,7 @@ final readonly class SubmissionOutboxService
         ?int $recipientId,
         ?string $subject,
         ?int $userId,
+        ?int $generation = null,
     ): array {
         $this->assertEnvironment($environment);
         $this->channels->get($channel); // validace kódu kanálu
@@ -151,6 +160,11 @@ final readonly class SubmissionOutboxService
             $sha,
             $recipientId ?? 0,
         ]);
+        // Volající, který smí tentýž artefakt po zrušení nebo neúspěchu zařadit
+        // znovu, předá pořadí pokusu. Jinak by idempotence vrátila uzavřenou zprávu.
+        if ($generation !== null && $generation > 0) {
+            $idempotencyKey .= '|g' . $generation;
+        }
 
         return $this->outbox->enqueue([
             'supplier_id' => $supplierId,
@@ -192,7 +206,7 @@ final readonly class SubmissionOutboxService
         // `claimForSending` má v UPDATE podmínku `dispatch_state = 'ready'`,
         // takže uspěje právě jednou. Druhý požadavek dostane null a odejde
         // s aktuálním stavem — bez druhého podání u úřadu.
-        $claimed = $this->outbox->claimForSending($supplierId, $id, $userId);
+        $claimed = $this->outbox->claimForSending($supplierId, $id, $userId, $context->verifiedBoxId);
         if ($claimed === null) {
             $current = $this->outbox->find($supplierId, $id);
             if ($current === null) {
@@ -201,20 +215,20 @@ final readonly class SubmissionOutboxService
             return ['row' => $current, 'dispatched' => false];
         }
 
-        $artifact = $this->artifacts->resolve($supplierId, (string) $claimed['artifact_kind'], (int) $claimed['artifact_id']);
-        if ($artifact === null) {
-            return [
-                'row' => $this->outbox->markFailed(
-                    $supplierId,
-                    $id,
-                    'artifact_missing',
-                    'Podklad k odeslání už v aplikaci není. Vygenerujte ho znovu a zařaďte podání do fronty znovu.',
-                    (int) $claimed['row_version'],
-                ),
-                'dispatched' => false,
-            ];
-        }
         try {
+            $artifact = $this->artifacts->resolve($supplierId, (string) $claimed['artifact_kind'], (int) $claimed['artifact_id']);
+            if ($artifact === null) {
+                return [
+                    'row' => $this->outbox->markFailed(
+                        $supplierId,
+                        $id,
+                        'artifact_missing',
+                        'Podklad k odeslání už v aplikaci není. Vygenerujte ho znovu a zařaďte podání do fronty znovu.',
+                        (int) $claimed['row_version'],
+                    ),
+                    'dispatched' => false,
+                ];
+            }
             $this->validator->assertTransportAuthority(
                 (string) $claimed['artifact_kind'],
                 $artifact,
@@ -414,6 +428,22 @@ final readonly class SubmissionOutboxService
                     'error_code' => 'submission_conflict',
                     'error_message' => $e->getMessage(),
                 ];
+            } catch (\Throwable $e) {
+                // Neočekávaná chyba JEDNÉ zprávy nesmí zastavit zbytek dávky:
+                // ostatní pojišťovny dostanou svou zprávu a tahle se ukáže
+                // u svého řádku. Stav nejisté dopravy si řeší confirmAndSend.
+                $this->logger->error('Batch dispatch item failed', [
+                    'supplier_id' => $supplierId,
+                    'outbox_id' => $id,
+                    'error' => $e->getMessage(),
+                ]);
+                $results[] = [
+                    'id' => $id,
+                    'dispatched' => false,
+                    'row' => null,
+                    'error_code' => 'dispatch_failed',
+                    'error_message' => 'Zprávu se nepodařilo odeslat. Ostatní zprávy dávky to neovlivnilo.',
+                ];
             }
         }
 
@@ -578,17 +608,18 @@ final readonly class SubmissionOutboxService
             );
         }
 
-        return [
-            'row' => $this->outbox->attachReceipt(
-                $supplierId,
-                $id,
-                $documentId,
-                $inboxMessageId,
-                $matchedBy,
-                (int) $row['row_version'],
-            ),
-            'attached' => true,
-        ];
+        $attached = $this->outbox->attachReceipt(
+            $supplierId,
+            $id,
+            $documentId,
+            $inboxMessageId,
+            $matchedBy,
+            (int) $row['row_version'],
+        );
+        $this->payrollProjection?->projectDelivery($supplierId, $attached);
+        $this->taxProjection?->projectDelivery($supplierId, $attached);
+
+        return ['row' => $attached, 'attached' => true];
     }
 
     /**
@@ -616,6 +647,17 @@ final readonly class SubmissionOutboxService
         $recoverable = [DispatchState::SendUncertain->value, DispatchState::Sending->value];
         if (!in_array((string) $row['dispatch_state'], $recoverable, true)) {
             return $row;
+        }
+
+        $senderBox = $row['isds_sender_box_id'] ?? null;
+        if ($context->environment !== (string) $row['environment'] || $context->supplierId !== $supplierId
+            || ($senderBox !== null && $context->verifiedBoxId !== $senderBox)
+            || ($senderBox === null && $context->verifiedBoxId !== null)) {
+            throw new SubmissionChannelException(
+                'isds_access_box_mismatch',
+                'Pro dohledání použijte přístup ke schránce, ze které se podání odesílalo.',
+                409,
+            );
         }
 
         $channel = $this->channels->get((string) $row['channel']);
@@ -683,6 +725,10 @@ final readonly class SubmissionOutboxService
         ) {
             $row = $this->outbox->markDelivered($supplierId, $id, $status->deliveredAt, $version);
             $version = (int) $row['row_version'];
+            // Vlastní zápis až po doručení: povinnost se mění v jiné tabulce
+            // a osu vyřízení tahle cesta nehýbe.
+            $this->payrollProjection?->projectDelivery($supplierId, $row);
+            $this->taxProjection?->projectDelivery($supplierId, $row);
         }
 
         // 2) osa vyřízení — jen když na to kanál má
@@ -777,6 +823,7 @@ final readonly class SubmissionOutboxService
             (int) $row['artifact_id'],
             $externalMessageId,
         );
+        $this->taxProjection?->project($supplierId, $row, $externalMessageId);
     }
 
     /**

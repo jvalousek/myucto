@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 /**
  * Cron — dotažení protokolu ČSSZ a uzavření transakce u VREP (migrace 1379).
+ * Obsluhuje hlášení JMHZ i odeslané registrace PREZEC/REGZEC; registrace
+ * se sám neodesílá, jen se dotahuje výsledek už odeslaných.
  *
  * Použití:
  *   php api/bin/cron-jmhz-poll.php
@@ -34,6 +36,7 @@ use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Cron\CronPreflight;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
 use MyInvoice\Service\Cron\CronRun;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzTransportSweepService;
 
@@ -47,7 +50,11 @@ foreach (array_slice($argv, 1) as $arg) {
     exit(1);
 }
 
-$lightPdo = (new Connection(Config::load(Bootstrap::rootDir())))->pdo();
+$config = Config::load(Bootstrap::rootDir());
+if (!PayrollInstanceAvailability::allows($config)) {
+    return;
+}
+$lightPdo = (new Connection($config))->pdo();
 if (!CronPreflight::hasJmhzTransportWork($lightPdo)) {
     $result = [
         'polled' => 0,

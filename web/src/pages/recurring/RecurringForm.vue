@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch, nextTick, useId } from 'vue'
+import { ref, reactive, computed, onMounted, watch, nextTick, useId } from 'vue'
+import TagInput from '@/components/documents/TagInput.vue'
+import { btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { recurringApi, type RecurringTemplate, type RecurringTemplatePayload, type Frequency, type OssRateType, type OssSupplyType } from '@/api/recurring'
@@ -16,17 +18,26 @@ import { useToast } from '@/composables/useToast'
 import { useSupplierStore } from '@/stores/supplier'
 import { useAuthStore } from '@/stores/auth'
 import { formatMoney } from '@/composables/useFormat'
+import { roundUnitPrice, unitPriceText } from '@/utils/unitPrice'
 import { focusLastRow } from '@/composables/useRowFocus'
 import { usePaneDom } from '@/composables/usePaneDom'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import ClientFormModal from '@/components/modals/ClientFormModal.vue'
+import ClientRegistryCheck from '@/components/clients/ClientRegistryCheck.vue'
 import ProjectFormModal from '@/components/modals/ProjectFormModal.vue'
 import { appIsoDate } from '@/utils/date'
 import DateInput from '@/components/ui/DateInput.vue'
 import DurationInput from '@/components/ui/DurationInput.vue'
-import { isPreciseTimeItem, isTimeItem, itemAmount, itemQuantity, timeItemTotals, validateDurationInputs } from '@/utils/timeBilling'
+import ChartAccountSelect from '@/components/accounting/ChartAccountSelect.vue'
+import DimensionFields from '@/components/dimensions/DimensionFields.vue'
+import ItemDimensionsToggle from '@/components/dimensions/ItemDimensionsToggle.vue'
+import { useDocumentDimensions } from '@/composables/useDocumentDimensions'
+import { useResultAccounts } from '@/composables/useResultAccounts'
+import { useUnitLabels } from '@/composables/useUnitLabels'
+import { isPreciseUnitPrice, isTimeItem, itemAmount, itemQuantity, timeItemTotals, validateDurationInputs } from '@/utils/timeBilling'
+import { amountItems, isTextItem } from '@/utils/invoiceTextRow'
 
-const { t, tm, rt } = useI18n()
+const { t, tm, rt, locale } = useI18n()
 const toast = useToast()
 const route = useRoute()
 const router = useRouter()
@@ -49,6 +60,8 @@ const isEdit = computed(() => route.params.id !== undefined && route.params.id !
 const tplId = computed(() => (isEdit.value ? Number(route.params.id) : null))
 
 const loading = ref(false)
+const tagNames = ref<string[]>([])
+const tagsEnabled = computed(() => !auth.isClientRole && supplierStore.currentSupplier?.tags_enabled === true)
 const submitting = ref(false)
 const error = ref('')
 
@@ -96,6 +109,7 @@ const projects = ref<Project[]>([])
 const currencies = ref<Currency[]>([])
 const vatRates = ref<VatRate[]>([])
 const units = ref<Unit[]>([])
+const { unitLabel } = useUnitLabels(units, locale)
 const revenueCategories = ref<RevenueCategory[]>([])
 const brandingProfiles = ref<BrandingProfile[]>([])
 const priceListItems = ref<PriceListItem[]>([])
@@ -130,6 +144,8 @@ function defaultItemUnit(): string {
 }
 
 type FormItem = {
+  // 'text' = textový řádek mezi položkami (jen popis), do částek ani DPH nevstupuje.
+  item_kind?: 'standard' | 'text'
   description: string
   quantity: number
   duration_minutes: number | null
@@ -157,6 +173,37 @@ type FormItem = {
   oss_consumer_country: string | null
   oss_rate_type: OssRateType | null
   oss_supply_type: OssSupplyType | null
+  // Skladová karta a výnosový účet položky (F1) — round-trip, jinak by je uložení
+  // šablony (DELETE + INSERT položek) smazalo.
+  stock_item_id: number | null
+  warehouse_id: number | null
+  revenue_account_code: string | null
+}
+
+// Dimenze šablony (hlavička i položky) a volitelný výnosový účet položky (F1) —
+// generátor je přenese na každou vygenerovanou fakturu.
+const docDims = useDocumentDimensions('recurring-templates')
+const resultAccounts = useResultAccounts()
+// Účet a členění DPH položky jsou za šipkou u řádku stejně jako ve vydané a přijaté faktuře.
+const itemDetailsOpen = reactive(new Set<object>())
+function itemVatEditable(it: { oss_applicable?: boolean }): boolean {
+  return supplierIsVatPayer.value && !it.oss_applicable
+}
+function itemDetailsAvailable(it: { oss_applicable?: boolean }): boolean {
+  return resultAccounts.available.value || itemVatEditable(it)
+}
+function itemDetailsFilled(it: { revenue_account_code?: string | null, vat_classification_code?: string | null }): boolean {
+  return !!it.revenue_account_code || !!it.vat_classification_code
+}
+function toggleItemDetails(it: object) {
+  if (itemDetailsOpen.has(it)) itemDetailsOpen.delete(it)
+  else itemDetailsOpen.add(it)
+}
+// Vyplněný řádek se po načtení otevře sám, rozhodnutí účetní nesmí zůstat schované.
+function openFilledItemDetails() {
+  for (const it of form.value.items) {
+    if (itemDetailsFilled(it)) itemDetailsOpen.add(it)
+  }
 }
 
 const form = ref<{
@@ -184,6 +231,7 @@ const form = ref<{
   reminder_days_before: number
   note_above_items: string
   note_below_items: string
+  payment_variable_symbol: string
   increment_month_in_descriptions: boolean
   auto_issue: boolean
   auto_send_email: boolean
@@ -213,6 +261,7 @@ const form = ref<{
   reminder_days_before: 1,
   note_above_items: '',
   note_below_items: '',
+  payment_variable_symbol: '',
   increment_month_in_descriptions: true,
   auto_issue: true,
   auto_send_email: true,
@@ -273,7 +322,7 @@ const vatClassifications = ref<VatClassification[]>([])
 
 function vatClassificationLabel(c: VatClassification): string {
   const label = c.label.length > 48 ? `${c.label.slice(0, 48)}…` : c.label
-  return `${c.code} — ${label}`
+  return `${c.code} - ${label}`
 }
 
 function vatRateLabel(r: VatRate): string {
@@ -323,6 +372,9 @@ function blankItem(): FormItem {
     oss_consumer_country: null,
     oss_rate_type: null,
     oss_supply_type: null,
+    stock_item_id: null,
+    warehouse_id: null,
+    revenue_account_code: null,
   }
 }
 
@@ -387,7 +439,7 @@ function catalogSnapshotChanged(item: FormItem): boolean {
   if (!current) return false
   return item.catalog_price_source !== current.catalog_price_source
     || item.catalog_source_currency_code !== current.catalog_source_currency_code
-    || Math.abs(Number(item.catalog_source_unit_price ?? 0) - current.catalog_source_unit_price) >= 0.005
+    || roundUnitPrice(Number(item.catalog_source_unit_price ?? 0)) !== roundUnitPrice(Number(current.catalog_source_unit_price))
     || item.unit !== current.unit
     || item.vat_rate_id !== current.vat_rate_id
     || (item.description_source === 'catalog' && item.description !== current.description)
@@ -397,7 +449,7 @@ function catalogCurrentLabel(item: FormItem): string {
   const current = item.catalog_current
   if (!current) return ''
   return t('recurring.catalog_current_values', {
-    price: current.catalog_source_unit_price,
+    price: unitPriceText(current.catalog_source_unit_price),
     currency: current.catalog_source_currency_code,
     unit: current.unit,
     vat: current.vat_rate_percent,
@@ -407,6 +459,11 @@ function catalogCurrentLabel(item: FormItem): string {
 function addItem() {
   form.value.items.push(blankItem())
   focusLastRow('[data-row-input="rec-item"]', paneDom.root())
+}
+// Textový řádek: jen popis, sazbu si server vezme z první položky šablony.
+function addTextItem() {
+  form.value.items.push({ ...blankItem(), item_kind: 'text', quantity: 0, unit: '', unit_price_without_vat: 0 })
+  focusLastRow('[data-row-input="rec-text"]', paneDom.root())
 }
 function removeItem(idx: number) {
   form.value.items.splice(idx, 1)
@@ -421,14 +478,15 @@ function round2(n: number): number {
 function vatBuckets(): Map<number, { rate: number; base: number; vat: number }> {
   const pricesIncl = form.value.prices_include_vat && supplierIsVatPayer.value
   const buckets = new Map<number, { rate: number; base: number; vat: number }>()
-  for (const item of form.value.items) {
+  // Textový řádek nemá částku a nezakládá řádek rekapitulace.
+  for (const item of amountItems(form.value.items)) {
     const vatRate = (form.value.reverse_charge || !supplierIsVatPayer.value)
       ? 0
       : vatRates.value.find(v => v.id === item.vat_rate_id)?.rate_percent ?? 0
     const amount = round2(itemAmount(item))
     let base: number
     let vat: number
-    if (isPreciseTimeItem(item)) {
+    if (isPreciseUnitPrice(item)) {
       const totals = timeItemTotals(item, vatRate, pricesIncl)
       base = totals.base
       vat = totals.vat
@@ -534,7 +592,10 @@ async function loadProjectsForClient(clientId: number) {
 // VIES ověření DIČ vybraného klienta (jen pokud má DIČ) — zrcadlí InvoiceEditor.
 const viesResult = ref<{ status: 'checking' | 'valid' | 'invalid' | 'no_dic' | 'error'; dic?: string; name?: string; message?: string } | null>(null)
 
+let viesRequest = 0
+
 async function verifyClientVies(clientId: number) {
+  const request = ++viesRequest
   const c = clients.value.find(cc => cc.id === clientId)
   if (!c) { viesResult.value = null; return }
   const dic = (c.dic || '').trim()
@@ -542,12 +603,14 @@ async function verifyClientVies(clientId: number) {
   viesResult.value = { status: 'checking', dic }
   try {
     const r: ViesLookupResult = await clientsApi.lookupVies(dic)
+    if (request !== viesRequest) return
     if (r.valid) {
       viesResult.value = { status: 'valid', dic, name: r.name }
     } else {
       viesResult.value = { status: 'invalid', dic, message: r.source === 'error' ? t('invoice.vies.service_unavailable') : t('invoice.vies.not_valid') }
     }
   } catch (e: any) {
+    if (request !== viesRequest) return
     viesResult.value = { status: 'error', dic, message: e?.response?.data?.error?.message || t('invoice.vies.verify_error') }
   }
 }
@@ -584,10 +647,11 @@ watch(() => form.value.client_id, async (newId) => {
         }
       }
     }
-    await verifyClientVies(newId)
+    void verifyClientVies(newId)
   } else {
     selectedClientOption.value = null
     projects.value = []
+    viesRequest++
     viesResult.value = null
   }
 })
@@ -614,6 +678,17 @@ async function onClientCreatedInModal(client: Client) {
   form.value.client_id = client.id
   clientModalOpen.value = false
   // watch na client_id zavolá ensureClientLoaded (najde v cache) + loadProjects + name
+}
+
+const selectedClient = computed(() => clients.value.find(c => c.id === form.value.client_id) ?? null)
+
+// Karta aktualizovaná z ARES/VIES — zrcadlí InvoiceEditor.
+async function onClientRegistryUpdated(client: Client) {
+  mergeClients([client])
+  clientOptions.value = clientOptions.value.map(o => o.value === client.id ? clientToOption(client) : o)
+  if (form.value.client_id !== client.id) return
+  selectedClientOption.value = clientToOption(client)
+  await verifyClientVies(client.id)
 }
 
 async function onProjectCreatedInModal(project: Project) {
@@ -660,6 +735,7 @@ watch(
 
 onMounted(async () => {
   loading.value = true
+  void resultAccounts.load()
   try {
     // Klienti se hledají server-side (onClientSearch); cache se plní výsledky + vybraným.
     const [cur, vat, un, rcat, profiles, vatCls] = await Promise.all([
@@ -725,8 +801,11 @@ onMounted(async () => {
         form.value.discount_percent = inv.discount_percent ?? 0
         form.value.note_above_items = inv.note_above_items ?? ''
         form.value.note_below_items = inv.note_below_items ?? ''
+        form.value.payment_variable_symbol = inv.payment_variable_symbol ?? ''
         // Slevová položka se do šablony nepřenáší — drží se jako discount_percent.
-        form.value.items = inv.items.filter(it => it.item_kind !== 'discount').map((it, i) => ({
+        // Řádek recyklačního příspěvku taky ne: generátor ho při vystavení doplní z karty.
+        form.value.items = inv.items.filter(it => it.item_kind !== 'discount' && !((it.fee_type_id ?? 0) > 0)).map((it, i) => ({
+          item_kind: isTextItem(it) ? 'text' as const : 'standard' as const,
           description: it.description,
           quantity: it.quantity,
           duration_minutes: it.duration_minutes ?? null,
@@ -753,7 +832,11 @@ onMounted(async () => {
           oss_consumer_country: it.oss_applicable ? (it.oss_consumer_country || null) : null,
           oss_rate_type: it.oss_applicable ? ((it.oss_rate_type as OssRateType | null) || null) : null,
           oss_supply_type: it.oss_applicable ? (it.oss_supply_type ?? null) : null,
+          stock_item_id: it.stock_item_id ?? null,
+          warehouse_id: it.warehouse_id ?? null,
+          revenue_account_code: it.revenue_account_code ?? null,
         }))
+        openFilledItemDetails()
         if (inv.client_id) await loadProjectsForClient(inv.client_id)
       } catch {
         // ignore — proceed with empty form
@@ -788,10 +871,12 @@ onMounted(async () => {
         reminder_days_before: tpl.reminder_days_before ?? 1,
         note_above_items: tpl.note_above_items ?? '',
         note_below_items: tpl.note_below_items ?? '',
+        payment_variable_symbol: tpl.payment_variable_symbol ?? '',
         increment_month_in_descriptions: tpl.increment_month_in_descriptions,
         auto_issue: tpl.auto_issue,
         auto_send_email: tpl.auto_send_email,
         items: (tpl.items ?? []).map(it => ({
+          item_kind: isTextItem(it) ? 'text' as const : 'standard' as const,
           description: it.description,
           quantity: it.quantity,
           duration_minutes: it.duration_minutes ?? null,
@@ -814,9 +899,15 @@ onMounted(async () => {
           oss_consumer_country: it.oss_consumer_country ?? null,
           oss_rate_type: (it.oss_rate_type as OssRateType | null) ?? null,
           oss_supply_type: it.oss_supply_type ?? null,
+          stock_item_id: it.stock_item_id ?? null,
+          warehouse_id: it.warehouse_id ?? null,
+          revenue_account_code: it.revenue_account_code ?? null,
         })),
       })
+      tagNames.value = (tpl.tags ?? []).map(tag => tag.name)
       loadedCategoryLabel.value = tpl.revenue_category_label ?? null
+      openFilledItemDetails()
+      await docDims.load(tpl.id, form.value.items)
       if (tpl.client_id) await loadProjectsForClient(tpl.client_id)
     }
   } finally {
@@ -844,7 +935,8 @@ async function submit() {
   if (!validateDurationInputs(paneDom.root())) return
   if (!form.value.client_id) { error.value = 'Klient je povinný'; return }
   if (!form.value.name.trim()) { error.value = t('recurring.name_required'); return }
-  if (form.value.items.length === 0) { error.value = t('recurring.items_required'); return }
+  // Textové řádky nejsou plnění: šablona potřebuje aspoň jednu skutečnou položku.
+  if (amountItems(form.value.items).length === 0) { error.value = t('recurring.items_required'); return }
   if (form.value.auto_send_email && !form.value.auto_issue) {
     error.value = t('recurring.auto_send_requires_issue')
     return
@@ -877,6 +969,7 @@ async function submit() {
       client_id: form.value.client_id!,
       project_id: form.value.project_id,
       branding_profile_id: form.value.branding_profile_id,
+      ...(tagsEnabled.value ? { tags: tagNames.value } : {}),
       name: form.value.name.trim(),
       frequency: form.value.frequency,
       day_of_month: form.value.end_of_month ? null : form.value.day_of_month,
@@ -898,10 +991,20 @@ async function submit() {
       reminder_days_before: form.value.reminder_days_before,
       note_above_items: form.value.note_above_items || null,
       note_below_items: form.value.note_below_items || null,
+      payment_variable_symbol: form.value.payment_variable_symbol.replace(/\s+/g, '') || null,
       increment_month_in_descriptions: form.value.increment_month_in_descriptions,
       auto_issue: form.value.auto_issue,
       auto_send_email: form.value.auto_send_email,
-      items: form.value.items.map((it, i) => ({
+      items: form.value.items.map((it, i) => isTextItem(it) ? {
+        // Textový řádek: jen druh, text a pořadí; zbytek si server vynuluje.
+        item_kind: 'text' as const,
+        description: it.description,
+        quantity: 0,
+        unit: '',
+        unit_price_without_vat: 0,
+        vat_rate_id: it.vat_rate_id,
+        order_index: i,
+      } : {
         description: it.description,
         quantity: itemQuantity(it),
         duration_minutes: isTimeItem(it) ? it.duration_minutes : null,
@@ -924,13 +1027,16 @@ async function submit() {
         oss_consumer_country: it.oss_applicable ? (it.oss_consumer_country || '').trim().toUpperCase() || null : null,
         oss_rate_type: it.oss_applicable ? it.oss_rate_type : null,
         oss_supply_type: it.oss_applicable ? it.oss_supply_type : null,
-      })),
+        stock_item_id: it.stock_item_id,
+        warehouse_id: it.warehouse_id,
+        revenue_account_code: (it.revenue_account_code ?? '').trim() || null,
+      }),
     }
-    if (isEdit.value && tplId.value) {
-      await recurringApi.update(tplId.value, payload)
-    } else {
-      await recurringApi.create(payload)
-    }
+    const itemDimsSnapshot = docDims.snapshot(form.value.items)
+    const saved = isEdit.value && tplId.value
+      ? await recurringApi.update(tplId.value, payload)
+      : await recurringApi.create(payload)
+    await docDims.save(saved.id, itemDimsSnapshot)
     toast.success(t('recurring.saved'))
     router.push({ name: 'recurring' })
   } catch (e: any) {
@@ -961,6 +1067,10 @@ async function submit() {
             :placeholder="t('recurring.name_placeholder')"
             class="w-full h-10 px-3 border border-neutral-300 rounded-md" />
         </div>
+        <div v-if="tagsEnabled">
+          <label :for="`${pageId}-tags`" class="block text-sm font-medium mb-1">{{ t('entity_tags.label') }}</label>
+          <TagInput v-model="tagNames" resource="recurring" :input-id="`${pageId}-tags`" />
+        </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div>
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('recurring.client') }} *</label>
@@ -977,6 +1087,7 @@ async function submit() {
                   :placeholder="t('recurring.client')"
                 />
               </div>
+              <ClientRegistryCheck :client-id="form.client_id" :client="selectedClient" @updated="onClientRegistryUpdated" />
               <button type="button" @click="clientModalOpen = true"
                 class="cursor-pointer shrink-0 h-9 px-3 inline-flex items-center gap-1.5 border border-primary-500/40 text-primary-700 hover:bg-primary-50 rounded-md text-sm font-medium"
                 :title="t('client.new_title')">
@@ -993,7 +1104,7 @@ async function submit() {
               </template>
               <template v-else-if="viesResult.status === 'valid'">
                 <svg class="w-4 h-4 text-success-600 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                <span class="text-success-600">{{ t('invoice.vies.valid', { dic: viesResult.dic }) }}<span v-if="viesResult.name" class="text-neutral-500"> — {{ viesResult.name }}</span></span>
+                <span class="text-success-600">{{ t('invoice.vies.valid', { dic: viesResult.dic }) }}<span v-if="viesResult.name" class="text-neutral-500"> - {{ viesResult.name }}</span></span>
               </template>
               <template v-else-if="viesResult.status === 'invalid'">
                 <svg class="w-4 h-4 text-danger-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
@@ -1169,12 +1280,22 @@ async function submit() {
       <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <div class="flex items-center justify-between mb-3">
           <h3 class="text-sm font-semibold uppercase tracking-wide text-neutral-500">{{ t('recurring.items') }}</h3>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+          <button type="button" @click="addTextItem" data-test="recurring-add-text-row" :title="t('invoice.text_row_hint')"
+            class="cursor-pointer inline-flex items-center justify-center h-8 px-3 border border-neutral-300 bg-surface hover:bg-neutral-50 text-neutral-700 text-sm font-medium rounded-md whitespace-nowrap">
+            {{ t('invoice.add_text_row') }}
+          </button>
           <button type="button" @click="addItem"
             class="cursor-pointer px-3 h-8 text-sm bg-primary-600 hover:bg-primary-700 text-white rounded-md font-medium">
             {{ t('invoice.add_item') }}
           </button>
+          </div>
         </div>
         <p class="mb-1 text-xs text-neutral-500">{{ t('invoice.negative_item_hint') }}</p>
+        <div v-if="docDims.enabled.value" class="mb-3" data-test="recurring-header-dimensions">
+          <p class="text-xs text-neutral-500 mb-1">{{ t('dimensions.header_title') }}</p>
+          <DimensionFields v-model="docDims.header.value" :disabled="!docDims.canEdit.value" />
+        </div>
 
         <!-- Placeholdery období (#108) — defaultně zabalená nápověda -->
         <div class="mb-3">
@@ -1225,12 +1346,23 @@ async function submit() {
               <th class="text-left" style="width:8%">{{ t('invoice.items_table.unit') }}</th>
               <th class="text-right" style="width:15%">{{ unitPriceHeaderLabel }}</th>
               <th v-if="supplierIsVatPayer" class="text-left" style="width:14%">{{ t('invoice.items_table.vat') ?? 'DPH' }}</th>
-              <th :style="ossAvailable || hasOssItem ? 'width:96px' : 'width:30px'"></th>
+              <th :style="ossAvailable || hasOssItem ? 'width:130px' : 'width:64px'"></th>
             </tr>
           </thead>
           <tbody>
             <template v-for="(it, idx) in form.items" :key="idx">
-            <tr :class="['border-t border-neutral-200', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
+            <!-- Textový řádek: jen text přes celou šířku, bez množství, ceny a sazby. -->
+            <tr v-if="isTextItem(it)" class="border-t border-neutral-200" data-test="recurring-text-row">
+              <td :colspan="supplierIsVatPayer ? 5 : 4" class="py-1.5 pr-2">
+                <textarea v-model="it.description" rows="1" data-row-input="rec-text"
+                  :placeholder="t('invoice.text_row_placeholder')" :title="t('invoice.text_row_hint')" :aria-label="t('invoice.text_row')"
+                  class="w-full min-h-8 px-2 py-1 border border-neutral-300 rounded bg-surface text-sm font-medium resize-y" />
+              </td>
+              <td class="py-1.5 text-right">
+                <button type="button" @click="removeItem(idx)" class="cursor-pointer text-danger-500 hover:text-danger-700 text-lg">×</button>
+              </td>
+            </tr>
+            <tr v-else :class="['border-t border-neutral-200', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
               <td class="py-1.5 pr-2">
                 <div v-if="priceListEnabled && (hasPriceList || it.price_list_item_id)" class="mb-1 grid gap-1 xl:grid-cols-3">
                   <select v-model.number="it.price_list_item_id" class="h-8 min-w-0 px-2 border border-neutral-300 rounded bg-surface text-xs" @change="applyCatalogItem(it, idx)">
@@ -1247,7 +1379,12 @@ async function submit() {
                     <option value="template">{{ t('recurring.catalog_description_template') }}</option>
                   </select>
                 </div>
+                <div class="flex items-start gap-1">
                 <input v-model="it.description" type="text" data-row-input="rec-item" :disabled="priceListEnabled && !!it.price_list_item_id && it.description_source === 'catalog'" class="w-full h-8 px-2 border border-neutral-300 rounded bg-surface disabled:bg-neutral-100" />
+                <ItemDimensionsToggle v-if="docDims.enabled.value" class="mt-1"
+                  :open="docDims.isItemOpen(it)" :filled="docDims.itemHasDims(it)" :disabled="!docDims.canEdit.value"
+                  @toggle="docDims.toggleItem(it)" />
+                </div>
                 <p v-if="priceListEnabled && it.price_list_item_id" class="mt-1 text-xs text-neutral-500">
                   {{ catalogResolving === idx ? t('common.loading') : t('recurring.catalog_snapshot', { currency: it.catalog_source_currency_code ?? '—', price: it.catalog_source_unit_price ?? '—' }) }}
                   <button v-if="it.catalog_policy === 'review_required'" type="button" class="ml-2 text-primary-700 hover:underline" @click="applyCatalogItem(it, idx, true)">
@@ -1264,26 +1401,17 @@ async function submit() {
               </td>
               <td class="py-1.5 pr-2">
                 <select v-model="it.unit" @change="onItemUnitChange(it)" :disabled="priceListEnabled && !!it.price_list_item_id" class="w-full h-8 px-1 border border-neutral-300 rounded bg-surface text-sm disabled:bg-neutral-100">
-                  <option v-for="u in units" :key="u.id" :value="u.code">{{ u.code }}</option>
-                  <option v-if="it.unit && !units.some(u => u.code === it.unit)" :value="it.unit">{{ it.unit }}</option>
+                  <option v-for="u in units" :key="u.id" :value="u.code">{{ unitLabel(u.code) }}</option>
+                  <option v-if="it.unit && !units.some(u => u.code === it.unit)" :value="it.unit">{{ unitLabel(it.unit) }}</option>
                 </select>
               </td>
-              <td class="py-1.5 pr-2"><input v-model="it.unit_price_without_vat" v-math="isTimeItem(it) ? 6 : 2" type="text" inputmode="decimal" :disabled="priceListEnabled && !!it.price_list_item_id" :class="['w-full h-8 px-2 border rounded bg-surface text-right font-mono disabled:bg-neutral-100', itemHasBothNegative(it) ? 'border-danger-400' : 'border-neutral-300']" /></td>
+              <td class="py-1.5 pr-2"><input v-model="it.unit_price_without_vat" v-math="6" type="text" inputmode="decimal" :disabled="priceListEnabled && !!it.price_list_item_id" :class="['w-full h-8 px-2 border rounded bg-surface text-right font-mono disabled:bg-neutral-100', itemHasBothNegative(it) ? 'border-danger-400' : 'border-neutral-300']" /></td>
               <td v-if="supplierIsVatPayer" class="py-1.5 pr-2">
                 <select v-model.number="it.vat_rate_id" :disabled="priceListEnabled && !!it.price_list_item_id" class="w-full h-8 px-2 border border-neutral-300 rounded bg-surface disabled:bg-neutral-100">
                   <option v-for="r in vatRatesForItem(it)" :key="r.id" :value="r.id">{{ vatRateLabel(r) }}</option>
                   <option v-if="!vatRatesForItem(it).some(r => r.id === it.vat_rate_id)" :value="it.vat_rate_id">
                     {{ vatRates.find(r => r.id === it.vat_rate_id) ? vatRateLabel(vatRates.find(r => r.id === it.vat_rate_id)!) : '—' }}
                   </option>
-                </select>
-                <!-- Klasifikace DPH se drží u sazby: obojí rozhoduje o řádku přiznání. -->
-                <select v-if="!it.oss_applicable" v-model="it.vat_classification_code"
-                  :title="t('recurring.vat_classification_hint')"
-                  class="mt-1 w-full h-7 px-1 border border-neutral-300 rounded bg-surface text-xs">
-                  <option :value="null">{{ t('recurring.vat_classification_auto') }}</option>
-                  <option v-for="vc in vatClassifications" :key="vc.id" :value="vc.code">{{ vatClassificationLabel(vc) }}</option>
-                  <option v-if="it.vat_classification_code && !vatClassifications.some(vc => vc.code === it.vat_classification_code)"
-                    :value="it.vat_classification_code">{{ it.vat_classification_code }}</option>
                 </select>
               </td>
               <td class="py-1.5 text-right">
@@ -1294,13 +1422,56 @@ async function submit() {
                       @change="onOssApplicableChange(it)" />
                     <span>{{ t('invoice.oss.enabled') }}</span>
                   </label>
+                  <button v-if="itemDetailsAvailable(it)" type="button" data-test="item-details-toggle"
+                    :title="itemDetailsOpen.has(it) ? t('invoice.item_details.close') : t('invoice.item_details.open')"
+                    :aria-label="itemDetailsOpen.has(it) ? t('invoice.item_details.close') : t('invoice.item_details.open')"
+                    :aria-expanded="itemDetailsOpen.has(it)"
+                    class="shrink-0 w-7 h-7 inline-flex items-center justify-center rounded border"
+                    :class="itemDetailsFilled(it)
+                      ? 'border-primary-300 bg-primary-50 text-primary-700'
+                      : itemDetailsOpen.has(it) ? 'border-neutral-300 bg-neutral-100 text-neutral-700' : 'border-transparent text-neutral-400 hover:text-neutral-700 hover:border-neutral-300'"
+                    @click="toggleItemDetails(it)">
+                    <svg class="w-4 h-4 transition-transform" :class="itemDetailsOpen.has(it) ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.chevron" /></svg>
+                  </button>
                   <button type="button" @click="removeItem(idx)" class="cursor-pointer text-danger-500 hover:text-danger-700 text-lg">×</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!isTextItem(it) && itemDetailsAvailable(it) && itemDetailsOpen.has(it)" data-test="item-details-row"
+              :class="['border-t-0!', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
+              <td :colspan="supplierIsVatPayer ? 6 : 5" class="pb-2">
+                <div class="flex flex-wrap items-start gap-x-4 gap-y-2">
+                  <label v-if="resultAccounts.available.value" :title="t('invoice.item_account.hint')" class="flex items-start gap-2 text-xs text-neutral-500">
+                    <span class="whitespace-nowrap pt-2">{{ t('invoice.item_account.label') }}</span>
+                    <ChartAccountSelect v-model="it.revenue_account_code" :accounts="resultAccounts.issuedItemAccounts.value"
+                      class="w-56 max-w-full" compact :placeholder="t('invoice.item_account.placeholder')" />
+                  </label>
+                  <label v-if="itemVatEditable(it)" :title="t('recurring.vat_classification_hint')" class="flex items-center gap-2 text-xs text-neutral-500">
+                    <span class="whitespace-nowrap">{{ t('recurring.vat_classification') }}</span>
+                    <select v-model="it.vat_classification_code" data-test="recurring-item-vat-classification"
+                      class="w-72 max-w-full h-8 px-1 border border-neutral-300 rounded bg-surface text-sm text-neutral-900">
+                      <option :value="null">{{ t('recurring.vat_classification_auto') }}</option>
+                      <option v-for="vc in vatClassifications" :key="vc.id" :value="vc.code">{{ vatClassificationLabel(vc) }}</option>
+                      <option v-if="it.vat_classification_code && !vatClassifications.some(vc => vc.code === it.vat_classification_code)"
+                        :value="it.vat_classification_code">{{ it.vat_classification_code }}</option>
+                    </select>
+                  </label>
                 </div>
               </td>
             </tr>
             <!-- OSS pod-řádek — stejná pole jako na řádku faktury; „oprava období" tu není,
                  protože to je vlastnost konkrétního dokladu, ne předpisu. -->
-            <tr v-if="it.oss_applicable" :class="['border-t-0!', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
+            <tr v-if="docDims.enabled.value && !isTextItem(it) && docDims.isItemOpen(it)":class="['border-t-0!', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
+              <td :colspan="supplierIsVatPayer ? 6 : 5" class="pb-2">
+                <div class="flex items-center gap-2">
+                  <span class="shrink-0 text-xs text-neutral-500">{{ t('dimensions.items_title') }}</span>
+                  <DimensionFields class="flex-1 flex-nowrap!" compact teleport
+                    :model-value="docDims.itemDimsOf(it)" :disabled="!docDims.canEdit.value"
+                    @update:model-value="docDims.setItemDims(it, $event)" />
+                </div>
+              </td>
+            </tr>
+            <tr v-if="it.oss_applicable && !isTextItem(it)" :class="['border-t-0!', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
               <td :colspan="supplierIsVatPayer ? 6 : 5" class="pb-2">
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
                   <input v-model="it.oss_consumer_country" type="text" maxlength="2"
@@ -1341,8 +1512,26 @@ async function submit() {
           <div v-for="(it, idx) in form.items" :key="`m-${idx}`" :class="['py-3 space-y-2', itemHasBothNegative(it) ? 'bg-danger-50' : '']">
             <div class="flex items-center justify-between text-xs text-neutral-500">
               <span class="font-mono">#{{ idx + 1 }}</span>
-              <button type="button" @click="removeItem(idx)" class="cursor-pointer w-8 h-8 inline-flex items-center justify-center border border-danger-500/40 text-danger-500 hover:bg-danger-50 rounded text-lg leading-none">×</button>
+              <div class="flex items-center gap-2">
+                <button v-if="!isTextItem(it) && itemDetailsAvailable(it)" type="button" data-test="item-details-toggle-mobile"
+                  :title="itemDetailsOpen.has(it) ? t('invoice.item_details.close') : t('invoice.item_details.open')"
+                  :aria-label="itemDetailsOpen.has(it) ? t('invoice.item_details.close') : t('invoice.item_details.open')"
+                  :aria-expanded="itemDetailsOpen.has(it)"
+                  class="cursor-pointer w-8 h-8 inline-flex items-center justify-center border rounded"
+                  :class="itemDetailsFilled(it) ? 'border-primary-300 bg-primary-50 text-primary-700' : 'border-neutral-300 hover:bg-neutral-50'"
+                  @click="toggleItemDetails(it)">
+                  <svg class="w-4 h-4 transition-transform" :class="itemDetailsOpen.has(it) ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.chevron" /></svg>
+                </button>
+                <button type="button" @click="removeItem(idx)" class="cursor-pointer w-8 h-8 inline-flex items-center justify-center border border-danger-500/40 text-danger-500 hover:bg-danger-50 rounded text-lg leading-none">×</button>
+              </div>
             </div>
+            <div v-if="isTextItem(it)" data-test="recurring-text-row-mobile">
+              <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('invoice.text_row') }}</label>
+              <textarea v-model="it.description" rows="2" data-row-input="rec-text"
+                :placeholder="t('invoice.text_row_placeholder')" :title="t('invoice.text_row_hint')"
+                class="w-full px-3 py-2 border border-neutral-300 rounded bg-surface text-sm font-medium resize-y" />
+            </div>
+            <template v-else>
             <div v-if="priceListEnabled && (hasPriceList || it.price_list_item_id)" class="space-y-2">
               <label class="block text-xs font-medium text-neutral-600">{{ t('recurring.catalog_item') }}</label>
               <select v-model.number="it.price_list_item_id" class="w-full h-10 px-3 border border-neutral-300 rounded bg-surface text-sm" @change="applyCatalogItem(it, idx)">
@@ -1373,6 +1562,17 @@ async function submit() {
             <div>
               <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('invoice.items_table.description') }}</label>
               <input v-model="it.description" type="text" data-row-input="rec-item" :disabled="priceListEnabled && !!it.price_list_item_id && it.description_source === 'catalog'" class="w-full h-10 px-3 border border-neutral-300 rounded bg-surface text-sm disabled:bg-neutral-100" />
+              <label v-if="itemDetailsOpen.has(it) && resultAccounts.available.value" class="mt-1.5 block text-xs font-medium text-neutral-600">
+                <span class="mb-1 block">{{ t('invoice.item_account.label') }}</span>
+                <ChartAccountSelect v-model="it.revenue_account_code" :accounts="resultAccounts.issuedItemAccounts.value"
+                  compact :placeholder="t('invoice.item_account.placeholder')" />
+              </label>
+              <div v-if="docDims.enabled.value" class="mt-1.5">
+                <ItemDimensionsToggle :open="docDims.isItemOpen(it)" :filled="docDims.itemHasDims(it)" :disabled="!docDims.canEdit.value"
+                  @toggle="docDims.toggleItem(it)" />
+                <DimensionFields v-if="docDims.isItemOpen(it)" class="mt-1" compact :model-value="docDims.itemDimsOf(it)" :disabled="!docDims.canEdit.value"
+                  @update:model-value="docDims.setItemDims(it, $event)" />
+              </div>
             </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
@@ -1383,15 +1583,15 @@ async function submit() {
               <div>
                 <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('invoice.items_table.unit') }}</label>
                 <select v-model="it.unit" @change="onItemUnitChange(it)" :disabled="priceListEnabled && !!it.price_list_item_id" class="w-full h-10 px-2 border border-neutral-300 rounded bg-surface text-sm disabled:bg-neutral-100">
-                  <option v-for="u in units" :key="u.id" :value="u.code">{{ u.code }}</option>
-                  <option v-if="it.unit && !units.some(u => u.code === it.unit)" :value="it.unit">{{ it.unit }}</option>
+                  <option v-for="u in units" :key="u.id" :value="u.code">{{ unitLabel(u.code) }}</option>
+                  <option v-if="it.unit && !units.some(u => u.code === it.unit)" :value="it.unit">{{ unitLabel(it.unit) }}</option>
                 </select>
               </div>
             </div>
             <div :class="supplierIsVatPayer ? 'grid grid-cols-2 gap-2' : ''">
               <div>
                 <label class="block text-xs font-medium text-neutral-600 mb-1">{{ unitPriceHeaderLabel }}</label>
-                <input v-model="it.unit_price_without_vat" v-math="isTimeItem(it) ? 6 : 2" type="text" inputmode="decimal" :disabled="priceListEnabled && !!it.price_list_item_id" :class="['w-full h-10 px-3 border rounded bg-surface text-right font-mono text-sm disabled:bg-neutral-100', itemHasBothNegative(it) ? 'border-danger-400' : 'border-neutral-300']" />
+                <input v-model="it.unit_price_without_vat" v-math="6" type="text" inputmode="decimal" :disabled="priceListEnabled && !!it.price_list_item_id" :class="['w-full h-10 px-3 border rounded bg-surface text-right font-mono text-sm disabled:bg-neutral-100', itemHasBothNegative(it) ? 'border-danger-400' : 'border-neutral-300']" />
               </div>
               <div v-if="supplierIsVatPayer">
                 <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('invoice.items_table.vat') ?? 'DPH' }}</label>
@@ -1403,7 +1603,7 @@ async function submit() {
                 </select>
               </div>
             </div>
-            <div v-if="supplierIsVatPayer && !it.oss_applicable">
+            <div v-if="itemVatEditable(it) && itemDetailsOpen.has(it)">
               <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('recurring.vat_classification') }}</label>
               <select v-model="it.vat_classification_code" class="w-full h-10 px-2 border border-neutral-300 rounded bg-surface text-sm">
                 <option :value="null">{{ t('recurring.vat_classification_auto') }}</option>
@@ -1450,6 +1650,7 @@ async function submit() {
                 </div>
               </div>
             </div>
+            </template>
           </div>
         </div>
         <!-- Šablona se zakládá jednou a generuje roky, registrace do OSS má konec platnosti.
@@ -1485,6 +1686,15 @@ async function submit() {
           <textarea v-model="form.note_below_items" rows="2" class="w-full px-3 py-2 border border-neutral-300 rounded-md text-sm"></textarea>
         </div>
         <p class="text-xs text-neutral-500">{{ t('recurring.notes_placeholders_hint') }}</p>
+      </div>
+
+      <!-- Platební VS (#249) — stabilní VS pro všechny vygenerované faktury (trvalý příkaz). -->
+      <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
+        <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('invoice.payment_variable_symbol') }}</label>
+        <input v-model="form.payment_variable_symbol" type="text" inputmode="numeric" maxlength="10"
+          :placeholder="t('invoice.payment_variable_symbol_placeholder')"
+          class="w-full sm:w-64 h-10 px-3 border border-neutral-300 rounded-md font-mono" />
+        <p class="text-xs text-neutral-500 mt-1">{{ t('recurring.payment_variable_symbol_hint') }}</p>
       </div>
 
       <!-- Automation -->
@@ -1540,6 +1750,13 @@ async function submit() {
         </button>
       </div>
     </form>
+
+    <div v-if="tplId && formLoaded && auth.isCompanyAdminRole && auth.canWrite('settings.company.write')" class="mt-4">
+      <RouterLink :to="{ name: 'admin-integrations', query: { tab: 'webhooks', template: String(tplId) } }" :class="btnOutline()">
+        <svg viewBox="0 0 24 24" class="size-4" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path :d="ICONS.link" /></svg>
+        {{ t('integrations.webhooks.for_template') }}
+      </RouterLink>
+    </div>
 
     <!-- Inline create modaly — žádné opouštění editoru -->
     <ClientFormModal v-if="clientModalOpen"

@@ -41,6 +41,16 @@
 .PARAMETER TimeoutMinut
     Jak dlouho nejvýš čekat na export jedné agendy (výchozí 60 minut).
 
+.PARAMETER DataDir
+    Složka s datovými soubory POHODY (.mdb), když ji skript nenajde sám. Z datového souboru
+    se čte majetek, mzdy a sklad, které XML export neobsahuje (Export-PohodaMdb.ps1).
+
+.PARAMETER SqlServer
+    Instance SQL serveru u POHODA SQL (výchozí .\POHODA).
+
+.PARAMETER BezMajetkuAMezd
+    Majetek, mzdy a sklad z datového souboru nevytahovat.
+
 .EXAMPLE
     .\Export-Pohoda.ps1 -Uzivatel Admin -Rok 2026
 
@@ -52,13 +62,19 @@ param(
     [Parameter(Mandatory = $true)][string]$Uzivatel,
     [string]$Heslo,
     [string]$Ico,
-    [int[]]$Rok,
+    [string[]]$Rok,
     [string]$PohodaExe,
     [string]$Vystup,
-    [int]$TimeoutMinut = 60
+    [int]$TimeoutMinut = 60,
+    [string]$DataDir,
+    [string]$SqlServer,
+    [switch]$BezMajetkuAMezd
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Z .cmd přes -File přijde "2025,2026" jako jeden řetězec ([int[]] z něj dělal 20252026).
+$Rok = @($Rok | ForEach-Object { "$_" -split '[,;\s]+' } | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
 
 if ($env:OS -ne 'Windows_NT') {
     Write-Host 'Skript běží jen na Windows, na stejném počítači, kde je nainstalovaná POHODA.' -ForegroundColor Red
@@ -271,6 +287,30 @@ function Read-Response([string]$Path) {
     [pscustomobject]@{ Stav = $stav; Zaznamu = $count; Poznamka = ($notes -join ' | ') }
 }
 
+<#
+    Datový soubor agendy pro majetek, mzdy a sklad: u POHODY s .mdb soubor ve složce dat, u POHODA SQL
+    databáze na SQL serveru. Vrací $null, když se datový soubor nepodařilo najít.
+#>
+function Find-PohodaData($Unit) {
+    if ($Unit.Soubor -notmatch '\.mdb$') {
+        $server = '.\POHODA'
+        if ($SqlServer) { $server = $SqlServer }
+        return @{ SqlServer = $server; Databaze = $Unit.Soubor }
+    }
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if ($DataDir) { $dirs.Add($DataDir) }
+    $dirs.Add((Join-Path (Split-Path $script:PohodaPath) 'Data'))
+    foreach ($root in @($env:ProgramData, (Join-Path $env:PUBLIC 'Documents'))) {
+        if (-not $root) { continue }
+        Get-ChildItem (Join-Path $root 'STORMWARE') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $dirs.Add((Join-Path $_.FullName 'Data')) }
+    }
+    foreach ($d in $dirs) {
+        $candidate = Join-Path $d $Unit.Soubor
+        if (Test-Path $candidate) { return @{ Mdb = $candidate } }
+    }
+    return $null
+}
+
 # --- start ---
 
 if ($PohodaExe) { $script:PohodaPath = $PohodaExe } else { $script:PohodaPath = Find-PohodaExe }
@@ -367,6 +407,30 @@ foreach ($unit in ($selected | Sort-Object Rok)) {
         Write-Host ("  {0,-38} {1,-8} {2,8} záznamů  {3,5}s  {4}" -f $a.Popis, $row.Stav, $row.Zaznamu, [int]$sw.Elapsed.TotalSeconds, $row.Poznamka) -ForegroundColor $color
         $summary.Add([pscustomobject]$row)
     }
+
+    # Majetek, mzdy a sklad XML export POHODY nemá - čtou se z datového souboru agendy.
+    if (-not $BezMajetkuAMezd) {
+        $row = [ordered]@{ Ico = $unit.Ico; Rok = $unit.Rok; Soubor = '90_majetek.xml, 91_mzdy.xml, 92_sklad.xml'; Agenda = 'Majetek, mzdy a sklad z datového souboru'; Stav = ''; Zaznamu = 0; Velikost_kB = 0; Poznamka = '' }
+        try {
+            $source = Find-PohodaData $unit
+            if ($null -eq $source) {
+                throw "Datový soubor $($unit.Soubor) jsem nenašel. Zadejte složku dat parametrem -DataDir, nebo spusťte Export-PohodaMdb.ps1 samostatně."
+            }
+            $mdbScript = Join-Path $PSScriptRoot 'Export-PohodaMdb.ps1'
+            if ($source.Mdb) { & $mdbScript -Mdb $source.Mdb -Vystup $unitDir | Out-Host }
+            else { & $mdbScript -SqlServer $source.SqlServer -Databaze $source.Databaze -Vystup $unitDir | Out-Host }
+            $files = @(Get-ChildItem $unitDir -Filter '9?_*.xml' -ErrorAction SilentlyContinue)
+            $row.Stav = 'ok'
+            $row.Soubor = ($files | ForEach-Object { $_.Name }) -join ', '
+            $row.Velikost_kB = [math]::Round((($files | Measure-Object Length -Sum).Sum) / 1KB)
+            if ($files.Count -eq 0) { $row.Poznamka = 'majetek, mzdy ani sklad v datovém souboru nejsou' }
+        } catch {
+            $row.Stav = 'chyba'
+            $row.Poznamka = $_.Exception.Message
+            Write-Host ("  {0,-38} chyba    {1}" -f $row.Agenda, $row.Poznamka) -ForegroundColor Yellow
+        }
+        $summary.Add([pscustomobject]$row)
+    }
 }
 Write-Progress -Activity 'Export POHODA' -Completed
 
@@ -375,7 +439,11 @@ $summary | Format-Table Ico, Rok, Soubor, Stav, Zaznamu, Velikost_kB, Poznamka -
 
 $zip = $Vystup.TrimEnd('\') + '.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $Vystup '*') -DestinationPath $zip -CompressionLevel Optimal
+# Složka s odeslanými DOTAZY do ZIPu nepatří: leží v ní stejnojmenný 00_ucetni_jednotky.xml
+# jako v kořeni (jen s dotazem místo odpovědi), takže archiv nesl přehled jednotek dvakrát
+# a import ho odmítl jako duplicitu. Na disku zůstává pro případné dohledání.
+$obsah = Get-ChildItem -Path $Vystup -Force | Where-Object { $_.Name -ne '_pozadavky' }
+Compress-Archive -Path $obsah.FullName -DestinationPath $zip -CompressionLevel Optimal
 
 $ok = @($summary | Where-Object { $_.Stav -eq 'ok' }).Count
 Write-Host ''

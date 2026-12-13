@@ -11,8 +11,10 @@ use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Currency\ExchangeRateApplier;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
+use MyInvoice\Service\Invoice\IssuedInvoiceOriginalPdfStore;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
 use MyInvoice\Service\Invoice\SnapshotBuilder;
 use MyInvoice\Service\Invoice\TimeBilling;
@@ -60,6 +62,8 @@ final class IdokladImportService
         private readonly ExchangeRateApplier $exchangeRateApplier,
         private readonly OssItemPlanner $planner,
         private readonly StatsRecomputer $stats,
+        private readonly ImportedSubjectLinker $subjectLinker,
+        private readonly IssuedInvoiceOriginalPdfStore $originalPdfs,
     ) {}
 
     /**
@@ -311,7 +315,7 @@ final class IdokladImportService
         // Incremental sync: iDoklad v3 filtr ve tvaru `column~operator~value` (#197).
         $query = self::incrementalFilter($bookmarkSince);
 
-        $created = 0; $skipped = 0; $processed = 0;
+        $created = 0; $linked = 0; $skipped = 0; $processed = 0;
         foreach ($this->idoklad->getAll($supplierId, 'Contacts', $query) as $contact) {
             $processed++;
             if ($processed % self::PROGRESS_FLUSH_EVERY === 0) {
@@ -339,6 +343,13 @@ final class IdokladImportService
 
             // Create — map iDoklad Contact → clients schema
             try {
+                $linkedId = $this->subjectLinker->linkExisting(
+                    $supplierId, 'idoklad_id', $idokladId,
+                    (string) ($contact['IdentificationNumber'] ?? ''), (string) ($contact['VatIdentificationNumber'] ?? ''),
+                    true, false,
+                );
+                if ($linkedId !== null) { $linked++; continue; }
+
                 $clientId = $this->createClientFromIdoklad($contact, $supplierId);
                 $this->db->pdo()->prepare(
                     'UPDATE clients SET idoklad_id = ? WHERE id = ?'
@@ -349,7 +360,7 @@ final class IdokladImportService
             }
         }
         $this->jobs->updateProgress($jobId, ['processed' => $processed, 'created_count' => $created, 'skipped_count' => $skipped]);
-        $this->jobs->appendLog($jobId, "Kontakty: vytvořeno {$created}, přeskočeno {$skipped} (z {$processed}).");
+        $this->jobs->appendLog($jobId, "Kontakty: vytvořeno {$created}, napojeno na existující kartu {$linked}, přeskočeno {$skipped} (z {$processed}).");
     }
 
     /**
@@ -429,6 +440,7 @@ final class IdokladImportService
                     'UPDATE invoices SET idoklad_id = ? WHERE id = ?'
                 )->execute([$idokladId, $invoiceId]);
                 $this->invCalc->recompute($invoiceId);
+                ImportedPaidInvoicePayment::record($this->db->pdo(), $invoiceId);
                 if ($downloadAttachments) {
                     $this->archiveIssuedPdf($supplierId, $invoiceId, $idokladId, $idoklad);
                 }
@@ -486,6 +498,8 @@ final class IdokladImportService
             'language'         => 'cs',
             // varsymbol = číslo dokladu (unikátní per dodavatel), NE platební VariableSymbol (#196).
             'varsymbol'        => $this->sanitizeVarsymbol(self::idokladDocNumber($i)),
+            // Platební VS z iDokladu, liší-li se od čísla dokladu (#249).
+            'payment_variable_symbol' => self::idokladPaymentVariableSymbol($i),
             'payment_method'   => 'bank_transfer',
             'discount_percent' => $docDiscountPercent,
         ];
@@ -574,6 +588,18 @@ final class IdokladImportService
         ]);
     }
 
+    /** @var array<int,true> přijaté doklady, které v tomto běhu převzaly stav uhrazeno ze zdroje */
+    private array $paidPurchaseIds = [];
+
+    /** Krytí úhrady převzaté ze zdroje, až po přepočtu částek ({@see ImportedPaidPurchase::cover()}). */
+    private function coverPaidPurchase(int $purchaseId, int $supplierId): void
+    {
+        if (isset($this->paidPurchaseIds[$purchaseId])) {
+            ImportedPaidPurchase::cover($this->db->pdo(), $purchaseId, $supplierId);
+            unset($this->paidPurchaseIds[$purchaseId]);
+        }
+    }
+
     /**
      * Aplikuje 'paid' na čerstvě importovanou přijatou fakturu (issue #121).
      * Guard na status='draft' — createReceivedFromIdoklad může přes dedup guard
@@ -582,10 +608,9 @@ final class IdokladImportService
     private function applyPurchasePaymentState(int $purchaseId, int $supplierId, ?array $state, string $fallbackPaidAt): void
     {
         if ($state === null || $state['status'] !== 'paid') return;
-        $this->db->pdo()->prepare(
-            "UPDATE purchase_invoices SET status = 'paid', paid_at = ?
-              WHERE id = ? AND supplier_id = ? AND status = 'draft'"
-        )->execute([$state['paid_at'] ?? $fallbackPaidAt, $purchaseId, $supplierId]);
+        if (ImportedPaidPurchase::mark($this->db->pdo(), $purchaseId, $supplierId, $state['paid_at'] ?? $fallbackPaidAt)) {
+            $this->paidPurchaseIds[$purchaseId] = true;
+        }
     }
 
     /**
@@ -625,6 +650,7 @@ final class IdokladImportService
                     'UPDATE purchase_invoices SET idoklad_id = ? WHERE id = ?'
                 )->execute([$idokladId, $purchaseId]);
                 $this->purCalc->recompute($purchaseId);
+                $this->coverPaidPurchase($purchaseId, $supplierId);
                 if ($downloadAttachments) {
                     $this->archiveReceivedPdf($supplierId, $purchaseId, $idokladId);
                 }
@@ -717,6 +743,14 @@ final class IdokladImportService
 
         $currencyCode = $this->idokladCurrencyCode($i, $supplierId);
 
+        // Datum přijetí z dokladu, ne ze dne pullu (migrace 1848) — sdílené pravidlo
+        // všech importních kanálů, {@see ImportedReceivedDatePolicy}.
+        $receivedAt = ImportedReceivedDatePolicy::resolve(
+            ImportedReceivedDatePolicy::modeForSupplier($this->db, $supplierId),
+            $issueDate,
+            $taxDate,
+        );
+
         $payload = [
             'vendor_id'             => $vendorId,
             // U přijatých je `DocumentNumber` interní číslo iDokladu; číslo dodavatele je
@@ -726,9 +760,9 @@ final class IdokladImportService
             'issue_date'            => $issueDate,
             'tax_date'              => $taxDate,
             'due_date'              => $dueDate,
-            'received_at'           => date('Y-m-d'),
-            // C6 (§ 73/1/a): received_at je jen otisk data importu, ne skutečné držení
-            // dokladu → 'import', aby VatLedgerService neposunul odpočet do měsíce importu.
+            'received_at'           => $receivedAt['date'],
+            // C6 (§ 73/1/a): received_at zůstává i po migraci 1848 jen údajem z dokladu,
+            // ne vědomým zadáním účetní → 'import', aby VatLedgerService neposunul odpočet.
             'received_at_source'    => 'import',
             'currency_id'           => $this->resolveCurrencyId($currencyCode, $supplierId, isActive: false),
             'exchange_rate'         => self::idokladExchangeRate($i),
@@ -756,6 +790,8 @@ final class IdokladImportService
         if (!empty($items)) {
             $this->purchaseRepo->replaceItems($id, $items);
         }
+        // Stav dokladu zrcadlí iDoklad, takže jen varování o možné duplicitě s jiným datem.
+        $this->purchaseRepo->flagLikelyVendorDuplicate($id, $supplierId);
         // Auto-ČNB kurz pro non-CZK fakturu pokud iDoklad neobsahoval explicitní kurz
         $this->cnbApplier->applyIfMissing(
             $id,
@@ -800,6 +836,7 @@ final class IdokladImportService
             $taxDate ?: $issueDate,
         );
 
+        $this->purchaseRepo->refreshPaymentRegistryCheck($id, $supplierId);
         return $id;
     }
 
@@ -844,6 +881,7 @@ final class IdokladImportService
                     'UPDATE purchase_invoices SET idoklad_id = ? WHERE id = ?'
                 )->execute([$idokladId, $purchaseId]);
                 $this->purCalc->recompute($purchaseId);
+                $this->coverPaidPurchase($purchaseId, $supplierId);
                 if ($downloadAttachments) {
                     $this->archiveReceivedPdf($supplierId, $purchaseId, $idokladId, 'ReceivedReceipt');
                 }
@@ -921,6 +959,13 @@ final class IdokladImportService
         $reverseCharge = $this->inferReverseChargeFromItems($vendorId, $items);
         $currencyCode  = $this->idokladCurrencyCode($i, $supplierId);
 
+        // Datum přijetí z dokladu, ne ze dne pullu (migrace 1848).
+        $receivedAt = ImportedReceivedDatePolicy::resolve(
+            ImportedReceivedDatePolicy::modeForSupplier($this->db, $supplierId),
+            $issueDate,
+            $taxDate,
+        );
+
         $payload = [
             'vendor_id'             => $vendorId,
             'vendor_invoice_number' => $vendorNumber,
@@ -928,9 +973,9 @@ final class IdokladImportService
             'issue_date'            => $issueDate,
             'tax_date'              => $taxDate,
             'due_date'              => $dueDate,
-            'received_at'           => date('Y-m-d'),
-            // C6 (§ 73/1/a): received_at je jen otisk data importu, ne skutečné držení
-            // dokladu → 'import', aby VatLedgerService neposunul odpočet do měsíce importu.
+            'received_at'           => $receivedAt['date'],
+            // C6 (§ 73/1/a): received_at zůstává i po migraci 1848 jen údajem z dokladu,
+            // ne vědomým zadáním účetní → 'import', aby VatLedgerService neposunul odpočet.
             'received_at_source'    => 'import',
             'currency_id'           => $this->resolveCurrencyId($currencyCode, $supplierId, isActive: false),
             'exchange_rate'         => self::idokladExchangeRate($i),
@@ -959,6 +1004,7 @@ final class IdokladImportService
         if (!empty($items)) {
             $this->purchaseRepo->replaceItems($id, $items);
         }
+        $this->purchaseRepo->flagLikelyVendorDuplicate($id, $supplierId);
         $this->cnbApplier->applyIfMissing(
             $id,
             $supplierId,
@@ -1009,6 +1055,7 @@ final class IdokladImportService
             ?? ['status' => 'paid', 'paid_at' => $issueDate];
         $this->applyPurchasePaymentState($id, $supplierId, $paymentState, $issueDate);
 
+        $this->purchaseRepo->refreshPaymentRegistryCheck($id, $supplierId);
         return $id;
     }
 
@@ -1425,6 +1472,7 @@ final class IdokladImportService
                     'language'          => 'cs',
                     // varsymbol = číslo dokladu (unikátní per dodavatel), NE platební VariableSymbol (#196).
                     'varsymbol'         => $this->sanitizeVarsymbol(self::idokladDocNumber($i)),
+                    'payment_variable_symbol' => self::idokladPaymentVariableSymbol($i),
                     'payment_method'    => 'bank_transfer',
                     'discount_percent'  => $docDiscountPercent,
                 ];
@@ -1505,36 +1553,22 @@ final class IdokladImportService
     }
 
     /**
-     * Stáhne rendered PDF od iDoklad a uloží do storage/invoices/supplier-{id}/.
-     * Dedup přes SHA-256: pokud už existuje stejný soubor, jen reuse path.
-     * Pro vydanou fakturu používáme separátní column imported_pdf_* aby se nepřepsal
-     * náš vlastní rendered PDF (pdf_path).
+     * Stáhne rendered PDF od iDoklad a uloží ho jako originál vydané faktury
+     * (imported_pdf_*, odděleně od našeho renderu pdf_path) stejnou cestou jako ruční
+     * nahrání ({@see IssuedInvoiceOriginalPdfStore}).
      */
     private function archiveIssuedPdf(int $supplierId, int $invoiceId, int $idokladId, array $idoklad): void
     {
         $pdf = $this->idoklad->downloadIssuedPdf($supplierId, $idokladId);
         if ($pdf === null) return;
 
-        $archiveRoot = (string) $this->config->get('invoice.import_archive_storage', '');
-        if ($archiveRoot === '') {
-            $uploads = (string) $this->config->get('storage.uploads_dir', '');
-            $archiveRoot = $uploads !== '' ? dirname($uploads) . '/invoices-imported'
-                : \MyInvoice\Infrastructure\Config\RuntimePaths::storage('invoices-imported');
-        }
-        $sha = hash('sha256', $pdf);
-        $size = strlen($pdf);
-        // Hash-shard layout (supplier-{id}/{2}/{16}.pdf) — sdílené s PurchaseInvoicePdfArchiver.
-        $diskPath = \MyInvoice\Service\Import\PurchaseInvoicePdfArchiver::ensureShardPath($archiveRoot, $supplierId, $sha);
-        if (!is_file($diskPath)) {
-            @file_put_contents($diskPath, $pdf);
-        }
-        $relPath = \MyInvoice\Service\Import\PurchaseInvoicePdfArchiver::shardedRelPath($supplierId, $sha);
         $name = ($idoklad['DocumentNumber'] ?? 'invoice') . '.pdf';
-        $this->db->pdo()->prepare(
-            'UPDATE invoices SET imported_pdf_path = ?, imported_pdf_hash = ?,
-                                  imported_pdf_size_bytes = ?, imported_pdf_original_name = ?
-              WHERE id = ?'
-        )->execute([$relPath, $sha, $size, $name, $invoiceId]);
+        if ($this->originalPdfs->store($invoiceId, $supplierId, $pdf, (string) $name) === null) {
+            $this->logger->warning('iDoklad: originál vydané faktury se nepodařilo uložit, přeskočeno', [
+                'supplier_id' => $supplierId,
+                'invoice_id' => $invoiceId,
+            ]);
+        }
     }
 
     /**
@@ -1643,6 +1677,22 @@ final class IdokladImportService
         $doc = trim((string) ($i['DocumentNumber'] ?? ''));
         if ($doc !== '') return $doc;
         return trim((string) ($i['VariableSymbol'] ?? ''));
+    }
+
+    /**
+     * Platební VS importované vydané faktury (#249): iDokladový `VariableSymbol`, pokud
+     * se liší od čísla dokladu. Shodný VS nebo nečíselný/delší než 10 znaků vrací null —
+     * platební VS se pak odvodí z čísla dokladu, jako u ručně vystavených faktur.
+     *
+     * @param array<string,mixed> $i iDoklad doklad (v3 GET model)
+     */
+    public static function idokladPaymentVariableSymbol(array $i): ?string
+    {
+        $vs = trim((string) ($i['VariableSymbol'] ?? ''));
+        if (!preg_match('/^\d{1,10}$/', $vs)) {
+            return null;
+        }
+        return $vs === VariableSymbolNormalizer::forPayment(self::idokladDocNumber($i)) ? null : $vs;
     }
 
     /**

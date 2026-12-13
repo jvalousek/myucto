@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payment;
 
+use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Export\ExportFilename;
 
 /**
@@ -112,6 +113,13 @@ final class AboPaymentOrderWriter
             $clientNumber = '1234567890';
             $fileNumber = '111111';
             $headerDefaults = '001999111111222222';
+        }
+        // CREDITAS (nové bankovnictví od 12/2026) hlavičku s intervalem 000 a názvem
+        // malými písmeny odmítá („Nesprávný formát podpole"); přijme interval 001–999
+        // a název velkými písmeny, ostatní pole jako obecný profil.
+        if ($this->padLeft($payerBank, 4) === '2250') {
+            $clientName = strtoupper($clientName);
+            $headerDefaults = '001999000000000000';
         }
 
         // Sestav položky a zároveň spočítej celkovou částku skupiny v haléřích.
@@ -223,7 +231,14 @@ final class AboPaymentOrderWriter
 
         // Zpráva pro příjemce (max 35 vč. prefixu „AV:"), čisté ASCII.
         $message = $this->optionalText($item, 'message', $vs);
-        $msg = 'AV:' . $this->asciiMessage($message);
+        if (!empty($item['vat_security_payment'])) {
+            if (preg_match('#^\d{2}/\d{2}/\d{4}-P$#D', $message) !== 1) {
+                throw new \InvalidArgumentException('Dělená platba DPH vyžaduje zprávu s DUZP ve formátu DD/MM/RRRR-P.');
+            }
+        } else {
+            $message = $this->asciiMessage($message);
+        }
+        $msg = 'AV:' . $message;
         $msg = substr($msg, 0, 35);
 
         $line = $prefix . '-' . $number
@@ -238,7 +253,8 @@ final class AboPaymentOrderWriter
 
     /**
      * Rozdělí číslo účtu na předčíslí (6 míst) a číslo (10 míst), obojí zleva nulami.
-     * Akceptuje „prefix-číslo", „prefix-číslo/kód" i samotné „číslo".
+     * Akceptuje „prefix-číslo", „prefix-číslo/kód", samotné „číslo" i 16místný tvar
+     * z GPC výpisu (`0000002000145305`), který se ukládá účtům naučeným z plateb.
      *
      * @return array{0:string,1:string} [prefix(6), number(10)] — number '' když nerozpoznáno
      */
@@ -250,22 +266,17 @@ final class AboPaymentOrderWriter
         if ($slash !== false) {
             $account = substr($account, 0, $slash);
         }
-        if (str_contains($account, '-')) {
-            [$p, $n] = explode('-', $account, 2);
-        } else {
-            $p = '';
-            $n = $account;
-        }
-        $p = $this->digits($p);
-        $n = $this->digits($n);
-        if ($n === '') {
+        if ($this->digits($account) === '') {
             return ['000000', ''];
         }
-        if (strlen($p) > 6 || strlen($n) > 10) {
+        $national = AccountNumberNormalizer::czechNational($account);
+        if ($national === null) {
             throw new \InvalidArgumentException(
-                'Číslo účtu překračuje pevnou délku ABO pole.',
+                'Číslo účtu „' . $account . '" není platný český účet'
+                . ' (předčíslí nejvýš 6 číslic, číslo nejvýš 10 číslic).',
             );
         }
+        [$p, $n] = str_contains($national, '-') ? explode('-', $national, 2) : ['', $national];
         return [$this->padLeft($p, 6), $this->padLeft($n, 10)];
     }
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\DbErrorLogger;
 use PDO;
 
 final class PayrollRegistrationIdentityRepository
@@ -76,6 +77,66 @@ final class PayrollRegistrationIdentityRepository
         }
 
         return $this->row($rows[0]);
+    }
+
+    /**
+     * Dřívější příjmení osoby k danému dni (ID 10064): příjmení z dřívějších
+     * záznamů historie jména, bez aktuálního a bez rodného příjmení, od
+     * nejnovějšího, oddělená čárkou. `null`, když žádné nejsou. Rodné
+     * příjmení nese vlastní atribut `birth/@nam` (ID 10063), a proto ho EDV
+     * 1.4.0.6 („všechna další předchozí příjmení vyjma rodného") i Zásady
+     * REGZEC 1.4.6 („bez aktuálního příjmení a rodného") z `ona` vylučují.
+     * Rodné příjmení se v čase nemění, vylučuje se tedy podle kteréhokoli
+     * záznamu historie, i když ho evidence doplnila až později.
+     *
+     * Atribut má v REGZEC25 nejvýš 100 znaků; vejdou se jen celá příjmení,
+     * nejstarší případně vypadnou (nikdy se příjmení neuřízne).
+     */
+    public function previousSurnames(
+        int $supplierId,
+        int $employeeId,
+        string $onDate,
+        string $currentSurname,
+        bool $forUpdate = false,
+    ): ?string {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT last_name, birth_surname, effective_from
+               FROM payroll_person_identity_history
+              WHERE supplier_id = ?
+                AND employee_id = ?
+              ORDER BY effective_from DESC, id DESC'
+            . ($forUpdate ? ' FOR UPDATE' : '')
+        );
+        $statement->execute([$supplierId, $employeeId]);
+        $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        $excluded = [mb_strtolower(trim($currentSurname))];
+        foreach ($rows as $row) {
+            $birth = trim((string) ($row['birth_surname'] ?? ''));
+            if ($birth !== '') {
+                $excluded[] = mb_strtolower($birth);
+            }
+        }
+        $names = [];
+        $length = 0;
+        foreach ($rows as $row) {
+            if ((string) $row['effective_from'] > $onDate) {
+                continue;
+            }
+            $name = trim((string) ($row['last_name'] ?? ''));
+            $key = mb_strtolower($name);
+            if ($name === '' || in_array($key, $excluded, true)) {
+                continue;
+            }
+            $excluded[] = $key;
+            $added = mb_strlen($name) + ($names === [] ? 0 : 2);
+            if ($length + $added > 100) {
+                break;
+            }
+            $names[] = $name;
+            $length += $added;
+        }
+
+        return $names === [] ? null : implode(', ', $names);
     }
 
     /**
@@ -238,6 +299,90 @@ final class PayrollRegistrationIdentityRepository
         return $statement->fetchColumn() !== false;
     }
 
+    /**
+     * Jiné pracovní vztahy téže osoby u téže firmy se stejným druhem činnosti
+     * a stejným příznakem zaměstnání malého rozsahu, které se časově
+     * překrývají s tímto. ČSSZ takovou přihlášku odmítá (chyby 603 a 604);
+     * navazující vztahy se od 1. 4. 2026 hlásí každý zvlášť.
+     *
+     * @return list<array{employment_id:int,code:string,start_on:string,end_on:?string,activity_code:string}>
+     */
+    public function overlappingSameActivityEmployments(
+        int $supplierId,
+        int $employmentId,
+    ): array {
+        $statement = $this->db->pdo()->prepare(
+            'WITH own AS (
+                SELECT employment.id, employment.employee_id,
+                       COALESCE(employment.actual_start_date, employment.start_date)
+                           AS start_on,
+                       employment.end_date,
+                       employment.relation_type = "small_scale_employment"
+                           AS small_scale,
+                       (SELECT terms.activity_code
+                          FROM payroll_employment_terms terms
+                         WHERE terms.supplier_id = employment.supplier_id
+                           AND terms.employment_id = employment.id
+                         ORDER BY terms.effective_from DESC, terms.id DESC
+                         LIMIT 1) AS activity_code
+                  FROM payroll_employments employment
+                 WHERE employment.supplier_id = ? AND employment.id = ?
+            )
+            SELECT other.id AS employment_id, other.code,
+                   COALESCE(other.actual_start_date, other.start_date) AS start_on,
+                   other.end_date AS end_on, own.activity_code
+              FROM own
+              JOIN payroll_employments other
+                ON other.supplier_id = ?
+               AND other.employee_id = own.employee_id
+               AND other.id <> own.id
+             WHERE own.activity_code IS NOT NULL
+               AND own.start_on IS NOT NULL
+               AND other.status <> "no_show"
+               AND (other.relation_type = "small_scale_employment") = own.small_scale
+               AND (SELECT terms.activity_code
+                      FROM payroll_employment_terms terms
+                     WHERE terms.supplier_id = other.supplier_id
+                       AND terms.employment_id = other.id
+                     ORDER BY terms.effective_from DESC, terms.id DESC
+                     LIMIT 1) = own.activity_code
+               AND COALESCE(other.actual_start_date, other.start_date)
+                   <= COALESCE(own.end_date, "9999-12-31")
+               AND (other.end_date IS NULL OR other.end_date >= own.start_on)
+             ORDER BY start_on, other.id',
+        );
+        $statement->execute([$supplierId, $employmentId, $supplierId]);
+        $rows = [];
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $rows[] = [
+                'employment_id' => (int) $row['employment_id'],
+                'code' => (string) $row['code'],
+                'start_on' => (string) $row['start_on'],
+                'end_on' => $row['end_on'] === null ? null : (string) $row['end_on'],
+                'activity_code' => (string) $row['activity_code'],
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Je zaměstnavatel uznaný na chráněném trhu práce (REGZEL, ID 10211)?
+     * Bez profilu REGZEL se bere „ne" — tak se hlásí naprostá většina firem.
+     */
+    public function protectedLaborMarket(int $supplierId): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT protected_labor_market
+               FROM payroll_regzel_employer_profiles
+              WHERE supplier_id = ?',
+        );
+        $statement->execute([$supplierId]);
+        $value = $statement->fetchColumn();
+
+        return $value !== false && (int) $value === 1;
+    }
+
     /** @return array<string,mixed>|null */
     public function latestA1Profile(
         int $supplierId,
@@ -279,6 +424,92 @@ final class PayrollRegistrationIdentityRepository
             'row_version' => $this->positiveInt($row, 'row_version'),
             'created_at' => $this->string($row, 'created_at'),
         ];
+    }
+
+    /**
+     * Ověřená verze profilu A1, ze které se zmrazilo podání připravené
+     * v okamžiku `$preparedAt` — tedy poslední verze uložená nejpozději tehdy.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function a1ProfileAsOf(
+        int $supplierId,
+        int $employmentId,
+        string $preparedAt,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT id, supplier_id, employee_id, employment_id, effective_on,
+                    status, profile_ciphertext, profile_hash, reference_hash,
+                    row_version, created_at
+               FROM payroll_registration_a1_profiles
+              WHERE supplier_id = ?
+                AND employment_id = ?
+                AND status = \'verified\'
+                AND created_at <= ?
+              ORDER BY row_version DESC, id DESC
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employmentId, $preparedAt]);
+        $raw = $statement->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($raw) ? $raw : null;
+    }
+
+    /**
+     * Ověřená verze profilu A1, se kterou byl vztah PŘIHLÁŠEN: ta, ze které
+     * se zmrazila první přihláška REGZEC A1 odeslaná z aplikace. Nebyla-li
+     * přihláška odeslaná odsud (převzetí z jiného programu), ověřený profil,
+     * jak ho evidence vede: bez odeslaného podání se jeho verze nahrazují,
+     * takže jiný doklad o přihlášení aplikace nemá.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function a1ProfileAsRegistered(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT MIN(submission.created_at)
+               FROM payroll_submission_parts part
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = part.supplier_id
+                AND submission.environment = part.environment
+                AND submission.id = part.submission_id
+              WHERE part.supplier_id = ?
+                AND part.environment = ?
+                AND part.subject_reference = ?
+                AND part.agenda_code = \'REGZEC25\'
+                AND part.source_entity_type = \'payroll_employment\'
+                AND submission.status IN (
+                      \'submitted\', \'processing\', \'accepted\',
+                      \'partially_accepted\'
+                    )'
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            "payroll_employment:{$employmentId}",
+        ]);
+        $preparedAt = $statement->fetchColumn();
+        if (is_string($preparedAt) && $preparedAt !== '') {
+            return $this->a1ProfileAsOf($supplierId, $employmentId, $preparedAt);
+        }
+        $statement = $this->db->pdo()->prepare(
+            'SELECT id, supplier_id, employee_id, employment_id, effective_on,
+                    status, profile_ciphertext, profile_hash, reference_hash,
+                    row_version, created_at
+               FROM payroll_registration_a1_profiles
+              WHERE supplier_id = ?
+                AND employment_id = ?
+                AND status = \'verified\'
+              ORDER BY row_version ASC, id ASC
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employmentId]);
+        $raw = $statement->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($raw) ? $raw : null;
     }
 
     public function insertA1Profile(
@@ -357,6 +588,57 @@ final class PayrollRegistrationIdentityRepository
     }
 
     /**
+     * Základní přihláška vztahu (A1 / P1), která je na cestě: připravená ve
+     * frontě, nebo odeslaná a čekající na protokol ČSSZ. Podání událostí
+     * (A2 až A8) sem nepatří, identifikátory přiděluje jen přihláška.
+     *
+     * @return array{submission_id:int,status:string,submitted_at:?string}|null
+     */
+    public function registrationOnItsWay(
+        int $supplierId,
+        int $employmentId,
+        string $environment,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT submission.id, submission.status, submission.submitted_at
+               FROM payroll_submission_parts part
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = part.supplier_id
+                AND submission.environment = part.environment
+                AND submission.id = part.submission_id
+              WHERE part.supplier_id = ?
+                AND part.environment = ?
+                AND part.subject_reference = ?
+                AND part.agenda_code IN (\'REGZEC25\', \'PREZEC26\')
+                AND part.source_entity_type = \'payroll_employment\'
+                AND submission.submission_kind = \'regular\'
+                AND submission.status IN (
+                      \'validated\', \'prepared\', \'ready\',
+                      \'submitted\', \'processing\', \'waiting_for_identity\'
+                    )
+              ORDER BY submission.id DESC
+              LIMIT 1'
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            "payroll_employment:{$employmentId}",
+        ]);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return null;
+        }
+
+        return [
+            'submission_id' => (int) $row['id'],
+            'status' => (string) $row['status'],
+            'submitted_at' => $row['submitted_at'] === null
+                ? null
+                : (string) $row['submitted_at'],
+        ];
+    }
+
+    /**
      * Smazání pracovního řádku profilu.
      *
      * Používá se jen k NAHRAZENÍ rozpracovaného profilu (smaž starý, vlož
@@ -431,6 +713,30 @@ final class PayrollRegistrationIdentityRepository
                 $employeeId,
                 $onDate,
             ),
+        ];
+    }
+
+    /**
+     * Adresa trvalého pobytu osoby (u cizince adresa místa pobytu) ke dni
+     * `$onDate`; `null`, když ji karta osoby k tomu dni nemá.
+     *
+     * @return array{street_line:string,city:string,postal_code:string,country_code:string}|null
+     */
+    public function residenceAddressAt(
+        int $supplierId,
+        int $employeeId,
+        string $onDate,
+    ): ?array {
+        $address = $this->a1DraftAddress($supplierId, $employeeId, 'residence', $onDate);
+        if ($address === null) {
+            return null;
+        }
+
+        return [
+            'street_line' => (string) $address['street_line'],
+            'city' => (string) $address['city'],
+            'postal_code' => (string) $address['postal_code'],
+            'country_code' => (string) $address['country_code'],
         ];
     }
 
@@ -547,7 +853,8 @@ final class PayrollRegistrationIdentityRepository
             'SELECT activity_code, jmhz_relationship_detail_code,
                     planned_start_on, actual_start_on, work_place,
                     jmhz_workplace_municipality_code, cz_isco_code,
-                    foreign_legislation_country_code
+                    foreign_legislation_country_code, fixed_term_end_on,
+                    monthly_gross_minor
                FROM payroll_employment_terms
               WHERE supplier_id = ?
                 AND employment_id = ?
@@ -581,6 +888,10 @@ final class PayrollRegistrationIdentityRepository
                 $row,
                 'foreign_legislation_country_code',
             ),
+            'fixed_term_end_on' => $this->nullableString($row, 'fixed_term_end_on'),
+            'monthly_gross_minor' => $row['monthly_gross_minor'] === null
+                ? null
+                : (int) $row['monthly_gross_minor'],
         ];
     }
 
@@ -761,6 +1072,125 @@ final class PayrollRegistrationIdentityRepository
     }
 
     /**
+     * Odkud ručně zapsaný identifikátor pochází (migrace 1918). `null` =
+     * starší zápis bez známého původu — volající ho bere jako ruční.
+     */
+    public function externalIdentifierOrigin(
+        int $supplierId,
+        string $identifierType,
+        int $externalId,
+    ): ?string {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT source_origin FROM ' . $this->externalIdTable($identifierType)
+            . ' WHERE supplier_id = ? AND id = ?',
+        );
+        $statement->execute([$supplierId, $externalId]);
+        $origin = $statement->fetchColumn();
+
+        return is_string($origin) && $origin !== '' ? $origin : null;
+    }
+
+    /**
+     * Zapíše původ ručně vedeného identifikátoru. Původ z protokolu ČSSZ nese
+     * `source_kind = trusted_receipt`, sem patří jen ruční opis a importy.
+     */
+    public function setExternalIdentifierOrigin(
+        int $supplierId,
+        string $identifierType,
+        int $externalId,
+        string $origin,
+    ): void {
+        if (!in_array(
+            $origin,
+            ['manual', 'cssz_employee_export', 'registration_import', 'jmhz_import'],
+            true,
+        )) {
+            throw new \InvalidArgumentException('Neznámý původ identifikátoru ČSSZ.');
+        }
+        $this->db->pdo()->prepare(
+            'UPDATE ' . $this->externalIdTable($identifierType)
+            . ' SET source_origin = ?
+              WHERE supplier_id = ? AND id = ?
+                AND source_kind = "verified_manual_import"',
+        )->execute([$origin, $supplierId, $externalId]);
+    }
+
+    private function externalIdTable(string $identifierType): string
+    {
+        return match ($identifierType) {
+            'ik_mpsv' => 'payroll_person_external_ids',
+            'id_ppv' => 'payroll_employment_external_ids',
+            default => throw new \InvalidArgumentException(
+                'Druh registračního identifikátoru není podporovaný.',
+            ),
+        };
+    }
+
+    /**
+     * Potvrdila ČSSZ identifikátor přijetím změny/dohlášení (REGZEC A3)?
+     *
+     * Zaměstnanec přihlášený dřív přes ONZ nemá protokol o přijetí REGZEC
+     * přihlášky, jeho OIČ a ID PPV jsou zapsané ručně. Když ale ČSSZ přijme
+     * A3, které je nese, jsou tím ověřené stejně jako z protokolu. Událost
+     * drží v manifestu id a verzi identifikátoru, se kterým byla schválená.
+     */
+    public function hasAcceptedChangeConfirmingIdentifier(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+        string $identifierType,
+        int $externalId,
+        int $rowVersion,
+    ): bool {
+        [$idPath, $versionPath] = match ($identifierType) {
+            'ik_mpsv' => ['$.person_external_id', '$.person_external_row_version'],
+            'id_ppv' => ['$.employment_external_id', '$.employment_external_row_version'],
+            default => throw new \InvalidArgumentException(
+                'Druh registračního identifikátoru není podporovaný.',
+            ),
+        };
+        $statement = $this->db->pdo()->prepare(
+            'SELECT event.id
+               FROM payroll_registration_event_snapshots event
+               JOIN payroll_submission_parts part
+                 ON part.supplier_id = event.supplier_id
+                AND part.environment = event.environment
+                AND part.source_entity_type = "payroll_registration_event"
+                AND part.source_entity_reference =
+                    CONCAT("payroll_registration_event:", event.id)
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = part.supplier_id
+                AND submission.environment = part.environment
+                AND submission.id = part.submission_id
+               JOIN payroll_submission_receipts receipt
+                 ON receipt.supplier_id = submission.supplier_id
+                AND receipt.environment = submission.environment
+                AND receipt.submission_id = submission.id
+              WHERE event.supplier_id = ?
+                AND event.environment = ?
+                AND event.employment_id = ?
+                AND event.action_code = 3
+                AND submission.status = "accepted"
+                AND receipt.verification_status = "trusted"
+                AND receipt.remote_status = "accepted"
+                AND CAST(JSON_VALUE(event.source_manifest_json, ?) AS UNSIGNED) = ?
+                AND CAST(JSON_VALUE(event.source_manifest_json, ?) AS UNSIGNED) = ?
+              LIMIT 1'
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            $employmentId,
+            $idPath,
+            $externalId,
+            $versionPath,
+            $rowVersion,
+        ]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    /**
      * @return array{
      *   id:int,employee_id:int,employment_id:int,environment:string,
      *   identifier_type:string,value_ciphertext:string,value_hash:string,
@@ -882,6 +1312,106 @@ final class PayrollRegistrationIdentityRepository
     }
 
     /**
+     * Kdo už v evidenci nese danou hodnotu identifikátoru — i v ukončeném
+     * záznamu, protože klíč `uq_payroll_employment_external_id_value` drží
+     * jednoznačnost napříč celou historií. Popisek je „Jméno (kód)" jako
+     * v {@see PayrollPeopleRepository::employmentLabels()}, ať hláška jmenuje
+     * vztah stejně jako zbytek mezd.
+     *
+     * @return array{id:int,employee_id:int,employment_id:int,closed:bool,label:string}|null
+     */
+    public function employmentExternalIdHolder(
+        int $supplierId,
+        string $environment,
+        string $identifierType,
+        string $valueHash,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT ext.id, ext.employee_id, ext.employment_id, ext.valid_to,
+                    employment.code,
+                    ' . PayrollPeopleRepository::fullNameExpression() . ' AS full_name
+               FROM payroll_employment_external_ids ext
+               JOIN payroll_employments employment
+                 ON employment.id = ext.employment_id
+                AND employment.supplier_id = ext.supplier_id
+               JOIN payroll_employees employee
+                 ON employee.id = employment.employee_id
+                AND employee.supplier_id = employment.supplier_id
+              WHERE ext.supplier_id = ?
+                AND ext.environment = ?
+                AND ext.identifier_type = ?
+                AND ext.value_hash = ?
+              LIMIT 1'
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            $identifierType,
+            $valueHash,
+        ]);
+        $raw = $statement->fetch(PDO::FETCH_ASSOC);
+        if ($raw === false) {
+            return null;
+        }
+        $row = $this->row($raw);
+        $code = (string) ($row['code'] ?? '');
+        $name = (string) ($row['full_name'] ?? '');
+
+        return [
+            'id' => $this->positiveInt($row, 'id'),
+            'employee_id' => $this->positiveInt($row, 'employee_id'),
+            'employment_id' => $this->positiveInt($row, 'employment_id'),
+            'closed' => $row['valid_to'] !== null,
+            'label' => $code === '' ? $name : sprintf('%s (%s)', $name, $code),
+        ];
+    }
+
+    /**
+     * Osoba, která už v evidenci nese danou hodnotu OIČ (i v ukončeném
+     * záznamu, viz `uq_payroll_person_external_id_value`).
+     *
+     * @return array{id:int,employee_id:int,closed:bool,label:string}|null
+     */
+    public function personExternalIdHolder(
+        int $supplierId,
+        string $environment,
+        string $identifierType,
+        string $valueHash,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT ext.id, ext.employee_id, ext.valid_to,
+                    ' . PayrollPeopleRepository::fullNameExpression() . ' AS full_name
+               FROM payroll_person_external_ids ext
+               JOIN payroll_employees employee
+                 ON employee.id = ext.employee_id
+                AND employee.supplier_id = ext.supplier_id
+              WHERE ext.supplier_id = ?
+                AND ext.environment = ?
+                AND ext.identifier_type = ?
+                AND ext.value_hash = ?
+              LIMIT 1'
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            $identifierType,
+            $valueHash,
+        ]);
+        $raw = $statement->fetch(PDO::FETCH_ASSOC);
+        if ($raw === false) {
+            return null;
+        }
+        $row = $this->row($raw);
+
+        return [
+            'id' => $this->positiveInt($row, 'id'),
+            'employee_id' => $this->positiveInt($row, 'employee_id'),
+            'closed' => $row['valid_to'] !== null,
+            'label' => (string) ($row['full_name'] ?? ''),
+        ];
+    }
+
+    /**
      * Zahodí ručně opsaný identifikátor, aby šel přepsat správnou hodnotou.
      *
      * Číslo od ČSSZ se opisuje z protokolu ručně, takže překlep je běžný.
@@ -922,6 +1452,65 @@ final class PayrollRegistrationIdentityRepository
         $statement->execute([$supplierId, $externalId]);
 
         return $statement->rowCount() === 1;
+    }
+
+    /**
+     * Posune začátek platnosti OIČ osoby na dřívější den. Mění se jen
+     * `valid_from`: hodnota, původ (`source_kind`) ani odkaz na protokol
+     * ČSSZ zůstávají, takže číslo převzaté z protokolu je dál doložené týmž
+     * protokolem. Starší věta historie, do které by posun zasáhl, znamená
+     * rozpor v evidenci a posun se odmítne.
+     */
+    public function backdatePersonExternalId(
+        int $supplierId,
+        int $externalId,
+        int $expectedRowVersion,
+        string $validFrom,
+        ?int $updatedBy,
+    ): void {
+        $overlap = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM payroll_person_external_ids moved
+               JOIN payroll_person_external_ids older
+                 ON older.supplier_id = moved.supplier_id
+                AND older.employee_id = moved.employee_id
+                AND older.environment = moved.environment
+                AND older.identifier_type = moved.identifier_type
+                AND older.id <> moved.id
+                AND older.valid_to IS NOT NULL
+                AND older.valid_to >= ?
+              WHERE moved.supplier_id = ? AND moved.id = ?
+              LIMIT 1'
+        );
+        $overlap->execute([$validFrom, $supplierId, $externalId]);
+        if ($overlap->fetchColumn() !== false) {
+            throw new \DomainException(
+                'Osobní identifikační číslo od ČSSZ (OIČ) má v evidenci starší '
+                . 'ukončenou větu, do které by dřívější začátek platnosti '
+                . 'zasáhl. Zadejte den až po jejím konci.',
+            );
+        }
+        $statement = $this->db->pdo()->prepare(
+            'UPDATE payroll_person_external_ids
+                SET valid_from = ?, updated_by = ?, row_version = row_version + 1
+              WHERE supplier_id = ? AND id = ? AND row_version = ?
+                AND valid_to IS NULL AND valid_from > ?'
+        );
+        $statement->execute([
+            $validFrom,
+            $updatedBy,
+            $supplierId,
+            $externalId,
+            $expectedRowVersion,
+            $validFrom,
+        ]);
+        if ($statement->rowCount() !== 1) {
+            throw new \DomainException(
+                'Osobní identifikační číslo od ČSSZ (OIČ) se mezitím změnilo, '
+                . 'takže jeho platnost nejde bezpečně posunout. Otevřete '
+                . 'kartu vztahu znovu a zápis zopakujte.',
+            );
+        }
     }
 
     /** Je na identifikátor navázaná rozpracovaná úloha ztotožnění? */
@@ -1216,52 +1805,97 @@ final class PayrollRegistrationIdentityRepository
         return (int) $this->db->pdo()->lastInsertId();
     }
 
+    /**
+     * Doplní zašifrovanou hodnotu do rozepsaného řádku.
+     *
+     * Vrací false, když stejnou hodnotu mezitím zapsal souběžný požadavek
+     * (1062 na `uq_payroll_employment_external_id_value`). Rozepsaný řádek
+     * se pak smaže, aby v evidenci nezůstal placeholder `enc:v2:pending`
+     * ani tehdy, když volající chybu zachytí a pokračuje v téže transakci
+     * (import protokolu); hlášku s držitelem čísla skládá služba.
+     */
     public function sealExternalId(
         int $supplierId,
         int $id,
         string $ciphertext,
         string $hash,
         string $masked,
-    ): void {
-        $statement = $this->db->pdo()->prepare(
-            'UPDATE payroll_employment_external_ids
-                SET value_ciphertext = ?, value_hash = ?, value_masked = ?
-              WHERE supplier_id = ? AND id = ?'
-        );
-        $statement->execute([
+    ): bool {
+        return $this->seal(
+            'payroll_employment_external_ids',
+            'Externí identifikátor vztahu nelze uložit.',
+            $supplierId,
+            $id,
             $ciphertext,
             $hash,
             $masked,
-            $supplierId,
-            $id,
-        ]);
-        if ($statement->rowCount() !== 1) {
-            throw new \DomainException('Externí identifikátor vztahu nelze uložit.');
-        }
+        );
     }
 
+    /** @see sealExternalId */
     public function sealPersonExternalId(
         int $supplierId,
         int $id,
         string $ciphertext,
         string $hash,
         string $masked,
-    ): void {
-        $statement = $this->db->pdo()->prepare(
-            'UPDATE payroll_person_external_ids
-                SET value_ciphertext = ?, value_hash = ?, value_masked = ?
-              WHERE supplier_id = ? AND id = ?'
-        );
-        $statement->execute([
+    ): bool {
+        return $this->seal(
+            'payroll_person_external_ids',
+            'Externí identifikátor osoby nelze uložit.',
+            $supplierId,
+            $id,
             $ciphertext,
             $hash,
             $masked,
-            $supplierId,
-            $id,
-        ]);
-        if ($statement->rowCount() !== 1) {
-            throw new \DomainException('Externí identifikátor osoby nelze uložit.');
+        );
+    }
+
+    private function seal(
+        string $table,
+        string $failure,
+        int $supplierId,
+        int $id,
+        string $ciphertext,
+        string $hash,
+        string $masked,
+    ): bool {
+        $statement = $this->db->pdo()->prepare(
+            'UPDATE ' . $table . '
+                SET value_ciphertext = ?, value_hash = ?, value_masked = ?
+              WHERE supplier_id = ? AND id = ?'
+        );
+        try {
+            DbErrorLogger::expectingDuplicates(
+                [
+                    'uq_payroll_employment_external_id_value',
+                    'uq_payroll_person_external_id_value',
+                ],
+                static fn (): bool => $statement->execute([
+                    $ciphertext,
+                    $hash,
+                    $masked,
+                    $supplierId,
+                    $id,
+                ]),
+            );
+        } catch (\PDOException $exception) {
+            if ((int) ($exception->errorInfo[1] ?? 0) !== 1062) {
+                throw $exception;
+            }
+            $this->db->pdo()->prepare(
+                'DELETE FROM ' . $table . '
+                  WHERE supplier_id = ? AND id = ?
+                    AND value_ciphertext = "enc:v2:pending"'
+            )->execute([$supplierId, $id]);
+
+            return false;
         }
+        if ($statement->rowCount() !== 1) {
+            throw new \DomainException($failure);
+        }
+
+        return true;
     }
 
     /**

@@ -77,7 +77,7 @@ final class RateLimitDbFallbackTest extends TestCase
     {
         // Jen vlastní prefixy — na sdílené dev DB můžou souběžně běžet jiné testy.
         $stmt = $this->db->pdo()->prepare('DELETE FROM rate_limit_counters WHERE bucket_key LIKE ?');
-        foreach (['rl:login:ip:%', 'rl:forgot:ip:%', 'rl:forgot:email-ip:%', 'rl:pat:%', self::EMAIL_BUCKET] as $pattern) {
+        foreach (['rl:login:ip:%', 'rl:forgot:ip:%', 'rl:forgot:email-ip:%', 'rl:pat:%', 'rl:mobile-auth:%', self::EMAIL_BUCKET] as $pattern) {
             $stmt->execute([$pattern]);
         }
     }
@@ -200,6 +200,54 @@ final class RateLimitDbFallbackTest extends TestCase
         $retryAfter = (int) $blocked->getHeaderLine('Retry-After');
         self::assertGreaterThan(0, $retryAfter, 'Retry-After musí být kladné');
         self::assertLessThanOrEqual(60, $retryAfter, 'Retry-After nesmí přesáhnout okno limitu');
+    }
+
+    public function testPasswordTokenSharesPerIpLoginBucket(): void
+    {
+        $mw = $this->middleware();
+        $handler = $this->handler();
+        $tokenRequest = (new ServerRequestFactory())->createServerRequest(
+            'POST',
+            'http://localhost/api/auth/password-token',
+            ['REMOTE_ADDR' => self::TEST_IP],
+        );
+
+        $codes = [];
+        for ($i = 0; $i < 2; $i++) {
+            $codes[] = $mw->process($this->loginRequest(), $handler)->getStatusCode();
+        }
+        for ($i = 0; $i < 2; $i++) {
+            $codes[] = $mw->process($tokenRequest, $handler)->getStatusCode();
+        }
+
+        self::assertSame([200, 200, 200, 429], $codes,
+            'Výměna hesla za token a přihlášení webu sdílí limit na IP (3/min)');
+    }
+
+    public function testNativeMobileSignInIsLimitedPerIp(): void
+    {
+        $mw = $this->middleware();
+        $handler = $this->handler();
+        $request = fn (string $path): ServerRequestInterface => (new ServerRequestFactory())
+            ->createServerRequest('POST', 'http://localhost' . $path, ['REMOTE_ADDR' => self::TEST_IP]);
+
+        $codes = [];
+        for ($i = 0; $i < 2; $i++) {
+            $codes[] = $mw->process($this->loginRequest(), $handler)->getStatusCode();
+        }
+        for ($i = 0; $i < 2; $i++) {
+            $codes[] = $mw->process($request('/api/public/mobile-auth/native/token'), $handler)->getStatusCode();
+        }
+        self::assertSame([200, 200, 200, 429], $codes, 'Výdej tokenu nativního přihlášení sdílí limit přihlášení (3/min)');
+
+        foreach (['/api/public/mobile-auth/nonce', '/api/public/mobile-auth/native',
+            '/api/public/mobile-auth/identity', '/api/public/mobile-auth/native/retry'] as $path) {
+            $codes = [];
+            for ($i = 0; $i < 7; $i++) {
+                $codes[] = $mw->process($request($path), $handler)->getStatusCode();
+            }
+            self::assertSame([200, 200, 200, 200, 200, 200, 429], $codes, $path . ' má vlastní limit 2 × 3/min');
+        }
     }
 
     public function testCounterRowsArePersisted(): void

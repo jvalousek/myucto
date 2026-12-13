@@ -78,6 +78,19 @@ final class PayrollObligationSubjectFormatterTest extends TestCase
     }
 
     /**
+     * Q15-34: oznámení za jednu osobu vede předmět `employment:{id}`. Id
+     * vztahu (236) není kód pojišťovny — dřív z něj vznikla neexistující
+     * „zdravotní pojišťovna 236" po termínu.
+     */
+    public function testHealthNotificationForOneEmploymentDoesNotTurnIdIntoInsurer(): void
+    {
+        self::assertNull(PayrollObligationSubjectFormatter::humanSubject(
+            HealthInsuranceSubmissionService::AGENDA_BULK_NOTIFICATION,
+            'employment:236',
+        ));
+    }
+
+    /**
      * `employment:{id}` (ELDP/OZUSPOJ/PREZEC/REGZEC) appka nezná jak
      * přeložit na jméno osoby — radši nic než syrové interní ID.
      */
@@ -87,6 +100,20 @@ final class PayrollObligationSubjectFormatterTest extends TestCase
             'ELDP',
             'employment:37',
         ));
+    }
+
+    /**
+     * Registrace, OZUSPOJ a dávky nemocenského vedou vztah jako
+     * `payroll_employment:{id}`; oba tvary musí vést na týž vztah, jinak
+     * přehled a inbox podání neukážou jméno osoby.
+     */
+    public function testEmploymentIdRecognizesBothReferenceShapes(): void
+    {
+        self::assertSame(37, PayrollObligationSubjectFormatter::employmentId('employment:37'));
+        self::assertSame(42, PayrollObligationSubjectFormatter::employmentId('payroll_employment:42'));
+        self::assertNull(PayrollObligationSubjectFormatter::employmentId('payroll_employment:0'));
+        self::assertNull(PayrollObligationSubjectFormatter::employmentId('payroll_run:8'));
+        self::assertNull(PayrollObligationSubjectFormatter::employmentId('payroll_employment:4:x'));
     }
 
     public function testEmptyInsurerCodeIsSuppressedNotEmptyLabel(): void

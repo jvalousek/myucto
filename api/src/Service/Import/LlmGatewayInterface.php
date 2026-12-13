@@ -16,6 +16,7 @@ interface LlmGatewayInterface
 {
     /** Firma je na dokladu odběratel (přijatá faktura) — výchozí režim extrakce. */
     public const TENANT_ROLE_BUYER = 'buyer';
+    public const TENANT_ROLE_VENDOR = 'vendor';
 
     /**
      * Role firmy není předem daná — sken k existujícímu dokladu může být přijatý
@@ -57,7 +58,7 @@ interface LlmGatewayInterface
 
     // ── credentials / admin ────────────────────────────────────────────────
 
-    /** @return array{api_key:string, default_model:string}|null */
+    /** @return array{api_key:string, default_model:string, stored_model?:string}|null */
     public function getCredentials(int $supplierId): ?array;
 
     /** @return array<string,mixed> */

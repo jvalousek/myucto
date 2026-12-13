@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 const m = vi.hoisted(() => ({
@@ -7,6 +7,8 @@ const m = vi.hoisted(() => ({
   payerOptions: vi.fn(),
   batches: vi.fn(),
   createBatch: vi.fn(),
+  discardBatch: vi.fn(),
+  rescheduleBatch: vi.fn(),
   generateExport: vi.fn(),
   createDownloadGrant: vi.fn(),
   downloadExport: vi.fn(),
@@ -21,10 +23,12 @@ const m = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),
   routeQuery: {} as Record<string, string>,
+  routerReplace: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: m.routeQuery }),
+  useRouter: () => ({ replace: m.routerReplace }),
   // Věta pod zašedlým tlačítkem odkazuje na mzdové běhy; bez routeru by
   // `RouterLink` spadl na `router.resolve`, tak se nahrazuje kotvou.
   RouterLink: {
@@ -41,6 +45,8 @@ vi.mock('@/api/payrollPayments', () => ({
     payerOptions: m.payerOptions,
     batches: m.batches,
     createBatch: m.createBatch,
+    discardBatch: m.discardBatch,
+    rescheduleBatch: m.rescheduleBatch,
     generateExport: m.generateExport,
     createDownloadGrant: m.createDownloadGrant,
     downloadExport: m.downloadExport,
@@ -112,6 +118,15 @@ function liabilityList(items: Array<Record<string, unknown>>) {
 }
 
 describe('PayrollPayments', () => {
+  // Výchozí období je minulý měsíc; fixtury počítají se srpnem 2026.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-09-15T12:00:00'))
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     m.routeQuery = {}
@@ -377,10 +392,56 @@ describe('PayrollPayments', () => {
       '2026-08',
       { limit: 50, offset: 0 },
     )
-    expect(wrapper.get('[data-test="run-payment-shortcut"]').text())
-      .toContain('payroll.payments.run_shortcut.ready')
+    expect(wrapper.findComponent({ name: 'Modal' }).exists()).toBe(true)
     expect(wrapper.get('[data-test="batch-selection-summary"]').text())
       .toContain('"count":2')
+  })
+
+  it('preselects the compatible liabilities of the run across every page, not only the visible one', async () => {
+    m.routeQuery = {
+      period: '2026-08',
+      run: '11',
+      focus: 'bank-order',
+    }
+    const base = (await m.liabilities()).items[0]
+    const all = Array.from({ length: 120 }, (_, index) => ({
+      ...base,
+      id: 1000 + index,
+      employee_id: 2000 + index,
+      employee_name: `Osoba ${index}`,
+    }))
+    m.liabilities.mockImplementation(async (_period: string, page: { limit: number, offset: number }) => ({
+      ...liabilityList(all.slice(page.offset, page.offset + page.limit)),
+      total: all.length,
+      limit: page.limit,
+      offset: page.offset,
+    }))
+
+    const wrapper = mount(PayrollPayments)
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="batch-selection-summary"]').text())
+      .toContain('"count":120')
+  })
+
+  it('keeps the selection controls and table in place until the editor is explicitly opened', async () => {
+    const wrapper = mount(PayrollPayments)
+    await flushPromises()
+    const table = wrapper.get('[data-layout="desktop"] table').element
+    const bar = wrapper.get('[data-test="payment-selection-bar"]').element
+    const openEditor = wrapper.get('[data-test="open-payment-batch-editor"]')
+    expect(openEditor.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-layout="desktop"] tbody input[type="checkbox"]').setValue(true)
+    expect(wrapper.findComponent({ name: 'Modal' }).exists()).toBe(false)
+    expect(wrapper.get('[data-layout="desktop"] table').element).toBe(table)
+    expect(wrapper.get('[data-test="payment-selection-bar"]').element).toBe(bar)
+    expect(wrapper.get('[data-test="batch-selection-summary"]').text()).toContain('"count":1')
+    await openEditor.trigger('click')
+    const modal = wrapper.getComponent({ name: 'Modal' })
+    modal.vm.$emit('close')
+    await flushPromises()
+    expect(wrapper.get('[data-test="batch-selection-summary"]').text()).toContain('"count":1')
+    expect(wrapper.get('[data-layout="desktop"] table').element).toBe(table)
   })
 
   /*
@@ -805,19 +866,13 @@ describe('PayrollPayments', () => {
   })
 
   it('creates an ABO batch from a selected liability with the automatic payer option', async () => {
-    const wrapper = mount(PayrollPayments)
+    const wrapper = mountPaymentsWithEditor()
     await flushPromises()
 
-    const desktop = wrapper.get('[data-layout="desktop"]')
-    const rowCheckbox = desktop.findAll('input[type="checkbox"]')[1]
-    await rowCheckbox.setValue(true)
-    await flushPromises()
-
-    const createButton = wrapper.findAll('button')
-      .find(button => button.text().includes('payroll.payments.batch.create'))
-    expect(createButton).toBeDefined()
-    expect(createButton!.attributes('disabled')).toBeUndefined()
-    await createButton!.trigger('click')
+    await selectFirstLiability(wrapper)
+    const createButton = createButtonOf(wrapper)
+    expect(createButton.attributes('disabled')).toBeUndefined()
+    await createButton.trigger('click')
     await flushPromises()
 
     expect(m.createBatch).toHaveBeenCalledOnce()
@@ -840,15 +895,11 @@ describe('PayrollPayments', () => {
       created: false,
       replayed: true,
     })
-    const wrapper = mount(PayrollPayments)
+    const wrapper = mountPaymentsWithEditor()
     await flushPromises()
 
-    const desktop = wrapper.get('[data-layout="desktop"]')
-    await desktop.findAll('input[type="checkbox"]')[1].setValue(true)
-    await flushPromises()
-    const createButton = wrapper.findAll('button')
-      .find(button => button.text().includes('payroll.payments.batch.create'))
-    await createButton!.trigger('click')
+    await selectFirstLiability(wrapper)
+    await createButtonOf(wrapper).trigger('click')
     await flushPromises()
 
     expect(m.success).toHaveBeenCalledWith(
@@ -996,6 +1047,10 @@ describe('PayrollPayments', () => {
     expect(m.success).toHaveBeenCalledWith(
       expect.stringContaining('payroll.payments.batch.pdf_created'),
     )
+
+    await wrapper.get('[data-layout="batch-desktop"] [data-test="batch-generate-pdf-qr"]').trigger('click')
+    await flushPromises()
+    expect(m.generateExport).toHaveBeenLastCalledWith(51, expect.stringMatching(/^payroll-export-51-pdf_qr-/), 'pdf_qr')
   })
 
   it('hides generate and download actions from a read-only user on both layouts', async () => {
@@ -1536,22 +1591,233 @@ describe('PayrollPayments', () => {
    * čtyřikrát totéž kliknutí navíc.
    */
   it('vygeneruje bankovní soubor rovnou po založení dávky', async () => {
-    const wrapper = mount(PayrollPayments)
+    const wrapper = mountPaymentsWithEditor()
     await flushPromises()
 
-    const desktop = wrapper.get('[data-layout="desktop"]')
-    await desktop.findAll('input[type="checkbox"]')[1].setValue(true)
-    await flushPromises()
-
+    await selectFirstLiability(wrapper)
     m.generateExport.mockClear()
-    const createButton = wrapper.findAll('button')
-      .find(button => button.text().includes('payroll.payments.batch.create'))
-    await createButton!.trigger('click')
+    await createButtonOf(wrapper).trigger('click')
     await flushPromises()
 
     expect(m.createBatch).toHaveBeenCalledOnce()
     expect(m.generateExport).toHaveBeenCalledTimes(1)
 
     wrapper.unmount()
+  })
+
+  async function selectFirstLiability(wrapper: ReturnType<typeof mount>): Promise<void> {
+    await wrapper.get('[data-layout="desktop"]').findAll('input[type="checkbox"]')[1].setValue(true)
+    await wrapper.get('[data-test="open-payment-batch-editor"]').trigger('click')
+    await flushPromises()
+  }
+
+  function mountPaymentsWithEditor() {
+    return mount(PayrollPayments, { global: { stubs: { teleport: true } } })
+  }
+
+  function createButtonOf(wrapper: ReturnType<typeof mount>) {
+    return wrapper.get('[data-test="create-payroll-payment-batch"]')
+  }
+
+  /*
+   * Uživatel 1. 10.: „hromadná platba šla do splatnosti 19. 10. a neovlivním to."
+   * Dřívější datum se smí vždy a pošle se serveru; výchozí volba nic neposílá.
+   */
+  it('pošle dřívější datum úhrady jen tehdy, když ho účetní zvolí', async () => {
+    m.liabilities.mockResolvedValue(liabilityList([{
+      ...(await m.liabilities()).items[0],
+      due_on: '2026-10-20',
+      payment_on: '2026-10-19',
+    }]))
+    const wrapper = mountPaymentsWithEditor()
+    await flushPromises()
+    await selectFirstLiability(wrapper)
+
+    expect(wrapper.get('[data-test="payment-date-mode-statutory"]').text())
+      .toContain('payroll.payments.payment_date.statutory_with_date')
+    await wrapper.get('[data-test="payment-date-mode-today"] input').setValue(true)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="payment-date-earlier"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="payment-date-late"]').exists()).toBe(false)
+    await createButtonOf(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(m.createBatch).toHaveBeenCalledWith(expect.objectContaining({
+      payment_date: '2026-09-15',
+      accept_late_payment: false,
+    }))
+  })
+
+  it('datum po splatnosti pustí jen s výslovným potvrzením', async () => {
+    const wrapper = mountPaymentsWithEditor()
+    await flushPromises()
+    await selectFirstLiability(wrapper)
+
+    // Závazek splatný 15. 8., dnes je 15. 9.: „Dnes" je po splatnosti.
+    await wrapper.get('[data-test="payment-date-mode-today"] input').setValue(true)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="payment-date-late"]').exists()).toBe(true)
+    expect(createButtonOf(wrapper).attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-test="payment-date-late-confirm"]').setValue(true)
+    await flushPromises()
+    expect(createButtonOf(wrapper).attributes('disabled')).toBeUndefined()
+    await createButtonOf(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(m.createBatch).toHaveBeenCalledWith(expect.objectContaining({
+      payment_date: '2026-09-15',
+      accept_late_payment: true,
+    }))
+  })
+
+  /*
+   * Staženou nebo bance předanou dávku jde zahodit, ale jen s potvrzením, že ji
+   * účetní v bankovnictví zrušila - jinak hrozí dvojí platba.
+   */
+  it('zahodí staženou dávku až po potvrzení zrušení v bance', async () => {
+    m.batches.mockResolvedValue({
+      period: '2026-08',
+      items: [{
+        id: 51,
+        batch_reference: 'payroll-batch:synthetic',
+        channel: 'bank',
+        export_format: 'abo',
+        planned_payment_date: '2026-10-19',
+        default_payment_date: '2026-10-19',
+        payment_date_mode: 'statutory',
+        period_from: '2026-09',
+        period_to: '2026-09',
+        currency_code: 'CZK',
+        declared_total_minor: 513_500,
+        declared_item_count: 3,
+        settled_minor: 0,
+        created_at: '2026-10-01 08:00:00',
+        discarded: false,
+        discarded_at: null,
+        handover_state: 'submitted',
+        exports: [],
+      }],
+    })
+    m.discardBatch.mockResolvedValue({
+      batch_id: 51,
+      handover_state: 'submitted',
+      discarded: true,
+      replayed: false,
+    })
+    const wrapper = mount(PayrollPayments, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    await wrapper.findAll('nav button')[1].trigger('click')
+    await wrapper.get('[data-test="batch-discard"]').trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.get('[data-test="batch-change-dialog"]')
+    expect(dialog.text()).toContain('payroll.payments.batch_change.handover_submitted')
+    // Popis dávky je lidský, ne interní reference.
+    expect(wrapper.get('[data-test="batch-change-subject"]').text()).toContain('9/2026')
+    expect(wrapper.get('[data-test="batch-change-subject"]').text()).not.toContain('payroll-batch:')
+    expect(wrapper.get('[data-test="batch-change-submit"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-test="batch-change-bank-confirm"]').setValue(true)
+    await wrapper.get('[data-test="batch-change-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(m.discardBatch).toHaveBeenCalledWith(51, { confirm_bank_cancellation: true })
+    expect(m.success).toHaveBeenCalledWith('payroll.payments.batch.discarded')
+  })
+
+  it('zahozenou dávku ukáže jako stopu bez akcí a dávku s úhradou nedá změnit', async () => {
+    m.batches.mockResolvedValue({
+      period: '2026-08',
+      items: [
+        {
+          id: 51,
+          batch_reference: 'payroll-batch:discarded',
+          channel: 'bank',
+          export_format: 'abo',
+          planned_payment_date: '2026-10-19',
+          currency_code: 'CZK',
+          declared_total_minor: 513_500,
+          declared_item_count: 3,
+          settled_minor: 0,
+          created_at: '2026-10-01 08:00:00',
+          discarded: true,
+          discarded_at: '2026-10-01 09:00:00',
+          handover_state: 'downloaded',
+          exports: [],
+        },
+        {
+          id: 52,
+          batch_reference: 'payroll-batch:settled',
+          channel: 'bank',
+          export_format: 'abo',
+          planned_payment_date: '2026-10-01',
+          currency_code: 'CZK',
+          declared_total_minor: 513_500,
+          declared_item_count: 3,
+          settled_minor: 513_500,
+          created_at: '2026-10-01 09:00:00',
+          discarded: false,
+          handover_state: 'downloaded',
+          exports: [],
+        },
+      ],
+    })
+    const wrapper = mount(PayrollPayments)
+    await flushPromises()
+    await wrapper.findAll('nav button')[1].trigger('click')
+
+    const desktop = wrapper.get('[data-layout="batch-desktop"]')
+    expect(desktop.find('[data-test="batch-discarded-badge"]').exists()).toBe(true)
+    expect(desktop.find('[data-test="batch-change-date"]').exists()).toBe(false)
+    expect(desktop.find('[data-test="batch-discard"]').exists()).toBe(false)
+    expect(desktop.find('[data-test="batch-settled-locked"]').exists()).toBe(true)
+  })
+
+  it('změní datum dávky a rovnou vyrobí nový soubor pro banku', async () => {
+    m.batches.mockResolvedValue({
+      period: '2026-08',
+      items: [{
+        id: 51,
+        batch_reference: 'payroll-batch:synthetic',
+        channel: 'bank',
+        export_format: 'abo',
+        planned_payment_date: '2026-10-19',
+        default_payment_date: '2026-10-19',
+        payment_date_mode: 'statutory',
+        currency_code: 'CZK',
+        declared_total_minor: 513_500,
+        declared_item_count: 3,
+        settled_minor: 0,
+        created_at: '2026-09-15 08:00:00',
+        discarded: false,
+        handover_state: 'none',
+        exports: [],
+      }],
+    })
+    m.rescheduleBatch.mockResolvedValue({
+      discarded_batch_id: 51,
+      handover_state: 'none',
+      batch: { batch_id: 51, planned_payment_date: '2026-09-15', declared_item_count: 3 },
+    })
+    const wrapper = mount(PayrollPayments, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    await wrapper.findAll('nav button')[1].trigger('click')
+    await wrapper.get('[data-test="batch-change-date"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="batch-change-handover"]').exists()).toBe(false)
+    m.generateExport.mockClear()
+    await wrapper.get('[data-test="batch-change-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(m.rescheduleBatch).toHaveBeenCalledWith(51, {
+      payment_date: '2026-09-15',
+      accept_late_payment: false,
+      confirm_bank_cancellation: false,
+    })
+    expect(m.generateExport).toHaveBeenCalledTimes(1)
   })
 })

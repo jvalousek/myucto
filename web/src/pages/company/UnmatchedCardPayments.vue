@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DateInput from '@/components/ui/DateInput.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRouter } from 'vue-router'
@@ -9,8 +10,18 @@ import {
   paymentCardsApi, type CardPaymentGroup, type CardPaymentRow, type CardWriteOffTarget, type UnmatchedCardPayments,
 } from '@/api/paymentCards'
 import { apiErrorMessage } from '@/api/errors'
+import { accountingApi, type ChartAccount } from '@/api/accounting'
+import { accountPickerOptions } from '@/utils/chartAccountOptions'
+import Modal from '@/components/ui/Modal.vue'
+import { btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
+import BankMatchModal from '@/components/bank/BankMatchModal.vue'
+import { useBankTransactionActions } from '@/composables/useBankTransactionActions'
+import type { BankTransaction } from '@/api/bank'
+
+/** Detail kreditní karty: jen nákupy tohoto úvěrového účtu. Bez něj jen platební karty. */
+const props = defineProps<{ creditCardAccountId?: number | null }>()
 
 const { t } = useI18n()
 const router = useRouter()
@@ -32,17 +43,60 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const uploadTarget = ref<CardPaymentRow | null>(null)
 
 const canUpload = computed(() => auth.canWrite('purchase_invoices.scan'))
-const canMatch = computed(() => auth.canWrite('bank.match'))
+const canMatch = computed(() => auth.canRead('bank') && auth.canWrite('bank.match'))
 const canManageCards = computed(() => auth.canWrite('settings.bank_accounts'))
 const canPost = computed(() => auth.canWrite('bank.post'))
+const bankActions = useBankTransactionActions({ reload: load, refresh: load })
 
-/** Uzavření platby bez dokladu: nedaňový náklad, nebo k tíži držitele karty. */
-async function writeOff(tx: CardPaymentRow, target: CardWriteOffTarget) {
-  if (!window.confirm(t(`payment_cards.unmatched.write_off_confirm_${target}`))) return
-  busyTx.value = tx.id
+function startManualMatch(tx: CardPaymentRow) {
+  if (!canMatch.value || busyTx.value !== null || loading.value) return
+  const transaction: BankTransaction = {
+    ...tx,
+    variable_symbol: null,
+    constant_symbol: null,
+    specific_symbol: null,
+    counterparty_account: null,
+    counterparty_bank: null,
+    bank_ref: null,
+    matched_invoice_id: null,
+    match_status: 'unmatched',
+    matched_at: null,
+  }
+  bankActions.startMatch(transaction)
+}
+
+/**
+ * Uzavření platby bez dokladu: nedaňový / daňový náklad, nebo k tíži držitele karty.
+ * Účet je výchozí z nastavení, dialog ale dovolí zvolit jiný (backend ho ověří: náklad
+ * třídy 5, u držitele 335/355/378, nikdy samotný mezičlen).
+ */
+const TARGET_PREFIXES: Record<CardWriteOffTarget, string[]> = {
+  expense: ['5'], expense_tax: ['5'], holder: ['335', '355', '378'],
+}
+const writeOffDialog = ref<{ tx: CardPaymentRow; target: CardWriteOffTarget; accountId: number | null } | null>(null)
+const accounts = ref<ChartAccount[]>([])
+const writeOffOptions = computed(() => {
+  const d = writeOffDialog.value
+  if (!d) return []
+  return accountPickerOptions(accounts.value, a => !a.is_synthetic || !accounts.value.some(c => c.parent_id === a.id))
+    .filter(a => TARGET_PREFIXES[d.target].some(p => a.account_code.startsWith(p)) && a.account_code !== d.tx.clearing_account)
+})
+
+async function openWriteOff(tx: CardPaymentRow, target: CardWriteOffTarget) {
+  writeOffDialog.value = { tx, target, accountId: null }
+  if (accounts.value.length === 0) {
+    try { accounts.value = await accountingApi.listAccounts() } catch { /* zůstane jen výchozí účet */ }
+  }
+}
+
+async function confirmWriteOff() {
+  const d = writeOffDialog.value
+  if (!d) return
+  busyTx.value = d.tx.id
   try {
-    const r = await paymentCardsApi.writeOff(tx.id, target)
+    const r = await paymentCardsApi.writeOff(d.tx.id, d.target, d.accountId)
     toast.success(t('payment_cards.unmatched.written_off', { account: r.account_code }))
+    writeOffDialog.value = null
     await load()
   } catch (err) {
     toast.error(apiErrorMessage(err, t('payment_cards.unmatched.write_off_failed')))
@@ -54,7 +108,10 @@ async function writeOff(tx: CardPaymentRow, target: CardWriteOffTarget) {
 async function load() {
   loading.value = true
   try {
-    data.value = await paymentCardsApi.unmatchedPayments({ from: from.value, to: to.value })
+    data.value = await paymentCardsApi.unmatchedPayments({
+      from: from.value, to: to.value,
+      ...(props.creditCardAccountId ? { credit_card_account_id: props.creditCardAccountId } : {}),
+    })
   } catch (e) {
     toast.error(apiErrorMessage(e, t('payment_cards.load_failed')))
   } finally {
@@ -64,6 +121,7 @@ async function load() {
 onMounted(load)
 
 function groupTitle(g: CardPaymentGroup): string {
+  if (g.credit_card) return t('payment_cards.unmatched.credit_card_group', { label: g.credit_card.label })
   return g.holder || g.card?.label || t('payment_cards.unmatched.unknown_holder')
 }
 function totals(g: CardPaymentGroup): string {
@@ -91,6 +149,15 @@ async function onFile(e: Event) {
   busyTx.value = tx.id
   try {
     const r = await paymentCardsApi.uploadReceipt(tx.id, file)
+    if ('stored' in r) {
+      // Bez AI: účtenka čeká v Příchozích dokladech (Dokumenty / Příchozí doklady / rok / měsíc).
+      const incoming = {
+        label: t('payment_cards.unmatched.open_incoming'),
+        handler: () => { void router.push({ name: 'purchase-invoice-submissions' }) },
+      }
+      toast.success(t(r.duplicate ? 'payment_cards.unmatched.stored_duplicate' : 'payment_cards.unmatched.stored', { folder: r.folder }), incoming)
+      return
+    }
     const open = {
       label: t('payment_cards.unmatched.open_document'),
       handler: () => { void router.push(`/purchase-invoices/${r.purchase_invoice_id}`) },
@@ -133,11 +200,11 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
     <form class="flex flex-wrap items-end gap-2 mb-4" @submit.prevent="load">
       <label class="flex flex-col text-xs text-neutral-600">
         {{ t('payment_cards.unmatched.from') }}
-        <input v-model="from" type="date" :class="INPUT" required />
+        <DateInput v-model="from" :class="INPUT" required />
       </label>
       <label class="flex flex-col text-xs text-neutral-600">
         {{ t('payment_cards.unmatched.to') }}
-        <input v-model="to" type="date" :class="INPUT" required />
+        <DateInput v-model="to" :class="INPUT" required />
       </label>
       <button type="submit" :class="[BTN_BASE, OUTLINE.primary]" class="whitespace-nowrap" :disabled="loading">
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -161,14 +228,18 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
           <div class="min-w-0">
             <div class="font-medium text-neutral-800 truncate">{{ groupTitle(g) }}</div>
             <div class="text-xs text-neutral-500">
-              <span v-if="g.card && g.holder">{{ g.card.label }} · </span>
-              <span class="font-mono">{{ t('payment_cards.masked', { last4: g.last4 }) }}</span>
+              <RouterLink v-if="g.credit_card" :to="{ name: 'credit-card-detail', params: { id: g.credit_card.id } }"
+                class="text-primary-700 hover:underline">{{ t('payment_cards.unmatched.credit_card_open') }}</RouterLink>
+              <template v-else>
+                <span v-if="g.card && g.holder">{{ g.card.label }} · </span>
+                <span class="font-mono">{{ t('payment_cards.masked', { last4: g.last4 }) }}</span>
+              </template>
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-3 text-sm">
             <span class="text-neutral-500 whitespace-nowrap">{{ t('payment_cards.unmatched.count', { n: g.count }) }}</span>
             <span class="font-semibold whitespace-nowrap">{{ totals(g) }}</span>
-            <RouterLink v-if="!g.card && canManageCards" :to="{ name: 'payment-card-new', query: { last4: g.last4 } }"
+            <RouterLink v-if="!g.card && !g.credit_card && canManageCards" :to="{ name: 'payment-card-new', query: { last4: g.last4 } }"
               :class="[BTN_BASE, OUTLINE.primary]" class="whitespace-nowrap">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" />
@@ -200,6 +271,12 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
                   <div v-if="tx.clearing_account" class="mt-0.5 font-mono text-neutral-500" data-testid="clearing-account">
                     {{ t('payment_cards.unmatched.clearing', { code: tx.clearing_account }) }}
                   </div>
+                  <button v-if="canMatch" type="button" class="mt-1 inline-flex items-center gap-1 rounded bg-warning-50 px-2 py-0.5 text-xs font-medium text-warning-700 hover:bg-warning-100 disabled:opacity-50"
+                    :disabled="busyTx !== null || loading" :title="t('bank.match_badge_hint')" data-testid="manual-match-desktop" @click="startManualMatch(tx)">
+                    <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link" /></svg>
+                    {{ t('bank.match_status.unmatched') }}
+                  </button>
+                  <span v-else class="mt-1 inline-block rounded bg-warning-50 px-2 py-0.5 text-xs font-medium text-warning-700">{{ t('bank.match_status.unmatched') }}</span>
                 </td>
                 <td class="px-3 py-2">
                   <div class="flex flex-wrap justify-end gap-2">
@@ -219,21 +296,28 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
                     </button>
                     <template v-if="canPost && tx.clearing_account">
                       <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
-                        :disabled="busyTx !== null" data-testid="write-off-expense" @click="writeOff(tx, 'expense')">
+                        :disabled="busyTx !== null" data-testid="write-off-expense" @click="openWriteOff(tx, 'expense')">
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                           <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
                         </svg>
                         {{ t('payment_cards.unmatched.write_off_expense') }}
                       </button>
                       <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
-                        :disabled="busyTx !== null" @click="writeOff(tx, 'holder')">
+                        :disabled="busyTx !== null" data-testid="write-off-expense-tax" @click="openWriteOff(tx, 'expense_tax')">
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+                        </svg>
+                        {{ t('payment_cards.unmatched.write_off_expense_tax') }}
+                      </button>
+                      <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
+                        :disabled="busyTx !== null" @click="openWriteOff(tx, 'holder')">
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                           <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.user" />
                         </svg>
                         {{ t('payment_cards.unmatched.write_off_holder') }}
                       </button>
                     </template>
-                    <RouterLink :to="{ name: 'bank-detail', params: { id: tx.statement_id } }"
+                    <RouterLink :to="{ name: 'bank-detail', params: { id: tx.statement_id }, query: { tx: String(tx.id) } }"
                       :class="[BTN_BASE, OUTLINE.neutral]" class="whitespace-nowrap">
                       <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" />
@@ -256,6 +340,12 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
             <div class="text-xs text-neutral-700 truncate">{{ tx.counterparty_name || tx.description || '—' }}</div>
             <div v-if="tx.vehicle_hint" class="text-xs" :class="tx.vehicle_hint.reason === 'ok' ? 'text-primary-700' : 'text-warning-700'"
               :title="t('payment_cards.unmatched.vehicle_hint_title')">{{ vehicleHint(tx) }}</div>
+            <button v-if="canMatch" type="button" class="inline-flex items-center gap-1 rounded bg-warning-50 px-2 py-0.5 text-xs font-medium text-warning-700 hover:bg-warning-100 disabled:opacity-50"
+              :disabled="busyTx !== null || loading" :title="t('bank.match_badge_hint')" data-testid="manual-match-mobile" @click="startManualMatch(tx)">
+              <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link" /></svg>
+              {{ t('bank.match_status.unmatched') }}
+            </button>
+            <span v-else class="inline-block rounded bg-warning-50 px-2 py-0.5 text-xs font-medium text-warning-700">{{ t('bank.match_status.unmatched') }}</span>
             <div class="flex flex-wrap gap-2">
               <button v-if="canUpload" type="button" :class="[BTN_BASE, OUTLINE.primary]" class="whitespace-nowrap"
                 :disabled="busyTx !== null" @click="pickReceipt(tx)">
@@ -273,14 +363,21 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
               </button>
               <template v-if="canPost && tx.clearing_account">
                 <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
-                  :disabled="busyTx !== null" @click="writeOff(tx, 'expense')">
+                  :disabled="busyTx !== null" @click="openWriteOff(tx, 'expense')">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
                   </svg>
                   {{ t('payment_cards.unmatched.write_off_expense') }}
                 </button>
                 <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
-                  :disabled="busyTx !== null" @click="writeOff(tx, 'holder')">
+                  :disabled="busyTx !== null" @click="openWriteOff(tx, 'expense_tax')">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+                  </svg>
+                  {{ t('payment_cards.unmatched.write_off_expense_tax') }}
+                </button>
+                <button type="button" :class="[BTN_BASE, OUTLINE.warning]" class="whitespace-nowrap"
+                  :disabled="busyTx !== null" @click="openWriteOff(tx, 'holder')">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.user" />
                   </svg>
@@ -292,5 +389,37 @@ const INPUT = 'h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface'
         </div>
       </section>
     </template>
+
+    <BankMatchModal :actions="bankActions" />
+
+    <Modal v-if="writeOffDialog" :title="t(`payment_cards.unmatched.write_off_${writeOffDialog.target}`)" width-class="max-w-lg"
+      data-testid="write-off-dialog" @close="writeOffDialog = null">
+      <div class="space-y-3 text-sm">
+        <p class="text-neutral-700">{{ t(`payment_cards.unmatched.write_off_confirm_${writeOffDialog.target}`) }}</p>
+        <p class="text-neutral-600">
+          {{ formatDate(writeOffDialog.tx.posted_at) }} · {{ writeOffDialog.tx.counterparty_name || '—' }} ·
+          <span class="font-medium">{{ formatMoney(writeOffDialog.tx.amount, writeOffDialog.tx.currency) }}</span>
+        </p>
+        <label class="block">
+          <span class="block text-neutral-700 mb-1">{{ t('payment_cards.unmatched.write_off_account') }}</span>
+          <select v-model="writeOffDialog.accountId" :class="INPUT" class="w-full" data-testid="write-off-account">
+            <option :value="null">{{ t('payment_cards.unmatched.write_off_account_default') }}</option>
+            <option v-for="a in writeOffOptions" :key="a.id" :value="a.id">{{ a.account_code }} - {{ a.name }}</option>
+          </select>
+        </label>
+      </div>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" @click="writeOffDialog = null">{{ t('common.cancel') }}</button>
+          <button type="button" :class="btnFilled('warning')" class="whitespace-nowrap" :disabled="busyTx !== null"
+            data-testid="write-off-confirm" @click="confirmWriteOff">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" :d="writeOffDialog.target === 'holder' ? ICONS.user : ICONS.archive" />
+            </svg>
+            {{ busyTx !== null ? t('common.saving') : t(`payment_cards.unmatched.write_off_${writeOffDialog.target}`) }}
+          </button>
+        </div>
+      </template>
+    </Modal>
   </div>
 </template>

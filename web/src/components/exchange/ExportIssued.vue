@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useYearOptions } from '@/composables/useYearOptions'
 import { btnOutline, ICONS } from '@/components/ui/buttonStyles'
+import { useAuthStore } from '@/stores/auth'
+import PohodaSchedulePanel from './PohodaSchedulePanel.vue'
 
 const { t, tm, rt } = useI18n()
+const auth = useAuthStore()
 
 type Format = 'pdf-zip' | 'isdoc' | 'pohoda' | 'stereo' | 'money_s3' | 'csv'
 type PeriodType = 'monthly' | 'quarterly'
@@ -77,10 +81,10 @@ async function downloadExport() {
     if (type.value) params.set('type', type.value)
     if (format.value === 'pdf-zip' && mergePdf.value) params.set('merge_pdf', '1')
     if (format.value === 'pdf-zip' && mergePdf.value && signPdf.value) params.set('sign_pdf', '1')
-    const url = `/api/admin/export?${params.toString()}`
+    const url = `/api/invoices/export?${params.toString()}`
 
     // fetch + Blob → trigger download. Posíláme X-Supplier-Id explicitně (není to axios).
-    const sid = localStorage.getItem('myinvoice.current_supplier_id') || ''
+    const sid = requestSupplierId() || ''
     const headers: Record<string, string> = {}
     if (/^\d+$/.test(sid)) headers['X-Supplier-Id'] = sid
     const resp = await fetch(url, { credentials: 'include', headers })
@@ -260,5 +264,7 @@ const monthLabel = (m: string): string => {
         </button>
       </div>
     </div>
+
+    <PohodaSchedulePanel v-if="auth.scheduledPohodaExportEnabled" />
   </div>
 </template>

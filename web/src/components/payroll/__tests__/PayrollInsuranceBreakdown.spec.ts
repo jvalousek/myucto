@@ -4,7 +4,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { PayrollRunResultPerson } from '@/api/payroll'
 import type { PayrollInsuranceBreakdown } from '@/api/payrollInsurance'
 
-vi.mock('vue-i18n', () => ({
+// Sdílené formátování (`useFormat`) táhne @/i18n se skutečným `createI18n`,
+// proto továrna původní modul rozprostírá a přepisuje jen `useI18n`.
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
     locale: ref('cs-CZ'),
     t: (key: string, params?: Record<string, unknown>) =>
@@ -261,6 +264,57 @@ describe('PayrollInsuranceBreakdown', () => {
     expect(wrapper.text()).not.toContain('regular-employment')
   })
 
+  /**
+   * Souběh účastných vztahů: pojistné se zaokrouhluje po vztazích (JMHZ
+   * kontrola 118), krok osoby neexistuje. Rozklad musí ukázat kroky vztahů,
+   * ne tvrdit, že revize mezikrok neuchovala.
+   */
+  it('shows the per-relationship steps of concurrent participating relationships', async () => {
+    const payload = fixture()
+    if (!payload.social.available) throw new Error('fixture')
+    const step = (input: number, output: number) => ({
+      label: 'monthly-employee-social-insurance-relationship',
+      input_minor_units: input,
+      rate: { decimal: '0.071', numerator: 71, denominator: 1000, scale: 3 },
+      unrounded_numerator: input * 71,
+      unrounded_denominator: 1000,
+      rounding_mode: 'ceil',
+      output_minor_units: output,
+    })
+    payload.social.employee = {
+      contribution_step: null,
+      before_discount_minor: 319_700,
+      discount_step: null,
+      working_pensioner_discount_minor: 0,
+      contribution_minor: 319_700,
+      relationships: [
+        {
+          relationship_id: 'employment:101',
+          capped_assessment_base_minor_units: 4_000_100,
+          before_discount_minor: 284_100,
+          working_pensioner_discount_minor: 0,
+          contribution_step: step(4_000_100, 284_008),
+          discount_step: null,
+        },
+        {
+          relationship_id: 'employment:102',
+          capped_assessment_base_minor_units: 500_100,
+          before_discount_minor: 35_600,
+          working_pensioner_discount_minor: 0,
+          contribution_step: step(500_100, 35_508),
+          discount_step: null,
+        },
+      ],
+    }
+    const wrapper = await mountWith(payload)
+
+    expect(wrapper.find('[data-testid="social-employee-step"]').exists()).toBe(false)
+    const steps = wrapper.get('[data-testid="social-employee-relationship-steps"]').text()
+    expect(steps).toContain('payroll.runs.insurance.employee_per_relationship')
+    expect(steps.match(/payroll\.runs\.insurance\.step_sentence/g)).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('payroll.runs.insurance.step_not_recorded')
+  })
+
   it('shows that the annual maximum capped the social base', async () => {
     const payload = fixture()
     if (!payload.social.available) throw new Error('fixture')
@@ -329,6 +383,89 @@ describe('PayrollInsuranceBreakdown', () => {
     expect(topUp).toContain(
       'payroll.runs.insurance.top_up_responsibility_source.statutory_default',
     )
+  })
+
+  /**
+   * Jednatel s odměnou pod minimem: převzatý program doplatek nepočítal, my ano
+   * (§ 3 odst. 6 a 10 z. 592/1992). Účetní musí u doplatku vidět PROČ vznikl
+   * a mít jedním kliknutím cestu k výjimce, kde se na osobu nevztahuje.
+   */
+  it('u doplatku vysvětlí proč a nabídne proklik na výjimky z minima na kartě osoby', async () => {
+    const payload = fixture()
+    if (!payload.health.available) throw new Error('fixture')
+    payload.health.minimum = {
+      ...payload.health.minimum,
+      top_up_applied: true,
+      top_up_base_minor: 1_130_000,
+    }
+    const wrapper = await mountWith(payload)
+
+    expect(wrapper.get('[data-testid="health-top-up-why"]').text())
+      .toBe('payroll.runs.insurance.health_top_up_why')
+    const link = wrapper.get('[data-testid="health-top-up-exemption-link"]')
+    expect(link.text()).toContain('payroll.runs.insurance.health_top_up_exemption_link')
+    expect(JSON.parse(link.attributes('data-to') ?? '{}')).toEqual({
+      name: 'payroll-people',
+      query: {
+        person: '31',
+        panel: 'statutory_evidence',
+        field: 'statutory.health_minimum_reductions',
+      },
+    })
+  })
+
+  it('u běžného zaměstnance ukáže doplatek jako varování s rozepsaným proč', async () => {
+    const payload = fixture()
+    if (!payload.health.available) throw new Error('fixture')
+    payload.health.minimum = { ...payload.health.minimum, top_up_applied: true, top_up_base_minor: 1_130_000 }
+    const wrapper = await mountWith(payload)
+
+    expect(wrapper.get('[data-testid="health-minimum-top-up"]').attributes('data-tone')).toBe('warning')
+    expect(wrapper.find('[data-testid="health-top-up-why-toggle"]').exists()).toBe(false)
+  })
+
+  it('u jednatele nebo společníka ukáže doplatek jako informaci a proč sbalí', async () => {
+    const payload = fixture()
+    if (!payload.health.available) throw new Error('fixture')
+    payload.health.minimum = { ...payload.health.minimum, top_up_applied: true, top_up_base_minor: 1_130_000 }
+    payload.health.relationships = payload.health.relationships.map(relationship => ({
+      ...relationship,
+      kind: 'corporate_body',
+    }))
+    const wrapper = await mountWith(payload)
+
+    const box = wrapper.get('[data-testid="health-minimum-top-up"]')
+    expect(box.attributes('data-tone')).toBe('info')
+    expect(box.classes()).not.toContain('bg-payroll-50')
+    const toggle = wrapper.get('[data-testid="health-top-up-why-toggle"]')
+    expect(toggle.element.tagName).toBe('DETAILS')
+    expect(toggle.attributes('open')).toBeUndefined()
+    expect(toggle.get('summary').text()).toBe('payroll.runs.insurance.health_top_up_why_toggle')
+    expect(wrapper.get('[data-testid="health-top-up-why"]').text())
+      .toBe('payroll.runs.insurance.health_top_up_why_detail')
+    expect(wrapper.find('[data-testid="health-top-up-exemption-link"]').exists()).toBe(true)
+  })
+
+  it('bez doplatku proklik na výjimky nenabízí', async () => {
+    const wrapper = await mountWith(fixture())
+
+    expect(wrapper.find('[data-testid="health-top-up-exemption-link"]').exists()).toBe(false)
+  })
+
+  it('vypíše výjimky, které minimum snížily, i s obdobím', async () => {
+    const payload = fixture()
+    if (!payload.health.available) throw new Error('fixture')
+    payload.health.minimum = {
+      ...payload.health.minimum,
+      reduction_evidence: [
+        { from: '2026-06-01', to: '2026-06-30', reason: 'state_insured', evidence_reference: 'social_discount_claim:7' },
+      ],
+    }
+    const wrapper = await mountWith(payload)
+
+    const list = wrapper.get('[data-testid="health-minimum-reductions"]').text()
+    expect(list).toContain('payroll.runs.insurance.health_minimum_reductions_title')
+    expect(list).toContain('payroll.people.statutory_evidence.option.reason.state_insured')
   })
 
   it('u starší revize bez zaznamenaného původu nedomýšlí, čím byl doplatek podložený', async () => {

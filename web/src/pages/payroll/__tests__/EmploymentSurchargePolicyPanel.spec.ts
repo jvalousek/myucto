@@ -12,6 +12,7 @@ vi.mock('@/api/payroll', () => ({
     createEmploymentSurchargePolicy: vi.fn(),
     updateEmploymentSurchargePolicy: vi.fn(),
     closeEmploymentSurchargePolicy: vi.fn(),
+    moveEmploymentSurchargePolicyStart: vi.fn(),
   },
 }))
 
@@ -122,6 +123,12 @@ function policy(): PayrollEmploymentSurchargePolicy {
     night_rate_bp: null,
     weekend_rate_bp: null,
     difficult_environment_rate_bp: null,
+    // Sjednání procentem — pevná částka za hodinu (migrace 1845) je prázdná.
+    overtime_fixed_hourly_minor: null,
+    holiday_fixed_hourly_minor: null,
+    night_fixed_hourly_minor: null,
+    weekend_fixed_hourly_minor: null,
+    difficult_environment_fixed_hourly_minor: null,
     agreement_reference: 'KS čl. 12',
     note: null,
     row_version: 1,
@@ -255,7 +262,6 @@ describe('EmploymentSurchargePolicyPanel', () => {
     await wrapper.find('[data-test="surcharge-policy-edit"]').trigger('click')
     const validFrom = wrapper.get('[data-test="surcharge-policy-valid-from"]')
     expect((validFrom.element as HTMLInputElement).value).toBe('01. 01. 2026')
-    expect(validFrom.attributes('disabled')).toBeDefined()
 
     await wrapper.find('[data-test="surcharge-policy-rate-overtime"]').setValue('35')
     await wrapper.find('[data-test="surcharge-policy-form"]').trigger('submit')
@@ -271,6 +277,49 @@ describe('EmploymentSurchargePolicyPanel', () => {
       .not.toHaveProperty('valid_from')
     expect(payrollApi.createEmploymentSurchargePolicy).not.toHaveBeenCalled()
     expect(payrollApi.closeEmploymentSurchargePolicy).not.toHaveBeenCalled()
+    expect(payrollApi.moveEmploymentSurchargePolicyStart).not.toHaveBeenCalled()
+  })
+
+  it('posunutý začátek otevřené verze pošle zvlášť a opravu s verzí z odpovědi', async () => {
+    vi.mocked(payrollApi.employmentSurchargePolicies).mockResolvedValue(response([{ ...policy(), valid_from: '2026-04-01' }]))
+    vi.mocked(payrollApi.moveEmploymentSurchargePolicyStart)
+      .mockResolvedValue({ ...policy(), valid_from: '2026-04-15', row_version: 2 })
+    const wrapper = await mountPanel()
+
+    await wrapper.find('[data-test="surcharge-policy-edit"]').trigger('click')
+    await wrapper.find('[data-test="surcharge-policy-valid-from"]').setValue('2026-04-15')
+    await wrapper.find('[data-test="surcharge-policy-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(payrollApi.moveEmploymentSurchargePolicyStart).toHaveBeenCalledWith(10, 5, { valid_from: '2026-04-15', row_version: 1 })
+    expect(payrollApi.updateEmploymentSurchargePolicy).toHaveBeenCalledWith(10, 5, expect.objectContaining({ row_version: 2 }))
+  })
+
+  it('u starší verze posune začátek a chybu serveru ukáže u ní', async () => {
+    const older = { ...policy(), id: 4, valid_from: '2026-01-01', valid_to: '2026-03-31', row_version: 3 }
+    const current = { ...policy(), valid_from: '2026-04-01' }
+    vi.mocked(payrollApi.employmentSurchargePolicies).mockResolvedValue(response([current, older]))
+    vi.mocked(payrollApi.moveEmploymentSurchargePolicyStart).mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { error: { code: 'surcharge_policy_history_locked', message: 'Mzdový běh za 02/2026 už podle ní počítal.' } } },
+    })
+    const wrapper = await mountPanel()
+
+    await wrapper.get('[data-test="surcharge-policy-move-4"]').trigger('click')
+    await wrapper.get('[data-test="surcharge-policy-move-date"]').setValue('2026-02-01')
+    await wrapper.get('[data-test="surcharge-policy-move-save"]').trigger('click')
+    await flushPromises()
+
+    expect(payrollApi.moveEmploymentSurchargePolicyStart).toHaveBeenCalledWith(10, 4, { valid_from: '2026-02-01', row_version: 3 })
+    expect(wrapper.get('[data-test="surcharge-policy-move-error"]').text()).toContain('02/2026')
+
+    vi.mocked(payrollApi.moveEmploymentSurchargePolicyStart).mockResolvedValueOnce({ ...older, valid_from: '2026-02-15' })
+    await wrapper.get('[data-test="surcharge-policy-move-date"]').setValue('2026-02-15')
+    await wrapper.get('[data-test="surcharge-policy-move-save"]').trigger('click')
+    await flushPromises()
+
+    expect(toastMocks.success).toHaveBeenCalledWith('payroll.people.surcharge_policy.start_moved')
+    expect(wrapper.find('[data-test="surcharge-policy-move-form-4"]').exists()).toBe(false)
   })
 
   it('ukončí platnost jedním Uložit a použije verzi z odpovědi opravy', async () => {
@@ -332,6 +381,41 @@ describe('EmploymentSurchargePolicyPanel', () => {
     expect(wrapper.find('[data-test="surcharge-policy-error"]').text())
       .toContain('payroll.people.surcharge_policy.history_locked_error')
     expect(payrollApi.employmentSurchargePolicies).toHaveBeenCalledTimes(2)
+  })
+
+  it('sjednaná odměna za pohotovost jde v bázových bodech, pod 10 % se neuloží', async () => {
+    vi.mocked(payrollApi.employmentSurchargePolicies).mockResolvedValue({
+      ...response(),
+      standby: { section: '§ 140', component_code: 'ODMENA_POHOTOVOST', statutory_rate_basis_points: 1000 },
+    })
+    const wrapper = await mountPanel()
+    await wrapper.find('[data-test="surcharge-policy-add"]').trigger('click')
+
+    await wrapper.find('[data-test="surcharge-policy-standby-rate"]').setValue('5')
+    const save = wrapper.get('[data-test="surcharge-policy-save"]')
+    expect(save.attributes('disabled')).toBeDefined()
+    expect(save.attributes('title')).toContain('payroll.people.surcharge_policy.standby.invalid')
+    await wrapper.find('[data-test="surcharge-policy-form"]').trigger('submit')
+    await flushPromises()
+    expect(payrollApi.createEmploymentSurchargePolicy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="surcharge-policy-standby-invalid"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="surcharge-policy-standby-rate"]').setValue('15')
+    await wrapper.find('[data-test="surcharge-policy-form"]').trigger('submit')
+    await flushPromises()
+    expect(payrollApi.createEmploymentSurchargePolicy).toHaveBeenCalledWith(10, expect.objectContaining({
+      standby_rate_bp: 1500,
+    }))
+  })
+
+  it('prázdná odměna za pohotovost znamená zákonné minimum a posílá se jako null', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.find('[data-test="surcharge-policy-add"]').trigger('click')
+    await wrapper.find('[data-test="surcharge-policy-form"]').trigger('submit')
+    await flushPromises()
+    expect(payrollApi.createEmploymentSurchargePolicy).toHaveBeenCalledWith(10, expect.objectContaining({
+      standby_rate_bp: null,
+    }))
   })
 
   it('bez práva zápisu je přidání zašedlé a důvod je vidět', async () => {

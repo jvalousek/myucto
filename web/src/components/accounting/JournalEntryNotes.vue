@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { formatDate } from '@/composables/useFormat'
 import { accountingApi, type JournalNote } from '@/api/accounting'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import CollapsibleSection from '@/components/ui/CollapsibleSection.vue'
 
 /**
  * Poznámky k účetnímu zápisu (1:N).
@@ -20,16 +21,27 @@ import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
  * těch generovaných ze zdrojového dokladu, kde je popis read-only — v tom je
  * celý smysl téhle featury.
  */
-const props = defineProps<{ entryId: number }>()
+const props = withDefaults(defineProps<{
+  entryId: number
+  /** Otevřít i bez poznámek — dialog „Poznámka" z bankovního pohybu je tu kvůli psaní. */
+  defaultOpen?: boolean
+}>(), { defaultOpen: false })
+const emit = defineEmits<{
+  /** Počet poznámek ven — nadřazená sekce podle něj pozná, že něco obsahuje. */
+  (e: 'count', n: number): void
+  /** Aktuální seznam po každé změně — řádek bankovního pohybu ho ukazuje bez přenačtení stránky. */
+  (e: 'changed', notes: JournalNote[]): void
+}>()
 
 const { t } = useI18n()
 const auth = useAuthStore()
 const toast = useToast()
 
-const open = ref(false)
+const open = ref(props.defaultOpen)
 const loading = ref(false)
 const loaded = ref(false)
 const notes = ref<JournalNote[]>([])
+watch(notes, list => emit('changed', list), { deep: true })
 
 const draft = ref('')
 const draftPinned = ref(false)
@@ -40,8 +52,8 @@ const editDraft = ref('')
 const canWrite = computed(() => auth.canWrite('accounting'))
 const MAX_LENGTH = 5000
 
-async function toggle() {
-  open.value = !open.value
+async function toggle(isOpen: boolean) {
+  open.value = isOpen
   if (open.value && !loaded.value) await reload(true)
 }
 
@@ -51,7 +63,6 @@ async function toggle() {
  */
 onMounted(async () => {
   await reload()
-  if (notes.value.length > 0) open.value = true
 })
 
 async function reload(withSpinner = false) {
@@ -59,6 +70,7 @@ async function reload(withSpinner = false) {
   try {
     notes.value = await accountingApi.listJournalNotes(props.entryId)
     loaded.value = true
+    emit('count', notes.value.length)
   } catch (e: any) {
     toast.error(e?.response?.data?.error?.message || t('common.error'))
   } finally {
@@ -138,6 +150,25 @@ async function removeNote(n: JournalNote) {
   }
 }
 
+/**
+ * Rozepsaná (neuložená) poznámka — nová nebo upravovaná. Dialog, který poznámky vkládá
+ * (Přeúčtovat), ji uloží svým hlavním tlačítkem, ať se napsaný text neztratí jen proto,
+ * že uživatel neklikl na „Přidat poznámku".
+ */
+const hasPending = computed(() => draft.value.trim() !== ''
+  || (editingId.value !== null && editDraft.value.trim() !== ''
+    && editDraft.value.trim() !== (notes.value.find(n => n.id === editingId.value)?.body ?? '').trim()))
+
+async function savePending(): Promise<void> {
+  if (editingId.value !== null) {
+    const edited = notes.value.find(n => n.id === editingId.value)
+    if (edited) await saveEdit(edited)
+  }
+  if (draft.value.trim() !== '') await addNote()
+}
+
+defineExpose({ hasPending, savePending, isSaving: saving })
+
 function metaLine(n: JournalNote): string {
   const who = n.created_by_name || t('accounting.journal.notes.unknown_user')
   const base = `${who} · ${formatDate(n.created_at)}`
@@ -148,18 +179,9 @@ function metaLine(n: JournalNote): string {
 </script>
 
 <template>
-  <div class="border-t border-neutral-200 pt-3">
-    <button type="button" class="cursor-pointer text-xs font-medium text-neutral-500 inline-flex items-center gap-1.5 hover:text-neutral-700"
-      @click="toggle">
-      <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" />
-      </svg>
-      {{ t('accounting.journal.notes.title') }}
-      <span v-if="loaded && notes.length" class="rounded-full bg-neutral-200 px-1.5 text-[11px] text-neutral-700">{{ notes.length }}</span>
-      <span class="inline-block transition-transform text-neutral-400" :class="{ 'rotate-90': open }">▸</span>
-    </button>
-
-    <div v-if="open" class="mt-3">
+  <CollapsibleSection :title="t('accounting.journal.notes.title')" :icon="ICONS.doc"
+    :count="loaded ? notes.length : null" :default-open="defaultOpen" @toggle="toggle">
+    <div>
       <div v-if="loading" class="text-sm text-neutral-500">{{ t('common.loading') }}</div>
 
       <template v-else>
@@ -230,5 +252,5 @@ function metaLine(n: JournalNote): string {
         </div>
       </template>
     </div>
-  </div>
+  </CollapsibleSection>
 </template>

@@ -13,12 +13,17 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Ai\AiDpaGate;
 use MyInvoice\Service\Ai\AiProviderHttpClient;
 use MyInvoice\Service\Ai\LlmClassifierRouter;
+use MyInvoice\Service\Ai\OllamaEndpointGuard;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Import\AnthropicClient;
 use MyInvoice\Service\Import\AzureOpenAiClient;
 use MyInvoice\Service\Import\GeminiClient;
 use MyInvoice\Service\Import\LlmProviderRegistry;
+use MyInvoice\Service\Import\OllamaClient;
 use MyInvoice\Service\Import\OpenAiClient;
+use MyInvoice\Service\Import\PdfIsdocExtractor;
+use MyInvoice\Service\Import\PdfPageRasterizer;
+use MyInvoice\Service\Import\PdfTotalExtractor;
 use MyInvoice\Service\Import\ResidencyPolicy;
 use PDO;
 use PDOStatement;
@@ -28,7 +33,7 @@ use Psr\Log\NullLogger;
 
 /**
  * §12b — auto-escalace bank_tx kontace Haiku→Sonnet. Ověřuje, že při nepoužitelné
- * (nízkojisté) odpovědi Haiku se právě JEDNOU zopakuje dotaz na claude-sonnet-5 a
+ * (nízkojisté) odpovědi Haiku se právě JEDNOU zopakuje dotaz na claude-sonnet-5-5 a
  * použije se jeho odpověď; a naopak že při použitelné odpovědi Haiku se neescaluje.
  */
 #[AllowMockObjectsWithoutExpectations]
@@ -69,22 +74,25 @@ final class LlmClassifierRouterEscalationTest extends TestCase
         $crypto->method('decrypt')->willReturn('sk-ant-' . str_repeat('a', 40));
         $logger = new NullLogger();
 
+        $ollama = new OllamaClient($conn, $crypto, $logger, new OllamaEndpointGuard(static fn (): array => [], ''),
+            new PdfPageRasterizer($logger, false, ''), new PdfTotalExtractor(new PdfIsdocExtractor()));
         $registry = new LlmProviderRegistry(
             new AnthropicClient($conn, $crypto, $logger),
             new AzureOpenAiClient($conn, $crypto, $logger),
             new OpenAiClient($conn, $crypto, $logger),
             new GeminiClient($conn, $crypto, $logger),
+            $ollama,
         );
-        $client = new AiProviderHttpClient($conn, $registry, new ResidencyPolicy(), new AiDpaGate($conn), $logger, $http);
+        $client = new AiProviderHttpClient($conn, $registry, new ResidencyPolicy(), new AiDpaGate($conn, $ollama), $logger, $http);
 
         return new LlmClassifierRouter($conn, $client, $logger);
     }
 
     /** @param array<string,mixed> $input */
-    private function anthropicResponse(string $model, array $input): Response
+    private function anthropicResponse(string $model, array $input, bool $structured = false): Response
     {
         return new Response(200, [], (string) json_encode([
-            'content' => [['type' => 'tool_use', 'input' => $input]],
+            'content' => [$structured ? ['type' => 'text', 'text' => json_encode($input)] : ['type' => 'tool_use', 'input' => $input]],
             'model' => $model,
             'usage' => ['input_tokens' => 100, 'output_tokens' => 20],
         ]));
@@ -105,10 +113,10 @@ final class LlmClassifierRouterEscalationTest extends TestCase
                 'debit_account' => '518000', 'credit_account' => '221000',
                 'operation_type' => 'fee', 'confidence' => 0.1, 'reasoning' => 'haiku guess',
             ]),
-            $this->anthropicResponse('claude-sonnet-5', [
+            $this->anthropicResponse('claude-sonnet-5-5', [
                 'debit_account' => '518000', 'credit_account' => '221000',
                 'operation_type' => 'fee', 'confidence' => 0.9, 'reasoning' => 'sonnet confident',
-            ]),
+            ], true),
         ]);
         $requests = [];
         $router = $this->router($mock, $requests);
@@ -117,11 +125,38 @@ final class LlmClassifierRouterEscalationTest extends TestCase
 
         self::assertCount(2, $requests, 'právě jedno zopakování (žádná smyčka)');
         self::assertSame('claude-haiku-4-5', $this->modelOf($requests[0]), 'první pokus na Haiku');
-        self::assertSame('claude-sonnet-5', $this->modelOf($requests[1]), 'escalace na Sonnet');
+        self::assertSame('claude-sonnet-5-5', $this->modelOf($requests[1]), 'escalace na Sonnet');
         self::assertTrue($result['ok']);
         self::assertTrue($result['escalated'] ?? false);
-        self::assertSame('claude-sonnet-5', $result['model']);
+        self::assertSame('claude-sonnet-5-5', $result['model']);
         self::assertSame(0.36, $result['confidence']);
+        self::assertSame(0.9, $result['raw_confidence'], 'raw jistota se vrací vedle škálované');
+    }
+
+    /**
+     * Jeden práh v raw jednotkách (AiConfidence::MIN_RAW = 0,5). Dřív router eskaloval až
+     * pod raw 0,3, zatímco služba zahazovala vše pod raw 0,5 — odpověď 0,4 tak skončila
+     * zahozená, aniž by se zkusil silnější model.
+     */
+    public function testEscalatesBelowUnifiedRawThreshold(): void
+    {
+        $mock = new MockHandler([
+            $this->anthropicResponse('claude-haiku-4-5', [
+                'debit_account' => '518000', 'credit_account' => '221000',
+                'operation_type' => 'fee', 'confidence' => 0.4, 'reasoning' => 'haiku unsure',
+            ]),
+            $this->anthropicResponse('claude-sonnet-5-5', [
+                'debit_account' => '518000', 'credit_account' => '221000',
+                'operation_type' => 'fee', 'confidence' => 0.97, 'reasoning' => 'sonnet confident',
+            ], true),
+        ]);
+        $requests = [];
+        $result = $this->router($mock, $requests)->classifyBankTransaction(1, ['direction' => 'out'], []);
+
+        self::assertCount(2, $requests);
+        self::assertTrue($result['ok']);
+        self::assertSame(0.97, $result['raw_confidence']);
+        self::assertSame(\MyInvoice\Service\Ai\AiConfidence::stored(0.97), $result['confidence']);
     }
 
     public function testDoesNotEscalateWhenHaikuUsable(): void

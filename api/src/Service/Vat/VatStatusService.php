@@ -30,6 +30,20 @@ final class VatStatusService
         return self::payerAt($this->db->pdo(), $supplierId, $date);
     }
 
+    /** Nulová sazba „osvobozeno" platná k datu: tu nesou řádky neplátce. `null` = číselník ji nemá. */
+    public static function exemptRateIdAt(\PDO $pdo, string $date): ?int
+    {
+        $stmt = $pdo->prepare(
+            'SELECT id FROM vat_rates
+              WHERE rate_percent = 0 AND is_reverse_charge = 0
+                AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?)
+              ORDER BY valid_from DESC LIMIT 1'
+        );
+        $stmt->execute([$date, $date]);
+        $id = $stmt->fetchColumn();
+        return $id === false ? null : (int) $id;
+    }
+
     /**
      * Statická varianta {@see isVatPayerAt()} pro kontexty bez DI kontejneru
      * (statické buildery jako EpoSupplierBlockBuilder, bin skripty). Táž SQL
@@ -123,6 +137,18 @@ final class VatStatusService
         return "COALESCE((SELECT h.is_vat_payer FROM supplier_vat_status_history h
                  WHERE h.supplier_id = {$supplierIdSql} AND h.effective_from <= {$dateSql}
                  ORDER BY h.effective_from DESC, h.id DESC LIMIT 1), {$fallbackSql})";
+    }
+
+    /**
+     * SQL varianta {@see payerDuring()}: plátce k prvnímu dni intervalu, nebo se jím
+     * stal kdykoli během něj. Argumenty jsou SQL fragmenty jako u {@see payerAtExpr()}.
+     */
+    public static function payerDuringExpr(string $supplierIdSql, string $fromSql, string $toSql, string $fallbackSql): string
+    {
+        return '(' . self::payerAtExpr($supplierIdSql, $fromSql, $fallbackSql) . " = 1
+                OR EXISTS (SELECT 1 FROM supplier_vat_status_history hd
+                            WHERE hd.supplier_id = {$supplierIdSql} AND hd.effective_from > {$fromSql}
+                              AND hd.effective_from <= {$toSql} AND hd.is_vat_payer = 1))";
     }
 
     /**

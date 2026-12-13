@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll\Import\Attendance;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAttendanceImportRepository;
+use MyInvoice\Repository\Payroll\PayrollComponentRepository;
 use MyInvoice\Repository\Payroll\PayrollInputRepository;
 use MyInvoice\Repository\Payroll\PayrollQuickInputRepository;
 use MyInvoice\Service\Payroll\Absence\ImportAbsenceCompensationRates;
@@ -48,7 +48,7 @@ final class AttendanceAbsenceCompensationTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         if (!$db instanceof Connection) {
             throw new \RuntimeException('Připojení k databázi není dostupné.');
@@ -100,8 +100,9 @@ final class AttendanceAbsenceCompensationTest extends TestCase
 
         $inputs = $this->inputs($employmentId);
         self::assertSame([
-            'doctor_hours' => ['NAHRADA_MZDY', 62_500, 2_500, 'draft'],
-            'obstacle_employer_hours' => ['NAHRADA_MZDY', 160_000, 8_000, 'draft'],
+            // Vlastní složky: v hlášení kolonky 10341 a 10340, ne jen úhrn 10337.
+            'doctor_hours' => ['NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC', 62_500, 2_500, 'draft'],
+            'obstacle_employer_hours' => ['NAHRADA_MZDY_PREKAZKY_ZAMESTNAVATEL', 160_000, 8_000, 'draft'],
             'vacation_hours' => ['NAHRADA_MZDY_DOVOLENA', 400_000, 16_000, 'draft'],
         ], array_map(
             static fn (array $row): array => [$row['component_code'], (int) $row['amount_minor'], (int) $row['quantity_milliunits'], $row['status']],
@@ -222,7 +223,9 @@ final class AttendanceAbsenceCompensationTest extends TestCase
     }
 
     /**
-     * 42 000 Kč × (10 560 − 3 030) / 10 560 = 29 948,86 Kč → 29 949 Kč.
+     * Červenec 2026: odpracovává se 176 h, měsíční mzda ale kryje i svátek 6. 7.
+     * (§ 115 odst. 3 ZP), takže se krátí z fondu 184 h = 11 040 minut.
+     * 42 000 Kč × (11 040 − 3 030) / 11 040 = 30 472,83 Kč → 30 473 Kč.
      * Nahrazeno: dovolená 960, lékař + překážka 630, nemoc 1 440 minut.
      */
     public function testQuickInputBaseIsProratedFromImportSummary(): void
@@ -233,12 +236,12 @@ final class AttendanceAbsenceCompensationTest extends TestCase
         $row = $this->quickRow($employmentId);
 
         self::assertFalse($row['base_requires_entry']);
-        self::assertSame(2_994_900, $row['base_amount_minor']);
+        self::assertSame(3_047_300, $row['base_amount_minor']);
         self::assertSame([
-            'fund_minutes' => 10_560,
+            'fund_minutes' => 11_040,
             'replaced_minutes' => 3_030,
             'replaced_minutes_by_title' => ['vacation' => 960, 'sickness_compensation' => 1_440, 'paid_obstacle' => 630],
-            'amount_minor' => 2_994_900,
+            'amount_minor' => 3_047_300,
         ], $row['base_proration']);
     }
 
@@ -261,13 +264,99 @@ final class AttendanceAbsenceCompensationTest extends TestCase
     {
         $employmentId = $this->employment('NAH-9');
         $hours = $this->hours();
-        $hours['fund_hours'] = 184_000;
+        $hours['fund_hours'] = 192_000;
         $this->writtenBatch($employmentId, $hours);
 
         $row = $this->quickRow($employmentId);
 
         self::assertTrue($row['base_requires_entry']);
         self::assertSame('import_fund_mismatch', $row['base_proration_unsupported_reason']);
+    }
+
+    /**
+     * Fond z podkladů se svátkem v jinak pracovní den (6. 7. 2026): 176 + 8 = 184 h,
+     * stejně jako fond měsíčního hlášení. Je to týž rozvrh, krácení proto proběhne
+     * a počítá se z téhož fondu včetně svátku jako u souhrnu, který svátek neuvádí.
+     */
+    public function testQuickInputAcceptsImportedFundIncludingHoliday(): void
+    {
+        $employmentId = $this->employment('NAH-9B');
+        $hours = $this->hours();
+        $hours['fund_hours'] = 184_000;
+        $hours['holiday_hours'] = 8_000;
+        $this->writtenBatch($employmentId, $hours);
+
+        $row = $this->quickRow($employmentId);
+
+        self::assertFalse($row['base_requires_entry'], (string) ($row['base_proration_unsupported_reason'] ?? ''));
+        self::assertSame(3_047_300, $row['base_amount_minor']);
+        self::assertSame(11_040, $row['base_proration']['fund_minutes']);
+    }
+
+    /**
+     * Svátek u mzdy za hodiny: náhrada ve výši průměru (§ 115 odst. 3 ZP), 8 h × 250 Kč.
+     * Jen na výslovnou žádost volajícího a jen vztahu bez předpisu měsíční mzdy.
+     */
+    public function testHolidayCompensationOnlyWithoutMonthlyWageAndOnlyWhenAsked(): void
+    {
+        $hourly = $this->employment('NAH-SV1');
+        $monthly = $this->employment('NAH-SV2');
+        $this->approvedAverage($hourly);
+        $this->approvedAverage($monthly);
+        $this->monthlyWageRecurring($monthly);
+        $hours = ['worked_hours' => 168_000, 'fund_hours' => 184_000, 'holiday_hours' => 8_000];
+
+        $plain = $this->writtenBatch($hourly, $hours);
+        $this->materializer->materializeFromBatch($this->supplierId, $plain, $this->userId);
+        self::assertArrayNotHasKey('holiday_hours', $this->inputs($hourly), 'Bez žádosti volajícího se za svátek nic nepočítá.');
+
+        $this->materializer->materializeFromBatch($this->supplierId, $plain, $this->userId, holidayWithoutMonthlyWage: true);
+        $holiday = $this->inputs($hourly)['holiday_hours'] ?? null;
+        self::assertIsArray($holiday);
+        self::assertSame('NAHRADA_MZDY_SVATEK', $holiday['component_code']);
+        self::assertSame(200_000, (int) $holiday['amount_minor']);
+
+        $monthlyBatch = $this->writtenBatch($monthly, $hours);
+        $this->materializer->materializeFromBatch($this->supplierId, $monthlyBatch, $this->userId, holidayWithoutMonthlyWage: true);
+        self::assertArrayNotHasKey('holiday_hours', $this->inputs($monthly), 'Měsíční mzda se za svátek nekrátí, náhrada nevzniká.');
+    }
+
+    /**
+     * Placené volno (§ 199 ZP) jen na výslovnou žádost volajícího, jehož zdroj hodiny vede
+     * jako placené: 6 h × 250 Kč × 100 %. Bez ní zůstává mezi hodinami bez náhrady.
+     */
+    public function testPaidEmployeeObstacleOnlyWhenAsked(): void
+    {
+        $employmentId = $this->employment('NAH-PV1');
+        $this->approvedAverage($employmentId);
+        $importId = $this->writtenBatch($employmentId, ['worked_hours' => 162_000, 'fund_hours' => 168_000, 'obstacle_employee_hours' => 6_000]);
+
+        $plain = $this->materializer->materializeFromBatch($this->supplierId, $importId, $this->userId);
+        self::assertSame(['obstacle_employee_hours'], array_column($plain['skipped'], 'meaning'));
+        self::assertSame([], $this->inputs($employmentId));
+
+        $paid = $this->materializer->materializeFromBatch($this->supplierId, $importId, $this->userId, paidEmployeeObstacle: true);
+        self::assertSame([], $paid['skipped'], (string) json_encode($paid, JSON_UNESCAPED_UNICODE));
+        $input = $this->inputs($employmentId)['obstacle_employee_hours'] ?? null;
+        self::assertIsArray($input);
+        self::assertSame('NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC', $input['component_code']);
+        self::assertSame(150_000, (int) $input['amount_minor']);
+        $trace = json_decode((string) $input['source_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(100, $trace['rate_percent']);
+        self::assertSame('zp-199-1+nv-590-2006', $trace['entitlement_basis']);
+    }
+
+    private function monthlyWageRecurring(int $employmentId): void
+    {
+        $this->service(PayrollComponentRepository::class)->ensureDefaults($this->supplierId);
+        $insert = $this->db->pdo()->prepare(
+            "INSERT INTO payroll_recurring_components
+                (supplier_id, employment_id, component_id, calculation_kind, amount_minor, valid_from, allocation_rule, is_active, created_by)
+             SELECT ?, ?, id, 'fixed_amount', ?, '2026-01-01', 'calendar_days', 1, ?
+               FROM payroll_component_definitions WHERE supplier_id = ? AND component_kind = 'base_wage' ORDER BY id LIMIT 1",
+        );
+        $insert->execute([$this->supplierId, $employmentId, self::MONTHLY_GROSS, $this->userId, $this->supplierId]);
+        self::assertSame(1, $insert->rowCount(), 'Předpis měsíční mzdy se nezaložil.');
     }
 
     public function testQuickInputImportMonthWithoutAbsenceKeepsAgreedWage(): void

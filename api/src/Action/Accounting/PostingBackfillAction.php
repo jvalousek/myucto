@@ -4,10 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Accounting;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
-use MyInvoice\Infrastructure\Config\RuntimePaths;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Security\AccessLevel;
@@ -62,8 +60,18 @@ final class PostingBackfillAction
             $this->jobs->listForTenant($supplierId, 'document_backfill', limit: 5),
         );
 
+        $pending = $this->pending->count($supplierId);
+
         return Json::ok($response, [
-            'pending' => $this->pending->count($supplierId),
+            'pending' => $pending,
+            // Stav pro stránku: `all_posted` = nic nečeká, `backfill` = je co doúčtovat,
+            // `manual_only` = faktury jsou zaúčtované, zbytek čeká na ruční zaúčtování
+            // (banka, pokladna, zápočty), které tahle úloha nedělá.
+            'state'   => match (true) {
+                $pending['backfill_total'] > 0 => 'backfill',
+                $pending['manual_total'] > 0   => 'manual_only',
+                default                        => 'all_posted',
+            },
             'jobs'    => $jobs,
         ]);
     }
@@ -115,12 +123,9 @@ final class PostingBackfillAction
                 'Chybí databázová migrace pro tuto úlohu — spusťte `php api/bin/migrate.php`.', 500);
         }
 
-        BackgroundProcess::spawnPhp(
-            Bootstrap::rootDir() . '/api/bin/import-worker.php',
-            ['--job-id=' . $jobId],
-            RuntimePaths::log('import-worker.log'),
-            Bootstrap::rootDir(),
-        );
+        if (($failure = BackgroundProcess::startImportWorker($this->jobs, $jobId)) !== null) {
+            return $failure->respond($response);
+        }
 
         $this->logger->log('accounting.posting_backfill_started', $userId, 'import_job', $jobId, $params,
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()),

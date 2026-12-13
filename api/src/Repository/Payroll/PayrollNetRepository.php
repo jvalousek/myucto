@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use PDO;
 use PDOException;
@@ -384,7 +385,7 @@ final class PayrollNetRepository
                 AND withheld_total_minor + ? >= 0
                 AND (
                   total_limit_minor IS NULL
-                  OR withheld_total_minor + ? <= total_limit_minor
+                  OR withheld_total_minor + taken_over_withheld_minor + ? <= total_limit_minor
                 )'
         );
         $stmt->execute([$deltaMinor, $supplierId, $agreementId, $deltaMinor, $deltaMinor]);
@@ -516,6 +517,9 @@ final class PayrollNetRepository
             }
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($nested) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . self::SAVEPOINT);
                 $pdo->exec('RELEASE SAVEPOINT ' . self::SAVEPOINT);

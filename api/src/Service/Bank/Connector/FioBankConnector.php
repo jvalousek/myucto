@@ -6,21 +6,60 @@ namespace MyInvoice\Service\Bank\Connector;
 
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
+use Psr\Log\LoggerInterface;
 
-final class FioBankConnector implements BankConnector
+/**
+ * Fio API přes token. Pohyby se stahují ve formátu Fio XML, ne GPC: GPC u zahraničních
+ * plateb ořízne IBAN protistrany a nenese zprávu pro příjemce (#222). Výpis se ukládá
+ * jako kompaktní JSON ({@see FioTransactionParser}) a importuje jako `bank_api`.
+ */
+final class FioBankConnector implements StructuredBankConnector
 {
     private const BASE_URL = 'https://fioapi.fio.cz/v1/rest/';
     private const MAX_STATEMENT_BYTES = 10 * 1024 * 1024;
     private const MAX_IMPORT_RESPONSE_BYTES = 512 * 1024;
     private const MAX_ABO_BYTES = 2 * 1024 * 1024;
+    private const MAX_EMPTY_READS = 200;
 
-    public function __construct(private readonly ClientInterface $http)
+    public function __construct(
+        private readonly ClientInterface $http,
+        private readonly ?LoggerInterface $logger = null,
+        private readonly FioTransactionParser $parser = new FioTransactionParser(),
+    )
     {
     }
 
     public function provider(): string
     {
         return 'fio';
+    }
+
+    public function statementFormat(): string
+    {
+        return 'json';
+    }
+
+    /**
+     * Fio přihlašuje jen tokenem; uložený zůstává holý token, takže dřívější napojení
+     * platí beze změny.
+     *
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $account
+     */
+    public function credentials(#[\SensitiveParameter] array $input, array $account, #[\SensitiveParameter] ?string $existing): string
+    {
+        if ($input !== []) {
+            throw new BankConnectorOperationException('credential_format_invalid');
+        }
+        $token = trim((string) $existing);
+        if ($token === '') {
+            throw new BankConnectorOperationException('token_required');
+        }
+        if (preg_match('/^[A-Za-z0-9]{64}$/D', $token) !== 1) {
+            throw new BankConnectorOperationException('token_invalid');
+        }
+
+        return $token;
     }
 
     public function downloadStatement(#[\SensitiveParameter] string $token, string $from, string $to): string
@@ -36,17 +75,65 @@ final class FioBankConnector implements BankConnector
         }
 
         $url = self::BASE_URL . 'periods/' . rawurlencode($token)
-            . '/' . $from . '/' . $to . '/transactions.gpc';
-        $response = $this->request('GET', $url, [
-            'headers' => [
-                'Accept' => 'text/plain, application/octet-stream',
-                'User-Agent' => 'MyUcto-Bank-Connector/1.0',
-            ],
-        ], false);
-        $body = $this->readResponse($response, self::MAX_STATEMENT_BYTES, false);
-        $this->validateGpc($body);
+            . '/' . $from . '/' . $to . '/transactions.xml';
+        $stage = 'request';
+        $reason = null;
+        $response = null;
+        $body = null;
+        $readDiagnostic = [];
+        try {
+            $response = $this->request('GET', $url, [
+                'headers' => [
+                    'Accept' => 'application/xml, text/xml',
+                    'User-Agent' => 'MyUcto-Bank-Connector/1.0',
+                ],
+            ], false);
+            $stage = 'read';
+            $body = $this->readResponse($response, self::MAX_STATEMENT_BYTES, false, $readDiagnostic);
+            $stage = 'xml';
+            try {
+                $rows = $this->parser->rows($body);
+                $this->parser->parse($rows);
+            } catch (BankConnectorException $e) {
+                $reason = preg_match('/\(([a-z_]+)\)\.$/', $e->getMessage(), $m) === 1 ? $m[1] : 'xml_invalid';
+                throw new BankConnectorException(
+                    BankConnectorException::INVALID_RESPONSE,
+                    'Banka vrátila neplatný výpis Fio XML.',
+                    false,
+                    $response->getStatusCode(),
+                );
+            }
 
-        return $body;
+            return json_encode(['provider' => $this->provider(), 'from' => $from, 'to' => $to] + $rows,
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        } catch (BankConnectorException $e) {
+            $this->logger?->warning('fio_statement_failed', [
+                'stage' => $stage,
+                'reason' => $reason ?? $readDiagnostic['reason'] ?? null,
+                'code' => $e->errorCode,
+                'http_status' => $e->remoteHttpStatus ?? $response?->getStatusCode(),
+                'response_bytes' => $body !== null ? strlen($body) : ($readDiagnostic['bytes_read'] ?? null),
+                'empty_reads' => $readDiagnostic['empty_reads'] ?? null,
+                'stream_error' => $readDiagnostic['stream_error'] ?? null,
+            ] + ($response !== null ? $this->transferHeaders($response) : []));
+            throw $e;
+        }
+    }
+
+    /** @return array{header:array<string,mixed>,transactions:list<array<string,mixed>>} */
+    public function parseStatement(#[\SensitiveParameter] string $content): array
+    {
+        try {
+            $data = json_decode($content, true, 16, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            $data = null;
+        }
+        if (!is_array($data) || ($data['provider'] ?? null) !== $this->provider()
+            || !is_array($data['info'] ?? null) || !is_array($data['transactions'] ?? null) || !array_is_list($data['transactions'])) {
+            throw new BankConnectorException(BankConnectorException::INVALID_RESPONSE, 'Neplatný výpis Fio.');
+        }
+
+        return $this->parser->parse(['info' => $data['info'], 'transactions' => $data['transactions']]);
     }
 
     public function submitPaymentOrder(
@@ -165,25 +252,49 @@ final class FioBankConnector implements BankConnector
         );
     }
 
+    /**
+     * Prázdné čtení před koncem streamu je u síťového (TLS, chunked) streamu běžné a samo
+     * o sobě chybu neznamená; selháním je až série prázdných čtení bez posunu.
+     *
+     * @param array<string,int|string|bool>|null $diagnostic
+     * @param-out array<string,int|string|bool> $diagnostic
+     */
     private function readResponse(
         #[\SensitiveParameter] \Psr\Http\Message\ResponseInterface $response,
         int $limit,
         bool $payment,
+        ?array &$diagnostic = null,
     ): string {
+        $body = '';
+        $emptyReads = 0;
+        $emptyStreak = 0;
+        $diagnostic = [];
         try {
             $stream = $response->getBody();
-            $body = '';
             while (strlen($body) <= $limit) {
                 if ($stream->eof()) {
                     break;
                 }
                 $chunk = $stream->read(min(8192, $limit + 1 - strlen($body)));
                 if ($chunk === '') {
-                    throw new \RuntimeException('Response stream made no progress.');
+                    ++$emptyReads;
+                    if (++$emptyStreak > self::MAX_EMPTY_READS) {
+                        $diagnostic = ['reason' => 'stream_stalled', 'bytes_read' => strlen($body), 'empty_reads' => $emptyReads];
+                        throw new \RuntimeException('Response stream made no progress.');
+                    }
+                    usleep(10_000);
+                    continue;
                 }
+                $emptyStreak = 0;
                 $body .= $chunk;
             }
-        } catch (\RuntimeException) {
+        } catch (\RuntimeException $e) {
+            $diagnostic += [
+                'reason' => 'stream_error',
+                'bytes_read' => strlen($body),
+                'empty_reads' => $emptyReads,
+                'stream_error' => $this->safeStreamError($e),
+            ];
             throw new BankConnectorException(
                 BankConnectorException::INVALID_RESPONSE,
                 'Odpověď banky se nepodařilo bezpečně přečíst.',
@@ -192,7 +303,9 @@ final class FioBankConnector implements BankConnector
             );
         }
 
+        $diagnostic = ['bytes_read' => strlen($body), 'empty_reads' => $emptyReads];
         if (strlen($body) > $limit) {
+            $diagnostic['reason'] = 'too_large';
             throw new BankConnectorException(
                 BankConnectorException::RESPONSE_TOO_LARGE,
                 'Odpověď banky překročila povolenou velikost.',
@@ -201,6 +314,7 @@ final class FioBankConnector implements BankConnector
             );
         }
         if ($body === '') {
+            $diagnostic['reason'] = 'empty_body';
             throw new BankConnectorException(
                 BankConnectorException::INVALID_RESPONSE,
                 'Banka vrátila prázdnou odpověď.',
@@ -210,6 +324,42 @@ final class FioBankConnector implements BankConnector
         }
 
         return $body;
+    }
+
+    /** @return array<string,string|int> */
+    private function transferHeaders(\Psr\Http\Message\ResponseInterface $response): array
+    {
+        $result = [];
+        $type = strtolower(trim(explode(';', $response->getHeaderLine('Content-Type'), 2)[0]));
+        if (preg_match('~^[a-z0-9.+-]+/[a-z0-9.+-]+$~D', $type) === 1) {
+            $result['content_type'] = $type;
+        }
+        $charset = strtolower($response->getHeaderLine('Content-Type'));
+        if (preg_match('/charset=["\']?([a-z0-9._-]{1,40})/', $charset, $m) === 1) {
+            $result['content_charset'] = $m[1];
+        }
+        $length = $response->getHeaderLine('Content-Length');
+        if (preg_match('/^\d{1,12}$/D', $length) === 1) {
+            $result['content_length'] = (int) $length;
+        }
+        foreach (['Transfer-Encoding' => 'transfer_encoding', 'Content-Encoding' => 'content_encoding'] as $header => $key) {
+            $value = strtolower($response->getHeaderLine($header));
+            if (preg_match('/^[a-z0-9, -]{1,40}$/D', $value) === 1) {
+                $result[$key] = $value;
+            }
+        }
+        return $result;
+    }
+
+    private function safeStreamError(\RuntimeException $e): string
+    {
+        $message = strtolower($e->getMessage());
+        foreach (['made no progress' => 'no_progress', 'unable to read' => 'unable_to_read', 'detached' => 'detached', 'non-readable' => 'not_readable', 'timed out' => 'timed_out'] as $needle => $code) {
+            if (str_contains($message, $needle)) {
+                return $code;
+            }
+        }
+        return 'other:' . (new \ReflectionClass($e))->getShortName();
     }
 
     private function validateToken(#[\SensitiveParameter] string $token): void
@@ -233,33 +383,6 @@ final class FioBankConnector implements BankConnector
         }
 
         return $parsed;
-    }
-
-    private function validateGpc(#[\SensitiveParameter] string $gpc): void
-    {
-        if (!str_ends_with($gpc, "\r\n")) {
-            throw new BankConnectorException(
-                BankConnectorException::INVALID_RESPONSE,
-                'Banka vrátila neplatný formát GPC.',
-            );
-        }
-
-        $records = explode("\r\n", substr($gpc, 0, -2));
-        $account = substr($records[0], 3, 16);
-        foreach ($records as $index => $record) {
-            $validType = $index === 0 ? str_starts_with($record, '074') : str_starts_with($record, '075');
-            if (
-                strlen($record) !== 128
-                || !$validType
-                || ($index === 0 && preg_match('/^\d{16}$/D', $account) !== 1)
-                || ($index > 0 && substr($record, 3, 16) !== $account)
-            ) {
-                throw new BankConnectorException(
-                    BankConnectorException::INVALID_RESPONSE,
-                    'Banka vrátila neplatný formát GPC.',
-                );
-            }
-        }
     }
 
     private function validateAbo(#[\SensitiveParameter] string $abo): void

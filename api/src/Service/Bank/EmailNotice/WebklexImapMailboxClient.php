@@ -4,33 +4,138 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Bank\EmailNotice;
 
+use Illuminate\Support\Collection;
+use MyInvoice\Service\Mail\Imap\ImapAuthentication;
+use MyInvoice\Service\Mail\Imap\ImapAuthSettings;
+use MyInvoice\Support\PdfBytes;
 use Webklex\PHPIMAP\ClientManager;
+use Webklex\PHPIMAP\IMAP;
+use Webklex\PHPIMAP\Query\WhereQuery;
 
 final class WebklexImapMailboxClient implements ImapMailboxClientInterface
 {
-    public function __construct(private readonly EmailNoticeTextNormalizer $normalizer) {}
+    private const BATCH_BYTES = 8 * 1024 * 1024;
+    public const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 
-    public function latest(array $settings, int $limit): array
+    public function __construct(
+        private readonly EmailNoticeTextNormalizer $normalizer,
+        private readonly ?\Closure $clientFactory = null,
+        private readonly ?ImapAuthentication $authentication = null,
+    ) {}
+
+    /** @return iterable<BankEmailNoticeMessage|ImapMessageReadFailure> */
+    public function latest(array $settings, int $limit): iterable
     {
-        $client = $this->client($settings);
-        $client->connect();
+        $stage = 'configuration';
         try {
-            $folder = $this->folder($client, $settings);
-            $messages = $folder->query()
-                ->all()
-                ->leaveUnread()
-                ->fetchOrderDesc()
-                ->limit(max(1, $limit))
-                ->get();
+            $client = $this->client($settings);
+            $stage = 'connect';
+            $client->connect();
+            try {
+                $stage = 'select_folder';
+                $folder = $this->folder($client, $settings);
+                $uidValidity = $this->uidValidity($client, $folder);
+                $stage = 'read_messages';
+                $query = $folder->query()->whereAll()->leaveUnread()->fetchOrderAsc();
+                $uids = array_map('intval', array_reverse(array_slice($query->search()->all(), -max(1, $limit))));
+                if ($uids === []) {
+                    return;
+                }
+                $sizes = $client->getConnection()->sizes($uids, IMAP::ST_UID)->validatedData();
 
-            $out = [];
-            foreach ($messages as $message) {
-                $out[] = $this->toNoticeMessage($message, $settings);
+                $batch = [];
+                $bytes = 0;
+                foreach ($uids as $uid) {
+                    $size = (int) ($sizes[$uid] ?? 0);
+                    $failure = match (true) {
+                        $size <= 0 => "IMAP server nevrátil velikost zprávy (UID {$uid}).",
+                        $size > self::MAX_MESSAGE_BYTES => sprintf(
+                            'Zpráva UID %d má %.1F MB a překračuje limit %d MB, zpracujte ji ručně.',
+                            $uid,
+                            $size / 1024 / 1024,
+                            intdiv(self::MAX_MESSAGE_BYTES, 1024 * 1024),
+                        ),
+                        default => null,
+                    };
+                    if ($batch !== [] && ($failure !== null || $bytes + $size > self::BATCH_BYTES)) {
+                        yield from $this->fetchBatch($query, $batch, $settings);
+                        $batch = [];
+                        $bytes = 0;
+                    }
+                    if ($failure !== null) {
+                        yield $size > self::MAX_MESSAGE_BYTES
+                            ? $this->oversizedFailure($folder, $uid, $failure, $uidValidity, $size)
+                            : new ImapMessageReadFailure($uid, $failure);
+                        continue;
+                    }
+                    $batch[] = $uid;
+                    $bytes += $size;
+                }
+                if ($batch !== []) {
+                    yield from $this->fetchBatch($query, $batch, $settings);
+                }
+            } finally {
+                $client->disconnect();
             }
-            return $out;
-        } finally {
-            $client->disconnect();
+        } catch (\Throwable $e) {
+            if (($settings['auth_mode'] ?? null) === ImapAuthSettings::MICROSOFT) {
+                throw new \RuntimeException($this->failureMessage($settings, $e, $stage, 'scan'));
+            }
+            throw $e;
         }
+    }
+
+    /**
+     * @param list<int> $uids
+     * @param array<string,mixed> $settings
+     * @return iterable<BankEmailNoticeMessage>
+     */
+    private function fetchBatch(WhereQuery $query, array $uids, array $settings): iterable
+    {
+        try {
+            $messages = $query->curate_messages(new Collection($uids));
+            foreach ($messages as $message) {
+                yield $this->toNoticeMessage($message, $settings);
+            }
+        } finally {
+            unset($message, $messages);
+            gc_collect_cycles();
+        }
+    }
+
+    /**
+     * UIDVALIDITY vybrané složky. Bez ní by si skener nemohl bezpečně zapamatovat
+     * přeskočenou zprávu podle UID: po přestavbě schránky patří stejné UID jiné zprávě.
+     */
+    private function uidValidity(\Webklex\PHPIMAP\Client $client, \Webklex\PHPIMAP\Folder $folder): ?int
+    {
+        $path = (string) ($folder->path ?? '');
+        if ($path === '') {
+            return null;
+        }
+        $value = (int) ($client->openFolder($path, true)['uidvalidity'] ?? 0);
+        return $value > 0 ? $value : null;
+    }
+
+    /**
+     * Příliš velká zpráva se nestahuje, načte se jen její hlavička (Message-ID,
+     * odesílatel, předmět, datum), aby ji uživatel v poště našel.
+     */
+    private function oversizedFailure(\Webklex\PHPIMAP\Folder $folder, int $uid, string $reason, ?int $uidValidity, int $size): ImapMessageReadFailure
+    {
+        $messageId = $date = $sender = $subject = null;
+        try {
+            $header = $folder->query()->leaveUnread()->fetchBody(false)->getMessageByUid($uid);
+            $messageId = trim((string) $header->getMessageId()) ?: null;
+            $date = $this->messageDate($header);
+            $sender = MimeHeaderDecoder::decode((string) $header->getFrom()) ?: null;
+            $subject = MimeHeaderDecoder::decode((string) $header->getSubject()) ?: null;
+        } catch (\Throwable) {
+            // Bez hlavičky si skener zprávu zapamatuje jen podle UID a UIDVALIDITY.
+        } finally {
+            unset($header);
+        }
+        return new ImapMessageReadFailure($uid, $reason, true, $uidValidity, $size, $messageId, $date, $sender, $subject);
     }
 
     /**
@@ -54,20 +159,22 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
             authResults: $this->authenticationResults($message),
             allowForwarded: (bool) ($settings['allow_forwarded'] ?? false),
             forwardedFrom: trim((string) ($settings['forwarded_from'] ?? '')),
-            attachments: empty($settings['ingest_pdf_invoices']) ? [] : $this->attachments($message),
+            attachments: (empty($settings['ingest_pdf_invoices']) && empty($settings['ingest_pdf_statements']))
+                ? []
+                : $this->attachments($message),
+            previewText: $text,
+            previewHtml: trim($text) === '' ? $html : null,
         );
     }
 
     /**
      * PDF přílohy zprávy. Volá se jen u účtů se zapnutým načítáním PDF faktur.
      *
-     * Drží se ZÁMĚRNĚ jen PDF: skener načítá až 500 zpráv naráz a všechny drží
-     * v poli, takže ponechat si obrázky z patiček by cronu utrhlo paměť.
      * Rozhoduje magic `%PDF`, ne přípona ani MIME typ — obojí si určuje odesílatel.
      *
      * Velikostní pravidlo (20 MiB) se tu ZÁMĚRNĚ neuplatňuje — příliš velkou
      * přílohu má zamítnout a ZALOGOVAT {@see EmailPdfInvoiceIngestor}, aby po ní
-     * zůstala stopa. Zdejší strop je jen pojistka proti patologické zprávě.
+     * zůstala stopa.
      *
      * @return list<EmailAttachment>
      */
@@ -79,11 +186,9 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
             }
             $out = [];
             foreach ($message->getAttachments() as $attachment) {
-                $content = (string) $attachment->getContent();
+                // Hlavička posunutá o prázdný řádek / BOM se opraví, jinak by se faktura tiše přeskočila.
+                $content = PdfBytes::normalize((string) $attachment->getContent());
                 if ($content === '' || !str_starts_with($content, '%PDF')) {
-                    continue;
-                }
-                if (strlen($content) > 64 * 1024 * 1024) {
                     continue;
                 }
                 $name = trim(MimeHeaderDecoder::decode((string) $attachment->getName()));
@@ -106,49 +211,74 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
 
     public function test(array $settings): array
     {
+        $stage = 'configuration';
         try {
             $client = $this->client($settings);
+            $stage = 'connect';
             $client->connect();
-            $folders = [];
-            foreach ($client->getFolders(false) as $folder) {
-                $folders[] = (string) $folder->path;
+            try {
+                $stage = 'list_folders';
+                $folders = [];
+                foreach ($client->getFolders(false) as $folder) {
+                    $folders[] = (string) $folder->path;
+                }
+            } finally {
+                $client->disconnect();
             }
-            $client->disconnect();
+            if (($settings['auth_mode'] ?? null) === ImapAuthSettings::MICROSOFT) {
+                $this->authentication?->reportProbeSuccess(ImapAuthSettings::INCOMING, 'list_folders', $settings, count($folders));
+            }
             return ['ok' => true, 'message' => 'IMAP připojení je funkční.', 'folders' => $folders];
         } catch (\Throwable $e) {
-            return ['ok' => false, 'message' => $e->getMessage()];
+            return ['ok' => false, 'message' => $this->failureMessage($settings, $e, $stage, 'list_folders')];
         }
     }
 
-    public function postProcess(array $settings, BankEmailNoticeMessage $message, string $kind): ?string
+    public function postProcess(array $settings, BankEmailNoticeMessage $message, string $kind, bool $noticeImported = false): ?string
     {
         $action = (string) ($settings[$kind . '_action'] ?? 'none');
-        if ($action === 'none' || $message->uid === null) {
+        $markSeen = $noticeImported && !empty($settings['mark_seen_after_import']);
+        if ($action === 'none' && !$markSeen) {
             return null;
         }
+        if ($message->uid === null) {
+            return 'Zprávu nelze upravit: chybí IMAP UID.';
+        }
 
+        $stage = 'configuration';
         try {
             $client = $this->client($settings);
+            $stage = 'connect';
             $client->connect();
-            $folder = $this->folder($client, $settings);
-            $imapMessage = $folder->query()->leaveUnread()->getMessageByUid($message->uid);
-            if ($action === 'mark_seen' && $kind === 'success') {
-                $imapMessage->setFlag('Seen');
-            } elseif ($action === 'add_flag') {
-                $flag = (string) ($settings[$kind . '_flag'] ?? '');
-                if ($flag !== '') {
-                    $imapMessage->setFlag($flag);
+            try {
+                $stage = 'select_folder';
+                $folder = $this->folder($client, $settings);
+                $stage = 'read_messages';
+                $imapMessage = $folder->query()->leaveUnread()->fetchBody(false)->getMessageByUid($message->uid);
+                $stage = 'update_message';
+                // Příznak zapisujeme před případným přesunem, který mění složku a UID.
+                if ($markSeen || ($action === 'mark_seen' && $kind === 'success')) {
+                    if (!$imapMessage->setFlag('Seen') || !$imapMessage->hasFlag('seen')) {
+                        throw new \RuntimeException('IMAP server nepotvrdil označení zprávy jako přečtené.');
+                    }
                 }
-            } elseif ($action === 'move') {
-                $target = (string) ($settings[$kind . '_move_folder'] ?? '');
-                if ($target !== '') {
-                    $imapMessage->move($target);
+                if ($action === 'add_flag') {
+                    $flag = (string) ($settings[$kind . '_flag'] ?? '');
+                    if ($flag !== '') {
+                        $imapMessage->setFlag($flag);
+                    }
+                } elseif ($action === 'move') {
+                    $target = (string) ($settings[$kind . '_move_folder'] ?? '');
+                    if ($target !== '') {
+                        $imapMessage->move($target);
+                    }
                 }
+            } finally {
+                $client->disconnect();
             }
-            $client->disconnect();
             return null;
         } catch (\Throwable $e) {
-            return $e->getMessage();
+            return $this->failureMessage($settings, $e, $stage, 'postprocess');
         }
     }
 
@@ -157,6 +287,14 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
      */
     private function client(array $settings): \Webklex\PHPIMAP\Client
     {
+        $auth = [];
+        if (($settings['auth_mode'] ?? null) === ImapAuthSettings::MICROSOFT) {
+            $auth = ($this->authentication ?? throw new \LogicException('IMAP OAuth není nakonfigurován.'))
+                ->options($settings, ImapAuthSettings::INCOMING);
+        }
+        if ($this->clientFactory !== null) {
+            return ($this->clientFactory)($auth + $settings);
+        }
         if (!class_exists(ClientManager::class)) {
             throw new \RuntimeException('Knihovna webklex/php-imap není nainstalovaná.');
         }
@@ -164,17 +302,18 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
             'default' => 'default',
             'accounts' => [],
             'options' => [
-                'fetch' => \Webklex\PHPIMAP\IMAP::FT_PEEK,
-                'sequence' => \Webklex\PHPIMAP\IMAP::ST_UID,
+                'fetch' => IMAP::FT_PEEK,
+                'sequence' => IMAP::ST_UID,
                 'fetch_body' => true,
                 'fetch_flags' => true,
                 'message_key' => 'uid',
                 'fetch_order' => 'desc',
                 'rfc822' => true,
                 'soft_fail' => true,
+                'debug' => false,
             ],
         ]);
-        return $manager->make([
+        return $manager->make($auth + [
             'host' => (string) ($settings['host'] ?? ''),
             'port' => (int) ($settings['port'] ?? 993),
             'protocol' => 'imap',
@@ -187,6 +326,17 @@ final class WebklexImapMailboxClient implements ImapMailboxClientInterface
             'timeout' => 30,
             'extensions' => [],
         ]);
+    }
+
+    /** @param array<string,mixed> $settings */
+    private function failureMessage(array $settings, \Throwable $error, string $stage, string $operation): string
+    {
+        if (($settings['auth_mode'] ?? null) !== ImapAuthSettings::MICROSOFT) {
+            return $error->getMessage();
+        }
+
+        return $this->authentication?->reportFailure($error, $stage, ImapAuthSettings::INCOMING, $operation, $settings)
+            ?? 'Microsoft 365: služba OAuth není nakonfigurována. [imap_configuration_invalid]';
     }
 
     /**

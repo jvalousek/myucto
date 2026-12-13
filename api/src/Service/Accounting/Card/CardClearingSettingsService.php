@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Accounting\Card;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\CardClearingSettingsRepository;
+use MyInvoice\Repository\AccountDefinitionRepository;
 use MyInvoice\Repository\PaymentCardRepository;
 use MyInvoice\Service\Accounting\PostingException;
 use PDO;
@@ -46,7 +47,7 @@ final class CardClearingSettingsService
         $settings = $this->repo->find($supplierId);
         $stmt = $this->db->pdo()->prepare(
             "SELECT id, account_code, name, account_type, is_synthetic, parent_id, tax_deductibility
-               FROM chart_of_accounts
+               FROM " . AccountDefinitionRepository::relation(date('Y-m-d'), $supplierId) . " a
               WHERE supplier_id = ? AND is_active = 1
                 AND (account_code LIKE '5%' OR account_code LIKE '6%' OR account_code LIKE '335%'
                      OR account_code IN ('378', '261', '395'))
@@ -185,8 +186,8 @@ final class CardClearingSettingsService
             if (!$this->accounts->chartHas($supplierId, $accountCode)) {
                 throw new PostingException('invalid_analytic', 'Účet ' . $accountCode . ' v osnově firmy není.', 422, ['field' => 'account_code']);
             }
-            $owner = $this->cards->usedSuffixes($supplierId)[$suffix] ?? null;
-            if ($owner !== null && $owner !== $cardId) {
+            $owner = $this->accounts->suffixOwner($supplierId, $suffix);
+            if ($owner !== null && $owner['card_id'] !== $cardId) {
                 throw new PostingException('analytic_taken', 'Analytiku ' . $accountCode . ' už používá jiná karta.', 409, ['field' => 'account_code']);
             }
         }
@@ -223,7 +224,8 @@ final class CardClearingSettingsService
             // Nabídka ručního výběru: existující analytiky mezičlenu, které nedrží jiná karta.
             'options'   => array_values(array_filter(
                 $this->accounts->analyticOptions($supplierId, $synthetic),
-                static fn (array $o): bool => $o['card_id'] === null || $o['card_id'] === (int) $card['id'],
+                static fn (array $o): bool => $o['credit_card_account_id'] === null
+                    && ($o['card_id'] === null || $o['card_id'] === (int) $card['id']),
             )),
         ];
         $suffix = $card['analytic_suffix'] ?? null;
@@ -256,7 +258,7 @@ final class CardClearingSettingsService
     public function defaultWriteoffCode(int $supplierId): string
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT account_code FROM chart_of_accounts
+            "SELECT account_code FROM " . AccountDefinitionRepository::relation(date('Y-m-d'), $supplierId) . " a
               WHERE supplier_id = ? AND is_active = 1 AND account_code LIKE '548.%'
                 AND tax_deductibility = 'non_deductible'
               ORDER BY account_code LIMIT 1"
@@ -270,7 +272,7 @@ final class CardClearingSettingsService
     public function clearingBalance(int $supplierId, string $synthetic): float
     {
         $total = 0.0;
-        foreach (array_keys($this->cards->usedSuffixes($supplierId)) as $suffix) {
+        foreach ($this->accounts->takenSuffixList($supplierId) as $suffix) {
             $total += $this->accounts->balance($supplierId, CardClearingAccounts::codeFor($synthetic, (string) $suffix));
         }
         $total += $this->accounts->balance($supplierId, CardClearingAccounts::codeFor($synthetic, CardClearingAccounts::FALLBACK_SUFFIX));
@@ -290,7 +292,7 @@ final class CardClearingSettingsService
     private function assertAccount(int $supplierId, int $id, array $prefixes, string $field): void
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT account_code FROM chart_of_accounts WHERE id = ? AND supplier_id = ? AND is_active = 1'
+            'SELECT account_code FROM ' . AccountDefinitionRepository::relation(date('Y-m-d'), $supplierId, $this->db->pdo()->inTransaction()) . ' a WHERE id = ? AND supplier_id = ? AND is_active = 1'
         );
         $stmt->execute([$id, $supplierId]);
         $code = $stmt->fetchColumn();

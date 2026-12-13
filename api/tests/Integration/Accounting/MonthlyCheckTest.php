@@ -8,6 +8,7 @@ use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\AssetRepository;
+use MyInvoice\Repository\ClosingRepository;
 use MyInvoice\Repository\SmallAssetRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\Closing\CheckFindingNormalizer;
@@ -16,6 +17,8 @@ use MyInvoice\Service\Accounting\Closing\ClosingService;
 use MyInvoice\Service\Accounting\PostingService;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Clock\MockClock;
 
 /**
  * Měsíční kontrola (audit 2026-07, D8): ClosingService::buildChecks nad
@@ -35,6 +38,7 @@ final class MonthlyCheckTest extends TestCase
     private Connection $db;
     private PostingService $posting;
     private ClosingService $closing;
+    private ClosingRepository $closingRepository;
     private AccountingPeriodRepository $periods;
     private AssetRepository $assets;
     private SmallAssetRepository $smallAssets;
@@ -52,10 +56,12 @@ final class MonthlyCheckTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
+            $container->set(ClockInterface::class, new MockClock(self::YEAR . '-06-15 12:00:00'));
             $this->db      = $container->get(Connection::class);
             $this->posting = $container->get(PostingService::class);
             $this->closing = $container->get(ClosingService::class);
+            $this->closingRepository = $container->get(ClosingRepository::class);
             $this->periods = $container->get(AccountingPeriodRepository::class);
             $this->assets  = $container->get(AssetRepository::class);
             $this->smallAssets = $container->get(SmallAssetRepository::class);
@@ -125,6 +131,59 @@ final class MonthlyCheckTest extends TestCase
         self::assertSame('open', $period['status']);
     }
 
+    public function testMonthlyCheckReportsOpenPeriodsWithoutEntriesBeforeAccountingStart(): void
+    {
+        $this->db->pdo()->prepare('UPDATE supplier SET accounting_starts_on = ? WHERE id = ?')
+            ->execute([self::STARTS_ON, $this->supplierId]);
+        $emptyYear = self::YEAR - 3;
+        $emptyId = $this->periods->create($this->supplierId, $emptyYear, $emptyYear . '-01-01', $emptyYear . '-12-31');
+        $importedYear = self::YEAR - 2;
+        $this->periods->create($this->supplierId, $importedYear, $importedYear . '-01-01', $importedYear . '-12-31', 'import');
+        $usedYear = self::YEAR - 1;
+        $this->periods->create($this->supplierId, $usedYear, $usedYear . '-01-01', $usedYear . '-12-31', 'posting');
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '211', 'side' => 'debit', 'amount' => 100],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100],
+        ], ['entry_date' => $usedYear . '-06-15', 'user_id' => $this->userId]);
+
+        $result = $this->closing->monthlyCheck($this->supplierId, $this->periodId, self::YEAR . '-06-01', self::YEAR . '-06-30');
+        $checks = array_column($result['checks'], null, 'key');
+        self::assertArrayHasKey('empty_period_before_accounting_start', $checks);
+        $check = $checks['empty_period_before_accounting_start'];
+        self::assertFalse($check['ok']);
+        self::assertSame('warning', $check['severity']);
+        self::assertSame(1, $check['value']['count']);
+        self::assertSame($emptyId, $check['value']['findings'][0]['doc_id']);
+        self::assertSame((string) $emptyYear, $check['value']['findings'][0]['doc_no']);
+        self::assertSame('open', $this->periods->findById($this->supplierId, $emptyId)['status']);
+    }
+
+    public function testMonthlyCheckReportsFuturePostingPeriodsWithJournalEntryCounts(): void
+    {
+        $year = self::YEAR + 2;
+        $future = $this->periods->create($this->supplierId, $year, $year . '-01-01', $year . '-12-31', 'posting');
+        $next = self::YEAR + 1;
+        $this->periods->create($this->supplierId, $next, $next . '-01-01', $next . '-12-31', 'posting');
+        $manual = self::YEAR + 3;
+        $this->periods->create($this->supplierId, $manual, $manual . '-01-01', $manual . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '211', 'side' => 'debit', 'amount' => 100],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100],
+        ], ['entry_date' => $year . '-06-15', 'user_id' => $this->userId]);
+
+        $key = 'posting_period_after_horizon';
+        $from = self::YEAR . '-06-01';
+        $to = self::YEAR . '-06-30';
+        $checks = array_column($this->closing->monthlyCheck($this->supplierId, $this->periodId, $from, $to)['checks'], null, 'key');
+        self::assertArrayHasKey($key, $checks);
+        self::assertFalse($checks[$key]['ok']);
+        self::assertSame('warning', $checks[$key]['severity']);
+        self::assertSame(1, $checks[$key]['value']['count']);
+        self::assertSame($future, $checks[$key]['value']['findings'][0]['doc_id']);
+        self::assertSame(1, $checks[$key]['value']['findings'][0]['detail'][$key]['entry_count']);
+        self::assertSame($checks[$key], $this->closing->checkFindings($this->supplierId, $this->periodId, $key, $from, $to));
+    }
+
     public function testFlagsUnusualSideAndProcurementOpenBalances(): void
     {
         $entryDate = self::YEAR . '-03-15';
@@ -154,6 +213,59 @@ final class MonthlyCheckTest extends TestCase
         self::assertFalse($byKey['procurement_111_131_open']['ok']);
         self::assertSame(5000.0, $byKey['procurement_111_131_open']['value']['111']);
         self::assertSame(0.0, $byKey['procurement_111_131_open']['value']['131']);
+    }
+
+    public function testBatchAccountBalancesMatchIndividualBalancesIncludingAnalyticsAndDate(): void
+    {
+        $pdo = $this->db->pdo();
+        $parent = $pdo->prepare('SELECT id FROM chart_of_accounts WHERE supplier_id = ? AND account_code = ?');
+        $parent->execute([$this->supplierId, '221']);
+        $parentId = (int) $parent->fetchColumn();
+        self::assertGreaterThan(0, $parentId);
+        $pdo->prepare(
+            'INSERT INTO chart_of_accounts
+                (supplier_id, account_code, name, account_type, normal_side, is_synthetic, parent_id, is_active)
+             VALUES (?, ?, ?, ?, ?, 0, ?, 1)'
+        )->execute([$this->supplierId, '221.731', 'Testovací analytika banky', 'asset', 'debit', $parentId]);
+        $pdo->prepare(
+            'INSERT INTO chart_of_accounts
+                (supplier_id, account_code, name, account_type, normal_side, is_synthetic, parent_id, is_active)
+             VALUES (?, ?, ?, ?, ?, 0, ?, 1)'
+        )->execute([$this->supplierId, '888.731', 'Test vazby přes rodičovský účet', 'asset', 'debit', $parentId]);
+
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '221.731', 'side' => 'debit', 'amount' => 100],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100],
+        ], ['entry_date' => self::YEAR . '-03-10', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '888.731', 'side' => 'debit', 'amount' => 25],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 25],
+        ], ['entry_date' => self::YEAR . '-03-11', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '221.731', 'side' => 'debit', 'amount' => 20, 'is_red_storno' => true],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 20, 'is_red_storno' => true],
+        ], ['entry_date' => self::YEAR . '-03-12', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '381', 'side' => 'debit', 'amount' => 50],
+            ['account_code' => '221.731', 'side' => 'credit', 'amount' => 50],
+        ], ['entry_date' => self::YEAR . '-04-10', 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $codes = ['221', '221.731', '888.731', '381', '999', '221'];
+        foreach ([
+            self::YEAR . '-03-31' => [105.0, 80.0, 25.0, 0.0, 0.0],
+            self::YEAR . '-04-30' => [55.0, 30.0, 25.0, 50.0, 0.0],
+        ] as $asOf => $expected) {
+            $batched = $this->closingRepository->accountBalances($this->supplierId, $codes, $asOf);
+            self::assertSame([221, '221.731', '888.731', 381, 999], array_keys($batched));
+            self::assertSame($expected, array_values($batched));
+            foreach (array_unique($codes) as $code) {
+                self::assertSame(
+                    $this->closingRepository->accountBalance($this->supplierId, $code, $asOf),
+                    $batched[$code],
+                    "Neshodný zůstatek účtu {$code} k {$asOf}.",
+                );
+            }
+        }
     }
 
     public function testFlagsAssetWithoutAccumulatedDepreciation(): void
@@ -607,6 +719,73 @@ final class MonthlyCheckTest extends TestCase
             'Doklad uhrazený zápočtem nesmí kontrola hlásit jako otevřené saldo.');
     }
 
+    /**
+     * Inkaso platební bránou: GoPay nemá k JEDNÉ faktuře bankovní pohyb (do banky
+     * přijde až souhrnná výplata za vyúčtování), takže úhrada visí jen na pohybu
+     * vyúčtování a jeho zápisu `source_type='gopay'` (221.x MD / 311.x D).
+     * Kontrola ji musí uznat jako vyrovnání 311 — jinak hlásí každou fakturu
+     * placenou kartou jako „uhrazeno ručně, úhrada není zaúčtovaná".
+     */
+    public function testGoPayClearingSettlesInvoiceOnSaldoCheck(): void
+    {
+        $pdo = $this->db->pdo();
+        $clientId = $this->createClient();
+        $entryDate = self::YEAR . '-06-12';
+
+        $invoiceId = $this->createPaidInvoice($clientId, 'K3-GOPAY-001', $entryDate);
+        $this->posting->postDocument($this->supplierId, 'invoice', $invoiceId, [
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 1210],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 1000],
+            ['account_code' => '343', 'side' => 'credit', 'amount' => 210],
+        ], ['entry_date' => $entryDate, 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        // Úhrada evidovaná jen u dokladu (`source='mark_paid'`, bez bank_transaction_id) —
+        // přesně to, co zapíše GoPay platební tlačítko.
+        $pdo->prepare(
+            'INSERT INTO invoice_payments (supplier_id, invoice_id, paid_on, amount, currency, source, bank_reference)
+             VALUES (?, ?, ?, 1210, "CZK", "mark_paid", "GOPAY:9000000001")'
+        )->execute([$this->supplierId, $invoiceId, $entryDate]);
+        $paymentId = (int) $pdo->lastInsertId();
+
+        $movementId = $this->gopayMovement($invoiceId, $paymentId, 1210.00, $entryDate);
+        $this->posting->postDocument($this->supplierId, 'gopay', $movementId, [
+            ['account_code' => '221', 'side' => 'debit', 'amount' => 1210],
+            ['account_code' => '311', 'side' => 'credit', 'amount' => 1210],
+        ], ['entry_date' => $entryDate, 'posted_by' => $this->userId, 'user_id' => $this->userId]);
+
+        $findings = $this->checkByKey('paid_invoices_open_saldo')['value']['findings'] ?? [];
+        self::assertArrayNotHasKey(
+            $invoiceId,
+            array_column($findings, null, 'doc_id'),
+            'Faktura vyrovnaná zápisem GoPay vyúčtování nesmí být hlášená jako otevřené saldo na 311.',
+        );
+    }
+
+    /** Pohyb GoPay vyúčtování navázaný na fakturu (minimální clearing + movement). */
+    private function gopayMovement(int $invoiceId, int $paymentId, float $amount, string $performedOn): int
+    {
+        $pdo = $this->db->pdo();
+        $hash = hash('sha256', 'gopay-monthly-check-' . $invoiceId . '-' . microtime(true));
+        $pdo->prepare(
+            'INSERT INTO gopay_clearings
+                (supplier_id, clearing_id, account_name, currency, variable_symbol, cleared_from, cleared_to,
+                 performed_on, amount_gross, amount_transfer, amount_sent, file_name, file_hash, file_content)
+             VALUES (?, ?, "Test", "CZK", "1", ?, ?, ?, ?, ?, ?, "gopay-test.xml", ?, "")'
+        )->execute([$this->supplierId, substr($hash, 0, 20), $performedOn, $performedOn, $performedOn,
+            $amount, $amount, $amount, $hash]);
+        $clearingId = (int) $pdo->lastInsertId();
+
+        $pdo->prepare(
+            'INSERT INTO gopay_movements
+                (supplier_id, clearing_id, external_id, movement_type, performed_on, amount,
+                 invoice_id, invoice_payment_id, status)
+             VALUES (?, ?, ?, "credit", ?, ?, ?, ?, "posted")'
+        )->execute([$this->supplierId, $clearingId, substr($hash, 20, 20), $performedOn, $amount,
+            $invoiceId, $paymentId]);
+
+        return (int) $pdo->lastInsertId();
+    }
+
     private function purchaseStatusOf(int $purchaseInvoiceId): string
     {
         $stmt = $this->db->pdo()->prepare('SELECT status FROM purchase_invoices WHERE id = ?');
@@ -776,9 +955,9 @@ final class MonthlyCheckTest extends TestCase
 
     /**
      * Ok-větev: obrat 501.200 8 000 Kč přesně pokrytý kartou 8 000 Kč →
-     * small_asset_cards_incomplete musí být ok. Karta pořízená I vyřazená ve STEJNÉM
-     * období (nákup-a-vratka 3 000 Kč) se do součtu karet NEZAPOČÍTÁ — jinak by
-     * cards_total vyskočil na 11 000 a kontrola by falešně selhala.
+     * small_asset_cards_incomplete musí být ok. Karta pořízená a vrácená dobropisem ve
+     * STEJNÉM období (nákup-a-vratka 3 000 Kč, v 501 se vyruší) se do součtu karet
+     * NEZAPOČÍTÁ, jinak by cards_total vyskočil na 11 000 a kontrola by falešně selhala.
      */
     public function testSmallAssetCardsMatchingTurnoverIsOk(): void
     {
@@ -795,9 +974,16 @@ final class MonthlyCheckTest extends TestCase
             'status' => 'in_use',
         ], $this->userId);
 
-        // Nákup-a-vratka v témže období — musí se z přírůstku vyloučit.
+        // Nákup-a-vratka v témže období (faktura a dobropis k ní): musí se z přírůstku vyloučit.
+        $returnedId = $this->createPaidPurchase($vendorId, 'DM-OK-002', self::YEAR . '-10-06');
+        $this->addPurchaseItem($returnedId, 'small_asset', 3000.0, 'Vrácená věc');
+        $creditNoteId = $this->createPaidPurchase($vendorId, 'DM-OK-002-D', self::YEAR . '-10-20');
+        $this->db->pdo()->prepare("UPDATE purchase_invoices SET document_kind = 'credit_note', parent_purchase_invoice_id = ? WHERE id = ?")
+            ->execute([$returnedId, $creditNoteId]);
+        $this->addPurchaseItem($creditNoteId, 'small_asset', -3000.0, 'Vrácená věc');
         $this->smallAssets->insert($this->supplierId, [
             'name' => 'Vrácená karta',
+            'purchase_invoice_id' => $returnedId,
             'acquisition_date' => self::YEAR . '-10-06',
             'price' => 3000.0,
             'status' => 'disposed',

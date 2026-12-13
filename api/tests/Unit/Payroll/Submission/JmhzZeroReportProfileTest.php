@@ -98,12 +98,12 @@ final class JmhzZeroReportProfileTest extends TestCase
     }
 
     /**
-     * Druhý zaměnitelný rozdíl: anulační hlášení ELDP blok ani místo výkonu
-     * práce neuvádí, protože opravovat je nemá smysl, když vztah neexistoval.
+     * Druhý zaměnitelný rozdíl: anulační hlášení kód ELDP, jeho platnost
+     * ani vyměřovací základ neuvádí, protože vztah neexistoval.
      */
-    public function testEldpAndWorkplaceAreOmittedOnlyWhenAnnulling(): void
+    public function testEldpIsOmittedOnlyWhenAnnulling(): void
     {
-        foreach (['10240', '10241', '10242', '10245', '10229', '10230', '10231'] as $attributeId) {
+        foreach (['10240', '10241', '10242', '10245'] as $attributeId) {
             self::assertSame(
                 JmhzZeroReportProfile::RULE_OMIT,
                 JmhzZeroReportProfile::rule(
@@ -123,6 +123,26 @@ final class JmhzZeroReportProfileTest extends TestCase
         }
     }
 
+    /**
+     * Pravidla podání 1.4.5, ř. 564-593: místo výkonu práce, stanovený fond,
+     * prohlášení poplatníka a roční zúčtování se v anulačním formuláři
+     * „neopravují". Jsou povinné (P), takže je nejde vynechat; opravný
+     * formulář nese hodnotu z opravovaného.
+     */
+    public function testMandatoryAttributesAreCarriedOverWhenAnnulling(): void
+    {
+        foreach (['10419', '10319', '10320', '10229', '10230', '10231', '10259'] as $attributeId) {
+            self::assertSame(
+                JmhzZeroReportProfile::RULE_UNCHANGED,
+                JmhzZeroReportProfile::rule(
+                    JmhzZeroReportProfile::SITUATION_AMENDMENT_UNREPORTABLE_MONTH,
+                    $attributeId,
+                ),
+                "Atribut {$attributeId} se v anulačním hlášení neopravuje.",
+            );
+        }
+    }
+
     public function testUnknownSituationFailsClosed(): void
     {
         $this->expectException(JmhzXmlException::class);
@@ -137,6 +157,23 @@ final class JmhzZeroReportProfileTest extends TestCase
         JmhzZeroReportProfile::rule(
             JmhzZeroReportProfile::SITUATION_REGULAR_WITHOUT_WORK,
             '19999',
+        );
+    }
+
+    /**
+     * Měsíc bez příjmu je jen ten, kde je celý vektor výdělků i osvobozený
+     * příjem nula. Nezjištěná částka (null) nulou není.
+     */
+    public function testMonthWithoutIncomeNeedsEveryAmountToBeZero(): void
+    {
+        self::assertTrue(JmhzZeroReportProfile::isMonthWithoutIncome([]));
+        self::assertTrue(JmhzZeroReportProfile::isMonthWithoutIncome(['10328' => 0, '10329' => 0]));
+        self::assertFalse(JmhzZeroReportProfile::isMonthWithoutIncome(['10328' => 0, '10342' => 120_000]));
+        self::assertFalse(JmhzZeroReportProfile::isMonthWithoutIncome(['10328' => null]));
+        self::assertFalse(JmhzZeroReportProfile::isMonthWithoutIncome(['10328' => 0], 50_000));
+        self::assertSame(
+            JmhzZeroReportProfile::RULE_ZERO,
+            JmhzZeroReportProfile::rule(JmhzZeroReportProfile::SITUATION_REGULAR_WITHOUT_WORK, '10345'),
         );
     }
 }

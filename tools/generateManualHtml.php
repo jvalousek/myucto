@@ -74,6 +74,7 @@ function mdToHtml(string $md, array &$tocOut, string $imgUrlBase): string {
     $tableAligns = [];
     $inCodeBlock = false;
     $codeBlockLines = [];
+    $codeLang = '';
 
     $flushParagraph = function () use (&$paragraph, &$html) {
         if ($paragraph) {
@@ -148,15 +149,25 @@ function mdToHtml(string $md, array &$tocOut, string $imgUrlBase): string {
     };
 
     foreach ($lines as $line) {
+        // Celořádkový HTML komentář (např. `<!-- cols: 34 66 -->` pro šířky sloupců
+        // v MD2PDF) je pokyn pro jiný renderer, ne text — do HTML se nepropisuje.
+        if (!$inCodeBlock && preg_match('/^\s*<!--.*-->\s*$/', $line)) {
+            continue;
+        }
         // Code blocks
-        if (preg_match('/^```/', trim($line))) {
+        if (preg_match('/^```\s*(\S*)(.*)$/', trim($line), $fence)) {
             if (!$inCodeBlock) {
                 $flushParagraph(); $flushList(); $flushBlockquote(); $flushTable();
                 $inCodeBlock = true; $codeBlockLines = [];
+                $codeLang = strtolower($fence[1]);
             } else {
                 $inCodeBlock = false;
                 $code = htmlspecialchars(implode("\n", $codeBlockLines), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-                $html .= "<pre class=\"code-block\"><code>$code</code></pre>\n";
+                // Diagram mermaid vykreslí stránka manuálu v prohlížeči; bez skriptu zůstane čitelný zdroj.
+                // Výška z `height=` platí jen pro PDF, na obrazovce se stránka posouvá.
+                $html .= $codeLang === 'mermaid'
+                    ? "<pre class=\"code-block mermaid\">$code</pre>\n"
+                    : "<pre class=\"code-block\"><code>$code</code></pre>\n";
                 $codeBlockLines = [];
             }
             continue;
@@ -303,7 +314,7 @@ foreach (glob($dstDir . '/*.html') as $oldHtml) {
 // Generate chapter HTMLs
 // ============================================================================
 
-// Glob NNN[a-z]?_*.md (e.g. 01_Uvod.md, 106_MCP_server.md, 999_Reseni_problemu.md)
+// Glob NNN[a-z]?_*.md (e.g. 01_Uvod.md, 105_MCP_server.md, 999_Reseni_problemu.md)
 $files = glob($srcDir . '/[0-9][0-9]*_*.md');
 usort($files, fn ($a, $b) => strnatcmp(basename($a), basename($b)));
 

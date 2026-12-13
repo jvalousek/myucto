@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockItemCustomerPriceRepository;
 use MyInvoice\Repository\StockItemPriceRepository;
 use MyInvoice\Repository\StockItemPromoPriceRepository;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use PDO;
 
 /**
@@ -49,9 +50,9 @@ use PDO;
  * S `$clientId` se nejdřív hledá zákaznická cena karty platná k `$onDate`
  * v téže měně (`stock_item_customer_prices`). Ta NAHRAZUJE standardní cenu jako
  * základ: pevná cena → `fixed_price`, sleva → standardní cena × (1 − pct/100)
- * na haléře. Akční cena se pak použije jen tehdy, když je levnější než tento
- * základ (stejná `not_cheaper` logika) — zákazník dostane lepší z obou. Bez
- * klienta se chování nemění. Množstevní stropy akcí se posuzují v ZÁKLADNÍCH
+ * na haléře (šest míst jen u levné položky, kterou by haléře zkreslily). Akční cena se pak použije jen tehdy,
+ * když je levnější než tento základ (stejná `not_cheaper` logika) — zákazník
+ * dostane lepší z obou. Bez klienta se chování nemění. Množstevní stropy akcí se posuzují v ZÁKLADNÍCH
  * jednotkách karty (`$qty` musí volající převést přes StockUnitConverter).
  *
  * ── Cenové hladiny odběratelů (migrace 1833) ────────────────────────────────
@@ -65,8 +66,8 @@ use PDO;
  */
 final class EffectivePriceResolver
 {
-    /** Měřítko pro peníze (haléře) a pro množství (shodné s DECIMAL(14,3)). */
-    private const MONEY_SCALE = 2;
+    /** Měřítko jednotkové ceny (DECIMAL(16,6)) a množství (shodné s DECIMAL(14,3)). */
+    private const PRICE_SCALE = UnitPricePrecision::DECIMALS;
     private const QTY_SCALE = 3;
 
     public function __construct(
@@ -89,8 +90,9 @@ final class EffectivePriceResolver
         string $qty = '1',
         ?string $onDate = null,
         ?int $clientId = null,
+        ?int $priceLevelId = null,
     ): array {
-        $all = $this->resolveMany($supplierId, [$stockItemId], $currency, $qty, $onDate, $clientId);
+        $all = $this->resolveMany($supplierId, [$stockItemId], $currency, $qty, $onDate, $clientId, $priceLevelId);
         return $all[$stockItemId] ?? $this->emptyResult($stockItemId, $currency, null);
     }
 
@@ -112,22 +114,24 @@ final class EffectivePriceResolver
 
     /**
      * Cena za základní jednotku podle řádku zákaznické ceny: pevná cena, nebo
-     * standardní cena ponížená o slevu (haléře, half-up). Sleva bez standardní
-     * ceny nemá z čeho počítat → null.
+     * standardní cena ponížená o slevu ({@see UnitPricePrecision::roundDerived}: na haléře,
+     * šest míst jen když by haléře cenu zkreslily). Záporná sleva je přirážka
+     * (cenové hladiny); výsledek je i tak vždy nezáporný, protože sleva je nejvýš 100 %.
+     * Sleva bez standardní ceny nemá z čeho počítat → null.
      *
      * @param array<string,mixed> $row řádek stock_item_customer_prices
      */
     public static function customerBaseline(?string $standardPrice, array $row): ?string
     {
         if ((string) $row['price_type'] === 'fixed') {
-            return $row['fixed_price'] !== null ? bcadd((string) $row['fixed_price'], '0', self::MONEY_SCALE) : null;
+            return $row['fixed_price'] !== null ? self::unitPrice(bcadd((string) $row['fixed_price'], '0', self::PRICE_SCALE)) : null;
         }
         if ($standardPrice === null || $row['discount_pct'] === null) {
             return null;
         }
         $factor = bcsub('100', (string) $row['discount_pct'], 6);
         $raw = bcdiv(bcmul($standardPrice, $factor, 10), '100', 10);
-        return bcadd($raw, '0.005', self::MONEY_SCALE);
+        return UnitPricePrecision::roundDerived($raw);
     }
 
     /**
@@ -151,11 +155,15 @@ final class EffectivePriceResolver
      *   customer_price       … {id,price_type,fixed_price,discount_pct,valid_from,valid_to}
      * a `base_price` je pak zákaznická cena (základ, se kterým se akce porovnává).
      *
-     * Jen když se použila cenová hladina odběratele, přibudou:
+     * `$priceLevelId` = hladina zvolená na dokladu: nahradí hladinu odběratele a platí
+     * i bez odběratele. Individuální cena zákazníka má dál přednost. Neaktivní nebo
+     * cizí hladina se nepoužije (validaci s chybou dělá volající, např. nacenění dokladu).
+     *
+     * Jen když se použila cenová hladina (odběratele nebo dokladu), přibudou:
      *   standard_price       … standardní cena z cenotvorby (string|null),
      *   price_source         … price_level_fixed|price_level_discount|promo,
      *   price_level          … {id,code,name},
-     *   discount_pct         … sleva hladiny (string), u pevné ceny null
+     *   discount_pct         … sleva hladiny (string, záporná = přirážka), u pevné ceny null
      * a `base_price` je cena podle hladiny.
      *
      * @param list<int> $stockItemIds
@@ -168,6 +176,7 @@ final class EffectivePriceResolver
         string|array $qty = '1',
         ?string $onDate = null,
         ?int $clientId = null,
+        ?int $priceLevelId = null,
     ): array {
         $ids = array_values(array_unique(array_filter(
             array_map('intval', $stockItemIds),
@@ -194,14 +203,19 @@ final class EffectivePriceResolver
                 $base[$itemId] = $baseline;
                 $customer[$itemId] = $row;
             }
-            // Hladina odběratele až po zákaznické ceně — jen pro karty bez ní.
+        }
+        // Hladina až po zákaznické ceně, jen pro karty bez ní. Hladina dokladu má
+        // přednost před hladinou odběratele a platí i bez odběratele.
+        if ($priceLevelId !== null && $priceLevelId > 0) {
+            $level = $this->priceLevels->activeLevel($supplierId, $priceLevelId);
+        } elseif ($clientId !== null && $clientId > 0) {
             $level = $this->priceLevels->levelForClient($supplierId, $clientId);
-            if ($level !== null) {
-                $rest = array_values(array_filter($ids, static fn (int $i): bool => !isset($customer[$i])));
-                foreach ($this->priceLevels->baselines($supplierId, $level, $rest, $currency, $standard) as $itemId => $applied) {
-                    $base[$itemId] = $applied['price'];
-                    $levelApplied[$itemId] = $applied;
-                }
+        }
+        if ($level !== null) {
+            $rest = array_values(array_filter($ids, static fn (int $i): bool => !isset($customer[$i])));
+            foreach ($this->priceLevels->baselines($supplierId, $level, $rest, $currency, $standard) as $itemId => $applied) {
+                $base[$itemId] = $applied['price'];
+                $levelApplied[$itemId] = $applied;
             }
         }
         $candidates = $this->promos->activeForItems($supplierId, $ids, $currency, $onDate);
@@ -358,7 +372,7 @@ final class EffectivePriceResolver
 
             // Akce dražší (nebo stejná) než standardní cena nemá co zlepšit. Kandidáti
             // jsou řazení od nejlevnějšího, takže dál už to jen zdražuje → konec.
-            if ($basePrice !== null && bccomp($promoPrice, $basePrice, self::MONEY_SCALE) >= 0) {
+            if ($basePrice !== null && bccomp($promoPrice, $basePrice, self::PRICE_SCALE) >= 0) {
                 if ($result['promo_reason'] === 'none') {
                     $result['promo_reason'] = 'not_cheaper';
                 }
@@ -460,7 +474,7 @@ final class EffectivePriceResolver
         );
         $stmt->execute(array_merge([$supplierId], $missing));
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
-            $base[(int) $r['id']] = (string) $r['sale_price_without_vat'];
+            $base[(int) $r['id']] = self::unitPrice((string) $r['sale_price_without_vat']);
         }
         return $base;
     }
@@ -478,6 +492,11 @@ final class EffectivePriceResolver
             'promo_qty_available' => null,
             'promo'               => null,
         ];
+    }
+
+    private static function unitPrice(string $price): string
+    {
+        return (string) UnitPricePrecision::toDecimalString($price);
     }
 
     private function normalizeQty(string $qty): string

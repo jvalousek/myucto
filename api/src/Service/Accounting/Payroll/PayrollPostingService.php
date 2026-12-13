@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\PayrollEmployeeRepository;
 use MyInvoice\Repository\PayrollMonthlyRecordRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Payroll\PayrollPeriodOwnedException;
 use MyInvoice\Service\Payroll\PayrollPeriodOwnershipService;
@@ -133,6 +135,16 @@ final class PayrollPostingService
         // §15a se uplatní jen se známým ročním základem KONKRÉTNÍHO zaměstnance;
         // nad rekapitulací za všechny by strop srazil pojistné celé firmě.
         $breakdown = PayrollCalculator::compute($gross, $constants, $credits, $ytdSocialBase);
+        $warnings = self::replacementWarnings($replaces, $gross);
+        $letterB = $employee === null ? null : WithholdingTaxCalculator::letterBNotice(
+            (string) ($employee['employment_type'] ?? 'hpp'),
+            $gross,
+            $constants,
+            (bool) ($employee['tax_declaration_signed'] ?? 0),
+        );
+        if ($letterB !== null) {
+            $warnings[] = $letterB;
+        }
 
         return [
             'year'            => $year,
@@ -148,7 +160,7 @@ final class PayrollPostingService
             'accounts'        => $accounts->toMap(),
             'lines'           => PayrollCalculator::lines($breakdown, $taxpayerType, $settlementAccount, $accounts),
             'replaces_gross' => $replaces,
-            'warnings'        => self::replacementWarnings($replaces, $gross),
+            'warnings'        => $warnings,
         ];
     }
 
@@ -192,6 +204,29 @@ final class PayrollPostingService
         ?int $employeeId = null,
         bool $taxpayerCredit = false,
         int $childCount = 0,
+    ): array {
+        // Odvolanou transakci (1020/1213) zopakuje, jen když ji vlastní. Cron by jinak
+        // nahlásil chybu a mzda by zůstala nezaúčtovaná.
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->postOnce($supplierId, $year, $month, $gross, $taxpayerType, $meta, $employeeId, $taxpayerCredit, $childCount),
+        );
+    }
+
+    /**
+     * @param array<string,mixed> $meta
+     * @return array{journal_entry_id:int, source_id:int, breakdown:array<string,int>}
+     */
+    private function postOnce(
+        int $supplierId,
+        int $year,
+        int $month,
+        float $gross,
+        string $taxpayerType,
+        array $meta,
+        ?int $employeeId,
+        bool $taxpayerCredit,
+        int $childCount,
     ): array {
         $pdo = $this->db->pdo();
         $ownsTransaction = !$pdo->inTransaction();
@@ -270,7 +305,7 @@ final class PayrollPostingService
             $supplierId,
             'manual',
             $preview['source_id'],
-            $preview['lines'],
+            PayrollCalculator::pairGroups($preview['lines']),
             array_merge($meta, [
                 'entry_date'  => $preview['entry_date'],
                 // Popis se bere z NÁHLEDU, ne ze vstupu: s vybraným zaměstnancem rozhoduje
@@ -375,10 +410,10 @@ final class PayrollPostingService
      * Vrací `null`, když se srážka neuplatní (jiný typ vztahu, podepsané prohlášení,
      * překročený limit) — v tom případě platí běžný zálohový režim.
      *
-     * O tom, které typy vztahu srážku vůbec zakládají, rozhoduje
-     * {@see WithholdingTaxCalculator::reasonForEmploymentType()} — whitelist, ne negace,
-     * aby do srážkového režimu nemohl spadnout nový typ vztahu (výkon funkce podle
-     * § 59 ZOK se daní vždy zálohou, § 6 odst. 4 na něj nedopadá).
+     * Spočítat tu jde jen písmeno a) (DPP), viz
+     * {@see WithholdingTaxCalculator::reasonForEmploymentType()}. Písmeno b) dopadá
+     * na každý druh vztahu včetně výkonu funkce podle § 59 ZOK, rekapitulace ho ale
+     * nepočítá a jen na něj upozorní ({@see WithholdingTaxCalculator::letterBNotice()}).
      *
      * @param array<string,mixed> $employee karta zaměstnance
      * @param array<string,mixed> $constants roční daňové konstanty
@@ -430,6 +465,9 @@ final class PayrollPostingService
         // právě tady. Druhá podmínka se do teď ignorovala, takže se sleva uplatnila
         // i bez prohlášení — srazilo se míň a za nesraženou zálohu ručí plátce
         // (§ 38s). Ověřeno proti dokladům účetní za 06/2026: rozdíl 675 Kč.
+        // Mzdový modul odvozuje slevu z podpisu sám (TaxpayerCreditEntitlement);
+        // tahle jednoduchá karta má pro slevu vlastní zaškrtávátko, které se
+        // zakládá zapnuté, proto zůstává čtené odděleně.
         $taxpayerCredit = (bool) $employee['tax_credit_taxpayer']
             && (bool) ($employee['tax_declaration_signed'] ?? 0);
 

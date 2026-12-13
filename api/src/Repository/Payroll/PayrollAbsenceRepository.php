@@ -32,6 +32,8 @@ final class PayrollAbsenceRepository
         $stmt = $this->db->pdo()->prepare(
             "SELECT employment.id, employment.employee_id, employment.code,
                     employment.relation_type, employment.status,
+                    COALESCE(employment.actual_start_date, employment.start_date) AS start_date,
+                    employment.end_date,
                     employee.full_name
                FROM payroll_employments employment
                JOIN payroll_employees employee
@@ -132,6 +134,9 @@ final class PayrollAbsenceRepository
                 (string) $data['date_to'],
             );
             $this->lockEmployment($supplierId, (int) $data['employment_id']);
+            if ($data['absence_type'] === 'holiday_compensatory_time_off') {
+                $this->assertHourlyHolidayTimeOff($supplierId, $data);
+            }
             $this->assertNoOverlap(
                 $supplierId,
                 (int) $data['employment_id'],
@@ -151,23 +156,25 @@ final class PayrollAbsenceRepository
             $childbirth = $data['childbirth_date'] ?? null;
             $insert = $pdo->prepare(
                 'INSERT INTO payroll_absences
-                    (supplier_id, employment_id, absence_type, date_from, date_to,
-                     expected_childbirth_date, childbirth_date,
+                    (supplier_id, employment_id, absence_type, obstacle_kind, date_from, date_to,
+                     expected_childbirth_date, childbirth_date, lone_carer,
                      childbirth_recorded_by, childbirth_recorded_at,
                      timezone_name, partial_first_minutes, partial_last_minutes, note,
-                     compensation_policy, compensation_rate_basis_points,
+                     compensation_policy, compensation_rate_basis_points, compensation_rate_reason,
                      average_snapshot_id, support_status, status, requested_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, IF(? IS NULL, NULL, NOW()),
-                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(? IS NULL, NULL, NOW()),
+                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $insert->execute([
                 $supplierId,
                 $data['employment_id'],
                 $data['absence_type'],
+                $data['obstacle_kind'] ?? null,
                 $data['date_from'],
                 $data['date_to'],
                 $data['expected_childbirth_date'] ?? null,
                 $childbirth,
+                ($data['lone_carer'] ?? false) === true ? 1 : 0,
                 $childbirth === null ? null : $userId,
                 $childbirth,
                 $data['timezone_name'],
@@ -176,6 +183,7 @@ final class PayrollAbsenceRepository
                 $data['note'],
                 $data['compensation_policy'],
                 $data['compensation_rate_basis_points'],
+                $data['compensation_rate_reason'] ?? null,
                 $data['average_snapshot_id'],
                 'manual_review',
                 'requested',
@@ -203,6 +211,7 @@ final class PayrollAbsenceRepository
         int $expectedVersion,
         string $decision,
         ?int $userId,
+        ?int $approvedAverageId = null,
     ): array {
         if (!in_array($decision, ['approved', 'rejected'], true)) {
             throw new \InvalidArgumentException('Rozhodnutí absence není platné.');
@@ -220,6 +229,18 @@ final class PayrollAbsenceRepository
                     (string) $absence['date_from'],
                     (string) $absence['date_to'],
                 );
+                if ($decision === 'approved' && $approvedAverageId !== null) {
+                    $this->assertApprovedAverage(
+                        $supplierId,
+                        (int) $absence['employment_id'],
+                        $approvedAverageId,
+                        (string) $absence['date_from'],
+                    );
+                }
+                if ($decision === 'approved' && $absence['absence_type'] === 'holiday_compensatory_time_off') {
+                    $this->lockEmployment($supplierId, (int) $absence['employment_id']);
+                    $this->assertHourlyHolidayTimeOff($supplierId, $absence);
+                }
             }
             /*
              * Zamítnutí je vratné. Zamítnutá absence nic nematerializovala —
@@ -243,11 +264,12 @@ final class PayrollAbsenceRepository
             $stmt = $pdo->prepare(
                 "UPDATE payroll_absences
                     SET status = ?, decided_by = ?, decided_at = NOW(),
+                        average_snapshot_id = COALESCE(average_snapshot_id, ?),
                         row_version = row_version + 1
                   WHERE supplier_id = ? AND id = ? AND row_version = ?
                     AND status IN ('requested', 'rejected')"
             );
-            $stmt->execute([$decision, $userId, $supplierId, $id, $expectedVersion]);
+            $stmt->execute([$decision, $userId, $decision === 'approved' ? $approvedAverageId : null, $supplierId, $id, $expectedVersion]);
             if ($stmt->rowCount() !== 1) {
                 $this->throwConflictOrInvalid($supplierId, $id, $expectedVersion);
             }
@@ -437,6 +459,52 @@ final class PayrollAbsenceRepository
     }
 
     /**
+     * Začátek sociální události, jejíž součástí je tahle nepřítomnost.
+     *
+     * Neschopnost zapsaná po částech (typicky po měsících nebo prodloužením)
+     * je jedna událost: schválené nepřítomnosti téhož druhu a vztahu, které na
+     * sebe den po dni navazují, se sčítají zpět až k té první. Vrací id, první
+     * den a dny okna vyčerpané před ní ({@see carriedWindowDays}).
+     *
+     * @return array{id:int,date_from:string,carried_days:int}|null
+     */
+    public function contiguousChainStart(int $supplierId, int $absenceId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "WITH RECURSIVE chain AS (
+                 SELECT id, employment_id, absence_type, date_from, sickness_window_carried_days
+                   FROM payroll_absences
+                  WHERE supplier_id = ? AND id = ?
+                 UNION ALL
+                 SELECT previous.id, previous.employment_id, previous.absence_type,
+                        previous.date_from, previous.sickness_window_carried_days
+                   FROM payroll_absences previous
+                   JOIN chain
+                     ON previous.employment_id = chain.employment_id
+                    AND previous.absence_type = chain.absence_type
+                    AND previous.date_to = DATE_SUB(chain.date_from, INTERVAL 1 DAY)
+                  WHERE previous.supplier_id = ?
+                    AND previous.status = 'approved'
+             )
+             SELECT id, date_from, sickness_window_carried_days
+               FROM chain
+              ORDER BY date_from ASC, id ASC
+              LIMIT 1"
+        );
+        $stmt->execute([$supplierId, $absenceId, $supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return null;
+        }
+
+        return [
+            'id' => (int) $row['id'],
+            'date_from' => (string) $row['date_from'],
+            'carried_days' => self::carriedWindowDays($row),
+        ];
+    }
+
+    /**
      * Sjednaná týdenní pracovní doba jako DECIMAL(5,2) na celé minuty;
      * nesouměřitelné hodnoty zahodí.
      */
@@ -457,6 +525,51 @@ final class PayrollAbsenceRepository
     }
 
     /**
+     * Má vztah v měsíci vůbec nějakou publikovanou směnu?
+     *
+     * Jediné místo, které rozhoduje, zda se doba nepřítomnosti v měsíci měří
+     * směnami, nebo pracovním kalendářem vztahu. Čte ho krácení mzdy
+     * ({@see \MyInvoice\Service\Payroll\Absence\PayrollWageProrationService}) i hodiny
+     * nepřítomnosti v pracovním souhrnu JMHZ
+     * ({@see \MyInvoice\Service\Payroll\Time\PayrollJmhzWorkMonthSummaryBuilder}).
+     * Kdyby se rozhodovaly každá zvlášť, hlásily by se ČSSZ jiné hodiny, než ze
+     * kterých se krátila mzda.
+     *
+     * Rozhoduje se za celý měsíc, ne za jednotlivou nepřítomnost: rozvrh se
+     * publikuje po měsících a míchat v jednom měsíci dva způsoby měření by
+     * znamenalo, že táž doba vychází různě podle toho, na který den padne.
+     * Rozsah je o den širší na obě strany, ať noční směna přes půlnoc měsíc
+     * nepodstřelí — nejistota se tu vyhodnocuje ve prospěch přísnější
+     * směnové cesty.
+     *
+     * @param string $periodEnd poslední den měsíce (včetně)
+     */
+    public function hasPublishedShiftsInMonth(
+        int $supplierId,
+        int $employmentId,
+        string $periodStart,
+        string $periodEnd,
+    ): bool {
+        if (!$this->db->hasTable('payroll_shifts')) {
+            return false;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM payroll_shifts
+              WHERE supplier_id = ? AND employment_id = ? AND status = 'published'
+                AND starts_at_utc < ? AND ends_at_utc > ?
+              LIMIT 1"
+        );
+        $stmt->execute([
+            $supplierId,
+            $employmentId,
+            (new \DateTimeImmutable($periodEnd))->modify('+2 days')->format('Y-m-d 00:00:00'),
+            (new \DateTimeImmutable($periodStart))->modify('-1 day')->format('Y-m-d 00:00:00'),
+        ]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
      * @return list<array{shift_id:?int,local_date:string,planned_minutes:int,eligible_minutes:int}>
      */
     public function publishedShiftSegments(
@@ -467,24 +580,101 @@ final class PayrollAbsenceRepository
         if (!$this->db->hasTable('payroll_shifts')) {
             return [];
         }
-        $timezone = new \DateTimeZone((string) $absence['timezone_name']);
-        $windowFrom = new \DateTimeImmutable((string) $absence['date_from'], $timezone);
-        if ($firstDayFullyWorked) {
-            $windowFrom = $windowFrom->modify('+1 day');
-        }
-        $absenceTo = new \DateTimeImmutable((string) $absence['date_to'], $timezone);
-        $windowTo = $absenceTo;
-        if (self::isSickness($absence)) {
-            $windowEnd = $this->sicknessWindowEnd($absence, $windowFrom);
-            if ($windowEnd < $absenceTo) {
-                $windowTo = $windowEnd;
-            }
-        }
-        if ($windowTo < $windowFrom) {
+        $bounds = $this->absenceBounds($absence, $firstDayFullyWorked);
+        if ($bounds['window_to'] < $bounds['from']) {
             return [];
         }
 
-        return $this->segmentsBetween($absence, $windowFrom, $windowTo, $holidayTreatment);
+        return $this->segmentsBetween($absence, $bounds['from'], $bounds['window_to'], $holidayTreatment);
+    }
+
+    /**
+     * Rozsah dnů nepřítomnosti, za které může vzniknout náhrada, a u nemoci okno § 192 ZP.
+     *
+     * Jediné místo, které ty hranice určuje. Čtou je směnová cesta
+     * ({@see publishedShiftSegments}, {@see publishedShiftSegmentsBeyondSicknessWindow}),
+     * kalendářní cesta krácení mzdy
+     * ({@see \MyInvoice\Service\Payroll\Absence\PayrollWageProrationService}) i uložené okno
+     * výpočtu náhrady ({@see PayrollSicknessRepository::record()}). Dřív si je každý počítal
+     * sám a stačila jedna odlišnost (vyčerpané dny, konec vztahu), aby se náhrada, krácení
+     * a hlášení rozešly.
+     *
+     * - `from`: první den, který se měří (po odpracovaném prvním dni o den později),
+     *   nejdřív ale dnem skutečného nástupu do vztahu;
+     * - `window_to`: poslední den okna náhrady, u jiných druhů konec nepřítomnosti;
+     *   menší než `from` znamená prázdné okno;
+     * - `to`: konec nepřítomnosti.
+     *
+     * `window_to` i `to` končí nejpozději dnem skončení vztahu (DPN-04): náhrada mzdy je
+     * povinnost zaměstnavatele v pracovním vztahu, po jeho skončení ji nikdo nedluží.
+     * Okno se přitom počítá od skutečného prvního dne neschopnosti, ne od oříznutého.
+     *
+     * @param array<string,mixed> $absence
+     * @return array{from:\DateTimeImmutable,window_to:\DateTimeImmutable,to:\DateTimeImmutable}
+     */
+    public function absenceBounds(array $absence, bool $firstDayFullyWorked): array
+    {
+        $timezone = new \DateTimeZone((string) ($absence['timezone_name'] ?? 'Europe/Prague'));
+        $from = new \DateTimeImmutable((string) $absence['date_from'], $timezone);
+        if ($firstDayFullyWorked) {
+            $from = $from->modify('+1 day');
+        }
+        $to = new \DateTimeImmutable((string) $absence['date_to'], $timezone);
+        $windowTo = $to;
+        if (self::isSickness($absence)) {
+            $windowEnd = $this->sicknessWindowEnd($absence, $from);
+            if ($windowEnd < $windowTo) {
+                $windowTo = $windowEnd;
+            }
+        }
+
+        $employment = $this->employmentBounds(
+            (int) ($absence['supplier_id'] ?? 0),
+            (int) ($absence['employment_id'] ?? 0),
+        );
+        if ($employment['start'] !== null) {
+            $start = new \DateTimeImmutable($employment['start'], $timezone);
+            if ($start > $from) {
+                $from = $start;
+            }
+        }
+        if ($employment['end'] !== null) {
+            $end = new \DateTimeImmutable($employment['end'], $timezone);
+            if ($end < $to) {
+                $to = $end;
+            }
+            if ($end < $windowTo) {
+                $windowTo = $end;
+            }
+        }
+
+        return ['from' => $from, 'window_to' => $windowTo, 'to' => $to];
+    }
+
+    /**
+     * Den skutečného nástupu a den skončení pracovního vztahu (`null` = neomezeno).
+     *
+     * @return array{start:?string,end:?string}
+     */
+    public function employmentBounds(int $supplierId, int $employmentId): array
+    {
+        if ($supplierId <= 0 || $employmentId <= 0) {
+            return ['start' => null, 'end' => null];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COALESCE(actual_start_date, start_date) AS start_on, end_date
+               FROM payroll_employments WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $employmentId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return ['start' => null, 'end' => null];
+        }
+
+        return [
+            'start' => $row['start_on'] === null ? null : (string) $row['start_on'],
+            'end' => $row['end_date'] === null ? null : (string) $row['end_date'],
+        ];
     }
 
     /**
@@ -512,30 +702,29 @@ final class PayrollAbsenceRepository
         if (!self::isSickness($absence) || !$this->db->hasTable('payroll_shifts')) {
             return [];
         }
-        $timezone = new \DateTimeZone((string) $absence['timezone_name']);
-        $windowFrom = new \DateTimeImmutable((string) $absence['date_from'], $timezone);
-        if ($firstDayFullyWorked) {
-            $windowFrom = $windowFrom->modify('+1 day');
+        $bounds = $this->absenceBounds($absence, $firstDayFullyWorked);
+        $tailFrom = $bounds['window_to']->modify('+1 day');
+        if ($tailFrom < $bounds['from']) {
+            $tailFrom = $bounds['from'];
         }
-        $absenceTo = new \DateTimeImmutable((string) $absence['date_to'], $timezone);
-        $tailFrom = $this->sicknessWindowEnd($absence, $windowFrom)->modify('+1 day');
-        if ($tailFrom < $windowFrom) {
-            $tailFrom = $windowFrom;
-        }
-        if ($tailFrom > $absenceTo) {
+        if ($tailFrom > $bounds['to']) {
             return [];
         }
 
         return $this->segmentsBetween(
             $absence,
             $tailFrom,
-            $absenceTo,
+            $bounds['to'],
             AbsenceHolidayTreatment::Ignore,
         );
     }
 
-    /** @param array<string,mixed> $absence */
-    private static function isSickness(array $absence): bool
+    /**
+     * Druh s oknem náhrady mzdy podle § 192 ZP (neschopnost, karanténa).
+     *
+     * @param array<string,mixed> $absence
+     */
+    public static function isSickness(array $absence): bool
     {
         return in_array($absence['absence_type'] ?? null, ['dpn', 'quarantine'], true);
     }
@@ -544,7 +733,10 @@ final class PayrollAbsenceRepository
      * Poslední den okna náhrady mzdy podle § 192 ZP.
      *
      * Délka okna se historicky měnila (21 → 14 dnů), proto je v rulesetu,
-     * ne v literálu.
+     * ne v literálu. Okno se zkracuje o dny, které padly ještě před začátkem
+     * téhle nepřítomnosti — u neschopnosti převzaté z jiného mzdového programu
+     * (`sickness_window_carried_days`, migrace 1850). Okno patří případu, ne
+     * plátci: bez toho by převzatá nemoc dostala celých čtrnáct dnů znovu.
      *
      * @param array<string,mixed> $absence
      */
@@ -553,7 +745,298 @@ final class PayrollAbsenceRepository
         \DateTimeImmutable $windowFrom,
     ): \DateTimeImmutable {
         return AbsenceRuleset::forDate($this->rulesets, (string) $absence['date_from'])
-            ->sicknessWindowEnd($windowFrom);
+            ->sicknessWindowEnd($windowFrom, $this->carriedFor($absence));
+    }
+
+    /**
+     * Vyčerpané dny okna i pro řádek, který sloupec nenese.
+     *
+     * Někteří čtenáři (souhrn měsíce pro JMHZ) skládají řádek nepřítomnosti z vlastního
+     * výběru sloupců. Bez sloupce by {@see carriedWindowDays()} vrátilo nulu a okno by
+     * se tiše prodloužilo na celých čtrnáct dnů.
+     *
+     * @param array<string,mixed> $absence
+     */
+    private function carriedFor(array $absence): int
+    {
+        if (array_key_exists('sickness_window_carried_days', $absence)) {
+            return self::carriedWindowDays($absence);
+        }
+        $id = (int) ($absence['id'] ?? 0);
+        $supplierId = (int) ($absence['supplier_id'] ?? 0);
+        if ($id <= 0 || $supplierId <= 0) {
+            return 0;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT sickness_window_carried_days FROM payroll_absences WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $id]);
+        $value = $stmt->fetchColumn();
+
+        return $value === false ? 0 : max(0, (int) $value);
+    }
+
+    /**
+     * Dny okna § 192 ZP vyčerpané před začátkem navazující části téže neschopnosti.
+     *
+     * Okno je prvních 14 kalendářních dnů TRVÁNÍ neschopnosti (§ 192 odst. 1 ZP), ne
+     * každé zapsané části zvlášť. Část, která navazuje na předchozí, má vyčerpané:
+     * dny od začátku okna řetězu do svého prvního dne plus dny, které řetěz vyčerpal
+     * ještě před svou první částí (předchozí plátce). Nejvýš celé okno.
+     *
+     * Jediný vzorec pro schválení v aplikaci ({@see sicknessChain()}) i pro převod
+     * z jiného programu ({@see \MyInvoice\Service\Payroll\Migration\PayrollTakeoverAbsenceWriter}).
+     *
+     * @param string $chainWindowFrom první den okna řetězu (den vzniku, po odpracovaném
+     *                                prvním dni den následující)
+     */
+    public static function continuedWindowDays(
+        string $chainWindowFrom,
+        int $chainCarriedDays,
+        string $partFrom,
+        int $windowCalendarDays,
+    ): int {
+        $elapsed = (int) (new \DateTimeImmutable($chainWindowFrom))
+            ->diff(new \DateTimeImmutable($partFrom))
+            ->format('%r%a');
+
+        return min($windowCalendarDays, max(0, $chainCarriedDays) + max(0, $elapsed));
+    }
+
+    /**
+     * Neschopnost zapsaná po částech jako jedna sociální událost (DPN-01).
+     *
+     * Vrací:
+     * - `pending_predecessor`: navazující předchozí část téhož druhu, o které se ještě
+     *   nerozhodlo — dokud není schválená, nedá se říct, kolik okna vyčerpala;
+     * - `chain_start`: první schválená část řetězu (celý řádek), `null` u samostatné
+     *   neschopnosti;
+     * - `chain_start_event`: příznaky jejího výpočtu náhrady (`first_day_fully_worked`,
+     *   `insurance_eligibility_confirmed`), `null` bez výpočtu;
+     * - `carried_days`: dny okna vyčerpané před touto částí; u části řetězu podle
+     *   {@see continuedWindowDays()}, nikdy méně než to, co už má zapsané.
+     *
+     * Řetěz tvoří jen SCHVÁLENÉ předchůdce téhož vztahu a druhu, kteří končí den před
+     * začátkem následující části — stejně jako případ NEMPRI ({@see contiguousChainStart}).
+     *
+     * @param array<string,mixed> $absence
+     * @return array{
+     *   pending_predecessor:?array{id:int,date_from:string,date_to:string},
+     *   chain_start:?array<string,mixed>,
+     *   chain_start_event:?array{first_day_fully_worked:bool,insurance_eligibility_confirmed:bool},
+     *   carried_days:int
+     * }
+     */
+    public function sicknessChain(int $supplierId, array $absence): array
+    {
+        $own = $this->carriedFor($absence);
+        $result = [
+            'pending_predecessor' => null,
+            'chain_start' => null,
+            'chain_start_event' => null,
+            'carried_days' => $own,
+        ];
+        if (!self::isSickness($absence)) {
+            return $result;
+        }
+        $previousTo = (new \DateTimeImmutable((string) $absence['date_from']))->modify('-1 day')->format('Y-m-d');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id, date_from, date_to, status FROM payroll_absences
+              WHERE supplier_id = ? AND employment_id = ? AND absence_type = ?
+                AND date_to = ? AND id <> ? AND status IN ('requested', 'approved')
+              ORDER BY status = 'approved' DESC, id LIMIT 1"
+        );
+        $stmt->execute([
+            $supplierId,
+            (int) $absence['employment_id'],
+            (string) $absence['absence_type'],
+            $previousTo,
+            (int) $absence['id'],
+        ]);
+        $previous = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($previous)) {
+            return $result;
+        }
+        if ($previous['status'] !== 'approved') {
+            $result['pending_predecessor'] = [
+                'id' => (int) $previous['id'],
+                'date_from' => (string) $previous['date_from'],
+                'date_to' => (string) $previous['date_to'],
+            ];
+
+            return $result;
+        }
+
+        $start = $this->contiguousChainStart($supplierId, (int) $absence['id']);
+        $startRow = $start === null ? null : $this->find($supplierId, $start['id']);
+        if ($startRow === null || (int) $startRow['id'] === (int) $absence['id']) {
+            return $result;
+        }
+        $event = $this->db->pdo()->prepare(
+            'SELECT first_day_fully_worked, insurance_eligibility_confirmed
+               FROM payroll_sickness_events WHERE supplier_id = ? AND absence_id = ?
+              ORDER BY id DESC LIMIT 1'
+        );
+        $event->execute([$supplierId, (int) $startRow['id']]);
+        $flags = $event->fetch(PDO::FETCH_ASSOC);
+        $startEvent = is_array($flags) ? [
+            'first_day_fully_worked' => (int) $flags['first_day_fully_worked'] === 1,
+            'insurance_eligibility_confirmed' => (int) $flags['insurance_eligibility_confirmed'] === 1,
+        ] : null;
+
+        $windowFrom = new \DateTimeImmutable((string) $startRow['date_from']);
+        if ($startEvent !== null && $startEvent['first_day_fully_worked']) {
+            $windowFrom = $windowFrom->modify('+1 day');
+        }
+        $carried = self::continuedWindowDays(
+            $windowFrom->format('Y-m-d'),
+            self::carriedWindowDays($startRow),
+            (string) $absence['date_from'],
+            // Začátek řetězu smí ležet před prvním rulesetem, je-li to převzatá
+            // historická nepřítomnost ({@see AbsenceRuleset::forSicknessWindow()}).
+            AbsenceRuleset::forSicknessWindow($this->rulesets, (string) $startRow['date_from'])->sicknessWindowCalendarDays(),
+        );
+
+        return [
+            'pending_predecessor' => null,
+            'chain_start' => $startRow,
+            'chain_start_event' => $startEvent,
+            'carried_days' => max($own, $carried),
+        ];
+    }
+
+    /**
+     * Schválená část téže neschopnosti, která na tuto navazuje (začíná den po jejím konci).
+     *
+     * @param array<string,mixed> $absence
+     * @return array{id:int,date_from:string,date_to:string}|null
+     */
+    public function approvedSicknessSuccessor(int $supplierId, array $absence): ?array
+    {
+        if (!self::isSickness($absence)) {
+            return null;
+        }
+        $nextFrom = (new \DateTimeImmutable((string) $absence['date_to']))->modify('+1 day')->format('Y-m-d');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id, date_from, date_to FROM payroll_absences
+              WHERE supplier_id = ? AND employment_id = ? AND absence_type = ?
+                AND date_from = ? AND id <> ? AND status = 'approved'
+              ORDER BY id LIMIT 1"
+        );
+        $stmt->execute([
+            $supplierId,
+            (int) $absence['employment_id'],
+            (string) $absence['absence_type'],
+            $nextFrom,
+            (int) $absence['id'],
+        ]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row) ? [
+            'id' => (int) $row['id'],
+            'date_from' => (string) $row['date_from'],
+            'date_to' => (string) $row['date_to'],
+        ] : null;
+    }
+
+    /**
+     * Dny okna § 192 ZP vyčerpané předchozím plátcem. Jediná čtecí cesta k tomu
+     * sloupci — sahají na ni {@see publishedShiftSegments},
+     * {@see publishedShiftSegmentsBeyondSicknessWindow} i
+     * {@see PayrollSicknessRepository::record()}, aby se uložené okno a spočítané
+     * segmenty nerozešly.
+     *
+     * @param array<string,mixed> $absence
+     */
+    public static function carriedWindowDays(array $absence): int
+    {
+        return max(0, (int) ($absence['sickness_window_carried_days'] ?? 0));
+    }
+
+    /**
+     * Zápis dnů okna náhrady mzdy vyčerpaných před začátkem nepřítomnosti.
+     *
+     * Odmítne se po výpočtu náhrady: `payroll_sickness_events` je neměnný důkaz
+     * výpočtu a jeho okno by se změnou rozešlo s tím, ze kterého vznikl mzdový
+     * vstup. Opravuje se stornem výpočtu, ne přepsáním vstupu.
+     *
+     * `$expectedVersion` je `null` jen pro interní volání z převodu z PAMICA
+     * ({@see \MyInvoice\Service\Migration\Pohoda\Payroll\PohodaPayrollSicknessWriter}),
+     * kde absence vzniká ve stejném běhu a souběh nehrozí. Zápis z API
+     * ({@see \MyInvoice\Action\Payroll\PayrollAbsenceAction::sicknessWindowCarried()})
+     * ho vyžaduje vždy.
+     *
+     * @return array<string,mixed>
+     */
+    public function setSicknessWindowCarriedDays(
+        int $supplierId,
+        int $id,
+        int $days,
+        ?int $expectedVersion = null,
+    ): array {
+        if ($days < 0) {
+            throw new \InvalidArgumentException('Vyčerpaných dnů okna náhrady nemůže být záporný počet.');
+        }
+        $pdo = $this->db->pdo();
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $absence = $this->find($supplierId, $id)
+                ?? throw new \InvalidArgumentException('Nepřítomnost nebyla nalezena.');
+            if (!self::isSickness($absence)) {
+                throw new \DomainException(
+                    'Okno náhrady mzdy podle § 192 ZP má jen dočasná pracovní neschopnost a karanténa.'
+                );
+            }
+            $this->yearClose->assertOpenForDateRange(
+                $supplierId,
+                (string) $absence['date_from'],
+                (string) $absence['date_to'],
+            );
+            $computed = $pdo->prepare(
+                'SELECT COUNT(*) FROM payroll_sickness_events WHERE supplier_id = ? AND absence_id = ?'
+            );
+            $computed->execute([$supplierId, $id]);
+            if ((int) $computed->fetchColumn() > 0) {
+                throw new \DomainException(
+                    'Náhrada mzdy k téhle neschopnosti je už spočítaná; vyčerpané dny okna '
+                    . 'nastavte až po jejím stornu.'
+                );
+            }
+            $sql = 'UPDATE payroll_absences
+                       SET sickness_window_carried_days = ?, row_version = row_version + 1
+                     WHERE supplier_id = ? AND id = ?';
+            $params = [$days, $supplierId, $id];
+            if ($expectedVersion !== null) {
+                $sql .= ' AND row_version = ?';
+                $params[] = $expectedVersion;
+            }
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            if ($expectedVersion !== null && $stmt->rowCount() !== 1) {
+                $current = $pdo->prepare(
+                    'SELECT row_version FROM payroll_absences WHERE supplier_id = ? AND id = ?'
+                );
+                $current->execute([$supplierId, $id]);
+                $currentVersion = $current->fetchColumn();
+                throw new PayrollAbsenceConflictException(
+                    $currentVersion !== false ? (int) $currentVersion : $expectedVersion,
+                );
+            }
+            if ($ownsTransaction) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        return $this->find($supplierId, $id)
+            ?? throw new \RuntimeException('Nepřítomnost nebyla po zápisu nalezena.');
     }
 
     /**
@@ -669,9 +1152,12 @@ final class PayrollAbsenceRepository
         );
         $stmt->execute([$supplierId, $employmentId, $snapshotId, $year, $quarter]);
         if ($stmt->fetchColumn() === false) {
-            throw new \InvalidArgumentException(
-                'Náhrada vyžaduje schválený snapshot průměru stejného vztahu a čtvrtletí.'
-            );
+            throw new \InvalidArgumentException(sprintf(
+                'Náhrada vyžaduje schválený průměrný výdělek téhož vztahu za čtvrtletí, do kterého '
+                . 'nepřítomnost spadá (%d. čtvrtletí %d). Založte nebo schvalte ho na záložce Průměrný výdělek.',
+                $quarter,
+                $year,
+            ));
         }
     }
 
@@ -715,6 +1201,27 @@ final class PayrollAbsenceRepository
             (string) $conflict['date_to'],
             (string) $conflict['status'],
         );
+    }
+
+    /** Placené sváteční volno této cesty vypořádává výhradně hodinový claim. */
+    private function assertHourlyHolidayTimeOff(int $supplierId, array $data): void
+    {
+        // Dřívější hodinový nárok přežívá změnu způsobu odměňování.
+        if ((new \MyInvoice\Service\Payroll\PayrollHourlyEntitlementLedger($this->db))->hasOutstanding(
+            $supplierId, (int) $data['employment_id'], substr($data['date_from'], 0, 7) . '-01', 'holiday',
+        )) return;
+        $stmt = $this->db->pdo()->prepare('SELECT effective_from, effective_to, remuneration_type
+            FROM payroll_employment_terms WHERE supplier_id = ? AND employment_id = ?
+            AND effective_from <= ? AND (effective_to IS NULL OR effective_to >= ?) ORDER BY effective_from');
+        $stmt->execute([$supplierId, $data['employment_id'], $data['date_to'], $data['date_from']]);
+        $cursor = $data['date_from'];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $term) {
+            if ($term['effective_from'] > $cursor || $term['remuneration_type'] !== 'hourly') break;
+            $end = min($term['effective_to'] ?? $data['date_to'], $data['date_to']);
+            $cursor = (new \DateTimeImmutable($end))->modify('+1 day')->format('Y-m-d');
+            if ($cursor > $data['date_to']) return;
+        }
+        throw new \InvalidArgumentException('Placené náhradní volno za svátek vyžaduje hodinové odměňování po celou dobu absence nebo dosud nevypořádaný hodinový nárok.');
     }
 
     private function lockEmployment(int $supplierId, int $employmentId): void
@@ -762,10 +1269,14 @@ final class PayrollAbsenceRepository
             'partial_last_minutes', 'compensation_rate_basis_points',
             'average_snapshot_id', 'average_hourly_minor', 'average_year',
             'average_quarter', 'row_version', 'childbirth_recorded_by',
+            'sickness_window_carried_days',
         ] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         $row['correction_pending'] = (bool) $row['correction_pending'];
+        if (array_key_exists('lone_carer', $row)) {
+            $row['lone_carer'] = (bool) $row['lone_carer'];
+        }
         return $row;
     }
 }

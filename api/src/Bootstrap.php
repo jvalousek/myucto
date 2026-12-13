@@ -14,6 +14,7 @@ use MyInvoice\Middleware\ApiRequestLogMiddleware;
 use MyInvoice\Middleware\ApiScopeMiddleware;
 use MyInvoice\Middleware\ApiVersionRewriteMiddleware;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\DomainLoginSessionMiddleware;
 use MyInvoice\Middleware\CsrfMiddleware;
 use MyInvoice\Middleware\DemoReadOnlyMiddleware;
 use MyInvoice\Middleware\FirstRunLockMiddleware;
@@ -30,6 +31,7 @@ use MyInvoice\Middleware\TenantDomainMiddleware;
 use MyInvoice\Middleware\WebAuthnBodyLimitMiddleware;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Auth\PasskeyService;
+use MyInvoice\Service\Auth\PepperPolicy;
 use MyInvoice\Service\Auth\DatabaseSecurityClock;
 use MyInvoice\Service\Auth\SecurityClock;
 use MyInvoice\Service\Auth\WebAuthnConfigProvider;
@@ -72,11 +74,15 @@ final class Bootstrap
         $rootDir = self::rootDir();
         $config  = Config::load($rootDir);
 
-        // Bezpečnostní guard: v produkci pepper musí být nastavený (jinak hesla nemají druhotnou ochranu)
+        // Bezpečnostní guard: v produkci pepper musí být nastavený a skutečně tajný
+        // (jinak hesla nemají druhotnou ochranu a HKDF fallback šifruje veřejným klíčem).
         $env    = (string) $config->get('app.env', 'production');
         $pepper = (string) $config->get('app.pepper', '');
-        if ($env === 'production' && $pepper === '') {
-            throw new \RuntimeException('cfg.app.pepper není nastaven (vygeneruj: openssl rand -base64 32). V produkci je povinný.');
+        if ($env === 'production') {
+            $pepperProblem = PepperPolicy::productionProblem($pepper);
+            if ($pepperProblem !== null) {
+                throw new \RuntimeException($pepperProblem);
+            }
         }
 
         date_default_timezone_set((string) $config->get('app.timezone', 'Europe/Prague'));
@@ -118,7 +124,26 @@ final class Bootstrap
             // a 2:00 posunul o den zpět. Autentizace na tom nestojí: bezpečnostní časy
             // bere SecurityClock z databáze a zbytek se normalizuje na UTC explicitně.
             ClockInterface::class => fn () => new \Symfony\Component\Clock\NativeClock(),
+            \MyInvoice\Repository\AccountingPeriodRepository::class => fn (ContainerInterface $c) => new \MyInvoice\Repository\AccountingPeriodRepository(
+                $c->get(Connection::class),
+                $c->get(ClockInterface::class),
+            ),
             SecurityClock::class => fn () => new DatabaseSecurityClock(),
+            // Limit souběžných relací a licenční brána tokenů jsou v konstruktoru
+            // volitelné (přímo sestavené testy je nepotřebují), a PHP-DI volitelný
+            // parametr nevyplní. Proto explicitní bindy, jinak by v provozu chyběly.
+            \MyInvoice\Service\Auth\SessionManager::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Auth\SessionManager(
+                $c->get(Connection::class),
+                $c->get(Config::class),
+                $c->get(SecurityClock::class),
+                $c->get(\MyInvoice\Service\License\SessionConcurrencyPolicy::class),
+            ),
+            \MyInvoice\Service\Auth\ApiTokenService::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Auth\ApiTokenService(
+                $c->get(Connection::class),
+                $c->get(\MyInvoice\Infrastructure\Cache\RedisFactory::class),
+                $c->get(\MyInvoice\Service\License\LicenseCapacityGate::class),
+                $c->get(Config::class),
+            ),
 
             LoggerInterface::class => function (ContainerInterface $c) use ($config): LoggerInterface {
                 $logger = new Logger('myinvoice');
@@ -133,7 +158,23 @@ final class Bootstrap
             },
 
             ResponseFactory::class => fn () => new ResponseFactory(),
-            Connection::class      => fn (ContainerInterface $c) => new Connection($c->get(Config::class), $c->get(LoggerInterface::class)),
+            Connection::class      => fn (ContainerInterface $c) => new Connection(
+                $c->get(Config::class),
+                $c->get(LoggerInterface::class),
+                $c->get(\MyInvoice\Infrastructure\Database\SlowQueryLog::class),
+            ),
+            // Vlastní denní soubor vedle app logu (slow-query-YYYY-MM-DD.log), ne app log:
+            // ten se drží 90 dní a pomalé dotazy by v něm zapadly mezi ostatní záznamy.
+            \MyInvoice\Infrastructure\Database\SlowQueryLog::class => function () use ($config): \MyInvoice\Infrastructure\Database\SlowQueryLog {
+                $thresholdMs = (int) $config->get('logging.slow_query_ms', 1000);
+                if ($thresholdMs <= 0) {
+                    return new \MyInvoice\Infrastructure\Database\SlowQueryLog(new \Psr\Log\NullLogger(), 0);
+                }
+                $path = dirname((string) $config->get('logging.path')) . '/slow-query.log';
+                $logger = new Logger('slowquery');
+                $logger->pushHandler(new RotatingFileHandler($path, max(1, (int) $config->get('logging.slow_query_days', 14)), \Monolog\Level::Warning));
+                return new \MyInvoice\Infrastructure\Database\SlowQueryLog($logger, $thresholdMs);
+            },
             \MyInvoice\Repository\IntrastatDataSource::class => fn (ContainerInterface $c) =>
                 $c->get(\MyInvoice\Repository\IntrastatRepository::class),
             \MyInvoice\Service\Eshop\Import\CatalogMediaFetcher::class => fn (ContainerInterface $c) =>
@@ -142,10 +183,22 @@ final class Bootstrap
                 ),
             \MyInvoice\Service\Stock\SalesOrderLineExpander::class => fn (ContainerInterface $c) =>
                 $c->get(\MyInvoice\Service\Stock\ProductSetSalesOrderLineExpander::class),
+            \MyInvoice\Service\Payroll\Document\AnnualTaxCertificateGenerator::class =>
+                fn (ContainerInterface $c) => $c->get(
+                    \MyInvoice\Service\Payroll\Document\AnnualTaxCertificateService::class,
+                ),
+            \MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementPerformer::class =>
+                fn (ContainerInterface $c) => $c->get(
+                    \MyInvoice\Service\Payroll\AnnualSettlement\AnnualTaxSettlementService::class,
+                ),
             \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolSignatureVerifierInterface::class =>
                 fn (ContainerInterface $c) => $c->get(
                     \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolSignatureVerifier::class,
                 ),
+            \MyInvoice\Service\Eet\Transport\EetTransportInterface::class =>
+                fn () => new \MyInvoice\Service\Eet\Transport\SoapEetTransport(),
+            \MyInvoice\Service\Eet\EetCredentialProvider::class =>
+                fn (ContainerInterface $c) => $c->get(\MyInvoice\Service\Eet\EetCertificateVault::class),
             \MyInvoice\Service\Submission\SubmissionInboxMessageProcessor::class =>
                 fn (ContainerInterface $c) => $c->get(
                     \MyInvoice\Service\Submission\CompositeSubmissionInboxMessageProcessor::class,
@@ -159,6 +212,129 @@ final class Bootstrap
                 \DI\autowire()->constructorParameter(
                     'messageProcessor',
                     \DI\get(\MyInvoice\Service\Submission\SubmissionInboxMessageProcessor::class),
+                )->constructorParameter(
+                    'categories',
+                    \DI\get(\MyInvoice\Service\Submission\SubmissionInboxCategoryService::class),
+                ),
+            // Promítnutí odeslaného daňového podání do `tax_submissions` je nepovinný
+            // parametr (testy si služby staví bez něj), takže ho autowiring nedoplní.
+            \MyInvoice\Service\Submission\SubmissionOutboxService::class =>
+                \DI\autowire()->constructorParameter(
+                    'taxProjection',
+                    \DI\get(\MyInvoice\Service\Epo\Isds\TaxSubmissionDispatchProjection::class),
+                ),
+            \MyInvoice\Service\Submission\Channel\Isds\Gateway\IsdsGatewayDispatchService::class =>
+                \DI\autowire()->constructorParameter(
+                    'taxProjection',
+                    \DI\get(\MyInvoice\Service\Epo\Isds\TaxSubmissionDispatchProjection::class),
+                ),
+            \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalNotifier::class =>
+                \DI\get(\MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalMailer::class),
+            // Roční soubory ČNB: produkce stahuje z webu ČNB, pod PHPUnitem žádná síť (test, který
+            // kurzy potřebuje, podstrčí vlastní zdroj). MYINVOICE_CNB_OFFLINE=1 vypne síť i CLI
+            // skriptům (test podprocesu, instalace bez odchozího provozu). Konfigurace (demo bez
+            // odchozího provozu) je nepovinný parametr, autowiring ho nedoplní.
+            \MyInvoice\Service\Currency\CnbYearRateSource::class => defined('PHPUNIT_COMPOSER_INSTALL') || getenv('MYINVOICE_CNB_OFFLINE') === '1'
+                ? \DI\get(\MyInvoice\Service\Currency\CnbOfflineYearRateSource::class)
+                : \DI\get(\MyInvoice\Service\Currency\CnbHttpYearRateSource::class),
+            \MyInvoice\Service\Currency\CnbRateHistory::class =>
+                \DI\autowire()->constructorParameter('config', \DI\get(\MyInvoice\Infrastructure\Config\Config::class)),
+            \MyInvoice\Action\PurchaseInvoice\PaymentQrAction::class => \DI\autowire()->constructorParameter(
+                'approvals', \DI\get(\MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService::class),
+            ),
+            // PDF přijatého dokladu pro jeho schvalovatele (F6) — nepovinné kvůli
+            // testům, které middleware staví ručně.
+            \MyInvoice\Middleware\PermissionMiddleware::class =>
+                \DI\autowire()->constructorParameter(
+                    'purchaseApprovals',
+                    \DI\get(\MyInvoice\Repository\PurchaseInvoiceApprovalRepository::class),
+                )->constructorParameter(
+                    'frameworkScope',
+                    \DI\get(\MyInvoice\Security\FrameworkScopePolicy::class),
+                ),
+            // Historie podání předchozím programem je nepovinná kvůli testům mostu;
+            // bez výslovného předání by kontrola duplicitního řádného hlášení neběžela.
+            \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService::class =>
+                \DI\autowire()->constructorParameter(
+                    'external',
+                    \DI\get(\MyInvoice\Service\Payroll\Import\Jmhz\JmhzExternalSubmissionStore::class),
+                )->constructorParameter(
+                    'registrationSettlement',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationChangeSettlement::class),
+                )->constructorParameter(
+                    'people',
+                    \DI\get(\MyInvoice\Repository\Payroll\PayrollPeopleRepository::class),
+                )->constructorParameter(
+                    'frozenSource',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenSourceAdvisor::class),
+                ),
+            \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeferralService::class =>
+                \DI\autowire()->constructorParameter(
+                    'settlement',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationChangeSettlement::class),
+                ),
+            // Nepodané hlášení JMHZ za převzatý měsíc (Q15-17) — nepovinné kvůli
+            // jednotkovým testům přehledů, v aplikaci se předává výslovně.
+            \MyInvoice\Service\Payroll\Submission\PayrollMonthlyChecklistService::class =>
+                \DI\autowire()->constructorParameter(
+                    'predecessorGaps',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPredecessorGapService::class),
+                )->constructorParameter(
+                    'awaitingRuns',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\PayrollAwaitingRunDutyService::class),
+                )->constructorParameter(
+                    'signingProfiles',
+                    \DI\get(\MyInvoice\Repository\Payroll\PayrollSigningProfileRepository::class),
+                )->constructorParameter(
+                    'jmhzGate',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationGate::class),
+                )->constructorParameter(
+                    'historicalPeriods',
+                    \DI\get(\MyInvoice\Service\Payroll\PayrollHistoricalPeriodService::class),
+                )->constructorParameter(
+                    'healthNotifications',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService::class),
+                ),
+            \MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseFromAbsenceService::class =>
+                \DI\autowire()->constructorParameter(
+                    'sicknessEvents',
+                    \DI\get(\MyInvoice\Repository\Payroll\PayrollSicknessRepository::class),
+                ),
+            \MyInvoice\Service\Payroll\Submission\PayrollSubmissionInboxService::class =>
+                \DI\autowire()->constructorParameter(
+                    'historicalPeriods',
+                    \DI\get(\MyInvoice\Service\Payroll\PayrollHistoricalPeriodService::class),
+                ),
+            \MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService::class =>
+                \DI\autowire()->constructorParameter(
+                    'predecessorGaps',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPredecessorGapService::class),
+                )->constructorParameter(
+                    'awaitingRuns',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\PayrollAwaitingRunDutyService::class),
+                )->constructorParameter(
+                    'agendaDuties',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\PayrollMonthlyAgendaDutyService::class),
+                )->constructorParameter(
+                    'historicalPeriods',
+                    \DI\get(\MyInvoice\Service\Payroll\PayrollHistoricalPeriodService::class),
+                )->constructorParameter(
+                    'healthNotifications',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService::class),
+                )->constructorParameter(
+                    'checklistCoverage',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage::class),
+                ),
+            \MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage::class =>
+                fn (ContainerInterface $c) => new \MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage(
+                    $c->get(\MyInvoice\Infrastructure\Database\Connection::class),
+                    static fn () => $c->get(\MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService::class),
+                ),
+            // Karta vztahu: oznámení pojišťovně pokryté hromadným oznámením.
+            \MyInvoice\Repository\Payroll\PayrollEmploymentRepository::class =>
+                \DI\autowire()->constructorParameter(
+                    'healthChecklistCoverage',
+                    \DI\get(\MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage::class),
                 ),
             \MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthOfficialFormProvider::class =>
                 fn (ContainerInterface $c) => $c->get(
@@ -188,6 +364,11 @@ final class Bootstrap
             \MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationSweepTargets::class =>
                 fn (ContainerInterface $c) => $c->get(
                     \MyInvoice\Repository\Payroll\PayrollModuleStateRepository::class,
+                ),
+            \MyInvoice\Action\Payroll\PayrollEmploymentAction::class =>
+                \DI\autowire()->constructorParameter(
+                    'rulesets',
+                    \DI\get(\MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider::class),
                 ),
             // Runtime registry = ověřený default z kódu (CzechPayrollRulesets2026)
             // sloučený s DB overridem z administrace (migrace 1306), stejně jako
@@ -348,6 +529,7 @@ final class Bootstrap
                     $c->get(
                         \MyInvoice\Service\Payroll\Document\PayrollDocumentBatchQueueService::class,
                     ),
+                    $c->get(\MyInvoice\Service\Payroll\PayrollHourlyWageMaterializer::class),
                 ),
             // Překlopení běhu do `paid` ze skutečnosti v platebním ledgeru.
             // Volitelné parametry výš PHP-DI neautowiruje, tady je jen
@@ -385,6 +567,28 @@ final class Bootstrap
                     $c->get(ClockInterface::class),
                     $c->get(\MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationReceiptIdentityService::class),
                     $c->get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzReceiptIdentityService::class),
+                    $c->get(\MyInvoice\Repository\Payroll\PayrollSubmissionManualAcceptanceRepository::class),
+                ),
+            \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzContentCorrectionSubmissionService::class =>
+                \DI\autowire()->constructorParameter(
+                    'externalRoots',
+                    \DI\get(\MyInvoice\Repository\Payroll\JmhzExternalRootRepository::class),
+                ),
+            // Ruční potvrzení přijetí je u resolveru volitelné (testy ho staví
+            // bez něj); autowiring by volitelný parametr nevyplnil spolehlivě.
+            \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormLedgerResolver::class
+                => fn (ContainerInterface $c) => new \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormLedgerResolver(
+                    $c->get(\MyInvoice\Repository\Payroll\PayrollSubmissionRepository::class),
+                    $c->get(\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenPayloadReader::class),
+                    new \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormStateResolver(),
+                    $c->get(\MyInvoice\Repository\Payroll\PayrollSubmissionManualAcceptanceRepository::class),
+                ),
+            // Hodiny jsou v builderu volitelné (čisté sestavení v unit testech), PHP-DI
+            // je ale autowiringem nevyplní. Bez nich by logický test ELDP12 č. 54
+            // (datum vyhotovení v budoucnosti) v produkci tiše neproběhl.
+            \MyInvoice\Service\Payroll\Submission\Eldp\EldpAnnualStatementBuilder::class
+                => fn (ContainerInterface $c) => new \MyInvoice\Service\Payroll\Submission\Eldp\EldpAnnualStatementBuilder(
+                    clock: $c->get(ClockInterface::class),
                 ),
             // Zmrazená datová věta se čte až v okamžiku, kdy protokol opravdu
             // nese identitu. Přímá závislost by byla kruhová: čtečka artefaktu
@@ -420,6 +624,21 @@ final class Bootstrap
                     is_array($testFingerprints) ? array_values($testFingerprints) : [],
                 );
             },
+            \MyInvoice\Service\Migration\Myucto\MyuctoImporter::class => \DI\autowire()->constructorParameter(
+                'payrollAvailabilityConfig', \DI\get(Config::class),
+            ),
+            \MyInvoice\Service\Migration\Myucto\MyuctoImportJobService::class => \DI\autowire()
+                ->constructorParameter('legacy', \DI\get(\MyInvoice\Service\Migration\MyInvoice\MyInvoiceBackupImportBridge::class))
+                // Průběh obnovy po tabulkách se zapisuje vlastním spojením (obnova běží v jedné transakci).
+                ->constructorParameter('config', \DI\get(Config::class)),
+            \MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxMicrosoftBusiness::class => \DI\autowire()
+                ->constructorParameter('store', \DI\get(\MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxSettingsStore::class)),
+            \MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxSettingsService::class => \DI\autowire()
+                ->constructorParameter('microsoft', \DI\get(\MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxMicrosoftBusiness::class)),
+            // Rozdělování do firem je konstrukčně volitelné (testy workeru ho nepředávají),
+            // autowire volitelný parametr třídy nevyplní.
+            \MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxWorker::class => \DI\autowire()
+                ->constructorParameter('distribution', \DI\get(\MyInvoice\Service\PurchaseInvoice\CloudInbox\CloudInboxDistribution::class)),
             // DPPO podklady: ClosingService (4. arg) je konstrukčně volitelný (unit testy nad SQLite
             // ho nepředávají), ale PHP-DI autowire optional class-param nevyplní → explicitní bind,
             // aby náhled DPPO měl projekci závěrkových operací (Feature 1) i v produkci.
@@ -438,6 +657,10 @@ final class Bootstrap
                 // Tabulka C přílohy č. 1 II. oddílu (VetaG) — bez bindu by rozpad zákonných
                 // OP a rezerv zůstal v produkci prázdný a přiznání by k ř. 62/162 přílohu nemělo.
                 $c->get(\MyInvoice\Service\Tax\Return\LegalProvisionLedgerService::class),
+                // Nezaúčtované odpisy roku do projekce uzávěrky — bez bindu by je náhled DPPO
+                // v produkci tiše vynechal.
+                $c->get(\MyInvoice\Service\Accounting\Assets\DepreciationPostingService::class),
+                $c->get(\MyInvoice\Service\Tax\Nonprofit\NonprofitDppoDataProvider::class),
             ),
             // JMHZ transport — poslední dva argumenty jsou volitelné kvůli
             // testovacím dvojníkům (falešný VREP, mockovaný ledger), ale
@@ -460,6 +683,8 @@ final class Bootstrap
                     // Bez něj by dotažený protokol skončil jako nedůvěryhodná
                     // příloha a podání by navždy zůstalo ve stavu `submitted`.
                     new \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolSignatureVerifier(),
+                    // Výsledek NEMPRI, HZUPN a OZUSPOJ do případu dávky a záměru slevy.
+                    $c->get(\MyInvoice\Service\Payroll\Submission\Vrep\CsszFormReceiptRecorder::class),
                 ),
             // § 33a — zřetězení auditní stopy hashem. Druhý argument loggeru je volitelný
             // kvůli testovacím dvojníkům; bez explicitního bindu by se v produkci nic
@@ -485,6 +710,7 @@ final class Bootstrap
                 // §29/2 DŘ — zastoupení daňovým poradcem posouvá lhůtu DPPO na 1. 7.
                 // (§136/2 DŘ, viz CrmAggregationService::dppoDeadlineFromInput()).
                 $c->get(\MyInvoice\Service\Tax\Return\TaxRepresentationService::class),
+                $c->get(\MyInvoice\Service\Invoice\OverduePolicy::class),
             ),
             // Epic F0 — seam pro budoucí shard-routing per supplier; nový účetní kód (F1+)
             // si PDO bere přes forSupplier(), dnes vrací sdílené spojení.
@@ -504,6 +730,9 @@ final class Bootstrap
                     $c->get(Config::class),
                 );
                 \MyInvoice\Infrastructure\Database\WriteWatcher::attach($cache);
+                if (!defined('PHPUNIT_COMPOSER_INSTALL')) {
+                    \MyInvoice\Infrastructure\Cache\SupplierWriteGenerations::bind($c->get(RedisFactory::class));
+                }
 
                 return $cache;
             },
@@ -521,6 +750,10 @@ final class Bootstrap
                 $c->get(\MyInvoice\Repository\SigningProfileRepository::class),
                 $c->get(\MyInvoice\Service\Signing\SigningPassphraseProviderInterface::class),
                 $c->get(\MyInvoice\Service\Signing\PersonalCertificateVaultService::class),
+                new \MyInvoice\Service\Signing\SigningCredentialUnlocker(
+                    $c->get(\MyInvoice\Service\Auth\SecretEncryption::class),
+                ),
+                $c->get(\MyInvoice\Service\Signing\Xml\XmlDsigEnvelopedSigner::class),
             ),
             \MyInvoice\Service\Signing\Email\EmailSigningService::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Signing\Email\EmailSigningService(
                 $c->get(Config::class),
@@ -538,9 +771,21 @@ final class Bootstrap
                 $c->get(\MyInvoice\Service\Signing\Email\EmailSigningService::class),
                 $c->get(\MyInvoice\Repository\EmailProfileRepository::class),
                 $c->get(\MyInvoice\Service\Mail\SentMailImapAppender::class),
+                invoiceIsdoc: $c->get(\MyInvoice\Service\Mail\InvoiceIsdocAttachments::class),
+                activity: $c->get(\MyInvoice\Service\ActivityLogger::class),
+            ),
+            \MyInvoice\Service\Mail\Imap\ImapAuthentication::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Mail\Imap\ImapAuthentication(
+                new \MyInvoice\Service\OAuth\OAuthTokenClient(new \GuzzleHttp\Client(), $c->get(LoggerInterface::class), 'imap_oauth'),
+                $c->get(\MyInvoice\Service\Auth\SecretEncryption::class),
+                $c->get(ClockInterface::class),
+                $c->get(LoggerInterface::class),
+            ),
+            \MyInvoice\Service\Mail\SentMailImapAppender::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Mail\SentMailImapAppender(
+                authentication: $c->get(\MyInvoice\Service\Mail\Imap\ImapAuthentication::class),
             ),
             \MyInvoice\Service\Bank\EmailNotice\ImapMailboxClientInterface::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Bank\EmailNotice\WebklexImapMailboxClient(
                 $c->get(\MyInvoice\Service\Bank\EmailNotice\EmailNoticeTextNormalizer::class),
+                authentication: $c->get(\MyInvoice\Service\Mail\Imap\ImapAuthentication::class),
             ),
             \MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeParserRepository::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeParserRepository(
                 $c->get(Connection::class),
@@ -565,6 +810,17 @@ final class Bootstrap
                 // nabídnout znovu k fakturačnímu párování.
                 $c->get(\MyInvoice\Service\Payroll\Payment\PayrollBankEvidenceGuard::class),
                 $c->get(\MyInvoice\Service\Bank\MatchedInvoicePaymentRepair::class),
+                $c->get(\MyInvoice\Service\Accounting\Bank\TransferPairService::class),
+                $c->get(\MyInvoice\Service\Accounting\OtherItemAutoMatcher::class),
+                $c->get(\MyInvoice\Service\Accounting\Bank\DocumentMatchingRulePrecedence::class),
+            ),
+            // ?ActivityLogger je optional class-param, autowire ho nevyplní; bez něj by
+            // automatické přiřazení úhrady chybělo v aktivitě položky.
+            \MyInvoice\Service\Accounting\OtherItemAutoMatcher::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Accounting\OtherItemAutoMatcher(
+                $c->get(Connection::class),
+                $c->get(\MyInvoice\Service\Accounting\OtherItemBankMatchService::class),
+                $c->get(\MyInvoice\Repository\OtherItemRepository::class),
+                $c->get(\MyInvoice\Service\ActivityLogger::class),
             ),
 
             // Autowire by optional ?PayrollBankEvidenceGuard nevyplnil (nullable
@@ -628,6 +884,10 @@ final class Bootstrap
                 // Platby kartou přes mezičlen 378.x a jejich vypořádání s dokladem.
                 $c->get(\MyInvoice\Service\Accounting\Card\CardClearingRegime::class),
                 $c->get(\MyInvoice\Service\Accounting\Card\CardSettlementService::class),
+                // Dorovnání zúčtování zálohy na konečné faktuře po změně úhrady zálohy.
+                $c->get(\MyInvoice\Service\Accounting\AdvanceSettlementSync::class),
+                // Pravidlo s cílovou ostatní položkou pohyb zároveň přiřadí položce.
+                $c->get(\MyInvoice\Service\Accounting\OtherItemService::class),
             ),
 
             // Ú-16 — protizápis úhrady mzdového závazku. ?BankAnalyticResolver je
@@ -639,6 +899,7 @@ final class Bootstrap
                 $c->get(\MyInvoice\Repository\AccountingModeRepository::class),
                 $c->get(\MyInvoice\Service\Accounting\Bank\BankAnalyticResolver::class),
                 $c->get(\MyInvoice\Repository\BankPostingSuggestionRepository::class),
+                $c->get(\MyInvoice\Service\Payroll\Payment\PayrollAccidentInsurancePosting::class),
             ),
             // Totéž pro ?PayrollPaymentPostingService a ?PayrollPaymentSettlementSignalRepository
             // v párovací službě — bez explicitní vazby by zůstal viset zhasnutý
@@ -667,6 +928,16 @@ final class Bootstrap
                 // Totéž pro ?EmailPdfInvoiceIngestor — bez bindu by se PDF faktury
                 // z příloh nikdy nenačetly, i kdyby to účet měl zapnuté.
                 pdfInvoices: $c->get(\MyInvoice\Service\Bank\EmailNotice\EmailPdfInvoiceIngestor::class),
+                pdfStatements: $c->get(\MyInvoice\Service\Bank\EmailNotice\EmailPdfStatementIngestor::class),
+                crossSupplier: $c->get(\MyInvoice\Security\CrossSupplierAuthorization::class),
+            ),
+            \MyInvoice\Service\Bank\EmailNotice\EmailPdfStatementIngestor::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Bank\EmailNotice\EmailPdfStatementIngestor(
+                $c->get(Connection::class),
+                $c->get(\MyInvoice\Repository\BankEmailAttachmentIngestRepository::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\BankStatementPdfParserRegistry::class),
+                $c->get(\MyInvoice\Service\Bank\StatementImporter::class),
+                $c->get(\MyInvoice\Service\Bank\CreditCard\CreditCardStatementImportService::class),
+                $c->get(\MyInvoice\Repository\CreditCardAccountRepository::class),
             ),
             \MyInvoice\Service\Bank\StatementImporter::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Bank\StatementImporter(
                 $c->get(Connection::class),
@@ -676,6 +947,9 @@ final class Bootstrap
                 $c->get(\MyInvoice\Service\Accounting\Bank\BankPostingService::class),
                 $c->get(\MyInvoice\Repository\SupplierBankAccountRepository::class),
                 $c->get(\MyInvoice\Service\Payroll\Payment\PayrollPaymentSettlementRecognizer::class),
+                $c->get(LoggerInterface::class),
+                $c->get(\MyInvoice\Service\TaxEvidence\TaxEvidenceBankRules::class),
+                $c->get(\MyInvoice\Service\Property\Payments\BankProposalService::class),
             ),
 
             // EntityCache je v obou službách volitelný class-param (kvůli testovacím
@@ -694,11 +968,14 @@ final class Bootstrap
                 // zaplacené služby ale musí být TÁŽ instance jako všude jinde —
                 // jinak by se po zápisu nového rozsahu nezahodila jeho cache.
                 entitlement: $c->get(\MyInvoice\Service\System\InstanceEntitlement::class),
+                consistency: $c->get(\MyInvoice\Service\License\LicenseConsistency::class),
             ),
             \MyInvoice\Service\Tenant\SupplierAccessResolver::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Tenant\SupplierAccessResolver(
                 $c->get(Connection::class),
                 $c->get(\MyInvoice\Repository\UserSupplierRepository::class),
                 $c->get(\MyInvoice\Infrastructure\Cache\EntityCache::class),
+                $c->get(\MyInvoice\Service\Tenant\DefaultSupplierService::class),
+                $c->get(\MyInvoice\Service\Tenant\MyeetCompanyAccess::class),
             ),
             \MyInvoice\Service\Invoice\InvoicePublicLinkService::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Invoice\InvoicePublicLinkService(
                 $c->get(Config::class),
@@ -721,9 +998,40 @@ final class Bootstrap
                 $c->get(\MyInvoice\Service\Vat\VatStatusService::class),
                 $c->get(\MyInvoice\Service\Tenant\TenantUrlResolver::class),
             ),
+            \MyInvoice\Action\Mcp\HostedMcpSettingsAction::class => \DI\autowire()->constructorParameter(
+                'resources', \DI\get(\MyInvoice\Service\Mcp\McpResourcePolicy::class),
+            )->constructorParameter(
+                'suppliers', \DI\get(\MyInvoice\Service\Tenant\SupplierAccessResolver::class),
+            ),
+            \MyInvoice\Action\Mcp\HostedMcpEndpointAction::class => \DI\autowire()->constructorParameter(
+                'clientTools', \DI\get(\MyInvoice\Service\Mcp\ClientMcpToolPolicy::class),
+            )->constructorParameter(
+                'staffTools', \DI\get(\MyInvoice\Service\Mcp\StaffMcpToolPolicy::class),
+            )->constructorParameter(
+                'supplierAccess', \DI\get(\MyInvoice\Service\Tenant\SupplierAccessResolver::class),
+            )->constructorParameter(
+                'instanceTools', \DI\get(\MyInvoice\Service\Mcp\McpInstanceToolFilter::class),
+            ),
+            \MyInvoice\Action\Auth\Tokens\CreateTokenAction::class => \DI\autowire()->constructorParameter(
+                'supplierAccess', \DI\get(\MyInvoice\Service\Tenant\SupplierAccessResolver::class),
+            ),
+            AuthMiddleware::class => \DI\autowire()->constructorParameter(
+                'mcpResources', \DI\get(\MyInvoice\Service\Mcp\McpResourcePolicy::class),
+            )->constructorParameter(
+                'loginPolicy', \DI\get(\MyInvoice\Service\Auth\LoginPolicyService::class),
+            ),
+            // Vynucený poskytovatel identity omezuje metody step-up ověření.
+            \MyInvoice\Service\Auth\MfaStepUpService::class => \DI\autowire()->constructorParameter(
+                'loginPolicy', \DI\get(\MyInvoice\Service\Auth\LoginPolicyService::class),
+            ),
             \MyInvoice\Security\UserRoleProfile::class => fn (ContainerInterface $c) => new \MyInvoice\Security\UserRoleProfile(
                 $c->get(Connection::class),
                 $c->get(\MyInvoice\Infrastructure\Cache\EntityCache::class),
+            ),
+            // Volitelný notifier na konci konstruktoru (unit testy akci staví pozičně);
+            // PHP-DI volitelný parametr autowiringem nevyplní, proto explicitně.
+            \MyInvoice\Action\Auth\LoginAction::class => \DI\autowire()->constructorParameter(
+                'recoveryNotifier', \DI\get(\MyInvoice\Service\Auth\MfaRecoveryCodeNotifier::class),
             ),
             \MyInvoice\Action\Auth\MeAction::class => fn (ContainerInterface $c) => new \MyInvoice\Action\Auth\MeAction(
                 $c->get(Connection::class),
@@ -736,7 +1044,11 @@ final class Bootstrap
                 $c->get(\MyInvoice\Service\Auth\MfaOfferService::class),
                 $c->get(\MyInvoice\Service\Auth\SessionLockPolicy::class),
                 $c->get(ClockInterface::class),
+                $c->get(\MyInvoice\Service\Tenant\SupplierAccessResolver::class),
                 $c->get(\MyInvoice\Infrastructure\Cache\EntityCache::class),
+                $c->get(\MyInvoice\Service\Import\ClientAiExtractionPolicy::class),
+                $c->get(\MyInvoice\Service\Auth\MfaRecoveryInsight::class),
+                $c->get(\MyInvoice\Service\Auth\MyeetRenewal::class),
             ),
 
             // ⚠️ `?InstanceHealthProbe $probe = null` v HealthAction je test seam
@@ -749,6 +1061,10 @@ final class Bootstrap
                 ->constructorParameter(
                     'probe',
                     \DI\get(\MyInvoice\Service\System\InstanceHealthProbe::class),
+                )
+                ->constructorParameter(
+                    'securityConfig',
+                    \DI\get(\MyInvoice\Service\System\InstanceSecurityConfigurationCheck::class),
                 ),
 
             // Licenční klient (E4) má volitelný `?GuzzleHttp\Client $http = null` (test
@@ -939,6 +1255,7 @@ final class Bootstrap
             // neumí autowire interface → explicitní bind na router. Konkrétní klienti
             // (AnthropicClient), LlmProviderRegistry i ResidencyPolicy zůstávají autowired.
             \MyInvoice\Service\Import\LlmGatewayInterface::class => fn (ContainerInterface $c) => $c->get(\MyInvoice\Service\Import\LlmGatewayRouter::class),
+            \MyInvoice\Service\Import\PdfBundleBoundaryGateway::class => fn (ContainerInterface $c) => $c->get(\MyInvoice\Service\Import\LlmGatewayRouter::class),
             \MyInvoice\Service\Ai\EmbeddingGatewayInterface::class => fn (ContainerInterface $c) => $c->get(\MyInvoice\Service\Ai\EmbeddingGatewayRouter::class),
             \MyInvoice\Service\Ai\LlmClassifierInterface::class => fn (ContainerInterface $c) => $c->get(\MyInvoice\Service\Ai\LlmClassifierRouter::class),
             \MyInvoice\Service\Accounting\Setup\AccountingSetupAiEnricherInterface::class => fn (ContainerInterface $c)
@@ -970,19 +1287,51 @@ final class Bootstrap
                 $c->get(\MyInvoice\Service\Auth\SecretEncryption::class),
                 $c->get(LoggerInterface::class),
             ),
+            // Ollama: guard a rasterizér mají volitelné test seamy (resolver, binárka),
+            // OllamaClient volitelný Guzzle — proto explicitně, ať autowire nic nedosadí.
+            \MyInvoice\Service\Ai\OllamaEndpointGuard::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Ai\OllamaEndpointGuard(
+                managed: $c->get(\MyInvoice\Service\System\ManagedModeGuard::class)->isManaged(),
+            ),
+            \MyInvoice\Service\Import\PdfPageRasterizerInterface::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Import\PdfPageRasterizer($c->get(LoggerInterface::class)),
+            \MyInvoice\Service\Import\OllamaClient::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Import\OllamaClient(
+                $c->get(Connection::class),
+                $c->get(\MyInvoice\Service\Auth\SecretEncryption::class),
+                $c->get(LoggerInterface::class),
+                $c->get(\MyInvoice\Service\Ai\OllamaEndpointGuard::class),
+                $c->get(\MyInvoice\Service\Import\PdfPageRasterizerInterface::class),
+                $c->get(\MyInvoice\Service\Import\PdfTotalExtractor::class),
+            ),
 
             // "Upload PDF" bankovních výpisů — registry bank-specifických PDF parserů
             // (banky bez GPC/ABO exportu). PŘIDÁNÍ NOVÉ BANKY: nová třída implements
             // BankStatementPdfParserInterface a vlož ji do tohoto pole.
             \MyInvoice\Service\Bank\Pdf\BankStatementPdfParserRegistry::class => fn (ContainerInterface $c) => new \MyInvoice\Service\Bank\Pdf\BankStatementPdfParserRegistry([
+                // Výpisy kreditních karet PŘED běžnými účty: parser běžného účtu téže banky
+                // by je jinak přijal (ČSOB je tiskne stejným layoutem) a zaúčtoval na 221.
+                $c->get(\MyInvoice\Service\Bank\Pdf\CreditCard\KbCreditCardStatementPdfParser::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\CreditCard\RaiffeisenbankCreditCardStatementPdfParser::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\CreditCard\CsobCreditCardStatementPdfParser::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\CreditCard\ErsteCreditCardStatementPdfParser::class),
+                // Revolut před českými bankami: popis jeho pohybu může nést název nebo BIC
+                // české banky protistrany, jeho vlastní značky (Revolut Bank UAB, sloupec
+                // „Datum (UTC)") výpis české banky nemá.
+                $c->get(\MyInvoice\Service\Bank\Pdf\RevolutStatementPdfParser::class),
                 $c->get(\MyInvoice\Service\Bank\Pdf\CreditasStatementPdfParser::class),
                 $c->get(\MyInvoice\Service\Bank\Pdf\CsobStatementPdfParser::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\CeskaSporitelnaStatementPdfParser::class),
+                // Novější layout KB před starším: oba nesou patičku Komerční banky.
+                $c->get(\MyInvoice\Service\Bank\Pdf\KbAccountStatementPdfParser::class),
+                // Výpis vytištěný z internetového bankovnictví („Vytištěno dne … pro účet").
+                $c->get(\MyInvoice\Service\Bank\Pdf\KbPrintedStatementPdfParser::class),
                 $c->get(\MyInvoice\Service\Bank\Pdf\KbStatementPdfParser::class),
+                $c->get(\MyInvoice\Service\Bank\Pdf\MonetaStatementPdfParser::class),
                 $c->get(\MyInvoice\Service\Bank\Pdf\RaiffeisenbankStatementPdfParser::class),
             ]),
             \MyInvoice\Service\Bank\Connector\FioBankConnector::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\FioBankConnector(
-                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('fio')),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('fio'),
+                    $c->get(LoggerInterface::class)),
             \MyInvoice\Service\Bank\Connector\RaiffeisenbankPremiumClient::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\RaiffeisenbankPremiumClient(
                     $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('raiffeisenbank', new \GuzzleHttp\Handler\CurlHandler([
@@ -998,21 +1347,58 @@ final class Bootstrap
                     $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('creditas', new \GuzzleHttp\Handler\CurlHandler([
                         'handle_factory' => new \MyInvoice\Service\Bank\Connector\BankCertificateCurlFactory(allowTokenOnly: true),
                     ])), $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->diagnosticLogger()),
+            \MyInvoice\Service\Bank\Connector\CreditasBankConnector::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Bank\Connector\CreditasBankConnector(
+                    $c->get(\MyInvoice\Service\Bank\Connector\CreditasPremiumClient::class),
+                    $c->get(\MyInvoice\Service\Bank\CreditasTransactionParser::class),
+                    $c->get(LoggerInterface::class),
+                ),
+            \MyInvoice\Service\Bank\Connector\MonetaApiClient::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Bank\Connector\MonetaApiClient(
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('moneta')),
             \MyInvoice\Service\Bank\Connector\KbPlusApiClient::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\KbPlusApiClient(
                     $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('kb_plus'),
                     $c->get(ClockInterface::class),
-                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->diagnosticLogger()),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->diagnosticLogger(),
+                    null,
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankBroker::class)),
+            \MyInvoice\Service\Logbook\OdometerSource\Bmw\BmwCarDataClient::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Logbook\OdometerSource\Bmw\BmwCarDataClient(new \GuzzleHttp\Client()),
+            \MyInvoice\Service\Auth\Oidc\OidcHttpClient::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Auth\Oidc\OidcHttpClient(new \GuzzleHttp\Client()),
+            \MyInvoice\Service\Auth\Oidc\JwksCache::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Auth\Oidc\JwksCache($c->get(\MyInvoice\Service\Auth\Oidc\OidcHttpClient::class)),
+            // Zdroje automatického stavu tachometru; nový zdroj se přidá sem.
+            \MyInvoice\Service\Logbook\OdometerSource\OdometerSourceRegistry::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Logbook\OdometerSource\OdometerSourceRegistry([
+                    $c->get(\MyInvoice\Service\Logbook\OdometerSource\Bmw\BmwCarDataProvider::class),
+                ]),
+            // Handlery společného OAuth callbacku (/api/oauth/callback); nová doména se přidá sem.
+            \MyInvoice\Service\OAuth\OAuthCallbackRegistry::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\OAuth\OAuthCallbackRegistry([
+                    $c->get(\MyInvoice\Service\Logbook\OdometerSource\OdometerOAuthCallbackHandler::class),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankOAuthCallbackHandler::class),
+                ]),
             \MyInvoice\Service\Bank\Connector\CsasApiClient::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\CsasApiClient(
                     $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('csas'),
                     filter_var($c->get(Config::class)->get('bank_connectors.csas.sandbox', false), FILTER_VALIDATE_BOOL),
-                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->diagnosticLogger()),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->diagnosticLogger(),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankBroker::class)),
+            // Banky přes aplikaci MyÚčta (ČS, KB+): klíče drží licenční server, jen pro spravované instalace.
+            \MyInvoice\Service\Bank\Connector\BankBroker::class => fn (ContainerInterface $c)
+                => new \MyInvoice\Service\Bank\Connector\BankBroker(
+                    $c->get(Config::class),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('csas_broker'),
+                    $c->get(\MyInvoice\Service\Auth\SecretEncryption::class),
+                    static fn (): ?array => $c->get(\MyInvoice\Service\License\LicenseService::class)->licenseIdentity()),
             \MyInvoice\Service\Bank\Connector\KbPlusRegistrationClient::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\KbPlusRegistrationClient(
                     $c->get(\MyInvoice\Service\Bank\Connector\BankHttpClientFactory::class)->create('kb_plus_registration', new \GuzzleHttp\Handler\CurlHandler([
                         'handle_factory' => new \MyInvoice\Service\Bank\Connector\BankCertificateCurlFactory(),
-                    ]))),
+                    ])),
+                    $c->get(\MyInvoice\Service\Bank\Connector\BankBroker::class)),
             \MyInvoice\Service\Bank\Connector\BankConnectorRegistry::class => fn (ContainerInterface $c)
                 => new \MyInvoice\Service\Bank\Connector\BankConnectorRegistry([
                     $c->get(\MyInvoice\Service\Bank\Connector\CsasBankConnector::class),
@@ -1021,6 +1407,7 @@ final class Bootstrap
                     $c->get(\MyInvoice\Service\Bank\Connector\CsobBankConnector::class),
                     $c->get(\MyInvoice\Service\Bank\Connector\KbPlusConnector::class),
                     $c->get(\MyInvoice\Service\Bank\Connector\CreditasBankConnector::class),
+                    $c->get(\MyInvoice\Service\Bank\Connector\MonetaBankConnector::class),
                 ]),
         ]);
 
@@ -1067,7 +1454,7 @@ final class Bootstrap
 
         // Slim 4 LIFO: poslední `add()` = NEJVĚTŠÍ vrstva = běží JAKO PRVNÍ.
         // Cílový order běhu (outside → inside):
-        //   ApiVersionRewrite → MaintenanceMode → IpAllowlist → FirstRunLock → TenantDomain → Auth → ApiRequestLog → SessionLock → RequireMfa → License → StorageQuotaReadOnly → DemoReadOnly → SupplierScope → Permission → ApiScope → RateLimit → CSRF → WebAuthnBodyLimit → Routing → BodyParsing → Action
+        //   InternalErrorRedaction → ApiVersionRewrite → MaintenanceMode → IpAllowlist → FirstRunLock → TenantDomain → Auth → ApiRequestLog → SessionLock → RequireMfa → License → StorageQuotaReadOnly → DemoReadOnly → SupplierScope → Permission → ApiScope → RateLimit → CSRF → WebAuthnBodyLimit → Routing → BodyParsing → SubmissionEnvironment → Action
         // → add() v opačném pořadí (innermost první):
         //
         // ⚠️ Middleware se předávají jako CLASS-STRING, ne jako instance. Slim je pak
@@ -1076,13 +1463,17 @@ final class Bootstrap
         // všech 14 (i s jejich stromy závislostí) na KAŽDÝ request — naměřeno +7,2 ms
         // a +79 načtených tříd, i když request skončil na 401 hned v první vrstvě.
         // Pořadí zůstává beze změny; líné je jen vytvoření instance.
-        $app->addBodyParsingMiddleware();                            // innermost
+        // Politika prostředí podání potřebuje argumenty trefené routy i rozparsované
+        // tělo, proto jako jediná sedí UVNITŘ routingu a parsování.
+        $app->add(\MyInvoice\Middleware\SubmissionEnvironmentMiddleware::class);
+        $app->addBodyParsingMiddleware();
         $app->addRoutingMiddleware();
         $app->add(WebAuthnBodyLimitMiddleware::class);               // limit raw WebAuthn credential před JSON parsingem
         $app->add(CsrfMiddleware::class);                            // potřebuje session z Auth (bearer skip)
         $app->add(RateLimitMiddleware::class);                       // chrání forgot/setup/login/ARES + per-user/per-token limity
         $app->add(ApiScopeMiddleware::class);                        // bearer-only: enforce read / read_write scope
         $app->add(PermissionMiddleware::class);                      // jemnozrnná route permission kontrola
+        $app->add(\MyInvoice\Middleware\AppDemoAccessMiddleware::class);
         $app->add(SupplierScopeMiddleware::class);                   // multi-supplier scope (X-Supplier-Id / token's supplier_id)
         $app->add(DemoReadOnlyMiddleware::class);                    // demo: globální zákaz business mutací
         // H-10: vyčerpaná disková kvóta → 507 na zápisy, čtení projde. Sedí ZA
@@ -1092,10 +1483,13 @@ final class Bootstrap
         // konfigurační no-op — self-hosted instalace se nikdy nezamkne sama.
         $app->add(StorageQuotaReadOnlyMiddleware::class);            // 507 + X-Storage-Quota-* hlavičky
         $app->add(LicenseMiddleware::class);                         // E4: denní obnova tokenu + blokace komerčních modulů po expiraci
+        $app->add(\MyInvoice\Middleware\PayrollInstanceMiddleware::class);
+        $app->add(\MyInvoice\Middleware\StockInstanceMiddleware::class);
         $app->add(RequireMfaMiddleware::class);                      // assurance + povinný MFA setup (bearer skip)
         $app->add(SessionLockMiddleware::class);                     // autoritativní idle/manual lock browser session
         $app->add(ApiRequestLogMiddleware::class);                   // bearer-only: per-request log do api_request_log (nad scope/právy, ať jsou vidět i zamítnutá volání)
         $app->add(AuthMiddleware::class);                            // načte session nebo bearer token
+        $app->add(DomainLoginSessionMiddleware::class);             // oddělená session klientského přihlášení
         $app->add(TenantDomainMiddleware::class);                   // Host autoritativně určí tenant před autentizací
         $app->add(FirstRunLockMiddleware::class);                    // 423 pokud users prázdná
         $app->add(IpAllowlistMiddleware::class);                     // outermost user mw
@@ -1104,6 +1498,9 @@ final class Bootstrap
         // na už přepsané cestě (jinak by /api/v1/health v údržbě spadlo na 503).
         $app->add(MaintenanceModeMiddleware::class);                 // 503 + Retry-After na vše kromě /api/health
         $app->add(new ApiVersionRewriteMiddleware());                // /api/v1/* → /api/* před vším ostatním
+        // Nejvnější uživatelská vrstva: v produkci skryje text výjimky v 500
+        // odpovědích všech vrstev pod ní a detail zaloguje pod request id.
+        $app->add(\MyInvoice\Middleware\InternalErrorRedactionMiddleware::class);
 
         // Stack trace v odpovědích API na cizí infrastruktuře nemá co dělat,
         // takže `app.debug` ve spravované instalaci neplatí, i kdyby se do
@@ -1112,7 +1509,19 @@ final class Bootstrap
             \MyInvoice\Service\System\ManagedModeGuard::KEY_APP_DEBUG,
             (bool) $config->get('app.debug', false),
         );
-        $app->addErrorMiddleware($displayErrors, true, true, $container->get(LoggerInterface::class));
+        $errors = $app->addErrorMiddleware($displayErrors, true, true, $container->get(LoggerInterface::class));
+        // Odpověď na nezachycenou výjimku nikdy nenese soubor, řádek ani trace
+        // (ani s `app.debug`) a chybějící šifrovací klíč hlásí jako stav instance.
+        $errors->setDefaultErrorHandler(new \MyInvoice\Http\ApiErrorHandler(
+            $app->getCallableResolver(),
+            $app->getResponseFactory(),
+            $container->get(LoggerInterface::class),
+        ));
+        $errors->setErrorHandler(
+            \PDOException::class,
+            new \MyInvoice\Http\ForeignKeyConflictHandler($app->getResponseFactory(), $errors->getDefaultErrorHandler()),
+            true,
+        );
 
         return $app;
     }

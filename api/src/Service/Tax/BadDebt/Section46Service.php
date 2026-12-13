@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Section46CorrectionRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Report\VatLedgerService;
 
 /**
  * § 46 až § 46g ZDPH — oprava základu daně u nedobytné pohledávky (VĚŘITEL).
@@ -209,6 +210,7 @@ final class Section46Service
     {
         $periodEnd = self::monthEnd($year, $month);
         $corrected = $this->ledger->correctedInvoices($supplierId);
+        $ratios = $this->ledger->lastUnpaidRatios($supplierId, array_keys($corrected));
 
         $rows = [];
         $total = 0.0;
@@ -219,7 +221,14 @@ final class Section46Service
             }
             $outputVat = round((float) $c['total_vat'], 2);
             $unpaidRatio = self::unpaidRatio($c);
-            $target = round($outputVat * $unpaidRatio, 2);
+            // Obnova je poměrná úhradám přijatým po posledním pohybu: opravená daň se snižuje
+            // v poměru, v jakém klesla neuhrazená část. Pro opravu spočtenou tímto modulem
+            // (daň × neuhrazený podíl) to dává totéž co daň × dnešní podíl; u opravy převzaté
+            // z jiného systému v jiné výši nevznikne „obnova" jen z rozdílu výpočtu.
+            $ratioAtMovement = $ratios[$invoiceId] ?? 0.0;
+            $target = $ratioAtMovement > 0.000001
+                ? round($netCorrected * min(1.0, $unpaidRatio / $ratioAtMovement), 2)
+                : round($outputVat * $unpaidRatio, 2);
             $delta = round($target - $netCorrected, 2);
 
             // Jen obnovy: navýšení opravy je vědomý úkon přes registerCorrection()
@@ -323,9 +332,14 @@ final class Section46Service
 
             $b21 = 0.0; $v21 = 0.0; $b12 = 0.0; $v12 = 0.0;
             foreach ($bucketCache[$invoiceId] as $bk) {
+                // Položky 0 % na ř. 1/2 ani 40/41 nebyly, opravu nenesou.
+                $kind = VatLedgerService::rateBucket((float) $bk['rate'], $bucket);
+                if ($kind === null) {
+                    continue;
+                }
                 $baseCorr = round($bk['base'] * $fraction, 2);
                 $vatCorr  = round($bk['vat'] * $fraction, 2);
-                if ($bk['rate'] >= $bucket) {
+                if ($kind === VatLedgerService::RATE_BASIC) {
                     $b21 += $baseCorr; $v21 += $vatCorr;
                 } else {
                     $b12 += $baseCorr; $v12 += $vatCorr;

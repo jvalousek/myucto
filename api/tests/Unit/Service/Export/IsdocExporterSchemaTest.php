@@ -140,6 +140,24 @@ final class IsdocExporterSchemaTest extends TestCase
         self::assertStringNotContainsString('DurationMinutes', $xml);
     }
 
+    public function testExportAppliesFinalizerToEveryInvoiceXml(): void
+    {
+        $repo = $this->createStub(InvoiceRepository::class);
+        $repo->method('find')->willReturnCallback(fn (int $id): array => $this->invoice([
+            'id' => $id, 'varsymbol' => "2026{$id}",
+        ]));
+        $exporter = new IsdocExporter($repo, $this->createStub(Connection::class));
+        $seen = [];
+        $finalize = function (string $xml, array $invoice) use (&$seen): string {
+            $seen[] = (int) $invoice['id'];
+            return $xml . '<!-- finalized -->';
+        };
+
+        self::assertStringEndsWith('<!-- finalized -->', $exporter->export([1], '', $finalize)['content']);
+        $exporter->export([2, 3], '', $finalize);
+        self::assertSame([1, 2, 3], $seen);
+    }
+
     public function testExportFilenamesCannotEscapeArchiveDirectory(): void
     {
         $repo = $this->createStub(InvoiceRepository::class);
@@ -350,6 +368,43 @@ final class IsdocExporterSchemaTest extends TestCase
         self::assertSame('3049.20',  $this->xpathOne($xml, '//i:LegalMonetaryTotal/i:PayableAmountCurr'));
     }
 
+    public function testForeignImportUsesSourceAmountsInLocalIsdocFields(): void
+    {
+        $invoice = $this->invoice([
+            'currency' => 'EUR',
+            'exchange_rate' => 25.12,
+            'amount_to_pay' => 8.10,
+            'advance_paid_amount' => 4.0,
+            'import_total_without_vat_czk' => 251.21,
+            'import_total_vat_czk' => 52.76,
+            'import_total_with_vat_czk' => 304.0,
+            'import_advance_paid_czk' => 100.0,
+            'import_amount_to_pay_czk' => 204.0,
+            'items' => [[
+                'quantity' => 1.0,
+                'unit_price_without_vat' => 10.0,
+                'vat_rate_snapshot' => 21.0,
+                'total_without_vat' => 10.0,
+                'total_vat' => 2.10,
+                'total_with_vat' => 12.10,
+                'import_tax_base_czk' => 251.21,
+                'import_tax_vat_czk' => 52.76,
+            ]],
+            'vat_breakdown' => [['rate' => 21.0, 'base' => 10.0, 'vat' => 2.10]],
+            'totals' => ['without_vat' => 10.0, 'with_vat' => 12.10, 'rounding' => 0.0],
+            'czk_recap' => ['breakdown' => [['rate' => 21.0, 'base_czk' => 251.21, 'vat_czk' => 52.76, 'with_vat_czk' => 303.97]]],
+        ]);
+        $xml = $this->exporter->buildXml($invoice);
+
+        $this->assertValidIsdoc($xml);
+        self::assertSame('251.21', $this->xpathOne($xml, '//i:InvoiceLine/i:LineExtensionAmount'));
+        self::assertSame('52.76', $this->xpathOne($xml, '//i:InvoiceLine/i:LineExtensionTaxAmount'));
+        self::assertSame('52.76', $this->xpathOne($xml, '//i:TaxSubTotal/i:TaxAmount'));
+        self::assertSame('204.00', $this->xpathOne($xml, '//i:LegalMonetaryTotal/i:PayableAmount'));
+        self::assertSame('8.10', $this->xpathOne($xml, '//i:LegalMonetaryTotal/i:PayableAmountCurr'));
+        self::assertSame('0.03', $this->xpathOne($xml, '//i:LegalMonetaryTotal/i:PayableRoundingAmount'));
+    }
+
     public function testDomesticInvoiceEmitsNoCurrElementsAndIsUnchanged(): void
     {
         $xml = $this->exporter->buildXml($this->invoice(['amount_to_pay' => 3049.2]));
@@ -392,6 +447,78 @@ final class IsdocExporterSchemaTest extends TestCase
     /**
      * Vrátí textový obsah prvního uzlu pro XPath výraz (namespace `i:`), nebo null.
      */
+    /**
+     * Textový řádek není plnění: v <InvoiceLines> by ho příjemce naimportoval jako
+     * nulovou položku. Jde proto do <Note> dokladu, řádky se číslují bez něj a
+     * rozšíření o časové položce ukazuje na přečíslovaný řádek.
+     */
+    public function testTextRowGoesToNoteAndLineIdsStaySequential(): void
+    {
+        $xml = $this->exporter->buildXml($this->invoice([
+            'items' => [
+                $this->item(['item_kind' => 'text', 'description' => 'Zakázka: montáž', 'quantity' => 0.0,
+                    'unit' => '', 'unit_price_without_vat' => 0.0, 'total_without_vat' => 0.0,
+                    'total_vat' => 0.0, 'total_with_vat' => 0.0]),
+                $this->item(['description' => 'Konzultace', 'duration_minutes' => 90, 'quantity' => 1.5, 'unit' => 'h',
+                    'unit_price_without_vat' => 1680.0]),
+                $this->item(['item_kind' => 'text', 'description' => "Materiál\ndodán na stavbu", 'quantity' => 0.0,
+                    'unit' => '', 'unit_price_without_vat' => 0.0, 'total_without_vat' => 0.0,
+                    'total_vat' => 0.0, 'total_with_vat' => 0.0]),
+            ],
+        ]));
+
+        $this->assertValidIsdoc($xml);
+        self::assertSame(1, $this->xpathCount($xml, '//i:InvoiceLines/i:InvoiceLine'));
+        self::assertSame('1', $this->xpathOne($xml, '//i:InvoiceLine/i:ID'));
+        self::assertSame('Konzultace', $this->xpathOne($xml, '//i:InvoiceLine/i:Item/i:Description'));
+        self::assertSame("Zakázka: montáž\nMateriál\ndodán na stavbu", $this->xpathOne($xml, '/i:Invoice/i:Note'));
+        self::assertStringContainsString('<myi:Line id="1" durationMinutes="90"/>', $xml);
+    }
+
+    public function testInvoiceWithoutTextRowHasNoNote(): void
+    {
+        self::assertSame(0, $this->xpathCount($this->exporter->buildXml($this->invoice()), '/i:Invoice/i:Note'));
+    }
+
+    /**
+     * Pozastávka: PayableAmount zůstává celý dluh, PaymentMeans nese dvě platby
+     * (část k úhradě nyní se splatností dokladu, pozastávka se svou splatností).
+     */
+    public function testRetentionSplitsPaymentsAndKeepsPayableAmount(): void
+    {
+        $xml = $this->exporter->buildXml($this->invoice([
+            'amount_to_pay'      => 3049.2,
+            'retention_mode'     => 'percent',
+            'retention_percent'  => 10.0,
+            'retention_amount'   => 304.92,
+            'retention_due_date' => '2027-05-18',
+        ]));
+
+        $this->assertValidIsdoc($xml);
+        self::assertSame('3049.20', $this->xpathOne($xml, '//i:LegalMonetaryTotal/i:PayableAmount'));
+        self::assertSame(2, $this->xpathCount($xml, '//i:PaymentMeans/i:Payment'));
+        self::assertSame('2744.28', $this->xpathOne($xml, '//i:PaymentMeans/i:Payment[1]/i:PaidAmount'));
+        self::assertSame('2026-05-18', $this->xpathOne($xml, '//i:PaymentMeans/i:Payment[1]/i:Details/i:PaymentDueDate'));
+        self::assertSame('304.92', $this->xpathOne($xml, '//i:PaymentMeans/i:Payment[2]/i:PaidAmount'));
+        self::assertSame('2027-05-18', $this->xpathOne($xml, '//i:PaymentMeans/i:Payment[2]/i:Details/i:PaymentDueDate'));
+        self::assertStringContainsString('Pozastávka 304.92, splatná 2027-05-18', (string) $this->xpathOne($xml, '/i:Invoice/i:Note'));
+    }
+
+    /** Pozastávka „do dokončení díla" nemá datum, takže platbou není: jen část nyní + poznámka. */
+    public function testRetentionWithoutDueDateEmitsOnlyAmountDueNow(): void
+    {
+        $xml = $this->exporter->buildXml($this->invoice([
+            'amount_to_pay'    => 3049.2,
+            'retention_mode'   => 'amount',
+            'retention_amount' => 1000.0,
+        ]));
+
+        $this->assertValidIsdoc($xml);
+        self::assertSame(1, $this->xpathCount($xml, '//i:PaymentMeans/i:Payment'));
+        self::assertSame('2049.20', $this->xpathOne($xml, '//i:PaymentMeans/i:Payment[1]/i:PaidAmount'));
+        self::assertStringContainsString('splatná po dokončení díla', (string) $this->xpathOne($xml, '/i:Invoice/i:Note'));
+    }
+
     private function xpathOne(string $xml, string $expr): ?string
     {
         $dom = new \DOMDocument();

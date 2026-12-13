@@ -6,6 +6,7 @@ namespace MyInvoice\Service\TaxEvidence;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Demo\DemoMode;
 
 final class AnnualClosingService
 {
@@ -20,6 +21,7 @@ final class AnnualClosingService
         private readonly CashJournalService $cashJournal,
         private readonly TaxConstantsRepository $constants,
         private readonly TaxExpenseAllocationCalculator $taxExpenses,
+        private readonly DemoMode $demo,
     ) {}
 
     /** @return array<string,mixed> */
@@ -27,6 +29,16 @@ final class AnnualClosingService
     {
         $this->assertYear($year);
         $row = $this->find($supplierId, $year);
+        if ($row === null && $this->demo->enabled()) {
+            // Ukázka je jen ke čtení: otevření uzávěrky roku ji nezakládá, ukáže se
+            // prázdný rozpracovaný stav se stejnými výchozími hodnotami jako v tabulce.
+            return [
+                'id' => 0, 'supplier_id' => $supplierId, 'year' => $year, 'status' => 'draft',
+                'checklist' => [], 'opening_balances' => [], 'closing_balances' => [],
+                'unsupported_cases' => [], 'source_snapshot' => [], 'source_hash' => null,
+                'row_version' => 1, 'finalized_at' => null, 'finalized_by' => null, 'adjustments' => [],
+            ];
+        }
         if ($row === null) {
             $this->db->pdo()->prepare(
                 'INSERT INTO tax_evidence_closings (supplier_id, year) VALUES (?, ?)'
@@ -43,15 +55,23 @@ final class AnnualClosingService
         if (($row['status'] ?? '') === 'final') {
             throw new \DomainException('Uzávěrka je finální; nejprve ji vraťte do rozpracovaného stavu.');
         }
+        // Vynechaná sekce i vynechaný klíč uvnitř sekce drží uložený stav (issue #113);
+        // explicitní null sekci vyprázdní.
+        $section = static fn (string $key): array => array_key_exists($key, $data)
+            ? ($data[$key] === null ? [] : array_replace((array) ($row[$key] ?? []), (array) $data[$key]))
+            : (array) ($row[$key] ?? []);
+        $checklistData = $section('checklist');
         $checklist = [];
         foreach (self::CHECKLIST_KEYS as $key) {
-            $checklist[$key] = !empty(($data['checklist'] ?? [])[$key]);
+            $checklist[$key] = !empty($checklistData[$key]);
         }
-        $opening = $this->balances((array) ($data['opening_balances'] ?? []));
-        $closing = $this->balances((array) ($data['closing_balances'] ?? []));
+        $opening = $this->balances($section('opening_balances'));
+        $closing = $this->balances($section('closing_balances'));
         $unsupported = array_values(array_filter(array_map(
             static fn ($v): string => mb_substr(trim((string) $v), 0, 500),
-            (array) ($data['unsupported_cases'] ?? []),
+            array_key_exists('unsupported_cases', $data)
+                ? (array) ($data['unsupported_cases'] ?? [])
+                : (array) ($row['unsupported_cases'] ?? []),
         )));
         $pdo = $this->db->pdo();
         $ownTx = !$pdo->inTransaction();
@@ -87,6 +107,14 @@ final class AnnualClosingService
 
     /** @return array<string,mixed> */
     public function finalize(int $supplierId, int $year, int $expectedVersion, ?int $userId): array
+    {
+        return TaxEvidenceYearLock::synchronized($this->db, $supplierId,
+            fn (): array => $this->finalizeLocked($supplierId, $year, $expectedVersion, $userId),
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function finalizeLocked(int $supplierId, int $year, int $expectedVersion, ?int $userId): array
     {
         $row = $this->get($supplierId, $year);
         if (($row['status'] ?? '') === 'final') {

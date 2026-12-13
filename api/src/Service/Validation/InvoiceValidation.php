@@ -4,9 +4,15 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Validation;
 
+use MyInvoice\Http\IsoDate;
+use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Service\Oss\OssItemDecision;
 use MyInvoice\Service\Oss\OssPeriod;
 use MyInvoice\Support\PaymentMethods;
+use MyInvoice\Service\Invoice\InvoiceCalendar;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\InvoiceRounding;
 
 final class InvoiceValidation
 {
@@ -31,6 +37,8 @@ final class InvoiceValidation
      *                                z `\MyInvoice\Service\Oss\OssItemDeriver::domesticCountry($supplierId)`,
      *                                aby validace a derivace OSS mluvily o témž tuzemsku.
      *                                K čemu slouží, viz komentář u kontroly cizí sazby níž
+     * @param bool                    $allowRefundInvoice `supplier.allow_refund_invoices`
+     * @param ?string                 $currencyCode kód měny dokladu (zaokrouhlení částky k vyplacení)
      * @return array<string, string[]>
      */
     public static function invoice(
@@ -38,12 +46,14 @@ final class InvoiceValidation
         ?array $vatRates = null,
         ?array $vatRateCountries = null,
         ?string $domesticCountry = null,
+        bool $allowRefundInvoice = false,
+        ?string $currencyCode = null,
     ): array {
         $err = [];
         $domestic = self::normalizedCountry($domesticCountry) ?? self::FALLBACK_DOMESTIC_COUNTRY;
 
         $type = (string) ($data['invoice_type'] ?? 'invoice');
-        if (!in_array($type, ['invoice', 'proforma', 'credit_note', 'cancellation', 'tax_document', 'penalty', 'payment_calendar'], true)) {
+        if (!in_array($type, ['invoice', 'proforma', 'credit_note', 'cancellation', 'tax_document', 'penalty', 'payment_calendar', 'rent_calendar', 'advance_calendar'], true)) {
             $err['invoice_type'][] = 'Neplatný typ dokladu';
         }
 
@@ -55,6 +65,11 @@ final class InvoiceValidation
             }
         }
 
+        if (array_key_exists('rounding_mode', $data)
+            && (!is_string($data['rounding_mode']) || !in_array($data['rounding_mode'], InvoiceRounding::MODES, true))) {
+            $err['rounding_mode'][] = 'Neplatný způsob zaokrouhlení faktury';
+        }
+
         if (empty($data['client_id']) || !is_numeric($data['client_id'])) {
             $err['client_id'][] = 'Klient je povinný';
         }
@@ -63,14 +78,21 @@ final class InvoiceValidation
             $err['currency_id'][] = 'Neplatné currency_id';
         }
 
-        if (!empty($data['issue_date']) && !self::isValidDate((string) $data['issue_date'])) {
-            $err['issue_date'][] = 'Neplatné datum vystavení';
-        }
-        if (!empty($data['due_date']) && !self::isValidDate((string) $data['due_date'])) {
-            $err['due_date'][] = 'Neplatné datum splatnosti';
-        }
-        if ($type !== 'proforma' && !empty($data['tax_date']) && !self::isValidDate((string) $data['tax_date'])) {
-            $err['tax_date'][] = 'Neplatné DUZP';
+        $err += self::headerDates($data);
+        $err += self::retention($data);
+        if (isset($data['payment_schedule']) && is_array($data['payment_schedule'])) {
+            foreach (array_values($data['payment_schedule']) as $i => $row) {
+                if (!is_array($row)) {
+                    $err["payment_schedule.{$i}"][] = 'Neplatná splátka';
+                    continue;
+                }
+                if (!IsoDate::isValidOptional($row['due_on'] ?? null)) {
+                    $err["payment_schedule.{$i}.due_on"][] = 'Neplatné datum splatnosti';
+                }
+                if (!IsoDate::isValidOptional($row['tax_date'] ?? null)) {
+                    $err["payment_schedule.{$i}.tax_date"][] = 'Neplatné DUZP';
+                }
+            }
         }
 
         $items = $data['items'] ?? [];
@@ -82,7 +104,23 @@ final class InvoiceValidation
                     $err["items.{$i}"][] = 'Neplatná položka';
                     continue;
                 }
-                $err = array_merge($err, InvoiceAmountPolicy::validateItem($item, $i));
+                $err = array_merge($err, InvoiceAmountPolicy::validateItem($item, $i, allowText: true));
+                // Textový řádek nic nevykazuje: sazba, OSS ani časové rozlišení se na něm
+                // nekontrolují, zápis je vynuluje ({@see InvoiceItemKind::normalize()}).
+                if (InvoiceItemKind::isText($item)) {
+                    continue;
+                }
+
+                // Časové rozlišení výnosu (384): obě data, nebo žádné; od <= do.
+                $accrualFrom = trim((string) ($item['accrual_from'] ?? ''));
+                $accrualTo = trim((string) ($item['accrual_to'] ?? ''));
+                if ($accrualFrom !== '' || $accrualTo !== '') {
+                    if (!IsoDate::isValid($accrualFrom) || !IsoDate::isValid($accrualTo)) {
+                        $err["items.{$i}.accrual_from"][] = 'Období časového rozlišení potřebuje obě data ve formátu RRRR-MM-DD';
+                    } elseif ($accrualFrom > $accrualTo) {
+                        $err["items.{$i}.accrual_to"][] = 'Konec období časového rozlišení nesmí předcházet jeho začátku';
+                    }
+                }
 
                 // POZOR, co tenhle test JE a co NENÍ.
                 //
@@ -139,7 +177,7 @@ final class InvoiceValidation
                         }
                     }
                     $rateDate = (string) ($item['oss_exchange_rate_date'] ?? '');
-                    if ($rateDate !== '' && !self::isValidDate($rateDate)) {
+                    if ($rateDate !== '' && !IsoDate::isValid($rateDate)) {
                         $err["items.{$i}.oss_exchange_rate_date"][] = 'Neplatné datum OSS kurzu';
                     }
 
@@ -190,7 +228,7 @@ final class InvoiceValidation
         }
 
         if ($vatRates !== null) {
-            $amountError = InvoiceAmountPolicy::validatePositiveAmountToPay($data, $vatRates);
+            $amountError = InvoiceAmountPolicy::validatePositiveAmountToPay($data, $vatRates, $allowRefundInvoice, $currencyCode);
             if ($amountError !== null) {
                 $err['amount_to_pay'][] = $amountError;
             }
@@ -205,6 +243,15 @@ final class InvoiceValidation
             }
             if (preg_match('/[\x00-\x1f\x7f]/', $vs)) {
                 $err['varsymbol'][] = 'Číslo faktury obsahuje neplatné znaky';
+            }
+        }
+
+        // Platební VS (#249) — volitelný, jen číslice, max 10. Nemusí být unikátní.
+        if (array_key_exists('payment_variable_symbol', $data)) {
+            try {
+                InvoiceRepository::normalizePaymentVariableSymbol($data['payment_variable_symbol']);
+            } catch (\InvalidArgumentException $e) {
+                $err['payment_variable_symbol'][] = $e->getMessage();
             }
         }
 
@@ -254,9 +301,75 @@ final class InvoiceValidation
         return preg_match('/^[A-Z]{2}$/', $value) === 1 ? $value : null;
     }
 
-    private static function isValidDate(string $date): bool
+    /**
+     * Pozastávka (migrace 2409): tvar vstupu. Kontrolu proti částce k úhradě dělá až
+     * volající nad spočtenými součty ({@see InvoiceRetention::amountViolation()}).
+     * Tělo bez klíčů pozastávky se nekontroluje, uložená pozastávka zůstává.
+     *
+     * @param array<string,mixed> $data
+     * @return array<string, string[]>
+     */
+    public static function retention(array $data): array
     {
-        $d = \DateTimeImmutable::createFromFormat('Y-m-d', $date);
-        return $d !== false && $d->format('Y-m-d') === $date;
+        if (!InvoiceRetention::inputPresent($data)) {
+            return [];
+        }
+        $err = [];
+        $mode = $data['retention_mode'] ?? null;
+        if ($mode !== null && $mode !== '' && !in_array($mode, InvoiceRetention::MODES, true)) {
+            return ['retention_mode' => ['Neplatný způsob pozastávky (percent nebo amount)']];
+        }
+        $input = InvoiceRetention::input($data);
+        if ($input['mode'] === null) {
+            return [];
+        }
+        if (!InvoiceRetention::supportsType((string) ($data['invoice_type'] ?? 'invoice'))) {
+            $err['retention_mode'][] = 'Pozastávku lze nastavit jen u faktury';
+        }
+        if ($input['mode'] === InvoiceRetention::MODE_PERCENT) {
+            $pct = $data['retention_percent'] ?? null;
+            if (!is_numeric($pct) || (float) $pct <= 0 || (float) $pct >= 100) {
+                $err['retention_percent'][] = 'Procento pozastávky musí být větší než 0 a menší než 100';
+            }
+        } else {
+            $amount = $data['retention_amount'] ?? null;
+            if (!is_numeric($amount) || (float) $amount <= 0) {
+                $err['retention_amount'][] = 'Částka pozastávky musí být kladná';
+            }
+        }
+        $due = $data['retention_due_date'] ?? null;
+        if ($due !== null && $due !== '') {
+            if (!IsoDate::isValid((string) $due)) {
+                $err['retention_due_date'][] = 'Neplatné datum splatnosti pozastávky';
+            } elseif (IsoDate::isValid((string) ($data['due_date'] ?? '')) && (string) $due < (string) $data['due_date']) {
+                $err['retention_due_date'][] = 'Splatnost pozastávky nesmí předcházet splatnosti faktury';
+            }
+        }
+        $note = $data['retention_note'] ?? null;
+        if ($note !== null && (!is_string($note) || mb_strlen(trim($note)) > InvoiceRetention::NOTE_MAX_LENGTH)) {
+            $err['retention_note'][] = 'Poznámka k pozastávce má nejvýše ' . InvoiceRetention::NOTE_MAX_LENGTH . ' znaků';
+        }
+
+        return $err;
+    }
+
+    /** @return array<string, string[]> */
+    public static function headerDates(array $data, string $fallbackType = 'invoice', bool $forNewInvoice = false): array
+    {
+        $err = [];
+        $type = $data['invoice_type'] ?? $fallbackType;
+        $issue = $data['issue_date'] ?? null;
+        if ($issue === '' || !IsoDate::isValidOptional($issue)) {
+            $err['issue_date'][] = 'Neplatné datum vystavení';
+        }
+        if (!IsoDate::isValidOptional($data['due_date'] ?? null)) {
+            $err['due_date'][] = 'Neplatné datum splatnosti';
+        }
+        $tax = $data['tax_date'] ?? null;
+        if ($type !== 'proforma'
+            && (!IsoDate::isValidOptional($tax) || ($forNewInvoice && $tax === '' && !in_array($type, InvoiceCalendar::TYPES, true)))) {
+            $err['tax_date'][] = 'Neplatné DUZP';
+        }
+        return $err;
     }
 }

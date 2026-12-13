@@ -23,6 +23,8 @@ const m = vi.hoisted(() => ({
   receiptCandidates: vi.fn(),
   matchReceipt: vi.fn(),
   downloadReceiptsBatch: vi.fn(),
+  downloadReceiptsBatchWithPassword: vi.fn(),
+  choices: vi.fn().mockResolvedValue([]),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastInfo: vi.fn(),
@@ -33,15 +35,23 @@ vi.mock('@/api/dataBox', () => ({
     credentials: m.credentials,
     recipients: m.recipients,
     outbox: m.outbox,
-    inbox: m.inbox,
+    browseInbox: m.inbox,
     mobileKeyProfile: m.mobileKeyProfile,
     unmatchedReceipts: m.unmatchedReceipts,
     receiptCandidates: m.receiptCandidates,
     matchReceipt: m.matchReceipt,
     downloadReceiptsBatch: m.downloadReceiptsBatch,
+    downloadReceiptsBatchWithPassword: m.downloadReceiptsBatchWithPassword,
   },
 }))
 
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: m.choices } }))
+
+vi.mock('vue-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-router')>()),
+  useRoute: () => ({ query: {} }),
+  useRouter: () => ({ replace: vi.fn() }),
+}))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
 vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
@@ -51,6 +61,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => false, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -295,6 +307,27 @@ describe('DataBox — ruční odeslání a doručenka', () => {
     expect(result.text()).toContain('Doručenka je připojená k podání.')
     // Ruční nahrání u řádku zůstává vedle jako záloha, ne náhrada.
     expect(wrapper.text()).toContain('databox.outbox.uploadReceipt')
+  })
+
+  it('doručenky stáhne uloženým přístupem až po potvrzení účtu', async () => {
+    m.choices.mockResolvedValueOnce([{ id: 83, label: 'Kancelář', box_id: 'abcdefg', scope: 'shared', method: 'password' }])
+    m.downloadReceiptsBatchWithPassword.mockResolvedValue({ attached: 0, pending: 1, failed: 0, items: [] })
+    const wrapper = await mountWith([
+      submission({ dispatch_state: 'sent', external_message_id: '9900001', sent_at: '2026-08-15 09:00:00' }),
+    ])
+    await flushPromises()
+
+    const block = wrapper.get('[data-test="outbox-receipts-batch"]')
+    await block.get('input[type="radio"][value="saved"]').setValue(true)
+    await block.get('[data-test="isds-saved-access-select"]').setValue('83')
+    const submit = block.get('[data-test="outbox-receipts-batch-submit"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+    await block.get('[data-test="isds-saved-access-confirm"]').setValue(true)
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(m.choices).toHaveBeenCalledWith('production', 'receipts')
+    expect(m.downloadReceiptsBatchWithPassword).toHaveBeenCalledWith('production', { access_id: 83, authorized: true })
   })
 
   /**

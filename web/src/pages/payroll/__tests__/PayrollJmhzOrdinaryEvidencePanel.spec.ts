@@ -219,6 +219,28 @@ describe('PayrollJmhzOrdinaryEvidencePanel', () => {
     expect(wrapper.find('[data-test="jmhz-ordinary-evidence-retry-18"]').exists()).toBe(false)
   })
 
+  /**
+   * Instalace bez šifrovacího klíče: karta nesmí tvrdit, že revize nemá žádný
+   * vztah, a hlášku o stavu instalace (kdo ji opraví) ukáže tak, jak ji poslal server.
+   */
+  it('selhané načtení kvůli chybějícímu klíči neukáže prázdnou revizi, ale hlášku serveru', async () => {
+    m.get.mockRejectedValueOnce({
+      response: {
+        status: 503,
+        data: { error: { code: 'encryption_key_unavailable', message: 'Šifrované osobní údaje nejde přečíst.' } },
+      },
+    })
+    const wrapper = mount(PayrollJmhzOrdinaryEvidencePanel, {
+      props: { runs: [run] as never[] },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('jmhz_evidence_no_scopes')
+    expect(wrapper.text()).not.toContain('jmhz_evidence_all_resolved')
+    expect(wrapper.get('[role="alert"]').text()).toContain('Šifrované osobní údaje nejde přečíst.')
+    expect(wrapper.get('[role="alert"]').text()).not.toContain('jmhz_guidance.actions.support')
+  })
+
   /** „2026-07" vedle „01.07.2026" ve zbytku appky vypadá jako useknuté datum. */
   it('období karty ukáže česky, ne jako strojové YYYY-MM', async () => {
     const wrapper = mount(PayrollJmhzOrdinaryEvidencePanel, {
@@ -279,6 +301,131 @@ describe('PayrollJmhzOrdinaryEvidencePanel', () => {
     await wrapper.get('[data-test="jmhz-ordinary-evidence-list-18-0-search"]').setValue('Osoba 497')
     expect(wrapper.get('[data-test="jmhz-ordinary-evidence-list-18-0"]').text()).toContain('Osoba 497')
     expect(guidanceCalls.count).toBe(callsAfterMount)
+  })
+
+  /**
+   * Podpora zaměstnávání OZP (IN28): datum úhrady mzdy včetně pojistného
+   * (10347) a hotovost (10348) zadává účetní přímo u vztahu; potvrzení nese
+   * IN28 = Ano a výdělek OZP. Bez práva zápisu se formulář neukáže.
+   */
+  it('u vztahu s podporou OZP potvrdí datum úhrady a hotovost', async () => {
+    m.get.mockResolvedValue({
+      scopes: [{
+        employee_id: 11,
+        employment_id: 101,
+        employee_name: 'Osoba A',
+        confirmed: false,
+        resolution: 'attention_required',
+        attention_code: 'jmhz_ordinary_evidence_ozp_wage_required',
+        attention_message: 'Doplňte výdělek OZP.',
+      }],
+      evidences: [],
+    })
+    const stubs = {
+      DateInput: {
+        props: ['modelValue'],
+        emits: ['update:modelValue'],
+        template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">',
+      },
+    }
+    const wrapper = mount(PayrollJmhzOrdinaryEvidencePanel, {
+      props: { runs: [run] as never[] },
+      global: { stubs },
+    })
+    await flushPromises()
+
+    const confirm = wrapper.get('[data-test="jmhz-ozp-confirm-101"]')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-test="jmhz-ozp-payment-date-101"]').setValue('2026-09-14')
+    await wrapper.get('[data-test="jmhz-ozp-cash-101"]').setValue('no')
+    await wrapper.get('[data-test="jmhz-ozp-wage-form-101"]').trigger('submit')
+    await flushPromises()
+
+    expect(m.confirm).toHaveBeenCalledWith(18, 101, expect.any(String), {
+      payment_date: '2026-09-14',
+      cash_paid: false,
+    })
+    expect(m.get).toHaveBeenCalledTimes(2)
+
+    m.canWrite.mockReturnValue(false)
+    const readOnly = mount(PayrollJmhzOrdinaryEvidencePanel, {
+      props: { runs: [run] as never[] },
+      global: { stubs },
+    })
+    await flushPromises()
+    expect(readOnly.find('[data-test="jmhz-ozp-wage-form-101"]').exists()).toBe(false)
+  })
+
+  /**
+   * Od 01/2027 se k výdělku OZP posílají i dny odvodu sociálního (10570)
+   * a zdravotního pojištění (10571), ale jen oba vyplněné.
+   */
+  it('u výdělku OZP pošle vyplněné dny odvodu pojistného', async () => {
+    m.get.mockResolvedValue({
+      scopes: [{
+        employee_id: 11,
+        employment_id: 101,
+        employee_name: 'Osoba A',
+        confirmed: false,
+        resolution: 'attention_required',
+        attention_code: 'jmhz_ordinary_evidence_ozp_wage_required',
+        attention_message: 'Doplňte výdělek OZP.',
+      }],
+      evidences: [],
+    })
+    const stubs = {
+      DateInput: {
+        props: ['modelValue'],
+        emits: ['update:modelValue'],
+        template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">',
+      },
+    }
+    const wrapper = mount(PayrollJmhzOrdinaryEvidencePanel, {
+      props: { runs: [run] as never[] },
+      global: { stubs },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-test="jmhz-ozp-payment-date-101"]').setValue('2026-09-14')
+    await wrapper.get('[data-test="jmhz-ozp-cash-101"]').setValue('no')
+    await wrapper.get('[data-test="jmhz-ozp-social-date-101"]').setValue('2026-09-15')
+    await wrapper.get('[data-test="jmhz-ozp-health-date-101"]').setValue('2026-09-16')
+    await wrapper.get('[data-test="jmhz-ozp-wage-form-101"]').trigger('submit')
+    await flushPromises()
+
+    expect(m.confirm).toHaveBeenCalledWith(18, 101, expect.any(String), {
+      payment_date: '2026-09-14',
+      cash_paid: false,
+      social_insurance_paid_on: '2026-09-15',
+      health_insurance_paid_on: '2026-09-16',
+    })
+  })
+
+  /** Práce kategorie 4 od 01/2027: počet směn (10580) zadává účetní přímo u vztahu. */
+  it('u rizikové práce potvrdí počet směn', async () => {
+    m.get.mockResolvedValue({
+      scopes: [{
+        employee_id: 11,
+        employment_id: 101,
+        employee_name: 'Osoba A',
+        confirmed: false,
+        resolution: 'attention_required',
+        attention_code: 'jmhz_ordinary_evidence_risk_shifts_required',
+        attention_message: 'Doplňte počet směn.',
+      }],
+      evidences: [],
+    })
+    const wrapper = mount(PayrollJmhzOrdinaryEvidencePanel, {
+      props: { runs: [run] as never[] },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="jmhz-risk-shifts-confirm-101"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-test="jmhz-risk-shifts-count-101"]').setValue('20')
+    await wrapper.get('[data-test="jmhz-risk-shifts-form-101"]').trigger('submit')
+    await flushPromises()
+
+    expect(m.confirm).toHaveBeenCalledWith(18, 101, expect.any(String), undefined, 20)
   })
 
   it('v režimu jen pro čtení nepovolí potvrzení', async () => {

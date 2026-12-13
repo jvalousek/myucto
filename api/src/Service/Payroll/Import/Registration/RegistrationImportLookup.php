@@ -99,6 +99,30 @@ final class RegistrationImportLookup
         return null;
     }
 
+    /**
+     * Zaměstnanci podle jména a označení pracovního vztahu — párovací dvojice
+     * lidských sloupců importu převzatých mezd. Jméno se porovnává bez ohledu
+     * na velikost písmen a okrajové mezery.
+     *
+     * @return list<int>
+     */
+    public function employeesByNameAndEmploymentCode(int $supplierId, string $fullName, string $employmentCode): array
+    {
+        return $this->ids(
+            'SELECT DISTINCT employee.id
+               FROM payroll_employees employee
+               JOIN payroll_employments employment
+                 ON employment.supplier_id = employee.supplier_id
+                AND employment.employee_id = employee.id
+                AND employment.is_legacy_projection = 0
+              WHERE employee.supplier_id = ?
+                AND LOWER(TRIM(employee.full_name)) = LOWER(?)
+                AND employment.code = ?
+              ORDER BY employee.id',
+            [$supplierId, trim($fullName), $employmentCode],
+        );
+    }
+
     public function employeeName(int $supplierId, int $employeeId): ?string
     {
         $statement = $this->db->pdo()->prepare(
@@ -108,6 +132,54 @@ final class RegistrationImportLookup
         $name = $statement->fetchColumn();
 
         return is_string($name) ? $name : null;
+    }
+
+    /** @return list<array{residence:string,country_code:?string,effective_from:string,effective_to:?string}> */
+    public function taxResidences(int $supplierId, int $employeeId): array
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT residence, country_code, effective_from, effective_to
+               FROM payroll_person_tax_residences
+              WHERE supplier_id = ? AND employee_id = ?
+              ORDER BY effective_from, id'
+        );
+        $statement->execute([$supplierId, $employeeId]);
+
+        return array_map(static fn (array $row): array => [
+            'residence' => (string) $row['residence'],
+            'country_code' => $row['country_code'] === null ? null : (string) $row['country_code'],
+            'effective_from' => (string) $row['effective_from'],
+            'effective_to' => $row['effective_to'] === null ? null : (string) $row['effective_to'],
+        ], $statement->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return list<array{pension_type_code:string,effective_from:string}> */
+    public function pensions(int $supplierId, int $employeeId): array
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT pension_type_code, effective_from
+               FROM payroll_person_pensions
+              WHERE supplier_id = ? AND employee_id = ?
+              ORDER BY effective_from, id'
+        );
+        $statement->execute([$supplierId, $employeeId]);
+
+        return array_map(static fn (array $row): array => [
+            'pension_type_code' => (string) $row['pension_type_code'],
+            'effective_from' => (string) $row['effective_from'],
+        ], $statement->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    public function hasPersonIdentifier(int $supplierId, int $employeeId, string $type): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1 FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ? AND identifier_type = ?
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employeeId, $type]);
+
+        return $statement->fetchColumn() !== false;
     }
 
     /**
@@ -138,6 +210,46 @@ final class RegistrationImportLookup
             'effective_from' => (string) $row['effective_from'],
             'effective_to' => $row['effective_to'] === null ? null : (string) $row['effective_to'],
         ];
+    }
+
+    /** Má osoba adresu daného druhu, která začíná až po daném dni? */
+    public function hasAddressAfter(int $supplierId, int $employeeId, string $addressType, string $onDate): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1 FROM payroll_person_addresses
+              WHERE supplier_id = ? AND employee_id = ? AND address_type = ? AND effective_from > ?
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employeeId, $addressType, $onDate]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    /** Má osoba verzi zdravotní pojišťovny, která začíná až po daném dni? */
+    public function hasHealthCoverageAfter(int $supplierId, int $employeeId, string $onDate): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1 FROM payroll_person_health_coverage_history
+              WHERE supplier_id = ? AND employee_id = ? AND effective_from > ?
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employeeId, $onDate]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    /** Má vztah vyplněný záznam o způsobu skončení? */
+    public function hasTerminationRecord(int $supplierId, int $employmentId): bool
+    {
+        if (!$this->db->hasTable('payroll_employment_terminations')) {
+            return false;
+        }
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1 FROM payroll_employment_terminations WHERE supplier_id = ? AND employment_id = ? LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employmentId]);
+
+        return $statement->fetchColumn() !== false;
     }
 
     public function hasAddressType(int $supplierId, int $employeeId, string $addressType): bool
@@ -177,6 +289,66 @@ final class RegistrationImportLookup
         $id = $statement->fetchColumn();
 
         return $id === false || $id === null ? null : (int) $id;
+    }
+
+    /**
+     * Všechny variabilní symboly ČSSZ, které firma u svých mzdových účtáren
+     * vede: aktuální ostrý, testovací i historické verze registrace.
+     *
+     * @return list<string>
+     */
+    public function variableSymbols(int $supplierId): array
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT social_security_variable_symbol AS vs FROM payroll_offices
+              WHERE supplier_id = ? AND social_security_variable_symbol IS NOT NULL
+             UNION
+             SELECT test_social_security_variable_symbol FROM payroll_offices
+              WHERE supplier_id = ? AND test_social_security_variable_symbol IS NOT NULL
+             UNION
+             SELECT social_security_variable_symbol FROM payroll_office_registration_versions
+              WHERE supplier_id = ?'
+        );
+        $statement->execute([$supplierId, $supplierId, $supplierId]);
+        $symbols = [];
+        foreach ($statement->fetchAll(PDO::FETCH_COLUMN) as $value) {
+            $normalized = self::variableSymbol((string) $value);
+            if ($normalized !== null) {
+                $symbols[$normalized] = true;
+            }
+        }
+
+        return array_map(strval(...), array_keys($symbols));
+    }
+
+    /**
+     * Osoby se shodným jménem, příjmením a datem narození v kterékoli verzi identity.
+     * Slouží jen tam, kde věta žádný identifikátor nenese (formulář hlášení větve B).
+     *
+     * @return list<int>
+     */
+    public function employeesByNameAndBirthDate(
+        int $supplierId,
+        string $firstName,
+        string $lastName,
+        string $birthDate,
+    ): array {
+        return $this->ids(
+            'SELECT DISTINCT employee_id
+               FROM payroll_person_identity_history
+              WHERE supplier_id = ? AND birth_date = ?
+                AND LOWER(first_name) = LOWER(?) AND LOWER(last_name) = LOWER(?)
+              ORDER BY employee_id',
+            [$supplierId, $birthDate, $firstName, $lastName],
+        );
+    }
+
+    /** VS bez oddělovačů a úvodních nul; `null`, když v něm žádná číslice není. */
+    public static function variableSymbol(string $value): ?string
+    {
+        $digits = ltrim((string) preg_replace('/\D/', '', $value), '0');
+
+        return $digits === '' ? null : $digits;
     }
 
     /**

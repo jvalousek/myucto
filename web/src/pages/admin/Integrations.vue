@@ -1,33 +1,54 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed, watch } from 'vue'
+import { ref, reactive, onMounted, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { integrationsApi,
   type IdokladCredentialsStatus, type FakturoidCredentialsStatus,
   type ImportJob,
   type AiProvider, type AiDataRegion, type AiCredentialsResponse, type AiCredentialsPayload,
-  type AiEffort } from '@/api/integrations'
+  type AiEffort, type AiBulkResult, type CloudModelProvider } from '@/api/integrations'
+import { aiProviderBadge } from './aiProviderBadge'
 import { settingsApi, type AiAssistSettings, type AiAssistScope } from '@/api/settings'
-import { useRoute } from 'vue-router'
+import { useSupplierStore } from '@/stores/supplier'
+import { useAuthStore } from '@/stores/auth'
+import { useRoute, useRouter } from 'vue-router'
+import { resolveIntegrationTab, type IntegrationTab } from '@/config/integrationTabs'
+import { manualHelpHref } from '@/config/manualChapters'
 import { useToast } from '@/composables/useToast'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import { useSessionAwarePolling } from '@/composables/useSessionAwarePolling'
+import OllamaProviderFields from '@/components/admin/OllamaProviderFields.vue'
+import ImportJobReport from '@/components/admin/ImportJobReport.vue'
+import WebhookSettings from '@/components/admin/WebhookSettings.vue'
 
 const { t } = useI18n()
 const toast = useToast()
+const suppliers = useSupplierStore()
+const auth = useAuthStore()
 
-type Tab = 'idoklad' | 'fakturoid' | 'ai'
-// Tab z ?tab=... query (default idoklad). Watch pro proklik mezi sidebar položkami
-// "Externí integrace" (no query) ↔ "AI nastavení" (?tab=ai, sekce Firma).
+const tabs = computed<IntegrationTab[]>(() => auth.canManageWebhooks
+  ? ['ai', 'webhooks', 'fakturoid', 'idoklad']
+  : ['ai', 'fakturoid', 'idoklad'])
 const route = useRoute()
-function readTabFromQuery(): Tab {
-  const q = String(route.query.tab ?? '')
-  return q === 'fakturoid' || q === 'ai' ? q as Tab : 'idoklad'
-}
-const tab = ref<Tab>(readTabFromQuery())
-watch(() => route.query.tab, () => {
-  tab.value = readTabFromQuery()
+const router = useRouter()
+const activeTab = computed(() => resolveIntegrationTab(route.query.tab, auth.canManageWebhooks))
+const webhookTemplateId = computed(() => {
+  const value = route.query.template
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null
+  const id = Number(value)
+  return Number.isSafeInteger(id) ? id : null
 })
+const webhookHelpHref = computed(() => manualHelpHref(
+  route.path,
+  'webhooks',
+  auth.domainContext?.locked ? auth.domainContext.canonical_base_url : null,
+))
+
+function selectTab(value: IntegrationTab) {
+  if (value !== activeTab.value) {
+    void router.replace({ query: { ...route.query, tab: value } })
+  }
+}
 
 // ── iDoklad credentials state ─────────────────────────────────────────
 const idokladStatus = ref<IdokladCredentialsStatus | null>(null)
@@ -272,13 +293,30 @@ async function startFakImport() {
 // ── AI extrakční brána (Epic F7) — 4 provideři + EU rezidence ─────────
 // Nastavení brány (provideři, klíče, DPA, rozsah) zůstává tady v adminu;
 // samotný AI import přijatých faktur je vytažený na /purchase-invoices/ai-import (§12b).
-const ALL_PROVIDERS: AiProvider[] = ['anthropic', 'azure_openai', 'openai', 'gemini']
+const ALL_PROVIDERS: AiProvider[] = ['anthropic', 'azure_openai', 'openai', 'gemini', 'ollama']
+const RECOMMENDED_PROVIDER: AiProvider = 'anthropic'
+const PROVIDER_KEY_URLS: Record<AiProvider, string> = {
+  anthropic: 'https://platform.claude.com/settings/keys',
+  azure_openai: 'https://portal.azure.com/#create/Microsoft.CognitiveServicesOpenAI',
+  openai: 'https://platform.openai.com/api-keys',
+  gemini: 'https://aistudio.google.com/app/apikey',
+  ollama: 'https://ollama.com/download',
+}
 
 const aiCreds = ref<AiCredentialsResponse | null>(null)
 const aiProvider = ref<AiProvider>('anthropic')   // aktivní provider tenanta (non-secret)
 const aiRegion = ref<AiDataRegion>('us')
 const aiEuRequired = ref(false)
 const aiSavingSelection = ref(false)
+let aiContextVersion = 0
+onBeforeUnmount(() => {
+  aiContextVersion++
+  clearModelCatalog()
+})
+const clientAiEnabled = ref(false)
+const clientAiMonthlyLimit = ref(100)
+const validClientAiLimit = computed(() => Number.isInteger(clientAiMonthlyLimit.value) && clientAiMonthlyLimit.value >= 0 && clientAiMonthlyLimit.value <= 100000)
+const clientAiSaving = ref(false)
 const aiAssist = ref<AiAssistSettings | null>(null)
 const aiAssistEnabled = ref(false)
 const aiAssistScopes = ref<AiAssistScope[]>([])
@@ -287,9 +325,10 @@ const aiAssistSaving = ref(false)
 
 // per-provider credential form (klíč WRITE-ONLY — nikdy neecho)
 const credForm = reactive({
-  api_key: '', default_model: '',
+  api_key: '', default_model: '', clear_api_key: false,
   endpoint: '', deployment: '', api_version: '',   // azure_openai
   base_url: '',                                     // openai
+  workspace_id: '',                                 // anthropic
 })
 const credShowKey = ref(false)
 // Ladění extrakce (per tenant, ne per provider) — poznámky do promptu + rychle/přesně.
@@ -305,41 +344,151 @@ const aiTuningDirty = computed(() =>
 const credSaving = ref(false)
 const credTesting = ref(false)
 const credTestMsg = ref<{ ok: boolean; text: string } | null>(null)
+// „Uložit nastavení do všech firem" — výchozí VYPNUTO; po zapnutí jen do firem bez
+// funkční AI, aby hromadné uložení nikdy nepřepsalo klíč, který jinde už funguje.
+const bulkApply = ref(false)
+const bulkOnlyUnconfigured = ref(true)
+const bulkResult = ref<AiBulkResult | null>(null)
 
 const providerInfo = computed(() => aiCreds.value?.providers?.[aiProvider.value])
-const models = computed(() => providerInfo.value?.models ?? [])
+const catalogModels = ref<string[] | null>(null)
+const catalogLoading = ref(false)
+const catalogMessage = ref('')
+let catalogRequest: AbortController | null = null
+const catalogProvider = computed<CloudModelProvider | null>(() => {
+  const p = aiProvider.value
+  return p === 'anthropic' || p === 'openai' || p === 'gemini' ? p : null
+})
+const models = computed(() => catalogModels.value ?? providerInfo.value?.models ?? [])
 function euCapable(p: AiProvider): boolean { return aiCreds.value?.providers?.[p]?.eu_capable ?? false }
 function providerConfigured(p: AiProvider): boolean { return aiCreds.value?.providers?.[p]?.configured ?? false }
+function providerBadge(p: AiProvider) { return aiProviderBadge(p, aiCreds.value?.ai_provider, providerConfigured(p)) }
 // EU-required → provider musí být EU-capable (fail-closed vizuálně; server ho stejně odmítne)
 const providerBlockedByEu = computed(() => aiEuRequired.value && !euCapable(aiProvider.value))
+
+function normalizeOpenAiUrl(url: string) {
+  return url.trim().replace(/\/+$/, '') || 'https://api.openai.com'
+}
+
+const canLoadModelCatalog = computed(() => {
+  if (!catalogProvider.value || providerBlockedByEu.value) return false
+  if (credForm.api_key.trim()) return true
+  if (!providerInfo.value?.configured) return false
+  return catalogProvider.value !== 'openai'
+    || normalizeOpenAiUrl(credForm.base_url) === normalizeOpenAiUrl(providerInfo.value.base_url ?? '')
+})
 
 const aiConfigured = computed(() => !!providerInfo.value?.configured)
 const aiExtractCount = computed(() => providerInfo.value?.extractions_count ?? 0)
 
 function syncCredForm() {
+  clearModelCatalog()
   const inf = providerInfo.value
   credForm.api_key = ''
-  credForm.default_model = inf?.default_model ?? (models.value[0] ?? '')
+  credForm.clear_api_key = false
+  credForm.default_model = inf?.uses_system_default_model ? '' : (inf?.default_model ?? models.value[0] ?? '')
   credForm.endpoint = inf?.endpoint ?? ''
   credForm.deployment = inf?.deployment ?? ''
   credForm.api_version = inf?.api_version ?? ''
   credForm.base_url = inf?.base_url ?? ''
+  credForm.workspace_id = inf?.workspace_id ?? ''
   credTestMsg.value = null
 }
 
-async function loadAiCreds() {
+function clearModelCatalog() {
+  catalogRequest?.abort()
+  catalogRequest = null
+  catalogLoading.value = false
+  catalogModels.value = null
+  catalogMessage.value = ''
+}
+
+watch([() => credForm.api_key, () => credForm.base_url, () => credForm.workspace_id, providerBlockedByEu], clearModelCatalog, { flush: 'sync' })
+
+function aiModelErrorMessage(code: string): string | undefined {
+  switch (code) {
+    case 'model_catalog_unavailable':
+    case 'model_catalog_empty':
+    case 'model_catalog_incomplete':
+    case 'model_catalog_invalid_key':
+    case 'model_catalog_endpoint_key_required':
+    case 'model_invalid':
+    case 'model_unavailable':
+    case 'openai_base_url_invalid':
+    case 'workspace_id_invalid':
+    case 'residency_conflict':
+      return t(`aiGateway.${code}`)
+    case 'provider_not_configured':
+      return t('aiGateway.err_key_required')
+    case 'validation_failed':
+      return t('aiGateway.invalid_settings')
+    case 'forbidden':
+      return t('errors.forbidden')
+    default:
+      return undefined
+  }
+}
+
+async function loadModelCatalog() {
+  const provider = catalogProvider.value
+  if (!provider || !canLoadModelCatalog.value || catalogLoading.value) return
+  const request = new AbortController()
+  catalogRequest = request
+  catalogLoading.value = true
+  catalogMessage.value = ''
+  const apiKey = credForm.api_key.trim()
+  const payload: Pick<AiCredentialsPayload, 'api_key' | 'base_url' | 'workspace_id'> = {}
+  if (apiKey) payload.api_key = apiKey
+  if (provider === 'openai') payload.base_url = credForm.base_url.trim()
+  if (provider === 'anthropic') payload.workspace_id = credForm.workspace_id.trim()
   try {
-    aiCreds.value = await integrationsApi.getAiCredentials()
-    aiProvider.value = aiCreds.value.ai_provider
+    const result = await integrationsApi.listCloudModels(provider, payload, request.signal)
+    if (request.signal.aborted) return
+    catalogModels.value = result.models.length ? result.models : null
+    if (result.catalog_error) {
+      catalogMessage.value = t(`aiGateway.${result.catalog_error}`)
+    } else if (!result.models.length) {
+      catalogMessage.value = t('aiGateway.model_catalog_empty')
+    }
+  } catch (e) {
+    if (request.signal.aborted) return
+    catalogModels.value = null
+    catalogMessage.value = aiModelErrorMessage(apiErrorCode(e)) ?? t('aiGateway.model_catalog_unavailable')
+  } finally {
+    if (catalogRequest === request) {
+      catalogRequest = null
+      catalogLoading.value = false
+    }
+  }
+}
+
+// keepProvider: po uložení/smazání klíče zůstane vybraná záložka, kterou uživatel
+// právě upravuje — jinak by skočila zpět na aktivního poskytovatele brány.
+async function loadAiCreds(keepProvider = false) {
+  const version = aiContextVersion
+  const supplierId = suppliers.currentSupplierId
+  try {
+    const testMsg = credTestMsg.value
+    const credentials = await integrationsApi.getAiCredentials()
+    if (version !== aiContextVersion || supplierId !== suppliers.currentSupplierId) return
+    aiCreds.value = credentials
+    clientAiEnabled.value = credentials.client_ai_extraction_enabled === true
+    clientAiMonthlyLimit.value = credentials.client_ai_extraction_usage?.limit ?? 100
+    suppliers.patchSupplier(supplierId, {
+      client_ai_extraction_enabled: clientAiEnabled.value,
+      client_ai_extraction_available: clientAiEnabled.value && !!credentials.providers[credentials.ai_provider]?.configured,
+    })
+    if (!keepProvider) aiProvider.value = aiCreds.value.ai_provider
     aiRegion.value = aiCreds.value.ai_data_region
     aiEuRequired.value = aiCreds.value.ai_eu_residency_required
     aiNotes.value = aiCreds.value.ai_extraction_notes ?? ''
     aiEffort.value = aiCreds.value.ai_effort ?? 'default'
     aiTuningMsg.value = null
     syncCredForm()
+    if (keepProvider) credTestMsg.value = testMsg
   } catch {
     // Backend brána ještě nemusí být nasazená — degradujeme defenzivně (UI zůstane prázdné).
-    aiCreds.value = null
+    if (version === aiContextVersion) aiCreds.value = null
   }
 }
 
@@ -371,7 +520,7 @@ async function loadAiAssist() {
     aiAssist.value = await settingsApi.getAiAssist()
     aiAssistEnabled.value = aiAssist.value.enabled
     aiAssistScopes.value = [...aiAssist.value.scope]
-    aiAssistDpa.value = !!aiAssist.value.dpa_confirmed[aiAssist.value.provider]
+    aiAssistDpa.value = aiAssist.value.dpa_exempt || !!aiAssist.value.dpa_confirmed[aiAssist.value.provider]
   } catch {
     aiAssist.value = null
   }
@@ -381,7 +530,7 @@ async function saveAiAssist() {
   if (!aiAssist.value || aiAssistSaving.value) return
   aiAssistSaving.value = true
   const provider = aiAssist.value.provider
-  const wasConfirmed = !!aiAssist.value.dpa_confirmed[provider]
+  const wasConfirmed = aiAssist.value.dpa_exempt || !!aiAssist.value.dpa_confirmed[provider]
   try {
     aiAssist.value = await settingsApi.updateAiAssist({
       enabled: aiAssistEnabled.value,
@@ -391,7 +540,7 @@ async function saveAiAssist() {
     })
     aiAssistEnabled.value = aiAssist.value.enabled
     aiAssistScopes.value = [...aiAssist.value.scope]
-    aiAssistDpa.value = !!aiAssist.value.dpa_confirmed[aiAssist.value.provider]
+    aiAssistDpa.value = aiAssist.value.dpa_exempt || !!aiAssist.value.dpa_confirmed[aiAssist.value.provider]
     toast.success(t('common.saved'))
   } catch (e) {
     toast.error(apiErrorMessage(e))
@@ -413,6 +562,24 @@ function selectProvider(p: AiProvider) {
   if (aiProvider.value === p) return
   aiProvider.value = p
   syncCredForm()
+}
+
+async function saveClientAiExtraction() {
+  if (clientAiSaving.value || !validClientAiLimit.value) return
+  const version = aiContextVersion
+  const supplierId = suppliers.currentSupplierId
+  const enabled = clientAiEnabled.value
+  clientAiSaving.value = true
+  try {
+    await settingsApi.updateSupplier({ client_ai_extraction_enabled: enabled, client_ai_extraction_monthly_limit: clientAiMonthlyLimit.value })
+    if (version !== aiContextVersion || supplierId !== suppliers.currentSupplierId) return
+    await loadAiCreds(true)
+    if (version === aiContextVersion) toast.success(t('common.saved'))
+  } catch (e) {
+    if (version === aiContextVersion && supplierId === suppliers.currentSupplierId) toast.error(apiErrorMessage(e))
+  } finally {
+    if (version === aiContextVersion) clientAiSaving.value = false
+  }
 }
 
 async function saveAiSelection() {
@@ -445,30 +612,83 @@ function validateKeyClient(): string | null {
 async function saveAiCredentials() {
   const err = validateKeyClient()
   if (err) { toast.error(err); return }
-  if (!credForm.api_key && !providerConfigured(aiProvider.value)) { toast.error(t('aiGateway.err_key_required')); return }
+  if (aiProvider.value !== 'ollama' && !credForm.api_key && !providerConfigured(aiProvider.value)) { toast.error(t('aiGateway.err_key_required')); return }
   credSaving.value = true
   credTestMsg.value = null
+  bulkResult.value = null
   try {
+    const applyToCompanies = !auth.crossSupplierCopyDisabled && bulkApply.value
+    const switching = !!aiCreds.value && aiCreds.value.ai_provider !== aiProvider.value
+    const selection = {
+      ai_provider: aiProvider.value,
+      ai_data_region: aiRegion.value,
+      ai_eu_residency_required: aiEuRequired.value,
+    }
+    // Server kopiuje region a EU rezidenci z uloženého stavu této firmy, takže
+    // při rozkopírování musí být volba brány uložená dřív než klíč.
+    if (applyToCompanies) await settingsApi.updateSupplier(selection)
     const payload: AiCredentialsPayload = { provider: aiProvider.value }
     if (credForm.api_key) payload.api_key = credForm.api_key
-    if (credForm.default_model) payload.default_model = credForm.default_model
+    if (credForm.default_model || providerInfo.value?.system_default_model) payload.default_model = credForm.default_model
     if (aiProvider.value === 'azure_openai') {
       payload.endpoint = credForm.endpoint
       payload.deployment = credForm.deployment
       payload.api_version = credForm.api_version
     }
-    if (aiProvider.value === 'openai') payload.base_url = credForm.base_url
+    if (aiProvider.value === 'openai' || aiProvider.value === 'ollama') payload.base_url = credForm.base_url
+    if (aiProvider.value === 'anthropic') payload.workspace_id = credForm.workspace_id.trim()
+    if (aiProvider.value === 'ollama' && credForm.clear_api_key) payload.clear_api_key = true
+    if (applyToCompanies) {
+      payload.apply_to_all_companies = true
+      payload.only_unconfigured = bulkOnlyUnconfigured.value
+    }
     const r = await integrationsApi.setAiCredentials(payload)
-    credTestMsg.value = r.test_ok
-      ? { ok: true, text: t('aiGateway.test_ok', { model: r.model || '' }) }
-      : { ok: false, text: r.test_error || t('aiGateway.test_failed') }
+    if (r.tested === false || r.test_ok === null) {
+      credTestMsg.value = { ok: true, text: t('common.saved') }
+    } else {
+      credTestMsg.value = r.test_ok
+        ? { ok: true, text: t('aiGateway.test_ok', { model: r.model || '' }) }
+        : { ok: false, text: r.test_error || t('aiGateway.test_failed') }
+    }
     credForm.api_key = ''
-    await loadAiCreds()
+    // Vybraný poskytovatel = aktivní poskytovatel: „Uložit" ukládá i volbu brány.
+    // Jinak by uživatel uložil klíč a extrakce by dál běžela přes jiného poskytovatele
+    // (typicky bez klíče). Výsledek testu se jen ohlásí, volbu nepodmiňuje.
+    if (switching) {
+      if (!applyToCompanies) await settingsApi.updateSupplier(selection)
+      await loadAiAssist()
+      toast.success(t('aiGateway.switched_active', { provider: providerLabel(aiProvider.value) }))
+    }
+    // dpa_exempt závisí na uložené adrese Ollamy (privátní → veřejná vrací DPA checkbox).
+    else if (aiProvider.value === 'ollama') await loadAiAssist()
+    if (r.bulk) reportBulk(r.bulk)
+    await loadAiCreds(true)
   } catch (e) {
-    credTestMsg.value = { ok: false, text: apiErrorMessage(e) }
+    const code = apiErrorCode(e)
+    const localized = code === 'azure_endpoint_key_required'
+      ? t('aiGateway.err_azure_endpoint_key_required')
+      : catalogProvider.value ? aiModelErrorMessage(code) : undefined
+    credTestMsg.value = { ok: false, text: localized ?? apiErrorMessage(e) }
   } finally {
     credSaving.value = false
   }
+}
+
+function bulkFailureMessage(result: AiBulkResult) {
+  if (result.reason === 'key_required') return t('aiGateway.bulk_key_required')
+  if (result.reason === 'forbidden') return t('aiGateway.bulk_forbidden')
+  return t('aiGateway.bulk_not_applied')
+}
+
+function reportBulk(b: AiBulkResult) {
+  bulkResult.value = b
+  if (!b.applied) {
+    toast.warning(bulkFailureMessage(b))
+    return
+  }
+  const n = b.updated?.length ?? 0
+  if (n > 0) toast.success(t('aiGateway.bulk_updated', { n }))
+  else toast.info(t('aiGateway.bulk_none'))
 }
 
 async function testAiConnection() {
@@ -490,12 +710,22 @@ async function deleteAiCredentials() {
   if (!confirm(t('aiGateway.delete_confirm'))) return
   try {
     await integrationsApi.deleteAiCredentials(aiProvider.value)
-    await loadAiCreds()
+    await loadAiCreds(true)
     toast.success(t('aiGateway.deleted'))
   } catch (e) {
     toast.error(apiErrorMessage(e))
   }
 }
+
+watch(() => suppliers.currentSupplierId, () => {
+  aiContextVersion++
+  aiCreds.value = null
+  syncCredForm()
+  clientAiEnabled.value = false
+  clientAiMonthlyLimit.value = 100
+  clientAiSaving.value = false
+  void loadAiCreds()
+})
 
 function providerLabel(p: AiProvider): string { return t(`aiGateway.provider.${p}`) }
 
@@ -512,16 +742,16 @@ onMounted(() => {
   <div class="max-w-4xl">
     <div class="mb-4">
       <h1 class="text-2xl font-semibold">{{ t('integrations.title') }}</h1>
-      <p class="text-sm text-neutral-500 mt-0.5">{{ t('integrations.subtitle') }}</p>
+      <p class="text-sm text-neutral-500 mt-0.5">{{ t(activeTab === 'webhooks' ? 'integrations.webhooks.subtitle' : 'integrations.subtitle') }}</p>
     </div>
 
-    <!-- Tabs: iDoklad / Fakturoid / AI -->
     <div class="border-b border-neutral-200 mb-4 flex gap-1 overflow-x-auto">
       <button
-        v-for="tt in (['idoklad', 'fakturoid', 'ai'] as const)" :key="tt"
-        @click="tab = tt"
+        v-for="tt in tabs" :key="tt"
+        :aria-pressed="activeTab === tt"
+        @click="selectTab(tt)"
         class="cursor-pointer px-4 py-2 text-sm border-b-2 transition whitespace-nowrap"
-        :class="tab === tt
+        :class="activeTab === tt
           ? 'border-primary-600 text-primary-700 font-medium'
           : 'border-transparent text-neutral-600 hover:text-neutral-900'"
       >
@@ -529,8 +759,11 @@ onMounted(() => {
       </button>
     </div>
 
+    <WebhookSettings v-if="activeTab === 'webhooks' && suppliers.currentSupplierId"
+      :key="[suppliers.currentSupplierId, webhookTemplateId].join(':')" :template-id="webhookTemplateId" :help-href="webhookHelpHref" />
+
     <!-- ════ iDoklad tab ════ -->
-    <div v-if="tab === 'idoklad'" class="space-y-4">
+    <div v-else-if="activeTab === 'idoklad'" class="space-y-4">
       <!-- Box: credentials -->
       <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-medium text-neutral-700 mb-2">{{ t('integrations.idoklad.credentials_title') }}</h2>
@@ -647,6 +880,7 @@ onMounted(() => {
                       'bg-neutral-100 text-neutral-600 border-neutral-200': currentJob.status === 'queued',
                       'bg-primary-50 text-primary-700 border-primary-500/40': currentJob.status === 'running',
                       'bg-success-50 text-success-600 border-success-500/40': currentJob.status === 'completed',
+                      'bg-warning-50 text-warning-600 border-warning-500/40 font-medium': currentJob.status === 'completed_with_warnings',
                       'bg-danger-50 text-danger-500 border-danger-500/40': currentJob.status === 'failed',
                       'bg-warning-50 text-warning-600 border-warning-500/40': currentJob.status === 'cancelled',
                     }">
@@ -695,6 +929,7 @@ onMounted(() => {
           <div v-if="currentJob.last_error" class="rounded-md bg-danger-50 border border-danger-500/40 px-3 py-2 text-sm text-danger-500">
             {{ currentJob.last_error }}
           </div>
+          <ImportJobReport v-if="currentJob.report" :report="currentJob.report" />
 
           <details v-if="currentJob.log_text" class="text-xs">
             <summary class="cursor-pointer text-neutral-600 hover:text-neutral-900">{{ t('integrations.idoklad.log') }}</summary>
@@ -705,7 +940,7 @@ onMounted(() => {
     </div>
 
     <!-- ════ Fakturoid tab ════ -->
-    <div v-else-if="tab === 'fakturoid'" class="space-y-4">
+    <div v-else-if="activeTab === 'fakturoid'" class="space-y-4">
       <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-medium text-neutral-700 mb-2">{{ t('integrations.fakturoid.credentials_title') }}</h2>
         <p class="text-xs text-neutral-500 mb-4">{{ t('integrations.fakturoid.credentials_hint') }}</p>
@@ -845,7 +1080,7 @@ onMounted(() => {
             </label>
             <label class="flex items-center gap-2 text-sm">
               <input v-model="fakStartParams.dry_run" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
-              {{ t('integrations.idoklad.dry_run') }}
+              <span :title="t('integrations.fakturoid.dry_run_hint')">{{ t('integrations.idoklad.dry_run') }}</span>
             </label>
           </div>
           <button type="button" @click="startFakImport" :disabled="fakStarting"
@@ -863,6 +1098,7 @@ onMounted(() => {
                       'bg-neutral-100 text-neutral-600 border-neutral-200': currentJob.status === 'queued',
                       'bg-primary-50 text-primary-700 border-primary-500/40': currentJob.status === 'running',
                       'bg-success-50 text-success-600 border-success-500/40': currentJob.status === 'completed',
+                      'bg-warning-50 text-warning-600 border-warning-500/40 font-medium': currentJob.status === 'completed_with_warnings',
                       'bg-danger-50 text-danger-500 border-danger-500/40': currentJob.status === 'failed',
                       'bg-warning-50 text-warning-600 border-warning-500/40': currentJob.status === 'cancelled',
                     }">
@@ -899,6 +1135,7 @@ onMounted(() => {
           <div v-if="currentJob.last_error" class="rounded-md bg-danger-50 border border-danger-500/40 px-3 py-2 text-sm text-danger-500">
             {{ currentJob.last_error }}
           </div>
+          <ImportJobReport v-if="currentJob.report" :report="currentJob.report" />
           <details v-if="currentJob.log_text" class="text-xs">
             <summary class="cursor-pointer text-neutral-600 hover:text-neutral-900">{{ t('integrations.idoklad.log') }}</summary>
             <pre class="mt-2 max-h-72 overflow-y-auto bg-neutral-900 text-neutral-100 p-3 rounded font-mono text-[11px] whitespace-pre-wrap">{{ currentJob.log_text }}</pre>
@@ -908,7 +1145,7 @@ onMounted(() => {
     </div>
 
     <!-- ════ AI extrakční brána (Epic F7 — 4 provideři + EU rezidence) ════ -->
-    <div v-else-if="tab === 'ai'" class="flex flex-col gap-4">
+    <div v-else-if="activeTab === 'ai'" class="flex flex-col gap-4">
       <!-- Konfigurace brány: onboarding rozbalené když aktivní provider není nakonfig. -->
       <details :open="!aiConfigured"
                :class="['group space-y-4', aiConfigured ? 'order-2' : 'order-1']">
@@ -937,6 +1174,31 @@ onMounted(() => {
           </div>
         </div>
 
+        <div v-if="aiCreds" class="bg-surface border border-neutral-200 rounded-lg p-4 space-y-3">
+          <label class="flex items-center gap-2 text-sm font-medium text-neutral-700">
+            <input v-model="clientAiEnabled" type="checkbox" data-test="client-ai-extraction" :disabled="clientAiSaving" />
+            {{ t('aiGateway.client_extraction_enabled') }}
+          </label>
+          <p class="text-xs text-neutral-500">{{ t('aiGateway.client_extraction_hint') }}</p>
+          <label class="block text-sm text-neutral-700">
+            {{ t('aiGateway.client_extraction_monthly_limit') }}
+            <input v-model.number="clientAiMonthlyLimit" type="number" min="0" max="100000" step="1" data-test="client-ai-monthly-limit" :disabled="clientAiSaving"
+                   class="mt-1 block h-9 w-40 rounded-md border border-neutral-300 bg-surface px-2" />
+          </label>
+          <p class="text-xs text-neutral-500">{{ t('aiGateway.client_extraction_limit_hint') }}</p>
+          <p v-if="aiCreds.client_ai_extraction_usage" data-test="client-ai-usage" class="text-sm text-neutral-700">
+            {{ t('aiGateway.client_extraction_usage', aiCreds.client_ai_extraction_usage) }}
+          </p>
+          <p class="text-xs text-neutral-500">{{ t('aiGateway.client_extraction_usage_hint') }}</p>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-test="save-client-ai-extraction" :class="btnFilled('primary')"
+                    :disabled="clientAiSaving || !validClientAiLimit || (clientAiEnabled === !!aiCreds.client_ai_extraction_enabled && clientAiMonthlyLimit === (aiCreds.client_ai_extraction_usage?.limit ?? 100))" @click="saveClientAiExtraction">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>
+              {{ clientAiSaving ? t('common.saving') : t('common.save') }}
+            </button>
+          </div>
+        </div>
+
         <!-- Výběr providera + EU rezidence -->
         <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm space-y-4">
           <div>
@@ -949,8 +1211,28 @@ onMounted(() => {
                   aiProvider === p ? 'bg-primary-600 text-white border-primary-600 font-medium' : 'bg-surface text-neutral-700 border-neutral-300 hover:border-neutral-400']">
                 {{ providerLabel(p) }}
                 <span v-if="providerConfigured(p)" class="text-success-500" :class="aiProvider === p ? 'text-white' : ''">✓</span>
+                <span v-if="providerBadge(p) === 'active'" data-test="badge-active"
+                  class="ml-0.5 px-1.5 py-px rounded text-[10px] font-semibold uppercase tracking-wide"
+                  :class="aiProvider === p ? 'bg-white/20 text-white' : 'bg-success-50 text-success-700'">
+                  {{ t('aiGateway.active_badge') }}
+                </span>
+                <span v-else-if="providerBadge(p) === 'no_key'" data-test="badge-no-key"
+                  :title="t('aiGateway.no_key_badge_title')"
+                  class="ml-0.5 px-1.5 py-px rounded text-[10px] font-semibold uppercase tracking-wide"
+                  :class="aiProvider === p ? 'bg-danger-500 text-white' : 'bg-danger-50 text-danger-600'">
+                  {{ t('aiGateway.no_key_badge') }}
+                </span>
+                <span v-if="p === RECOMMENDED_PROVIDER"
+                  class="ml-0.5 px-1.5 py-px rounded text-[10px] font-semibold uppercase tracking-wide"
+                  :class="aiProvider === p ? 'bg-white/20 text-white' : 'bg-primary-50 text-primary-700'">
+                  {{ t('aiGateway.recommended_badge') }}
+                </span>
               </button>
             </div>
+            <p v-if="aiCreds && aiCreds.ai_provider !== aiProvider" class="mt-2 text-xs text-warning-700">
+              {{ t(providerConfigured(aiCreds.ai_provider) ? 'aiGateway.not_active_hint' : 'aiGateway.not_active_hint_no_key',
+                   { active: providerLabel(aiCreds.ai_provider), provider: providerLabel(aiProvider) }) }}
+            </p>
           </div>
 
           <div class="flex flex-wrap items-center gap-4">
@@ -987,7 +1269,36 @@ onMounted(() => {
         <!-- Per-provider credentials (klíč write-only) -->
         <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
           <h2 class="text-sm font-medium text-neutral-700 mb-1">{{ t('aiGateway.credentials_title', { provider: providerLabel(aiProvider) }) }}</h2>
-          <p class="text-xs text-neutral-500 mb-4">{{ t('aiGateway.credentials_hint') }}</p>
+          <p class="text-xs text-neutral-500 mb-1">{{ t('aiGateway.credentials_hint') }}</p>
+
+          <div v-if="!providerConfigured(aiProvider)" data-test="ai-onboarding"
+               class="my-4 rounded-md border border-primary-200 bg-primary-50 px-4 py-3 text-sm text-neutral-700 space-y-3">
+            <div>
+              <strong class="text-primary-700">{{ t('aiGateway.onboarding_title') }}</strong>
+              <p class="mt-1 text-xs leading-relaxed">{{ t('aiGateway.onboarding_intro') }}</p>
+            </div>
+            <ol v-if="aiProvider === 'ollama'" class="list-decimal pl-5 space-y-1 text-xs leading-relaxed">
+              <li>{{ t('aiGateway.ollama_onboarding_step1') }}</li>
+              <li>{{ t('aiGateway.ollama_onboarding_step2') }}</li>
+              <li>{{ t('aiGateway.ollama_onboarding_step3') }}</li>
+            </ol>
+            <ol v-else class="list-decimal pl-5 space-y-1 text-xs leading-relaxed">
+              <li>{{ t('aiGateway.onboarding_step1', { provider: providerLabel(aiProvider) }) }}</li>
+              <li>{{ t('aiGateway.onboarding_step2') }}</li>
+              <li>{{ t('aiGateway.onboarding_step3') }}</li>
+              <li>{{ t('aiGateway.onboarding_step4') }}</li>
+            </ol>
+            <a :href="PROVIDER_KEY_URLS[aiProvider]" target="_blank" rel="noopener noreferrer"
+               :class="[btnFilled('primary'), 'whitespace-nowrap']">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link" /></svg>
+              {{ aiProvider === 'ollama' ? t('aiGateway.ollama_download_button') : t('aiGateway.get_key_button', { provider: providerLabel(aiProvider) }) }}
+            </a>
+          </div>
+          <p v-else class="text-xs text-neutral-500 mb-4">
+            {{ t('aiGateway.key_link') }}
+            <a :href="PROVIDER_KEY_URLS[aiProvider]" target="_blank" rel="noopener noreferrer"
+               class="font-medium text-primary-700 underline break-all">{{ PROVIDER_KEY_URLS[aiProvider] }}</a>
+          </p>
 
           <div v-if="providerConfigured(aiProvider)" class="rounded-md bg-primary-50 border border-primary-200 px-3 py-2 text-sm text-primary-700 mb-4">
             <strong>✓ {{ t('integrations.idoklad.configured') }}</strong>
@@ -996,9 +1307,14 @@ onMounted(() => {
             <span v-if="providerInfo?.residency_label" class="ml-3 text-xs">· {{ providerInfo?.residency_label }}</span>
           </div>
 
+          <p v-if="providerInfo?.replaced_model" role="status"
+             class="rounded-md bg-warning-50 border border-warning-500/40 px-3 py-2 text-sm text-warning-600 mb-4">
+            {{ t('aiGateway.model_replaced', { previous: providerInfo.replaced_model, current: providerInfo.default_model }) }}
+          </p>
+
           <div class="space-y-3">
             <!-- API key (write-only) — anthropic/openai/gemini -->
-            <div v-if="aiProvider !== 'azure_openai'">
+            <div v-if="aiProvider !== 'azure_openai' && aiProvider !== 'ollama'">
               <label class="block text-sm text-neutral-700 mb-1">{{ t('aiGateway.api_key') }} *</label>
               <div class="flex gap-2">
                 <input v-model="credForm.api_key" :type="credShowKey ? 'text' : 'password'" maxlength="512"
@@ -1045,6 +1361,15 @@ onMounted(() => {
               </div>
             </template>
 
+            <!-- Anthropic: volitelné ID workspace pro klíč bez přiřazeného workspace -->
+            <div v-if="aiProvider === 'anthropic'">
+              <label class="block text-sm text-neutral-700 mb-1">{{ t('aiGateway.anthropic_workspace_id') }}</label>
+              <input v-model="credForm.workspace_id" type="text" maxlength="128"
+                     class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono"
+                     placeholder="wrkspc_…" />
+              <p class="text-xs text-neutral-500 mt-1">{{ t('aiGateway.anthropic_workspace_id_hint') }}</p>
+            </div>
+
             <!-- OpenAI: volitelný EU base_url -->
             <div v-if="aiProvider === 'openai'">
               <label class="block text-sm text-neutral-700 mb-1">{{ t('aiGateway.openai_base_url') }}</label>
@@ -1054,12 +1379,31 @@ onMounted(() => {
               <p class="text-xs text-neutral-500 mt-1">{{ t('aiGateway.openai_base_url_hint') }}</p>
             </div>
 
-            <!-- Model whitelist z capability descriptoru -->
-            <div v-if="models.length">
-              <label class="block text-sm text-neutral-700 mb-1">{{ t('aiGateway.model') }}</label>
-              <select v-model="credForm.default_model" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
-                <option v-for="m in models" :key="m" :value="m">{{ m }}</option>
-              </select>
+            <!-- Ollama: adresa + model ze seznamu nainstalovaných + volitelný klíč -->
+            <OllamaProviderFields v-if="aiProvider === 'ollama'" :key="'ollama-' + (providerInfo?.base_url ?? '')"
+                                  v-model:base-url="credForm.base_url" v-model:model="credForm.default_model"
+                                  v-model:api-key="credForm.api_key" v-model:clear-api-key="credForm.clear_api_key"
+                                  :has-api-key="!!providerInfo?.has_api_key" />
+
+            <div v-if="aiProvider !== 'ollama' && models.length">
+              <label for="ai-extraction-default-model" class="block text-sm text-neutral-700 mb-1">{{ t('aiGateway.model') }}</label>
+              <div class="flex flex-wrap items-center gap-2">
+                <select id="ai-extraction-default-model" v-model="credForm.default_model" class="min-w-0 flex-1 h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+                  <option v-if="providerInfo?.system_default_model" value="">
+                    {{ t('aiGateway.model_system_default', { model: providerInfo.system_default_model }) }}
+                  </option>
+                  <option v-if="catalogProvider && credForm.default_model && !models.includes(credForm.default_model)" :value="credForm.default_model" disabled>
+                    {{ t('aiGateway.model_not_listed', { model: credForm.default_model }) }}
+                  </option>
+                  <option v-for="m in models" :key="m" :value="m">{{ m }}</option>
+                </select>
+                <button v-if="canLoadModelCatalog" type="button" :class="[btnOutline('neutral'), 'whitespace-nowrap']"
+                        :disabled="catalogLoading || credSaving" @click="loadModelCatalog">
+                  <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.search" /></svg>
+                  {{ t(catalogLoading ? 'aiGateway.model_catalog_loading' : 'aiGateway.model_catalog_load') }}
+                </button>
+              </div>
+              <p v-if="catalogMessage" role="status" class="text-xs text-warning-600 mt-1">{{ catalogMessage }}</p>
             </div>
           </div>
 
@@ -1101,6 +1445,43 @@ onMounted(() => {
             </div>
           </div>
 
+          <!-- Rozkopírování klíče do dalších firem (cílové firmy určuje server) -->
+          <div v-if="!auth.crossSupplierCopyDisabled" class="mt-4 pt-4 border-t border-neutral-100 space-y-2">
+            <label class="flex items-start gap-2 text-sm text-neutral-700 cursor-pointer">
+              <input v-model="bulkApply" type="checkbox" data-test="bulk-apply" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
+              <span>{{ t('aiGateway.bulk_apply') }}</span>
+            </label>
+            <div v-if="bulkApply" class="ml-6 space-y-1">
+              <label class="flex items-start gap-2 text-sm text-neutral-700 cursor-pointer">
+                <input v-model="bulkOnlyUnconfigured" type="checkbox" data-test="bulk-only-unconfigured" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
+                <span>{{ t('aiGateway.bulk_only_unconfigured') }}</span>
+              </label>
+              <p class="text-xs text-neutral-500">{{ t('aiGateway.bulk_hint') }}</p>
+            </div>
+          </div>
+
+          <div v-if="bulkResult" data-test="bulk-result" class="mt-3 rounded-md border border-neutral-200 bg-neutral-50 px-3 py-2 text-sm text-neutral-700 space-y-1">
+            <strong class="block">{{ t('aiGateway.bulk_result_title') }}</strong>
+            <p v-if="!bulkResult.applied" class="text-warning-700">{{ bulkFailureMessage(bulkResult) }}</p>
+            <template v-else>
+              <p v-if="bulkResult.updated?.length" class="text-success-600">
+                {{ t('aiGateway.bulk_updated', { n: bulkResult.updated.length }) }}: {{ bulkResult.updated.map(c => c.name).join(', ') }}
+              </p>
+              <p v-if="bulkResult.skipped_configured?.length">
+                {{ t('aiGateway.bulk_skipped_configured', { n: bulkResult.skipped_configured.length }) }}: {{ bulkResult.skipped_configured.map(c => c.name).join(', ') }}
+              </p>
+              <p v-if="bulkResult.skipped_constraint?.length" class="text-warning-700">
+                {{ t('aiGateway.bulk_skipped_constraint', { n: bulkResult.skipped_constraint.length }) }}: {{ bulkResult.skipped_constraint.map(c => c.name).join(', ') }}
+              </p>
+              <p v-if="bulkResult.skipped_forbidden?.length" class="text-warning-700">
+                {{ t('aiGateway.bulk_skipped_forbidden', { n: bulkResult.skipped_forbidden.length }) }}: {{ bulkResult.skipped_forbidden.map(c => c.name).join(', ') }}
+              </p>
+              <p v-if="!bulkResult.updated?.length && !bulkResult.skipped_configured?.length && !bulkResult.skipped_constraint?.length && !bulkResult.skipped_forbidden?.length">
+                {{ t('aiGateway.bulk_none') }}
+              </p>
+            </template>
+          </div>
+
           <div class="flex items-center justify-between gap-2 mt-4 pt-4 border-t border-neutral-100">
             <button v-if="providerConfigured(aiProvider)" type="button" :class="btnOutline('danger')" @click="deleteAiCredentials">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
@@ -1112,9 +1493,9 @@ onMounted(() => {
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.play" /></svg>
                 {{ credTesting ? t('common.loading') : t('aiGateway.test_connection') }}
               </button>
-              <button type="button" :class="btnFilled('primary')" :disabled="credSaving" @click="saveAiCredentials">
+              <button type="button" :class="btnFilled('primary')" :disabled="credSaving" data-test="save-ai-credentials" @click="saveAiCredentials">
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
-                {{ credSaving ? t('common.saving') : t('integrations.idoklad.save_and_test') }}
+                {{ t(credSaving ? 'common.saving' : credForm.api_key.trim() && !credForm.clear_api_key ? 'integrations.idoklad.save_and_test' : 'common.save') }}
               </button>
             </div>
           </div>
@@ -1156,10 +1537,11 @@ onMounted(() => {
           <strong>{{ t('automation.ai.sent_data_title') }}</strong>
           <p class="mt-1 text-xs leading-relaxed">{{ t('automation.ai.sent_data_body') }}</p>
           <p class="mt-1 text-xs leading-relaxed">{{ t('automation.ai.never_sent_body') }}</p>
-          <a href="/manual?ch=53_Automat#5311-ai-navrhy-uctovani" target="_blank" rel="noopener" class="mt-2 inline-block text-xs font-medium text-primary-700 underline">{{ t('automation.ai.manual_link') }}</a>
+          <a href="/manual?ch=53_Automat#53119-ai-navrhy-uctovani" target="_blank" rel="noopener" class="mt-2 inline-block text-xs font-medium text-primary-700 underline">{{ t('automation.ai.manual_link') }}</a>
         </div>
 
-        <label class="mt-4 flex cursor-pointer items-start gap-2 text-sm text-neutral-700">
+        <p v-if="aiAssist.dpa_exempt" class="mt-4 text-xs text-neutral-600">{{ t('automation.ai.dpa_exempt_local') }}</p>
+        <label v-else class="mt-4 flex cursor-pointer items-start gap-2 text-sm text-neutral-700">
           <input v-model="aiAssistDpa" type="checkbox" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
           <span>{{ t('automation.ai.dpa_confirm', { provider: aiAssist.provider_label }) }}</span>
         </label>

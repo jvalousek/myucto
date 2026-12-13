@@ -9,6 +9,8 @@ use DOMElement;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 
 /**
  * Stereo for Windows DocumentPack exporter for issued invoices.
@@ -126,7 +128,7 @@ final class StereoXmlExporter
         if (!empty($bank['bic'])) {
             $this->el($xml, $payment, 'Swift', (string) $bank['bic']);
         }
-        $this->el($xml, $payment, 'VariableSymbol', (string) ($invoice['varsymbol'] ?? ''));
+        $this->el($xml, $payment, 'VariableSymbol', VariableSymbolNormalizer::forInvoicePayment($invoice));
         $this->el($xml, $payment, 'ConstantSymbol', (string) ($invoice['constant_symbol'] ?? ''));
         if (!empty($bank['bank_name'])) {
             $this->el($xml, $payment, 'BankName', (string) $bank['bank_name']);
@@ -166,7 +168,9 @@ final class StereoXmlExporter
         $rowVatResolutions = [];
 
         foreach (($invoice['items'] ?? []) as $item) {
-            if (!is_array($item)) {
+            // Textový řádek (InvoiceItemKind::TEXT) nemá v DocumentPacku účetní význam
+            // ani ověřený tvar řádku; do Typu DPH, řádků ani tabulky sazeb nevstupuje.
+            if (!is_array($item) || InvoiceItemKind::isText($item)) {
                 continue;
             }
             $items[] = $item;
@@ -217,9 +221,9 @@ final class StereoXmlExporter
             $vatRates[$rate]['total'] += $lineTotal;
 
             $quantity = TimeBillingExport::quantity($item);
-            $preciseTimeRate = TimeBillingExport::usesPreciseHourlyRate($item);
+            $preciseUnitPrice = TimeBillingExport::usesPreciseUnitPrice($item);
             $unitPrice = (!empty($invoice['prices_include_vat']) && $quantity != 0.0)
-                ? round($lineBase / $quantity, $preciseTimeRate ? 6 : 2)
+                ? round($lineBase / $quantity, $preciseUnitPrice ? 6 : 2)
                 : (float) ($item['unit_price_without_vat'] ?? 0);
 
             $row = $rows->appendChild($xml->createElement('Row'));
@@ -235,7 +239,7 @@ final class StereoXmlExporter
                 $xml,
                 $row,
                 'UnitPrice',
-                TimeBillingExport::usesPreciseHourlyRate($item)
+                TimeBillingExport::usesPreciseUnitPrice($item)
                     ? TimeBillingExport::formatRate($unitPrice)
                     : $this->fmt($unitPrice),
             );

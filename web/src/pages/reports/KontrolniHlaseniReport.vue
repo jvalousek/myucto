@@ -2,32 +2,27 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { reportsApi, type DphSettings, type KhVariant } from '@/api/reports'
+import { reportsApi, type KhVariant } from '@/api/reports'
 import { apiErrorMessage } from '@/api/errors'
 import { useYearOptions } from '@/composables/useYearOptions'
+import { useVatReportPeriod } from '@/composables/useVatReportPeriod'
 import { ICONS, btnOutline } from '@/components/ui/buttonStyles'
 import { useAuthStore } from '@/stores/auth'
 import { downloadApiFile } from '@/utils/downloadFile'
 import DateInput from '@/components/ui/DateInput.vue'
+import PendingApprovalVatNotice from '@/components/reports/PendingApprovalVatNotice.vue'
+import CounterpartyDicVatNotice from '@/components/reports/CounterpartyDicVatNotice.vue'
+import VatBookSectionActions from '@/components/reports/VatBookSectionActions.vue'
+import SubmissionDeadlineCard from '@/components/reports/SubmissionDeadlineCard.vue'
 
 const { t, locale } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 
-const now = new Date()
-const year = ref(now.getFullYear())
-const month = ref(now.getMonth() + 1)
+const { year, month, periodOverride, effectivePeriod, settings, ready, settingsError, initialize } = useVatReportPeriod('kh')
 
-const settings = ref<DphSettings | null>(null)
-const periodOverride = ref<'monthly' | 'quarterly' | ''>('')
-
-// PO musí vždy měsíčně (§ 101e/1); FO může kvartálně (§ 101e/2)
+// PO musí vždy měsíčně (§ 101e/1); FO může kvartálně (§ 101e/2).
 const isLegalEntity = computed(() => settings.value?.taxpayer_type === 'po')
-const effectivePeriod = computed<'monthly' | 'quarterly'>(() => {
-  if (isLegalEntity.value) return 'monthly'
-  if (periodOverride.value) return periodOverride.value
-  return (settings.value?.vat_period as 'monthly' | 'quarterly') || 'monthly'
-})
 const currentQuarter = computed(() => Math.ceil(month.value / 3))
 
 function setQuarter(q: number) {
@@ -35,8 +30,19 @@ function setQuarter(q: number) {
 }
 
 const preview = ref<Awaited<ReturnType<typeof reportsApi.khPreview>> | null>(null)
-const loading = ref(false)
+// Odkaz do Knihy DPH nese období, za které je náhled skutečně načtený.
+const loadedPeriod = ref<{ year: number; month: number; period: 'monthly' | 'quarterly' } | null>(null)
+function sectionBookRoute(section: string) {
+  // Rychlá odpověď na výzvu jen potvrzuje podání nebo posílá nulové KH, doklady za ní nejsou.
+  if (!loadedPeriod.value || preview.value?.summary.is_vyzva_odpoved) return null
+  return { path: '/reports/dph-book', query: { ...loadedPeriod.value, kh_section: section, remember: '0' } }
+}
+const loading = ref(true)
 const error = ref('')
+const postFilingDocs = computed(() => preview.value?.post_filing_changes?.documents ?? [])
+function formatAmount(value: number): string {
+  return new Intl.NumberFormat(locale.value, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)
+}
 
 type KhSectionRow = {
   code: string
@@ -67,30 +73,49 @@ const isFollowUp = computed(() => variant.value === 'nasledne' || variant.value 
 const isVyzvaOdpoved = computed(() => variant.value === 'vyzva_nulove' || variant.value === 'vyzva_potvrzeni')
 const needsVyzvaRef = computed(() => isFollowUp.value || isVyzvaOdpoved.value)
 
+let previewSeq = 0
 async function loadPreview() {
+  if (!ready.value) return
+  const seq = ++previewSeq
+  const requestedPeriod = { year: year.value, month: month.value, period: effectivePeriod.value }
   loading.value = true
   error.value = ''
   try {
-    preview.value = await reportsApi.khPreview(
-      year.value, month.value, effectivePeriod.value,
+    const result = await reportsApi.khPreview(
+      requestedPeriod.year, requestedPeriod.month, requestedPeriod.period,
       variant.value,
       isFollowUp.value ? dZjist.value : undefined,
       needsVyzvaRef.value ? cJedVyzvy.value : undefined,
     )
+    if (seq === previewSeq) {
+      preview.value = result
+      loadedPeriod.value = requestedPeriod
+    }
   } catch (e) {
-    error.value = apiErrorMessage(e)
+    if (seq === previewSeq) error.value = apiErrorMessage(e)
   } finally {
-    loading.value = false
+    if (seq === previewSeq) loading.value = false
   }
 }
 
+const crossCheck = computed(() => preview.value?.cross_check ?? [])
+const hasBlockingCrossCheck = computed(() => crossCheck.value.some(f => f.blocking))
+// Mimo doklady ve schvalování brání podání i neplatné DIČ protistrany (counterparty_dic_invalid).
+const hasOtherBlockingCrossCheck = computed(() => crossCheck.value.some(f => f.blocking && !f.check.startsWith('pending_approval_')))
+
 async function downloadXml() {
+  if (!ready.value || !preview.value || loading.value) return
+  const acknowledge = hasBlockingCrossCheck.value
+    ? confirm(t(hasOtherBlockingCrossCheck.value ? 'reports.counterparty_dic.confirm_download_anyway' : 'reports.pending_approval.confirm_download_anyway'))
+    : false
+  if (hasBlockingCrossCheck.value && !acknowledge) return
   try {
     await downloadApiFile(reportsApi.khDownloadUrl(
       year.value, month.value, effectivePeriod.value,
       variant.value,
       isFollowUp.value ? dZjist.value : undefined,
       needsVyzvaRef.value ? cJedVyzvy.value : undefined,
+      acknowledge,
     ))
     await router.push('/reports/submissions')
   } catch (e) {
@@ -106,19 +131,28 @@ const monthOptions = computed(() =>
 // Distinct roky z dat (issue #33).
 const yearOptions = useYearOptions('combined', year)
 
-const daysToDeadline = computed(() => {
-  if (!preview.value?.summary.submission_deadline) return null
-  const d = new Date(preview.value.summary.submission_deadline)
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
+watch([ready, year, month, effectivePeriod, variant, dZjist, cJedVyzvy], () => {
+  if (!ready.value) {
+    ++previewSeq
+    preview.value = null
+    loadedPeriod.value = null
+    loading.value = !settingsError.value
+    return
+  }
+  void loadPreview()
 })
-
-watch([year, month, effectivePeriod, variant, dZjist, cJedVyzvy], loadPreview)
-onMounted(async () => {
-  try { settings.value = await reportsApi.dphSettings() } catch {}
-  loadPreview()
+watch(settingsError, value => {
+  if (value) {
+    error.value = apiErrorMessage(value)
+    loading.value = false
+  }
 })
+function retrySettings() {
+  loading.value = true
+  error.value = ''
+  void initialize()
+}
+onMounted(() => { void initialize() })
 </script>
 
 <template>
@@ -132,28 +166,28 @@ onMounted(async () => {
       <div class="flex items-center gap-2 flex-wrap">
         <!-- Period toggle — pouze pro FO (PO musí vždy měsíčně) -->
         <div v-if="!isLegalEntity" class="flex rounded-md border border-neutral-300 overflow-hidden text-sm">
-          <button type="button" @click="periodOverride = 'monthly'"
+          <button type="button" :disabled="!ready" @click="periodOverride = 'monthly'"
             :class="effectivePeriod === 'monthly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="cursor-pointer px-3 h-9">{{ t('reports.dph.monthly') }}</button>
-          <button type="button" @click="periodOverride = 'quarterly'"
+          <button type="button" :disabled="!ready" @click="periodOverride = 'quarterly'"
             :class="effectivePeriod === 'quarterly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="cursor-pointer px-3 h-9 border-l border-neutral-300">{{ t('reports.dph.quarterly') }}</button>
         </div>
         <!-- Quarter selector (quarterly) nebo month selector (monthly) -->
         <template v-if="effectivePeriod === 'quarterly'">
-          <select v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+          <select :disabled="!ready" v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
             <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>
           </select>
-          <select :value="currentQuarter" @change="setQuarter(Number(($event.target as HTMLSelectElement).value))"
+          <select :disabled="!ready" :value="currentQuarter" @change="setQuarter(Number(($event.target as HTMLSelectElement).value))"
             class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
             <option v-for="q in 4" :key="q" :value="q">Q{{ q }}</option>
           </select>
         </template>
         <template v-else>
-          <select v-model.number="month" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+          <select :disabled="!ready" v-model.number="month" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
             <option v-for="(label, i) in monthOptions" :key="i + 1" :value="i + 1">{{ label }}</option>
           </select>
-          <select v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+          <select :disabled="!ready" v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
             <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>
           </select>
         </template>
@@ -193,7 +227,13 @@ onMounted(async () => {
     </div>
 
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-8 text-center text-neutral-400">{{ t('common.loading') }}…</div>
-    <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-500 rounded-md p-3 text-sm">{{ error }}</div>
+    <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-500 rounded-md p-3 text-sm flex flex-wrap items-center gap-3">
+      <span>{{ error }}</span>
+      <button v-if="settingsError" type="button" @click="retrySettings" :class="btnOutline('neutral')">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
+        {{ t('common.retry') }}
+      </button>
+    </div>
 
     <div v-else-if="preview" class="space-y-4">
       <!-- Warnings -->
@@ -204,19 +244,36 @@ onMounted(async () => {
         </ul>
       </div>
 
-      <!-- Deadline card -->
-      <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-        <div class="text-xs uppercase tracking-wide text-neutral-500 font-medium mb-1">{{ t('reports.dph.deadline') }}</div>
-        <div class="text-xl font-bold font-mono"
-          :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-900'">
-          {{ preview.summary.submission_deadline }}
-        </div>
-        <div class="text-xs mt-1"
-          :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-500'">
-          <template v-if="daysToDeadline !== null && daysToDeadline >= 0">{{ t('reports.dph.deadline_in', { n: daysToDeadline }) }}</template>
-          <template v-else-if="daysToDeadline !== null">{{ t('reports.dph.deadline_passed', { n: Math.abs(daysToDeadline) }) }}</template>
-        </div>
+      <PendingApprovalVatNotice :findings="crossCheck" />
+      <CounterpartyDicVatNotice :findings="crossCheck" @changed="loadPreview" />
+
+      <!-- Rozdíly dnešního hlášení proti podanému XML -->
+      <div v-if="postFilingDocs.length > 0" data-testid="kh-post-filing"
+        class="bg-warning-50 border border-warning-500/40 rounded-md p-3 text-sm text-warning-700 space-y-2">
+        <strong>{{ t('reports.kh.post_filing.title') }}</strong>
+        <p class="text-xs">{{ t('reports.kh.post_filing.hint') }}</p>
+        <ul class="list-disc list-inside">
+          <li v-for="d in postFilingDocs" :key="d.section + d.status + d.doc_number">
+            <span class="font-mono">{{ d.section }}</span>
+            <span v-if="d.doc_number" class="font-mono"> {{ d.doc_number }}</span>
+            - {{ t(`reports.kh.post_filing.status.${d.status}`) }}
+            <span class="text-xs text-neutral-500">
+              <template v-if="d.filed">{{ t('reports.kh.post_filing.filed') }}: {{ formatAmount(d.filed.base) }} / {{ formatAmount(d.filed.vat) }}</template>
+              <template v-if="d.filed && d.current"> · </template>
+              <template v-if="d.current">{{ t('reports.kh.post_filing.current') }}: {{ formatAmount(d.current.base) }} / {{ formatAmount(d.current.vat) }}</template>
+            </span>
+          </li>
+        </ul>
+        <RouterLink
+          v-if="preview.post_filing_changes?.submission"
+          :to="`/reports/submissions/${preview.post_filing_changes.submission.id}/kh-evidence`"
+          class="text-xs font-medium underline hover:no-underline"
+          data-testid="kh-post-filing-evidence"
+        >{{ t('reports.kh.post_filing.evidence') }}</RouterLink>
       </div>
+
+      <!-- Deadline card -->
+      <SubmissionDeadlineCard :deadline="preview.summary.submission_deadline" :filed-at="preview.summary.filed_at" />
 
       <!-- Sekce A — plnění s povinností přiznat daň -->
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
@@ -224,13 +281,19 @@ onMounted(async () => {
           <h3 class="text-sm font-semibold uppercase tracking-wide text-neutral-700">{{ t('reports.kh.section_a_title') }}</h3>
         </header>
         <table class="w-full text-sm">
+          <thead class="sr-only">
+            <tr><th>{{ t('reports.dph.description') }}</th><th>{{ t('reports.kh.rows') }}</th><th>{{ t('common.actions') }}</th></tr>
+          </thead>
           <tbody class="divide-y divide-neutral-100">
             <tr v-for="section in sectionARows" :key="section.code">
               <td class="px-5 py-2.5 text-neutral-700">
-                <strong class="font-mono">{{ section.code }}</strong> — {{ t(section.labelKey) }}
+                <strong class="font-mono">{{ section.code }}</strong> - {{ t(section.labelKey) }}
               </td>
               <td class="px-5 py-2.5 text-right font-mono">
                 {{ section.count }} {{ t(section.aggregated ? 'reports.kh.aggregated' : 'reports.kh.rows') }}
+              </td>
+              <td class="w-12 px-3 py-2.5 text-right">
+                <VatBookSectionActions :to="sectionBookRoute(section.code)" :label="t('reports.dph_book.open_section_beside', { section: section.code })" />
               </td>
             </tr>
           </tbody>
@@ -243,13 +306,19 @@ onMounted(async () => {
           <h3 class="text-sm font-semibold uppercase tracking-wide text-neutral-700">{{ t('reports.kh.section_b_title') }}</h3>
         </header>
         <table class="w-full text-sm">
+          <thead class="sr-only">
+            <tr><th>{{ t('reports.dph.description') }}</th><th>{{ t('reports.kh.rows') }}</th><th>{{ t('common.actions') }}</th></tr>
+          </thead>
           <tbody class="divide-y divide-neutral-100">
             <tr v-for="section in sectionBRows" :key="section.code">
               <td class="px-5 py-2.5 text-neutral-700">
-                <strong class="font-mono">{{ section.code }}</strong> — {{ t(section.labelKey) }}
+                <strong class="font-mono">{{ section.code }}</strong> - {{ t(section.labelKey) }}
               </td>
               <td class="px-5 py-2.5 text-right font-mono">
                 {{ section.count }} {{ t(section.aggregated ? 'reports.kh.aggregated' : 'reports.kh.rows') }}
+              </td>
+              <td class="w-12 px-3 py-2.5 text-right">
+                <VatBookSectionActions :to="sectionBookRoute(section.code)" :label="t('reports.dph_book.open_section_beside', { section: section.code })" />
               </td>
             </tr>
           </tbody>

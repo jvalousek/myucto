@@ -9,7 +9,7 @@ import { apiErrorMessage } from '@/api/errors'
 import { btnFilled, btnOutline, btnOutlineSm, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
 import { formatMoneyMinor as money } from '@/composables/useFormat'
-import { payrollWorkingPeriod } from './payrollComponentsUi'
+import { payrollQueryPeriod } from './payrollComponentsUi'
 import { payrollWallTimeToIso } from './payrollTime'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import PayrollPersonSearchSelect from '@/components/payroll/PayrollPersonSearchSelect.vue'
@@ -20,6 +20,7 @@ import { payrollQueryId } from './payrollAgendaLinks'
 import { payrollAbsenceApi, type PayrollAbsenceEmployment } from '@/api/payrollAbsences'
 import {
   payrollTravelApi,
+  type TravelAdvanceSettlement,
   type TravelCalculation,
   type TravelFuelKind,
   type TravelItemKind,
@@ -83,7 +84,12 @@ const pageSize = 20
 const offset = ref(0)
 const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
 const employments = ref<PayrollAbsenceEmployment[]>([])
-const period = ref(payrollWorkingPeriod())
+/*
+ * Proklik z hlídače termínů (§ 183 ZP) nese období vyúčtování a cestu
+ * (`?period=2026-09&trip=12`): stránka otevře rovnou její editor, kde se
+ * zapisuje den předložení dokladů.
+ */
+const period = ref(payrollQueryPeriod(route.query))
 const editorOpen = ref(false)
 const editingTrip = ref<TravelTrip | null>(null)
 const formError = ref('')
@@ -125,6 +131,8 @@ const form = reactive({
   meal_rate_band_2: '',
   meal_rate_band_3: '',
   advance: '',
+  advance_settlement: 'payroll' as TravelAdvanceSettlement,
+  documents_submitted_on: '',
   settlement_period: period.value,
 })
 const items = ref<ItemForm[]>([])
@@ -176,6 +184,10 @@ function clearFocus() {
   offset.value = 0
   void load()
 }
+const advanceSettlementOptions = computed(() => (['payroll', 'cash'] as const).map(mode => ({
+  value: mode,
+  label: t(`payroll_travel.settlement.mode_${mode}`),
+})))
 const transportOptions = computed(() => transportModes.map(mode => ({
   value: mode,
   label: t(`payroll_travel.transport.${mode}`),
@@ -246,6 +258,8 @@ function resetForm(trip: TravelTrip | null) {
     form.meal_rate_band_2 = ''
     form.meal_rate_band_3 = ''
     form.advance = ''
+    form.advance_settlement = 'payroll'
+    form.documents_submitted_on = ''
     form.settlement_period = period.value
     items.value = []
     meals.value = []
@@ -265,6 +279,8 @@ function resetForm(trip: TravelTrip | null) {
   form.meal_rate_band_2 = minorToInput(trip.meal_rate_band_2_minor)
   form.meal_rate_band_3 = minorToInput(trip.meal_rate_band_3_minor)
   form.advance = trip.advance_minor > 0 ? minorToInput(trip.advance_minor) : ''
+  form.advance_settlement = trip.advance_settlement ?? 'payroll'
+  form.documents_submitted_on = trip.documents_submitted_on ?? ''
   form.settlement_period = trip.settlement_period_start.slice(0, 7)
   items.value = trip.items.map(item => ({
     item_kind: item.item_kind,
@@ -305,6 +321,8 @@ function payload(): TravelTripPayload {
     meal_rate_band_2: form.meal_rate_band_2 || null,
     meal_rate_band_3: form.meal_rate_band_3 || null,
     advance: form.advance || null,
+    advance_settlement: form.advance_settlement,
+    documents_submitted_on: form.documents_submitted_on === '' ? null : form.documents_submitted_on,
     settlement_period: form.settlement_period,
     items: items.value.map(itemPayload),
     free_meals: meals.value.map(meal => ({
@@ -357,6 +375,14 @@ async function load() {
     // po kliknutí na „Pracovní cesty" u konkrétního člověka vybíral znovu.
     if (focusEmploymentId.value !== null && form.employment_id === null) {
       selectEmployment(focusEmploymentId.value)
+    }
+    const tripId = payrollQueryId(route.query, 'trip')
+    if (tripId !== null) {
+      const target = trips.value.find(trip => trip.id === tripId)
+      const query = { ...route.query }
+      delete query.trip
+      void router.replace({ query })
+      if (target !== undefined && target.status === 'draft' && canWrite.value) openEditor(target)
     }
   } catch (error: unknown) {
     loadFailed.value = true
@@ -468,6 +494,20 @@ async function materialize(trip: TravelTrip) {
       created: result.created_count,
       replayed: result.replayed_count,
     }))
+    const refund = result.settlement?.employee_refund_minor ?? 0
+    const cashPayout = result.settlement?.cash_payout_minor ?? 0
+    if (refund > 0) {
+      toast.warning(t('payroll_travel.settlement.refund_notice', { amount: money(refund) }))
+    } else if (cashPayout > 0) {
+      toast.info(t('payroll_travel.settlement.cash_payout_notice', { amount: money(cashPayout) }))
+    }
+    if (result.posting?.status === 'skipped') {
+      toast.warning(t('payroll_travel.settlement.posting_skipped', { reason: result.posting.reason ?? '' }))
+    } else if (result.posting?.status === 'error') {
+      toast.error(t('payroll_travel.settlement.posting_failed', {
+        message: result.posting.message ?? result.posting.reason ?? '',
+      }))
+    }
     await load()
   } catch (error: unknown) {
     toast.error(apiErrorMessage(error, t('payroll_travel.messages.materialize_failed')))
@@ -493,10 +533,12 @@ function removeMeal(index: number) {
 }
 
 watch(period, () => {
+  if (route.query.period !== period.value) void router.replace({ query: { ...route.query, period: period.value } })
   // Jiné období = jiná množina cest; zůstat na třetí stránce by ukázalo prázdno.
   offset.value = 0
   void load()
 })
+watch(() => route.query.period, () => { period.value = payrollQueryPeriod(route.query, period.value) })
 onMounted(load)
 </script>
 
@@ -584,7 +626,7 @@ onMounted(load)
             <DensityToggle class="hidden md:block" :ctrl="tbl" />
           </div>
           <div class="overflow-x-auto">
-          <table class="w-full text-sm" :class="tbl.densityClass.value">
+          <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
             <thead class="bg-neutral-50 text-left text-xs uppercase tracking-wide text-neutral-500">
               <tr>
                 <th v-if="tbl.isVisible('employee')" class="px-4 py-3">{{ t('payroll_travel.table.employee') }}</th>
@@ -626,6 +668,12 @@ onMounted(load)
                   >
                     {{ t(`payroll_travel.status.${trip.status}`) }}
                   </span>
+                  <div v-if="trip.documents_due_on" class="mt-1 whitespace-nowrap text-xs text-neutral-500" data-test="travel-documents-due">
+                    {{ t('payroll_travel.deadline.documents_due', { date: trip.documents_due_on }) }}
+                  </div>
+                  <div v-else-if="trip.settlement_due_on" class="mt-1 whitespace-nowrap text-xs text-warning-700" data-test="travel-settlement-due">
+                    {{ t('payroll_travel.deadline.settlement_due', { date: trip.settlement_due_on }) }}
+                  </div>
                 </td>
                 <td v-if="tbl.isVisible('actions')" class="px-4 py-3">
                   <div class="flex flex-wrap justify-end gap-2">
@@ -696,6 +744,12 @@ onMounted(load)
               {{ trip.origin_place }} → {{ trip.destination_place }}
             </p>
             <p class="mt-1 break-words text-xs text-neutral-500">{{ trip.purpose }}</p>
+            <p v-if="trip.documents_due_on" class="mt-1 text-xs text-neutral-500">
+              {{ t('payroll_travel.deadline.documents_due', { date: trip.documents_due_on }) }}
+            </p>
+            <p v-else-if="trip.settlement_due_on" class="mt-1 text-xs text-warning-700">
+              {{ t('payroll_travel.deadline.settlement_due', { date: trip.settlement_due_on }) }}
+            </p>
             <dl class="mt-3 grid grid-cols-2 gap-3 text-sm">
               <div>
                 <dt class="text-neutral-500">{{ t('payroll_travel.table.interval') }}</dt>
@@ -847,7 +901,26 @@ onMounted(load)
         </label>
         <label>
           <span :class="labelClass">{{ t('payroll_travel.form.advance') }}</span>
-          <input v-model="form.advance" inputmode="decimal" type="text" :class="fieldClass">
+          <input v-model="form.advance" data-test="travel-advance" inputmode="decimal" type="text" :class="fieldClass">
+        </label>
+        <div>
+          <span :class="labelClass">{{ t('payroll_travel.settlement.label') }}</span>
+          <SearchableSelect
+            v-model="form.advance_settlement"
+            :options="advanceSettlementOptions"
+            :clearable="false"
+            accent="payroll"
+            data-test="travel-advance-settlement"
+            :aria-label="t('payroll_travel.settlement.label')"
+          />
+          <p class="mt-1 text-xs text-neutral-500">
+            {{ t(`payroll_travel.settlement.help_${form.advance_settlement}`) }}
+          </p>
+        </div>
+        <label>
+          <span :class="labelClass">{{ t('payroll_travel.deadline.submitted_on') }}</span>
+          <DateInput v-model="form.documents_submitted_on" data-test="travel-documents-submitted-on" :class="fieldClass" />
+          <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll_travel.deadline.submitted_on_hint') }}</span>
         </label>
       </div>
 
@@ -1013,7 +1086,36 @@ onMounted(load)
               {{ money(item.entitlement_minor) }}
             </li>
           </ul>
-          <p class="mt-3 text-sm text-neutral-600">
+          <div
+            v-if="preview.settlement"
+            data-test="travel-settlement-preview"
+            class="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-700"
+          >
+            <p class="font-medium text-neutral-900">
+              {{ t(`payroll_travel.settlement.mode_${preview.settlement.mode}`) }}
+            </p>
+            <dl class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <dt class="text-xs text-neutral-500">{{ t('payroll_travel.settlement.advance') }}</dt>
+                <dd>{{ money(preview.settlement.advance_minor) }}</dd>
+              </div>
+              <div>
+                <dt class="text-xs text-neutral-500">{{ t('payroll_travel.settlement.payroll_net') }}</dt>
+                <dd data-test="travel-settlement-payroll">{{ money(preview.settlement.payroll_net_minor) }}</dd>
+              </div>
+              <div v-if="preview.settlement.cash_payout_minor > 0">
+                <dt class="text-xs text-neutral-500">{{ t('payroll_travel.settlement.cash_payout') }}</dt>
+                <dd>{{ money(preview.settlement.cash_payout_minor) }}</dd>
+              </div>
+              <div v-if="preview.settlement.employee_refund_minor > 0">
+                <dt class="text-xs text-neutral-500">{{ t('payroll_travel.settlement.employee_refund') }}</dt>
+                <dd class="font-semibold text-warning-700" data-test="travel-settlement-refund">
+                  {{ money(preview.settlement.employee_refund_minor) }}
+                </dd>
+              </div>
+            </dl>
+          </div>
+          <p v-else class="mt-3 text-sm text-neutral-600">
             {{ t('payroll_travel.preview.settlement', { amount: money(preview.settlement_difference_minor) }) }}
           </p>
         </template>
@@ -1028,7 +1130,7 @@ onMounted(load)
         {{ formError }}
       </p>
 
-      <div class="sticky bottom-0 mt-6 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface py-3">
+      <div class="sticky bottom-[var(--app-footer-height,0px)] mt-6 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface py-3">
         <button :class="btnOutline('neutral')" class="whitespace-nowrap" @click="closeEditor">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>
           {{ t('common.cancel') }}

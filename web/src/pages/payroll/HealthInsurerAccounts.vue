@@ -33,6 +33,7 @@ const loading = ref(true)
 const loadFailed = ref(false)
 const saving = ref(false)
 const showCreate = ref(false)
+const createSection = ref<HTMLElement | null>(null)
 const showValidation = ref(false)
 const editingId = ref<number | null>(null)
 const deletingId = ref<number | null>(null)
@@ -113,14 +114,14 @@ function institutionCodeOptions(
   if (type === 'tax_office') {
     return TAX_OFFICE_CODES.map(code => ({
       value: code,
-      label: `${code} — ${t(`payroll.employer.health_accounts.tax_office_codes.${code}`)}`,
+      label: `${code} - ${t(`payroll.employer.health_accounts.tax_office_codes.${code}`)}`,
     }))
   }
   if (type === 'social_security') {
     const code = employerOfficeCode.value?.trim().toUpperCase() ?? ''
     return code === ''
       ? null
-      : [{ value: code, label: `${code} — ${institutionCodeName(type, code)}` }]
+      : [{ value: code, label: `${code} - ${institutionCodeName(type, code)}` }]
   }
   return null
 }
@@ -208,7 +209,7 @@ const selectedInsurerOption = computed(() => {
   const code = selectedInsurerCode.value
   if (code === null) return null
   const known = institutionCodeName(createForm.institution_type, code)
-  return { value: code, label: known === '' ? code : `${code} — ${known}` }
+  return { value: code, label: known === '' ? code : `${code} - ${known}` }
 })
 
 const editingAccount = computed(() =>
@@ -227,7 +228,7 @@ const selectedEditCodeOption = computed(() => {
   const code = selectedEditCode.value
   if (code === null) return null
   const known = institutionCodeName(editCodeType.value, code)
-  return { value: code, label: known === '' ? code : `${code} — ${known}` }
+  return { value: code, label: known === '' ? code : `${code} - ${known}` }
 })
 
 const institutionAccounts = computed(() =>
@@ -467,6 +468,7 @@ function openCreate() {
   showValidation.value = false
   showCreate.value = true
   editingId.value = null
+  void nextTick(() => createSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
 }
 
 function cancelCreate() {
@@ -712,7 +714,7 @@ onMounted(async () => {
           <DensityToggle :ctrl="tbl" />
         </div>
         <div class="overflow-x-auto">
-          <table class="min-w-[1080px] divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+          <table v-column-labels="tbl" class="min-w-[1080px] divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
             <thead>
               <tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
                 <th v-if="tbl.isVisible('institution')" class="px-3 py-2">{{ t('payroll.employer.health_accounts.institution') }}</th>
@@ -813,7 +815,7 @@ onMounted(async () => {
         </article>
       </div>
 
-      <div v-if="showCreate" data-testid="health-account-create" class="mt-5 rounded-lg border border-payroll-500/30 bg-payroll-50/40 p-4 sm:p-5">
+      <div v-if="showCreate" ref="createSection" data-testid="health-account-create" class="mt-5 scroll-mt-24 rounded-lg border border-payroll-500/30 bg-payroll-50/40 p-4 sm:p-5">
         <div class="mb-4">
           <h3 class="font-semibold text-neutral-900">{{ t('payroll.employer.health_accounts.create_title') }}</h3>
           <p class="mt-1 text-sm text-neutral-500">{{ t('payroll.employer.health_accounts.create_hint') }}</p>

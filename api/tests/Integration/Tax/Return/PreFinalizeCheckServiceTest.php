@@ -25,6 +25,7 @@ final class PreFinalizeCheckServiceTest extends TestCase
 
     private Connection $db;
     private PreFinalizeCheckService $service;
+    private \Psr\Container\ContainerInterface $container;
     private int $supplierId = 0;
     private int $periodId = 0;
     private bool $inTx = false;
@@ -36,7 +37,8 @@ final class PreFinalizeCheckServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
+            $this->container = $c;
             $this->db = $c->get(Connection::class);
             $this->service = $c->get(PreFinalizeCheckService::class);
         } catch (\Throwable $e) {
@@ -143,7 +145,70 @@ final class PreFinalizeCheckServiceTest extends TestCase
         self::assertEqualsWithDelta(3000.0, $byKey['non_deductible_accounts']['value']['accounts'][0]['turnover'], 0.01);
 
         self::assertFalse($byKey['vat_returns_filed']['ok']);
-        self::assertContains(4, $byKey['vat_returns_filed']['value']['missing']);
+        self::assertSame(['2096-Q4'], $byKey['vat_returns_filed']['value']['missing']);
+        self::assertSame(
+            ['action' => 'record_external_vat_filing', 'periodicity' => 'quarterly', 'from' => '2096-10', 'to' => '2096-10'],
+            $byKey['vat_returns_filed']['value']['remedy'],
+        );
+    }
+
+    /** Vygenerované nebo stažené XML podáním není; počítá se jen prokazatelně podané přiznání. */
+    public function testGeneratedXmlIsNotFiledReturn(): void
+    {
+        $this->mkPeriod('closed');
+        foreach ([1, 2, 3] as $q) {
+            $this->mkVatSubmission($q);
+        }
+        $this->mkVatSubmission(4, 'generated');
+
+        $byKey = array_column($this->service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(0.0))['checks'], null, 'key');
+
+        self::assertFalse($byKey['vat_returns_filed']['ok']);
+        self::assertSame(['2096-Q4'], $byKey['vat_returns_filed']['value']['missing']);
+    }
+
+    /** Přiznání podaná mimo MyÚčto (předchozí program, EPO) kontrolu splní. */
+    public function testReturnsRecordedOutsideMyUctoSatisfyCheck(): void
+    {
+        $this->mkPeriod('closed');
+        $before = array_column($this->service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(0.0))['checks'], null, 'key');
+        self::assertSame(['2096-Q1', '2096-Q2', '2096-Q3', '2096-Q4'], $before['vat_returns_filed']['value']['missing']);
+
+        $remedy = $before['vat_returns_filed']['value']['remedy'];
+        $this->container->get(\MyInvoice\Service\Report\ExternalVatFilingService::class)->record(
+            $this->supplierId, ['dphdp3'], $remedy['periodicity'], $remedy['from'], $remedy['to'], null,
+            'Podáno z předchozího programu', null, [], '2097-03-01',
+        );
+
+        $after = array_column($this->service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(0.0))['checks'], null, 'key');
+        self::assertTrue($after['vat_returns_filed']['ok']);
+        self::assertSame(['2096-Q1', '2096-Q2', '2096-Q3', '2096-Q4'], $after['vat_returns_filed']['value']['submitted']);
+    }
+
+    /**
+     * Hospodářský rok 1. 9. 2095 až 31. 8. 2096 (fiscal_year 2095): přiznání k DPH se čekají
+     * za měsíce zdaňovacího období, ne za kalendářní rok 2095.
+     */
+    public function testFiscalYearExpectsVatPeriodsOfTaxPeriod(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET vat_period = 'monthly' WHERE id = ?")->execute([$this->supplierId]);
+        $pdo->prepare("INSERT INTO accounting_periods (supplier_id, fiscal_year, starts_on, ends_on, status) VALUES (?, 2095, '2095-09-01', '2096-08-31', 'closed')")
+            ->execute([$this->supplierId]);
+        $insert = $pdo->prepare(
+            "INSERT INTO tax_submissions (supplier_id, form_code, period_year, period_month, xml_content, xml_size_bytes, xml_sha256, validation_status, status)
+             VALUES (?, 'dphdp3', ?, ?, '<x/>', 4, REPEAT('a',64), 'passed', 'submitted')"
+        );
+        foreach ([[2095, 9], [2095, 10], [2095, 11], [2095, 12], [2096, 1], [2096, 2], [2096, 3], [2096, 4], [2096, 5], [2096, 6], [2096, 7], [2096, 8]] as [$y, $m]) {
+            $insert->execute([$this->supplierId, $y, $m]);
+        }
+
+        $byKey = array_column($this->service->run($this->supplierId, 2095, 'po', [], $this->computation(0.0))['checks'], null, 'key');
+
+        self::assertTrue($byKey['vat_returns_filed']['ok'], json_encode($byKey['vat_returns_filed']['value'], JSON_THROW_ON_ERROR));
+        self::assertSame(12, $byKey['vat_returns_filed']['value']['expected']);
+        self::assertSame('2095-09', $byKey['vat_returns_filed']['value']['submitted'][0]);
+        self::assertSame('2096-08', $byKey['vat_returns_filed']['value']['submitted'][11]);
     }
 
     public function testExpenseModeTransitionAndMissingFoSourcesWarnWithoutBlocking(): void
@@ -235,6 +300,134 @@ final class PreFinalizeCheckServiceTest extends TestCase
             ->execute([self::YEAR, json_encode($constants, JSON_UNESCAPED_UNICODE)]);
     }
 
+    /**
+     * Výsledovku se nepodařilo sestavit: kontrola VH nesmí svítit jako splněná ani jako
+     * „netýká se", nese důvod `check_failed`.
+     */
+    public function testVhVsStatementReportsFailureWhenStatementThrows(): void
+    {
+        $this->mkPeriod('closed');
+        $statements = $this->createStub(\MyInvoice\Service\Accounting\Reports\FinancialStatementService::class);
+        $statements->method('incomeStatement')->willThrowException(new \RuntimeException('mapování výkazu chybí'));
+        $service = new PreFinalizeCheckService(
+            $this->db,
+            $this->container->get(\MyInvoice\Repository\AccountingPeriodRepository::class),
+            $statements,
+            $this->container->get(\MyInvoice\Repository\TaxConstantsRepository::class),
+            $this->container->get(\MyInvoice\Service\Tax\Return\UnsupportedCaseDetector::class),
+        );
+        $previous = ini_set('error_log', '/dev/null');
+        try {
+            $byKey = array_column($service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(1000.0))['checks'], null, 'key');
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        self::assertFalse($byKey['vh_vs_statement']['ok']);
+        self::assertSame('warning', $byKey['vh_vs_statement']['severity']);
+        self::assertArrayNotHasKey('na', $byKey['vh_vs_statement']);
+        self::assertSame('check_failed', $byKey['vh_vs_statement']['value']['reason']);
+    }
+
+    /**
+     * Kód FÚ se kontroluje i u DPPO, včetně neziskové organizace (504): DPPDP9 nese
+     * `c_ufo_cil` stejně jako DPFDP7 a EPO neplatný kód odmítne. Dřív se kontrola
+     * volala jen u DPFO.
+     */
+    public function testTaxOfficeCheckedForCorporateReturn(): void
+    {
+        $this->mkPeriod('closed');
+        $pdo = $this->db->pdo();
+        $check = fn (): array => array_column(
+            $this->service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(1000.0))['checks'], null, 'key'
+        )['tax_office_code'] ?? [];
+
+        $missing = $check();
+        self::assertNotSame([], $missing, 'DPPO musí mít kontrolu kódu FÚ.');
+        self::assertFalse($missing['ok']);
+        self::assertSame('missing', $missing['value']['problem']);
+
+        $pdo->prepare("UPDATE supplier SET financial_office_code = '2000' WHERE id = ?")->execute([$this->supplierId]);
+        self::assertSame('office_unknown', $check()['value']['problem']);
+
+        $pdo->prepare("UPDATE supplier SET financial_office_code = '451', workplace_code = '2301' WHERE id = ?")->execute([$this->supplierId]);
+        self::assertSame('workplace_mismatch', $check()['value']['problem']);
+
+        $pdo->prepare("UPDATE supplier SET workplace_code = '2001' WHERE id = ?")->execute([$this->supplierId]);
+        self::assertTrue($check()['ok']);
+
+        $pdo->prepare("UPDATE supplier SET tax_accounting_decree = '504', financial_office_code = '2707', workplace_code = NULL WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $nonprofit = $check();
+        self::assertFalse($nonprofit['ok'], 'Nezisková organizace (504) jde stejnou kontrolou.');
+        self::assertSame('office_unknown', $nonprofit['value']['problem']);
+    }
+
+    /** Oprávněná osoba právnické osoby: nález s odkazem do nastavení, zástupce FO ji nepotřebuje. */
+    public function testCorporateSignerChecked(): void
+    {
+        $this->mkPeriod('closed');
+        $pdo = $this->db->pdo();
+        $check = fn (): array => array_column(
+            $this->service->run($this->supplierId, self::YEAR, 'po', [], $this->computation(1000.0))['checks'], null, 'key'
+        )['corporate_signer'] ?? [];
+
+        self::assertFalse($check()['ok'] ?? true, 'Firma bez oprávněné osoby musí mít nález.');
+        $pdo->prepare("UPDATE supplier SET opr_jmeno = 'Jan', opr_prijmeni = 'Jednatel', opr_postaveni = 'jednatel' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        self::assertTrue($check()['ok']);
+        self::assertArrayNotHasKey('corporate_signer', array_column(
+            $this->service->run($this->supplierId, self::YEAR, 'fo', [], $this->computation(1000.0))['checks'], null, 'key'
+        ));
+    }
+
+    /**
+     * DPPO firmy s podvojným účetnictvím za rok bez účetního období nese nuly nepodložené daty: blokující nález
+     * bez výjimky (500 i 504) s cestou k převzetí podaného přiznání. Jiný tvar období (první zkrácený rok,
+     * přechodné období hospodářského roku) blokaci nespouští, DPFO a firma bez podvojného účetnictví mají
+     * jen upozornění.
+     */
+    public function testMissingPeriodBlocksCorporateDoubleEntryReturn(): void
+    {
+        $pdo = $this->db->pdo();
+        $periodCheck = function (string $type = 'po'): array {
+            $run = $this->service->run($this->supplierId, self::YEAR, $type, [], $this->computation(0.0));
+            return [array_column($run['checks'], null, 'key')['period_status'], $run['can_finalize']];
+        };
+
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'tax_evidence' WHERE id = ?")->execute([$this->supplierId]);
+        [$check, $canFinalize] = $periodCheck();
+        self::assertSame('warning', $check['severity'], 'Firma bez podvojného účetnictví: jen upozornění.');
+        self::assertTrue($canFinalize);
+
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'double_entry' WHERE id = ?")->execute([$this->supplierId]);
+        [$check, $canFinalize] = $periodCheck();
+        self::assertSame(PreFinalizeCheckService::BLOCKING, $check['severity']);
+        self::assertFalse($check['ok']);
+        self::assertFalse($check['overrideable']);
+        self::assertSame(['status' => 'missing', 'filed_import' => true], $check['value']);
+        self::assertFalse($canFinalize, 'Kontrola i finalizace musí blokaci hlásit stejně.');
+
+        $pdo->prepare("INSERT INTO supplier_accounting_frameworks (supplier_id, effective_from, accounting_framework) VALUES (?, ?, 'cz_504')")
+            ->execute([$this->supplierId, self::YEAR . '-01-01']);
+        [$check, $canFinalize] = $periodCheck();
+        self::assertSame(PreFinalizeCheckService::BLOCKING, $check['severity'], 'Nezisková organizace (504) jde stejnou blokací.');
+        self::assertFalse($canFinalize);
+
+        [$check, $canFinalize] = $periodCheck('fo');
+        self::assertSame('warning', $check['severity'], 'DPFO s podvojným účetnictvím: jen upozornění.');
+
+        // Přechodné období hospodářského roku i první zkrácený rok mají vlastní účetní období roku.
+        foreach ([[self::YEAR . '-01-01', self::YEAR . '-06-30'], [self::YEAR . '-06-01', self::YEAR . '-12-31']] as [$startsOn, $endsOn]) {
+            $pdo->prepare("INSERT INTO accounting_periods (supplier_id, fiscal_year, starts_on, ends_on, status) VALUES (?, ?, ?, ?, 'closed')")
+                ->execute([$this->supplierId, self::YEAR, $startsOn, $endsOn]);
+            [$check, $canFinalize] = $periodCheck();
+            self::assertTrue($check['ok'], "Období {$startsOn} až {$endsOn} blokaci nespouští.");
+            self::assertNotSame(PreFinalizeCheckService::BLOCKING, $check['severity']);
+            $pdo->prepare('DELETE FROM accounting_periods WHERE supplier_id = ?')->execute([$this->supplierId]);
+        }
+    }
+
     private function computation(float $vh): array
     {
         return [
@@ -283,11 +476,11 @@ final class PreFinalizeCheckServiceTest extends TestCase
         }
     }
 
-    private function mkVatSubmission(int $quarter): void
+    private function mkVatSubmission(int $quarter, string $status = 'submitted'): void
     {
         $this->db->pdo()->prepare(
-            "INSERT INTO tax_submissions (supplier_id, form_code, period_year, period_quarter, xml_content, xml_size_bytes, xml_sha256, validation_status)
-             VALUES (?, 'dphdp3', ?, ?, '<x/>', 4, REPEAT('a',64), 'passed')"
-        )->execute([$this->supplierId, self::YEAR, $quarter]);
+            "INSERT INTO tax_submissions (supplier_id, form_code, period_year, period_quarter, xml_content, xml_size_bytes, xml_sha256, validation_status, status)
+             VALUES (?, 'dphdp3', ?, ?, '<x/>', 4, REPEAT('a',64), 'passed', ?)"
+        )->execute([$this->supplierId, self::YEAR, $quarter, $status]);
     }
 }

@@ -7,8 +7,15 @@ namespace MyInvoice\Repository\Payroll;
 use DateTimeImmutable;
 use InvalidArgumentException;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit;
+use MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind;
+use MyInvoice\Service\Payroll\IncomeTax\TaxDeclarationEffectiveMonth;
+use MyInvoice\Service\Payroll\IncomeTax\TaxpayerCreditEntitlement;
 use MyInvoice\Service\Payroll\PayrollApprovedPeriodFreeze;
+use MyInvoice\Service\Payroll\Pension\PayrollPensionAgeTable;
+use MyInvoice\Service\Payroll\Pension\PayrollPensionStatus;
 use MyInvoice\Service\Payroll\PayrollPersonStatutoryEvidenceValidator;
 use MyInvoice\Service\Payroll\Run\PayrollRunCommand;
 use MyInvoice\Service\Payroll\Run\PayrollRunStatus;
@@ -64,7 +71,7 @@ final class PayrollPersonStatutoryEvidenceRepository
         'income_tax' => [
             'declarations' => [
                 'table' => 'payroll_person_tax_declarations',
-                'columns' => 'id, status, effective_from, effective_to,
+                'columns' => 'id, status, signed_on, effective_from, effective_to,
                             evidence_reference, row_version',
                 'order' => 'effective_from, id',
             ],
@@ -91,7 +98,9 @@ final class PayrollPersonStatutoryEvidenceRepository
                             other_caregiver_birth_date,
                             effective_from, effective_to,
                             evidence_reference, row_version',
-                'order' => 'child_order, child_reference, effective_from, id',
+                // Odkaz `dependant-<id>` se při shodném pořadí řadí číselně (délka, pak text),
+                // jako PayrollChildReference::compareByClaimOrder().
+                'order' => 'child_order, CHAR_LENGTH(child_reference), child_reference, effective_from, id',
             ],
         ],
         'social' => [
@@ -126,11 +135,20 @@ final class PayrollPersonStatutoryEvidenceRepository
      * `timeline` říká, jestli řada musí pokrývat čas beze zbytku
      * (`contiguous`, výchozí), nebo jestli je díra legitimní stav (`sparse`).
      *
+     * `granularity` říká, jestli se účinnost zadává po celých měsících
+     * (`month`, výchozí), nebo po dnech (`day`), viz `assertTimeline()`.
+     *
+     * `frozen` (výchozí true) říká, jestli řádky zamyká hranice schválené
+     * mzdy; `optional_payload`, jestli smí sekce v těle požadavku chybět.
+     *
      * @var array<string, array{
      *     section:string,
      *     collection:string,
      *     kind:'interval'|'month',
      *     timeline?:'contiguous'|'sparse',
+     *     granularity?:'month'|'day',
+     *     frozen?:bool,
+     *     optional_payload?:bool,
      *     fields:list<string>
      * }>
      */
@@ -151,6 +169,10 @@ final class PayrollPersonStatutoryEvidenceRepository
         'social_discount_claims',
         'health_coverages',
         'health_month_evidence',
+        'health_minimum_reductions',
+        'health_other_employer_bases',
+        'social_pension_age',
+        'social_pensions',
     ];
 
     private const EDITABLE = [
@@ -158,7 +180,7 @@ final class PayrollPersonStatutoryEvidenceRepository
             'section' => 'income_tax',
             'collection' => 'declarations',
             'kind' => 'interval',
-            'fields' => ['status', 'evidence_reference'],
+            'fields' => ['status', 'signed_on', 'evidence_reference'],
         ],
         'tax_residences' => [
             'section' => 'income_tax',
@@ -226,6 +248,91 @@ final class PayrollPersonStatutoryEvidenceRepository
                 'selected_top_up_employer_evidence_reference',
             ],
         ],
+        /*
+         * Výjimky z minimálního vyměřovacího základu zdravotního pojištění
+         * (§ 3 odst. 8 a 9 zákona č. 592/1992 Sb.).
+         *
+         * Do téhle sekce dřív nevedla žádná zapisovací cesta: výpočet (tabulku
+         * čte HealthMinimumResolver přes snímek běhu) výjimky znal, ale zadat je
+         * nešlo. Státnímu pojištěnci, držiteli ZTP/P nebo OSVČ platící zálohy
+         * z minima proto mzda tiše dorovnávala pojistné do minima, které
+         * nedluží.
+         *
+         * Řada je `sparse` (výjimka je stav, který většina lidí nemá) a dělí se
+         * podle důvodu; překryv téhož důvodu odmítá validátor. Účinnost jde
+         * zadat po DNECH: § 3 odst. 9 písm. c) snižuje minimum poměrně podle
+         * kalendářních dnů, kdy se osoba stala státním pojištěncem nebo
+         * držitelem průkazu ZTP či ZTP/P, a HealthMinimumResolver po dnech
+         * počítá. Celoměsíční důvody (OSVČ, pěstoun: § 3 odst. 8 „po celé
+         * rozhodné období") hlídá resolver, ne zápis.
+         */
+        'health_minimum_reductions' => [
+            'section' => 'health',
+            'collection' => 'minimum_reductions',
+            'kind' => 'interval',
+            'timeline' => 'sparse',
+            'granularity' => 'day',
+            'fields' => ['reason', 'evidence_reference'],
+        ],
+        /*
+         * Vyměřovací základ u jiného zaměstnavatele za měsíc (§ 3 odst. 10:
+         * minimum se posuzuje z úhrnu základů a doplatek jde přes zvoleného
+         * zaměstnavatele). Měsíční evidence se na tyhle řádky odkazuje volbou
+         * plátce doplatku, takže se validují v jednom plánu s ní.
+         */
+        'health_other_employer_bases' => [
+            'section' => 'health',
+            'collection' => 'other_employer_bases',
+            'kind' => 'month',
+            'fields' => [
+                'employer_reference',
+                'assessment_base_minor_units',
+                'employment_from',
+                'employment_to',
+                'evidence_reference',
+            ],
+        ],
+        /*
+         * Důchodové údaje osoby (PayrollPensionStatus): den dosažení důchodového
+         * věku a pobíraný důchod. Jediný zdroj kódu D a odečtených dob pro roční
+         * evidenční list i měsíční hlášení JMHZ.
+         *
+         * Obě řady jsou `sparse` a zadávají se po DNECH (věk se dovršuje v den
+         * narozenin, důchod se přiznává od dne). Do snímku mzdového běhu
+         * nepatří (`section` = `pension`, viz PayrollPersonPensionEvidenceRepository),
+         * a proto je nezamyká ani hranice schválené mzdy (`frozen` = false):
+         * schválená mzda je nečetla a ELDP řez i evidenční list si hodnotu
+         * zmrazí sami ve chvíli sestavení. Opravit špatně zapsaný den tak jde
+         * i zpětně a projeví se jen v hlášení, které se teprve sestaví.
+         *
+         * `optional_payload`: starší volající (import, hromadné doplnění) sekce
+         * neposílají; chybějící klíč znamená „beze změny", ne „smazat vše".
+         */
+        'social_pension_age' => [
+            'section' => 'pension',
+            'collection' => 'age',
+            'kind' => 'interval',
+            'timeline' => 'sparse',
+            'granularity' => 'day',
+            'frozen' => false,
+            'optional_payload' => true,
+            'fields' => ['basis', 'evidence_reference'],
+        ],
+        'social_pensions' => [
+            'section' => 'pension',
+            'collection' => 'pensions',
+            'kind' => 'interval',
+            'timeline' => 'sparse',
+            'granularity' => 'day',
+            'frozen' => false,
+            'optional_payload' => true,
+            'fields' => [
+                'pension_type_code',
+                'early_retirement',
+                'reduced_retirement_age',
+                'evidence_reference',
+            ],
+        ],
     ];
 
     /**
@@ -263,6 +370,18 @@ final class PayrollPersonStatutoryEvidenceRepository
     ) {}
 
     /**
+     * Musí řada sekce navazovat den po dni (bez děr)? Hromadná doplnění podle
+     * toho volí začátek věty za skončenou poslední větou.
+     */
+    public static function isContiguous(string $section): bool
+    {
+        $spec = self::EDITABLE[$section]
+            ?? throw new InvalidArgumentException("Neznámá sekce zákonné evidence {$section}.");
+
+        return ($spec['timeline'] ?? 'contiguous') === 'contiguous';
+    }
+
+    /**
      * Tabulka editovatelné sekce — pro dotazy nad celou množinou osob
      * (hromadné doplnění evidence), aby jméno tabulky nežilo na dvou místech.
      */
@@ -271,7 +390,22 @@ final class PayrollPersonStatutoryEvidenceRepository
         $spec = self::EDITABLE[$section]
             ?? throw new InvalidArgumentException("Neznámá sekce zákonné evidence {$section}.");
 
-        return self::COLLECTIONS[$spec['section']][$spec['collection']]['table'];
+        return self::collectionOf($spec)['table'];
+    }
+
+    /**
+     * Tabulka a sloupce editovatelné sekce. Důchodové řady nejsou
+     * v `COLLECTIONS` (ty tvoří snímek mzdového běhu), drží je jejich čtecí
+     * repozitář.
+     *
+     * @param array{section:string,collection:string} $spec
+     * @return array{table:string,columns:string,order:string}
+     */
+    private static function collectionOf(array $spec): array
+    {
+        return $spec['section'] === 'pension'
+            ? PayrollPersonPensionEvidenceRepository::COLLECTIONS[$spec['collection']]
+            : self::COLLECTIONS[$spec['section']][$spec['collection']];
     }
 
     /** @return array<string,mixed>|null */
@@ -382,19 +516,38 @@ final class PayrollPersonStatutoryEvidenceRepository
             $sections[$key] = $this->editorRows($supplierId, $employeeId, $key);
         }
         $frozenThrough = $this->freeze->frozenThrough($supplierId);
+        try {
+            $snapshot = $this->snapshot($supplierId, $employeeId, $effectiveOn);
+        } catch (InvalidArgumentException) {
+            $snapshot = null;
+        }
 
         return [
             'employee_id' => $employeeId,
             'effective_on' => $effectiveOn,
             'frozen_through' => $frozenThrough,
+            // Co z evidence plyne, i když to žádný řádek nenese. Sleva na
+            // poplatníka vzniká podpisem prohlášení — editor ji ukazuje v sekci
+            // slev ze STEJNÉHO pravidla, podle kterého ji počítá mzda.
+            'derived' => [
+                'taxpayer_credit' => TaxpayerCreditEntitlement::fromDeclarationStatus(
+                    $snapshot['income_tax']['declaration']['status'] ?? null,
+                ),
+                // Jen nabídka pro formulář: zapisuje ji účetní, ne server.
+                'pension_age_suggestion' => $this->pensionAgeSuggestion($supplierId, $employeeId),
+                'tax_declaration_checks' => $this->taxDeclarationChecks(
+                    $supplierId,
+                    $employeeId,
+                    $sections['tax_declarations'],
+                ),
+            ],
             // Bez tohohle editor ví, že je historie zamčená, ale ne ČÍM —
             // uživatel by musel sám najít mzdový běh, který hranici drží,
             // a odejít ho otevřít jinam. Dotaz je stejně tak jako tak jeden.
             'frozen_runs' => $this->frozenRuns($supplierId, $frozenThrough),
             'sections' => $sections,
-            // Volba plátce doplatku minima se odkazuje na vyměřovací základ
-            // u jiného zaměstnavatele. Ten se tady needituje, ale bez jeho
-            // seznamu by uživatel v UI vybíral referenci naslepo.
+            // Starší klienti četli základy u jiného zaměstnavatele odsud,
+            // dokud nebyly editovatelnou sekcí (`health_other_employer_bases`).
             'other_employer_bases' => $this->rows(
                 sprintf(
                     'SELECT %s FROM %s WHERE supplier_id = ? AND employee_id = ?
@@ -405,7 +558,7 @@ final class PayrollPersonStatutoryEvidenceRepository
                 ),
                 [$supplierId, $employeeId],
             ),
-            'blockers' => $this->blockers($supplierId, $employeeId, $effectiveOn),
+            'blockers' => $this->blockers($snapshot, $effectiveOn),
         ];
     }
 
@@ -436,7 +589,8 @@ final class PayrollPersonStatutoryEvidenceRepository
      * 4. Účinnost se zadává po celých měsících. Čtecí cesta totiž vyhodnocuje
      *    evidenci k prvnímu dni měsíce (daně) nebo přes celý kalendářní měsíc
      *    (pojistné), takže změna uprostřed měsíce by se buď ztratila, nebo by
-     *    ve snímku vyrobila dvě současně platné verze.
+     *    ve snímku vyrobila dvě současně platné verze. Výjimkou jsou výjimky
+     *    z minima zdravotního pojištění, které se čtou po dnech (viz EDITABLE).
      *
      * @param array<string,mixed> $payload
      * @return array<string,mixed>
@@ -469,12 +623,16 @@ final class PayrollPersonStatutoryEvidenceRepository
                 foreach ($this->editorRows($supplierId, $employeeId, $key) as $row) {
                     $current[(int) $row['id']] = $row;
                 }
+                $input = ($spec['optional_payload'] ?? false) === true
+                    && !array_key_exists($key, is_array($payload['sections'] ?? null) ? $payload['sections'] : [])
+                    ? array_values($current)
+                    : $this->inputRows($payload, $key);
                 [$plans[$key], $deletions[$key]] = $this->planCollection(
                     $key,
                     $spec,
                     $current,
-                    $this->inputRows($payload, $key),
-                    $frozenThrough,
+                    $input,
+                    ($spec['frozen'] ?? true) ? $frozenThrough : null,
                 );
             }
 
@@ -484,14 +642,19 @@ final class PayrollPersonStatutoryEvidenceRepository
                         $key,
                         $plans[$key],
                         ($spec['timeline'] ?? 'contiguous') === 'contiguous',
+                        ($spec['granularity'] ?? 'month') === 'month',
                     );
                 }
             }
             $this->assertPlannedEvidenceIsValid(
-                $supplierId,
                 $employeeId,
                 $plans,
                 $effectiveOn,
+            );
+            $this->assertStudentCreditAgeLimits(
+                $supplierId,
+                $employeeId,
+                $plans['tax_credit_claims'],
             );
             $this->resolveHealthEvidenceDocuments($supplierId, $employeeId, $plans);
 
@@ -526,6 +689,9 @@ final class PayrollPersonStatutoryEvidenceRepository
 
             return $view;
         } catch (\Throwable $exception) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $exception)) {
+                throw $exception;
+            }
             if ($owns) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();
@@ -841,13 +1007,18 @@ final class PayrollPersonStatutoryEvidenceRepository
      * zmrazeném období), by jinak nešlo obejít a stránka by se stala
      * nepoužitelnou právě pro data, kvůli kterým vznikla.
      *
-     * Zarovnání na celé měsíce platí pro každou řadu; navazování jen pro tu,
-     * která musí pokrývat čas beze zbytku (`$contiguous`).
+     * Zarovnání na celé měsíce platí pro řadu zadávanou po měsících
+     * (`$monthAligned`); navazování jen pro tu, která musí pokrývat čas beze
+     * zbytku (`$contiguous`).
      *
      * @param list<array<string,mixed>> $plan
      */
-    private function assertTimeline(string $key, array $plan, bool $contiguous): void
-    {
+    private function assertTimeline(
+        string $key,
+        array $plan,
+        bool $contiguous,
+        bool $monthAligned = true,
+    ): void {
         $rows = $plan;
         usort(
             $rows,
@@ -858,7 +1029,7 @@ final class PayrollPersonStatutoryEvidenceRepository
         foreach ($rows as $row) {
             $from = (string) $row['effective_from'];
             $to = $row['effective_to'] === null ? null : (string) $row['effective_to'];
-            if ($row['touched'] === true) {
+            if ($row['touched'] === true && $monthAligned) {
                 $this->assertMonthAligned($key, $from, $to);
             }
             if (!$contiguous) {
@@ -934,13 +1105,14 @@ final class PayrollPersonStatutoryEvidenceRepository
      * každému začátku účinnosti — každý plánovaný řádek tak projde svou
      * typovou kontrolou aspoň jednou. Kolekce, do kterých editor nepíše, jdou
      * do kontroly prázdné: jinak by rozbitý řádek jiné agendy (třeba nároku na
-     * dítě) blokoval opravu prohlášení k dani. Výjimkou jsou základy u jiného
-     * zaměstnavatele — na ty se měsíční evidence přímo odkazuje.
+     * dítě) blokoval opravu prohlášení k dani. Základy u jiného zaměstnavatele,
+     * na které se měsíční evidence odkazuje, jsou editovatelná sekce, takže
+     * jdou do kontroly v PLÁNOVANÉ podobě. Volba plátce doplatku tak může
+     * ukazovat na základ zapsaný týmž uložením.
      *
      * @param array<string,list<array<string,mixed>>> $plans
      */
     private function assertPlannedEvidenceIsValid(
-        int $supplierId,
         int $employeeId,
         array $plans,
         string $effectiveOn,
@@ -950,14 +1122,7 @@ final class PayrollPersonStatutoryEvidenceRepository
                 'coverages' => [],
                 'minimum_reductions' => [],
                 'month_evidence' => [],
-                'other_employer_bases' => $this->rows(
-                    sprintf(
-                        'SELECT %s FROM %s WHERE supplier_id = ? AND employee_id = ?',
-                        self::COLLECTIONS['health']['other_employer_bases']['columns'],
-                        self::COLLECTIONS['health']['other_employer_bases']['table'],
-                    ),
-                    [$supplierId, $employeeId],
-                ),
+                'other_employer_bases' => [],
             ],
             'income_tax' => [
                 'declarations' => [],
@@ -987,9 +1152,14 @@ final class PayrollPersonStatutoryEvidenceRepository
             }
         }
 
+        $pension = $raw['pension'] ?? [];
+        unset($raw['pension']);
         foreach (array_keys($dates) as $date) {
             $this->validator->normalize($employeeId, (string) $date, $raw);
         }
+        // Důchodové řady nejsou časový snímek k datu: platí jako celek, a tak
+        // se ověří jednou a týmž pravidlem, kterým je čtou ELDP i JMHZ.
+        PayrollPensionStatus::normalize($pension['age'] ?? [], $pension['pensions'] ?? []);
     }
 
     /**
@@ -1114,7 +1284,7 @@ final class PayrollPersonStatutoryEvidenceRepository
     ): array {
         $counts = ['inserted' => 0, 'updated' => 0, 'deleted' => 0];
             foreach (self::EDITABLE as $key => $spec) {
-            $table = self::COLLECTIONS[$spec['section']][$spec['collection']]['table'];
+            $table = self::collectionOf($spec)['table'];
             $dateColumns = $spec['kind'] === 'month'
                 ? ['period_start']
                 : ['effective_from', 'effective_to'];
@@ -1199,15 +1369,11 @@ final class PayrollPersonStatutoryEvidenceRepository
      * naráz (i slevu důchodce vedle chybějící příslušnosti), takže účetní na
      * obou místech vidí týž seznam.
      *
+     * @param array<string,mixed>|null $snapshot snímek k datu; null = rozporný
      * @return list<string>
      */
-    private function blockers(int $supplierId, int $employeeId, string $effectiveOn): array
+    private function blockers(?array $snapshot, string $effectiveOn): array
     {
-        try {
-            $snapshot = $this->snapshot($supplierId, $employeeId, $effectiveOn);
-        } catch (InvalidArgumentException) {
-            return ['statutory_evidence_snapshot_missing_or_mismatched'];
-        }
         if ($snapshot === null) {
             return ['statutory_evidence_snapshot_missing_or_mismatched'];
         }
@@ -1230,11 +1396,18 @@ final class PayrollPersonStatutoryEvidenceRepository
             $blockers[] = 'social_jurisdiction_evidence_missing';
         } elseif (($jurisdiction['jurisdiction'] ?? null) === 'unverified') {
             $blockers[] = 'social_jurisdiction_evidence_unverified';
+        } elseif (($jurisdiction['jurisdiction'] ?? null) === 'foreign_regime_verified'
+            && ($jurisdiction['a1_status'] ?? null) === 'verified'
+        ) {
+            $monthEnd = (new \DateTimeImmutable($effectiveOn))->modify('last day of this month')->format('Y-m-d');
+            if (!\MyInvoice\Service\Payroll\SocialInsurance\SocialA1Coverage::coversMonth($jurisdiction, $monthEnd)) {
+                $blockers[] = 'social_a1_expired';
+            }
         }
+        // Chybějící záznam slevy pracujícího důchodce = sleva neuplatněná,
+        // stejně jako v PayrollRunStatutoryInputAssembler::socialPerson().
         $discount = $snapshot['social']['working_pensioner_discount'] ?? null;
-        if (!is_array($discount)) {
-            $blockers[] = 'working_pensioner_discount_evidence_missing';
-        } elseif (($discount['status'] ?? null) === 'unverified') {
+        if (is_array($discount) && ($discount['status'] ?? null) === 'unverified') {
             $blockers[] = 'working_pensioner_discount_evidence_unverified';
         }
         $coverage = $snapshot['health']['coverage'] ?? null;
@@ -1246,6 +1419,12 @@ final class PayrollPersonStatutoryEvidenceRepository
             }
             if (($coverage['insurer_status'] ?? null) === 'unverified') {
                 $blockers[] = 'health_insurer_evidence_unverified';
+            }
+        }
+        foreach ($snapshot['health']['minimum_reductions'] ?? [] as $reduction) {
+            if (is_array($reduction) && ($reduction['reason'] ?? null) === 'unverified') {
+                $blockers[] = 'health_minimum_reduction_unverified';
+                break;
             }
         }
 
@@ -1315,8 +1494,7 @@ final class PayrollPersonStatutoryEvidenceRepository
     /** @return list<array<string,mixed>> */
     private function editorRows(int $supplierId, int $employeeId, string $key): array
     {
-        $spec = self::EDITABLE[$key];
-        $collection = self::COLLECTIONS[$spec['section']][$spec['collection']];
+        $collection = self::collectionOf(self::EDITABLE[$key]);
 
         return $this->rows(
             sprintf(
@@ -1385,6 +1563,11 @@ final class PayrollPersonStatutoryEvidenceRepository
                 continue;
             }
             $value = $row[$field] ?? null;
+            // Celé číslo (vyměřovací základ v haléřích) přichází z editoru
+            // i od serverových volajících, kteří posílají zpět řádky editorView.
+            if (is_int($value)) {
+                $value = (string) $value;
+            }
             if ($value !== null && !is_string($value)) {
                 throw new InvalidArgumentException(sprintf(
                     'Pole „%s“ v %d. záznamu evidence „%s“ musí být text nebo null.',
@@ -1532,6 +1715,179 @@ final class PayrollPersonStatutoryEvidenceRepository
         $statement->execute([$supplierId, $employeeId, $id]);
 
         return (int) $statement->fetchColumn();
+    }
+
+    /**
+     * Věková hranice slevy na studenta (§ 35bc odst. 2 ZDP) podle data narození.
+     *
+     * Validátor evidence vidí jen řádek, ne osobu, a datum narození do snímku
+     * mzdového běhu nepatří. Kontrola proto stojí na zápisové cestě: interval
+     * nároku je interval PODMÍNEK ({@see \MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementClaimMonths}),
+     * takže když se sem nedostane měsíc po dovršení věku, nedostane se ani do
+     * měsíčního výpočtu, ani do ročního zúčtování. Podmínky drží
+     * {@see StudentTaxCredit}.
+     *
+     * @param list<array<string,mixed>> $plan
+     */
+    private function assertStudentCreditAgeLimits(int $supplierId, int $employeeId, array $plan): void
+    {
+        $birthDate = false;
+        foreach ($plan as $row) {
+            $kind = TaxCreditKind::tryFrom((string) ($row['values']['credit_kind'] ?? ''));
+            if ($row['touched'] !== true || $kind === null || !StudentTaxCredit::isStudent($kind)) {
+                continue;
+            }
+            if ($birthDate === false) {
+                $birthDate = $this->birthDate($supplierId, $employeeId);
+            }
+            $problem = StudentTaxCredit::intervalProblem(
+                $kind,
+                (string) $row['effective_from'],
+                $row['effective_to'] === null ? null : (string) $row['effective_to'],
+                $birthDate,
+            );
+            if ($problem !== null) {
+                throw new InvalidArgumentException($problem);
+            }
+        }
+    }
+
+    /**
+     * Datum narození z poslední identity osoby, jinak z karty zaměstnance
+     * (tam je jen jako náhrada chybějícího rodného čísla).
+     */
+    private function birthDate(int $supplierId, int $employeeId): ?string
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT COALESCE(
+                        (SELECT identity.birth_date
+                           FROM payroll_person_identity_history identity
+                          WHERE identity.supplier_id = employee.supplier_id
+                            AND identity.employee_id = employee.id
+                            AND identity.birth_date IS NOT NULL
+                          ORDER BY identity.effective_from DESC, identity.id DESC
+                          LIMIT 1),
+                        employee.birth_date
+                    )
+               FROM payroll_employees employee
+              WHERE employee.supplier_id = ? AND employee.id = ?'
+        );
+        $statement->execute([$supplierId, $employeeId]);
+        $value = $statement->fetchColumn();
+
+        return is_string($value) && $value !== '' ? $value : null;
+    }
+
+    /**
+     * Den dosažení důchodového věku, který z data narození a pohlaví plyne
+     * jednoznačně ({@see PayrollPensionAgeTable}); jinak `null`.
+     */
+    private function pensionAgeSuggestion(int $supplierId, int $employeeId): ?string
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT birth_date, sex FROM payroll_person_identity_history
+              WHERE supplier_id = ? AND employee_id = ? AND birth_date IS NOT NULL
+              ORDER BY effective_from DESC, id DESC
+              LIMIT 1'
+        );
+        $statement->execute([$supplierId, $employeeId]);
+        $identity = $statement->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($identity)) {
+            return null;
+        }
+
+        return PayrollPensionAgeTable::suggest(
+            (string) $identity['birth_date'],
+            $identity['sex'] === null ? null : (string) $identity['sex'],
+        );
+    }
+
+    /**
+     * Skutečné dny nástupu vztahů osob u plátce (bez nenastoupených), vstup
+     * pro lhůtu 30 dnů po nástupu ({@see TaxDeclarationEffectiveMonth}).
+     *
+     * @param list<int> $employeeIds
+     * @return array<int,list<string>> klíčováno ID osoby
+     */
+    public function employmentStarts(int $supplierId, array $employeeIds): array
+    {
+        $starts = [];
+        foreach (array_chunk($employeeIds, self::CHUNK_SIZE) as $chunk) {
+            $in = implode(', ', array_fill(0, count($chunk), '?'));
+            foreach ($this->rows(
+                "SELECT employee_id, COALESCE(actual_start_date, start_date) AS started_on
+                   FROM payroll_employments
+                  WHERE supplier_id = ? AND employee_id IN ({$in})
+                    AND status <> 'no_show'
+                    AND COALESCE(actual_start_date, start_date) IS NOT NULL",
+                [$supplierId, ...$chunk],
+            ) as $row) {
+                $starts[(int) $row['employee_id']][] = (string) $row['started_on'];
+            }
+        }
+
+        return $starts;
+    }
+
+    /**
+     * První měsíc prohlášení poplatníka podepsaného k danému dni (§ 38k ZDP)
+     * pro formulář zákonné evidence: nástupy osoby a hranici schválené mzdy
+     * dodá evidence, pravidlo drží {@see TaxDeclarationEffectiveMonth}.
+     *
+     * @return array{
+     *     signed_on:string,tax_year:int,legal_from:string,basis:string,entry:?string,
+     *     open_from:string,frozen:bool,frozen_through:?string
+     * }|null null = osoba firmě nepatří
+     */
+    public function taxDeclarationStart(int $supplierId, int $employeeId, string $signedOn): ?array
+    {
+        if (!$this->employeeExists($supplierId, $employeeId)) {
+            return null;
+        }
+        $frozenThrough = $this->freeze->frozenThrough($supplierId);
+
+        return ['signed_on' => $signedOn]
+            + TaxDeclarationEffectiveMonth::forSignature(
+                $signedOn,
+                $this->employmentStarts($supplierId, [$employeeId])[$employeeId] ?? [],
+                $frozenThrough,
+            )
+            + ['frozen_through' => $frozenThrough];
+    }
+
+    /**
+     * Rozpor podepsaných vět prohlášení se zákonným prvním měsícem
+     * (§ 38k ZDP). Jen upozornění pro editor: větu uloží účetní, jak ji
+     * zadala, protože může mít doklad, který server nezná.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array{id:int,legal_from:?string,basis:string,warning:string}>
+     */
+    private function taxDeclarationChecks(int $supplierId, int $employeeId, array $rows): array
+    {
+        $signed = array_filter(
+            $rows,
+            static fn (array $row): bool => ($row['status'] ?? null) === 'signed'
+                && is_string($row['signed_on'] ?? null)
+                && $row['signed_on'] !== '',
+        );
+        if ($signed === []) {
+            return [];
+        }
+        $starts = $this->employmentStarts($supplierId, [$employeeId])[$employeeId] ?? [];
+        $checks = [];
+        foreach ($signed as $row) {
+            $check = TaxDeclarationEffectiveMonth::check(
+                (string) $row['effective_from'],
+                (string) $row['signed_on'],
+                $starts,
+            );
+            if ($check['warning'] !== null) {
+                $checks[] = ['id' => (int) $row['id']] + $check;
+            }
+        }
+
+        return $checks;
     }
 
     private function employeeExists(int $supplierId, int $employeeId): bool

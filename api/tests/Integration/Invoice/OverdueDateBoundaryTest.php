@@ -13,6 +13,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Service\Invoice\OverduePolicy;
 use MyInvoice\Service\Invoice\ReminderService;
 use MyInvoice\Service\Mail\Mailer;
@@ -45,7 +46,7 @@ final class OverdueDateBoundaryTest extends TestCase
         if (!is_file(dirname(__DIR__, 4) . '/cfg.php')) {
             self::markTestSkipped('Test vyžaduje nakonfigurovanou testovací DB.');
         }
-        $this->container = Bootstrap::buildApp()->getContainer();
+        $this->container = Bootstrap::buildContainer();
         $this->pdo = $this->container->get(Connection::class)->pdo();
         $this->pdo->beginTransaction();
         $sourceId = (int) $this->pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn();
@@ -168,7 +169,10 @@ final class OverdueDateBoundaryTest extends TestCase
     private function assertSummary(string $actionClass, int $id, int $count): void
     {
         $request = new ServerRequestFactory()->createServerRequest('GET', '/')
-            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId);
+            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+            ->withAttribute('auth.effective_role', new EffectiveRole(0, 'Synthetic summary reader', 'staff', true, [
+                'clients' => 1, 'projects' => 1, 'invoices' => 1,
+            ]));
         $response = ($this->container->get($actionClass))($request, new Response(), ['id' => $id]);
         self::assertSame(200, $response->getStatusCode());
         $data = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);

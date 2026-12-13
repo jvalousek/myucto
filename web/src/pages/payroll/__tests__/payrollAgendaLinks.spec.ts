@@ -7,8 +7,7 @@ import {
   payrollQueryId,
   payrollQueryValue,
 } from '@/pages/payroll/payrollAgendaLinks'
-import cs from '@/i18n/cs.json'
-import en from '@/i18n/en.json'
+import { cs, en } from '../../../../tests/locales'
 
 /**
  * Katalog agend je kontrakt mezi kartou zaměstnance, routerem a backendem.
@@ -65,6 +64,7 @@ describe('payrollAgendaLinks', () => {
       // občasné agendy
       'components', 'travel', 'average_earnings',
       'deduction_agreements', 'enforcement', 'insolvency',
+      'personnel_file',
       // výstupy
       'documents', 'annual_settlement',
     ])

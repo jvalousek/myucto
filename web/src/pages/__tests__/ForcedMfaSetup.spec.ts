@@ -9,14 +9,24 @@ import { flushPromises, mount } from '@vue/test-utils'
  */
 const m = vi.hoisted(() => ({
   dismissMfaOffer: vi.fn(),
+  pendingDomainLogin: vi.fn(() => false),
+  authorizeDomainLogin: vi.fn(),
   totpSetup: vi.fn(),
   totpEnable: vi.fn(),
+  ownedCsrf: vi.fn<() => string | null>(() => null),
+  advanceSession: vi.fn(),
+  setSessionCsrfToken: vi.fn(),
   passkeyStepUpOptions: vi.fn(),
   passkeyStepUpVerify: vi.fn(),
+  passkeyRegisterOptions: vi.fn(),
+  passkeyRegisterVerify: vi.fn(),
+  passkeyTestOptions: vi.fn(),
+  passkeyTestVerify: vi.fn(),
   getCredential: vi.fn(),
   refresh: vi.fn(),
   logout: vi.fn(),
   replace: vi.fn(),
+  query: {} as Record<string, unknown>,
   store: {
     user: { totp_enabled: false } as Record<string, unknown>,
     allowedMfaMethods: ['totp'] as Array<'passkey' | 'totp'>,
@@ -37,8 +47,10 @@ vi.mock('@/api/auth', () => ({
     totpSetup: m.totpSetup,
     totpEnable: m.totpEnable,
     totpStepUp: vi.fn(),
-    passkeyRegisterOptions: vi.fn(),
-    passkeyRegisterVerify: vi.fn(),
+    passkeyRegisterOptions: m.passkeyRegisterOptions,
+    passkeyRegisterVerify: m.passkeyRegisterVerify,
+    passkeyTestOptions: m.passkeyTestOptions,
+    passkeyTestVerify: m.passkeyTestVerify,
     passkeyStepUpOptions: m.passkeyStepUpOptions,
     passkeyStepUpVerify: m.passkeyStepUpVerify,
   },
@@ -48,7 +60,7 @@ vi.mock('@/stores/auth', () => ({
     ...m.store,
     refresh: m.refresh,
     logout: m.logout,
-    setSessionCsrfToken: vi.fn(),
+    setSessionCsrfToken: m.setSessionCsrfToken,
   }),
 }))
 vi.mock('@/stores/sessionSecurity', () => ({
@@ -61,11 +73,15 @@ vi.mock('@/security/webauthn', () => ({
   webAuthnErrorKey: () => null,
 }))
 vi.mock('@/security/domainLogin', () => ({
-  hasPendingCanonicalDomainLogin: () => false,
-  authorizePendingDomainLogin: vi.fn(),
+  canonicalDomainLoginSessionCsrf: m.ownedCsrf,
+  advanceCanonicalDomainLoginSession: m.advanceSession,
+  hasPendingCanonicalDomainLogin: m.pendingDomainLogin,
+  authorizePendingDomainLogin: m.authorizeDomainLogin,
+  isDomainLoginConfirmationRequired: (e: any) => e?.response?.data?.error?.code === 'domain_login_confirmation_required',
+  pendingCanonicalDomainLoginQuery: () => ({ domain_login_request: 'r'.repeat(43), state: 's'.repeat(43) }),
 }))
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: {} }),
+  useRoute: () => ({ query: m.query }),
   useRouter: () => ({ replace: m.replace }),
 }))
 vi.mock('vue-i18n', () => ({
@@ -81,11 +97,14 @@ const mountPage = () => mount(ForcedMfaSetup)
 beforeEach(() => {
   rememberTotpEnrollment(null)
   vi.clearAllMocks()
+  m.ownedCsrf.mockReturnValue(null)
+  m.pendingDomainLogin.mockReturnValue(false)
   m.store.user = { totp_enabled: false }
   m.store.allowedMfaMethods = ['totp']
   m.store.mustSetupMfa = false
   m.store.mustSetupTotp = false
   m.store.shouldOfferMfa = false
+  m.query = {}
   m.totpSetup.mockResolvedValue({ secret: 'S', uri: 'otpauth://x', qr_data_uri: 'data:,' })
 })
 
@@ -164,6 +183,25 @@ describe('ForcedMfaSetup — dobrovolná nabídka vs. vynucené MFA', () => {
     // Bez serverového zápisu by se nabídka vrátila při dalším přihlášení.
     expect(m.dismissMfaOffer).toHaveBeenCalledTimes(1)
     expect(m.replace).toHaveBeenCalledWith('/')
+  })
+
+  it('po nastavení pokračuje jen na ověřený návrat do mobilní aplikace', async () => {
+    const mobile = `/oauth/continue?${new URLSearchParams({ target: `/api/auth/mobile/authorize?${new URLSearchParams({
+      provider: 'google', state: 'a'.repeat(64), code_challenge: 'c'.repeat(43), redirect_uri: 'myucto://oauth/callback',
+    })}` })}`
+    m.store.shouldOfferMfa = true
+    m.dismissMfaOffer.mockResolvedValue({ dismissed: true })
+    for (const [returnTo, expected] of [[mobile, mobile], ['/invoices', '/'], ['https://example.test/x', '/'],
+      [mobile.replace('myucto%253A', 'https%253A'), '/']]) {
+      m.replace.mockClear()
+      m.query = { return_to: returnTo }
+      const wrapper = mountPage()
+      await flushPromises()
+      await wrapper.get('[data-test="mfa-skip"]').trigger('click')
+      await flushPromises()
+      expect(m.replace).toHaveBeenCalledWith(expected)
+      wrapper.unmount()
+    }
   })
 
   it('selhání zápisu uživatele do aplikace nepustí a chybu ukáže', async () => {
@@ -270,5 +308,127 @@ describe('ForcedMfaSetup — TOTP vyžaduje čerstvé ověření', () => {
     expect(wrapper.text()).toContain('mfa_setup.already_enabled_relogin')
     expect(wrapper.find('[data-test="mfa-logout"]').exists()).toBe(true)
     expect(m.replace).not.toHaveBeenCalledWith('/')
+  })
+})
+
+
+describe('ForcedMfaSetup — owned portal session rotation', () => {
+  it('binds TOTP completion to the owned session and advances ownership before refresh', async () => {
+    m.ownedCsrf.mockReturnValue('owned')
+    m.totpEnable.mockResolvedValue({ enabled: true, csrf_token: 'rotated' })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[data-test="totp-current-password"]').setValue('Synthetic-test-password-42')
+    await wrapper.get('[data-test="totp-start"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[autocomplete="one-time-code"]')
+    await input.setValue('123456')
+    await input.trigger('keydown.enter')
+    await flushPromises()
+    expect(m.totpEnable).toHaveBeenCalledWith('123456', 'owned')
+    expect(m.advanceSession).toHaveBeenCalledWith('owned', 'rotated')
+    expect(m.setSessionCsrfToken).toHaveBeenCalledWith('rotated')
+    expect(m.advanceSession.mock.invocationCallOrder[0]).toBeLessThan(m.refresh.mock.invocationCallOrder.at(-1)!)
+    wrapper.unmount()
+  })
+})
+
+
+describe('ForcedMfaSetup — portal return after saving recovery codes', () => {
+  it('shows cleanup failure and allows another confirmation without repeating enrollment', async () => {
+    m.refresh.mockResolvedValue(true)
+    m.totpEnable.mockResolvedValue({ enabled: true, recovery_codes: ['AAAA-BBBB'] })
+    m.authorizeDomainLogin.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(true)
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[data-test="totp-current-password"]').setValue('Synthetic-test-password-42')
+    await wrapper.get('[data-test="totp-start"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[autocomplete="one-time-code"]')
+    await input.setValue('123456')
+    await input.trigger('keydown.enter')
+    await flushPromises()
+    m.pendingDomainLogin.mockReturnValue(true)
+    await wrapper.get('[data-recovery-once-confirm]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('domain_login.authorize_failed')
+    expect(wrapper.get('[data-recovery-once-confirm]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-recovery-once-confirm]').trigger('click')
+    await flushPromises()
+    expect(m.authorizeDomainLogin).toHaveBeenCalledTimes(2)
+    expect(m.totpEnable).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('nepotvrzené předání přihlášení pošle na potvrzovací obrazovku přihlášení', async () => {
+    m.refresh.mockResolvedValue(true)
+    m.totpEnable.mockResolvedValue({ enabled: true, recovery_codes: ['AAAA-BBBB'] })
+    m.authorizeDomainLogin.mockRejectedValueOnce({
+      response: { status: 409, data: { error: { code: 'domain_login_confirmation_required' } } },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[data-test="totp-current-password"]').setValue('Synthetic-test-password-42')
+    await wrapper.get('[data-test="totp-start"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[autocomplete="one-time-code"]')
+    await input.setValue('123456')
+    await input.trigger('keydown.enter')
+    await flushPromises()
+    m.pendingDomainLogin.mockReturnValue(true)
+    await wrapper.get('[data-recovery-once-confirm]').trigger('click')
+    await flushPromises()
+    expect(m.replace).toHaveBeenCalledWith({
+      name: 'login',
+      query: { domain_login_request: 'r'.repeat(43), state: 's'.repeat(43) },
+    })
+    expect(wrapper.text()).not.toContain('domain_login.authorize_failed')
+    wrapper.unmount()
+  })
+
+  it('klíč, který po registraci neprojde ověřením, odvolá a do aplikace nepustí', async () => {
+    m.store.allowedMfaMethods = ['passkey']
+    m.store.mustSetupMfa = true
+    m.passkeyRegisterOptions.mockResolvedValue({ flow_token: 'reg-flow', public_key: {} })
+    m.passkeyRegisterVerify.mockResolvedValue({ credential: { id: 9 } })
+    m.passkeyTestOptions.mockResolvedValue({ flow_token: 'test-flow', public_key: {} })
+    m.getCredential.mockResolvedValue({ id: 'assertion' })
+    m.passkeyTestVerify.mockRejectedValue({ response: { data: { error: { code: 'passkey_test_failed', revoked: true } } } })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('input[type="password"]').setValue('Synthetic-password-42')
+    const create = wrapper.findAll('button').find(b => b.text() === 'mfa_setup.create_passkey')!
+    await create.trigger('click')
+    await flushPromises()
+
+    expect(m.passkeyTestVerify).toHaveBeenCalledWith(9, 'test-flow', { id: 'assertion' })
+    expect(wrapper.text()).toContain('passkeys.test_revoked')
+    expect(m.replace).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('po odvolaném klíči ukáže záložní kódy a po potvrzení nabídne nový pokus', async () => {
+    m.store.allowedMfaMethods = ['passkey']
+    m.store.mustSetupMfa = true
+    m.passkeyRegisterOptions.mockResolvedValue({ flow_token: 'reg-flow', public_key: {} })
+    m.passkeyRegisterVerify.mockResolvedValue({ credential: { id: 9 }, recovery_codes: ['AAAA-BBBB'] })
+    m.passkeyTestOptions.mockResolvedValue({ flow_token: 'test-flow', public_key: {} })
+    m.getCredential.mockResolvedValue({ id: 'assertion' })
+    m.passkeyTestVerify.mockRejectedValue({ response: { data: { error: { code: 'passkey_test_failed', revoked: true } } } })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('input[type="password"]').setValue('Synthetic-password-42')
+    await wrapper.findAll('button').find(b => b.text() === 'mfa_setup.create_passkey')!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-recovery-once-confirm]').trigger('click')
+    await flushPromises()
+
+    expect(m.replace).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-recovery-once-confirm]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(b => b.text() === 'mfa_setup.create_passkey')).toBe(true)
+    expect(wrapper.text()).toContain('passkeys.test_revoked')
+    wrapper.unmount()
   })
 })

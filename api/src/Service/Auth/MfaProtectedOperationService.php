@@ -118,6 +118,9 @@ final class MfaProtectedOperationService
         string $scope,
         ?\DateTimeImmutable $expiresAt,
         bool $allowPayrollSubmissionDocs = false,
+        bool $allowIssuedInvoiceEdit = false,
+        bool $allowSystemWrite = false,
+        ?int $roleId = null,
     ): array {
         $pdo = $this->db->pdo();
         $pdo->beginTransaction();
@@ -141,6 +144,9 @@ final class MfaProtectedOperationService
                 $scope,
                 $expiresAt,
                 $allowPayrollSubmissionDocs,
+                allowIssuedInvoiceEdit: $allowIssuedInvoiceEdit,
+                allowSystemWrite: $allowSystemWrite,
+                roleId: $roleId,
             );
             $pdo->commit();
             return $token;

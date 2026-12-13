@@ -22,6 +22,21 @@
 {% set currency_symbols = {'CZK': 'Kč', 'EUR': '€', 'USD': '$', 'GBP': '£', 'PLN': 'zł', 'HUF': 'Ft'} %}
 {% set currency_symbol = currency_symbols[invoice.currency]|default(invoice.currency) %}
 
+{# Název formy úhrady, stejné texty jako editor (i18n `payment_method.*`, MyÚčto 7.0). #}
+{% set payment_method_label = {
+     'bank_transfer': t('Převodem', 'Bank transfer'),
+     'direct_debit': t('Inkasem', 'Direct debit'),
+     'card': t('Platební karta', 'Card'),
+     'cash': t('Hotově', 'Cash'),
+     'cash_on_delivery': t('Dobírkou', 'Cash on delivery'),
+     'offset': t('Zápočtem', 'Offset'),
+     'other': t('Jiný způsob', 'Other'),
+   }[payment_method] ?? t('Převodem', 'Bank transfer') %}
+{# Formy, u kterých odběratel neposílá peníze převodem na náš účet: pruh ukáže jen
+   větu o způsobu úhrady, bez bankovního spojení a QR. #}
+{% set pays_without_bank = payment_method in ['card', 'cash', 'direct_debit', 'cash_on_delivery', 'offset'] %}
+{% set _is_calendar = invoice.invoice_type in ['rent_calendar', 'advance_calendar'] %}
+
 {# ─── PATIČKA (každá stránka) ───
    Zápis v rejstříku, kdo doklad vystavil, a číslo strany. „Vystavil(a)" bere
    autora dokladu (invoices.created_by), NE aktuálně přihlášeného uživatele:
@@ -137,6 +152,9 @@
 
       {# Blok odběratele stojí ve VLASTNÍ jednobuňkové tabulce — viz .party-block
          ve stylopisu. Bez ní by mu mPDF sebral proklad. #}
+      {# Zjednodušený doklad (§ 30) bez odběratele: systémový koncový zákazník se
+         netiskne, totéž při volbě „netisknout odběratele" (hide_customer). #}
+      {% if not client.is_walk_in|default(false) and not hide_customer|default(false) %}
       <table class="party-block"><tr><td>
       <div class="party-label">{{ t('Odběratel', 'Customer') }}</div>
       <div class="party-name">{{ client.company_name }}</div>
@@ -166,6 +184,7 @@
         {% endif %}
       </div>
       </td></tr></table>
+      {% endif %}
     </td>
   </tr>
   {# Způsob úhrady je DRUHÝ ŘÁDEK téže tabulky, ne samostatný blok pod ní: dělicí
@@ -174,12 +193,7 @@
   <tr>
     <td class="paymethod-left">
       <span class="paymethod-label">{{ t('Způsob úhrady', 'Payment method') }}:</span>
-      <span class="paymethod-value">
-        {%- if payment_method == 'card' -%}{{ t('Platební karta', 'Card') }}
-        {%- elseif payment_method == 'cash' -%}{{ t('Hotově', 'Cash') }}
-        {%- elseif payment_method == 'other' -%}{{ t('Jiný způsob', 'Other') }}
-        {%- else -%}{{ t('Převodem', 'Bank transfer') }}{%- endif -%}
-      </span>
+      <span class="paymethod-value">{{ payment_method_label }}</span>
     </td>
     <td></td>
   </tr>
@@ -190,14 +204,19 @@
    uhrazené faktury, kde v prvním sloupci místo účtu stojí věta o způsobu úhrady.
    Dvě věci, kvůli kterým příjemce doklad otevírá (kam a do kdy), tak mají stálé místo. #}
 {% set _vs = payment_varsymbol|default(invoice.varsymbol) %}
-{% set _show_bank = bank and not is_paid and payment_method == 'bank_transfer' %}
+{% set _show_bank = bank and not is_paid and payment_method == 'bank_transfer' and refund_amount is null %}
+{% set _foreign_code = bank ? bank.foreign_bank_code|default(null) : null %}
 <table class="payband">
   <tr>
     <td class="payband-bank">
       {% if _show_bank %}
         <div class="payband-title">{{ t('Bankovní účet', 'Bank account') }}</div>
         {% if bank.account_number %}
-          <div class="payband-line">{{ bank.account_number }}{% if bank.bank_code %}/{{ bank.bank_code }}{% endif %}</div>
+          <div class="payband-line">{{ bank.account_number }}{% if bank.bank_code and not _foreign_code %}/{{ bank.bank_code }}{% endif %}</div>
+        {% endif %}
+        {# Zahraniční účet: kód banky / sort code zvlášť, ne za lomítkem (MyÚčto 7.0). #}
+        {% if _foreign_code %}
+          <div class="payband-line">{{ _foreign_code.label == 'sort_code' ? 'Sort code' : t('Kód banky', 'Bank code') }}: {{ _foreign_code.value }}</div>
         {% endif %}
         {# IBAN po čtveřicích — tak ho sází předloha i banky. Přepis z papíru se
            takhle dá kontrolovat po skupinách, souvislých 24 znaků ne. #}
@@ -210,7 +229,17 @@
       {% else %}
         <div class="payband-title">{{ t('Úhrada', 'Payment') }}</div>
         <div class="payband-note">
-          {%- if is_paid -%}
+          {%- if refund_amount is not null -%}
+            {#- Vyúčtování s výsledkem k vyplacení: peníze posíláme my. -#}
+            {%- if payment_method == 'cash' -%}
+              {%- if is_paid %}{{ t('Vyplaceno v hotovosti.', 'Paid out in cash.') }}{% else %}{{ t('Částku vám vyplatíme v hotovosti.', 'We will pay the amount out to you in cash.') }}{% endif -%}
+            {%- elseif is_paid -%}
+              {{ t('Částka vám byla vrácena převodem', 'The amount has been refunded to you by bank transfer') }}
+              {%- if invoice.paid_at %} {{ invoice.paid_at|date(date_format) }}{% endif -%}.
+            {%- else -%}
+              {{ t('Částku vám vrátíme převodem', 'We will refund the amount by bank transfer') }}<br>{{ t('pod variabilním symbolem', 'under variable symbol') }} {{ _vs }}.
+            {%- endif -%}
+          {%- elseif is_paid -%}
             {{ t('Uhrazeno', 'Paid') }}
             {%- if invoice.paid_at %} {{ invoice.paid_at|date(date_format) }}{% endif -%}
             . {{ t('Neplaťte prosím znovu.', 'Please do not pay again.') }}
@@ -218,6 +247,12 @@
             {{ t('Platební kartou. Bankovní převod ani QR se nepoužije.', 'By card. Bank transfer and QR are not used.') }}
           {%- elseif payment_method == 'cash' -%}
             {{ t('V hotovosti.', 'In cash.') }}
+          {%- elseif payment_method == 'direct_debit' -%}
+            {{ t('Inkasem z vašeho účtu. Neplaťte prosím převodem.', 'By direct debit from your account. Please do not pay by transfer.') }}
+          {%- elseif payment_method == 'cash_on_delivery' -%}
+            {{ t('Dobírkou při převzetí zásilky.', 'Cash on delivery.') }}
+          {%- elseif payment_method == 'offset' -%}
+            {{ t('Zápočtem vzájemných pohledávek.', 'By offset of mutual receivables.') }}
           {%- else -%}
             {{ t('Dohodnutým způsobem.', 'As agreed.') }}
           {%- endif -%}
@@ -252,7 +287,15 @@
           <td class="pair-label">{{ t('vystavení', 'issued') }}:</td>
           <td class="pair-value">{{ invoice.issue_date|date(date_format) }}</td>
         </tr>
-        {% if supplier.is_vat_payer and invoice.tax_date and invoice.invoice_type != 'proforma' %}
+        {# Splátkový a zálohový kalendář DUZP v hlavičce nemá — nese ho každá splátka
+           v rozpisu; místo něj odkaz na smlouvu (MyÚčto 7.0). #}
+        {% if supplier.is_vat_payer and _is_calendar and invoice.calendar_contract_ref %}
+        <tr>
+          <td class="pair-label">{{ t('smlouva', 'contract') }}:</td>
+          <td class="pair-value">{{ invoice.calendar_contract_ref }}</td>
+        </tr>
+        {% endif %}
+        {% if supplier.is_vat_payer and not _is_calendar and invoice.tax_date and invoice.invoice_type != 'proforma' %}
         <tr>
           <td class="pair-label">{{ t('DUZP', 'tax point') }}:</td>
           <td class="pair-value">{{ invoice.tax_date|date(date_format) }}</td>
@@ -283,22 +326,38 @@
 {% endif %}
 
 {# ─── POLOŽKY ─── #}
-{% set _zakazka_meta = invoice.project_name or invoice.project_number or invoice.contract_number %}
-<table class="items">
+{% set _order_in_note = invoice.supplier_order_number and ('Objednávka: ' ~ invoice.supplier_order_number) in invoice.note_below_items|default('') %}
+{% set _show_order = invoice.supplier_order_number and not _order_in_note %}
+{% set _zakazka_meta = invoice.project_name or invoice.project_number or invoice.contract_number or _show_order %}
+{# Volby firmy z MyÚčto 7.0: kód položky jako první sloupec, skrytý sloupec „Celkem"
+   s DPH u plátce a sleva z ceníkové ceny (dva sloupce navíc, jen když ji má aspoň
+   jeden řádek). Šířku si sloupce berou z popisu, ostatní osy mřížky drží. #}
+{% set show_item_code = supplier.invoice_pdf_show_item_code|default(false) %}
+{% set hide_gross = supplier.is_vat_payer and supplier.invoice_pdf_hide_item_with_vat|default(false) %}
+{% set ld = line_discount_columns|default(false) %}
+{% set desc_w = (supplier.is_vat_payer ? 44 : 62) + (hide_gross ? 12 : 0) - (show_item_code ? 10 : 0) - (ld ? 19 : 0) %}
+{% set item_cols = (supplier.is_vat_payer ? 7 : 5) + (ld ? 2 : 0) + (show_item_code ? 1 : 0) - (hide_gross ? 1 : 0) %}
+<table class="items{% if ld %} items-ld{% endif %}">
   <thead>
     <tr>
-      {% if supplier.is_vat_payer %}
-      <th style="width:44%">{{ t('Označení dodávky', 'Description of supply') }}</th>
+      {% if show_item_code %}
+      <th class="nowrap" style="width:10%">{{ t('Kód', 'Code') }}</th>
+      {% endif %}
+      <th style="width:{{ desc_w }}%">{{ t('Označení dodávky', 'Description of supply') }}</th>
       <th class="num nowrap" style="width:8%">{{ t('Počet', 'Qty') }}</th>
       <th class="nowrap" style="width:5%">{{ t('m. j.', 'unit') }}</th>
+      {% if ld %}
+      <th class="num" style="width:12%">{{ t('Cena před slevou', 'Price before discount') }}</th>
+      <th class="num nowrap" style="width:7%">{{ t('Sleva', 'Discount') }}</th>
+      {% endif %}
+      {% if supplier.is_vat_payer %}
       <th class="num nowrap" style="width:14%">{{ t('Cena za m.j.', 'Unit price') }}</th>
       <th class="center nowrap" style="width:6%">{{ t('DPH', 'VAT') }}</th>
       <th class="num nowrap" style="width:11%">{{ t('Bez DPH', 'Excl. VAT') }}</th>
+      {% if not hide_gross %}
       <th class="num nowrap" style="width:12%">{{ t('Celkem', 'Total') }}</th>
+      {% endif %}
       {% else %}
-      <th style="width:62%">{{ t('Označení dodávky', 'Description of supply') }}</th>
-      <th class="num nowrap" style="width:8%">{{ t('Počet', 'Qty') }}</th>
-      <th class="nowrap" style="width:5%">{{ t('m. j.', 'unit') }}</th>
       <th class="num nowrap" style="width:12%">{{ t('Cena za m.j.', 'Unit price') }}</th>
       {# RC doklad neplátce/IO: částky jsou základ daně (samovyměří odběratel) —
          sloupec to musí říct, neutrální „Celkem" by byl nejednoznačný. #}
@@ -312,7 +371,17 @@
   </thead>
   <tbody>
     {% for item in invoice.items %}
+    {# Textový řádek (item_kind 'text'): jen popis přes celou šířku tabulky, bez částek. #}
+    {% if item.item_kind == 'text' %}
+    <tr class="text-row">
+      <td colspan="{{ item_cols }}">{{ item.description|nl2br }}</td>
+    </tr>
+    {% else %}
     <tr{% if item.item_kind == 'discount' %} class="discount-row"{% endif %}>
+      {% if show_item_code %}
+      {# Snímek kódu karty nebo kód z importu (invoice_items.seller_item_code). #}
+      <td class="item-code">{{ item.seller_item_code|default(item.stock_item_code|default('')) }}</td>
+      {% endif %}
       {# Když má faktura výkaz víceprací, je proklikávací (podtržený) odkaz na stránku
          s výkazem JEN položka výkazu — tj. ta, jejíž popis odpovídá názvu výkazu
          (work_report.title), s pojistkou na klíčové slovo „výkaz" / „work report".
@@ -321,10 +390,13 @@
       {%- set _wr_d = item.description|trim|lower -%}
       {%- set _mat_title = work_report.material_title|default('')|trim|lower -%}
       {%- set _is_mat_item = work_report and work_report.material_total > 0 and item.item_kind != 'discount'
-            and _mat_title != '' and _wr_d == _mat_title -%}
+            and not item.work_report_billing_key|default(null) and _mat_title != '' and _wr_d == _mat_title -%}
+      {#- Od 7.0 se položka váže na výkaz přímo (linked_work_report_id); shoda podle
+          popisu zůstává jen pro starší doklady bez vazby a bez cenové rekapitulace. -#}
       {%- set _is_wr_item = work_report and not _is_mat_item and item.item_kind != 'discount'
-            and (_wr_d == (work_report.title|default('')|trim|lower)
-                 or 'výkaz' in _wr_d or 'work report' in _wr_d) -%}
+            and ((item.linked_work_report_id|default(null) and item.linked_work_report_id == work_report.id)
+                 or (not item.linked_work_report_id|default(null) and not work_report.billing_snapshot|default(null)
+                     and (_wr_d == (work_report.title|default('')|trim|lower) or 'výkaz' in _wr_d or 'work report' in _wr_d))) -%}
       <td>
         {%- if _is_wr_item -%}
           <a href="#work-report" class="wr-link">{{ item.description|nl2br }}</a>
@@ -333,28 +405,45 @@
         {%- else -%}
           {{ item.description|nl2br }}
         {%- endif -%}
+        {#- Vybraná sériová čísla a šarže (InvoicePdfRenderer::withTrackingLines). -#}
+        {%- for tracking_line in item.tracking_lines|default([]) -%}
+          <br><span class="item-sub">{{ tracking_line }}</span>
+        {%- endfor -%}
       </td>
       {% if item.item_kind == 'discount' %}
       <td></td><td></td><td></td>
+      {%- if ld %}<td></td><td></td>{% endif %}
       {% else %}
       {# Počet a cena za m.j. na 4 desetinná místa — tolik jich nese ISDOC i předloha;
          u hodinových sazeb a přepočtů jednotek se na méně místech ztrácí přesnost. #}
-      <td class="num nowrap">{% if item.duration_display is defined and item.duration_display is not null %}{{ item.duration_display }}{% else %}{{ item.quantity|number_format(4, decimal_sep, thousand_sep) }}{% endif %}</td>
+      <td class="num nowrap">{% if item.duration_display is defined and item.duration_display is not null %}{{ item.duration_display }}{% else %}{{ item.quantity|number_format(item.quantity_decimals ?? 4, decimal_sep, thousand_sep) }}{% endif %}</td>
       {# Balení (issue #17): řádek v kartonech dostane rozpis na základní jednotky
          karty, pokud ho firma nemá v nastavení vypnutý (InvoicePdfRenderer::withBaseQuantity). #}
-      <td>{{ item.unit }}{% if item.base_qty is defined and item.base_qty is not null %}<br><span class="base-qty">({{ t('celkem', 'total') }} {{ item.base_qty|number_format(item.base_qty == item.base_qty|round(0) ? 0 : (item.base_qty == item.base_qty|round(1) ? 1 : (item.base_qty == item.base_qty|round(2) ? 2 : 3)), decimal_sep, thousand_sep) }}&nbsp;{{ item.base_unit }})</span>{% endif %}</td>
+      <td>{{ item.pdf_unit_label|default(item.unit) }}{% if item.base_qty is defined and item.base_qty is not null %}<br><span class="base-qty">({{ t('celkem', 'total') }} {{ item.base_qty|number_format(item.base_qty == item.base_qty|round(0) ? 0 : (item.base_qty == item.base_qty|round(1) ? 1 : (item.base_qty == item.base_qty|round(2) ? 2 : 3)), decimal_sep, thousand_sep) }}&nbsp;{{ item.pdf_base_unit_label|default(item.base_unit) }})</span>{% endif %}</td>
+      {% if ld %}
+      {# Přirážka a řádek bez slevy tisknou jen výslednou cenu. #}
+      {% if item.pdf_list_unit_price is defined %}
+      <td class="num nowrap">{{ item.pdf_list_unit_price|number_format(4, decimal_sep, thousand_sep) }}</td>
+      <td class="num nowrap">{{ item.pdf_discount_label }}&nbsp;%</td>
+      {% else %}
+      <td></td><td></td>
+      {% endif %}
+      {% endif %}
       {# V režimu „ceny s DPH" nese unit_price_without_vat brutto; pro zobrazení dopočítáme
          skutečné netto z řádkového základu (total_without_vat / množství). #}
       <td class="num nowrap">{{ item.pdf_unit_price|default(invoice.prices_include_vat and item.quantity != 0 ? item.total_without_vat / item.quantity : item.unit_price_without_vat)|number_format(4, decimal_sep, thousand_sep) }}</td>
       {% endif %}
       {% if supplier.is_vat_payer %}
       <td class="center nowrap">{{ item.vat_rate_snapshot|number_format(item.vat_rate_snapshot == item.vat_rate_snapshot|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%</td>
-      <td class="num nowrap">{{ item.total_without_vat|number_format(2, decimal_sep, thousand_sep) }}</td>
+      <td class="num nowrap{% if hide_gross %} amount{% endif %}">{{ item.total_without_vat|number_format(2, decimal_sep, thousand_sep) }}</td>
+      {% if not hide_gross %}
       <td class="num nowrap amount">{{ item.total_with_vat|number_format(2, decimal_sep, thousand_sep) }}</td>
+      {% endif %}
       {% else %}
       <td class="num nowrap amount">{{ item.total_without_vat|number_format(2, decimal_sep, thousand_sep) }}</td>
       {% endif %}
     </tr>
+    {% endif %}
     {% endfor %}
   </tbody>
 </table>
@@ -364,6 +453,7 @@
   {%- if invoice.project_name %}{{ t('Zakázka', 'Project') }}: {{ invoice.project_name }}{% endif -%}
   {%- if invoice.project_number %}{% if invoice.project_name %} · {% endif %}{{ t('Vaše číslo', 'Your order no.') }}: {{ invoice.project_number }}{% endif -%}
   {%- if invoice.contract_number %}{% if invoice.project_name or invoice.project_number %} · {% endif %}{{ t('Vaše smlouva', 'Your contract') }}: {{ invoice.contract_number }}{% endif -%}
+  {%- if _show_order %}{% if invoice.project_name or invoice.project_number or invoice.contract_number %} · {% endif %}{{ t('Objednávka', 'Order no.') }}: {{ invoice.supplier_order_number }}{% endif -%}
 </div>
 {% endif %}
 
@@ -410,13 +500,50 @@
 </div>
 {% endif %}
 
+{# ─── RECYKLAČNÍ PŘÍSPĚVKY (§ 73 z. 542/2020 Sb.) ───
+   Příspěvek je na dokladu samostatnými řádky; tady jejich součet po typech, aby byl
+   z faktury čitelný bez sčítání řádků. U cizí měny i původní částka v Kč
+   (RecyclingFeePdfPresenter). Doklad bez řádku příspěvku blok nemá. #}
+{% if recycling_fees|default(null) %}
+<table class="recycling-fees">
+  <tr>
+    <td colspan="{{ recycling_fees.total_czk is not null ? 4 : 3 }}" class="recycling-fees-title">{{ t('Recyklační příspěvky celkem', 'Recycling fees total') }}</td>
+  </tr>
+  {% for r in recycling_fees.rows %}
+  <tr>
+    <td class="rf-label">{{ r.name }}{% if r.category %} ({{ r.category }}){% endif %}</td>
+    <td class="rf-qty nowrap">{{ r.quantity|number_format(r.quantity == r.quantity|round(0) ? 0 : 3, decimal_sep, thousand_sep) }}</td>
+    <td class="rf-num nowrap">{{ r.amount|number_format(2, decimal_sep, thousand_sep) }}&nbsp;{{ recycling_fees.currency }}</td>
+    {% if recycling_fees.total_czk is not null %}
+    <td class="rf-num nowrap">{{ r.amount_czk|number_format(2, decimal_sep, thousand_sep) }}&nbsp;CZK</td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+  {% if recycling_fees.rows|length > 1 %}
+  <tr class="rf-total">
+    <td class="rf-label">{{ t('Celkem', 'Total') }}</td>
+    <td></td>
+    <td class="rf-num nowrap">{{ recycling_fees.total|number_format(2, decimal_sep, thousand_sep) }}&nbsp;{{ recycling_fees.currency }}</td>
+    {% if recycling_fees.total_czk is not null %}
+    <td class="rf-num nowrap">{{ recycling_fees.total_czk|number_format(2, decimal_sep, thousand_sep) }}&nbsp;CZK</td>
+    {% endif %}
+  </tr>
+  {% endif %}
+  {% if supplier.is_vat_payer %}
+  <tr>
+    <td colspan="{{ recycling_fees.total_czk is not null ? 4 : 3 }}" class="rf-note">{{ t('Částky bez DPH, příspěvek je součástí základu daně zboží.', 'Amounts excl. VAT; the fee is part of the taxable amount of the goods.') }}</td>
+  </tr>
+  {% endif %}
+</table>
+{% endif %}
+
 {# ─── QR + SOUČTY ───
    QR vlevo proti částce k úhradě vpravo. Rekapitulace sazeb se nad částku vsune jen
    u plátce — u neplátce zbude jediný řádek, přesně jak má doklad neplátce vypadat. #}
 <table class="totals">
   <tr>
     <td class="left">
-      {% if qr_data_uri %}
+      {% if qr_data_uri and refund_amount is null %}
       {# mPDF ignoruje rozměry obrázku ze stylopisu — musí být INLINE (issue #37). #}
       <table class="qr-box">
         <tr><td>
@@ -427,9 +554,13 @@
       {% endif %}
     </td>
     <td class="right">
+      {% set _retention = retention|default(null) %}
+      {% set _rounding = invoice.totals.rounding|default(0) %}
       {% set _has_recap_rows = (supplier.is_vat_payer and invoice.invoice_type != 'proforma' and invoice.vat_breakdown|length > 0)
             or invoice.advance_paid_amount > 0
-            or ((invoice.paid_total ?? 0) > 0 and invoice.status != 'paid') %}
+            or _rounding != 0
+            or _retention
+            or ((invoice.paid_total ?? 0) > 0 and not is_paid) %}
       {% if _has_recap_rows %}
       <table class="vat-recap">
         {% if supplier.is_vat_payer and invoice.invoice_type != 'proforma' %}
@@ -438,7 +569,8 @@
           <td class="recap-label">{{ t('Základ', 'Base') }} {{ b.rate|number_format(b.rate == b.rate|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%</td>
           <td class="recap-value">{{ b.base|number_format(2, decimal_sep, thousand_sep) }}</td>
         </tr>
-        {% if b.vat > 0 %}
+        {#- != 0: dobropis nese zápornou DPH a ta se tisknout musí (MyÚčto 7.0). -#}
+        {% if b.vat != 0 %}
         <tr>
           <td class="recap-label">{{ t('DPH', 'VAT') }} {{ b.rate|number_format(b.rate == b.rate|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%</td>
           <td class="recap-value">{{ b.vat|number_format(2, decimal_sep, thousand_sep) }}</td>
@@ -456,6 +588,13 @@
           <td class="recap-value">{{ invoice.totals.vat|number_format(2, decimal_sep, thousand_sep) }}</td>
         </tr>
         {% endif %}
+        {% endif %}
+
+        {% if _rounding != 0 %}
+        <tr>
+          <td class="recap-label">{{ t('Zaokrouhlení', 'Rounding') }}</td>
+          <td class="recap-value">{{ _rounding|number_format(2, decimal_sep, thousand_sep) }}</td>
+        </tr>
         {% endif %}
 
         {% if invoice.advance_paid_amount > 0 %}
@@ -476,7 +615,7 @@
 
         {# Částečné úhrady (#89): evidované platby snižují výzvu k platbě — znovu
            stažené PDF nesmí chtít celou částku (QR výše zní na tentýž zbytek). #}
-        {% if (invoice.paid_total ?? 0) > 0 and invoice.status != 'paid' %}
+        {% if (invoice.paid_total ?? 0) > 0 and not is_paid and not _retention %}
         <tr class="recap-sum">
           <td class="recap-label">{{ t('Celkem', 'Total') }}</td>
           <td class="recap-value">{{ invoice.amount_to_pay|number_format(2, decimal_sep, thousand_sep) }}</td>
@@ -486,6 +625,35 @@
           <td class="recap-value">−{{ invoice.paid_total|number_format(2, decimal_sep, thousand_sep) }}</td>
         </tr>
         {% endif %}
+
+        {# Pozastávka (MyÚčto 7.0, migrace 2409): Celkem i DPH beze změny, pozastávka
+           jen dělí úhradu. Částka k úhradě a QR znějí na část bez pozastávky; po její
+           úhradě na pozastávku, až bude splatná. #}
+        {% if _retention %}
+        <tr class="recap-sum">
+          <td class="recap-label">{{ t('Celkem', 'Total') }}</td>
+          <td class="recap-value">{{ invoice.amount_to_pay|number_format(2, decimal_sep, thousand_sep) }}</td>
+        </tr>
+        <tr class="advance retention">
+          <td class="recap-label">
+            {{ t('Pozastávka', 'Retention') }}{% if _retention.percent is not null %} {{ _retention.percent|number_format(_retention.percent == _retention.percent|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%{% endif %}
+            <br><span class="retention-due">{% if _retention.due_date %}{{ t('splatná', 'due') }}&nbsp;{{ _retention.due_date|date(date_format)|replace({' ': '&nbsp;'})|raw }}{% else %}{{ t('do dokončení díla', 'until completion of the work') }}{% endif %}</span>
+          </td>
+          <td class="recap-value">−{{ _retention.amount|number_format(2, decimal_sep, thousand_sep) }}</td>
+        </tr>
+        {% if (invoice.paid_total ?? 0) > 0 and not is_paid %}
+        <tr class="advance">
+          <td class="recap-label">{{ t('Uhrazeno', 'Paid to date') }}</td>
+          <td class="recap-value">−{{ invoice.paid_total|number_format(2, decimal_sep, thousand_sep) }}</td>
+        </tr>
+        {% if _retention.outstanding_retention > 0 and _retention.payable_now < invoice.amount_to_pay - invoice.paid_total %}
+        <tr class="advance">
+          <td class="recap-label">{{ t('Pozastávka k úhradě později', 'Retention payable later') }}</td>
+          <td class="recap-value">{{ _retention.outstanding_retention|number_format(2, decimal_sep, thousand_sep) }}</td>
+        </tr>
+        {% endif %}
+        {% endif %}
+        {% endif %}
       </table>
       {% endif %}
 
@@ -493,13 +661,22 @@
          výše (InvoicePdfRenderer ji počítá ze stejného zdroje). U UHRAZENÉHO dokladu
          by ale zbytek byl nula — tam se tiskne celá uhrazená částka, protože popisek
          nad ní zní „Celkem uhrazeno", ne „zbývá". #}
-      {% set _due = is_paid ? invoice.amount_to_pay : invoice.amount_to_pay - (invoice.paid_total ?? 0) %}
+      {% if refund_amount is not null %}
+        {% set _due = refund_amount %}
+      {% elseif _retention and not is_paid %}
+        {% set _due = (invoice.paid_total ?? 0) > 0 ? _retention.payable_now : _retention.amount_now %}
+      {% else %}
+        {% set _due = is_paid ? invoice.amount_to_pay : invoice.amount_to_pay - (invoice.paid_total ?? 0) %}
+      {% endif %}
       <table class="sum-total">
         <tr>
           <td class="sum-label">
             {#- Dobropis se nehradí, vrací — „k úhradě" by u záporné částky mátlo. -#}
-            {%- if invoice.invoice_type == 'credit_note' -%}{{ t('Celkem k vrácení', 'Total to be refunded') }}
+            {%- if refund_amount is not null -%}{{ is_paid ? t('Vráceno', 'Refunded') : t('K vrácení', 'Amount to be refunded') }}
+            {%- elseif invoice.invoice_type == 'credit_note' -%}{{ t('Celkem k vrácení', 'Total to be refunded') }}
             {%- elseif is_paid -%}{{ t('Celkem uhrazeno', 'Total paid') }}
+            {%- elseif _retention and (invoice.paid_total ?? 0) > 0 -%}{{ t('Zbývá uhradit nyní', 'Remaining amount due now') }}
+            {%- elseif _retention -%}{{ t('K úhradě nyní', 'Amount due now') }}
             {%- elseif (invoice.paid_total ?? 0) > 0 -%}{{ t('Zbývá uhradit', 'Remaining due') }}
             {%- else -%}{{ t('Celkem k úhradě', 'Total due') }}{%- endif -%}:
           </td>
@@ -507,10 +684,15 @@
         </tr>
       </table>
 
+      {% if _retention and _retention.note %}
+      <div class="rate-note">{{ _retention.note }}</div>
+      {% endif %}
+
       {% if invoice.czk_recap and not hide_pdf_czk_recap %}
       <div class="rate-note">
-        {{ t('Kurz ČNB', 'CNB rate') }}:
-        {{ invoice.czk_recap.rate|number_format(3, decimal_sep, thousand_sep) }}&nbsp;CZK / 1&nbsp;{{ invoice.currency }}
+        {#- „Kurz" bez ČNB: od 7.0 může jít i o kurz z jiného zdroje (POHODA převod). -#}
+        {{ t('Kurz', 'Exchange rate') }}:
+        {{ invoice.czk_recap.rate|number_format(invoice.czk_recap.rate_decimals ?? 3, decimal_sep, thousand_sep) }}&nbsp;CZK / 1&nbsp;{{ invoice.currency }}
         ({{ invoice.czk_recap.rate_date }})
       </div>
       {% endif %}
@@ -534,8 +716,8 @@
   <div class="czk-recap-title">
     {{ t('Přepočet do CZK', 'Conversion to CZK') }}
     <span class="czk-recap-rate">
-      ({{ t('kurz ČNB', 'CNB rate') }}
-      {{ invoice.czk_recap.rate|number_format(3, decimal_sep, thousand_sep) }}&nbsp;CZK / 1&nbsp;{{ invoice.currency }},
+      ({{ t('kurz', 'exchange rate') }}
+      {{ invoice.czk_recap.rate|number_format(invoice.czk_recap.rate_decimals ?? 3, decimal_sep, thousand_sep) }}&nbsp;CZK / 1&nbsp;{{ invoice.currency }},
       {{ invoice.czk_recap.rate_date }})
     </span>
   </div>
@@ -546,7 +728,7 @@
       <td class="recap-label">{{ t('Základ', 'Base') }} {{ b.rate|number_format(b.rate == b.rate|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%</td>
       <td class="recap-value">{{ b.base_czk|number_format(2, decimal_sep, thousand_sep) }}&nbsp;CZK</td>
     </tr>
-    {% if b.vat_czk > 0 %}
+    {% if b.vat_czk != 0 %}
     <tr>
       <td class="recap-label">{{ t('DPH', 'VAT') }} {{ b.rate|number_format(b.rate == b.rate|round(0) ? 0 : 2, decimal_sep, thousand_sep) }}&nbsp;%</td>
       <td class="recap-value">{{ b.vat_czk|number_format(2, decimal_sep, thousand_sep) }}&nbsp;CZK</td>
@@ -567,20 +749,23 @@
    tiskl jako běžná faktura s jediným datem splatnosti — tedy bez toho jediného, kvůli
    čemu vzniká. Kalendář BEZ rozpisu se ani nedá vystavit (validace při vystavení), takže
    prázdná tabulka tady znamená doklad v konceptu; vypíše se proto věta, ne prázdný rám. #}
-{% if invoice.invoice_type == 'payment_calendar' %}
+{% if invoice.invoice_type in ['payment_calendar', 'rent_calendar', 'advance_calendar'] %}
+{% set is_rent_calendar = invoice.invoice_type == 'rent_calendar' %}
+{% set schedule_columns = is_rent_calendar ? 6 : 5 %}
 <div class="schedule-title">
   {{ t('Rozpis plateb', 'Payment schedule') }}
-  <span class="schedule-legal">{{ t('§ 31a zákona o DPH', 'Section 31a of the Czech VAT Act') }}</span>
+  <span class="schedule-legal">{{ is_rent_calendar ? t('§ 31 zákona o DPH', 'Section 31 of the Czech VAT Act') : t('§ 31a zákona o DPH', 'Section 31a of the Czech VAT Act') }}</span>
 </div>
 <table class="schedule-table">
   {% if payment_schedule is empty %}
   <tr>
-    <td colspan="5" class="schedule-empty">
+    <td colspan="{{ schedule_columns }}" class="schedule-empty">
       {{ t('Rozpis plateb zatím není vyplněn.', 'The payment schedule has not been filled in yet.') }}
     </td>
   </tr>
   {% else %}
   <tr class="schedule-head">
+    {% if is_rent_calendar %}<th class="schedule-th">{{ t('DUZP', 'Tax point') }}</th>{% endif %}
     <th class="schedule-th">{{ t('Splatnost', 'Due date') }}</th>
     <th class="schedule-th right">{{ t('Základ', 'Base') }}</th>
     <th class="schedule-th right">{{ t('DPH', 'VAT') }}</th>
@@ -589,6 +774,7 @@
   </tr>
   {% for row in payment_schedule %}
   <tr>
+    {% if is_rent_calendar %}<td class="schedule-td nowrap">{{ (row.tax_date ?: row.due_on)|date(date_format) }}</td>{% endif %}
     <td class="schedule-td nowrap">{{ row.due_on|date(date_format) }}</td>
     <td class="schedule-td right nowrap">{{ row.base_amount|number_format(2, decimal_sep, thousand_sep) }}</td>
     <td class="schedule-td right nowrap">{{ row.vat_amount|number_format(2, decimal_sep, thousand_sep) }}</td>
@@ -597,7 +783,7 @@
   </tr>
   {% endfor %}
   <tr class="schedule-total">
-    <td class="schedule-td">{{ t('Celkem za období', 'Total for the period') }}</td>
+    <td class="schedule-td"{% if is_rent_calendar %} colspan="2"{% endif %}>{{ t('Celkem za období', 'Total for the period') }}</td>
     <td class="schedule-td right nowrap">{{ payment_schedule|reduce((s, r) => s + r.base_amount, 0)|number_format(2, decimal_sep, thousand_sep) }}</td>
     <td class="schedule-td right nowrap">{{ payment_schedule|reduce((s, r) => s + r.vat_amount, 0)|number_format(2, decimal_sep, thousand_sep) }}</td>
     <td class="schedule-td right nowrap">{{ payment_schedule|reduce((s, r) => s + r.total_amount, 0)|number_format(2, decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
@@ -606,8 +792,16 @@
   {% endif %}
 </table>
 <div class="note schedule-note">
+  {% if is_rent_calendar %}
+  {{ t('Každá splátka je samostatným dílčím plněním. Daň vzniká ke dni uskutečnění uvedenému u splátky, nebo dnem přijetí úplaty, pokud nastane dříve.',
+       'Each instalment is a separate partial supply. VAT arises on the tax point stated for the instalment, or on receipt of payment if earlier.') }}
+  {% elseif invoice.invoice_type == 'advance_calendar' %}
+  {{ t('Daň vzniká dnem přijetí úplaty, pokud plnění nebylo uskutečněno dříve. Nezaplacená záloha povinnost přiznat daň nezakládá.',
+       'VAT arises on the day the payment is received, unless the supply took place earlier. An unpaid advance gives rise to no VAT obligation.') }}
+  {% else %}
   {{ t('Každá platba uvedená v rozpisu je samostatným zdanitelným plněním; daň se uplatní ke dni její splatnosti nebo přijetí úplaty podle toho, který nastane dříve.',
        'Each payment listed in the schedule is a separate taxable supply; VAT applies on its due date or on receipt of payment, whichever occurs first.') }}
+  {% endif %}
 </div>
 {% endif %}
 
@@ -622,15 +816,53 @@
 </div>
 {% endif %}
 
+{# ─── EVIDENCE TRŽEB (EET) ───
+   Tržby plateb přijatých k dokladu se stejnými údaji jako účtenka pro zákazníka
+   (EetReceiptRecords). POK se zobrazí po potvrzení finanční správou. #}
+{% for r in eet_records|default([]) %}
+<table class="eet-table">
+  <tr>
+    <td colspan="4" class="eet-title">
+      {{ r.kind == 'correction' ? t('Oprava evidované tržby (EET)', 'Correction of recorded sale (EET)') : t('Evidence tržby (EET)', 'Sales record (EET)') }}
+      {% if r.playground %}<span class="eet-playground">{{ t('Testovací evidence (Playground)', 'Test record (Playground)') }}</span>{% endif %}
+    </td>
+  </tr>
+  <tr>
+    <td class="eet-label">{{ t('DIČ poplatníka (EIČ)', 'Taxpayer VAT ID (EIČ)') }}</td>
+    <td class="eet-value">{{ r.eic }}</td>
+    <td class="eet-label">{{ t('Provozovna', 'Business premises') }}</td>
+    <td class="eet-value">{{ r.premises }}</td>
+  </tr>
+  <tr>
+    <td class="eet-label">{{ t('Pokladní zařízení', 'Cash register') }}</td>
+    <td class="eet-value">{{ r.cash_register }}</td>
+    <td class="eet-label">{{ t('Pořadové číslo', 'Sequence number') }}</td>
+    <td class="eet-value">{{ r.sequence_number }}</td>
+  </tr>
+  <tr>
+    <td class="eet-label">{{ t('Datum a čas tržby', 'Date and time of sale') }}</td>
+    <td class="eet-value">{{ r.sale_at|date(date_format ~ ' H:i:s', false) }}</td>
+    <td class="eet-label">{{ t('Celková částka', 'Total amount') }}</td>
+    <td class="eet-value">{{ r.total_amount|number_format(2, decimal_sep, thousand_sep) }} CZK</td>
+  </tr>
+  {% if r.pok %}
+  <tr>
+    <td class="eet-label">{{ t('POK', 'Confirmation code (POK)') }}</td>
+    <td class="eet-value" colspan="3">{{ r.pok }}</td>
+  </tr>
+  {% endif %}
+  {% if not r.confirmed %}
+  <tr>
+    <td class="eet-pending" colspan="4">{{ t('Potvrzení finanční správou zatím není k dispozici.', 'Tax authority confirmation is not available yet.') }}</td>
+  </tr>
+  {% endif %}
+</table>
+{% endfor %}
+
 {# ─── VÝKAZ VÍCEPRACÍ + VÝKAZ MATERIÁLU — 2. stránka ─── #}
-{% set _has_work = work_report and (work_report.items|length) > 0 %}
+{% set _has_work = work_report and ((work_report.items|length) > 0 or work_report.billing_snapshot|default(null)) %}
 {% set _has_material = work_report and work_report.material_total > 0 and (work_report.materials|default([])|length) > 0 %}
 {% if _has_work or _has_material %}
-{% set wr_has_dates = _has_work and (work_report.items|filter(it => it.work_date)|length) > 0 %}
-{# Desetinná místa per sloupec: skryj „,00" jen když jsou VŠECHNY hodnoty ve sloupci celé. #}
-{% set hours_dec = (_has_work and (work_report.items|filter(it => it.hours != it.hours|round(0))|length) > 0) ? 2 : 0 %}
-{% set rate_dec  = (_has_work and (work_report.items|filter(it => it.rate != it.rate|round(0))|length) > 0) ? 2 : 0 %}
-{% set total_dec = (_has_work and (work_report.items|filter(it => it.total_amount != it.total_amount|round(0))|length) > 0) ? 2 : 0 %}
 {% set _doc_type = (_has_work and _has_material)
       ? t('Výkaz prací a materiálu', 'Work & material report')
       : (_has_work ? t('Výkaz víceprací', 'Work report') : t('Výkaz materiálu', 'Material report')) %}
@@ -668,39 +900,13 @@
 {% if _has_work %}
 {# Cíl interního odkazu z položky práce ve faktuře (mPDF named destination). #}
 <a name="work-report"></a>
-<table class="items">
-  <thead>
-    <tr>
-      <th style="width:{% if wr_has_dates %}43%{% else %}55%{% endif %}">{{ t('Popis', 'Description') }}</th>
-      {% if wr_has_dates %}<th class="nowrap" style="width:12%">{{ t('Datum', 'Date') }}</th>{% endif %}
-      <th class="num nowrap" style="width:13%">{{ t('Hodiny', 'Hours') }}</th>
-      <th class="num nowrap" style="width:14%">{{ t('Sazba', 'Rate') }}</th>
-      <th class="num nowrap" style="width:18%">{{ t('Celkem', 'Total') }}</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for it in work_report.items %}
-    <tr>
-      <td>{{ it.description|nl2br }}</td>
-      {% if wr_has_dates %}<td class="nowrap">{% if it.work_date %}{{ it.work_date|date(date_format) }}{% endif %}</td>{% endif %}
-      <td class="num nowrap">{% if it.duration_display is defined and it.duration_display is not null %}{{ it.duration_display }}{% else %}{{ it.hours|number_format(hours_dec, decimal_sep, thousand_sep) }}{% endif %}</td>
-      <td class="num nowrap">{{ it.rate|number_format(it.rate_decimals|default(rate_dec), decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
-      <td class="num nowrap">{{ it.total_amount|number_format(total_dec, decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
-    </tr>
-    {% endfor %}
-    <tr class="items-sum">
-      <td class="right" {% if wr_has_dates %}colspan="2"{% endif %}>{{ t('Celkem', 'Total') }}</td>
-      <td class="num nowrap">{% if work_report.total_duration_display is defined and work_report.total_duration_display is not null %}{{ work_report.total_duration_display }}{% else %}{{ work_report.total_hours|number_format(hours_dec, decimal_sep, thousand_sep) }}{% endif %} h</td>
-      <td></td>
-      <td class="num nowrap">{{ work_report.total_amount|number_format(total_dec, decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
-    </tr>
-  </tbody>
-</table>
+{# Tabulka prací je sdílená se samostatným výkazem (volby sloupců, cenová rekapitulace). #}
+{% include 'work_report_items.twig' %}
 {% endif %}
 
 {% if _has_material %}
 {% set qty_dec    = (work_report.materials|filter(m => m.quantity != m.quantity|round(0))|length) > 0 ? 3 : 0 %}
-{% set mprice_dec = (work_report.materials|filter(m => m.unit_price != m.unit_price|round(0))|length) > 0 ? 2 : 0 %}
+{% set mprice_dec = work_report.material_price_decimals ?? ((work_report.materials|filter(m => m.unit_price != m.unit_price|round(0))|length) > 0 ? 2 : 0) %}
 {% set mtotal_dec = (work_report.materials|filter(m => m.total_amount != m.total_amount|round(0))|length) > 0 ? 2 : 0 %}
 {# Cíl interního odkazu z položky materiálu ve faktuře (mPDF named destination). #}
 <a name="work-report-material"></a>
@@ -720,7 +926,7 @@
     <tr>
       <td>{{ m.description|nl2br }}</td>
       <td class="num nowrap">{{ m.quantity|number_format(qty_dec, decimal_sep, thousand_sep) }}</td>
-      <td class="nowrap">{{ m.unit }}</td>
+      <td class="nowrap">{{ m.pdf_unit_label|default(m.unit) }}</td>
       <td class="num nowrap">{{ m.unit_price|number_format(mprice_dec, decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
       <td class="num nowrap">{{ m.total_amount|number_format(mtotal_dec, decimal_sep, thousand_sep) }} {{ invoice.currency }}</td>
     </tr>

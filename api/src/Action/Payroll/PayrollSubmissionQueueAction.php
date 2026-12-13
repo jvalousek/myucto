@@ -14,8 +14,10 @@ use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\Payroll\PayrollProductionGateException;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzTransportException;
+use MyInvoice\Service\Payroll\Submission\PayrollDispatchCapabilityCatalog;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionAbandonService;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionQueueService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionRetryConfirmationService;
 use MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService;
 use MyInvoice\Service\Submission\Channel\SubmissionChannelException;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -39,7 +41,49 @@ final class PayrollSubmissionQueueAction
         private readonly PayrollModuleAccess $access,
         private readonly PayrollProductionGate $productionGate,
         private readonly PayrollSubmissionAbandonService $abandonService,
+        private readonly PayrollSubmissionRetryConfirmationService $retryConfirmation,
     ) {}
+
+    /**
+     * Výslovné potvrzení opakování u podání „možná doručeno". Samo nic
+     * neodesílá: jen uvolní bránu odeslání a zapíše, kdo a proč opakování
+     * pustil. Odeslání pak jde běžnou cestou se stejným zmrazeným dokumentem.
+     *
+     * @param array{submissionId:string} $args
+     */
+    public function confirmRetry(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->authorize($request, $response)) !== null) {
+            return $denied;
+        }
+        $body = $request->getParsedBody();
+        $body = is_array($body) ? $body : [];
+        $environment = self::environmentIn($body['environment'] ?? null)
+            ?? self::environmentIn($request->getQueryParams()['environment'] ?? null);
+        if ($environment === null) {
+            return $this->invalid($response, 'Prostředí podání musí být test nebo production.');
+        }
+        $submissionId = $args['submissionId'] ?? '';
+        if (preg_match('/^[1-9][0-9]*$/D', $submissionId) !== 1) {
+            return $this->invalid($response, 'Identifikátor podání musí být kladné celé číslo.');
+        }
+        $reason = $body['reason'] ?? null;
+
+        try {
+            $result = $this->retryConfirmation->confirm(
+                $this->currentSupplierId($request),
+                $environment,
+                (int) $submissionId,
+                is_string($reason) ? $reason : '',
+            );
+        } catch (\InvalidArgumentException $exception) {
+            return $this->invalid($response, $exception->getMessage());
+        } catch (\DomainException $exception) {
+            return $this->noStore(Json::error($response, 'conflict', $exception->getMessage(), 409));
+        }
+
+        return $this->noStore(Json::ok($response, $result));
+    }
 
     public function list(Request $request, Response $response): Response
     {
@@ -215,9 +259,17 @@ final class PayrollSubmissionQueueAction
                     'Každá položka dávky musí nést vlastní idempotenční klíč.',
                 );
             }
+            $mode = $item['mode'] ?? null;
+            if ($mode !== null && !self::isMode($mode)) {
+                return $this->invalid(
+                    $response,
+                    'Neznámý způsob odeslání podání.',
+                );
+            }
             $items[] = [
                 'submission_id' => (int) $submissionId,
                 'idempotency_key' => $key,
+                'mode' => $mode,
             ];
         }
 
@@ -284,6 +336,10 @@ final class PayrollSubmissionQueueAction
                 'Identifikátor podání musí být kladné celé číslo.',
             );
         }
+        $mode = is_array($body) ? ($body['mode'] ?? null) : null;
+        if ($mode !== null && !self::isMode($mode)) {
+            return $this->invalid($response, 'Neznámý způsob odeslání podání.');
+        }
 
         try {
             $supplierId = $this->currentSupplierId($request);
@@ -299,6 +355,7 @@ final class PayrollSubmissionQueueAction
                 (int) $submissionId,
                 $idempotencyKey,
                 $this->userId($request),
+                $mode,
             );
         } catch (PayrollProductionGateException $exception) {
             return $this->noStore(Json::error(
@@ -412,6 +469,7 @@ final class PayrollSubmissionQueueAction
                 (int) $submissionId,
                 (int) $rowVersion,
                 $reason,
+                $this->userId($request),
             );
         } catch (\InvalidArgumentException $exception) {
             return $this->invalid($response, $exception->getMessage());
@@ -425,6 +483,14 @@ final class PayrollSubmissionQueueAction
         }
 
         return $this->noStore(Json::ok($response, $result));
+    }
+
+    /** @phpstan-assert-if-true string $value */
+    private static function isMode(mixed $value): bool
+    {
+        return is_string($value)
+            && $value !== PayrollDispatchCapabilityCatalog::MODE_NONE
+            && in_array($value, PayrollDispatchCapabilityCatalog::MODES, true);
     }
 
     private static function environmentIn(mixed $value): ?string
@@ -442,7 +508,7 @@ final class PayrollSubmissionQueueAction
     ): ?Response {
         // Odeslání úředního podání jménem firmy se nikdy nespouští přes token:
         // token se dá odcizit a na rozdíl od relace u něj není druhý faktor.
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Fronta odchozích podání je dostupná jen z přihlášené relace.');
         }
         $error = null;

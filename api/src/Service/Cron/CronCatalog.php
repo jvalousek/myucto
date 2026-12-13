@@ -30,6 +30,8 @@ final class CronCatalog
      *   weekdays_only:bool,
      *   critical:bool,
      *   requires_config?:string,
+     *   requires_config_flag?:string,
+     *   managed_implies_flag?:bool,
      *   requires_managed?:bool,
      *   requires_ai_opt_in?:bool,
      *   requires_feature?:string,
@@ -50,6 +52,15 @@ final class CronCatalog
      * `requires_config` (volitelné) = cfg klíč adresáře, bez kterého úloha nemá
      * co dělat (scan vypnutý). UI ji pak skryje, dokud není nastaven (CronJobsAction).
      *
+     * `requires_config_flag` (volitelné) = cfg klíč, kterým si instalace úlohu vědomě
+     * ZAPÍNÁ; výchozí odpověď je NE. Na rozdíl od `requires_config` nejde o chybějící
+     * cestu, ale o relevanci: hlídač cizích zdrojů umí nález zpracovat jen ten, kdo
+     * vydává aktualizace aplikace.
+     *
+     * `managed_implies_flag` (volitelné, jen s `requires_config_flag`) = ve
+     * spravovaném provozu je úloha povinná a flag se nečte; na self-hostu
+     * zůstává opt-in.
+     *
      * `requires_feature` (volitelné) = název funkce, kterou úloha obsluhuje;
      * podmínku k němu drží {@see CronJobGate}. Bez zapnuté funkce úloha nemá co
      * dělat a hlásit ji jako zaseklou je falešný poplach.
@@ -62,9 +73,7 @@ final class CronCatalog
      * Katalog upravený pro konkrétní instalaci.
      *
      * Liší se jediná úloha: obnova licence. Ve spravovaném provozu běží hodinově,
-     * aby se změna předplatného (zaplaceno / neuhrazeno) projevila v řádu hodin —
-     * `LicenseService::renewScheduled()` stejně síť volá jen kolem platby a při
-     * past_due, takže častější plán neznamená častější volání serveru.
+     * aby se změna stavu předplatného nebo rozsahu licence projevila v řádu hodin.
      *
      * Self-hosted instalace zůstává na denním plánu. Nejde o vlastnost licence,
      * ale o zpětnou kompatibilitu: hodinový plán by u ní znamenal, že `max_age_hours`
@@ -102,6 +111,22 @@ final class CronCatalog
                 'recommended' => 'daily_0300',
                 'linux_cron' => '0 3 * * *',
                 'windows_schtasks' => '/sc daily /st 03:00',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
+                // Úklid záloh, logů a dočasných souborů. Ve spravovaném provozu
+                // povinný: zálohuje hosting a naše kopie jen ujídají kvótu disku.
+                // Na self-hostu jsou naše zálohy často jediné, co zákazník má,
+                // proto tam o zkrácení retence rozhoduje provozovatel sám.
+                // 03:15 = po nočních zálohách (02:00–02:40) a po cron-cleanup.
+                'script' => 'cron-retention',
+                'requires_config_flag' => 'cron.retention.enabled',
+                'managed_implies_flag' => true,
+                'recommended' => 'daily_0315',
+                'linux_cron' => '15 3 * * *',
+                'windows_schtasks' => '/sc daily /st 03:15',
                 'max_age_hours' => 36,
                 'weekdays_only' => false,
                 'critical' => false,
@@ -152,6 +177,17 @@ final class CronCatalog
                 'critical' => false,
             ],
             [
+                // Personální spisy (pracovní smlouvy) jsou soukromá data
+                // zaměstnanců, a proto mají vlastní zálohu mimo mzdové úložiště.
+                'script' => 'cron-backup-personnel',
+                'recommended' => 'daily_0245',
+                'linux_cron' => '45 2 * * *',
+                'windows_schtasks' => '/sc daily /st 02:45',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
                 'script' => 'cron-bank-scan',
                 'recommended' => 'every_30_min',
                 'linux_cron' => '*/30 * * * *',
@@ -185,6 +221,18 @@ final class CronCatalog
                 'critical' => false,
             ],
             [
+                // Denně ve 3:30 — po půlnočním (UTC) obnovení denních limitů volání služeb.
+                // Denní běh zároveň udržuje přihlášení, které by u služeb s rotujícím tokenem propadlo.
+                'script' => 'cron-logbook-odometer-source',
+                'requires_usage' => CronJobGate::USAGE_ODOMETER_SOURCE,
+                'recommended' => 'daily_0330',
+                'linux_cron' => '30 3 * * *',
+                'windows_schtasks' => '/sc daily /st 03:30',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
                 'script' => 'cron-scan-purchase-inbox',
                 'recommended' => 'every_10_min',
                 'linux_cron' => '*/10 * * * *',
@@ -193,6 +241,35 @@ final class CronCatalog
                 'weekdays_only' => false,
                 'critical' => false,
                 'requires_config' => 'purchase_invoice.inbox_dir',
+            ],
+            [
+                'script' => 'cron-purchase-cloud-inbox',
+                'recommended' => 'every_10_min',
+                'linux_cron' => '*/10 * * * *',
+                'windows_schtasks' => '/sc minute /mo 10',
+                'max_age_hours' => 2,
+                'weekdays_only' => false,
+                'critical' => false,
+                'requires_usage' => CronJobGate::USAGE_CLOUD_PURCHASE_INBOX,
+            ],
+            [
+                'script' => 'cron-payment-thanks',
+                'recommended' => 'every_1_min',
+                'linux_cron' => '* * * * *',
+                'windows_schtasks' => '/sc minute /mo 1',
+                'max_age_hours' => 1,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
+                'script' => 'cron-webhooks',
+                'recommended' => 'every_1_min',
+                'linux_cron' => '* * * * *',
+                'windows_schtasks' => '/sc minute /mo 1',
+                'max_age_hours' => 1,
+                'weekdays_only' => false,
+                'critical' => false,
+                'requires_usage' => CronJobGate::USAGE_WEBHOOK_ENDPOINTS,
             ],
             [
                 'script' => 'cron-send-reminders',
@@ -204,10 +281,34 @@ final class CronCatalog
                 'critical' => false,
             ],
             [
+                // Plánovaný export dokladů do Pohody e-mailem účetní. Volba instalace,
+                // výchozí vypnuto (ScheduledPohodaExportFeature); bez zapnutého
+                // nastavení u firmy skončí hned.
+                'script' => 'cron-scheduled-pohoda-export',
+                'requires_config_flag' => \MyInvoice\Service\Export\ScheduledPohodaExportFeature::CONFIG_KEY,
+                'recommended' => 'daily_0630',
+                'linux_cron' => '30 6 * * *',
+                'windows_schtasks' => '/sc daily /st 06:30',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => true,
+            ],
+            [
                 'script' => 'cron-send-approval-reminders',
                 'recommended' => 'weekdays_0915',
                 'linux_cron' => '15 9 * * 1-5',
                 'windows_schtasks' => '/sc weekly /d MON,TUE,WED,THU,FRI /st 09:15',
+                'max_age_hours' => 96,
+                'weekdays_only' => true,
+                'critical' => false,
+            ],
+            [
+                // Schvalování přijatých dokladů manažerem střediska (F6). Bez typu
+                // dimenze se schvalováním nenajde nic a skončí hned.
+                'script' => 'cron-purchase-approval-reminders',
+                'recommended' => 'weekdays_0920',
+                'linux_cron' => '20 9 * * 1-5',
+                'windows_schtasks' => '/sc weekly /d MON,TUE,WED,THU,FRI /st 09:20',
                 'max_age_hours' => 96,
                 'weekdays_only' => true,
                 'critical' => false,
@@ -220,6 +321,20 @@ final class CronCatalog
                 'max_age_hours' => 96,
                 'weekdays_only' => true,
                 'critical' => false,
+            ],
+            [
+                // Záložní odesílání EET: první pokus dělá příkaz hned po commitu,
+                // worker doručí tržby po výpadku FS, pádu procesu nebo doplnění
+                // certifikátu. Zákonná lhůta je 48 h, proto kritická a každou minutu.
+                // Bez EET záznamů skončí preflightem bez stavby kontejneru.
+                'script' => 'cron-eet-dispatch',
+                'requires_usage' => CronJobGate::USAGE_EET_PENDING,
+                'recommended' => 'every_1_min',
+                'linux_cron' => '* * * * *',
+                'windows_schtasks' => '/sc minute /mo 1',
+                'max_age_hours' => 1,
+                'weekdays_only' => false,
+                'critical' => true,
             ],
             [
                 'script' => 'cron-epo-status',
@@ -256,6 +371,14 @@ final class CronCatalog
                 'script' => 'cron-jmhz-source-monitor',
                 // Hlídá dokumentaci mzdového hlášení; bez mezd nemá čtenáře.
                 'requires_feature' => CronJobGate::FEATURE_PAYROLL,
+                // ⚠️ Výchozí stav je VYPNUTO a je to záměr. Hlídá CIZÍ zdroje (MPSV, ČSSZ,
+                // finanční správa) a jeho nález — nová verze číselníku, nové XSD, provozní
+                // oznámení — umí zpracovat jen ten, kdo vydává aktualizace aplikace.
+                // Zákaznická instalace s ním nemůže udělat nic: nové podklady k ní přijdou
+                // v další verzi. Zapnutý všude navíc znamená, že každá instalace denně
+                // ťuká na developers.mpsv.cz, a když tam změní tvar odpovědi (9. 9. 2026
+                // přejmenovali dvě pole v katalogu), svítí červená úloha u všech zákazníků.
+                'requires_config_flag' => 'payroll.jmhz_source_monitor',
                 'recommended' => 'daily_0700',
                 'linux_cron' => '0 7 * * *',
                 'windows_schtasks' => '/sc daily /st 07:00',
@@ -271,6 +394,24 @@ final class CronCatalog
                 'max_age_hours' => 36,
                 'weekdays_only' => false,
                 'critical' => true,
+            ],
+            [
+                'script' => 'cron-generate-other-items',
+                'recommended' => 'daily_0630',
+                'linux_cron' => '35 6 * * *',
+                'windows_schtasks' => '/sc daily /st 06:35',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
+                'script' => 'cron-generate-internal-documents',
+                'recommended' => 'daily_0630',
+                'linux_cron' => '40 6 * * *',
+                'windows_schtasks' => '/sc daily /st 06:40',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
             ],
             [
                 // Frontový worker, ne kalendářová úloha: minuta tu není perioda
@@ -325,6 +466,20 @@ final class CronCatalog
                 'max_age_hours' => 36,
                 'weekdays_only' => false,
                 'critical' => true,
+                'requires_feature' => CronJobGate::FEATURE_PAYROLL,
+            ],
+            [
+                // Ukončení DPP a DPČ, kterým uplynul sjednaný konec. Běží krátce
+                // po půlnoci, aby ranní kontroly a mzdový běh už viděly dohodu
+                // ukončenou. Výpadek nic nepokazí natrvalo: další běh dožene
+                // všechny uplynulé dohody naráz.
+                'script' => 'cron-payroll-end-agreements',
+                'recommended' => 'daily_0030',
+                'linux_cron' => '30 0 * * *',
+                'windows_schtasks' => '/sc daily /st 00:30',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
                 'requires_feature' => CronJobGate::FEATURE_PAYROLL,
             ],
             [
@@ -428,6 +583,18 @@ final class CronCatalog
                 'critical' => false,
             ],
             [
+                // Noční příprava návrhů asistenta nastavení účetnictví: jen u podvojných
+                // firem s historií, nejvýš jednou za 30 dní a jen když přibyly doklady.
+                // Nic neschvaluje, návrhy čekají na účetní a ukáže je dashboard.
+                'script' => 'cron-setup-assistant',
+                'recommended' => 'daily_0420',
+                'linux_cron' => '20 4 * * *',
+                'windows_schtasks' => '/sc daily /st 04:20',
+                'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
                 // #28: bez tohohle se `exchange_rates` plnila jen jako ad-hoc cache
                 // prvního dotazu, takže u čerstvé instalace v ní seděl jediný kurzový
                 // den — a cizoměnová úhrada ke dni bez kurzu shodila celý peněžní
@@ -438,6 +605,21 @@ final class CronCatalog
                 'linux_cron' => '0 15 * * *',
                 'windows_schtasks' => '/sc daily /st 15:00',
                 'max_age_hours' => 36,
+                'weekdays_only' => false,
+                'critical' => false,
+            ],
+            [
+                // Ohlášení plánované údržby od provozovatele. Ve spravovaném
+                // provozu povinné, self-hosted instalace si úlohu zapíná sama.
+                // 15 minut: hláška má dorazit dřív, než si ji uživatel přečte
+                // až na stránce 503.
+                'script' => 'cron-maintenance-notice',
+                'requires_config_flag' => 'maintenance_notice.enabled',
+                'managed_implies_flag' => true,
+                'recommended' => 'every_15_min',
+                'linux_cron' => '*/15 * * * *',
+                'windows_schtasks' => '/sc minute /mo 15',
+                'max_age_hours' => 4,
                 'weekdays_only' => false,
                 'critical' => false,
             ],

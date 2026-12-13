@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll;
 
 use MyInvoice\Service\Payroll\Absence\AbsenceRuleset;
+use MyInvoice\Service\Payroll\Absence\PayrollObstacleKind;
+use MyInvoice\Service\Payroll\Absence\SicknessCompensationReduction;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetDomain;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetYearCoverage;
@@ -18,11 +20,26 @@ final class PayrollAbsenceValidator
      * druh absence, o který se smí krátit dovolená — kniha dovolené proti němu
      * krácení poměřuje. Vědomě je oddělený od `employee_obstacle`: překážka
      * v práci je nepřítomnost OMLUVENÁ a krátit se za ni nesmí.
+     *
+     * `public_function` (výkon veřejné funkce, § 200 až 202 ZP) a
+     * `employee_obstacle_unpaid` (překážka na straně zaměstnance, za kterou
+     * náhrada mzdy nepřísluší) jsou omluvené nepřítomnosti BEZ náhrady mzdy.
+     * `employee_obstacle` zůstává placenou překážkou — jen tak ji čte hlášení
+     * (10471 „s náhradou mzdy") i ELDP. Obě nové se proto vedou jako pracovní
+     * volno bez náhrady příjmu, stejně jako neplacené volno
+     * ({@see \MyInvoice\Service\Payroll\Submission\Eldp\EldpExcludedPeriodDeriver::UNPAID_EXCUSED_TYPES}).
+     *
+     * `invalid_termination` je doba, po kterou podle pravomocného rozhodnutí
+     * soudu (nebo mimosoudní dohody) vztah trval po neplatném skončení, aniž
+     * byla přiznána náhrada mzdy (§ 16 odst. 4 písm. j) zákona č. 155/1995 Sb.).
+     * Mzda za ni nenáleží; v hlášení je vyloučenou dobou 10536.
      */
     private const TYPES = [
         'vacation', 'dpn', 'quarantine', 'ocr', 'long_term_care', 'ppm',
         'paternity', 'parental', 'unpaid_leave', 'employee_obstacle',
         'employer_obstacle', 'compensatory_time_off', 'unexcused', 'other',
+        'public_function', 'employee_obstacle_unpaid', 'invalid_termination',
+        'holiday_compensatory_time_off',
     ];
 
     private const DOMAIN = PayrollRulesetDomain::CompensationAverages;
@@ -36,10 +53,26 @@ final class PayrollAbsenceValidator
         'vacation', 'dpn', 'quarantine', 'employee_obstacle', 'employer_obstacle',
     ];
 
+    /**
+     * Druhy s náhradou z průměru čtvrtletí (náhrada 100 % průměru, překážky), které
+     * nesmí přejít přes konec kalendářního čtvrtletí; zbytek {@see self::absence()}.
+     */
+    public const TYPES_WITHIN_QUARTER = [
+        'vacation', 'employee_obstacle', 'employer_obstacle', 'holiday_compensatory_time_off',
+    ];
+
     public function __construct(private readonly PayrollRulesetProvider $rulesets) {}
 
-    /** @param array<string,mixed> $body @return array<string,mixed> */
-    public function absence(array $body): array
+    /**
+     * `$takeover` = nepřítomnost převzatá ze zpracovaných mezd předchozího
+     * programu. Náhradu za ni už obsahuje převzatá mzda a zdroj druh překážky
+     * nenese, takže se u ní druh nevyžaduje; bez druhu se ale v MyÚčtu nikdy
+     * nematerializuje náhrada (`PayrollAbsenceAction::decision()`).
+     *
+     * @param array<string,mixed> $body
+     * @return array<string,mixed>
+     */
+    public function absence(array $body, bool $takeover = false): array
     {
         $employmentId = $this->positiveInt($body, 'employment_id');
         $type = trim((string) ($body['absence_type'] ?? ''));
@@ -51,8 +84,20 @@ final class PayrollAbsenceValidator
         if ($to < $from) {
             throw new \InvalidArgumentException('Konec absence nesmí předcházet začátku.');
         }
-        PayrollRulesetYearCoverage::assertDate($this->rulesets, self::DOMAIN, $from);
-        PayrollRulesetYearCoverage::assertDate($this->rulesets, self::DOMAIN, $to);
+        /*
+         * Převzatá nepřítomnost z doby PŘED prvním rulesetem náhrad je historická
+         * evidence, ne vstup výpočtu: náhradu za ni nese převzatá mzda a mzdový běh
+         * takové období nikdy nespočítá (bez rulesetu selže). Potřebuje ji ELDP,
+         * které z ní skládá rozpad vyloučených dob § 16 odst. 4 převzatého měsíce.
+         * Proto se u ní pokrytí nekontroluje a sazba náhrady se nedosazuje.
+         * Ručně zadaná nepřítomnost, převzatá přes začátek rulesetů nebo v roce PO
+         * posledním rulesetu zůstávají fail-closed.
+         */
+        $historical = $takeover && $this->predatesRulesets($to);
+        if (!$historical) {
+            PayrollRulesetYearCoverage::assertDate($this->rulesets, self::DOMAIN, $from);
+            PayrollRulesetYearCoverage::assertDate($this->rulesets, self::DOMAIN, $to);
+        }
         [$expectedChildbirth, $childbirth] = $this->childbirthDates($type, $from, $body);
         $timezone = trim((string) ($body['timezone_name'] ?? 'Europe/Prague'));
         try {
@@ -60,20 +105,40 @@ final class PayrollAbsenceValidator
         } catch (\Throwable) {
             throw new \InvalidArgumentException('Časové pásmo není platné.');
         }
+        [$obstacleKind, $obstacleRate, $obstacleRateReason] = $takeover
+            && PayrollObstacleKind::isObstacleType($type)
+            && self::blank($body['obstacle_kind'] ?? null)
+            ? [null, null, null]
+            : $this->obstacle($type, $body);
         $policy = match ($type) {
             'dpn', 'quarantine' => 'dpn',
             'vacation' => 'average_100',
-            'employee_obstacle', 'employer_obstacle' => 'statutory_manual_review',
+            'employee_obstacle', 'employer_obstacle' => match (true) {
+                $obstacleKind === null => 'statutory_manual_review',
+                $obstacleRate === PayrollObstacleKind::FULL_RATE_BASIS_POINTS => 'average_100',
+                default => 'average_custom',
+            },
             // Náhradní volno: za dobu jeho čerpání mzda nepřísluší
             // (§ 114 odst. 1 zákoníku práce) — přesčas se už zaplatil mzdou,
             // volnem se nahrazuje jen příplatek. Proto `none`, ne přehlédnutí.
             'compensatory_time_off' => 'none',
+            // § 115: placené volno se váže na konkrétní nárok. Schválení absence
+            // samo peníze netvoří; náhradu a průměr ověří hodinový claim před během.
+            'holiday_compensatory_time_off' => 'hourly_claim',
             // Za neomluveně zameškanou dobu mzda ani náhrada nepřísluší —
             // zaměstnanec v ní nepracoval a žádná překážka v práci to nekryje.
             'unexcused' => 'none',
+            // Pracovní volno bez náhrady mzdy (§ 199 odst. 1, § 200 až 202 ZP).
+            // Náhradu, kterou zákon u některých veřejných funkcí přiznává,
+            // tahle evidence nepočítá — takový případ zatím vede účetní ručním
+            // mzdovým vstupem.
+            'public_function', 'employee_obstacle_unpaid' => 'none',
+            // Náhrada mzdy za dobu po neplatném skončení přiznaná nebyla —
+            // jinak by nešlo o vyloučenou dobu § 16 odst. 4 písm. j).
+            'invalid_termination' => 'none',
             default => 'none',
         };
-        if (in_array($policy, ['average_100', 'statutory_manual_review'], true)
+        if (in_array($type, self::TYPES_WITHIN_QUARTER, true)
             && $this->calendarQuarter($from) !== $this->calendarQuarter($to)
         ) {
             /*
@@ -107,6 +172,21 @@ final class PayrollAbsenceValidator
          * schválení.
          */
         $averageId = $this->nullablePositiveInt($body['average_snapshot_id'] ?? null, 'average_snapshot_id');
+        /*
+         * Osamělý zaměstnanec s dítětem do 16 let má podpůrčí dobu ošetřovného
+         * 16 dnů místo 9 (§ 40 odst. 1 písm. b) zákona č. 187/2006 Sb.). Na ní
+         * stojí vyloučené doby i vyloučené dny měsíčního hlášení, a jinde než
+         * u ošetřování člena rodiny nemá význam.
+         */
+        $loneCarer = $body['lone_carer'] ?? false;
+        if (!is_bool($loneCarer)) {
+            throw new \InvalidArgumentException('Osamělý zaměstnanec musí být ano, nebo ne.');
+        }
+        if ($loneCarer && $type !== 'ocr') {
+            throw new \InvalidArgumentException(
+                'Osamělého zaměstnance (16 dnů ošetřovného) lze označit jen u ošetřování člena rodiny.',
+            );
+        }
         return [
             'employment_id' => $employmentId,
             'absence_type' => $type,
@@ -114,6 +194,7 @@ final class PayrollAbsenceValidator
             'date_to' => $to,
             'expected_childbirth_date' => $expectedChildbirth,
             'childbirth_date' => $childbirth,
+            'lone_carer' => $loneCarer,
             'timezone_name' => $timezone,
             'partial_first_minutes' => $this->nullablePositiveInt(
                 $body['partial_first_minutes'] ?? null,
@@ -128,14 +209,102 @@ final class PayrollAbsenceValidator
             // Sazba náhrady při DPN je zákonná a mění se — bere se z rulesetu,
             // ať absence a výpočet náhrady nikdy nepracují s jiným číslem.
             // 10 000 bp u ostatních politik je definice „average_100", ne sazba.
-            'compensation_rate_basis_points' => match ($policy) {
-                'none' => null,
-                'dpn' => AbsenceRuleset::forDate($this->rulesets, $from)
+            'compensation_rate_basis_points' => match (true) {
+                $policy === 'none' => null,
+                $policy === 'dpn' && $historical => null,
+                $policy === 'dpn' => AbsenceRuleset::forDate($this->rulesets, $from)
                     ->compensationRateBasisPoints(),
+                $obstacleRate !== null => $obstacleRate,
                 default => 10_000,
             },
+            'obstacle_kind' => $obstacleKind?->value,
+            'compensation_rate_reason' => $obstacleRateReason,
             'average_snapshot_id' => $averageId,
         ];
+    }
+
+    /**
+     * Končí převzatá nepřítomnost před prvním dnem rulesetu náhrad, tedy v době,
+     * kterou mzdový běh nikdy nepočítá? Pak je historickou evidencí
+     * ({@see self::absence()}) a převod ji schvaluje bez průměru.
+     */
+    public function predatesRulesets(string $date): bool
+    {
+        return PayrollRulesetYearCoverage::predatesCoverage($this->rulesets, self::DOMAIN, $date);
+    }
+
+    /**
+     * Druh placené překážky a sazba její náhrady.
+     *
+     * Sazba se bere z tabulky druhu ({@see PayrollObstacleKind}). Účetní ji smí
+     * přepsat jen v mezích zákona a jen s důvodem: sazba, kterou by šlo změnit
+     * bez vysvětlení, by za rok nešla obhájit. Druh je povinný — bez něj není
+     * jasné, jestli a v jaké výši náhrada přísluší, a do které kolonky
+     * měsíčního hlášení patří.
+     *
+     * @param array<string,mixed> $body
+     * @return array{0:?PayrollObstacleKind,1:?int,2:?string}
+     */
+    private function obstacle(string $type, array $body): array
+    {
+        $rawKind = $body['obstacle_kind'] ?? null;
+        $rawRate = $body['compensation_rate_basis_points'] ?? null;
+        $rawReason = $body['compensation_rate_reason'] ?? null;
+        if (!PayrollObstacleKind::isObstacleType($type)) {
+            if (!self::blank($rawKind) || !self::blank($rawRate) || !self::blank($rawReason)) {
+                throw new \InvalidArgumentException(
+                    'Druh překážky a sazba náhrady se vyplňují jen u placené překážky v práci.',
+                );
+            }
+
+            return [null, null, null];
+        }
+        $kind = is_string($rawKind) ? PayrollObstacleKind::tryFrom(trim($rawKind)) : null;
+        if ($kind === null) {
+            throw new \InvalidArgumentException(
+                'Vyberte druh překážky — podle něj se určí, jaká náhrada mzdy přísluší.',
+            );
+        }
+        if ($kind->absenceType() !== $type) {
+            throw new \InvalidArgumentException($type === PayrollObstacleKind::EMPLOYER_SIDE_TYPE
+                ? 'Vybraný druh je překážkou na straně zaměstnance, ne zaměstnavatele.'
+                : 'Vybraný druh je překážkou na straně zaměstnavatele, ne zaměstnance.');
+        }
+        $reason = $this->nullableText($rawReason, 500);
+        [$minimum, $maximum] = $kind->rateBounds();
+        if (self::blank($rawRate)) {
+            $rate = $kind->defaultRateBasisPoints();
+        } else {
+            $rate = filter_var($rawRate, FILTER_VALIDATE_INT);
+            if ($rate === false || $rate < $minimum || $rate > $maximum) {
+                throw new \InvalidArgumentException($minimum === $maximum
+                    ? sprintf('Náhrada za tuto překážku je ze zákona %s %% průměrného výdělku.', self::percent($minimum))
+                    : sprintf(
+                        'Sazba náhrady za tuto překážku musí být %s až %s %% průměrného výdělku.',
+                        self::percent($minimum),
+                        self::percent($maximum),
+                    ));
+            }
+        }
+        if ($reason === null && ($rate !== $kind->defaultRateBasisPoints() || $kind->requiresReason())) {
+            throw new \InvalidArgumentException($kind === PayrollObstacleKind::PartialUnemployment
+                ? 'U částečné nezaměstnanosti uveďte dohodu s odborovou organizací nebo vnitřní předpis, '
+                    . 'který výši náhrady stanoví (§ 209 odst. 2 ZP). Bez něj jde o jinou překážku '
+                    . 'se 100 % průměru (§ 208 ZP).'
+                : ($kind === PayrollObstacleKind::OtherPaidEmployee
+                    ? 'U jiné placené překážky uveďte, co ji zakládá (vnitřní předpis, kolektivní smlouva, '
+                        . 'zvláštní zákon).'
+                    : 'Sazba se liší od tabulkové — uveďte důvod (například vnitřní předpis nebo dohodu).'));
+        }
+
+        return [$kind, $rate, $reason];
+    }
+
+    private static function percent(int $basisPoints): string
+    {
+        return $basisPoints % 100 === 0
+            ? (string) intdiv($basisPoints, 100)
+            : str_replace('.', ',', rtrim(rtrim(number_format($basisPoints / 100, 2, '.', ''), '0'), '.'));
     }
 
     /**
@@ -238,6 +407,63 @@ final class PayrollAbsenceValidator
         return $value === null || (is_string($value) && trim($value) === '');
     }
 
+    /**
+     * Snížení náhrady mzdy při DPN ze schválení (§ 192 odst. 4 a 5 ZP).
+     *
+     * `compensation_reduction`: `none` (výchozí), `half_192_4` (na polovinu, případy
+     * § 31 zák. č. 187/2006 Sb.), nebo `reduced_192_5` (porušení režimu) s právě jedním
+     * z `compensation_reduction_basis_points` (o kolik, 1–10 000, 10 000 = neposkytnout)
+     * a `compensation_reduction_minor` (o kolik haléřů). Důvod
+     * `compensation_reduction_reason` je povinný u obou snížení.
+     *
+     * @param array<string,mixed> $body
+     */
+    public function sicknessReduction(array $body): SicknessCompensationReduction
+    {
+        $kind = trim((string) ($body['compensation_reduction'] ?? ''));
+        $reason = (string) ($body['compensation_reduction_reason'] ?? '');
+        $share = $body['compensation_reduction_basis_points'] ?? null;
+        $amount = $body['compensation_reduction_minor'] ?? null;
+        if ($kind === '' || $kind === SicknessCompensationReduction::NONE) {
+            if (!self::blank($share) || !self::blank($amount)) {
+                throw new \InvalidArgumentException('Výše snížení náhrady se zadává jen spolu s druhem snížení.');
+            }
+
+            return SicknessCompensationReduction::none();
+        }
+        if ($kind === SicknessCompensationReduction::HALF) {
+            if (!self::blank($share) || !self::blank($amount)) {
+                throw new \InvalidArgumentException(
+                    'Snížení podle § 192 odst. 4 ZP je vždy na polovinu, výše se nezadává.',
+                );
+            }
+
+            return SicknessCompensationReduction::half($reason);
+        }
+        if ($kind !== SicknessCompensationReduction::DISCRETIONARY) {
+            throw new \InvalidArgumentException('Druh snížení náhrady mzdy není platný.');
+        }
+        if (self::blank($share) === self::blank($amount)) {
+            throw new \InvalidArgumentException(
+                'U snížení podle § 192 odst. 5 ZP zadejte buď procento, nebo částku, o kterou se náhrada snižuje.',
+            );
+        }
+        if (!self::blank($share)) {
+            $basisPoints = filter_var($share, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 10_000]]);
+            if ($basisPoints === false) {
+                throw new \InvalidArgumentException('Snížení náhrady musí být od 0,01 do 100 %.');
+            }
+
+            return SicknessCompensationReduction::byShare((int) $basisPoints, $reason);
+        }
+        $minor = filter_var($amount, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($minor === false) {
+            throw new \InvalidArgumentException('Snížení náhrady částkou musí být kladné.');
+        }
+
+        return SicknessCompensationReduction::byAmount((int) $minor, $reason);
+    }
+
     /** @param array<string,mixed> $body @return array<string,mixed> */
     public function average(array $body): array
     {
@@ -264,6 +490,13 @@ final class PayrollAbsenceValidator
                 "Rozhodné období pro {$year}/Q{$quarter} musí být {$expectedFrom} až {$expectedTo}."
             );
         }
+        $units = isset($body['worked_duration_units']) ? $this->nonNegativeInt($body, 'worked_duration_units') : null;
+        $minutes = $units === null ? $this->nonNegativeInt($body, 'worked_minutes')
+            : \MyInvoice\Service\Payroll\Time\PayrollDuration::exactMinutes($units);
+        if ($units !== null && isset($body['worked_minutes'])
+            && $this->nonNegativeInt($body, 'worked_minutes') !== $minutes) {
+            throw new \InvalidArgumentException('Přesná odpracovaná doba neodpovídá uvedeným minutám.');
+        }
         return [
             'employment_id' => $this->positiveInt($body, 'employment_id'),
             'applicable_year' => $year,
@@ -272,7 +505,8 @@ final class PayrollAbsenceValidator
             'decisive_to' => $to,
             'gross_earnings_minor' => $this->nonNegativeInt($body, 'gross_earnings_minor'),
             'longer_period_allocated_minor' => $this->nonNegativeInt($body, 'longer_period_allocated_minor'),
-            'worked_minutes' => $this->nonNegativeInt($body, 'worked_minutes'),
+            'worked_minutes' => $minutes,
+            ...($units === null ? [] : ['worked_duration_units' => $units]),
             'worked_days' => $this->nonNegativeInt($body, 'worked_days'),
             'probable_hourly_minor' => $this->nullablePositiveInt(
                 $body['probable_hourly_minor'] ?? null,
@@ -348,6 +582,8 @@ final class PayrollAbsenceValidator
     private const FIELD_LABELS = [
         'gross_earnings_minor' => 'Započitatelná mzda',
         'worked_hours_milli' => 'Odpracované hodiny',
+        'worked_minutes' => 'Odpracované minuty',
+        'worked_duration_units' => 'Přesná odpracovaná doba',
         'worked_days' => 'Odpracované dny',
         'employment_id' => 'Pracovní vztah',
         'employee_id' => 'Zaměstnanec',

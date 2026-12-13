@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\Payroll\PayrollEmployerPolicyRepository;
@@ -34,6 +33,7 @@ use MyInvoice\Service\Payroll\Run\PayrollRunGarnishmentProcessor;
 use MyInvoice\Service\Payroll\Run\PayrollRunPaymentPreparationService;
 use MyInvoice\Service\Payroll\Run\PayrollRunPaymentSettlementService;
 use MyInvoice\Service\Payroll\Run\PayrollRunSnapshotBuilder;
+use MyInvoice\Service\Payroll\Run\PayrollRunSnapshotFixableException;
 use MyInvoice\Service\Payroll\Run\PayrollRunWorkflow;
 use MyInvoice\Service\Payroll\Settings\PayrollSetupCheckService;
 use MyInvoice\Service\Payroll\Settings\PayrollSetupFeatures;
@@ -69,7 +69,7 @@ final class PayrollRunPaymentCommandsTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->container = $container;
         $db = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $db);
@@ -434,6 +434,11 @@ final class PayrollRunPaymentCommandsTest extends TestCase
             );
             self::fail('Chybějící výplatní pravidlo musí přípravu zastavit.');
         } catch (\DomainException $exception) {
+            self::assertInstanceOf(PayrollRunSnapshotFixableException::class, $exception);
+            self::assertSame(
+                "/payroll/people?person={$this->employeeId}&panel=accounts",
+                $exception->remediationPath,
+            );
             self::assertStringContainsString(
                 'Syntetická mzdová osoba',
                 $exception->getMessage(),
@@ -734,6 +739,7 @@ final class PayrollRunPaymentCommandsTest extends TestCase
                 PayrollRiskySavingsLiabilityMaterializer::class,
             ),
             $this->container->get(PayrollProductionGate::class),
+            $this->container->get(\MyInvoice\Infrastructure\Database\Connection::class),
         );
     }
 

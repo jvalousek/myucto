@@ -48,13 +48,13 @@ final class PurchaseSummaryActionCostTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db = $container->get(Connection::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI/DB nedostupné: ' . $e->getMessage());
         }
         $this->pdo = $this->db->pdo();
-        $this->action = new PurchaseSummaryAction($this->db);
+        $this->action = $container->get(PurchaseSummaryAction::class);
 
         $this->supplierId = (int) ($this->pdo->query('SELECT id FROM supplier ORDER BY id LIMIT 1')->fetchColumn() ?: 0);
         $this->userId = (int) ($this->pdo->query('SELECT id FROM users ORDER BY id LIMIT 1')->fetchColumn() ?: 0);
@@ -320,7 +320,7 @@ final class PurchaseSummaryActionCostTest extends TestCase
 
     public function testDashboardDetectsOldZeroAmountPurchaseOnlyForItsSupplier(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = Bootstrap::buildContainer();
         $action = $container->get(\MyInvoice\Action\Dashboard\SummaryAction::class);
         $this->pdo->prepare("INSERT INTO supplier
             (company_name, street, city, zip, country_id, email, default_currency_id, default_vat_rate_id)

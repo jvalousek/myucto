@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\JmhzPreparationSnapshotRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
@@ -42,7 +41,7 @@ final class JmhzPreparationSnapshotRepositoryTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $db);
         if (!$db->hasTable('payroll_jmhz_preparation_snapshots')) {
@@ -75,6 +74,74 @@ final class JmhzPreparationSnapshotRepositoryTest extends TestCase
         if (isset($this->db) && $this->db->pdo()->inTransaction()) {
             $this->db->pdo()->rollBack();
         }
+    }
+
+    /**
+     * Souběžný dvojklik na přípravu: druhý nárok narazí na
+     * `uq_payroll_jmhz_preparation_claim_scope` a repository ho ošetří. Logovací
+     * PDO ho přitom dřív zapsalo jako ERROR, takže v produkčním logu stála chyba
+     * nad situací, kterou nemá kdo řešit.
+     */
+    public function testConcurrentClaimCollisionIsNotLoggedAsError(): void
+    {
+        $logger = new class extends \Psr\Log\AbstractLogger {
+            /** @var list<array{0:mixed,1:string}> */
+            public array $records = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->records[] = [$level, (string) $message];
+            }
+        };
+        $config = \MyInvoice\Tests\Support\PayrollTestContainer::build()
+            ->get(\MyInvoice\Infrastructure\Config\Config::class);
+        self::assertInstanceOf(\MyInvoice\Infrastructure\Config\Config::class, $config);
+        $own = Connection::withoutSharedTestConnection(
+            static fn (): Connection => new Connection($config, $logger),
+        );
+        $pdo = $own->pdo();
+        $pdo->beginTransaction();
+        try {
+            $this->supplierId = $this->createIsolatedSupplier(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+            );
+            [, $revisionId] = $this->createRevision($pdo);
+            $repository = new JmhzPreparationSnapshotRepository($own);
+            $hash = hash('sha256', 'souběžný dvojklik', true);
+
+            self::assertTrue($repository->insertIdempotencyClaim(
+                $this->supplierId,
+                'test',
+                $hash,
+                $revisionId,
+                null,
+            ));
+            self::assertFalse($repository->insertIdempotencyClaim(
+                $this->supplierId,
+                'test',
+                $hash,
+                $revisionId,
+                null,
+            ));
+        } finally {
+            $pdo->rollBack();
+            $own->close();
+        }
+
+        $errors = array_filter(
+            $logger->records,
+            static fn (array $record): bool => $record[0] === \Psr\Log\LogLevel::ERROR,
+        );
+        self::assertSame([], array_values($errors));
+        self::assertNotSame(
+            [],
+            array_filter(
+                $logger->records,
+                static fn (array $record): bool => str_contains($record[1], 'DB duplicate'),
+            ),
+            'Kolize nároku se má zapsat jako očekávaná duplicita.',
+        );
     }
 
     public function testCurrentApprovedPreparationIsInsertedAndImmutable(): void
@@ -179,6 +246,43 @@ final class JmhzPreparationSnapshotRepositoryTest extends TestCase
         self::assertStringStartsWith('enc:v2:', (string) $stored['snapshot_ciphertext']);
         self::assertStringNotContainsString('entity_id', (string) $stored['readiness_json']);
         self::assertStringNotContainsString('snapshot_ciphertext', CanonicalJson::encode($first));
+    }
+
+    /**
+     * Snímek přípravy se šifruje zkomprimovaný: snímek firmy s tisíci zaměstnanci
+     * by jinak jedním INSERTem překročil výchozí `max_allowed_packet` (16 MB).
+     * Otisk a ověřené načtení pracují dál s nekomprimovaným kanonickým JSON.
+     */
+    public function testPreparationSnapshotIsStoredCompressedAndStillVerifies(): void
+    {
+        $created = $this->service->freeze(
+            $this->supplierId,
+            $this->revisionId,
+            'test',
+            'synthetic-jmhz-compressed',
+            null,
+        );
+        $statement = $this->db->pdo()->prepare(
+            'SELECT * FROM payroll_jmhz_preparation_snapshots WHERE supplier_id = ? AND id = ?',
+        );
+        $statement->execute([$this->supplierId, $created['id']]);
+        $stored = $statement->fetch(PDO::FETCH_ASSOC);
+        self::assertIsArray($stored);
+        $packed = $this->encryption->decryptFor(
+            (string) $stored['snapshot_ciphertext'],
+            JmhzPreparationSnapshotService::encryptionContext(
+                $this->supplierId,
+                'test',
+                $this->revisionId,
+                (string) $stored['snapshot_fingerprint'],
+                (string) $stored['source_manifest_sha256'],
+                (string) $stored['readiness_sha256'],
+            ),
+        );
+        self::assertStringStartsWith("\x1f\x8b", $packed, 'Snímek se má šifrovat zkomprimovaný (gzip).');
+
+        $verified = $this->service->loadVerified($this->supplierId, 'test', (int) $created['id']);
+        self::assertSame($this->revisionId, $verified->sourceRevisionId);
     }
 
     public function testVerifiedLoaderReturnsTypedPayloadWithoutExposingCiphertext(): void

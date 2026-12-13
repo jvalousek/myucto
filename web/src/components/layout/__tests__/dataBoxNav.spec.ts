@@ -13,36 +13,30 @@ const appLayout = readFileSync(
 )
 
 describe('navigace datové schránky', () => {
-  // Položka je JEDNA, uvnitř sekce Mzdy — dřív byla zdvojená (Firma pro superadmina,
-  // vlastní blok pro neadmin roli) a rozešly se. Sekce Mzdy se staví pro obě role,
-  // takže jeden záznam s právem `settings.signing` pokrývá obojí.
-  it('nabízí schránku v jedné položce pod Mzdami, s právem na zápis', () => {
-    expect(appLayout.match(/to: '\/admin\/databox'/g)).toHaveLength(1)
-    expect(appLayout).toContain("label: t('nav.databox')")
-    expect(appLayout).toContain("permission: 'settings.signing' as PermissionKey, dividerBefore: true")
-  })
-
-  // Brána stojí vedle schránky pod Mzdami: přes ISDS chodí prakticky jen mzdová
-  // podání, takže rozdělení mezi Firmu a Systém uživateli nedávalo smysl.
-  it('vede odesílací bránu vedle schránky, jen pro superadmina', () => {
-    expect(appLayout).toContain("to: '/admin/isds-gateway'")
-    expect(appLayout).toContain("label: t('nav.isds_gateway')")
-    expect(appLayout).toContain("...(isAdmin ? [{ to: '/admin/isds-gateway'")
-  })
+  const ITEM = "{ to: '/admin/databox', label: t('nav.databox'), icon: ICONS.documents, permission: 'settings.signing' as PermissionKey }"
 
   it('skrývá položku bez práva k zápisu stejně jako samotná routa', () => {
     expect(appLayout).toContain("if (path === '/admin/databox') return 'settings.signing'")
     expect(appLayout).toContain("if (item.to.startsWith('/admin/databox')) return auth.canWrite('settings.signing')")
   })
 
-  it('mizí spolu s vypnutými mzdami — schránka slouží mzdovým podáním', () => {
-    // Položka je uvnitř bloku `if (payrollEnabled)`, takže s vypnutými mzdami
-    // nevznikne — dřív to zajišťoval ternární výraz ve firemní sekci.
-    const payrollSection = appLayout.slice(appLayout.indexOf('if (payrollEnabled) {'))
-    expect(payrollSection).toContain("to: '/admin/databox'")
-    // Skrytá položka v menu nestačí — bez guardu na routě by se na stránku dalo
-    // dostat přímou adresou. `requiresPayroll` řeší router/index.ts stejně jako
-    // u skladu a mzdových stránek.
-    expect(workspaceRoutes).toContain("name: 'admin-databox', component: () => import('@/pages/admin/DataBox.vue'), meta: { requiresPayroll: true }")
+  it('v Daních stojí hned za EPO podáním a archívem, i pro firmu bez mezd', () => {
+    const payrollStart = appLayout.indexOf('const items = payrollMenuItems(')
+    const taxDatabox = appLayout.indexOf(ITEM)
+    const taxSubmissions = appLayout.lastIndexOf("{ to: '/reports/submissions'", taxDatabox)
+    expect(taxSubmissions).toBeGreaterThan(-1)
+    expect(taxDatabox).toBeGreaterThan(taxSubmissions)
+    // Daňová položka leží mimo blok mezd, takže ji firma bez mezd uvidí.
+    expect(taxDatabox).toBeLessThan(payrollStart)
+    expect(appLayout.slice(taxSubmissions, taxDatabox).match(/\{ to: '/g)).toHaveLength(1)
+    expect(appLayout.split(ITEM)).toHaveLength(2)
+  })
+
+  it('routa nevyžaduje mzdy, právo settings.signing zůstává', () => {
+    const route = workspaceRoutes.split(/\r?\n/).find(line => line.includes("name: 'admin-databox'")) ?? ''
+    expect(route).not.toBe('')
+    expect(route).not.toContain('requiresPayroll')
+    const policy = readFileSync(resolve(process.cwd(), 'src/router/index.ts'), 'utf8')
+    expect(policy).toContain("'admin-databox': ['settings.signing', 'write']")
   })
 })

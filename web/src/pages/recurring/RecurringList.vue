@@ -1,18 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, watch } from 'vue'
+import { ref, onMounted, onActivated, onDeactivated, onUnmounted, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { recurringApi, type RecurringTemplate, type RecurringStatus, type RecurringSort, type RecurringSummary } from '@/api/recurring'
 import { useToast } from '@/composables/useToast'
 import { useRowLink } from '@/composables/useRowLink'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
 import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import EntityTagFilter from '@/components/tags/EntityTagFilter.vue'
+import { tagFilter, type TagSelection, type EntityTag } from '@/api/entityTags'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
 const { t } = useI18n()
 const toast = useToast()
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 const supplierStore = useSupplierStore()
 const priceListEnabled = computed(() => !auth.hasCommercialFeatures || supplierStore.currentSupplier?.stock_enabled !== true)
@@ -21,7 +24,24 @@ const templates = ref<RecurringTemplate[]>([])
 const loading = ref(false)
 const loadingMore = ref(false)
 const statusFilter = ref<RecurringStatus | ''>('active')
+const selectedTags = ref<TagSelection>([])
+const tagsEnabled = computed(() => !auth.isClientRole && supplierStore.currentSupplier?.tags_enabled === true)
+function addTag(tag: EntityTag) {
+  const current = selectedTags.value === 'none' ? [] : selectedTags.value
+  if (!current.some(item => item.id === tag.id)) selectedTags.value = [...current, tag]
+}
 const sortBy = ref<RecurringSort>('next_run')
+// Telefon: stav a řazení za tlačítkem „Filtry" (vzor CashRegister), hledání zůstává vidět.
+const filtersOpen = ref(false)
+const activeFilterCount = computed(() => (selectedTags.value === 'none' ? 1 : selectedTags.value.length) + (statusFilter.value !== 'active' ? 1 : 0) + (sortBy.value !== 'next_run' ? 1 : 0))
+// Dotaz drží URL (?q=) a sessionStorage — odkaz „Zpět na seznam" z detailu vede
+// na holé /recurring, tak ať se hledání po návratu neztratí.
+const SEARCH_KEY = 'recurring.list.q'
+function storedSearch(): string {
+  try { return sessionStorage.getItem(SEARCH_KEY) ?? '' } catch { return '' }
+}
+const search = ref(typeof route.query.q === 'string' ? route.query.q : storedSearch())
+let searchTimeout: ReturnType<typeof setTimeout> | null = null
 const busy = ref<number | null>(null)
 
 const total = ref(0)
@@ -35,7 +55,9 @@ const summary = ref<RecurringSummary | null>(null)
 // Server-side filtering — frontend žádný extra filter neaplikuje.
 const filtered = computed(() => templates.value)
 
+let loadVersion = 0
 async function load(reset = true) {
+  const version = ++loadVersion
   if (reset) {
     loading.value = true
     page.value = 1
@@ -46,9 +68,12 @@ async function load(reset = true) {
   try {
     const r = await recurringApi.list({
       status: statusFilter.value || undefined,
+      q: search.value.trim() || undefined,
+      tag_ids: tagsEnabled.value ? tagFilter(selectedTags.value) : undefined,
       sort: sortBy.value,
       page: page.value,
     })
+    if (version !== loadVersion) return
     if (reset) {
       templates.value = r.data
     } else {
@@ -59,13 +84,30 @@ async function load(reset = true) {
     if (r.meta.status_counts) statusCounts.value = r.meta.status_counts
     summary.value = r.meta.summary ?? null
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (version === loadVersion) {
+      loading.value = false
+      loadingMore.value = false
+    }
   }
 }
 
 onMounted(() => load(true))
-watch([statusFilter, sortBy], () => load(true))
+let needsRefresh = false
+onDeactivated(() => { needsRefresh = true })
+onActivated(() => {
+  if (needsRefresh) void load(true)
+  needsRefresh = false
+})
+watch([statusFilter, sortBy, selectedTags], () => load(true))
+watch(search, (q) => {
+  try { sessionStorage.setItem(SEARCH_KEY, q) } catch { /* private mode */ }
+  if (searchTimeout) clearTimeout(searchTimeout)
+  searchTimeout = setTimeout(() => {
+    router.replace({ query: { ...route.query, q: q.trim() || undefined } })
+    load(true)
+  }, 300)
+})
+onUnmounted(() => { if (searchTimeout) clearTimeout(searchTimeout) })
 
 function statusBadgeClass(s: RecurringStatus) {
   return {
@@ -160,12 +202,38 @@ function gotoDetail(id: number, e?: MouseEvent) {
     <!-- Filtry v boxu (sjednoceno s /invoices a /purchase-invoices) -->
     <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm mb-4 p-3">
       <div class="flex flex-wrap items-center gap-2">
-        <select v-model="statusFilter" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+        <div class="relative flex-1 min-w-56">
+          <svg class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-400"
+            fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z" />
+          </svg>
+          <input
+            v-model="search"
+            type="search"
+            :placeholder="t('recurring.search_placeholder')"
+            class="w-full h-9 pl-9 pr-3 border border-neutral-300 rounded-md text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+          />
+        </div>
+        <button type="button" @click="filtersOpen = !filtersOpen" :aria-expanded="filtersOpen" data-test="recurring-filters-toggle"
+          class="hidden max-md:inline-flex cursor-pointer h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm items-center gap-1.5 text-neutral-700 hover:bg-neutral-50 transition-colors"
+          :class="filtersOpen ? 'bg-neutral-50 border-neutral-400' : ''">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 4h18M6 12h12M10 20h4" />
+          </svg>
+          {{ t('common.filters') }}
+          <span v-if="activeFilterCount"
+            class="inline-flex items-center justify-center min-w-5 h-5 px-1 rounded-full bg-primary-600 text-white text-xs font-medium tabular-nums">{{ activeFilterCount }}</span>
+          <svg class="w-3.5 h-3.5 transition-transform" :class="filtersOpen ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+          </svg>
+        </button>
+        <select v-model="statusFilter" data-test="recurring-status-filter" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm" :class="filtersOpen ? '' : 'max-md:hidden'">
           <option value="">{{ t('common.all') ?? 'Vše' }} (status)</option>
           <option value="active">{{ t('recurring.status.active') }}</option>
           <option value="paused">{{ t('recurring.status.paused') }}</option>
           <option value="expired">{{ t('recurring.status.expired') }}</option>
         </select>
+        <EntityTagFilter v-if="tagsEnabled" v-model="selectedTags" resource="recurring" :class="filtersOpen ? '' : 'max-md:hidden'" />
         <div class="ml-auto flex flex-wrap items-center gap-x-3 gap-y-2 w-full sm:w-auto">
           <div v-if="grandTotalLabel" class="flex items-baseline gap-2">
             <span class="text-sm text-neutral-500">{{ t('recurring.amount_total') }}</span>
@@ -174,8 +242,8 @@ function gotoDetail(id: number, e?: MouseEvent) {
               {{ grandTotalIsCzkConversion ? '≈ ' : '' }}{{ grandTotalLabel }}
             </span>
           </div>
-          <select v-model="sortBy" :title="t('recurring.sort.label')"
-            class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm flex-1 sm:flex-none min-w-0 max-w-full">
+          <select v-model="sortBy" :title="t('recurring.sort.label')" data-test="recurring-sort"
+            class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm flex-1 sm:flex-none min-w-0 max-w-full" :class="filtersOpen ? '' : 'max-md:hidden'">
             <option value="next_run">{{ t('recurring.sort.label') }}: {{ t('recurring.sort.next_run') }}</option>
             <option value="client">{{ t('recurring.sort.label') }}: {{ t('recurring.sort.client') }}</option>
             <option value="amount_czk">{{ t('recurring.sort.label') }}: {{ t('recurring.sort.amount_czk') }}</option>
@@ -185,6 +253,8 @@ function gotoDetail(id: number, e?: MouseEvent) {
     </div>
 
     <div v-if="loading" class="text-center py-12 text-neutral-400">…</div>
+    <EmptyState v-else-if="filtered.length === 0 && (search.trim() || (tagsEnabled && tagFilter(selectedTags)))" boxed icon="cycle"
+      :title="t('recurring.search_empty')" />
     <EmptyState v-else-if="filtered.length === 0" boxed icon="cycle"
       :title="t('recurring.empty')"
       :cta="auth.canWrite('recurring.create') ? t('recurring.create_first') : undefined"
@@ -213,6 +283,10 @@ function gotoDetail(id: number, e?: MouseEvent) {
                   class="row-link cursor-pointer block text-left text-primary-700 font-medium">
                   {{ tpl.name }}
                 </RouterLink>
+                <div v-if="tagsEnabled && tpl.tags?.length" class="flex flex-wrap gap-1 mt-1">
+                  <button v-for="tag in tpl.tags" :key="tag.id" type="button" class="rounded-full bg-primary-50 text-primary-700 px-2 py-0.5 text-xs"
+                    @click.stop="addTag(tag)" @auxclick.stop>{{ tag.name }}</button>
+                </div>
                 <span v-if="tpl.last_error" :title="tpl.last_error"
                   class="mt-0.5 inline-block text-xs px-1.5 py-0.5 rounded bg-danger-50 text-danger-700 border border-danger-200 whitespace-nowrap">
                   ⚠ {{ t('recurring.last_error_badge') }}
@@ -296,6 +370,10 @@ function gotoDetail(id: number, e?: MouseEvent) {
             <span class="text-xs px-2 py-0.5 rounded border whitespace-nowrap" :class="statusBadgeClass(tpl.status)">
               {{ t('recurring.status.' + tpl.status) }}
             </span>
+          </div>
+          <div v-if="tagsEnabled && tpl.tags?.length" class="flex flex-wrap gap-1 mt-1">
+            <button v-for="tag in tpl.tags" :key="tag.id" type="button" class="rounded-full bg-primary-50 text-primary-700 px-2 py-0.5 text-xs"
+              @click.stop="addTag(tag)" @auxclick.stop>{{ tag.name }}</button>
           </div>
           <div class="text-xs text-neutral-500 truncate mt-0.5">
             <RouterLink :to="{ name: 'client-detail', params: { id: tpl.client_id } }" @click.stop @auxclick.stop

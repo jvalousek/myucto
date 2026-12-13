@@ -97,7 +97,9 @@ final class MonthlyExportAction
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $userId = (int) ($user['id'] ?? 0);
         $jobId = $this->jobs->create($sid, 'monthly_export', $params, $userId);
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('reports.monthly_export_started', $userId, 'import_job', $jobId, $params,
@@ -188,7 +190,7 @@ final class MonthlyExportAction
         if (($err = $this->guard($request, $response, AccessLevel::WRITE)) !== null) return $err;
         $id = (int) ($args['id'] ?? 0);
         $sid = SupplierGuard::currentId($request);
-        if ($this->jobs->find($id, $sid) === null) {
+        if ($this->findOwnedJob($request, $args) === null) {
             return Json::error($response, 'not_found', 'Export job nenalezen.', 404);
         }
         $ok = $this->jobs->requestCancel($id, $sid);
@@ -201,7 +203,7 @@ final class MonthlyExportAction
         if (($err = $this->guard($request, $response, AccessLevel::WRITE)) !== null) return $err;
         $id = (int) ($args['id'] ?? 0);
         $sid = SupplierGuard::currentId($request);
-        $job = $this->jobs->find($id, $sid);
+        $job = $this->findOwnedJob($request, $args);
         if ($job === null) {
             return Json::error($response, 'not_found', 'Export job nenalezen.', 404);
         }
@@ -256,17 +258,14 @@ final class MonthlyExportAction
     {
         $id = (int) ($args['id'] ?? 0);
         if ($id <= 0) return null;
-        return $this->jobs->find($id, SupplierGuard::currentId($request));
+        $job = $this->jobs->find($id, SupplierGuard::currentId($request));
+        // Jen vlastní úlohy: tabulka import_jobs je společná (importy, balíček podkladů Deníku s filtrem
+        // a viditelností autora, další exporty) a cizí zdroj se touto routou nesmí číst ani mazat.
+        return ($job['source'] ?? null) === 'monthly_export' ? $job : null;
     }
 
-    private function spawnWorker(int $jobId): void
+    private function spawnWorker(int $jobId): ?\MyInvoice\Service\BackgroundSpawnFailure
     {
-        $rootDir = \MyInvoice\Bootstrap::rootDir();
-        \MyInvoice\Service\BackgroundProcess::spawnPhp(
-            $rootDir . '/api/bin/import-worker.php',
-            ['--job-id=' . $jobId],
-            \MyInvoice\Infrastructure\Config\RuntimePaths::log('import-worker.log'),
-            $rootDir,
-        );
+        return \MyInvoice\Service\BackgroundProcess::startImportWorker($this->jobs, $jobId);
     }
 }

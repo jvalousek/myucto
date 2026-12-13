@@ -126,7 +126,8 @@ final class DockerCrontabGeneratorTest extends TestCase
 
         // Nepodmíněné úlohy naopak musí zůstat.
         foreach (CronCatalog::dispatchable() as $job) {
-            if (isset($job['requires_config']) || ($job['requires_managed'] ?? false) === true) {
+            if (isset($job['requires_config']) || isset($job['requires_config_flag'])
+                || ($job['requires_managed'] ?? false) === true) {
                 continue;
             }
             self::assertStringContainsString('api/bin/' . $job['script'] . '.php', $crontab);
@@ -192,6 +193,8 @@ final class DockerCrontabGeneratorTest extends TestCase
         self::assertTrue($jobs['cron-ai-worker']['requires_ai_opt_in']);
         self::assertSame('0 4 * * *', $jobs['cron-ai-rule-miner']['linux_cron']);
         self::assertSame('daily_0400', $jobs['cron-ai-rule-miner']['recommended']);
+        self::assertSame('20 4 * * *', $jobs['cron-setup-assistant']['linux_cron']);
+        self::assertSame('daily_0420', $jobs['cron-setup-assistant']['recommended']);
 
         $root = dirname(__DIR__, 5);
         foreach ([
@@ -201,6 +204,9 @@ final class DockerCrontabGeneratorTest extends TestCase
             'cmd/cron-ai-worker.sh',
             'cmd/cron-ai-rule-miner.cmd',
             'cmd/cron-ai-rule-miner.sh',
+            'api/bin/cron-setup-assistant.php',
+            'cmd/cron-setup-assistant.cmd',
+            'cmd/cron-setup-assistant.sh',
         ] as $path) {
             self::assertFileExists($root . '/' . $path);
         }
@@ -245,7 +251,10 @@ final class DockerCrontabGeneratorTest extends TestCase
         }
     }
 
-    /** Detekce běhu v Dockeru nesmí mít jméno wrapperu opsané druhou rukou. */
+    /**
+     * Detekce běhu v Dockeru nesmí mít jméno wrapperu opsané druhou rukou: obě akce
+     * volají sdílenou detekci, ta se ptá na konstantu (a mimo open_basedir vůbec ne).
+     */
     public function testDockerDetectionUsesTheSharedConstant(): void
     {
         $root = dirname(__DIR__, 5);
@@ -254,8 +263,10 @@ final class DockerCrontabGeneratorTest extends TestCase
             'api/src/Action/Admin/SetCronScheduleModeAction.php',
         ] as $path) {
             $contents = (string) file_get_contents($root . '/' . $path);
-            self::assertStringContainsString('DockerCrontabGenerator::WRAPPER', $contents, $path);
-            self::assertStringNotContainsString('/usr/local/bin/myinvoice-cron-run', $contents, $path);
+            self::assertStringContainsString('DockerCrontabGenerator::runningInContainer()', $contents, $path);
+            self::assertStringNotContainsString('-cron-run', $contents, $path);
         }
+        $generator = (string) file_get_contents($root . '/api/src/Service/Cron/DockerCrontabGenerator.php');
+        self::assertStringContainsString('OpenBasedir::isFile(self::WRAPPER)', $generator);
     }
 }

@@ -25,6 +25,9 @@ final class StockValuationJobService
         private readonly WarehouseRepository $warehouses,
         private readonly StockTakeRepository $takes,
         private readonly \MyInvoice\Repository\StockDocumentRepository $documents,
+        private readonly StockValuationCategoryGroups $categoryGroups,
+        private readonly StockValuationCategory $categories,
+        private readonly StockLocationService $locations,
     ) {}
 
     public function enqueue(int $supplierId, string $date, array $filters = []): array
@@ -41,26 +44,72 @@ final class StockValuationJobService
         }
         try {
             $warehouseId = !empty($filters['warehouse_id']) ? (int) $filters['warehouse_id'] : null;
+            $categoryId = !empty($filters['category_id']) ? (int) $filters['category_id'] : null;
+            $category = $this->categories->resolve($supplierId, $categoryId);
+            $categoryItems = StockValuationCategory::itemIdsSql();
+            $categoryInput = null;
+            if ($category !== null) {
+                // Název se ukládá s id, aby výsledek i po smazání kategorie říkal, že je omezený. Otisk karet
+                // brání znovupoužití hotové úlohy po přeřazení karet, které verze skladu nezmění.
+                $members = $pdo->prepare($categoryItems . ' ORDER BY si.id');
+                $members->execute([$supplierId, $categoryId]);
+                $categoryInput = $category + ['items' => sha1(implode(',', $members->fetchAll(PDO::FETCH_COLUMN)))];
+            }
             $versions = $this->snapshots->versions($supplierId, $warehouseId !== null ? [$warehouseId] : null);
             $this->warehouses->lockForStockOperation($supplierId, array_keys($versions));
             $versions = $this->snapshots->versions($supplierId, array_keys($versions));
             $takeId = (int) ($filters['stock_take_id'] ?? 0);
-            $jobId = $this->jobs->enqueue($supplierId, 'stock_valuation', [
+            $locationId = $takeId > 0 ? ($filters['location_id'] ?? null) : null;
+            if ($takeId === 0) {
+                $existing = $pdo->prepare("SELECT id, input_json FROM catalog_jobs
+                    WHERE supplier_id = ? AND kind = 'stock_valuation' AND input_version = 1
+                      AND status IN ('queued','running','completed') AND cancel_requested = 0
+                      AND JSON_VALUE(input_json, '$.date') = ?
+                    ORDER BY id DESC LIMIT 200");
+                $existing->execute([$supplierId, $date]);
+                foreach ($existing->fetchAll(PDO::FETCH_ASSOC) as $candidate) {
+                    $input = json_decode($candidate['input_json'], true, 512, JSON_THROW_ON_ERROR);
+                    if (($input['warehouse_id'] ?? null) === $warehouseId
+                        && ($input['category'] ?? null) === $categoryInput
+                        && ($input['stock_take_id'] ?? null) === null
+                        && ($input['source_versions'] ?? null) === $versions) {
+                        $result = $this->jobs->find($supplierId, (int) $candidate['id']);
+                        if ($own) {
+                            $pdo->commit();
+                        }
+                        return $result;
+                    }
+                }
+            }
+            $input = [
                 'date' => $date, 'warehouse_id' => $warehouseId, 'source_versions' => $versions,
                 'stock_take_id' => $takeId > 0 ? $takeId : null,
-            ]);
-            $sql = 'INSERT INTO stock_valuation_rows (job_id, supplier_id, warehouse_id, stock_item_id)
-                SELECT ?, supplier_id, warehouse_id, stock_item_id FROM stock_levels WHERE supplier_id = ?';
-            $params = [$jobId, $supplierId];
-            if ($warehouseId !== null) {
-                $sql .= ' AND warehouse_id = ?';
-                $params[] = $warehouseId;
+            ];
+            if ($categoryInput !== null) {
+                $input['category'] = $categoryInput;
             }
-            $pdo->prepare($sql)->execute($params);
-            if ($takeId > 0 && $warehouseId !== null) {
-                $pdo->prepare('INSERT IGNORE INTO stock_valuation_rows (job_id, supplier_id, warehouse_id, stock_item_id)
-                    SELECT ?, supplier_id, ?, id FROM stock_items WHERE supplier_id = ? AND is_active = 1')
-                    ->execute([$jobId, $warehouseId, $supplierId]);
+            $jobId = $this->jobs->enqueue($supplierId, 'stock_valuation', $input);
+            if ($locationId !== null && $warehouseId !== null) {
+                $quantities = $this->locations->quantitiesAt($supplierId, $warehouseId, (int) $locationId, $date);
+                $this->seedLocationRows($supplierId, $warehouseId, $jobId, $quantities);
+            } else {
+                $sql = 'INSERT INTO stock_valuation_rows (job_id, supplier_id, warehouse_id, stock_item_id)
+                    SELECT ?, supplier_id, warehouse_id, stock_item_id FROM stock_levels WHERE supplier_id = ?';
+                $params = [$jobId, $supplierId];
+                if ($warehouseId !== null) {
+                    $sql .= ' AND warehouse_id = ?';
+                    $params[] = $warehouseId;
+                }
+                if ($categoryId !== null) {
+                    $sql .= ' AND stock_item_id IN (' . $categoryItems . ')';
+                    array_push($params, $supplierId, $categoryId);
+                }
+                $pdo->prepare($sql)->execute($params);
+                if ($takeId > 0 && $warehouseId !== null) {
+                    $pdo->prepare('INSERT IGNORE INTO stock_valuation_rows (job_id, supplier_id, warehouse_id, stock_item_id)
+                        SELECT ?, supplier_id, ?, id FROM stock_items WHERE supplier_id = ? AND is_active = 1')
+                        ->execute([$jobId, $warehouseId, $supplierId]);
+                }
             }
             $pdo->prepare('UPDATE catalog_jobs SET total = (SELECT COUNT(*) FROM stock_valuation_rows WHERE job_id = ? AND supplier_id = ?) WHERE id = ? AND supplier_id = ?')
                 ->execute([$jobId, $supplierId, $jobId, $supplierId]);
@@ -74,6 +123,21 @@ final class StockValuationJobService
                 $pdo->rollBack();
             }
             throw $e;
+        }
+    }
+
+    /** @param array<int,string> $quantities */
+    private function seedLocationRows(int $supplierId, int $warehouseId, int $jobId, array $quantities): void
+    {
+        $pdo = $this->db->pdo();
+        foreach (array_chunk($quantities, self::BATCH_CARDS, true) as $batch) {
+            $values = implode(',', array_fill(0, count($batch), '(?, ?, ?, ?, ?)'));
+            $params = [];
+            foreach ($batch as $itemId => $quantity) {
+                array_push($params, $jobId, $supplierId, $warehouseId, $itemId, $quantity);
+            }
+            $pdo->prepare("INSERT INTO stock_valuation_rows (job_id, supplier_id, warehouse_id, stock_item_id, location_qty)
+                VALUES {$values}")->execute($params);
         }
     }
 
@@ -170,12 +234,29 @@ final class StockValuationJobService
         }
         $pdo = $this->db->pdo();
         $pdo->prepare('DELETE FROM stock_take_lines WHERE supplier_id = ? AND stock_take_id = ?')->execute([$supplierId, $takeId]);
+        if ($take['location_id'] !== null) {
+            $this->insertLocationTakeLines($supplierId, $takeId, $jobId, (int) $take['warehouse_id'], $date);
+            $this->takes->updateStatus($supplierId, $takeId, 'counting', ['started_at' => date('Y-m-d H:i:s')]);
+            return;
+        }
         $pdo->prepare('INSERT INTO stock_take_lines (stock_take_id, supplier_id, stock_item_id, expected_qty, expected_value, counted_qty, surplus_unit_cost)
             SELECT ?, r.supplier_id, r.stock_item_id, r.qty, r.value_total, NULL,
                 CASE WHEN r.qty > 0 THEN r.value_total / r.qty ELSE NULL END
             FROM stock_valuation_rows r JOIN stock_items i ON i.id = r.stock_item_id AND i.supplier_id = r.supplier_id
             WHERE r.supplier_id = ? AND r.job_id = ? AND r.completed = 1 AND (i.is_active = 1 OR r.qty <> 0)')
             ->execute([$takeId, $supplierId, $jobId]);
+        // Karta, která na skladu k datu nikdy nebyla, do inventury nepatří (stejné pravidlo
+        // jako StockDocumentRepository::itemIdsMovedInWarehouse(), kterým se řídí start()).
+        $pdo->prepare("DELETE t FROM stock_take_lines t
+            WHERE t.supplier_id = ? AND t.stock_take_id = ? AND t.expected_qty = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM stock_document_lines l
+                    JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
+                   WHERE l.supplier_id = t.supplier_id AND l.stock_item_id = t.stock_item_id
+                     AND d.status IN ('posted','reversed') AND d.doc_date <= ?
+                     AND " . StockLedgerReader::WAREHOUSE_MOVEMENT_SQL . "
+                     AND (d.warehouse_id = ? OR (d.doc_type = 'transfer' AND d.warehouse_to_id = ?)))")
+            ->execute([$supplierId, $takeId, $date, (int) $take['warehouse_id'], (int) $take['warehouse_id']]);
         $costUpdate = $pdo->prepare('UPDATE stock_take_lines SET surplus_unit_cost = ?
             WHERE supplier_id = ? AND stock_take_id = ? AND stock_item_id = ? AND expected_qty = 0');
         $emptyLines = $pdo->prepare('SELECT stock_item_id FROM stock_take_lines WHERE supplier_id = ? AND stock_take_id = ? AND expected_qty = 0');
@@ -187,19 +268,39 @@ final class StockValuationJobService
         $this->takes->updateStatus($supplierId, $takeId, 'counting', ['started_at' => date('Y-m-d H:i:s')]);
     }
 
+    private function insertLocationTakeLines(int $supplierId, int $takeId, int $jobId, int $warehouseId, string $date): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO stock_take_lines (stock_take_id, supplier_id, stock_item_id, expected_qty, expected_value, surplus_unit_cost)
+            SELECT ?, r.supplier_id, r.stock_item_id, r.location_qty,
+                COALESCE(ROUND(CAST(r.value_total * r.location_qty AS DECIMAL(65,18)) / NULLIF(r.qty, 0), 2), 0),
+                ROUND(CAST(r.value_total AS DECIMAL(65,18)) / NULLIF(r.qty, 0), 6)
+            FROM stock_valuation_rows r JOIN stock_items i ON i.id = r.stock_item_id AND i.supplier_id = r.supplier_id
+            WHERE r.supplier_id = ? AND r.job_id = ? AND r.completed = 1
+                AND i.tracking_mode = 'none' AND (i.is_active = 1 OR r.location_qty <> 0)")
+            ->execute([$takeId, $supplierId, $jobId]);
+
+        $missing = $pdo->prepare('SELECT stock_item_id FROM stock_take_lines
+            WHERE supplier_id = ? AND stock_take_id = ? AND surplus_unit_cost IS NULL');
+        $missing->execute([$supplierId, $takeId]);
+        $itemIds = $missing->fetchAll(PDO::FETCH_COLUMN);
+        if ($itemIds === []) {
+            return;
+        }
+        $costs = $this->documents->lastKnownUnitCosts($supplierId, $warehouseId, $date);
+        $update = $pdo->prepare('UPDATE stock_take_lines SET surplus_unit_cost = ?
+            WHERE supplier_id = ? AND stock_take_id = ? AND stock_item_id = ?');
+        foreach ($itemIds as $itemId) {
+            if (isset($costs[$itemId])) {
+                $update->execute([$costs[$itemId], $supplierId, $takeId, $itemId]);
+            }
+        }
+    }
+
     public function result(int $supplierId, int $jobId, int $page = 1, int $limit = 100): array
     {
-        $job = $this->jobs->find($supplierId, $jobId);
-        if ($job === null || $job['kind'] !== 'stock_valuation') {
-            throw new StockException('not_found', 'Ocenění nenalezeno.', 404);
-        }
-        if ($job['status'] !== 'completed') {
-            throw new StockException('stock_valuation_not_ready', 'Ocenění dosud není dokončeno.', 409);
-        }
+        $job = $this->completedJob($supplierId, $jobId);
         $versions = $job['input']['source_versions'];
-        if ($this->snapshots->versions($supplierId, array_map('intval', array_keys($versions))) != $versions) {
-            throw new StockException('stock_valuation_stale', 'Ocenění vychází ze staršího stavu skladu.', 409);
-        }
         $page = max(1, $page);
         $limit = max(1, min(500, $limit));
         $where = 'r.supplier_id = ? AND r.job_id = ? AND r.completed = 1 AND (r.qty <> 0 OR r.value_total <> 0)';
@@ -217,8 +318,44 @@ final class StockValuationJobService
             $item['warehouse_id'] = (int) $item['warehouse_id'];
             $item['stock_item_id'] = (int) $item['stock_item_id'];
         }
-        return ['job_id' => $jobId, 'date' => $job['input']['date'], 'items' => $items,
+        $out = ['job_id' => $jobId, 'date' => $job['input']['date'], 'items' => $items,
             'source_versions' => $versions, 'totals' => ['count' => (int) $totals['count'], 'value_total' => (string) $totals['value_total']],
             'pagination' => ['page' => $page, 'limit' => $limit, 'total' => (int) $totals['count'], 'pages' => (int) ceil((int) $totals['count'] / $limit)]];
+        if (isset($job['input']['category'])) {
+            $out['category'] = array_intersect_key($job['input']['category'], ['id' => true, 'code' => true, 'name' => true]);
+        }
+        return $out;
+    }
+
+    /**
+     * Souhrn dokončeného ocenění podle kategorií přes všechny řádky úlohy (ne jen
+     * stránku). Stejné řádky jako {@see result()}, takže součet skupin = totals.
+     *
+     * @return array<string,mixed> {@see StockValuationCategoryGroups::summarize()}
+     */
+    public function categoryGroups(int $supplierId, int $jobId, ?int $parentId): array
+    {
+        $this->completedJob($supplierId, $jobId);
+        $stmt = $this->db->pdo()->prepare('SELECT r.stock_item_id, r.value_total FROM stock_valuation_rows r
+            WHERE r.supplier_id = ? AND r.job_id = ? AND r.completed = 1 AND (r.qty <> 0 OR r.value_total <> 0)');
+        $stmt->execute([$supplierId, $jobId]);
+        return $this->categoryGroups->summarize($supplierId, $parentId, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /** Dokončená a stále platná úloha ocenění, jinak 404/409. */
+    private function completedJob(int $supplierId, int $jobId): array
+    {
+        $job = $this->jobs->find($supplierId, $jobId);
+        if ($job === null || $job['kind'] !== 'stock_valuation') {
+            throw new StockException('not_found', 'Ocenění nenalezeno.', 404);
+        }
+        if ($job['status'] !== 'completed') {
+            throw new StockException('stock_valuation_not_ready', 'Ocenění dosud není dokončeno.', 409);
+        }
+        $versions = $job['input']['source_versions'];
+        if ($this->snapshots->versions($supplierId, array_map('intval', array_keys($versions))) != $versions) {
+            throw new StockException('stock_valuation_stale', 'Ocenění vychází ze staršího stavu skladu.', 409);
+        }
+        return $job;
     }
 }

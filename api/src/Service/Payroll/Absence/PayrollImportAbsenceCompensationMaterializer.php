@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Absence;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\Payroll\PayrollAttendanceImportRepository;
 use MyInvoice\Repository\Payroll\PayrollAverageEarningRepository;
 use MyInvoice\Repository\Payroll\PayrollComponentRepository;
@@ -13,6 +14,7 @@ use MyInvoice\Repository\Payroll\PayrollInputConflictException;
 use MyInvoice\Repository\Payroll\PayrollInputRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeValue;
+use MyInvoice\Service\Payroll\Calculation\PayrollWageRoundingPolicy;
 use MyInvoice\Service\Payroll\Import\Attendance\AttendanceMeaning;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use PDO;
@@ -44,17 +46,41 @@ final class PayrollImportAbsenceCompensationMaterializer
     public const EXTERNAL_ID_PREFIX = 'leave:attendance:';
     private const SAVEPOINT = 'payroll_import_absence_compensation';
 
+    /**
+     * Lékař je překážka na straně zaměstnance (§ 199 ZP), překážka na straně
+     * zaměstnavatele má vlastní složku; obě mají v měsíčním hlášení vlastní
+     * kolonku náhrad (10341, 10340).
+     */
     private const COMPONENTS = [
         'vacation_hours' => 'NAHRADA_MZDY_DOVOLENA',
-        'doctor_hours' => 'NAHRADA_MZDY',
-        'obstacle_employer_hours' => 'NAHRADA_MZDY',
+        'doctor_hours' => 'NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC',
+        'obstacle_employer_hours' => 'NAHRADA_MZDY_PREKAZKY_ZAMESTNAVATEL',
     ];
 
     private const ENTITLEMENT_BASIS = [
         'vacation_hours' => 'zp-222-1',
         'doctor_hours' => 'zp-199-1+nv-590-2006',
         'obstacle_employer_hours' => 'zp-207-209',
+        'holiday_hours' => 'zp-115-3',
+        'obstacle_employee_hours' => 'zp-199-1+nv-590-2006',
     ];
+
+    /**
+     * Svátek v jinak pracovní den (§ 115 odst. 3 ZP): zaměstnanci s měsíční mzdou se
+     * mzda nekrátí, ostatním (mzda za hodiny, úkol) náleží náhrada ve výši průměrného
+     * výdělku. Kdo má měsíční mzdu, souhrn neříká; volající proto náhradu za svátek
+     * zapíná výslovně a platí jen pro vztah bez předpisu základní měsíční mzdy.
+     */
+    private const HOLIDAY = ['holiday_hours' => 'NAHRADA_MZDY_SVATEK'];
+    private const HOLIDAY_PERCENT = 100;
+
+    /**
+     * Placená překážka na straně zaměstnance (§ 199 ZP, NV č. 590/2006 Sb.): náhrada ve výši
+     * průměrného výdělku. Obecný import ji zapnout nemůže — souhrn hodin neříká, o jakou
+     * překážku jde, a část z nich náhradu nemá. Zapíná ji volající, jehož zdroj hodiny
+     * vede výslovně jako placené volno (převod z PAMICA: `V03` mimo lékaře).
+     */
+    private const PAID_EMPLOYEE_OBSTACLE = ['obstacle_employee_hours' => 'NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC'];
 
     public const NOT_COMPUTED = [
         'sick_hours' => 'Náhradu mzdy při DPN nejde z měsíčního součtu hodin ověřit (okno prvních 14 dnů, redukce průměru, dny nemoci). Zadejte ji ručně podle rozhodnutí o DPN.',
@@ -92,6 +118,8 @@ final class PayrollImportAbsenceCompensationMaterializer
         int $importId,
         ?int $userId,
         ?ImportAbsenceCompensationRates $rates = null,
+        bool $holidayWithoutMonthlyWage = false,
+        bool $paidEmployeeObstacle = false,
     ): array {
         $rates ??= ImportAbsenceCompensationRates::defaults();
         $batch = $this->imports->batch($supplierId, $importId);
@@ -127,6 +155,8 @@ final class PayrollImportAbsenceCompensationMaterializer
                     $period,
                     $rates,
                     $userId,
+                    $holidayWithoutMonthlyWage,
+                    $paidEmployeeObstacle,
                 ));
             } catch (PayrollInputConflictException|PayrollInputCancellationException|\InvalidArgumentException|\DomainException $e) {
                 $report['skipped'][] = [
@@ -179,6 +209,8 @@ final class PayrollImportAbsenceCompensationMaterializer
         string $period,
         ImportAbsenceCompensationRates $rates,
         ?int $userId,
+        bool $holidayWithoutMonthlyWage = false,
+        bool $paidEmployeeObstacle = false,
     ): array {
         $outcome = ['created' => 0, 'updated' => 0, 'unchanged' => 0, 'cancelled' => 0, 'skipped' => [], 'warnings' => []];
         $periodStart = $period . '-01';
@@ -194,6 +226,9 @@ final class PayrollImportAbsenceCompensationMaterializer
         }
         $values = $summary['values'];
         foreach (self::NOT_COMPUTED as $meaning => $reason) {
+            if ($paidEmployeeObstacle && isset(self::PAID_EMPLOYEE_OBSTACLE[$meaning])) {
+                continue;
+            }
             if (($values[$meaning] ?? 0) > 0) {
                 $outcome['skipped'][] = ['employment_id' => $employmentId, 'meaning' => $meaning, 'reason' => $reason];
             }
@@ -202,7 +237,14 @@ final class PayrollImportAbsenceCompensationMaterializer
         $average = null;
         $averageLoaded = false;
         $employeeId = null;
-        foreach (self::COMPONENTS as $meaning => $code) {
+        $components = self::COMPONENTS;
+        if ($holidayWithoutMonthlyWage && !$this->hasMonthlyWage($supplierId, $employmentId, $periodStart)) {
+            $components += self::HOLIDAY;
+        }
+        if ($paidEmployeeObstacle) {
+            $components += self::PAID_EMPLOYEE_OBSTACLE;
+        }
+        foreach ($components as $meaning => $code) {
             $millihours = $values[$meaning] ?? 0;
             $externalId = self::externalId($period, $employmentId, $meaning);
             $existing = $this->existingInput($supplierId, $employmentId, $periodStart, $externalId);
@@ -241,8 +283,15 @@ final class PayrollImportAbsenceCompensationMaterializer
                 $outcome['warnings'][] = ['employment_id' => $employmentId, 'meaning' => $meaning, 'message' => self::DOCTOR_NOTICE];
             }
 
-            $percent = $rates->percentFor($meaning);
-            $amount = LeaveCompensationCalculator::calculateMinutes($average['average_hourly_minor'], $minutes, $percent);
+            $percent = isset(self::HOLIDAY[$meaning]) || isset(self::PAID_EMPLOYEE_OBSTACLE[$meaning])
+                ? self::HOLIDAY_PERCENT
+                : $rates->percentFor($meaning);
+            $amount = LeaveCompensationCalculator::calculateMinutes(
+                $average['average_hourly_minor'],
+                $minutes,
+                $percent,
+                $rounding ??= PayrollWageRoundingPolicy::forSupplier($this->db, $supplierId),
+            );
             $componentId = $this->componentId($supplierId, $code, $periodStart);
             if ($existing !== null) {
                 $trace = self::decodedTrace($existing['source_snapshot_json'] ?? null);
@@ -279,8 +328,8 @@ final class PayrollImportAbsenceCompensationMaterializer
                 'average_snapshot_id' => $average['id'],
                 'rate_percent' => $percent,
                 'amount_minor' => $amount,
-                'rounding' => 'ceil-to-czk-on-period-total',
-                'rounding_basis' => 'zp-142-2-via-144',
+                'rounding' => $rounding->traceLabel(),
+                'rounding_basis' => $rounding->basisLabel(),
                 'entitlement_basis' => self::ENTITLEMENT_BASIS[$meaning],
             ]);
             $employeeId ??= $this->employeeId($supplierId, $employmentId);
@@ -326,6 +375,25 @@ final class PayrollImportAbsenceCompensationMaterializer
             'id' => PayrollTimeValue::int($snapshot['id'] ?? null, 'average_snapshot_id'),
             'average_hourly_minor' => $snapshot['average_hourly_minor'],
         ];
+    }
+
+    /** Má vztah v měsíci aktivní předpis základní měsíční mzdy (druh `base_wage`)? */
+    private function hasMonthlyWage(int $supplierId, int $employmentId, string $periodStart): bool
+    {
+        $periodEnd = (new \DateTimeImmutable($periodStart))->modify('last day of this month')->format('Y-m-d');
+        $statement = $this->db->pdo()->prepare(
+            "SELECT 1
+               FROM payroll_recurring_components recurring
+               JOIN payroll_component_definitions component
+                 ON component.supplier_id = recurring.supplier_id AND component.id = recurring.component_id
+              WHERE recurring.supplier_id = ? AND recurring.employment_id = ? AND recurring.is_active = 1
+                AND component.component_kind = 'base_wage'
+                AND recurring.valid_from <= ? AND (recurring.valid_to IS NULL OR recurring.valid_to >= ?)
+              LIMIT 1"
+        );
+        $statement->execute([$supplierId, $employmentId, $periodEnd, $periodStart]);
+
+        return $statement->fetchColumn() !== false;
     }
 
     /** @return array<string,mixed>|null */
@@ -419,6 +487,9 @@ final class PayrollImportAbsenceCompensationMaterializer
 
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($owns) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();

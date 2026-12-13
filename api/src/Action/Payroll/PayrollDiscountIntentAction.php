@@ -167,6 +167,29 @@ final class PayrollDiscountIntentAction
         });
     }
 
+    /** @param array<string,string> $args */
+    public function employeeInformed(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        $denied = $this->authorize($request, $response, AccessLevel::WRITE);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        return $this->run($response, function () use ($request, $args): array {
+            $body = (array) ($request->getParsedBody() ?? []);
+
+            return $this->intents->recordEmployeeInformed(
+                $this->currentSupplierId($request),
+                $this->environment($request),
+                $this->intentId($args),
+                $this->text($body['employee_informed_on'] ?? null, 'employee_informed_on'),
+            );
+        });
+    }
+
     /**
      * @param callable():array<string,mixed> $work
      */
@@ -217,7 +240,7 @@ final class PayrollDiscountIntentAction
         Response $response,
         AccessLevel $level,
     ): ?Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -250,7 +273,7 @@ final class PayrollDiscountIntentAction
     {
         $body = (array) ($request->getParsedBody() ?? []);
         $value = $body['environment']
-            ?? ($request->getQueryParams()['environment'] ?? 'test');
+            ?? ($request->getQueryParams()['environment'] ?? 'production');
         if (!in_array($value, ['test', 'production'], true)) {
             throw new \InvalidArgumentException(
                 'Prostředí musí být test nebo production.',

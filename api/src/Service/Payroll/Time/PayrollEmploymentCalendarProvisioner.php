@@ -31,6 +31,16 @@ final class PayrollEmploymentCalendarProvisioner
     public const ISSUE_MONTH_APPROVED = 'time_month_approved';
     public const ISSUE_FUND_MISMATCH = 'import_fund_mismatch';
 
+    private const ISSUE_MESSAGES = [
+        self::ISSUE_WEEKLY_HOURS_MISSING =>
+            'Pracovní vztah nemá v podmínkách týdenní pracovní dobu, pracovní kalendář se proto nezaložil '
+            . 'a fond za měsíc chybí. Doplňte úvazek na kartě vztahu.',
+        self::ISSUE_NOT_IN_PERIOD =>
+            'Pracovní vztah v období netrvá ani den, pracovní kalendář se nezaložil.',
+        self::ISSUE_MONTH_APPROVED =>
+            'Pracovní měsíc je schválený, pracovní kalendář se nezaložil.',
+    ];
+
     /** Shodné s PayrollJmhzWorkMonthSummaryBuilder::isAgreement(). */
     private const AGREEMENTS = ['dpp', 'dpc'];
 
@@ -38,6 +48,9 @@ final class PayrollEmploymentCalendarProvisioner
     private const WITHOUT_CALENDAR = ['partner_dependent', 'statutory_body'];
 
     private const WORKDAYS = [1, 2, 3, 4, 5];
+
+    /** Začátek názvu kalendáře, který zakládá tahle třída (podle něj ho pozná i později). */
+    private const NAME_PREFIX = 'Rozvrh podle úvazku ';
 
     public function __construct(
         private readonly PayrollTimeRepository $repository,
@@ -66,12 +79,22 @@ final class PayrollEmploymentCalendarProvisioner
             return self::result(false, self::ISSUE_NOT_IN_PERIOD, null, null, null);
         }
 
-        $versions = $this->repository->calendars($supplierId, $employmentId, $periodStart, $periodEnd);
+        // Verze od začátku měsíce dál, i v pozdějších měsících: převod staršího roku až
+        // po novějším (PAMICA po letech v libovolném pořadí) najde kalendář založený
+        // od novějšího roku a nový musí skončit den před ním. Dřív se hledalo jen
+        // v měsíci, nový kalendář bez konce narazil na překryv a starší měsíce zůstaly
+        // bez fondu (neschválené), na rozdíl od převodu v pořadí let.
+        $versions = $this->repository->calendars($supplierId, $employmentId, $periodStart, '9999-12-31');
         $validTo = null;
         foreach ($versions as $version) {
             $from = PayrollTimeValue::string($version['valid_from'] ?? null, 'valid_from');
             $to = $version['valid_to'] === null ? null : PayrollTimeValue::string($version['valid_to'], 'valid_to');
             if ($from <= $firstDay && ($to === null || $to >= $firstDay)) {
+                $changed = $from < $firstDay ? $this->followTermsChange($supplierId, $employmentId, $periodStart, $firstDay, $facts['weekly_hours'], $version, $userId) : null;
+                if ($changed !== null) {
+                    return self::result(true, null, null, $changed, $this->monthlyFund->minutes($supplierId, $employmentId, $period));
+                }
+
                 return self::result(
                     false,
                     null,
@@ -81,7 +104,7 @@ final class PayrollEmploymentCalendarProvisioner
                 );
             }
             if ($from > $firstDay && $validTo === null) {
-                // Pozdější verze v témže měsíci: nový kalendář končí den před ní.
+                // Pozdější verze: nový kalendář končí den před ní.
                 $validTo = (new \DateTimeImmutable($from))->modify('-1 day')->format('Y-m-d');
             }
         }
@@ -100,7 +123,7 @@ final class PayrollEmploymentCalendarProvisioner
             $calendar = $this->repository->createCalendarVersion(
                 $supplierId,
                 $employmentId,
-                sprintf('Rozvrh podle úvazku %s h týdně', self::hours($weeklyMinutes)),
+                sprintf(self::NAME_PREFIX . '%s h týdně', self::hours($weeklyMinutes)),
                 'Europe/Prague',
                 'regular',
                 self::weekPattern($weeklyMinutes),
@@ -126,6 +149,53 @@ final class PayrollEmploymentCalendarProvisioner
     }
 
     /**
+     * Kalendář, který tahle třída založila podle úvazku, když se úvazek od daného měsíce
+     * změnil (nová verze podmínek, typicky převod mezd po měsících). Bez nové verze by
+     * kalendář dál rozvrhoval původní týdenní dobu a sjednaný fond měsíce by vyšel z ní.
+     * Kalendář, který někdo přejmenoval nebo založil ručně, se nemění: o jeho rozvrhu
+     * rozhodl člověk. Uzavřený (schválený) měsíc nebo pozdější zamčený rozsah nová verze
+     * nepřepíše; pak zůstane, jak je.
+     *
+     * @param array<string,mixed> $version kalendář platný k prvnímu dni vztahu v měsíci
+     * @return ?int id nové verze, nebo null, když se nic nezměnilo
+     */
+    private function followTermsChange(int $supplierId, int $employmentId, string $periodStart, string $firstDay, ?string $weeklyHours, array $version, ?int $userId): ?int
+    {
+        $weeklyMinutes = PayrollAbsenceRepository::weeklyMinutesFromHours($weeklyHours);
+        if ($weeklyMinutes === null
+            || !str_starts_with((string) ($version['name'] ?? ''), self::NAME_PREFIX)
+            || PayrollTimeValue::int($version['weekly_minutes'] ?? null, 'weekly_minutes') === $weeklyMinutes
+        ) {
+            return null;
+        }
+        $month = $this->repository->monthState($supplierId, $employmentId, $periodStart);
+        if ($month !== null && ($month['status'] ?? null) !== 'open') {
+            return null;
+        }
+        try {
+            $calendar = $this->repository->createCalendarVersion(
+                $supplierId,
+                $employmentId,
+                sprintf(self::NAME_PREFIX . '%s h týdně', self::hours($weeklyMinutes)),
+                'Europe/Prague',
+                'regular',
+                self::weekPattern($weeklyMinutes),
+                $weeklyMinutes,
+                $firstDay,
+                $version['valid_to'] === null ? null : PayrollTimeValue::string($version['valid_to'], 'valid_to'),
+                PayrollTimeValue::int($version['row_version'] ?? null, 'row_version'),
+                $month === null ? 0 : PayrollTimeValue::int($month['row_version'] ?? null, 'row_version'),
+                [],
+                $userId,
+            );
+        } catch (PayrollTimeLockedException) {
+            return null;
+        }
+
+        return PayrollTimeValue::int($calendar['id'] ?? null, 'id');
+    }
+
+    /**
      * Fond z podkladů proti fondu kalendáře. Jen upozornění: rozdíl bývá
      * nástup nebo výstup v průběhu měsíce, zkrácený úvazek nebo jiný rozvrh,
      * a o tom, co platí, rozhoduje člověk, ne import.
@@ -141,6 +211,24 @@ final class PayrollEmploymentCalendarProvisioner
         // Porovnání v šedesátitisícinách hodiny, ať se nic nezaokrouhluje.
         if (abs($importedMillihours * 60 - $calendarMinutes * 1000) < 1000) {
             return null;
+        }
+        // Podklady jiných programů (PAMICA, docházkové systémy) vedou fond i se svátky
+        // v jinak pracovní dny, stejně jako fond měsíčního hlášení (10259/10260). Takový
+        // fond je týž rozvrh, ne jiný úvazek.
+        $holidayMinutes = $this->monthlyFund->holidayMinutes($supplierId, $employmentId, self::period($periodStart)) ?? 0;
+        if ($holidayMinutes > 0 && abs($importedMillihours * 60 - ($calendarMinutes + $holidayMinutes) * 1000) < 1000) {
+            return null;
+        }
+        // Při nástupu nebo skončení v průběhu měsíce uvádějí jiné programy fond celého
+        // měsíce (PAMICA z něj krátí mzdu na odpracované hodiny). Je to týž rozvrh,
+        // jen neomezený dny trvání vztahu.
+        $full = $this->monthlyFund->fullMonthMinutes($supplierId, $employmentId, self::period($periodStart));
+        if ($full !== null && $full['fund'] !== $calendarMinutes) {
+            foreach ([$full['fund'], $full['fund'] + $full['holidays']] as $fullMinutes) {
+                if (abs($importedMillihours * 60 - $fullMinutes * 1000) < 1000) {
+                    return null;
+                }
+            }
         }
 
         return [
@@ -193,6 +281,12 @@ final class PayrollEmploymentCalendarProvisioner
     }
 
     /** @return array{created:bool,issue:?string,skipped:?string,calendar_id:?int,fund_minutes:?int} */
+    /** Věta pro účetní k důvodu, proč se kalendář nezaložil. */
+    public static function issueMessage(string $issue): string
+    {
+        return self::ISSUE_MESSAGES[$issue] ?? $issue;
+    }
+
     private static function result(bool $created, ?string $issue, ?string $skipped, ?int $calendarId, ?int $fund): array
     {
         return [

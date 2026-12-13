@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Assets;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\AssetRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
@@ -14,7 +15,9 @@ use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\Accounting\FiscalCalendar;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Accounting\Pair\PairGroups;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\TaxEvidence\TaxEvidenceYearLock;
 
 /**
  * AssetService — CRUD + lifecycle majetkových karet (Epic F3, §3.3).
@@ -62,6 +65,7 @@ final class AssetService
         private readonly ChartOfAccountsRepository $chart,
         private readonly JournalEntryRepository $journal,
         private readonly TaxConstantsRepository $constants,
+        private readonly DisposalResiduals $residuals,
     ) {}
 
     // ── CRUD ──────────────────────────────────────────────────────────────────
@@ -73,8 +77,81 @@ final class AssetService
      */
     public function create(int $supplierId, array $data, array $meta = []): array
     {
+        self::assertNoImportedPlanInput($data);
+        return $this->createCard($supplierId, $data, $meta);
+    }
+
+    /** Interní vstup importérů; nepoužívá se z HTTP payloadu běžné karty. */
+    public function createImported(int $supplierId, array $data, array $plan, array $meta = []): array
+    {
+        self::assertNoImportedPlanInput($data);
+        if (array_key_exists('revisions', $plan)) {
+            throw new AssetException('imported_plan_invalid', 'Import nesmí podvrhnout historii revizí.');
+        }
+        return $this->createCard($supplierId, $data + ['imported_depreciation_plan' => $plan], $meta);
+    }
+
+    /**
+     * Interní vstup importérů: historická karta (R23) i s technickými zhodnoceními, která
+     * zdrojový program evidoval už před převodem. Počáteční oprávky takové karty pokrývají
+     * i odpisy zhodnocení, proto je validace porovnává s cenou zvýšenou o zhodnocení.
+     * Zaúčtování zhodnocení nese převedený deník, karta ho jen eviduje (jako {@see addImprovement()}).
+     *
+     * @param array<string,mixed> $data
+     * @param list<array{completed_on:string, amount:float|int|string, description?:?string}> $improvements
+     * @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta
+     * @return array{asset: array<string,mixed>, warnings: list<array{code:string, message:string}>}
+     */
+    public function createWithImprovements(int $supplierId, array $data, array $improvements, array $meta = []): array
+    {
+        self::assertNoImportedPlanInput($data);
+        if ($improvements === []) {
+            return $this->createCard($supplierId, $data, $meta);
+        }
+        $rows = [];
+        $total = 0.0;
+        foreach ($improvements as $imp) {
+            $completedOn = (string) ($imp['completed_on'] ?? '');
+            $amount = round((float) ($imp['amount'] ?? 0), 2);
+            if (!self::isDate($completedOn)) {
+                throw new AssetException('validation_failed', 'Neplatné datum dokončení TZ (YYYY-MM-DD).');
+            }
+            if ($amount <= 0) {
+                throw new AssetException('validation_failed', 'Částka TZ musí být kladná.');
+            }
+            $description = trim((string) ($imp['description'] ?? ''));
+            $rows[] = ['completed_on' => $completedOn, 'amount' => $amount, 'description' => $description === '' ? null : mb_substr($description, 0, 255)];
+            $total += $amount;
+        }
+        return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $data, $meta, $rows, $total): array {
+            $created = $this->createCard($supplierId, $data, $meta, round($total, 2));
+            $asset = $created['asset'];
+            foreach ($rows as $row) {
+                if ($asset['put_into_use_date'] === null || $row['completed_on'] < (string) $asset['put_into_use_date']) {
+                    throw new AssetException('validation_failed', 'Datum dokončení TZ nesmí předcházet datu zařazení do užívání.');
+                }
+                $this->assets->insertImprovement($supplierId, (int) $asset['id'], $row);
+            }
+            return ['asset' => $this->get($supplierId, (int) $asset['id']), 'warnings' => $created['warnings']];
+        });
+    }
+
+    private function createCard(int $supplierId, array $data, array $meta, float $improvementsTotal = 0.0): array
+    {
         $card = $this->normalize($data, null);
-        [$card, $warnings] = $this->validateCard($supplierId, $card, true);
+        if ($card['imported_depreciation_plan'] !== null && !$this->supportsImportedPlan($supplierId)) {
+            throw new AssetException('imported_plan_invalid', 'Převzatý odpisový plán lze vést jen ve firmě s podvojným účetnictvím.');
+        }
+        [$card, $warnings] = $this->validateCard($supplierId, $card, true, $improvementsTotal);
+        if ($card['imported_depreciation_plan'] !== null) {
+            if ($card['kind'] !== 'intangible' || $card['tax_method'] !== 'by_accounting'
+                || $card['acc_method'] !== 'straight_line' || $card['acquisition_date'] < '2021-01-01'
+                || $card['tax_first_year_increase'] !== 'none' || $card['accumulated_account_code'] === null) {
+                throw new AssetException('imported_plan_invalid', 'Převzatý plán je podporován pro novější nehmotný majetek s daňovými odpisy podle účetních.');
+            }
+            $context = DepreciationContext::fromAsset($card, $this->periods->fiscalCalendar($supplierId));
+            $card['imported_depreciation_plan'] = ImportedDepreciationPlan::validate($card['imported_depreciation_plan'], $context);
+        }
         $card['created_by'] = $meta['user_id'] ?? null;
 
         try {
@@ -100,45 +177,77 @@ final class AssetService
      */
     public function update(int $supplierId, int $id, array $data, array $meta = []): array
     {
-        $existing = $this->assets->find($supplierId, $id);
-        if ($existing === null) {
-            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
-        }
-        if ($existing['status'] === 'disposed') {
-            throw new AssetException('asset_locked', 'Vyřazený majetek nelze upravovat — nejdřív vraťte vyřazení.');
-        }
-
-        // stav a vyřazení se mění výhradně lifecycle metodami, ne přes update.
-        // `sale_invoice_id` patří do TÉŽE skupiny (píše ho jen dispose()/revertDisposal()),
-        // ale ve výčtu chybělo — a protože normalize() staví kartu nad `SELECT *` existující
-        // řádky, prošlo z těla requestu do whitelistu AssetRepository::COLUMNS bez jediné
-        // kontroly vlastnictví. Cizí `invoices.id` se tak dal natrvalo zapsat na vlastní
-        // kartu (CWE-639, externí report 2026-08 R2 — třída, kterou sweep u /assets minul).
-        unset(
-            $data['status'],
-            $data['disposal_date'],
-            $data['disposal_type'],
-            $data['disposal_price'],
-            $data['sale_invoice_id'],
-        );
-        $card = $this->normalize($data, $existing);
-        $this->assertLocks($existing, $card, $data);
-        [$card, $warnings] = $this->validateCard($supplierId, $card, false);
-
-        unset($card['created_by']);
-        try {
-            $this->assets->update($supplierId, $id, $card);
-        } catch (\PDOException $e) {
-            if (($e->errorInfo[0] ?? null) === '23000') {
-                throw new AssetException(
-                    'duplicate_inventory_number',
-                    'Inventární číslo "' . $card['inventory_number'] . '" už ve firmě existuje.',
-                );
+        self::assertNoImportedPlanInput($data);
+        return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $id, $data, $meta): array {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            $existing = $this->assets->findForUpdate($supplierId, $id);
+            if ($existing === null) {
+                throw new AssetException('not_found', 'Majetek nenalezen.', 404);
             }
-            throw $e;
-        }
+            if ($existing['status'] === 'disposed') {
+                throw new AssetException('asset_locked', 'Vyřazený majetek nelze upravovat — nejdřív vraťte vyřazení.');
+            }
 
-        return ['asset' => $this->get($supplierId, $id), 'warnings' => $warnings];
+            // stav a vyřazení se mění výhradně lifecycle metodami, ne přes update.
+            // `sale_invoice_id` patří do TÉŽE skupiny (píše ho jen dispose()/revertDisposal()),
+            // ale ve výčtu chybělo — a protože normalize() staví kartu nad `SELECT *` existující
+            // řádky, prošlo z těla requestu do whitelistu AssetRepository::COLUMNS bez jediné
+            // kontroly vlastnictví. Cizí `invoices.id` se tak dal natrvalo zapsat na vlastní
+            // kartu (CWE-639, externí report 2026-08 R2 — třída, kterou sweep u /assets minul).
+            // Stejně vazba vyřazení na zápis deníku a účet souhrnné karty: píší je jen
+            // disposeFromJournal() a AccountSummaryCardService.
+            // Identita a auditní pole vrácená detailem nejsou vstup editace. Jejich
+            // zopakování ve formuláři nesmí záviset na JSON typu (např. id jako string).
+            unset(
+                $data['id'],
+                $data['supplier_id'],
+                $data['created_by'],
+                $data['created_at'],
+                $data['updated_at'],
+                $data['status'],
+                $data['disposal_date'],
+                $data['disposal_type'],
+                $data['disposal_price'],
+                $data['sale_invoice_id'],
+                $data['disposal_entry_id'],
+                $data['summary_account_code'],
+            );
+            $card = $this->normalize($data, $existing);
+            if (($existing['imported_depreciation_plan'] ?? null) !== null) {
+                $normalized = $this->normalize([], $existing);
+                foreach ($data as $field => $_value) {
+                    if (!in_array($field, ['inventory_number', 'name', 'description'], true)
+                        && ($card[$field] ?? null) !== ($normalized[$field] ?? null)) self::assertNativePlan($existing);
+                }
+            }
+            $this->assertLocks($existing, $card, $data);
+            $improvementsTotal = 0.0;
+            foreach ($this->assets->improvements($id) as $imp) {
+                $improvementsTotal += (float) $imp['amount'];
+            }
+            [$card, $warnings] = $this->validateCard($supplierId, $card, false, round($improvementsTotal, 2));
+
+            (new \MyInvoice\Service\Nonprofit\Capital\CapitalUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, $card);
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, $card);
+            unset($card['created_by'], $card['imported_depreciation_plan']);
+            if (($existing['imported_depreciation_plan'] ?? null) !== null) {
+                // Starý snapshot karty nesmí přepsat souběžnou revizi ani vyřazení.
+                $card = array_intersect_key($card, $data, array_flip(['inventory_number', 'name', 'description']));
+            }
+            try {
+                $this->assets->update($supplierId, $id, $card);
+            } catch (\PDOException $e) {
+                if (($e->errorInfo[0] ?? null) === '23000') {
+                    throw new AssetException(
+                        'duplicate_inventory_number',
+                        'Inventární číslo "' . $card['inventory_number'] . '" už ve firmě existuje.',
+                    );
+                }
+                throw $e;
+            }
+
+            return ['asset' => $this->get($supplierId, $id), 'warnings' => $warnings];
+        });
     }
 
     /**
@@ -199,7 +308,11 @@ final class AssetService
             $pdo->beginTransaction();
         }
         try {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->lockClaims($supplierId);
             $asset = $this->assets->findForUpdate($supplierId, $id);
+            (new \MyInvoice\Service\Nonprofit\Capital\CapitalUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
             if ($asset === null) {
                 throw new AssetException('not_found', 'Majetek nenalezen.', 404);
             }
@@ -239,73 +352,7 @@ final class AssetService
                 );
             }
 
-            $activation = $pdo->prepare(
-                "SELECT id, period_id, entry_date, reversed_by
-                   FROM journal_entries
-                  WHERE supplier_id = ? AND source_type = 'asset' AND source_id = ?
-                  ORDER BY id DESC
-                  LIMIT 1
-                  FOR UPDATE"
-            );
-            $activation->execute([$supplierId, $id]);
-            $activationEntry = $activation->fetch(\PDO::FETCH_ASSOC);
-            $activationEntryId = null;
-
-            if ($activationEntry !== false) {
-                $activationEntryId = (int) $activationEntry['id'];
-                $period = $this->periods->findForUpdate((int) $activationEntry['period_id'], $supplierId);
-                if ($period === null || $period['status'] !== 'open') {
-                    throw new AssetException(
-                        'period_not_open',
-                        'Zařazení je v uzavřeném účetním období — kartu nelze smazat.',
-                        409,
-                    );
-                }
-                if ($activationEntry['reversed_by'] !== null) {
-                    throw new AssetException(
-                        'entry_has_reversal',
-                        'Zápis zařazení už byl stornován — kartu nelze smazat bez porušení účetní historie.',
-                        409,
-                    );
-                }
-
-                $lock = $pdo->prepare(
-                    'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ? FOR UPDATE'
-                );
-                $lock->execute([$supplierId]);
-                $lockedUntil = $lock->fetchColumn();
-                if ($lockedUntil !== false && $lockedUntil !== null
-                    && (string) $activationEntry['entry_date'] <= (string) $lockedUntil
-                ) {
-                    throw new AssetException(
-                        'date_locked',
-                        'Datum zařazení spadá do uzamčené části účetnictví.',
-                        409,
-                    );
-                }
-
-                $attachments = $pdo->prepare(
-                    'SELECT id FROM journal_entry_attachments
-                      WHERE supplier_id = ? AND entry_id = ?
-                      LIMIT 1 FOR UPDATE'
-                );
-                $attachments->execute([$supplierId, $activationEntryId]);
-                if ($attachments->fetchColumn() !== false) {
-                    throw new AssetException(
-                        'entry_has_attachments',
-                        'Zápis zařazení má přílohy — před smazáním je odeberte v účetním deníku.',
-                        409,
-                    );
-                }
-
-                $deletedEntry = $pdo->prepare(
-                    'DELETE FROM journal_entries WHERE id = ? AND supplier_id = ?'
-                );
-                $deletedEntry->execute([$activationEntryId, $supplierId]);
-                if ($deletedEntry->rowCount() !== 1) {
-                    throw new \RuntimeException('Zápis zařazení se nepodařilo smazat.');
-                }
-            }
+            $activationEntryId = $this->removeActivationEntry($supplierId, $id, 'kartu nelze smazat');
 
             $this->assets->delete($supplierId, $id);
             $pdo->prepare(
@@ -329,6 +376,90 @@ final class AssetService
         }
     }
 
+    /**
+     * Odstraní zápis zařazení karty (MD 02x / D 042), pokud existuje. Volá se v transakci
+     * se zamčenou kartou (smazání karty, vrácení zařazení do konceptu). Uzavřené či
+     * uzamčené období, storno, přílohy a navazující párování zápis chrání.
+     */
+    private function removeActivationEntry(int $supplierId, int $id, string $blocked): ?int
+    {
+        $pdo = $this->db->pdo();
+        $activation = $pdo->prepare(
+            "SELECT id, period_id, entry_date, reversed_by
+               FROM journal_entries
+              WHERE supplier_id = ? AND source_type = 'asset' AND source_id = ?
+              ORDER BY id DESC
+              LIMIT 1
+              FOR UPDATE"
+        );
+        $activation->execute([$supplierId, $id]);
+        $activationEntry = $activation->fetch(\PDO::FETCH_ASSOC);
+        $activationEntryId = null;
+
+        if ($activationEntry !== false) {
+            $activationEntryId = (int) $activationEntry['id'];
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->assertPostingEntriesMutable($supplierId, [$activationEntryId]);
+            (new \MyInvoice\Service\Accounting\Allocation\JointAllocationUseGuard($this->db))->assertEntriesMutable($supplierId, [$activationEntryId]);
+            $period = $this->periods->findForUpdate((int) $activationEntry['period_id'], $supplierId);
+            if ($period === null || $period['status'] !== 'open') {
+                throw new AssetException(
+                    'period_not_open',
+                    'Zařazení je v uzavřeném účetním období, ' . $blocked . '.',
+                    409,
+                );
+            }
+            if ($activationEntry['reversed_by'] !== null) {
+                throw new AssetException(
+                    'entry_has_reversal',
+                    'Zápis zařazení už byl stornován, ' . $blocked . ' bez porušení účetní historie.',
+                    409,
+                );
+            }
+            // Okruh párování a rozpad saldokonta jako mazání v deníku ({@see translate()} převede kód).
+            (new \MyInvoice\Service\Accounting\JournalPairingUseGuard($this->db))->assertEntriesFree($supplierId, [$activationEntryId]);
+            (new \MyInvoice\Service\Accounting\JournalSettlementUseGuard($this->db))->assertEntriesFree($supplierId, [$activationEntryId]);
+
+            $lock = $pdo->prepare(
+                'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ? FOR UPDATE'
+            );
+            $lock->execute([$supplierId]);
+            $lockedUntil = $lock->fetchColumn();
+            if ($lockedUntil !== false && $lockedUntil !== null
+                && (string) $activationEntry['entry_date'] <= (string) $lockedUntil
+            ) {
+                throw new AssetException(
+                    'date_locked',
+                    'Datum zařazení spadá do uzamčené části účetnictví.',
+                    409,
+                );
+            }
+
+            $attachments = $pdo->prepare(
+                'SELECT id FROM journal_entry_attachments
+                  WHERE supplier_id = ? AND entry_id = ?
+                  LIMIT 1 FOR UPDATE'
+            );
+            $attachments->execute([$supplierId, $activationEntryId]);
+            if ($attachments->fetchColumn() !== false) {
+                throw new AssetException(
+                    'entry_has_attachments',
+                    'Zápis zařazení má přílohy, ' . $blocked . '. Přílohy odeberte v účetním deníku.',
+                    409,
+                );
+            }
+
+            $deletedEntry = $pdo->prepare(
+                'DELETE FROM journal_entries WHERE id = ? AND supplier_id = ?'
+            );
+            $deletedEntry->execute([$activationEntryId, $supplierId]);
+            if ($deletedEntry->rowCount() !== 1) {
+                throw new \RuntimeException('Zápis zařazení se nepodařilo smazat.');
+            }
+        }
+
+        return $activationEntryId;
+    }
+
     // ── lifecycle ─────────────────────────────────────────────────────────────
 
     /**
@@ -339,10 +470,21 @@ final class AssetService
      */
     public function putIntoUse(int $supplierId, int $id, string $date, bool $bookEntry, array $meta): array
     {
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->putIntoUseOnce($supplierId, $id, $date, $bookEntry, $meta),
+        );
+    }
+
+    /** @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta */
+    private function putIntoUseOnce(int $supplierId, int $id, string $date, bool $bookEntry, array $meta): array
+    {
         $asset = $this->assets->find($supplierId, $id);
         if ($asset === null) {
             throw new AssetException('not_found', 'Majetek nenalezen.', 404);
         }
+        if (($asset['imported_depreciation_plan'] ?? null) !== null
+            && ($bookEntry || $date !== $asset['put_into_use_date'])) self::assertNativePlan($asset);
         if ($asset['status'] !== 'draft') {
             throw new AssetException('invalid_status', 'Do užívání lze zařadit jen kartu ve stavu koncept.');
         }
@@ -354,7 +496,11 @@ final class AssetService
         }
 
         $warnings = [];
-        if (!$bookEntry) {
+        $taxEvidence = $this->isTaxEvidence($supplierId);
+        if ($taxEvidence) {
+            // Daňová evidence nemá deník: zařazení je jen evidenční údaj karty.
+            $bookEntry = false;
+        } elseif (!$bookEntry) {
             $period = $this->periods->findForDate($supplierId, $date);
             if ($period !== null && $period['status'] === 'open') {
                 $warnings[] = [
@@ -363,6 +509,9 @@ final class AssetService
                 ];
             }
         }
+        if ($bookEntry) {
+            $this->assertActivationBookable($supplierId, $asset, $date);
+        }
 
         $pdo = $this->db->pdo();
         $ownTx = !$pdo->inTransaction();
@@ -370,9 +519,8 @@ final class AssetService
             $pdo->beginTransaction();
         }
         try {
-            $this->assets->update($supplierId, $id, ['status' => 'in_use', 'put_into_use_date' => $date]);
-
             if ($bookEntry) {
+                (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->lockPeriods($supplierId);
                 $period = $this->periods->ensureOpenPeriodFor($supplierId, $date);
                 if ($period['status'] !== 'open') {
                     throw new AssetException(
@@ -380,6 +528,10 @@ final class AssetService
                         'Účetní období ' . $period['fiscal_year'] . ' je "' . $period['status'] . '" — zařazení nelze zaúčtovat.',
                     );
                 }
+            }
+            $this->assets->update($supplierId, $id, ['status' => 'in_use', 'put_into_use_date' => $date]);
+
+            if ($bookEntry) {
                 $amount = (float) $asset['input_price'];
                 foreach ($this->assets->improvements($id) as $imp) {
                     if ((string) $imp['completed_on'] <= $date) {
@@ -409,10 +561,129 @@ final class AssetService
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
+            if ($e instanceof PostingException && $e->errorCode === 'period_before_start') {
+                throw new AssetException(
+                    $e->errorCode,
+                    $e->getMessage() . ' Majetek převzatý v počátečních stavech zařaďte bez zápisu o zařazení.',
+                    $e->httpStatus,
+                );
+            }
             throw $this->translate($e);
         }
 
         return ['asset' => $this->get($supplierId, $id), 'warnings' => $warnings];
+    }
+
+    /**
+     * Zápis o zařazení (MD 02x / D 042) jen tam, kde cena ještě na 02x není.
+     *
+     * Karta pořízená před prvním účetním obdobím firmy s počátečními oprávkami (převod
+     * z jiného programu, historický majetek) má cenu v počátečních stavech 02x, zápis by
+     * ji zaúčtoval podruhé. Karta pořízená až v účetnictví vedeném v MyÚčtu zápis
+     * potřebuje (cena leží na 04x), i když převod do jejích počátečních oprávek uložil
+     * odpis běžného roku. Odmítne se ale, když převedený deník už zápis MD 02x / D 04x
+     * se stejnou částkou obsahuje (POHODA zařazení zaúčtovala sama).
+     *
+     * @param array<string,mixed> $asset
+     */
+    private function assertActivationBookable(int $supplierId, array $asset, string $date): void
+    {
+        $hasOpening = (int) $asset['opening_tax_years'] > 0 || (float) $asset['opening_tax_amount'] > 0.0
+            || (int) $asset['opening_acc_months'] > 0 || (float) $asset['opening_acc_amount'] > 0.0;
+        $first = $this->db->pdo()->prepare('SELECT MIN(starts_on) FROM accounting_periods WHERE supplier_id = ?');
+        $first->execute([$supplierId]);
+        $firstStart = $first->fetchColumn();
+        $acquired = (string) ($asset['acquisition_date'] ?? $date);
+        if ($hasOpening && ($firstStart === false || $firstStart === null || $acquired < (string) $firstStart)) {
+            throw new AssetException(
+                'opening_state_entry',
+                'Karta má počáteční oprávky a majetek byl pořízen před začátkem účetnictví v MyÚčtu, je tedy už v počátečních stavech účtu '
+                    . $asset['asset_account_code'] . '. Zařaďte ji bez zápisu o zařazení, jinak by se pořizovací cena zaúčtovala podruhé.',
+            );
+        }
+        $existing = $this->db->pdo()->prepare(
+            "SELECT e.id, e.document_no FROM chart_of_accounts da
+               JOIN journal_entry_lines d ON d.supplier_id = da.supplier_id AND d.account_id = da.id AND d.side = 'debit'
+               JOIN journal_entries e ON e.id = d.entry_id AND e.supplier_id = d.supplier_id
+               JOIN journal_entry_lines c ON c.supplier_id = e.supplier_id AND c.entry_id = e.id AND c.side = 'credit'
+               JOIN chart_of_accounts ca ON ca.id = c.account_id AND ca.supplier_id = c.supplier_id
+              WHERE da.supplier_id = ? AND e.posted_at IS NOT NULL AND e.reversed_by IS NULL
+                AND NOT (e.source_type = 'asset' AND e.source_id = ?)
+                AND e.entry_date >= ? AND e.source_type <> 'opening'
+                AND da.account_code LIKE ? AND ca.account_code LIKE '04%'
+                AND ABS(d.amount - ?) < 0.005 AND ABS(c.amount - ?) < 0.005
+              LIMIT 1"
+        );
+        $price = round((float) $asset['input_price'], 2);
+        $existing->execute([$supplierId, (int) $asset['id'], (string) ($firstStart ?: $acquired),
+            substr((string) $asset['asset_account_code'], 0, 3) . '%', $price, $price]);
+        if (($row = $existing->fetch(\PDO::FETCH_ASSOC)) !== false) {
+            throw new AssetException(
+                'activation_already_posted',
+                sprintf('Zařazení s touto pořizovací cenou už je v deníku (zápis %s%s). Zařaďte kartu bez zápisu o zařazení, jinak by se cena zaúčtovala podruhé.',
+                    $row['id'], $row['document_no'] !== null && $row['document_no'] !== '' ? ', doklad ' . $row['document_no'] : ''),
+            );
+        }
+    }
+
+    /**
+     * Vrátí zařazenou kartu do konceptu, dokud z ní nic nenavazuje: bez odpisů,
+     * technického zhodnocení a vyřazení. Zápis o zařazení se smaže (jen v otevřeném,
+     * neuzamčeném období), datum zařazení zůstane na kartě. Koncept pak jde opravit
+     * (datum zařazení, počáteční stavy) a zařadit znovu.
+     *
+     * @param array{user_id?:?int, ip?:?string, user_agent?:?string} $meta
+     * @return array{asset: array<string,mixed>, activation_entry_id: ?int}
+     */
+    public function revertPutIntoUse(int $supplierId, int $id, array $meta = []): array
+    {
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->lockClaims($supplierId);
+            $asset = $this->assets->findForUpdate($supplierId, $id);
+            if ($asset === null) {
+                throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+            }
+            if ($asset['status'] !== 'in_use') {
+                throw new AssetException('invalid_status', 'Do konceptu lze vrátit jen kartu zařazenou do užívání.', 409);
+            }
+            (new \MyInvoice\Service\Nonprofit\Capital\CapitalUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
+
+            $depreciation = $pdo->prepare('SELECT id FROM depreciation_entries WHERE supplier_id = ? AND asset_id = ? LIMIT 1 FOR UPDATE');
+            $depreciation->execute([$supplierId, $id]);
+            if ($depreciation->fetchColumn() !== false) {
+                throw new AssetException(
+                    'asset_has_depreciation',
+                    'Karta má potvrzené nebo zaúčtované odpisy, do konceptu ji nelze vrátit. Nejdřív smažte zaúčtování odpisů odzadu a zrušte případná přerušení.',
+                    409,
+                );
+            }
+            $improvements = $pdo->prepare('SELECT id FROM asset_improvements WHERE supplier_id = ? AND asset_id = ? LIMIT 1 FOR UPDATE');
+            $improvements->execute([$supplierId, $id]);
+            if ($improvements->fetchColumn() !== false) {
+                throw new AssetException('asset_has_improvements', 'Karta má technická zhodnocení, do konceptu ji nelze vrátit.', 409);
+            }
+
+            $activationEntryId = $this->removeActivationEntry($supplierId, $id, 'kartu nelze vrátit do konceptu');
+            $this->assets->update($supplierId, $id, ['status' => 'draft']);
+
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+
+        return ['asset' => $this->get($supplierId, $id), 'activation_entry_id' => $activationEntryId];
     }
 
     /**
@@ -425,77 +696,91 @@ final class AssetService
      */
     public function addImprovement(int $supplierId, int $id, array $data, array $meta = []): array
     {
-        $asset = $this->assets->find($supplierId, $id);
-        if ($asset === null) {
-            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
-        }
-        if ($asset['status'] !== 'in_use') {
-            throw new AssetException('invalid_status', 'Technické zhodnocení lze přidat jen k majetku v užívání.');
-        }
-        if ($asset['tax_method'] === 'extraordinary') {
-            throw new AssetException(
-                'improvement_not_allowed_30a',
-                'TZ nezvyšuje vstupní cenu majetku odpisovaného dle §30a — založte pro TZ samostatnou kartu (odpisuje se samostatně jako HM ve skupině 2).',
-            );
-        }
-        $completedOn = (string) ($data['completed_on'] ?? '');
-        if (!self::isDate($completedOn)) {
-            throw new AssetException('validation_failed', 'Neplatné datum dokončení TZ (YYYY-MM-DD).');
-        }
-        if ($completedOn < (string) $asset['put_into_use_date']) {
-            throw new AssetException('validation_failed', 'Datum dokončení TZ nesmí předcházet datu zařazení do užívání.');
-        }
-        $amount = round((float) ($data['amount'] ?? 0), 2);
-        if ($amount <= 0) {
-            throw new AssetException('validation_failed', 'Částka TZ musí být kladná.');
-        }
-        $year = $this->fiscalYearOf($supplierId, $completedOn);
-        $this->assertYearNotConfirmed($id, $year);
-        $this->assertNoLaterConfirmedYear($id, $year);
-        $piId = isset($data['purchase_invoice_id']) && $data['purchase_invoice_id'] !== null
-            ? (int) $data['purchase_invoice_id']
-            : null;
-        $this->assertPurchaseInvoiceOwned($supplierId, $piId);
-
-        $impId = $this->assets->insertImprovement($supplierId, $id, [
-            'completed_on' => $completedOn,
-            'amount' => $amount,
-            'description' => isset($data['description']) && $data['description'] !== '' ? (string) $data['description'] : null,
-            'purchase_invoice_id' => $piId,
-        ]);
-
-        $warnings = [];
-        $yearTotal = 0.0;
-        foreach ($this->assets->improvements($id) as $imp) {
-            if ($this->fiscalYearOf($supplierId, (string) $imp['completed_on']) === $year) {
-                $yearTotal += (float) $imp['amount'];
+        return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $id, $data, $meta): array {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            $asset = $this->assets->findForUpdate($supplierId, $id);
+            if ($asset === null) {
+                throw new AssetException('not_found', 'Majetek nenalezen.', 404);
             }
-        }
-        $assetLimit = (float) ($this->constants->forYear($year)['fixed_asset_limit'] ?? 80000);
-        if (round($yearTotal, 2) <= $assetLimit) {
-            $warnings[] = [
-                'code' => 'tz_below_80k',
-                'message' => 'Úhrn TZ za rok ' . $year . ' nepřesahuje ' . number_format($assetLimit, 0, ',', ' ') . ' Kč — nejde o povinné TZ dle §33, zvažte jednorázový náklad.',
-            ];
-        }
+            self::assertNativePlan($asset);
+            if ($asset['status'] !== 'in_use') {
+                throw new AssetException('invalid_status', 'Technické zhodnocení lze přidat jen k majetku v užívání.');
+            }
+            if ($asset['tax_method'] === 'extraordinary') {
+                throw new AssetException(
+                    'improvement_not_allowed_30a',
+                    'TZ nezvyšuje vstupní cenu majetku odpisovaného dle §30a — založte pro TZ samostatnou kartu (odpisuje se samostatně jako HM ve skupině 2).',
+                );
+            }
+            $completedOn = (string) ($data['completed_on'] ?? '');
+            if (!self::isDate($completedOn)) {
+                throw new AssetException('validation_failed', 'Neplatné datum dokončení TZ (YYYY-MM-DD).');
+            }
+            if ($completedOn < (string) $asset['put_into_use_date']) {
+                throw new AssetException('validation_failed', 'Datum dokončení TZ nesmí předcházet datu zařazení do užívání.');
+            }
+            $amount = round((float) ($data['amount'] ?? 0), 2);
+            if ($amount <= 0) {
+                throw new AssetException('validation_failed', 'Částka TZ musí být kladná.');
+            }
+            $year = $this->fiscalYearOf($supplierId, $completedOn);
+            $this->assertTaxEvidenceYearOpenIfTaxEvidence($supplierId, $year);
+            $this->assertYearNotConfirmed($id, $year);
+            $this->assertNoLaterConfirmedYear($id, $year);
+            $piId = isset($data['purchase_invoice_id']) && $data['purchase_invoice_id'] !== null
+                ? (int) $data['purchase_invoice_id']
+                : null;
+            $this->assertPurchaseInvoiceOwned($supplierId, $piId);
 
-        return ['improvement' => $this->assets->findImprovement($supplierId, $impId), 'warnings' => $warnings];
+            (new \MyInvoice\Service\Nonprofit\Capital\CapitalUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertImprovementChange($supplierId, $id, 0, ['completed_on' => $completedOn, 'amount' => $amount]);
+            $impId = $this->assets->insertImprovement($supplierId, $id, [
+                'completed_on' => $completedOn,
+                'amount' => $amount,
+                'description' => isset($data['description']) && $data['description'] !== '' ? (string) $data['description'] : null,
+                'purchase_invoice_id' => $piId,
+            ]);
+
+            $warnings = [];
+            $yearTotal = 0.0;
+            foreach ($this->assets->improvements($id) as $imp) {
+                if ($this->fiscalYearOf($supplierId, (string) $imp['completed_on']) === $year) {
+                    $yearTotal += (float) $imp['amount'];
+                }
+            }
+            $assetLimit = (float) ($this->constants->forYear($year)['fixed_asset_limit'] ?? 80000);
+            if (round($yearTotal, 2) <= $assetLimit) {
+                $warnings[] = [
+                    'code' => 'tz_below_80k',
+                    'message' => 'Úhrn TZ za rok ' . $year . ' nepřesahuje ' . number_format($assetLimit, 0, ',', ' ') . ' Kč — nejde o povinné TZ dle §33, zvažte jednorázový náklad.',
+                ];
+            }
+
+            return ['improvement' => $this->assets->findImprovement($supplierId, $impId), 'warnings' => $warnings];
+        });
     }
 
     public function deleteImprovement(int $supplierId, int $id, int $improvementId): void
     {
-        $asset = $this->assets->find($supplierId, $id);
-        if ($asset === null) {
-            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
-        }
-        $imp = $this->assets->findImprovement($supplierId, $improvementId);
-        if ($imp === null || $imp['asset_id'] !== $id) {
-            throw new AssetException('not_found', 'Technické zhodnocení nenalezeno.', 404);
-        }
-        $impYear = $this->fiscalYearOf($supplierId, (string) $imp['completed_on']);
-        $this->assertYearNotConfirmed($id, $impYear);
-        $this->assertNoLaterConfirmedYear($id, $impYear);
-        $this->assets->deleteImprovement($supplierId, $improvementId);
+        (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $id, $improvementId): void {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            $asset = $this->assets->findForUpdate($supplierId, $id);
+            if ($asset === null) {
+                throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+            }
+            self::assertNativePlan($asset);
+            $imp = $this->assets->findImprovement($supplierId, $improvementId);
+            if ($imp === null || $imp['asset_id'] !== $id) {
+                throw new AssetException('not_found', 'Technické zhodnocení nenalezeno.', 404);
+            }
+            $impYear = $this->fiscalYearOf($supplierId, (string) $imp['completed_on']);
+            $this->assertTaxEvidenceYearOpenIfTaxEvidence($supplierId, $impYear);
+            $this->assertYearNotConfirmed($id, $impYear);
+            $this->assertNoLaterConfirmedYear($id, $impYear);
+            (new \MyInvoice\Service\Nonprofit\Capital\CapitalUseGuard($this->db, $this->journal))->assertAssetChange($supplierId, $id, null);
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertImprovementChange($supplierId, $id, $improvementId, null);
+            $this->assets->deleteImprovement($supplierId, $improvementId);
+        });
     }
 
     /**
@@ -509,55 +794,42 @@ final class AssetService
      */
     public function dispose(int $supplierId, int $id, array $data, array $meta): array
     {
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->disposeOnce($supplierId, $id, $data, $meta),
+        );
+    }
+
+    /**
+     * @param array{date?:mixed, type?:mixed, price?:mixed} $data
+     * @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta
+     */
+    private function disposeOnce(int $supplierId, int $id, array $data, array $meta): array
+    {
         $asset = $this->assets->find($supplierId, $id);
         if ($asset === null) {
             throw new AssetException('not_found', 'Majetek nenalezen.', 404);
         }
-        if ($asset['status'] !== 'in_use') {
-            throw new AssetException('invalid_status', 'Vyřadit lze jen majetek v užívání.');
-        }
-        $date = (string) ($data['date'] ?? '');
-        if (!self::isDate($date)) {
-            throw new AssetException('validation_failed', 'Neplatné datum vyřazení (YYYY-MM-DD).');
-        }
-        if ($date < (string) $asset['put_into_use_date']) {
-            throw new AssetException('validation_failed', 'Datum vyřazení nesmí předcházet datu zařazení do užívání.');
-        }
-        $type = (string) ($data['type'] ?? '');
-        if (!isset(self::DISPOSAL_RULES[$type])) {
-            throw new AssetException('validation_failed', 'Neplatný typ vyřazení (sold|liquidated|donated|damaged).');
-        }
-        $price = $type === 'sold' && isset($data['price']) && $data['price'] !== null
-            ? round((float) $data['price'], 2)
-            : null;
-
-        // Volitelná vazba na vydanou fakturu prodeje (jen evidenční, R20 — tržba se účtuje
-        // z faktury, ne z karty). ZC se doúčtuje 541/08x beze změny. Jen u type=sold.
-        $saleInvoiceId = null;
-        if ($type === 'sold' && isset($data['sale_invoice_id']) && $data['sale_invoice_id'] !== null && $data['sale_invoice_id'] !== '') {
-            $saleInvoiceId = (int) $data['sale_invoice_id'];
-            $owned = $this->db->pdo()->prepare('SELECT 1 FROM invoices WHERE id = ? AND supplier_id = ?');
-            $owned->execute([$saleInvoiceId, $supplierId]);
-            if ($owned->fetchColumn() === false) {
-                throw new AssetException('sale_invoice_not_found', 'Faktura prodeje nenalezena.', 422);
-            }
+        [$date, $type, $price, $saleInvoiceId] = $this->disposalInput($supplierId, $asset, $data);
+        if ($this->isTaxEvidence($supplierId)) {
+            return $this->disposeTaxEvidence($supplierId, $id, $date, $type, $price, $saleInvoiceId);
         }
 
-        $period = $this->periods->ensureOpenPeriodFor($supplierId, $date);
-        if ($period['status'] !== 'open') {
-            throw new AssetException(
-                'period_not_open',
-                'Účetní období ' . $period['fiscal_year'] . ' je "' . $period['status'] . '" — vyřazení nelze zaúčtovat.',
-            );
-        }
-
-        $year = (int) $period['fiscal_year']; // label období vyřazení (hospodářský rok)
         $pdo = $this->db->pdo();
         $ownTx = !$pdo->inTransaction();
         if ($ownTx) {
             $pdo->beginTransaction();
         }
         try {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            $period = $this->periods->ensureOpenPeriodFor($supplierId, $date);
+            if ($period['status'] !== 'open') {
+                throw new AssetException(
+                    'period_not_open',
+                    'Účetní období ' . $period['fiscal_year'] . ' je "' . $period['status'] . '". Vyřazení nelze zaúčtovat.',
+                );
+            }
+            $year = (int) $period['fiscal_year'];
             $lockedAsset = $this->assets->findForUpdate($supplierId, $id);
             if ($lockedAsset === null) {
                 throw new AssetException('not_found', 'Majetek nenalezen.', 404);
@@ -565,13 +837,14 @@ final class AssetService
             if ($lockedAsset['status'] !== 'in_use') {
                 throw new AssetException('invalid_status', 'Vyřadit lze jen majetek v užívání.');
             }
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetLifecycleChange($supplierId, $id, $lockedAsset, 'disposed', $date);
             $asset = $lockedAsset;
 
             // kontext s datem vyřazení (karta ho v DB ještě nemá)
             $assetView = $asset;
             $assetView['disposal_date'] = $date;
             $ctx = $this->depreciationPosting->buildContext($assetView);
-            $this->assertDisposalChronology($supplierId, $asset, $ctx, $year);
+            $this->assertDisposalChronology($asset, $ctx, $year);
 
             // 1) účetní odpis roku vyřazení do měsíce vyřazení (včetně) — R6
             if ($asset['accumulated_account_code'] !== null) {
@@ -586,9 +859,10 @@ final class AssetService
                 }
             }
 
-            // 2) daňový řádek roku vyřazení (půlodpis / §30a / by_accounting); pauza se nechá být
+            // 2) daňový řádek roku vyřazení (půlodpis / §30a / by_accounting); pauza i ručně
+            //    přepsaný odpis roku se nechají být
             $existingTax = $this->entries->findYear($id, 'tax', $year);
-            if ($existingTax === null || !$existingTax['is_paused']) {
+            if ($existingTax === null || (!$existingTax['is_paused'] && !DepreciationEntryRepository::isOverridden($existingTax))) {
                 $taxRow = $this->calculator->taxYearRow($ctx, (string) $asset['tax_method'], $year);
                 if ($taxRow !== null) {
                     $this->entries->upsert([
@@ -633,7 +907,7 @@ final class AssetService
                         $accumulatedDep += (float) $e['amount'];
                     }
                 }
-                $accZc = round($increasedPc - $accumulatedDep, 2);
+                $accZc = DisposalResiduals::bookResidual($increasedPc, $accumulatedDep, true);
                 if ($accZc > 0) {
                     $lines[] = ['account_code' => $expense, 'side' => 'debit', 'amount' => $accZc];
                     $lines[] = ['account_code' => (string) $asset['accumulated_account_code'], 'side' => 'credit', 'amount' => $accZc];
@@ -642,7 +916,7 @@ final class AssetService
                 $lines[] = ['account_code' => (string) $asset['asset_account_code'], 'side' => 'credit', 'amount' => $increasedPc];
             }
 
-            $this->posting->postDocument($supplierId, 'asset_disposal', $id, $lines, [
+            $disposalEntryId = $this->posting->postDocument($supplierId, 'asset_disposal', $id, PairGroups::consecutive($lines, 'asset_disposal'), [
                 'entry_date' => $date,
                 'document_no' => (string) $asset['inventory_number'],
                 'description' => 'Vyřazení majetku ' . $asset['name'],
@@ -653,12 +927,17 @@ final class AssetService
                 'user_agent' => $meta['user_agent'] ?? null,
             ]);
 
+            // Zbytek investičního zdroje (901) zaniká s majetkem: zúčtuje se 901/649
+            // proti zůstatkové ceně ve stejné transakci jako vyřazení.
+            $this->capital()->onDisposal($supplierId, $id, $disposalEntryId, $meta['posted_by'] ?? $meta['user_id'] ?? null);
+
             // 4) karta
             $this->assets->update($supplierId, $id, [
                 'disposal_date' => $date,
                 'disposal_type' => $type,
                 'disposal_price' => $price,
                 'sale_invoice_id' => $saleInvoiceId,
+                'disposal_entry_id' => null,
                 'status' => 'disposed',
             ]);
 
@@ -678,7 +957,279 @@ final class AssetService
                 'code' => 'sale_invoice_641',
                 'message' => 'Tržba z prodeje se z karty neúčtuje (R20) — vystavte fakturu s výnosem 641 (+ DPH).',
             ];
-        } elseif ($type === 'donated') {
+        }
+        return ['asset' => $this->get($supplierId, $id), 'warnings' => array_merge($warnings, self::disposalTypeWarnings($type))];
+    }
+
+    /**
+     * Vyřazení, které už zaúčtoval deník (převod z jiného programu, ruční zápis 54x proti
+     * oprávkám): karta se vyřadí BEZ zaúčtování. Zůstatková cena ani účetní odpis roku se
+     * znovu neúčtují, jinak by byly v deníku dvakrát. Karta se naváže na zápis, který
+     * vyřazení zaúčtoval (`entry_id`, jinak jediný zápis ke dni vyřazení s MD 54x proti
+     * účtu karty, {@see DisposalResiduals::journalEntriesFor()}); z něj přiznání bere účetní
+     * zůstatkovou cenu. Daňový odpis roku vyřazení se potvrdí jako u vyřazení v modulu,
+     * existující řádek převodu, pauza i ruční přepis zůstávají.
+     *
+     * @param array{date?:mixed, type?:mixed, price?:mixed, sale_invoice_id?:mixed, entry_id?:mixed} $data
+     * @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta
+     * @return array{asset: array<string,mixed>, warnings: list<array{code:string, message:string}>}
+     */
+    public function disposeFromJournal(int $supplierId, int $id, array $data, array $meta = []): array
+    {
+        $asset = $this->assets->find($supplierId, $id);
+        if ($asset === null) {
+            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+        }
+        if ($asset['status'] !== 'in_use') {
+            throw new AssetException('invalid_status', 'Vyřadit lze jen majetek v užívání.');
+        }
+        [$date, $type, $price, $saleInvoiceId] = $this->disposalInput($supplierId, $asset, $data);
+        if ($this->isTaxEvidence($supplierId)) {
+            return $this->disposeTaxEvidence($supplierId, $id, $date, $type, $price, $saleInvoiceId);
+        }
+
+        $period = $this->periods->findForDate($supplierId, $date);
+        if ($period === null || $period['status'] !== 'open') {
+            throw new AssetException(
+                'period_not_open',
+                'Účetní období data vyřazení ' . $date . ' není otevřené, vyřazení nelze zaznamenat.',
+            );
+        }
+
+        $account = DisposalResiduals::residualCreditAccount($asset);
+        $warnings = [];
+        $entryId = isset($data['entry_id']) && $data['entry_id'] !== null && $data['entry_id'] !== '' ? (int) $data['entry_id'] : null;
+        if ($entryId !== null) {
+            if (!$this->residuals->isJournalDisposalEntry($supplierId, $entryId, $account)) {
+                throw new AssetException(
+                    'disposal_entry_mismatch',
+                    'Zápis deníku č. ' . $entryId . ' vyřazení této karty nezaúčtoval: čeká se zaúčtovaný zápis s MD 54x proti účtu ' . $account . '.',
+                    422,
+                );
+            }
+        } else {
+            $candidates = $this->residuals->journalEntriesFor($supplierId, $date, $account, (string) ($asset['inventory_number'] ?? ''));
+            if (count($candidates) === 1) {
+                $entryId = $candidates[0];
+            } else {
+                $warnings[] = [
+                    'code' => $candidates === [] ? 'disposal_entry_not_found' : 'disposal_entry_ambiguous',
+                    'message' => ($candidates === []
+                        ? 'V deníku ke dni ' . $date . ' není zápis s MD 54x proti účtu ' . $account . '.'
+                        : 'V deníku ke dni ' . $date . ' je více zápisů s MD 54x proti účtu ' . $account . ' (' . implode(', ', $candidates) . ').')
+                        . ' Karta se na zápis vyřazení nenavázala; účetní zůstatková cena se v přiznání vezme z karty.',
+                ];
+            }
+        }
+
+        $year = (int) $period['fiscal_year'];
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            $lockedAsset = $this->assets->findForUpdate($supplierId, $id);
+            if ($lockedAsset === null || $lockedAsset['status'] !== 'in_use') {
+                throw new AssetException('invalid_status', 'Vyřadit lze jen majetek v užívání.');
+            }
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetLifecycleChange($supplierId, $id, $lockedAsset, 'disposed', $date);
+            if ($this->capital()->hasRemainingAssetSource($supplierId, $id)) {
+                // Zápis vyřazení z deníku nevlastní modul majetku, zbytek investičního
+                // zdroje by proti němu zůstal na 901 i po zániku majetku.
+                throw new AssetException(
+                    'nonprofit_capital_disposal_requires_module',
+                    'Majetek financuje investiční zdroj s nerozpuštěným zůstatkem. Vyřaďte ho v modulu majetku, aby se zbytek zdroje zúčtoval ve stejné operaci.',
+                    409,
+                );
+            }
+            $assetView = $lockedAsset;
+            $assetView['disposal_date'] = $date;
+            $ctx = $this->depreciationPosting->buildContext($assetView);
+            $this->assertDisposalChronology($lockedAsset, $ctx, $year);
+            if ($ctx->importedPlan !== null) {
+                // Tato cesta účetní deník nepřepisuje; jiný již potvrzený roční
+                // odpis musí účetní nejprve opravit, jinak by karta ztratila soulad.
+                $this->calculator->plan($ctx, (string) $lockedAsset['tax_method'], (string) $lockedAsset['acc_method']);
+            }
+
+            $existingTax = $this->entries->findYear($id, 'tax', $year);
+            if ($existingTax === null) {
+                $taxRow = $this->calculator->taxYearRow($ctx, (string) $lockedAsset['tax_method'], $year);
+                if ($taxRow !== null) {
+                    $this->entries->upsert([
+                        'supplier_id' => $supplierId,
+                        'asset_id' => $id,
+                        'kind' => 'tax',
+                        'fiscal_year' => $year,
+                        'amount' => (float) $taxRow['amount'],
+                        'full_amount' => (float) $taxRow['full_amount'],
+                        'residual_value_end' => (float) $taxRow['residual_end'],
+                        'is_paused' => (bool) $taxRow['is_paused'],
+                        'is_half' => (bool) $taxRow['is_half'],
+                        'months_count' => $taxRow['months_count'] ?? null,
+                        'detail' => isset($taxRow['months']) && $taxRow['months'] !== null
+                            ? json_encode($taxRow['months'], JSON_UNESCAPED_UNICODE)
+                            : null,
+                        'status' => 'confirmed',
+                    ]);
+                }
+            }
+
+            $this->assets->update($supplierId, $id, [
+                'disposal_date' => $date,
+                'disposal_type' => $type,
+                'disposal_price' => $price,
+                'sale_invoice_id' => $saleInvoiceId,
+                'disposal_entry_id' => $entryId,
+                'status' => 'disposed',
+            ]);
+
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+
+        return ['asset' => $this->get($supplierId, $id), 'warnings' => array_merge($warnings, self::disposalTypeWarnings($type))];
+    }
+
+    /**
+     * Vyřazení v daňové evidenci: bez deníku. Potvrdí daňový odpis roku vyřazení
+     * (§ 26 odst. 7 ZDP polovina ročního odpisu, § 30a měsíce) a kartu vyřadí. Daňová
+     * zůstatková cena prodaného nebo zlikvidovaného majetku je výdajem § 24 odst. 2
+     * písm. b) ZDP; do přiznání ji dodává {@see DisposalResiduals}, ne peněžní deník.
+     *
+     * @return array{asset: array<string,mixed>, warnings: list<array{code:string, message:string}>}
+     */
+    private function disposeTaxEvidence(int $supplierId, int $id, string $date, string $type, ?float $price, ?int $saleInvoiceId): array
+    {
+        $year = (int) substr($date, 0, 4);
+        $this->assertTaxEvidenceYearOpen($supplierId, $year);
+
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $asset = $this->assets->findForUpdate($supplierId, $id);
+            if ($asset === null) {
+                throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+            }
+            if ($asset['status'] !== 'in_use') {
+                throw new AssetException('invalid_status', 'Vyřadit lze jen majetek v užívání.');
+            }
+            $assetView = $asset;
+            $assetView['disposal_date'] = $date;
+            $ctx = $this->depreciationPosting->buildContext($assetView);
+            $this->assertDisposalChronology($asset, $ctx, $year);
+
+            $existingTax = $this->entries->findYear($id, 'tax', $year);
+            if ($existingTax === null || (!$existingTax['is_paused'] && !DepreciationEntryRepository::isOverridden($existingTax))) {
+                $taxRow = $this->calculator->taxYearRow($ctx, (string) $asset['tax_method'], $year);
+                if ($taxRow !== null) {
+                    $this->entries->upsert([
+                        'supplier_id' => $supplierId,
+                        'asset_id' => $id,
+                        'kind' => 'tax',
+                        'fiscal_year' => $year,
+                        'amount' => (float) $taxRow['amount'],
+                        'full_amount' => (float) $taxRow['full_amount'],
+                        'residual_value_end' => (float) $taxRow['residual_end'],
+                        'is_paused' => (bool) $taxRow['is_paused'],
+                        'is_half' => (bool) $taxRow['is_half'],
+                        'months_count' => $taxRow['months_count'] ?? null,
+                        'detail' => isset($taxRow['months']) && $taxRow['months'] !== null
+                            ? json_encode($taxRow['months'], JSON_UNESCAPED_UNICODE)
+                            : null,
+                        'status' => 'confirmed',
+                    ]);
+                }
+            }
+
+            $this->assets->update($supplierId, $id, [
+                'disposal_date' => $date,
+                'disposal_type' => $type,
+                'disposal_price' => $price,
+                'sale_invoice_id' => $saleInvoiceId,
+                'disposal_entry_id' => null,
+                'status' => 'disposed',
+            ]);
+
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+
+        $warnings = [];
+        if ($type === 'sold') {
+            $warnings[] = [
+                'code' => 'sale_invoice_income',
+                'message' => 'Příjem z prodeje se z karty nezapisuje — vystavte fakturu; do peněžního deníku vstoupí jejím zaplacením.',
+            ];
+        }
+        return ['asset' => $this->get($supplierId, $id), 'warnings' => array_merge($warnings, self::disposalTypeWarnings($type))];
+    }
+
+    /**
+     * Datum, typ, prodejní cena a faktura prodeje z požadavku na vyřazení.
+     *
+     * @param array<string,mixed> $asset
+     * @param array<string,mixed> $data
+     * @return array{0:string,1:string,2:?float,3:?int}
+     */
+    private function disposalInput(int $supplierId, array $asset, array $data): array
+    {
+        $date = (string) ($data['date'] ?? '');
+        if (!self::isDate($date)) {
+            throw new AssetException('validation_failed', 'Neplatné datum vyřazení (YYYY-MM-DD).');
+        }
+        if ($date < (string) $asset['put_into_use_date']) {
+            throw new AssetException('validation_failed', 'Datum vyřazení nesmí předcházet datu zařazení do užívání.');
+        }
+        if (($asset['imported_depreciation_plan'] ?? null) !== null) {
+            ImportedDepreciationPlan::assertDisposalDate(DepreciationContext::fromAsset(
+                array_replace($asset, ['disposal_date' => $date]), $this->periods->fiscalCalendar($supplierId),
+            ));
+        }
+        $type = (string) ($data['type'] ?? '');
+        if (!isset(self::DISPOSAL_RULES[$type])) {
+            throw new AssetException('validation_failed', 'Neplatný typ vyřazení (sold|liquidated|donated|damaged).');
+        }
+        $price = $type === 'sold' && isset($data['price']) && $data['price'] !== null
+            ? round((float) $data['price'], 2)
+            : null;
+
+        // Volitelná vazba na vydanou fakturu prodeje (jen evidenční, R20 — tržba se účtuje
+        // z faktury, ne z karty). ZC se doúčtuje 541/08x beze změny. Jen u type=sold.
+        $saleInvoiceId = null;
+        if ($type === 'sold' && isset($data['sale_invoice_id']) && $data['sale_invoice_id'] !== null && $data['sale_invoice_id'] !== '') {
+            $saleInvoiceId = (int) $data['sale_invoice_id'];
+            $owned = $this->db->pdo()->prepare('SELECT 1 FROM invoices WHERE id = ? AND supplier_id = ?');
+            $owned->execute([$saleInvoiceId, $supplierId]);
+            if ($owned->fetchColumn() === false) {
+                throw new AssetException('sale_invoice_not_found', 'Faktura prodeje nenalezena.', 422);
+            }
+        }
+        return [$date, $type, $price, $saleInvoiceId];
+    }
+
+    /** @return list<array{code:string, message:string}> */
+    private static function disposalTypeWarnings(string $type): array
+    {
+        $warnings = [];
+        if ($type === 'donated') {
             $warnings[] = [
                 'code' => 'donation_vat_output',
                 'message' => 'U darovaného majetku s uplatněným odpočtem DPH ověřte odvod DPH z ceny obvyklé (§13/4/a a §36/6/a ZDPH); vyřazení interní daňový doklad nevytváří.',
@@ -689,18 +1240,28 @@ final class AssetService
                 'message' => 'U likvidace, manka nebo škody doložte způsob vyřazení a ověřte případné vyrovnání či úpravu odpočtu DPH (§77 a §78e ZDPH).',
             ];
         }
-        return ['asset' => $this->get($supplierId, $id), 'warnings' => $warnings];
+        return $warnings;
     }
 
     /**
      * Revert vyřazení (R24) — jen dokud je období data vyřazení otevřené: storna
      * disposal zápisu i účetního odpisu roku vyřazení, DELETE řádků obou druhů,
      * vynulování disposal_*, status in_use. Storno páry v deníku zůstávají.
+     * Vyřazení bez zaúčtování ({@see disposeFromJournal()}) v deníku nic nestornuje.
      *
      * @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta
      * @return array{asset: array<string,mixed>, warnings: list<array{code:string, message:string}>}
      */
     public function revertDisposal(int $supplierId, int $id, array $meta = []): array
+    {
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->revertDisposalOnce($supplierId, $id, $meta),
+        );
+    }
+
+    /** @param array{user_id?:?int, posted_by?:?int, ip?:?string, user_agent?:?string} $meta */
+    private function revertDisposalOnce(int $supplierId, int $id, array $meta): array
     {
         $asset = $this->assets->find($supplierId, $id);
         if ($asset === null) {
@@ -710,6 +1271,9 @@ final class AssetService
             throw new AssetException('invalid_status', 'Vrátit vyřazení lze jen u vyřazeného majetku.');
         }
         $disposalDate = (string) $asset['disposal_date'];
+        if ($this->isTaxEvidence($supplierId)) {
+            return $this->revertDisposalTaxEvidence($supplierId, $id, $disposalDate);
+        }
         $period = $this->periods->findForDate($supplierId, $disposalDate);
         if ($period === null || $period['status'] !== 'open') {
             throw new AssetException(
@@ -725,6 +1289,14 @@ final class AssetService
             $pdo->beginTransaction();
         }
         try {
+            (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->lockClaims($supplierId);
+            $lockedAsset = $this->assets->findForUpdate($supplierId, $id);
+            if ($lockedAsset === null || $lockedAsset['status'] !== 'disposed' || $lockedAsset['disposal_date'] !== $disposalDate) {
+                throw new AssetException('invalid_status', 'Stav vyřazení majetku se změnil. Obnovte kartu.');
+            }
+            (new \MyInvoice\Service\Accounting\Closing\AssetReserveSourceUseGuard($this->db, $this->journal))->assertAssetLifecycleChange($supplierId, $id, $lockedAsset, 'in_use', null);
+            $asset = $lockedAsset;
             $reverseMeta = [
                 'entry_date' => $disposalDate,
                 'posted_by' => $meta['posted_by'] ?? null,
@@ -734,7 +1306,25 @@ final class AssetService
             ];
 
             $disposalEntry = $this->journal->findBySource($supplierId, 'asset_disposal', $id);
+            if ($disposalEntry === null && ($asset['imported_depreciation_plan'] ?? null) !== null) {
+                // Ručně účtované odpisy při vrácení vyřazení zachováváme. Nesmějí
+                // proto odporovat obnovenému celoročnímu převzatému plánu.
+                $restored = $this->depreciationPosting->buildContext(array_replace($asset, ['disposal_date' => null]));
+                ImportedDepreciationPlan::rows($restored, 'accounting');
+            }
+            $yearAccounting = $disposalEntry !== null ? $this->entries->findYear($id, 'accounting', $year) : null;
+            $capital = $this->capital();
+            $capital->onDisposalRevert(
+                $supplierId,
+                $id,
+                $disposalEntry !== null ? (int) $disposalEntry['id'] : null,
+                $yearAccounting !== null ? (int) $yearAccounting['id'] : null,
+                $disposalDate,
+                $meta['posted_by'] ?? $meta['user_id'] ?? null,
+            );
             if ($disposalEntry !== null) {
+                (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->assertPostingEntriesMutable($supplierId, [(int) $disposalEntry['id']]);
+                (new \MyInvoice\Service\Accounting\Allocation\JointAllocationUseGuard($this->db))->assertEntriesMutable($supplierId, [(int) $disposalEntry['id']]);
                 if (($disposalEntry['reversed_by'] ?? null) === null) {
                     $this->posting->reverse($supplierId, (int) $disposalEntry['id'], $reverseMeta);
                 }
@@ -746,17 +1336,37 @@ final class AssetService
                 $free->execute([(int) $disposalEntry['id'], $supplierId]);
             }
 
-            $accEntry = $this->entries->findYear($id, 'accounting', $year);
-            if ($accEntry !== null) {
-                $accJournal = $this->journal->findBySource($supplierId, 'depreciation', (int) $accEntry['id']);
-                if ($accJournal !== null && ($accJournal['reversed_by'] ?? null) === null) {
-                    $this->posting->reverse($supplierId, (int) $accJournal['id'], $reverseMeta);
-                }
-            }
-
             $taxEntry = $this->entries->findYear($id, 'tax', $year);
-            $this->entries->deleteOne($id, 'accounting', $year);
-            if ($taxEntry !== null && !$taxEntry['is_paused']) {
+            if ($disposalEntry !== null) {
+                $accEntry = $yearAccounting;
+                $accJournal = null;
+                if ($accEntry !== null) {
+                    $accJournal = $this->journal->findBySource($supplierId, 'depreciation', (int) $accEntry['id']);
+                    if ($accJournal !== null && ($accJournal['reversed_by'] ?? null) === null) {
+                        $this->posting->reverse($supplierId, (int) $accJournal['id'], $reverseMeta);
+                    }
+                }
+                if ($accEntry !== null && $capital->retainsDepreciation($supplierId, (int) $accEntry['id'])) {
+                    // Na řádek odkazuje neměnná historie investičního zdroje, proto se
+                    // nemaže: zruší se, plán rok dopočte jako před vyřazením, a jeho
+                    // stornovaný zápis uvolní klíč ('depreciation', id), aby šel rok znovu
+                    // zaúčtovat čerstvým výpočtem.
+                    $this->entries->void($supplierId, (int) $accEntry['id']);
+                    if ($accJournal !== null) {
+                        $pdo->prepare('UPDATE journal_entries SET source_id = NULL WHERE id = ? AND supplier_id = ?')
+                            ->execute([(int) $accJournal['id'], $supplierId]);
+                    }
+                } else {
+                    $this->entries->deleteOne($id, 'accounting', $year);
+                }
+                if ($taxEntry !== null && !$taxEntry['is_paused'] && !DepreciationEntryRepository::isOverridden($taxEntry)) {
+                    $this->entries->deleteOne($id, 'tax', $year);
+                }
+            } elseif ($taxEntry !== null && !$taxEntry['is_paused'] && !DepreciationEntryRepository::isOverridden($taxEntry)
+                && !DepreciationEntryRepository::isConfirmedByMigration($taxEntry)) {
+                // Vyřazení bez zaúčtování (disposeFromJournal, převod): účetní odpisy roku
+                // zaúčtoval deník a zůstávají; vrací se jen daňový odpis, který k vyřazení
+                // dopočetlo MyÚčto. Řádek převzatý převodem zůstává.
                 $this->entries->deleteOne($id, 'tax', $year);
             }
             $this->assets->update($supplierId, $id, [
@@ -764,6 +1374,7 @@ final class AssetService
                 'disposal_type' => null,
                 'disposal_price' => null,
                 'sale_invoice_id' => null,
+                'disposal_entry_id' => null,
                 'status' => 'in_use',
             ]);
 
@@ -781,6 +1392,49 @@ final class AssetService
     }
 
     /**
+     * Vrácení vyřazení v daňové evidenci: dokud rok nemá dokončenou roční uzávěrku.
+     * Vrací se daňový odpis roku dopočtený k vyřazení; pauza, ruční přepis a řádek
+     * převzatý převodem zůstávají.
+     *
+     * @return array{asset: array<string,mixed>, warnings: list<array{code:string, message:string}>}
+     */
+    private function revertDisposalTaxEvidence(int $supplierId, int $id, string $disposalDate): array
+    {
+        $year = (int) substr($disposalDate, 0, 4);
+        $this->assertTaxEvidenceYearOpen($supplierId, $year);
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $this->assets->findForUpdate($supplierId, $id);
+            $taxEntry = $this->entries->findYear($id, 'tax', $year);
+            if ($taxEntry !== null && !$taxEntry['is_paused'] && !DepreciationEntryRepository::isOverridden($taxEntry)
+                && !DepreciationEntryRepository::isConfirmedByMigration($taxEntry)) {
+                $this->entries->deleteOne($id, 'tax', $year);
+            }
+            $this->assets->update($supplierId, $id, [
+                'disposal_date' => null,
+                'disposal_type' => null,
+                'disposal_price' => null,
+                'sale_invoice_id' => null,
+                'disposal_entry_id' => null,
+                'status' => 'in_use',
+            ]);
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+        return ['asset' => $this->get($supplierId, $id), 'warnings' => []];
+    }
+
+    /**
      * Přerušení daňového odpisování §26/8 (R14) — potvrzený daňový řádek
      * is_paused=1, amount=full_amount=0, ZC beze změny.
      *
@@ -792,6 +1446,7 @@ final class AssetService
         if ($asset === null) {
             throw new AssetException('not_found', 'Majetek nenalezen.', 404);
         }
+        self::assertNativePlan($asset);
         if (!in_array($asset['tax_method'], ['straight', 'accelerated'], true)) {
             throw new AssetException(
                 'pause_not_allowed',
@@ -805,6 +1460,7 @@ final class AssetService
         if ($fiscalYear < $firstYear) {
             throw new AssetException('validation_failed', 'Rok přerušení nesmí předcházet prvnímu roku odpisování (' . $firstYear . ').');
         }
+        $this->assertTaxEvidenceYearOpenIfTaxEvidence($supplierId, $fiscalYear);
         if ($this->entries->findYear($id, 'tax', $fiscalYear) !== null) {
             throw new AssetException('year_already_confirmed', 'Pro rok ' . $fiscalYear . ' už existuje potvrzený daňový řádek.');
         }
@@ -866,10 +1522,12 @@ final class AssetService
         if ($asset === null) {
             throw new AssetException('not_found', 'Majetek nenalezen.', 404);
         }
+        self::assertNativePlan($asset);
         $row = $this->entries->findYear($id, 'tax', $fiscalYear);
         if ($row === null || !$row['is_paused']) {
             throw new AssetException('not_found', 'Pro rok ' . $fiscalYear . ' neexistuje přerušení odpisu.', 404);
         }
+        $this->assertTaxEvidenceYearOpenIfTaxEvidence($supplierId, $fiscalYear);
         $lastTax = $this->entries->lastConfirmedYear($id, 'tax');
         if ($lastTax !== null && $lastTax > $fiscalYear) {
             throw new AssetException(
@@ -881,10 +1539,157 @@ final class AssetService
     }
 
     /**
+     * Ruční přepis daňového odpisu roku (R8, „převzít čísla účetní"): potvrzený daňový
+     * řádek roku dostane jinou částku, než spočítala kalkulačka nebo převzal převod.
+     * Důvod je povinný, řádek si drží původní hodnoty, kdo a kdy ho přepsal. Stanovený
+     * i uplatněný odpis je zadaná částka, zůstatková cena roku se o rozdíl posune a stejně
+     * zůstatková cena potvrzených pozdějších let (jejich částky zůstávají). Hromadné
+     * potvrzení odpisů, vyřazení ani opakovaný převod přepsaný řádek nemění. Do přiznání
+     * se promítne rozdílem účetních a daňových odpisů a v příloze (tabulka odpisů).
+     *
+     * @param array{user_id?:?int} $meta
+     * @return array{entry: array<string,mixed>, previous_amount: float}
+     */
+    public function overrideTaxYear(int $supplierId, int $id, int $fiscalYear, float $amount, string $reason, array $meta = []): array
+    {
+        $reason = trim($reason);
+        if ($reason === '') {
+            throw new AssetException('validation_failed', 'Důvod ručního přepisu daňového odpisu je povinný.');
+        }
+        if (mb_strlen($reason) > 500) {
+            throw new AssetException('validation_failed', 'Důvod ručního přepisu může mít nejvýš 500 znaků.');
+        }
+        $amount = round($amount, 2);
+        if ($amount < 0) {
+            throw new AssetException('validation_failed', 'Daňový odpis nesmí být záporný.');
+        }
+        $asset = $this->assets->find($supplierId, $id);
+        if ($asset === null) {
+            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+        }
+        self::assertNativePlan($asset);
+        $this->assertTaxYearEditable($supplierId, $fiscalYear);
+
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $this->assets->findForUpdate($supplierId, $id);
+            $row = $this->entries->findYear($id, 'tax', $fiscalYear);
+            if ($row === null || (int) $row['supplier_id'] !== $supplierId) {
+                throw new AssetException(
+                    'not_found',
+                    'Rok ' . $fiscalYear . ' nemá potvrzený daňový odpis, ručně přepsat jde jen potvrzený rok.',
+                    404,
+                );
+            }
+            if ($row['is_paused']) {
+                throw new AssetException('validation_failed', 'Rok ' . $fiscalYear . ' je přerušený (§26/8), nejdřív zrušte přerušení.');
+            }
+            $residualStart = round((float) $row['residual_value_end'] + (float) $row['full_amount'], 2);
+            if ($amount > $residualStart + 0.005) {
+                throw new AssetException(
+                    'validation_failed',
+                    'Daňový odpis ' . self::money($amount) . ' převyšuje daňovou zůstatkovou cenu na začátku roku ' . self::money($residualStart) . '.',
+                );
+            }
+            $delta = round($amount - (float) $row['full_amount'], 2);
+            $later = $this->entries->minLaterTaxResidual($id, $fiscalYear);
+            if ($later !== null && $later - $delta < -0.005) {
+                throw new AssetException(
+                    'validation_failed',
+                    'Přepis by u pozdějšího potvrzeného roku snížil daňovou zůstatkovou cenu pod nulu, nejdřív upravte pozdější roky.',
+                );
+            }
+            $this->entries->applyOverride($supplierId, (int) $row['id'], $amount, round($residualStart - $amount, 2), $reason, $meta['user_id'] ?? null);
+            if (abs($delta) >= 0.005) {
+                $this->entries->shiftLaterTaxResiduals($supplierId, $id, $fiscalYear, $delta);
+            }
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+
+        return ['entry' => $this->entries->findYear($id, 'tax', $fiscalYear), 'previous_amount' => (float) $row['amount']];
+    }
+
+    /**
+     * Zruší ruční přepis daňového odpisu roku: řádek se vrátí na původní odpis
+     * a zůstatkovou cenu, pozdější potvrzené roky zpět posune.
+     *
+     * @return array{entry: array<string,mixed>}
+     */
+    public function clearTaxOverride(int $supplierId, int $id, int $fiscalYear): array
+    {
+        $asset = $this->assets->find($supplierId, $id);
+        if ($asset === null) {
+            throw new AssetException('not_found', 'Majetek nenalezen.', 404);
+        }
+        self::assertNativePlan($asset);
+        $this->assertTaxYearEditable($supplierId, $fiscalYear);
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $this->assets->findForUpdate($supplierId, $id);
+            $row = $this->entries->findYear($id, 'tax', $fiscalYear);
+            $original = $row !== null && (int) $row['supplier_id'] === $supplierId
+                ? $this->entries->clearOverride($supplierId, (int) $row['id'])
+                : null;
+            if ($original === null) {
+                throw new AssetException('not_found', 'Daňový odpis roku ' . $fiscalYear . ' není ručně přepsaný.', 404);
+            }
+            $delta = round($original['full_amount'] - (float) $row['full_amount'], 2);
+            if (abs($delta) >= 0.005) {
+                $this->entries->shiftLaterTaxResiduals($supplierId, $id, $fiscalYear, $delta);
+            }
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $this->translate($e);
+        }
+        return ['entry' => $this->entries->findYear($id, 'tax', $fiscalYear)];
+    }
+
+    /** Daňový odpis roku se schválenou účetní závěrkou (§17/7 ZoÚ) se už nemění. */
+    private function assertTaxYearEditable(int $supplierId, int $fiscalYear): void
+    {
+        if ($this->isTaxEvidence($supplierId)) {
+            $this->assertTaxEvidenceYearOpen($supplierId, $fiscalYear);
+            return;
+        }
+        $period = $this->periods->findByYear($supplierId, $fiscalYear);
+        if ($period !== null && (string) $period['status'] === 'approved') {
+            throw new AssetException(
+                'period_approved',
+                'Účetní závěrka roku ' . $fiscalYear . ' je schválená, daňový odpis roku už nelze měnit.',
+            );
+        }
+    }
+
+    private static function money(float $amount): string
+    {
+        return number_format($amount, 2, ',', ' ') . ' Kč';
+    }
+
+    /**
      * Plán odpisů on-the-fly (R11): minulost z potvrzených řádků, budoucnost
      * dopočtená strategií A2.
      *
-     * @return array{asset_summary: array<string,float>, tax: list<array<string,mixed>>, accounting: list<array<string,mixed>>}
+     * @return array{asset_summary: array<string,float|int|null>, tax: list<array<string,mixed>>, accounting: list<array<string,mixed>>}
      */
     public function plan(int $supplierId, int $id): array
     {
@@ -892,16 +1697,23 @@ final class AssetService
         if ($asset === null) {
             throw new AssetException('not_found', 'Majetek nenalezen.', 404);
         }
-        $ctx = $this->depreciationPosting->buildContext($asset);
+        return $this->planForAsset($asset);
+    }
+
+    /** Stejná prezentace plánu pro uloženou kartu i nezapsaný náhled revize. */
+    public function planForAsset(array $asset, ?DepreciationContext $context = null): array
+    {
+        $supplierId = (int) $asset['supplier_id'];
+        $ctx = $context ?? $this->depreciationPosting->buildContext($asset);
         $plan = $this->calculator->plan($ctx, (string) $asset['tax_method'], (string) $asset['acc_method']);
 
         $impTotal = 0.0;
-        foreach ($this->assets->improvements($id) as $imp) {
+        foreach ($ctx->improvements as $imp) {
             $impTotal += (float) $imp['amount'];
         }
         $taxFull = 0.0;
         $accAmount = 0.0;
-        $materialized = $this->entries->forAsset($id);
+        $materialized = $ctx->confirmedEntries;
         $byKindYear = [];
         $journalByYear = [];
         foreach ($materialized as $e) {
@@ -910,10 +1722,14 @@ final class AssetService
                 $taxFull += (float) $e['full_amount'];
             } else {
                 $accAmount += (float) $e['amount'];
-                $journal = $this->journal->findBySource($supplierId, 'depreciation', (int) $e['id']);
-                if ($journal !== null && $journal['reversed_by'] === null) {
-                    $journalByYear[(int) $e['fiscal_year']] = (int) $journal['id'];
-                }
+            }
+        }
+        $ids = array_column(array_filter($materialized, static fn (array $e): bool => $e['kind'] === 'accounting'), 'id');
+        $journals = $this->journal->latestBySourceIds($supplierId, 'depreciation', $ids);
+        foreach ($materialized as $entry) {
+            $journal = $journals[(int) $entry['id']] ?? null;
+            if ($entry['kind'] === 'accounting' && $journal !== null && $journal['reversed_by'] === null) {
+                $journalByYear[(int) $entry['fiscal_year']] = (int) $journal['id'];
             }
         }
         foreach (['tax', 'accounting'] as $kind) {
@@ -927,6 +1743,11 @@ final class AssetService
                 }
                 $row['depreciation_entry_id'] = (int) $entry['id'];
                 $row['journal_entry_id'] = $journalByYear[(int) $row['fiscal_year']] ?? null;
+                if ($kind === 'tax' && DepreciationEntryRepository::isOverridden($entry)) {
+                    $row['override_reason'] = (string) $entry['override_reason'];
+                    $row['override_original_amount'] = $entry['override_original_amount'];
+                    $row['override_at'] = $entry['override_at'];
+                }
             }
             unset($row);
         }
@@ -934,6 +1755,8 @@ final class AssetService
 
         return [
             'asset_summary' => [
+                'effective_acc_useful_life_months' => $ctx->importedPlan === null ? $ctx->accUsefulLifeMonths
+                    : $ctx->openingAccMonths + count(ImportedDepreciationPlan::accounting($ctx)),
                 'input_price' => (float) $asset['input_price'],
                 'increased_input_price' => $increased,
                 'tax_residual' => round($increased - (float) $asset['opening_tax_amount'] - $taxFull, 2),
@@ -958,6 +1781,7 @@ final class AssetService
     private function normalize(array $data, ?array $existing): array
     {
         $base = $existing ?? [
+            'imported_depreciation_plan' => null,
             'inventory_number' => '',
             'name' => '',
             'description' => null,
@@ -982,6 +1806,7 @@ final class AssetService
             'is_m1_vehicle' => false,
             'm1_limit_exception' => false,
             'is_zero_emission' => false,
+            'is_solar_30b' => false,
             'opening_tax_years' => 0,
             'opening_tax_amount' => 0.0,
             'opening_acc_months' => 0,
@@ -1014,13 +1839,16 @@ final class AssetService
         $card['description'] = $card['description'] !== null && $card['description'] !== '' ? (string) $card['description'] : null;
         $card['input_price'] = round((float) $card['input_price'], 2);
         $card['tax_group'] = $card['tax_group'] === null || $card['tax_group'] === '' ? null : (int) $card['tax_group'];
-        foreach (['is_first_owner', 'is_m1_vehicle', 'm1_limit_exception', 'is_zero_emission'] as $flag) {
+        foreach (['is_first_owner', 'is_m1_vehicle', 'm1_limit_exception', 'is_zero_emission', 'is_solar_30b'] as $flag) {
             $card[$flag] = (int) (bool) $card[$flag];
         }
         $card['opening_tax_years'] = max(0, (int) $card['opening_tax_years']);
         $card['opening_tax_amount'] = round((float) $card['opening_tax_amount'], 2);
         $card['opening_acc_months'] = max(0, (int) $card['opening_acc_months']);
         $card['opening_acc_amount'] = round((float) $card['opening_acc_amount'], 2);
+        $card['co_ownership_share'] = $card['co_ownership_share'] === null || $card['co_ownership_share'] === ''
+            ? null
+            : round((float) $card['co_ownership_share'], 2);
         $card['acc_useful_life_months'] = $card['acc_useful_life_months'] === null || $card['acc_useful_life_months'] === ''
             ? null
             : (int) $card['acc_useful_life_months'];
@@ -1043,11 +1871,13 @@ final class AssetService
 
     /**
      * Validační matice §3.3. Vrací [karta se sjednocenými poli, warningy].
+     * `$improvementsTotal` = technická zhodnocení karty: počáteční oprávky historické karty
+     * smějí pokrýt i jejich odpisy.
      *
      * @param array<string,mixed> $card
      * @return array{0: array<string,mixed>, 1: list<array{code:string, message:string}>}
      */
-    private function validateCard(int $supplierId, array $card, bool $isCreate): array
+    private function validateCard(int $supplierId, array $card, bool $isCreate, float $improvementsTotal = 0.0): array
     {
         $warnings = [];
 
@@ -1124,11 +1954,27 @@ final class AssetService
                         'Mimořádné odpisy §30a: jen bezemisní vozidlo pořízené v konfigurovaném období ' . $eligibleFrom . ' – ' . $eligibleTo . ' prvním odpisovatelem.',
                 );
             }
-            $card['tax_group'] = null;
+            // § 30a se uplatní u majetku 1. nebo 2. odpisové skupiny; skupinu potřebuje tabulka B
+            // přiznání k DPPO (řádek skupiny). Bezemisní silniční vozidla jsou ve 2. skupině,
+            // ta se doplní, když ji karta neuvádí.
+            $card['tax_group'] ??= 2;
+            if (!in_array($card['tax_group'], [1, 2], true)) {
+                throw new AssetException('validation_failed', 'Mimořádné odpisy §30a: odpisová skupina musí být 1 nebo 2.');
+            }
+            $card['tax_first_year_increase'] = 'none';
+        } elseif ($method === 'none' && $kind === 'tangible' && $card['tax_group'] !== null) {
+            // Neodpisovaný majetek skupinu k výpočtu nepotřebuje. Smí ji nést karta, jejíž daňové
+            // odpisy vznikly mimo plán (převod z jiného programu), aby šly do tabulky B přiznání.
+            if ($card['tax_group'] < 1 || $card['tax_group'] > 6) {
+                throw new AssetException('validation_failed', 'Odpisová skupina musí být 1–6.');
+            }
             $card['tax_first_year_increase'] = 'none';
         } else {
             $card['tax_group'] = null;
             $card['tax_first_year_increase'] = 'none';
+        }
+        if ($card['is_solar_30b'] && $kind !== 'tangible') {
+            throw new AssetException('validation_failed', 'Odpisy fotovoltaiky podle §30b lze označit jen u hmotného majetku.');
         }
 
         $this->assertPurchaseInvoiceOwned($supplierId, $card['purchase_invoice_id']);
@@ -1139,9 +1985,34 @@ final class AssetService
         // „nástupce nesmí uplatnit zvýšení" ověřovala nad už přepsanou hodnotou
         // a pravidlo by tiše neplatilo.
 
+        // Daňová evidence: osnova neexistuje a účetní odpisy se nevedou. Účty zůstávají
+        // na kartě jen jako druh majetku (02x/01x/03x), oprávkový účet určuje, zda se
+        // majetek odpisuje. Hmotný majetek nemá účetní plán, nehmotný (§ 24 odst. 2 písm. v) ZDP) se
+        // odpisuje rovnoměrně po měsících, a to právě účetní strategií karty.
+        $taxEvidence = $this->isTaxEvidence($supplierId);
+        if ($taxEvidence) {
+            if ($method === 'none') {
+                $card['accumulated_account_code'] = null;
+            } elseif ($card['accumulated_account_code'] === null || $card['accumulated_account_code'] === '') {
+                throw new AssetException('validation_failed', 'Odpisovaný majetek musí mít druh, ke kterému patří oprávky (např. 022, 013).');
+            }
+            if ($kind === 'tangible' && $method !== 'none') {
+                $card['acc_method'] = 'by_tax';
+            } elseif ($kind === 'intangible') {
+                $card['acc_method'] = 'straight_line';
+            }
+            if ($kind === 'tangible' || $method === 'none') {
+                $card['opening_acc_months'] = 0;
+                $card['opening_acc_amount'] = 0.0;
+            }
+        }
+
         // účty: existence v osnově firmy + konzistence odpisovanosti (R17/R18)
-        $codeMap = $this->chart->codeToIdMap($supplierId);
+        $codeMap = $taxEvidence ? [] : $this->chart->codeToIdMap($supplierId);
         foreach (['asset_account_code', 'acquisition_account_code', 'accumulated_account_code'] as $field) {
+            if ($taxEvidence) {
+                break;
+            }
             $code = $card[$field];
             if ($code === null || $code === '') {
                 if ($field === 'accumulated_account_code') {
@@ -1193,13 +2064,14 @@ final class AssetService
             $card['acc_residual_value'] = 0.0;
         }
 
-        if ($card['opening_tax_amount'] < 0 || $card['opening_tax_amount'] > $card['input_price']) {
+        $increasedPrice = round($card['input_price'] + $improvementsTotal, 2);
+        if ($card['opening_tax_amount'] < 0 || $card['opening_tax_amount'] > $increasedPrice) {
             throw new AssetException(
                 'validation_failed',
                 'Počáteční daňové oprávky musí být ≥ 0 a nesmí přesáhnout vstupní cenu.',
             );
         }
-        $maxOpeningAcc = round($card['input_price'] - $card['acc_residual_value'], 2);
+        $maxOpeningAcc = round($increasedPrice - $card['acc_residual_value'], 2);
         if ($card['opening_acc_amount'] < 0 || $card['opening_acc_amount'] > $maxOpeningAcc) {
             throw new AssetException(
                 'validation_failed',
@@ -1216,7 +2088,7 @@ final class AssetService
             if ($status === 'in_use' && $card['put_into_use_date'] === null) {
                 throw new AssetException('validation_failed', 'Historický majetek (in_use) vyžaduje datum zařazení do užívání (R23).');
             }
-            if ($status === 'in_use' && $card['put_into_use_date'] !== null) {
+            if ($status === 'in_use' && $card['put_into_use_date'] !== null && !$taxEvidence) {
                 $period = $this->periods->findForDate($supplierId, (string) $card['put_into_use_date']);
                 if ($period !== null && $period['status'] === 'open') {
                     $warnings[] = [
@@ -1245,6 +2117,20 @@ final class AssetService
         return [$card, $warnings];
     }
 
+    private static function assertNoImportedPlanInput(array $data): void
+    {
+        if (array_key_exists('imported_depreciation_plan', $data)) {
+            throw new AssetException('imported_plan_internal_only', 'Převzatý plán lze uložit pouze ověřeným importem.');
+        }
+    }
+
+    private static function assertNativePlan(array $asset): void
+    {
+        if (($asset['imported_depreciation_plan'] ?? null) !== null) {
+            throw new AssetException('imported_plan_locked', 'Tato změna by přepsala převzatý odpisový plán; upravit lze jen označení a popis karty.');
+        }
+    }
+
     /**
      * Zámky R13: po prvním potvrzeném daňovém řádku nelze měnit tax_* a
      * input_price; po zařazení do užívání input_price, acquisition_date a
@@ -1270,6 +2156,14 @@ final class AssetService
 
         if ($this->entries->existsAnyTax((int) $existing['id'])) {
             foreach (['tax_method', 'tax_group', 'tax_first_year_increase', 'input_price'] as $key) {
+                // Chybějící skupinu u metody, která ji k výpočtu nepotřebuje (§ 30a, neodpisovaný
+                // majetek s převzatými odpisy), lze doplnit i po odpisech: odpisy nemění, jen
+                // určuje řádek tabulky B přiznání k DPPO.
+                if ($key === 'tax_group' && $existing['tax_group'] === null
+                    && in_array((string) $existing['tax_method'], ['extraordinary', 'none'], true)
+                    && (string) $card['tax_method'] === (string) $existing['tax_method']) {
+                    continue;
+                }
                 if ($changed($key)) {
                     throw new AssetException(
                         'asset_locked',
@@ -1398,11 +2292,57 @@ final class AssetService
     /** @var array<int, FiscalCalendar> memo režimu firmy v rámci běhu */
     private array $calendarCache = [];
 
-    /** Režim firmy (kalendářní vs hospodářský rok) dle tvaru účetních období. */
+    /** @var array<int, bool> */
+    private array $taxEvidenceCache = [];
+
+    /**
+     * Firma v daňové evidenci (§ 7b ZDP): karta majetku je jen evidence pro daňové odpisy.
+     * Nic se neúčtuje do deníku, účtová osnova firmy neexistuje a zdaňovací období je
+     * kalendářní rok (fyzická osoba).
+     */
+    private function isTaxEvidence(int $supplierId): bool
+    {
+        if (!isset($this->taxEvidenceCache[$supplierId])) {
+            $stmt = $this->db->pdo()->prepare('SELECT accounting_mode FROM supplier WHERE id = ?');
+            $stmt->execute([$supplierId]);
+            $this->taxEvidenceCache[$supplierId] = $stmt->fetchColumn() === 'tax_evidence';
+        }
+        return $this->taxEvidenceCache[$supplierId];
+    }
+
+    /**
+     * Převzatý odpisový plán (import i jeho revize) má smysl jen v podvojném účetnictví:
+     * nese měsíční účetní odpisy, které daňová evidence nevede. Čte aktuální režim bez
+     * memo, aby revize po změně režimu nevycházela ze staršího stavu.
+     */
+    public function supportsImportedPlan(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT accounting_mode FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return $stmt->fetchColumn() === 'double_entry';
+    }
+
+    /** Rok s dokončenou roční uzávěrkou daňové evidence se už nemění. */
+    private function assertTaxEvidenceYearOpen(int $supplierId, int $year): void
+    {
+        if (TaxEvidenceYearLock::isFinal($this->db, $supplierId, $year)) {
+            throw new AssetException(TaxEvidenceYearLock::ERROR_CODE, TaxEvidenceYearLock::message($year), 409);
+        }
+    }
+
+    /** Přerušení a technické zhodnocení: v daňové evidenci jen v roce bez dokončené uzávěrky. */
+    private function assertTaxEvidenceYearOpenIfTaxEvidence(int $supplierId, int $year): void
+    {
+        if ($this->isTaxEvidence($supplierId)) {
+            $this->assertTaxEvidenceYearOpen($supplierId, $year);
+        }
+    }
+
+    /** Režim firmy (kalendářní vs hospodářský rok): období firmy, bez nich nastavení (AccountingPeriodRepository::fiscalCalendar). */
     private function supplierCalendar(int $supplierId): FiscalCalendar
     {
         return $this->calendarCache[$supplierId]
-            ??= FiscalCalendar::forPeriods($this->periods->listForTenant($supplierId));
+            ??= $this->periods->fiscalCalendar($supplierId);
     }
 
     /**
@@ -1452,7 +2392,6 @@ final class AssetService
 
     /** Vyřazení nesmí přeskočit nepotvrzený rok ani ponechat odpisy po datu vyřazení. */
     private function assertDisposalChronology(
-        int $supplierId,
         array $asset,
         DepreciationContext $ctx,
         int $year,
@@ -1469,11 +2408,7 @@ final class AssetService
             }
         }
 
-        $calendar = $this->supplierCalendar($supplierId);
-        $firstYear = $asset['put_into_use_date'] !== null
-            ? $calendar->fiscalYearOfDate((string) $asset['put_into_use_date'])
-            : $year;
-        $systemStartYear = $firstYear + (int) $asset['opening_tax_years'];
+        $systemStartYear = $ctx->firstSystemYear($year);
         $priorYear = $year - 1;
         if ($priorYear < $systemStartYear
             || $this->entries->findYear($assetId, 'tax', $priorYear) !== null
@@ -1494,6 +2429,13 @@ final class AssetService
         }
     }
 
+    /** Majetkový účet neodpisovaného majetku (§27, pozemky, umělecká díla) podle mapy R18. */
+    public static function isNonDepreciableAccount(string $assetAccountCode): bool
+    {
+        $prefix = substr($assetAccountCode, 0, 3);
+        return array_key_exists($prefix, self::ACCUMULATED_MAP) && self::ACCUMULATED_MAP[$prefix] === null;
+    }
+
     private static function deriveAccumulated(string $assetAccountCode): ?string
     {
         $prefix = substr($assetAccountCode, 0, 3);
@@ -1511,10 +2453,15 @@ final class AssetService
         return checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4));
     }
 
+    private function capital(): \MyInvoice\Service\Nonprofit\Capital\CapitalService
+    {
+        return new \MyInvoice\Service\Nonprofit\Capital\CapitalService($this->db, $this->posting);
+    }
+
     /** PostingException → AssetException se zachováním kódu a HTTP statusu (pro Action A4). */
     private function translate(\Throwable $e): \Throwable
     {
-        if ($e instanceof PostingException) {
+        if ($e instanceof PostingException || $e instanceof \MyInvoice\Service\Nonprofit\Capital\CapitalException) {
             return new AssetException($e->errorCode, $e->getMessage(), $e->httpStatus);
         }
         return $e;

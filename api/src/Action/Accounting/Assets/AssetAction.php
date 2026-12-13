@@ -12,6 +12,7 @@ use MyInvoice\Repository\AssetRepository;
 use MyInvoice\Repository\DepreciationEntryRepository;
 use MyInvoice\Service\Accounting\Assets\AssetException;
 use MyInvoice\Service\Accounting\Assets\AssetService;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\Reports\AssetDepreciationCardReportService;
 use MyInvoice\Service\Accounting\Reports\ReportException;
 use MyInvoice\Service\ActivityLogger;
@@ -69,6 +70,7 @@ final class AssetAction
         $filters = [
             'status'   => $status !== '' ? $status : null,
             'q'        => $search !== '' ? $search : null,
+            'taken_over_draft' => in_array((string) ($q['taken_over_draft'] ?? ''), ['1', 'true'], true),
             'page'     => max(1, (int) ($q['page'] ?? 1)),
             'per_page' => max(1, min(self::MAX_PER_PAGE, (int) ($q['per_page'] ?? 50))),
         ];
@@ -141,6 +143,8 @@ final class AssetAction
             $result = $this->service->update($supplierId, $id, $body);
         } catch (AssetException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (PostingException $e) {
+            return $this->mapPostingError($response, $e);
         } catch (\Throwable $e) {
             return $this->serverError($response, $e, 'Kartu majetku se nepodařilo upravit');
         }

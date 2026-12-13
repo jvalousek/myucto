@@ -31,6 +31,7 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 11. [Zisk](11_Zisk.md)
 12. [Tržby](12_Trzby.md)
 13. [Náklady](13_Naklady.md)
+[Dimenze](114_Dimenze.md) (při zapnutých dimenzích)
 
 ### Prodej
 
@@ -40,6 +41,7 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 17. [Pravidelné faktury](17_Pravidelne_fakturace.md)
 18. [Klienti](18_Klienti.md)
 19. [Zakázky](19_Zakazky.md)
+124. [Nabídky](124_Nabidky.md)
 20. [Exporty](20_Exporty.md)
 21. [Importy](21_Importy.md)
 22. [Upomínky](22_Upominky.md)
@@ -58,6 +60,7 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 29. [Banka — výpisy a párování](29_Banka.md)
 30. [Bankovní účty a avíza](30_Bankovni_ucty.md)
 31. [Platební karty](31_Platebni_karty.md)
+112. [Kreditní karty](112_Kreditni_karty.md)
 32. [Pokladna](32_Pokladna.md)
 33. [GoPay](33_GoPay.md)
 
@@ -91,6 +94,8 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 50. [Průvodce účetního](50_Pruvodce_ucetniho.md)
 51. [Přehled firem](51_Prehled_firem.md)
 52. [Účetní deník](52_Ucetni_denik.md)
+125. [Časové rozlišení](125_Casove_rozliseni.md)
+123. [AI asistent](123_AI_asistent.md)
 53. [Automat účtování](53_Automat.md)
 54. [K doúčtování](54_Rucni_fronta_doctovani.md)
 55. [Hlavní kniha](55_Hlavni_kniha.md)
@@ -102,7 +107,11 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 61. [Úplnost dokladů](61_Uplnost_dokladu.md)
 62. [Měsíční kontrola](62_Mesicni_kontrola.md)
 63. [Měsíční přehled](63_Mesicni_report.md)
+111. [Souběh se starým systémem](111_Soubeh_se_starym_systemem.md)
 64. [Mzdová rekapitulace a mzdový list](64_Mzdy.md)
+117. [Granty a účelové dary](117_Granty_a_ucelove_dary.md)
+119. [Investiční zdroje a fondy](119_Investicni_zdroje_a_fondy.md)
+120. [Členové a členské příspěvky](120_Clenove_a_clenske_prispevky.md)
 
 ### Nástroje
 
@@ -119,6 +128,7 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 ### Daňová evidence
 
 74. [Daňová evidence](74_Danova_evidence.md)
+115. [Daňová evidence - postupy](115_Danova_evidence_postupy.md)
 
 ### Mzdy
 
@@ -142,6 +152,8 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 92. [Legislativní pravidla mezd](92_Legislativni_pravidla_mezd.md)
 93. [Retenční lhůty](93_Retencni_lhuty.md)
 94. [Výmaz osobních údajů](94_Vymaz_osobnich_udaju.md)
+113. [Přechod mezd v průběhu roku](113_Prechod_mezd_v_prubehu_roku.md)
+122. [Mzdy pro stovky zaměstnanců a brigádníků](122_Mzdy_pro_stovky_zamestnancu.md)
 
 ### Firma
 
@@ -150,16 +162,25 @@ nasazuje). Zbytek je psaný pro běžného uživatele — bez programátorského
 97. [Datová schránka](97_Datova_schranka.md)
 98. [Odesílací brána ISDS](98_Odesilaci_brana_ISDS.md)
 99. [Elektronické podpisy](99_Elektronicke_podpisy.md)
+114. [Dimenze](114_Dimenze.md)
+116. [Registr domů a jednotek SVJ](116_Registr_domu_a_jednotek.md)
+118. [Zálohy na správu a příjmy vlastníků](118_Zalohy_a_prijmy_vlastniku.md)
+121. [EET 2.0 - evidence tržeb](121_EET.md)
 
 ### Systém
 
 100. [Daňové konstanty](100_Danove_konstanty.md)
 101. [Bezpečnost](101_Bezpecnost.md)
 102. [Aktualizace](102_Aktualizace.md)
-103. [Přechod z Money S3](103_Prechod_z_Money_S3.md)
-104. [REST API](104_API.md)
-105. [Licence a aktivace](105_Licence_a_aktivace.md)
-106. [MCP server (napojení AI asistenta)](106_MCP_server.md)
+103. [REST API](103_API.md)
+104. [Licence a aktivace](104_Licence_a_aktivace.md)
+105. [MCP server (napojení AI asistenta)](105_MCP_server.md)
+106. [Přechod z Money S3](106_Prechod_z_Money_S3.md)
+107. [Přechod z POHODY](107_Prechod_z_POHODY.md)
+108. [Přechod z PAMICA](108_Prechod_z_PAMICA.md)
+109. [Přechod z PREMIER](109_Prechod_z_PREMIER.md)
+110. [Přechod z ABRA Flexi](110_Prechod_z_ABRA_Flexi.md)
+126. [Kontrola dat po převodu](126_Kontrola_dat_po_prevodu.md)
 
 ### Reference
 

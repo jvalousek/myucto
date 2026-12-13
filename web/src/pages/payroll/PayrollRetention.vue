@@ -663,7 +663,7 @@ onMounted(reloadAll)
 
       <!-- Desktop -->
       <div class="hidden md:block overflow-x-auto">
-        <table class="w-full text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50">
             <tr>
               <SortableTh
@@ -880,7 +880,7 @@ onMounted(reloadAll)
               <span>
                 <span class="font-medium">{{ p.full_name }}</span>
                 <span class="text-neutral-500">
-                  — {{ t(`payroll.retention.action_kind.${p.action ?? 'anonymize'}`) }},
+                  - {{ t(`payroll.retention.action_kind.${p.action ?? 'anonymize'}`) }},
                   {{ t('payroll.retention.retained_until_label') }} {{ fmtDate(p.retained_until) }}
                 </span>
               </span>

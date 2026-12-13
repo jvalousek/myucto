@@ -34,6 +34,7 @@ export interface CrmOverview {
   prev_year_ytd: CrmKpi[]
   /** Dopředné tržby aktuálního měsíce (koncepty + nespárované proformy), per měna. */
   current_month_pipeline: CrmPipelineRow[]
+  other_item_result_impact: import('./dashboard').OtherItemResultImpact[]
   currencies: string[]
 }
 
@@ -203,8 +204,8 @@ export const crmApi = {
     api.post<{ ok: boolean }>('/crm/action-items/restore', { item_type: itemType }).then(r => r.data),
   restoreAllActionItems: () =>
     api.post<{ ok: boolean; restored: number }>('/crm/action-items/restore-all', {}).then(r => r.data),
-  cashFlowForecast: (weeks = 4, currency = 'CZK') =>
-    api.get<CashFlowResult>('/crm/cash-flow-forecast', { params: { weeks, currency } }).then(r => r.data),
+  cashFlowForecast: (weeks = 4, currency = 'CZK', includeDrafts = false) =>
+    api.get<CashFlowResult>('/crm/cash-flow-forecast', { params: { weeks, currency, ...(includeDrafts ? { include_drafts: 1 } : {}) } }).then(r => r.data),
   lateRisk: (limit = 10) =>
     api.get<LateRiskClient[]>('/crm/late-risk', { params: { limit } }).then(r => r.data),
   reminderEffectiveness: (months = 12) =>
@@ -243,6 +244,7 @@ export interface ActionItemsResult {
   items: ActionItem[]
   total: number
   dismissed_count: number
+  dismissed_types?: string[]
 }
 
 export interface CashFlowWeek {
@@ -252,6 +254,9 @@ export interface CashFlowWeek {
   out: number
   net: number
   running: number
+  draft_in?: number
+  outlook_net?: number
+  outlook_running?: number
 }
 export interface CashFlowResult {
   currency: string
@@ -259,6 +264,9 @@ export interface CashFlowResult {
   total_in: number
   total_out: number
   total_net: number
+  total_draft_in?: number
+  total_outlook_net?: number
+  unscheduled_draft_count?: number
 }
 
 export interface LateRiskClient {
@@ -288,12 +296,27 @@ export interface TaxCalendarItem {
   deadline: string
   days: number
   link: string
+  /** Reporting period represented by this calendar item, when applicable. */
+  period?: { year: number; month: number | null; quarter: number | null }
   /** null u tax_advance (zálohy se "podávají" platbou — viz status). */
   submitted: boolean | null
   submitted_at?: string | null
   /** jen tax_advance */
   amount?: number
   status?: 'planned' | 'paid'
+  /** jen podané přiznání k DPH s daní k úhradě nebo nadměrným odpočtem */
+  payment?: {
+    submission_id: number
+    payable: number
+    refund: number
+    due_date: string | null
+    account: string | null
+    office_name: string | null
+    variable_symbol: string | null
+    paid: boolean
+    paid_amount: number
+    paid_at: string | null
+  }
 }
 export interface TaxCalendarResult {
   items: TaxCalendarItem[]

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission\Registration;
 
 use DOMDocument;
+use MyInvoice\Service\Payroll\Submission\CsszEmployerVariableSymbol;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 final readonly class PayrollRegistrationXmlValidator
 {
@@ -16,6 +18,16 @@ final readonly class PayrollRegistrationXmlValidator
         PayrollRegistrationXmlPayload $payload,
         string $xml,
     ): void {
+        // EDV PREZEC26 a REGZEC25: VENDOR/@productName 0 až 64 znaků,
+        // @productVersion 0 až 16; XSD je má jako volný xs:string.
+        if (mb_strlen((string) $payload->productName) > 64
+            || mb_strlen((string) $payload->productVersion) > 16
+        ) {
+            $this->invalid(
+                'registration_vendor_invalid',
+                'Název programu smí mít nejvýš 64 znaků a jeho verze 16 znaků.',
+            );
+        }
         $this->validateBusinessBoundary($payload);
         $expected = (new PayrollRegistrationXmlSerializer())
             ->serialize($payload);
@@ -27,9 +39,7 @@ final readonly class PayrollRegistrationXmlValidator
                     . 'znovu, ať se soubor vytvoří z aktuálních dat.',
             );
         }
-        $schema = $this->schemas->schemaFor(
-            $payload->interaction->documentType,
-        );
+        $schema = $this->schemas->schemaFor($payload->form());
         $document = new DOMDocument();
         $previous = libxml_use_internal_errors(true);
         libxml_clear_errors();
@@ -103,6 +113,24 @@ final readonly class PayrollRegistrationXmlValidator
                     . 'Vzniká automaticky, takže stačí připravit podání znovu.',
             );
         }
+        if ($payload->interaction->documentType === 'PREZEC26'
+            && $payload->interaction->actionCode === 10
+            && (
+                $payload->referencedFormGuid === null
+                || preg_match(
+                    '/^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/D',
+                    $payload->referencedFormGuid,
+                ) !== 1
+            )
+        ) {
+            $this->invalid(
+                'registration_prezec_p1_guid_missing',
+                'Oznámení o nenastoupení (PREZEC P2) musí odkazovat na GUID '
+                    . 'původního přijatého částečného přihlášení (P1). Bez '
+                    . 'správného GUID ČSSZ ukončení předregistrace '
+                    . 'nezpracuje.',
+            );
+        }
         if (preg_match('/^\d{8,10}$/D', $payload->employerVariableSymbol)
             !== 1
         ) {
@@ -111,6 +139,26 @@ final readonly class PayrollRegistrationXmlValidator
                 PayrollRegistrationFieldVocabulary::label(
                     'employer_variable_symbol',
                 ) . ' musí mít 8 až 10 číslic bez mezer a lomítek. '
+                    . PayrollRegistrationFieldVocabulary::describe(
+                        'employer_variable_symbol',
+                    ),
+            );
+        }
+        // EDV 1.4.0.6, ID 10221 (PREZEC i REGZEC): C_COKR + Luhn pro VS10.
+        // ČSSZ podání s takovým symbolem odmítne chybou „Variabilní symbol
+        // není platný" (katalog kontrol MH č. 143), pravidlo je v jediné
+        // třídě společné všem agendám ČSSZ.
+        $variableSymbolProblem = CsszEmployerVariableSymbol::invalidReason(
+            $payload->employerVariableSymbol,
+        );
+        if ($variableSymbolProblem !== null) {
+            $this->invalid(
+                'registration_employer_variable_symbol_invalid',
+                PayrollRegistrationFieldVocabulary::label(
+                    'employer_variable_symbol',
+                ) . ' ' . $payload->employerVariableSymbol . ' není platný: '
+                    . $variableSymbolProblem . '. ČSSZ by podání odmítla. '
+                    . 'Opište symbol přesně z oznámení ČSSZ. '
                     . PayrollRegistrationFieldVocabulary::describe(
                         'employer_variable_symbol',
                     ),
@@ -147,16 +195,46 @@ final readonly class PayrollRegistrationXmlValidator
                     'Datum vyhotovení podání',
                 );
                 $days = (int) $prepared->diff($start)->format('%r%a');
-                if ($days < 0 || $days > 8) {
+                if ($days > PayrollRegistrationEarliestFiling::DAYS_BEFORE_START) {
+                    // Plná registrace má totéž okno, radit ji tu by byla
+                    // slepá ulička: obě cesty dostanou týž den.
+                    $this->invalid(
+                        'registration_prezec_start_window_invalid',
+                        PayrollRegistrationEarliestFiling::tooEarlyMessage(
+                            $start->format('Y-m-d'),
+                        ),
+                    );
+                }
+                if ($days < 0) {
                     $this->invalid(
                         'registration_prezec_start_window_invalid',
                         'Částečné přihlášení před nástupem (PREZEC P1) jde '
-                            . 'podat nejdřív osm dnů před nástupem a nejpozději '
-                            . 'v den nástupu. Mezi vyhotovením ('
-                            . $prepared->format('d.m.Y') . ') a nástupem ('
-                            . $start->format('d.m.Y') . ') je ' . $days
-                            . ' dnů. Buď s podáním počkejte, nebo podejte rovnou '
-                            . 'plnou registraci REGZEC.',
+                            . 'podat nejpozději v den nástupu a nástup ('
+                            . $start->format('j. n. Y') . ') už proběhl. '
+                            . 'Podejte plnou registraci REGZEC.',
+                    );
+                }
+                // EDV 1.4.0.6, kontrola "Rodné číslo x Předpokládané datum
+                // nástupu": zaměstnanec mladší 14 let k předpokládanému nástupu
+                // se na vstupu zamítá. Datum narození plyne z rodného čísla,
+                // u EČP z evidence osoby.
+                $birthDate = PayrollRegistrationMinimumAge::birthDateFromBirthNumber(
+                    $payload->identity->identifiers['birth_number'] ?? null,
+                ) ?? $payload->identity->identity['birth_date'] ?? null;
+                if (is_string($birthDate)
+                    && PayrollRegistrationMinimumAge::isUnderage(
+                        $birthDate,
+                        $start->format('Y-m-d'),
+                    )
+                ) {
+                    $this->invalid(
+                        'registration_prezec_underage',
+                        'Zaměstnanci je k předpokládanému datu nástupu ('
+                            . $start->format('j. n. Y') . ') méně než '
+                            . PayrollRegistrationMinimumAge::YEARS . ' let, takže '
+                            . 'ČSSZ částečné přihlášení zamítne na vstupu. '
+                            . 'Zkontrolujte rodné číslo na kartě osoby a datum '
+                            . 'nástupu na kartě pracovního vztahu.',
                     );
                 }
             }
@@ -183,15 +261,45 @@ final readonly class PayrollRegistrationXmlValidator
                     ),
             );
         } elseif ($payload->interaction->actionCode === 1) {
-            $a1 = $payload->identity->regzecA1;
-            PayrollRegistrationBusinessMatrix::requireActionVariant(
-                1,
-                $a1?->employment['activity_code'] ?? null,
-                $a1?->employment['relationship_detail_code'] ?? null,
-                $a1 !== null,
+            PayrollRegistrationBusinessMatrix::requireA1Variant(
+                $payload->identity->regzecA1,
             );
+            $this->validateA1BeforeStartWindow($payload);
         } elseif ($payload->interaction->actionCode >= 2) {
             $this->validateEventSnapshot($payload);
+        }
+        PayrollRegistrationSpecVersionRules::assert($payload);
+        $this->validateProfession($payload);
+    }
+
+    private function validateProfession(PayrollRegistrationXmlPayload $payload): void
+    {
+        if ($payload->interaction->documentType !== 'REGZEC25') {
+            return;
+        }
+        $action = $payload->interaction->actionCode;
+        if ($action === 1) {
+            $employment = $payload->identity->regzecA1?->employment ?? [];
+            $effectiveOn = $employment['actual_start_on'] ?? $payload->actualStartOn;
+        } elseif ($action === 3 || $action === 4) {
+            $data = $payload->eventSnapshot['data'] ?? [];
+            $employment = $data['delta']['employment'] ?? [];
+            $effectiveOn = $payload->eventSnapshot['effective_on'] ?? null;
+            if (is_string($effectiveOn)) {
+                $effectiveOn = min($effectiveOn, PayrollRegistrationSchemaCatalog::decisiveDate($action, $effectiveOn, $data));
+            }
+        } else {
+            return;
+        }
+        $code = $employment['profession_code'] ?? null;
+        if (is_string($code) && is_string($effectiveOn)
+            && PayrollRegistrationA1CodebookValues::professionProblem($code, $effectiveOn) !== null
+        ) {
+            $this->invalid(
+                'registration_cz_isco_unavailable_on_date',
+                "Profese CZ-ISCO {$code} není platná k datu {$effectiveOn}. "
+                    . 'Vyberte v pracovním vztahu platný pětimístný kód.',
+            );
         }
     }
 
@@ -282,13 +390,25 @@ final readonly class PayrollRegistrationXmlValidator
             5 => preg_match(
                 '/^\d{8,10}$/D',
                 (string) ($data['new_variable_symbol'] ?? ''),
-            ) === 1,
+            ) === 1
+                && (string) $data['new_variable_symbol']
+                    !== $payload->employerVariableSymbol,
             6 => ($data['foreign_insurance']['current'] ?? null) === 'P',
             7 => ($data['foreign_insurance']['current'] ?? null) === 'S'
                 && is_string($data['foreign_insurance']['identifier'] ?? null),
-            8 => ($data['not_started'] ?? null) === true,
+            8 => ($data['not_started'] ?? null) === true
+                || (($data['not_started'] ?? null) === false
+                    && is_string($data['explanation_attachment']['data_base64'] ?? null)
+                    && is_string($data['explanation_attachment']['name'] ?? null)),
             default => false,
         };
+        // EDV 1.5 (Changelog ř. 220, JMHZ-4797): pravidlo devíti dnů u 10223
+        // platí od REGZEC27 jen pro A1.
+        if ($valid && $action === 3
+            && $payload->specVersion === JmhzSpecVersion::V2026
+        ) {
+            $this->validateA3StartWindow($payload, $data);
+        }
         if (!$valid) {
             // Společná hláška „neobsahuje povinná pole z matice" účetní
             // neřekla, KTERÉ pole u KTERÉHO oznámení. Každá akce má jiný
@@ -319,9 +439,10 @@ final readonly class PayrollRegistrationXmlValidator
                     7 => 'chybí údaj o tom, že příslušnost k českým předpisům '
                         . 'skončila, nebo identifikátor zahraničního pojištění. '
                         . 'Doplňte obojí na kartě osoby.',
-                    8 => 'chybí potvrzení, že zaměstnanec skutečně nenastoupil. '
-                        . 'Storno se podává jen k přihlášení, ke kterému '
-                        . 'nástup nedošel.',
+                    8 => 'chybí potvrzení, že zaměstnanec skutečně nenastoupil, '
+                        . 'nebo u jiného důvodu storna příloha s písemným '
+                        . 'zdůvodněním. Otevřete storno znovu a doplňte jedno '
+                        . 'nebo druhé.',
                     default => 'tenhle druh oznámení zatím neumíme připravit. '
                         . 'Podejte ho přes portál ČSSZ.',
                 },
@@ -333,6 +454,76 @@ final readonly class PayrollRegistrationXmlValidator
      * @param string $label lidský název data, ať hláška nemluví o PREZEC P1
      *                      i tam, kde se kontroluje datum události A2–A8
      */
+    /**
+     * Plná registrace A1 před nástupem: § 19 odst. 1 písm. a) zákona
+     * č. 323/2025 Sb. ukládá přihlásit zaměstnance „nejpozději před okamžikem
+     * nástupu", nejdříve však osm dnů před předpokládaným dnem nástupu. Platí
+     * pro KAŽDÉHO zaměstnance, ne jen pro cizince — zásady REGZEC (verze
+     * 18-06-2026, kód akce 1 a kap. 10 „kombinace akcí") výslovně počítají
+     * s případem „předpokládané datum nástupu bylo oznámeno akcí 1".
+     * Okno je stejné jako u PREZEC P1 (osm kalendářních dnů), takže se obě
+     * cesty nesmí rozejít.
+     */
+    private function validateA1BeforeStartWindow(
+        PayrollRegistrationXmlPayload $payload,
+    ): void {
+        if ($payload->actualStartOn === null) {
+            return;
+        }
+        $start = $this->exactDate(
+            $payload->actualStartOn,
+            'Předpokládané datum nástupu',
+        );
+        $prepared = $this->exactDate(
+            $payload->preparedOn,
+            'Datum vyhotovení podání',
+        );
+        $days = (int) $prepared->diff($start)->format('%r%a');
+        if ($days > PayrollRegistrationEarliestFiling::DAYS_BEFORE_START) {
+            $this->invalid(
+                'registration_regzec_a1_start_window_invalid',
+                PayrollRegistrationEarliestFiling::tooEarlyMessage(
+                    $start->format('Y-m-d'),
+                ),
+            );
+        }
+    }
+
+    /**
+     * EDV 1.4.0.6, job/@fro (ID 10223): datum nástupu nesmí být o devět a víc
+     * kalendářních dnů pozdější než datum vyplnění podání (`employee/@dat`).
+     * U A1 to hlídá {@see validateA1BeforeStartWindow()}, tady nový nástup v A3.
+     *
+     * @param array<string,mixed> $data
+     */
+    private function validateA3StartWindow(
+        PayrollRegistrationXmlPayload $payload,
+        array $data,
+    ): void {
+        $start = is_array($data['delta']['employment'] ?? null)
+            ? ($data['delta']['employment']['actual_start_on'] ?? null)
+            : null;
+        if (!is_string($start)) {
+            return;
+        }
+        $startDate = $this->exactDate($start, 'Nový den nástupu');
+        $prepared = $this->exactDate(
+            $payload->preparedOn,
+            'Datum vyhotovení podání',
+        );
+        $days = (int) $prepared->diff($startDate)->format('%r%a');
+        if ($days > 8) {
+            $this->invalid(
+                'registration_a3_start_window_invalid',
+                'Nový den nástupu (' . $startDate->format('j. n. Y') . ') je '
+                    . 'o ' . $days . ' dnů později než datum vyhotovení podání ('
+                    . $prepared->format('j. n. Y') . '); ČSSZ připouští nejvýš '
+                    . 'osm dnů dopředu. Podání připravte nejdřív '
+                    . $startDate->modify('-8 days')->format('j. n. Y') . '.',
+            );
+        }
+    }
+
     private function exactDate(
         ?string $value,
         string $label,

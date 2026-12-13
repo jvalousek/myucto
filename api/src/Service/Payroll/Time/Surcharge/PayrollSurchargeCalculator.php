@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Time\Surcharge;
 
+use MyInvoice\Service\Payroll\PayrollPeriodLabel;
 use MyInvoice\Service\Payroll\Absence\MinimumWageFloor;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
 
@@ -83,18 +84,24 @@ final class PayrollSurchargeCalculator
                         'Příplatek %s se počítá z průměrného výdělku, který pro období %s '
                         . 'není zjištěný. Zjistěte ho a výpočet zopakujte.',
                         $kind->section(),
-                        $periodStart,
+                        PayrollPeriodLabel::monthYear($periodStart),
                     ),
                 );
             }
             $effective = $policy->effectiveRate($kind, $ruleset);
+            // Pevná částka se sazbě nekonkuruje, jen ji nahradí jako zdroj
+            // HODINOVÉ částky; sazba zůstává zákonným minimem, proti kterému se
+            // sjednané číslo poměřuje (viz PayrollSurchargeLine).
+            $fixedHourly = $policy->agreedFixedHourlyMinor($kind);
             $line = PayrollSurchargeLine::calculate(
                 $kind,
                 $basis,
                 $basisHourly,
-                $effective['rate'],
+                $fixedHourly === null ? $effective['rate'] : $ruleset->statutoryRate($kind),
                 $effective['agreed'],
                 $kindSegments,
+                [],
+                $fixedHourly,
             );
             $lines[] = $line;
             $total += $line->amountMinor;

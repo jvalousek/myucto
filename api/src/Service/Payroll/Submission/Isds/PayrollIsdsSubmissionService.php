@@ -133,6 +133,17 @@ final readonly class PayrollIsdsSubmissionService
         $agenda = $this->agendas->require((string) $obligation['agenda_code']);
         $this->assertWithinScope($agenda, $expectedAgendaCodes);
 
+        // Hlášení rozdělené do dílčích balíků jde jen přes VREP: každý balík
+        // je samostatné dílčí podání s vlastním protokolem a fronta datové
+        // schránky by odeslala jen jeden z nich.
+        if ($this->submissions->listPackageOutboundXmlArtifacts($supplierId, $environment, $submissionId) !== []) {
+            throw new SubmissionChannelException(
+                'payroll_isds_split_submission_unsupported',
+                'Hlášení nad 1500 formulářů je rozdělené do dílčích balíků; odešlete ho'
+                    . ' přes VREP tlačítkem Odeslat, balíky odejdou postupně.',
+                422,
+            );
+        }
         $artifactId = $this->submissions->findOutboundXmlArtifactId(
             $supplierId,
             $environment,
@@ -200,7 +211,7 @@ final readonly class PayrollIsdsSubmissionService
                 'sha256' => $message->attachmentSha256(),
                 'bytes' => strlen($message->attachmentBytes),
             ],
-            'transport' => $this->transportAvailability($supplierId, $environment),
+            'transport' => $this->transportAvailability($supplierId, $environment, $userId),
         ];
     }
 
@@ -216,10 +227,10 @@ final readonly class PayrollIsdsSubmissionService
      *
      * @return array{automatic:bool,channel:string,reason:?string}
      */
-    public function transportAvailability(int $supplierId, string $environment): array
+    public function transportAvailability(int $supplierId, string $environment, ?int $userId = null): array
     {
         return $this->transportAvailability !== null
-            ? $this->transportAvailability->resolve($supplierId, $environment)
+            ? $this->transportAvailability->resolve($supplierId, $environment, $userId)
             : [
                 'automatic' => false,
                 'channel' => 'manual_upload',

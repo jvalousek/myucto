@@ -18,7 +18,7 @@ foreach (['MYINVOICE_DB_NAME', 'MYSQL_DATABASE'] as $name) {
     putenv($name . '=' . $database);
     $_ENV[$name] = $_SERVER[$name] = $database;
 }
-$container = Bootstrap::buildApp()->getContainer();
+$container = Bootstrap::buildContainer();
 $pdo = $container->get(Connection::class)->pdo();
 if ($pdo->query('SELECT DATABASE()')->fetchColumn() !== $database) {
     throw new RuntimeException('The stock worker connected to a different database.');
@@ -43,7 +43,8 @@ try {
         if ((int) ($e->errorInfo[1] ?? 0) !== 1205) {
             throw $e;
         }
-        file_put_contents($argv[1] . '.blocked', '1205');
+        file_put_contents($argv[1] . '.blocked.tmp', '1205');
+        rename($argv[1] . '.blocked.tmp', $argv[1] . '.blocked');
         $pdo->exec('SET SESSION innodb_lock_wait_timeout = 10');
         $write();
     }

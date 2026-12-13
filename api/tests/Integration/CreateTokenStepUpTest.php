@@ -13,6 +13,7 @@ use MyInvoice\Repository\PasskeyCredentialRepository;
 use MyInvoice\Repository\UserSupplierRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Auth\ApiTokenService;
+use MyInvoice\Service\Auth\ApiTokenStepUpPolicy;
 use MyInvoice\Service\Auth\BruteForceGuard;
 use MyInvoice\Service\Auth\MfaPolicyService;
 use MyInvoice\Service\Auth\MfaProtectedOperationService;
@@ -114,21 +115,30 @@ final class CreateTokenStepUpTest extends TestCase
     {
         $redis = new RedisFactory($this->config);
 
+        $bruteForce = new BruteForceGuard($this->config, $redis, $this->db);
+        $verification = new ApiTokenStepUpPolicy(
+            new MfaPolicyService($this->config),
+            new PasskeyCredentialRepository($this->db),
+            $bruteForce,
+            new SecretEncryption($this->config),
+            new TotpService(),
+            $this->db,
+        );
         return new CreateTokenAction(
             $this->db,
             new ApiTokenService($this->db, $redis),
-            new TotpService(),
-            new SecretEncryption($this->config),
+            $verification,
             new ActivityLogger($this->db),
             new IpMatcher(),
             new UserSupplierRepository($this->db),
             new PasswordHasher($this->config),
-            new PasskeyCredentialRepository($this->db),
-            new MfaPolicyService($this->config),
-            new BruteForceGuard($this->config, $redis, $this->db),
+            $bruteForce,
             // Stub, ne mock: step-up se v těchhle testech neověřuje voláním na
             // službě, ale výsledkem akce — mock bez expectations hlásí notice.
             $this->createStub(MfaProtectedOperationService::class),
+            $this->createStub(\MyInvoice\Service\Auth\LoginPolicyService::class),
+            $this->createStub(\MyInvoice\Security\CrossSupplierAuthorization::class),
+            new \MyInvoice\Service\Auth\SystemWriteTokenFeature(new \MyInvoice\Infrastructure\Config\Config([])),
         );
     }
 
@@ -148,9 +158,13 @@ final class CreateTokenStepUpTest extends TestCase
             ]);
     }
 
-    private function invoke(array $body): ResponseInterface
+    private function invoke(array $body, bool $payrollAvailable = true): ResponseInterface
     {
-        return ($this->action())($this->request($body), (new ResponseFactory())->createResponse());
+        $request = $this->request($body);
+        if (!$payrollAvailable) {
+            $request = $request->withAttribute(\MyInvoice\Service\Payroll\PayrollInstanceAvailability::REQUEST_ATTRIBUTE, false);
+        }
+        return ($this->action())($request, (new ResponseFactory())->createResponse());
     }
 
     /** @return array<string,mixed> */
@@ -202,6 +216,49 @@ final class CreateTokenStepUpTest extends TestCase
         self::assertNotFalse($expiresAt, 'Token musí vzniknout');
         self::assertNotNull($expiresAt,
             'Token bez zadané expirace nesmí být věčný — musí dostat výchozí expiraci');
+    }
+
+    public function testRoleReplacesScopeAndSpecialCapabilities(): void
+    {
+        $pdo = $this->db->pdo();
+        $superadmin = (int) $pdo->query("SELECT id FROM roles WHERE system_key = 'superadmin'")->fetchColumn();
+        $readonly = (int) $pdo->query("SELECT id FROM roles WHERE system_key = 'readonly'")->fetchColumn();
+        $body = [
+            'name' => 'Synthetic role token',
+            'password' => self::PASSWORD,
+            'scope' => 'read',
+            'allow_payroll_submission_docs' => true,
+            'allow_issued_invoice_edit' => true,
+            'allow_system_write' => true,
+        ];
+        self::assertSame(400, $this->invoke($body + ['role_id' => $superadmin])->getStatusCode());
+
+        $res = $this->invoke($body + ['role_id' => $readonly]);
+        self::assertSame(201, $res->getStatusCode(), (string) $res->getBody());
+        $token = (new ApiTokenService($this->db, new RedisFactory($this->config)))
+            ->validate($this->decode($res)['token']);
+        self::assertSame($readonly, $token['role_id']);
+        self::assertSame('read_write', $token['scope']);
+        self::assertFalse((bool) $token['allow_payroll_submission_docs']);
+        self::assertFalse($token['allow_issued_invoice_edit']);
+        self::assertFalse($token['allow_system_write']);
+    }
+
+    public function testPayrollSubmissionFlagRequiresAvailablePayrollModule(): void
+    {
+        foreach ([false, true] as $available) {
+            $response = $this->invoke([
+                'name' => $available ? 'Test payroll capability' : 'Test disabled payroll',
+                'password' => self::PASSWORD,
+                'scope' => 'read',
+                'allow_payroll_submission_docs' => true,
+            ], payrollAvailable: $available);
+            self::assertSame(201, $response->getStatusCode(), (string) $response->getBody());
+            $token = (new ApiTokenService($this->db, new RedisFactory($this->config)))
+                ->validate($this->decode($response)['token']);
+            self::assertIsArray($token);
+            self::assertSame($available, (bool) $token['allow_payroll_submission_docs']);
+        }
     }
 
     /** Věčný read_write token je privilegovaná volba, běžný uživatel na něj nemá. */

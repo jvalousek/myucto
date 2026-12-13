@@ -4,6 +4,8 @@ import tailwindcss from '@tailwindcss/vite'
 import { Features } from 'lightningcss'
 import { fileURLToPath, URL } from 'node:url'
 import i18nSplit from './plugins/i18n-split.mjs'
+import buildFiles from './plugins/build-files.mjs'
+import pdfjsAssets from './plugins/pdfjs-assets.mjs'
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
@@ -27,7 +29,12 @@ export default defineConfig(({ mode }) => {
         },
       }),
       tailwindcss(),
+      pdfjsAssets(),
+      buildFiles(),
     ],
+    worker: {
+      format: 'es',
+    },
     resolve: {
       alias: {
         '@shared': fileURLToPath(new URL('./shared', import.meta.url)),
@@ -57,6 +64,8 @@ export default defineConfig(({ mode }) => {
       emptyOutDir: true,
       sourcemap: false,
       target: 'es2022',
+      // Největší chunky jsou překlady a stránky mezd, načítané až v sekci Mzdy.
+      chunkSizeWarningLimit: 1000,
       rollupOptions: {
         // /styles/ je mimo web/, servíruje IIS/Apache z repo rootu — neřešit při bundle
         external: [/^\/styles\//],

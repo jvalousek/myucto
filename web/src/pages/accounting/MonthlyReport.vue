@@ -13,16 +13,26 @@ import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import Statement504Table from '@/components/accounting/Statement504Table.vue'
+import MonthlyReportOpenItemsTable from '@/components/accounting/MonthlyReportOpenItemsTable.vue'
+import AccrualSpreadToggle from '@/components/accounting/AccrualSpreadToggle.vue'
+import AccrualSpreadNote from '@/components/accounting/AccrualSpreadNote.vue'
+import { useAccrualSpread } from '@/composables/useAccrualSpread'
 
 const { t } = useI18n()
 const auth = useAuthStore()
 const toast = useToast()
+const accrualSpread = useAccrualSpread()
+const accrualSpreadOn = accrualSpread.enabled
 
 const today = new Date()
 const period = ref(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`)
 const comment = ref('')
 
 const report = ref<MonthlyReportData | null>(null)
+const overdueReceivables = computed(() => report.value?.receivables_open.filter(item => item.days_overdue > 0).length ?? 0)
+const overduePayables = computed(() => report.value?.payables_open.filter(item => item.days_overdue > 0).length ?? 0)
+const format504 = (value: number | null | undefined) => formatMoney(value, 'CZK')
 const loading = ref(false)
 const error = ref('')
 
@@ -40,7 +50,7 @@ async function loadPreview() {
   loading.value = true
   error.value = ''
   try {
-    report.value = await monthlyReportApi.preview(year, month, comment.value || undefined)
+    report.value = await monthlyReportApi.preview(year, month, comment.value || undefined, accrualSpread.param())
   } catch (e) {
     error.value = apiErrorMessage(e)
     report.value = null
@@ -60,7 +70,20 @@ async function loadHistory() {
   }
 }
 
+function onAccrualSpread(value: boolean) {
+  accrualSpread.set(value)
+  void loadPreview()
+}
+
+// Rámec 504 volbu neuplatní, stejně jako na samostatných výkazech.
+const accrualSpreadAvailable = computed(() => report.value?.accounting_framework !== 'cz_504')
+const accrualSpreadNote = computed(() => {
+  const r = report.value
+  return r && r.accounting_framework !== 'cz_504' ? r.income_statement_ytd.accrual_spread : undefined
+})
+
 onMounted(async () => {
+  await accrualSpread.restore()
   await loadPreview()
   loadHistory()
 })
@@ -71,7 +94,7 @@ async function downloadPdf() {
   if (!year || !month) return
   downloading.value = true
   try {
-    const r = await monthlyReportApi.exportPdf(year, month, comment.value || undefined)
+    const r = await monthlyReportApi.exportPdf(year, month, comment.value || undefined, accrualSpread.param())
     downloadBlob(r.data as unknown as Blob, `mesicni-prehled-${period.value}.pdf`)
   } catch (e) {
     toast.error(apiErrorMessage(e))
@@ -117,6 +140,7 @@ async function sendToClient() {
       comment: comment.value || undefined,
       to,
       cc: splitEmails(sendCc.value),
+      ...accrualSpread.param(),
     })
     toast.success(t('monthly_report.sent', { n: res.sent_to.length }))
     sendPanelOpen.value = false
@@ -164,6 +188,8 @@ function historyPeriodLabel(item: MonthlyReportSendHistoryItem): string {
             class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm" />
         </div>
       </div>
+
+      <AccrualSpreadToggle v-if="accrualSpreadAvailable" :model-value="accrualSpreadOn" @update:model-value="onAccrualSpread" />
 
       <div class="flex items-center gap-2 flex-wrap">
         <button type="button" @click="loadPreview" :disabled="loading" :class="btnOutline('neutral')">
@@ -217,6 +243,8 @@ function historyPeriodLabel(item: MonthlyReportSendHistoryItem): string {
     </div>
 
     <template v-else-if="report">
+      <AccrualSpreadNote v-if="accrualSpreadNote" :spread="accrualSpreadNote" :format="format504" />
+
       <!-- KPI dlaždice -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
         <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
@@ -233,16 +261,23 @@ function historyPeriodLabel(item: MonthlyReportSendHistoryItem): string {
         </div>
         <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
           <div class="text-xs text-neutral-500 uppercase">{{ t('monthly_report.kpi_receivables_overdue') }}</div>
-          <div class="text-lg font-semibold font-mono mt-1">{{ report.receivables_overdue.length }}</div>
+          <div class="text-lg font-semibold font-mono mt-1" data-test="monthly-report-overdue-receivables">{{ overdueReceivables }}</div>
         </div>
         <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
           <div class="text-xs text-neutral-500 uppercase">{{ t('monthly_report.kpi_payables_overdue') }}</div>
-          <div class="text-lg font-semibold font-mono mt-1">{{ report.payables_overdue.length }}</div>
+          <div class="text-lg font-semibold font-mono mt-1" data-test="monthly-report-overdue-payables">{{ overduePayables }}</div>
         </div>
       </div>
 
-      <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-4 mb-4">
-        <h2 class="text-sm font-semibold mb-2">{{ t('monthly_report.section_income_statement') }} — {{ monthLabel }}</h2>
+      <div v-if="report.accounting_framework === 'cz_504'" class="space-y-6 mb-4">
+        <h2 class="text-sm font-semibold">{{ t('monthly_report.section_income_statement') }} - {{ monthLabel }}</h2>
+        <Statement504Table :report="{ ...report.income_statement_ytd, rows: report.income_statement_month }" :format="format504" />
+        <h2 class="text-sm font-semibold">{{ t('monthly_report.section_income_ytd') }}</h2>
+        <Statement504Table :report="report.income_statement_ytd" :format="format504" />
+        <Statement504Table :report="report.balance_sheet" :format="format504" />
+      </div>
+      <div v-else class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-4 mb-4">
+        <h2 class="text-sm font-semibold mb-2">{{ t('monthly_report.section_income_statement') }} - {{ monthLabel }}</h2>
         <div class="overflow-x-auto">
           <table class="w-full text-sm">
             <tbody class="divide-y divide-neutral-100">
@@ -256,33 +291,11 @@ function historyPeriodLabel(item: MonthlyReportSendHistoryItem): string {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
-        <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-4">
-          <h2 class="text-sm font-semibold mb-2">{{ t('monthly_report.section_receivables_overdue') }}</h2>
-          <div v-if="!report.receivables_overdue.length" class="text-sm text-neutral-400">{{ t('monthly_report.empty_overdue') }}</div>
-          <table v-else class="w-full text-sm">
-            <tbody class="divide-y divide-neutral-100">
-              <tr v-for="(it, i) in report.receivables_overdue" :key="i">
-                <td class="py-1 pr-2 truncate max-w-[40%]">{{ it.partner_name }}</td>
-                <td class="py-1 pr-2 text-xs text-neutral-500 whitespace-nowrap">{{ it.days_overdue }} {{ t('monthly_report.days') }}</td>
-                <td class="py-1 text-right font-mono whitespace-nowrap">{{ formatMoney(it.remaining_czk, 'CZK') }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-4">
-          <h2 class="text-sm font-semibold mb-2">{{ t('monthly_report.section_payables_overdue') }}</h2>
-          <div v-if="!report.payables_overdue.length" class="text-sm text-neutral-400">{{ t('monthly_report.empty_overdue') }}</div>
-          <table v-else class="w-full text-sm">
-            <tbody class="divide-y divide-neutral-100">
-              <tr v-for="(it, i) in report.payables_overdue" :key="i">
-                <td class="py-1 pr-2 truncate max-w-[40%]">{{ it.partner_name }}</td>
-                <td class="py-1 pr-2 text-xs text-neutral-500 whitespace-nowrap">{{ it.days_overdue }} {{ t('monthly_report.days') }}</td>
-                <td class="py-1 text-right font-mono whitespace-nowrap">{{ formatMoney(it.remaining_czk, 'CZK') }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+      <div class="grid grid-cols-1 gap-4 mb-4 xl:grid-cols-2">
+        <MonthlyReportOpenItemsTable :title="t('monthly_report.section_receivables_open')" :items="report.receivables_open"
+          data-test="monthly-report-open-receivables" />
+        <MonthlyReportOpenItemsTable :title="t('monthly_report.section_payables_open')" :items="report.payables_open"
+          data-test="monthly-report-open-payables" />
       </div>
     </template>
 

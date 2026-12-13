@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import TabIcon from '@/components/ui/TabIcon.vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { averageEarningsTarget } from './payrollRemediation'
 import { useI18n } from 'vue-i18n'
@@ -32,8 +33,20 @@ import DateInput from '@/components/ui/DateInput.vue'
 const props = defineProps<{
   employment: PayrollEmployment
   canWrite: boolean
+  /**
+   * Způsob skončení odvozený ze záznamu „Skončení vztahu" na kartě. Je-li
+   * zadaný, potvrzení pro Úřad práce ho převezme a volba se zamkne — server
+   * jiný údaj stejně odmítne.
+   */
+  terminationReasonKind?: PayrollTerminationReasonKind | null
+  employeeStatedReason?: string | null
 }>()
 
+const tabIcons = {
+  employment: 'doc',
+  average: 'chart',
+  statement: 'clipboardCheck',
+} as const
 const { t } = useI18n()
 const { employmentExitReadinessLabel } = usePayrollLabels()
 const toast = useToast()
@@ -53,7 +66,7 @@ const exposureAssessmentComplete = ref(false)
 const deductionAssessmentComplete = ref(false)
 const pensionCategoryAssessmentComplete = ref(false)
 const correctionReason = ref('')
-const deductions = ref<PayrollEmploymentCertificateDeductionEvidence[]>([])
+const deductions = ref<Array<PayrollEmploymentCertificateDeductionEvidence & { label: string }>>([])
 const pensionPeriods = ref<PayrollEmploymentCertificatePensionPeriod[]>([])
 const pensionCategoryOptions: Array<{
   value: PayrollEmploymentCertificatePensionPeriod['category']
@@ -227,19 +240,33 @@ function resetEvidence(): void {
   pensionCategoryAssessmentComplete.value = false
   correctionReason.value = ''
   terminationAssessmentComplete.value = false
-  terminationReasonKind.value = 'none'
-  employeeStatedReason.value = ''
+  terminationReasonKind.value = props.terminationReasonKind ?? 'none'
+  employeeStatedReason.value = props.terminationReasonKind ? (props.employeeStatedReason ?? '') : ''
   pensionInsurancePeriods.value = []
   averageCorrectionReason.value = ''
   requestedPurpose.value = ''
   statementCorrectionReason.value = ''
   pensionPeriods.value = []
-  deductions.value = deductionClaimIds.value.map(sourceClaimId => ({
-    source_claim_id: sourceClaimId,
-    beneficiary: '',
-    ordering_authority: '',
-    decision_reference: '',
-  }))
+  // Exekuce, dohody o srážkách i insolvence (§ 313 odst. 1 písm. e) ZP);
+  // u dohody a insolvence server předvyplní, co zná z evidence.
+  const sources = employmentReadiness.value?.deduction_sources
+  deductions.value = sources !== undefined
+    ? sources.map(source => ({
+      source_claim_id: source.source_claim_id,
+      source_kind: source.source_kind,
+      label: source.label,
+      beneficiary: source.beneficiary,
+      ordering_authority: source.ordering_authority,
+      decision_reference: source.decision_reference,
+    }))
+    : deductionClaimIds.value.map(sourceClaimId => ({
+      source_claim_id: sourceClaimId,
+      source_kind: 'enforcement_claim' as const,
+      label: '',
+      beneficiary: '',
+      ordering_authority: '',
+      decision_reference: '',
+    }))
 }
 
 async function load(): Promise<void> {
@@ -288,6 +315,7 @@ async function generate(): Promise<void> {
     deduction_assessment_complete: deductionAssessmentComplete.value,
     deductions: deductions.value.map(row => ({
       source_claim_id: row.source_claim_id,
+      ...(row.source_kind && row.source_kind !== 'enforcement_claim' ? { source_kind: row.source_kind } : {}),
       beneficiary: row.beneficiary.trim(),
       ordering_authority: row.ordering_authority.trim(),
       decision_reference: row.decision_reference.trim(),
@@ -395,6 +423,13 @@ async function download(document: PayrollDocument): Promise<void> {
   }
 }
 
+const reasonFromRecord = computed(() => Boolean(props.terminationReasonKind))
+watch(() => [props.terminationReasonKind, props.employeeStatedReason] as const, ([kind, stated]) => {
+  if (!kind) return
+  terminationReasonKind.value = kind
+  employeeStatedReason.value = stated ?? ''
+})
+
 onMounted(() => void load())
 </script>
 
@@ -429,13 +464,14 @@ onMounted(() => void load())
         v-for="tab in (['employment', 'average', 'statement'] as const)"
         :key="tab"
         type="button"
-        class="cursor-pointer whitespace-nowrap border-b-2 px-3 py-2.5 text-sm font-medium transition"
+        class="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-3 py-2.5 text-sm font-medium transition"
         :class="activeTab === tab
           ? 'border-payroll-500 text-payroll-700'
           : 'border-transparent text-neutral-600 hover:text-neutral-900'"
         :data-test="`exit-tab-${tab}`"
         @click="activeTab = tab"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.people.exit_documents.tabs.${tab}`) }}
       </button>
     </nav>
@@ -539,9 +575,11 @@ onMounted(() => void load())
                 {{ t('payroll.people.exit_documents.claim_count', { count: deductions.length }) }}
               </span>
             </div>
-            <div v-for="row in deductions" :key="row.source_claim_id" class="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-neutral-200 p-3 sm:grid-cols-3">
+            <div v-for="row in deductions" :key="`${row.source_kind ?? 'enforcement_claim'}-${row.source_claim_id}`" class="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-neutral-200 p-3 sm:grid-cols-3" :data-test="`exit-deduction-${row.source_kind ?? 'enforcement_claim'}`">
               <p class="text-xs font-medium text-neutral-700 sm:col-span-3">
-                {{ t('payroll.people.exit_documents.claim_id', { id: row.source_claim_id }) }}
+                <span class="mr-1 rounded-full bg-neutral-100 px-2 py-0.5 text-neutral-600">{{ t(`payroll.people.exit_documents.source_kind.${row.source_kind ?? 'enforcement_claim'}`) }}</span>
+                <template v-if="(row.source_kind ?? 'enforcement_claim') === 'enforcement_claim'">{{ t('payroll.people.exit_documents.claim_id', { id: row.source_claim_id }) }}</template>
+                <template v-else>{{ row.label }}</template>
               </p>
               <label class="text-xs text-neutral-600">{{ t('payroll.people.exit_documents.beneficiary') }}<input v-model="row.beneficiary" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></label>
               <label class="text-xs text-neutral-600">{{ t('payroll.people.exit_documents.ordering_authority') }}<input v-model="row.ordering_authority" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></label>
@@ -704,13 +742,17 @@ onMounted(() => void load())
               class="mt-1"
               :options="terminationReasonOptions"
               :clearable="false"
+              :disabled="reasonFromRecord"
               accent="payroll"
               :aria-label="t('payroll.people.exit_documents.termination_reason')"
             />
+            <p v-if="reasonFromRecord" class="mt-1 text-xs text-neutral-500" data-test="termination-reason-from-record">
+              {{ t('payroll.people.exit_documents.termination_reason_from_record') }}
+            </p>
           </div>
           <label v-if="statedReasonRequired" class="block text-xs text-neutral-600">
             {{ t('payroll.people.exit_documents.employee_stated_reason') }}
-            <textarea v-model="employeeStatedReason" rows="2" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></textarea>
+            <textarea v-model="employeeStatedReason" rows="2" :disabled="reasonFromRecord" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></textarea>
           </label>
 
           <div>

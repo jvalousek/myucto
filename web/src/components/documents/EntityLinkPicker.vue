@@ -29,6 +29,9 @@ const TYPE_STYLE: Record<EntityType, string> = {
   journal_entry:    'bg-neutral-100 text-neutral-600',
   bank_transaction: 'bg-primary-50 text-primary-700',
   cash_document:    'bg-success-50 text-success-600',
+  other_item:       'bg-primary-50 text-primary-700',
+  invoice_payment:  'bg-primary-50 text-primary-700',
+  internal_document: 'bg-neutral-100 text-neutral-600',
 }
 
 function typeLabel(tp: EntityType): string {
@@ -73,7 +76,11 @@ function onKeydown(e: KeyboardEvent) {
     if (activeIndex.value >= 0 && results.value[activeIndex.value]) {
       e.preventDefault(); choose(results.value[activeIndex.value])
     }
-  } else if (e.key === 'Escape') { open.value = false }
+  } else if (e.key === 'Escape' && open.value) {
+    // Escape zavře jen seznam výsledků, ne okno nebo drawer kolem (modalStack).
+    e.preventDefault()
+    open.value = false
+  }
 }
 
 function onBlur() {

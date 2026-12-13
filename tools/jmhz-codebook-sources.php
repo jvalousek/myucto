@@ -49,12 +49,12 @@ return [
         ],
         'control-catalog' => [
             'target' => 'dictionary-1.4.1.6',
-            'filename' => 'Katalog kontrol MH(public)_1.4.2.9.xlsx',
-            'version' => '1.4.2.9',
+            'filename' => 'Katalog kontrol MH(public)_1.4.2.11.xlsx',
+            'version' => '1.4.2.11',
             'url' => 'https://developers.mpsv.cz/assets/documents/'
-                . 'bd8555d8-95b5-42dd-a4d8-e494fb839ba0/Katalog kontrol MH(public)_1.4.2.9.xlsx',
-            'sha256' => '94ce830c8c70ba99235cb6af663f4f14464911df2b127e2e53ff180e112dcb8f',
-            'byte_length' => 200678,
+                . '8aea9a31-e27a-4635-934e-6d2a32289976/Katalog kontrol MH(public)_1.4.2.11.xlsx',
+            'sha256' => 'e5b664c135b63774b555e067c5ed83991bd919f023f3f577bcfafd030b441b62',
+            'byte_length' => 201904,
             'content_types' => [
                 'application/octet-stream',
                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -74,26 +74,6 @@ return [
                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             ],
             'signature' => 'zip',
-        ],
-        'cisob' => [
-            'target' => 'external-codebooks-2026-08-13',
-            'filename' => 'sb-2025-511-priloha-2-fragment-1093782.ttl',
-            'version' => '2026-01-01',
-            'url' => null,
-            'sha256' => 'b4f130984c94904d083306b19e47f146e6e703847d315219daf97589a7526d44',
-            'byte_length' => 4485761,
-            'content_types' => [],
-            'signature' => 'utf8-text',
-        ],
-        'czemalfa' => [
-            'target' => 'external-codebooks-2026-08-13',
-            'filename' => 'CIS1186_CS_2026-08-13.csv',
-            'version' => '2026-08-13',
-            'url' => null,
-            'sha256' => '940d3ebef6d42294da79c7611654a59aef5beead3a48ffbdffdac9d0f1c58886',
-            'byte_length' => 24645,
-            'content_types' => [],
-            'signature' => 'utf8-text',
         ],
         'cisob-511-legal-coverage' => [
             'target' => 'external-codebooks-2026-08-31',
@@ -140,8 +120,8 @@ return [
         'dictionary-1.4.1.6/manifest.json' => [
             'schema_version' => 'jmhz-spec-package.v1',
             'identity_key' => 'package_key',
-            'identity' => 'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.9_manifest-v1',
-            'manifest_sha256' => '3d8b45317198db8d21d1eda6aed304ad70bdf8448bc4a118d7092c7bd5a05fe3',
+            'identity' => 'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.11_manifest-v1',
+            'manifest_sha256' => '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8',
             'counts' => [
                 'attributes' => 442,
                 'monthly_attributes' => 234,
@@ -160,25 +140,11 @@ return [
             ],
             'base_manifest_sha256' => null,
         ],
-        'external-codebooks-2026-08-13/manifest.json' => [
-            'schema_version' => 'jmhz-external-codebook-overlay.v1',
-            'identity_key' => 'overlay_key',
-            'identity' => 'jmhz-external-codebooks-cisob-2026_czemalfa-2026-08-13-v1',
-            'manifest_sha256' => '5e0806c21b9c0b94a70e21ca6b01a18997042ea169f2e37c0e030268d10c3e12',
-            'counts' => [
-                'codebooks' => 2,
-                'municipalities' => 6254,
-                'countries' => 250,
-                'entries' => 6504,
-            ],
-            'external_reference_codebooks' => [],
-            'base_manifest_sha256' => '3d8b45317198db8d21d1eda6aed304ad70bdf8448bc4a118d7092c7bd5a05fe3',
-        ],
         'external-codebooks-2026-08-31/manifest.json' => [
             'schema_version' => 'jmhz-external-codebook-overlay.v1',
             'identity_key' => 'overlay_key',
             'identity' => 'jmhz-external-codebooks-cisob-511-2025-through-2026-08-31_czemalfa-2026-08-13-v1',
-            'manifest_sha256' => '3b721a584603c7c8bfae34956abf47841ef2732bbf1cf8b7e74f2d0c3099a5eb',
+            'manifest_sha256' => '8987287842a5ac9667e9fe1997f0cb8decc96c1967743e3de55e8e21567d64da',
             'counts' => [
                 'codebooks' => 2,
                 'municipalities' => 6254,
@@ -186,13 +152,13 @@ return [
                 'entries' => 6504,
             ],
             'external_reference_codebooks' => [],
-            'base_manifest_sha256' => '3d8b45317198db8d21d1eda6aed304ad70bdf8448bc4a118d7092c7bd5a05fe3',
+            'base_manifest_sha256' => '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8',
         ],
         'external-codebooks-2026-09-01/manifest.json' => [
             'schema_version' => 'jmhz-external-codebook-overlay.v1',
             'identity_key' => 'overlay_key',
             'identity' => 'jmhz-external-codebooks-cisob-145-2026_czemalfa-2026-08-26-v1',
-            'manifest_sha256' => '8eec649bd98bc35cc866b8e547efb99a9f96407c3e1a9cb245ee865b635c8853',
+            'manifest_sha256' => '933e3a31be700d9acc3f79ef449691cf8eef61c489c298249d40b7778c5cc976',
             'counts' => [
                 'codebooks' => 2,
                 'municipalities' => 6254,
@@ -200,7 +166,7 @@ return [
                 'entries' => 6504,
             ],
             'external_reference_codebooks' => [],
-            'base_manifest_sha256' => '3d8b45317198db8d21d1eda6aed304ad70bdf8448bc4a118d7092c7bd5a05fe3',
+            'base_manifest_sha256' => '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8',
         ],
     ],
 ];

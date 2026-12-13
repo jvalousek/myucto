@@ -1,4 +1,7 @@
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
+import type { OutboxSubmission } from './dataBox'
+import type { VatClearingApplied, VatClearingPreview } from './vatClearing'
 
 export type SubmissionStatus = 'draft' | 'generated' | 'downloaded' | 'submitted' | 'accepted' | 'rejected'
 export type ValidationStatus = 'passed' | 'failed' | 'skipped'
@@ -13,6 +16,8 @@ export type ArtifactKind =
   | 'confirmation_xml' | 'epo_echo'
   | 'confirmation_signer_cert' | 'submission_signer_cert'
   | 'epo_error_xml' | 'epo_status_xml' | 'receipt_pdf' | 'other'
+  // Podání odeslané datovou schránkou: doručenka z ISDS a zpráva od finančního úřadu.
+  | 'isds_delivery_zfo' | 'isds_response_zfo'
 export type VerificationStatus = 'not_applicable' | 'pending' | 'valid' | 'warning' | 'invalid'
 
 export interface EpoMessage {
@@ -137,6 +142,19 @@ export interface EpoArtifact {
   created_at: string
 }
 
+/** Výkazy, u kterých server umí PDF podání (TaxSubmissionPrintout::FORM_CODES). */
+export const PRINTABLE_SUBMISSION_FORMS = ['dphdp3', 'dphkh1', 'dphshv'] as const
+
+/** Uložené doklady o podání, nebo proč chybí (TaxSubmissionReceiptEvidence). */
+export interface TaxSubmissionReceiptEvidence {
+  available: boolean
+  reason: 'not_submitted' | 'isds_receipt_pending' | 'submitted_outside' | null
+  reason_label: string | null
+  reference: string | null
+  submitted_at: string | null
+  items: Array<{ artifact_id: number; kind: string; label: string; name: string }>
+}
+
 export interface TaxSubmission {
   id: number
   form_code: string
@@ -156,6 +174,8 @@ export interface TaxSubmission {
   notes: string | null
   attempts: EpoAttempt[]
   artifacts: EpoArtifact[]
+  /** Vrací seznam a detail podání; odpovědi akcí ho nést nemusí. */
+  receipt_evidence?: TaxSubmissionReceiptEvidence
   /** Smazatelnost počítá backend — UI jen zrcadlí to, co brána skutečně udělá. */
   deletable: boolean
   delete_blocker: SubmissionDeleteBlocker | null
@@ -168,7 +188,121 @@ export interface TaxSubmission {
    * dostat k účetní, jinak o tom nikdo neví.
    */
   vat_clearing?: VatClearingOutcome | null
+  /** Poslední zpráva datové schránky k tomuto snapshotu, `null` = datovkou se neposílalo. */
+  isds_dispatch?: TaxIsdsDispatch | null
 }
+
+export type TaxIsdsDispatchState =
+  | 'ready' | 'sending' | 'send_uncertain' | 'sent' | 'delivered' | 'failed' | 'cancelled'
+
+export interface TaxIsdsDispatch {
+  id: number
+  dispatch_state: TaxIsdsDispatchState
+  dispatch_mode: string | null
+  recipient_id: number | null
+  recipient_box_id: string | null
+  recipient_name: string | null
+  subject: string
+  correlation_reference: string | null
+  external_message_id: string | null
+  sent_at: string | null
+  delivered_at: string | null
+  receipt_document_id: number | null
+  receipt_attached_at: string | null
+  last_error_code: string | null
+  last_error_message: string | null
+  created_at: string
+}
+
+/** Skupiny podání, pro které se dá zvlášť zvolit schránka finančního úřadu. */
+export type TaxIsdsRouteGroup = 'vat' | 'kh' | 'sh' | 'income'
+
+export interface TaxIsdsRecipient {
+  id: number
+  code: string
+  name: string
+  kind: 'tax_office' | 'other'
+  isds_box_id: string | null
+  address: string | null
+  own: boolean
+}
+
+export interface TaxIsdsRoute {
+  /** Odvozený z kódu finančního úřadu firmy. */
+  default: TaxIsdsRecipient | null
+  /** Ručně zvolený příjemce; `null` = platí výchozí. */
+  override: TaxIsdsRecipient | null
+  effective: TaxIsdsRecipient | null
+}
+
+export interface TaxIsdsRoutes {
+  office_code: string | null
+  groups: Record<TaxIsdsRouteGroup, TaxIsdsRoute>
+  recipients: TaxIsdsRecipient[]
+}
+
+export type TaxIsdsRouteInput = Partial<Record<TaxIsdsRouteGroup, number | null>>
+
+export interface TaxIsdsEnqueueResult {
+  outbox_id: number
+  created: boolean
+  row: OutboxSubmission
+  recipient: {
+    id: number
+    box_id: string
+    name: string
+    code: string
+    source: 'override' | 'office_code'
+  }
+  /** Kód FÚ (c_ufo) z hlavičky XML. */
+  xml_office_code: string | null
+  office_mismatch: boolean
+  subject: string
+  attachment: { filename: string; mime: string; sha256: string; bytes: number }
+  transport: {
+    automatic: boolean
+    channel: 'gateway' | 'mobile_key' | 'manual_upload'
+    reason: string | null
+  }
+}
+
+/** Platební údaje přiznání k DPH (účet FÚ podle `c_ufo` z XML snapshotu). */
+export interface VatPaymentInstruction {
+  supported: boolean
+  amendment?: boolean
+  payable?: number
+  refund?: number
+  due_date?: string | null
+  variable_symbol?: string | null
+  office_code?: string | null
+  account?: {
+    office_code: string
+    office_name: string
+    prefix: string
+    number: string
+    bank_code: string
+    account: string
+    iban: string
+  } | null
+  payment?: { paid: boolean; paid_amount: number; paid_at: string | null } | null
+  qr_data_uri?: string | null
+}
+
+export interface TaxIsdsInboxItem {
+  id: number
+  external_message_id: string | null
+  sender_box_id: string | null
+  sender_name: string | null
+  subject: string | null
+  classification: 'tax_office_response' | 'unclassified'
+  delivered_at: string | null
+  matched: boolean
+}
+
+/** Výkazy, které jde poslat datovou schránkou finančního úřadu. OSS a mzdy nikdy. */
+export const TAX_ISDS_FORMS: ReadonlySet<string> = new Set([
+  'dphdp3', 'dphkh1', 'dphshv', 'dppdp9', 'dpfdp5', 'dpfdp7',
+])
 
 export interface TaxSubmissionStats {
   total: number
@@ -178,12 +312,17 @@ export interface TaxSubmissionStats {
 }
 
 export interface TaxSubmissionListParams {
+  submission_id?: number
   status?: SubmissionStatus | 'all'
   form_code?: string
   q?: string
   limit?: number
   offset?: number
+  /** `payroll` = jen mzdová vyúčtování (DPZVD6, DPSVD2), `tax` = vše ostatní. */
+  scope?: TaxSubmissionScope
 }
+
+export type TaxSubmissionScope = 'tax' | 'payroll'
 
 export interface TaxSubmissionListResponse {
   data: TaxSubmission[]
@@ -215,6 +354,7 @@ export type SubmissionDeleteBlocker =
   | 'submitted_snapshot'
   | 'delivered_attempt'
   | 'unresolved_attempt'
+  | 'isds_pending'
 
 export interface EpoFolder {
   id: number
@@ -258,6 +398,12 @@ export interface EpoSigningCredential {
   enabled_for_supplier: boolean
   linked_profiles_count: number
   linked_supplier_profiles_count: number
+  /** Přístupy k datové schránce, které se certifikátem přihlašují (blokují smazání). */
+  linked_data_box_count?: number
+  /** Registrace odesílací brány ISDS s tímto certifikátem (blokují smazání). */
+  linked_isds_gateway_count?: number
+  /** Volby certifikátu pro mzdová podání; smazání certifikátu je zruší. */
+  linked_payroll_selections_count?: number
 }
 
 export interface EpoTestResult {
@@ -329,19 +475,59 @@ export function appendStepUpProof(data: FormData, proof: EpoStepUpProof): void {
 }
 
 function sid(): string {
-  const value = localStorage.getItem('myinvoice.current_supplier_id')
+  const value = requestSupplierId()
   return value && /^\d+$/.test(value) ? value : ''
+}
+
+export interface ExternalVatFilingPayload {
+  forms: string[]
+  periodicity: 'monthly' | 'quarterly'
+  from: string
+  to: string
+  filed_on?: string
+  note: string
+  /** Klíč období ('2026-03', '2026-Q1') → vyrovnat DPH (jen podle náhledu). */
+  clearing?: Record<string, boolean>
+  /** Klíč období → daň z EPO (+ vlastní daň, − nadměrný odpočet). */
+  declared?: Record<string, number>
+  preview_hash?: string
+}
+
+export interface ExternalVatDeclaredResult {
+  period_key: string
+  declared_tax: number
+  tax_due: number | null
+  difference: number | null
+  warning: boolean
+  submission_id: number
+}
+
+interface ExternalVatFilingPeriod {
+  form_code: string
+  period_year: number
+  period_month: number | null
+  period_quarter: number | null
+}
+
+export interface ExternalVatFilingResult {
+  created: (ExternalVatFilingPeriod & { id: number; submitted_at: string })[]
+  skipped: (ExternalVatFilingPeriod & { reason: 'already_filed' | 'not_finished' })[]
+  locked_until: string | null
+  clearing: VatClearingApplied[]
+  declared: ExternalVatDeclaredResult[]
 }
 
 export const epoSubmissionsApi = {
   list: (params: TaxSubmissionListParams = {}) =>
     api.get<TaxSubmissionListResponse>('/reports/submissions', {
       params: {
+        submission_id: params.submission_id,
         status: params.status && params.status !== 'all' ? params.status : undefined,
         form_code: params.form_code && params.form_code !== 'all' ? params.form_code : undefined,
         q: params.q?.trim() || undefined,
         limit: params.limit,
         offset: params.offset || undefined,
+        scope: params.scope,
       },
     }).then(r => r.data),
 
@@ -402,8 +588,10 @@ export const epoSubmissionsApi = {
     id: number,
     attemptId: number,
     proof: EpoStepUpProof,
+    supersedeHandoff = false,
   ) => api.post<EpoDirectResult>(`/reports/submissions/${id}/epo-submit`, {
     attempt_id: attemptId,
+    ...(supersedeHandoff ? { supersede_handoff: true } : {}),
     ...stepUpProofBody(proof),
   }).then(r => r.data),
 
@@ -475,6 +663,15 @@ export const epoSubmissionsApi = {
     }).then(r => r.data)
   },
 
+  /** Přiznání a hlášení DPH podaná mimo MyÚčto za rozsah období (ExternalVatFilingService). */
+  /** Náhled vyrovnání DPH po obdobích k zápisu podání mimo MyÚčto. */
+  previewExternal: (params: { forms: string[]; periodicity: 'monthly' | 'quarterly'; from: string; to: string }) =>
+    api.get<VatClearingPreview>('/reports/submissions/external/preview', {
+      params: { forms: params.forms.join(','), periodicity: params.periodicity, from: params.from, to: params.to },
+    }).then(r => r.data),
+  recordExternal: (payload: ExternalVatFilingPayload) =>
+    api.post<ExternalVatFilingResult>('/reports/submissions/external', payload).then(r => r.data),
+
   markSubmitted: (id: number, submittedAt: string, submissionRef: string) =>
     api.post<TaxSubmission>(`/reports/submissions/${id}/submit`, {
       submitted_at: submittedAt,
@@ -491,12 +688,58 @@ export const epoSubmissionsApi = {
       notSubmittedNote ? { data: { not_submitted_note: notSubmittedNote } } : undefined,
     ).then(r => r.data),
 
+  isdsRoutes: () =>
+    api.get<TaxIsdsRoutes>('/reports/submissions/isds-routes').then(r => r.data),
+
+  /** `null` u skupiny vrací výchozí schránku podle kódu finančního úřadu. */
+  updateIsdsRoutes: (groups: TaxIsdsRouteInput) =>
+    api.put<TaxIsdsRoutes>('/reports/submissions/isds-routes', { groups }).then(r => r.data),
+
+  /**
+   * Zařadí podání do fronty datové schránky. NEODESÍLÁ: odeslání je samostatný
+   * úkon jednou ze čtyř přihlašovacích cest. Opakované volání pro týž snapshot
+   * a příjemce vrátí už založenou zprávu (`created: false`).
+   */
+  enqueueIsds: (id: number) =>
+    api.post<TaxIsdsEnqueueResult>(`/reports/submissions/${id}/isds`, {}).then(r => r.data),
+
+  /** Zruší zprávu ve frontě (jen stav `ready`, jinak 409 `isds_dispatch_not_cancellable`). */
+  cancelIsds: (id: number) =>
+    api.post<TaxSubmission>(`/reports/submissions/${id}/isds-cancel`, {}).then(r => r.data),
+
+  uploadIsdsReceipt: (id: number, file: File) => {
+    const data = new FormData()
+    data.append('file', file, file.name)
+    return api.post<TaxSubmission>(`/reports/submissions/${id}/isds-receipt`, data, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then(r => r.data)
+  },
+
+  isdsInbox: (id: number) =>
+    api.get<{ items: TaxIsdsInboxItem[] }>(`/reports/submissions/${id}/isds-inbox`)
+      .then(r => r.data.items),
+
+  attachIsdsInboxMessage: (id: number, messageId: number) =>
+    api.post<TaxSubmission>(`/reports/submissions/${id}/isds-inbox/${messageId}`, {})
+      .then(r => r.data),
+
+  vatPayment: (id: number) =>
+    api.get<VatPaymentInstruction>(`/reports/submissions/${id}/payment`).then(r => r.data),
+
   xmlUrl: (id: number) => {
     const params = new URLSearchParams()
     const supplierId = sid()
     if (supplierId) params.set('supplier_id', supplierId)
     const query = params.toString()
     return `/api/reports/submissions/${id}/xml${query ? `?${query}` : ''}`
+  },
+
+  pdfUrl: (id: number) => {
+    const params = new URLSearchParams()
+    const supplierId = sid()
+    if (supplierId) params.set('supplier_id', supplierId)
+    const query = params.toString()
+    return `/api/reports/submissions/${id}/pdf${query ? `?${query}` : ''}`
   },
 
   artifactDownloadUrl: (submissionId: number, artifactId: number) => {

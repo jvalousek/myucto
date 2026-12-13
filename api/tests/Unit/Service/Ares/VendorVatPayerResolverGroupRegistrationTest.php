@@ -38,6 +38,9 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
             $payload !== null ? json_encode($payload, JSON_UNESCAPED_UNICODE) : false
         );
         $pdo = $this->createStub(PDO::class);
+        $stmt->method('fetch')->willReturn(
+            $payload !== null ? ['payload' => json_encode($payload, JSON_UNESCAPED_UNICODE), 'checked_epoch' => 1780000000] : false,
+        );
         $pdo->method('prepare')->willReturn($stmt);
 
         $connection = new Connection($config);
@@ -76,6 +79,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig();
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Group Member s.r.o.',
@@ -118,6 +122,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig();
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Real Nonpayer s.r.o.',
@@ -149,6 +154,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig();
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Active Payer s.r.o.',
@@ -182,6 +188,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig();
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Group Member s.r.o.',
@@ -221,6 +228,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig();
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Real Nonpayer s.r.o.',
@@ -251,6 +259,7 @@ final class VendorVatPayerResolverGroupRegistrationTest extends TestCase
         $config = $this->baseConfig(); // crpdph.endpoint = '' → CRPDPH vrátí source='error'
 
         $aresConn = $this->connectionWithCachedRow($config, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Test Group Member s.r.o.',

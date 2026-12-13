@@ -83,7 +83,8 @@ final class TaxSubmissionRepository
     ): ?array {
         $stmt = $this->db->pdo()->prepare(
             "UPDATE tax_submissions
-                SET status = 'submitted', submitted_at = ?, submission_ref = ?, submitted_by = ?
+                SET status = IF(status = 'accepted', 'accepted', 'submitted'),
+                    submitted_at = ?, submission_ref = ?, submitted_by = ?
               WHERE id = ? AND supplier_id = ?"
         );
         $stmt->execute([$submittedAt, $submissionRef, $submittedBy, $id, $supplierId]);
@@ -334,6 +335,38 @@ final class TaxSubmissionRepository
         return $prior !== null ? (int) $prior['id'] : null;
     }
 
+    /**
+     * Posunula se od stavby dodatečného přiznání (D/E) špička řetězce „poslední známé daně"?
+     * Null = podat lze; jinak dvojice očekávané a aktuální špičky. Platí jen pro dosud
+     * nepodaný snapshot — u podaného je špičkou on sám. Jediné místo pravidla pro ruční
+     * označení podání i pro odeslání datovou schránkou.
+     *
+     * @param array<string,mixed> $submission normalizovaný řádek z {@see find()}
+     * @return array{expected:int,current:?int}|null
+     */
+    public function amendmentBaselineMoved(array $submission, int $supplierId): ?array
+    {
+        $variant = (string) ($submission['form_variant'] ?? '');
+        $alreadyFiled = in_array((string) ($submission['status'] ?? ''), ['submitted', 'accepted'], true);
+        if (!in_array($variant, ['D', 'E'], true) || $alreadyFiled) {
+            return null;
+        }
+        $expectedTip = $submission['summary']['reference_submission_id'] ?? null;
+        if ($expectedTip === null) {
+            return null;
+        }
+        $currentTip = $this->amendmentChainTipId(
+            $supplierId,
+            (string) $submission['form_code'],
+            (int) $submission['period_year'],
+            $submission['period_month'] !== null ? (int) $submission['period_month'] : null,
+            $submission['period_quarter'] !== null ? (int) $submission['period_quarter'] : null,
+        );
+        return (int) $expectedTip !== (int) $currentTip
+            ? ['expected' => (int) $expectedTip, 'current' => $currentTip]
+            : null;
+    }
+
     /** Stavy životního cyklu snapshotu — hodnoty ENUM sloupce `tax_submissions.status`. */
     public const LIST_STATUSES = ['draft', 'generated', 'downloaded', 'submitted', 'accepted', 'rejected'];
 
@@ -365,6 +398,25 @@ final class TaxSubmissionRepository
             $params = array_merge($params, array_values($allowed));
         }
 
+        // Rozsah obrazovky: mzdová vyúčtování mají vlastní místo pod Mzdami
+        // a mezi daněmi se nepletou. Na rozdíl od `form_code` to není volba
+        // uživatele, takže platí i pro dlaždice a nabídku filtru.
+        $scopeIn = $filters['scope_form_codes'] ?? null;
+        if (is_array($scopeIn) && $scopeIn !== []) {
+            $where[] = 't.form_code IN (' . implode(',', array_fill(0, count($scopeIn), '?')) . ')';
+            $params = array_merge($params, array_values($scopeIn));
+        }
+        $scopeOut = $filters['excluded_form_codes'] ?? null;
+        if (is_array($scopeOut) && $scopeOut !== []) {
+            $where[] = 't.form_code NOT IN (' . implode(',', array_fill(0, count($scopeOut), '?')) . ')';
+            $params = array_merge($params, array_values($scopeOut));
+        }
+
+        if (isset($filters['submission_id'])) {
+            $where[] = 't.id = ?';
+            $params[] = (int) $filters['submission_id'];
+        }
+
         $status = trim((string) ($filters['status'] ?? ''));
         if ($status !== '') {
             $where[] = 't.status = ?';
@@ -394,7 +446,7 @@ final class TaxSubmissionRepository
     /**
      * Stránka seznamu per tenant. Vrátí bez `xml_content` (jen metadata) pro list view.
      *
-     * @param array<string,mixed> $filters status|form_code|q|allowed_form_codes
+     * @param array<string,mixed> $filters submission_id|status|form_code|q|allowed_form_codes
      * @return list<array<string,mixed>>
      */
     public function list(int $supplierId, array $filters = [], int $limit = 50, int $offset = 0): array
@@ -442,15 +494,12 @@ final class TaxSubmissionRepository
      * z nich potřebuje dozvědět, co ho v archivu čeká, a teprve pak si to filtrem
      * najít; počet aktuálního výpisu říká `meta.total` u stránkování.
      *
-     * @param array<string,mixed> $filters bere v potaz jen `allowed_form_codes`
+     * @param array<string,mixed> $filters bere v potaz jen licenci a rozsah obrazovky
      * @return array{total:int,waiting:int,submitted:int,problems:int}
      */
     public function listStats(int $supplierId, array $filters = []): array
     {
-        [$whereSql, $params] = $this->listConditions(
-            $supplierId,
-            ['allowed_form_codes' => $filters['allowed_form_codes'] ?? null],
-        );
+        [$whereSql, $params] = $this->listConditions($supplierId, self::scopeOnly($filters));
         $stmt = $this->db->pdo()->prepare(
             "SELECT
                 COUNT(*) AS total,
@@ -491,21 +540,33 @@ final class TaxSubmissionRepository
      * Kódy výkazů, které archiv skutečně obsahuje — nabídka filtru se nesmí
      * odvozovat z načtené stránky, jinak by po stránkování zmizely volby.
      *
-     * @param array<string,mixed> $filters bere v potaz jen `allowed_form_codes`
+     * @param array<string,mixed> $filters bere v potaz jen licenci a rozsah obrazovky
      * @return list<string>
      */
     public function listFormCodes(int $supplierId, array $filters = []): array
     {
-        [$whereSql, $params] = $this->listConditions(
-            $supplierId,
-            ['allowed_form_codes' => $filters['allowed_form_codes'] ?? null],
-        );
+        [$whereSql, $params] = $this->listConditions($supplierId, self::scopeOnly($filters));
         $stmt = $this->db->pdo()->prepare(
             "SELECT DISTINCT t.form_code FROM tax_submissions t"
             . " WHERE t.supplier_id = ?{$whereSql} ORDER BY t.form_code"
         );
         $stmt->execute([$supplierId, ...$params]);
         return array_map(static fn ($v): string => (string) $v, $stmt->fetchAll(\PDO::FETCH_COLUMN) ?: []);
+    }
+
+    /**
+     * Jen omezení, která nejsou uživatelským filtrem: licence a rozsah obrazovky.
+     *
+     * @param array<string,mixed> $filters
+     * @return array<string,mixed>
+     */
+    private static function scopeOnly(array $filters): array
+    {
+        return [
+            'allowed_form_codes' => $filters['allowed_form_codes'] ?? null,
+            'scope_form_codes' => $filters['scope_form_codes'] ?? null,
+            'excluded_form_codes' => $filters['excluded_form_codes'] ?? null,
+        ];
     }
 
     public function find(int $id, int $supplierId): ?array

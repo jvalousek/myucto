@@ -59,8 +59,34 @@ final readonly class PayslipDocumentData
          */
         public int $annualSettlementMinorUnits = 0,
         public string $incomeDetailStatus = self::INCOME_DETAIL_NOT_RECORDED,
+        /**
+         * Pořadové číslo revize běhu (`payroll_run_revisions.revision_no`),
+         * které účetní vidí v aplikaci. `revisionId` zůstává technickou
+         * identitou dokladu; náhled výpočtu číslo revize ještě nemá.
+         */
+        public ?int $revisionNumber = null,
+        /**
+         * Docházka, dovolená, rozpad složek a další údaje pro zaměstnance.
+         * Náhled výpočtu ani starší pásky ho nemají; šablona pak tyto bloky
+         * vynechá, nevypisuje nuly.
+         */
+        public ?PayslipSupplement $supplement = null,
+        public array $hourlyClaims = [],
     ) {
+        if (!array_is_list($hourlyClaims)) throw new \DomainException('Hodinové nároky pásky nejsou seznam.');
+        $claimIds = [];
+        foreach ($hourlyClaims as $claim) {
+            PayslipHourlyDetail::validate($claim);
+            if (isset($claimIds[$claim['claim_id']])) throw new \DomainException('Hodinový nárok je v pásce vícekrát.');
+            $claimIds[$claim['claim_id']] = true;
+        }
+        foreach ($incomeLines as $line) {
+            if ($line->hourlyDetail !== null && !isset($claimIds[$line->hourlyDetail['claim_id']])) throw new \DomainException('Zúčtovaný hodinový vstup nemá úplný nárok pásky.');
+        }
         $this->assertText($revisionId, 'Revision ID');
+        if ($revisionNumber !== null && $revisionNumber <= 0) {
+            throw new \InvalidArgumentException('Revision number must be positive.');
+        }
         $this->assertText($employerName, 'Employer name');
         $this->assertText($employerIdentificationNumber, 'Employer identification number');
         $this->assertText($employeeDisplayName, 'Employee display name');
@@ -211,6 +237,17 @@ final readonly class PayslipDocumentData
         }
     }
 
+    /**
+     * Revize, jak ji páska tiskne: „č. 2“ podle pořadí revize běhu, jen bez
+     * čísla (náhled výpočtu) technický identifikátor.
+     */
+    public function revisionLabel(): string
+    {
+        return $this->revisionNumber !== null
+            ? 'č. ' . $this->revisionNumber
+            : $this->revisionId;
+    }
+
     public function incomeDetailRecorded(): bool
     {
         return $this->incomeDetailStatus === self::INCOME_DETAIL_RECORDED;
@@ -266,6 +303,23 @@ final readonly class PayslipDocumentData
         ]);
     }
 
+    /**
+     * Čistá mzda před ostatními srážkami: hrubá mzda po pojistném zaměstnance
+     * a dani, včetně daňového bonusu. K výplatě se od ní dostane odečtením
+     * srážek a připočtením zaokrouhlení a doplatku ze zúčtování.
+     */
+    public function netWageMinorUnits(): int
+    {
+        return $this->sumExactly([
+            $this->grossMinorUnits,
+            -$this->employeeSocialMinorUnits,
+            -$this->employeeHealthMinorUnits,
+            -$this->healthMinimumTopUpMinorUnits,
+            -$this->taxAfterCreditsMinorUnits,
+            $this->taxBonusMinorUnits,
+        ]);
+    }
+
     public function totalEmployerCostMinorUnits(): int
     {
         return $this->sumExactly([
@@ -277,6 +331,7 @@ final readonly class PayslipDocumentData
     /**
      * @return array{
      *   revision_id:string,
+     *   revision_label:string,
      *   source_snapshot_sha256:string,
      *   employer:array{name:string,identification_number:string},
      *   employee:array{display_name:string},
@@ -314,6 +369,7 @@ final readonly class PayslipDocumentData
     {
         return [
             'revision_id' => $this->revisionId,
+            'revision_label' => $this->revisionLabel(),
             'source_snapshot_sha256' => $this->sourceSnapshotSha256,
             'employer' => [
                 'name' => $this->employerName,
@@ -355,6 +411,9 @@ final readonly class PayslipDocumentData
             'employer_health_minor_units' => $this->employerHealthMinorUnits,
             'total_employer_insurance_minor_units' => $this->totalEmployerInsuranceMinorUnits(),
             'total_employer_cost_minor_units' => $this->totalEmployerCostMinorUnits(),
+            'net_wage_minor_units' => $this->netWageMinorUnits(),
+            'supplement' => $this->supplement?->toTemplateData(),
+            ...($this->hourlyClaims === [] ? [] : ['hourly_claims' => $this->hourlyClaims]),
             'accounting' => [
                 'gross' => $this->grossExpenseAccount . '/' . $this->grossLiabilityAccount,
                 'employer_insurance' => $this->insuranceExpenseAccount . '/' . $this->insuranceLiabilityAccount,

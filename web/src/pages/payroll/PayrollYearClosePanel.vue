@@ -14,6 +14,9 @@ import { btnFilled, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/butt
 import { formatDateTime, formatMoneyMinor, formatPeriod } from '@/composables/useFormat'
 import { useRoute } from 'vue-router'
 import type { RouteLocationRaw } from 'vue-router'
+import TakeoverGapList from '@/components/payroll/takeover/TakeoverGapList.vue'
+import TakeoverEstimatedStartList from '@/components/payroll/takeover/TakeoverEstimatedStartList.vue'
+import TakeoverLayerFindings from '@/components/payroll/takeover/TakeoverLayerFindings.vue'
 
 const props = defineProps<{ initialYear: number }>()
 const { t, te } = useI18n()
@@ -102,6 +105,7 @@ function blockerText(blocker: PayrollYearCloseBlocker): string {
  */
 const BLOCKER_TARGETS: Record<string, RouteLocationRaw> = {
   missing_months: { name: 'payroll-runs' },
+  takeover_months_missing: { name: 'payroll-imports', query: { tab: 'takeover' } },
   open_corrections: { name: 'payroll-runs' },
   open_submissions: { name: 'payroll-submissions-tab', params: { tab: 'monthly' } },
   open_liabilities: { name: 'payroll-payments' },
@@ -112,6 +116,13 @@ const BLOCKER_TARGETS: Record<string, RouteLocationRaw> = {
 
 function blockerTarget(blocker: PayrollYearCloseBlocker): RouteLocationRaw | null {
   return BLOCKER_TARGETS[blocker.code] ?? null
+}
+
+/** Rozchod převzatých vrstev se řeší v kontrole převzetí, odvody v platbách. */
+function warningTarget(warning: PayrollYearCloseWarning): RouteLocationRaw {
+  return warning.code === 'takeover_layers_mismatch' || warning.code === 'takeover_start_estimated'
+    ? { name: 'payroll-imports', query: { tab: 'takeover' } }
+    : { name: 'payroll-payments' }
 }
 
 async function load(): Promise<void> {
@@ -151,7 +162,7 @@ async function close(): Promise<void> {
 }
 
 async function reopen(): Promise<void> {
-  if (!data.value || reason.value.trim().length < 10) return
+  if (!data.value || !reason.value.trim()) return
   saving.value = true
   try {
     data.value.closure = await payrollApi.reopenYear(year.value, data.value.closure.row_version, reason.value.trim())
@@ -234,6 +245,11 @@ onMounted(load)
               </svg>
               {{ t('payroll.year_close.blocker_open') }}
             </RouterLink>
+            <TakeoverGapList
+              v-if="blocker.code === 'takeover_months_missing' && (blocker.people ?? []).length > 0"
+              class="w-full pl-2 text-xs"
+              :gaps="blocker.people ?? []"
+            />
           </li>
         </ul>
       </div>
@@ -257,7 +273,7 @@ onMounted(load)
             <div class="flex flex-wrap items-center gap-2">
               <span>{{ warningText(warning) }}</span>
               <RouterLink
-                :to="{ name: 'payroll-payments' }"
+                :to="warningTarget(warning)"
                 :class="btnOutlineSm('neutral')"
                 :data-test="`year-close-warning-link-${warning.code}`"
               >
@@ -267,7 +283,19 @@ onMounted(load)
                 {{ t('payroll.year_close.blocker_open') }}
               </RouterLink>
             </div>
-            <ul class="mt-1 space-y-0.5 pl-4 text-xs text-neutral-600">
+            <TakeoverLayerFindings
+              v-if="warning.code === 'takeover_layers_mismatch'"
+              class="mt-2 pl-4"
+              :differences="warning.differences ?? []"
+              :opening-only="warning.opening_only ?? []"
+              :takeover-only="warning.takeover_only ?? []"
+            />
+            <TakeoverEstimatedStartList
+              v-else-if="warning.code === 'takeover_start_estimated'"
+              class="mt-2 pl-4 text-xs"
+              :rows="warning.estimated_starts ?? []"
+            />
+            <ul v-else class="mt-1 space-y-0.5 pl-4 text-xs text-neutral-600">
               <li v-for="item in warning.items" :key="item.liability_id">{{ warningItemText(item) }}</li>
               <li v-if="warning.truncated">{{ t('payroll.year_close.warning_truncated', { count: warning.count - warning.items.length }) }}</li>
             </ul>
@@ -286,19 +314,13 @@ onMounted(load)
         <template v-else>
           <label class="min-w-64 flex-1 text-sm text-neutral-700">
             <span class="mb-1 block text-xs font-medium">{{ t('payroll.year_close.reopen_reason') }}</span>
-            <input v-model="reason" type="text" :placeholder="t('payroll.year_close.reopen_reason_placeholder')" class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm" maxlength="1000">
+            <input v-model="reason" type="text" :placeholder="t('payroll.year_close.reopen_reason_placeholder')" class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
           </label>
-          <button :class="btnOutline('warning')" :disabled="saving || reason.trim().length < 10" @click="reopen">
+          <button :class="btnOutline('warning')" :disabled="saving || !reason.trim()" @click="reopen">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.uturn" /></svg>
             {{ saving ? t('common.saving') : t('payroll.year_close.reopen') }}
           </button>
-          <!--
-            Délku důvodu vynucuje `PayrollYearCloseService` (min. 10 znaků) —
-            znovuotevření uzavřeného roku je auditní stopa, ne poznámka. Než
-            se to napsalo pod tlačítko, vypadalo zhasnuté tlačítko po vyplnění
-            „ok" jako porucha.
-          -->
-          <span v-if="reason.trim().length < 10" class="text-xs text-neutral-500" data-test="year-close-reopen-hint">
+          <span v-if="!reason.trim()" class="text-xs text-neutral-500" data-test="year-close-reopen-hint">
             {{ t('payroll.year_close.reopen_reason_hint') }}
           </span>
         </template>

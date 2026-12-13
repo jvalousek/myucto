@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, ref, watch } from 'vue'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
 import {
   epoSubmissionsApi,
+  PRINTABLE_SUBMISSION_FORMS,
+  TAX_ISDS_FORMS,
   type ArtifactUploadResult,
   type EpoArtifact,
   type EpoAttempt,
@@ -13,12 +16,21 @@ import {
   type EpoReceiptSummary,
   type EpoSigningCredential,
   type SubmissionStatus,
+  type TaxIsdsDispatch,
+  type TaxIsdsInboxItem,
+  type TaxIsdsRouteGroup,
+  type TaxIsdsRoutes,
   type TaxSubmission,
+  type TaxSubmissionScope,
   type TaxSubmissionStats,
+  type VatPaymentInstruction,
 } from '@/api/epoSubmissions'
+import TaxIsdsSendDialog from '@/components/submission/TaxIsdsSendDialog.vue'
+import ExternalVatFilingDialog from '@/components/submission/ExternalVatFilingDialog.vue'
 import { authApi } from '@/api/auth'
 import { getCredential, isWebAuthnAvailable } from '@/security/webauthn'
 import { useToast } from '@/composables/useToast'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
 import { hasUnresolvedProductionDirectAttempt } from '@/utils/epoAttemptState'
@@ -38,13 +50,63 @@ import {
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { takeSsoStepUpReturn } from '@/security/oidc'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
 
-defineProps<{ embedded?: boolean }>()
+// `tax` je stránka Daně → Podání, `payroll` záložka mzdových vyúčtování pod Mzdami.
+// Archiv je jeden a odesílá se touž cestou; liší se jen tím, co obrazovka ukazuje.
+const props = withDefaults(defineProps<{ embedded?: boolean; scope?: TaxSubmissionScope }>(), {
+  embedded: false,
+  scope: 'tax',
+})
 
 const { t, locale } = useI18n()
 const toast = useToast()
 const auth = useAuthStore()
 const supplier = useSupplierStore()
+// Vložený mzdový archiv má vlastní kontext; query patří jen samostatné daňové stránce.
+const route = inject(routeLocationKey, null)
+const router = inject(routerKey, null)
+const targetSubmissionId = computed<number | null>(() => {
+  if (props.embedded || props.scope !== 'tax') return null
+  const value = route?.query.submission_id
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null
+  const id = Number(value)
+  return Number.isSafeInteger(id) ? id : null
+})
+
+/**
+ * Zápis podání mimo MyÚčto. Proklik z kontroly přiznání k dani z příjmů nese
+ * `record_external=1` a rozsah chybějících období, formulář se otevře předvyplněný.
+ */
+const externalOpen = ref(false)
+const externalPrefill = computed(() => {
+  const q = route?.query ?? {}
+  const month = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}$/.test(v) ? v : undefined
+  return {
+    periodicity: q.periodicity === 'quarterly' ? 'quarterly' as const : q.periodicity === 'monthly' ? 'monthly' as const : undefined,
+    from: month(q.from),
+    to: month(q.to),
+  }
+})
+watch(() => route?.query.record_external, value => {
+  if (value === '1' && !props.embedded && props.scope === 'tax') externalOpen.value = true
+}, { immediate: true })
+function closeExternal() {
+  externalOpen.value = false
+  if (!route || !router || route.query.record_external === undefined) return
+  const query = { ...route.query }
+  for (const key of ['record_external', 'periodicity', 'from', 'to']) delete query[key]
+  void router.replace({ query })
+}
+
+function showAllSubmissions() {
+  if (!route || !router) return
+  const query = { ...route.query }
+  delete query.submission_id
+  void router.replace({ query })
+}
 
 const items = ref<TaxSubmission[]>([])
 const loading = ref(false)
@@ -78,6 +140,9 @@ const credentials = ref<EpoSigningCredential[]>([])
 const selectedCredentialId = ref<number | null>(null)
 const credentialModalOpen = ref(false)
 const credentialBusy = ref(false)
+const credentialFile = ref<File | null>(null)
+const credentialLabel = ref('')
+const credentialPfxPassword = ref('')
 const stepPassword = ref('')
 const stepTotpCode = ref('')
 const directBusy = ref(false)
@@ -85,6 +150,9 @@ const directMessages = ref<Record<number, EpoMessage[]>>({})
 const submitModalOpen = ref(false)
 const submitMode = ref<'test' | 'submit'>('submit')
 const submitAttemptId = ref<number | null>(null)
+// Otevřený odkaz do EPO, který podání certifikátem vědomě přebíjí (zruší ho).
+const submitBlockingHandoff = ref<EpoAttempt | null>(null)
+const submitSupersedeConfirmed = ref(false)
 const submitPassword = ref('')
 const submitTotpCode = ref('')
 const recoveryModalOpen = ref(false)
@@ -116,6 +184,16 @@ const hasPasskey = computed(() =>
   || (auth.user?.passkey_count ?? 0) > 0,
 )
 const hasTotp = computed(() => auth.user?.totp_enabled === true)
+const ssoEnforcement = useSsoEnforcement()
+const { strong: ssoOnly, passwordAllowed, localFactorsAllowed } = ssoEnforcement
+
+// Ověření přes Microsoft vede přes přesměrování; kontext říká, který ze tří
+// dialogů se po návratu otevře. Proof pak jde stejným polem jako passkey proof.
+const SSO_SCOPE = 'tax-submissions'
+const ssoProof = ref('')
+function ssoVerified(token: string): boolean {
+  return token !== '' && token === ssoProof.value
+}
 
 async function verifyEpoPasskey(target: 'step' | 'submit' | 'recovery') {
   if (!passkeySupported) return
@@ -135,27 +213,27 @@ async function verifyEpoPasskey(target: 'step' | 'submit' | 'recovery') {
 }
 
 function stepProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: stepPassword.value || undefined,
     totp_code: stepTotpCode.value.trim() || undefined,
     step_up_token: stepPasskeyToken.value || undefined,
-  }
+  })
 }
 
 function submitProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: submitPassword.value || undefined,
     totp_code: submitTotpCode.value.trim() || undefined,
     step_up_token: submitPasskeyToken.value || undefined,
-  }
+  })
 }
 
 function recoveryProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: recoveryPassword.value || undefined,
     totp_code: recoveryTotpCode.value.trim() || undefined,
     step_up_token: recoveryPasskeyToken.value || undefined,
-  }
+  })
 }
 
 /**
@@ -163,6 +241,10 @@ function recoveryProof() {
  * heslo (+ TOTP, má-li ho účet zapnuté).
  */
 function stepUpReady(password: string, totpCode: string, passkeyToken: string): boolean {
+  // Vynucené přihlášení přes organizaci: heslo se nepoužívá. Silný poskytovatel
+  // potvrzuje jen vlastním ověřením, jinak passkey nebo TOTP kód.
+  if (ssoOnly.value) return ssoVerified(passkeyToken)
+  if (!passwordAllowed.value) return passkeyToken !== '' || (hasTotp.value && /^\d{6}$/.test(totpCode.trim()))
   if (passkeyToken !== '') return true
   if (password === '') return false
   return !hasTotp.value || /^\d{6}$/.test(totpCode.trim())
@@ -183,8 +265,27 @@ const vatRootFolderId = ref<number | null>(null)
 const incomeRootFolderId = ref<number | null>(null)
 const epoEnvironment = ref<'production' | 'test' | null>(null)
 
+// Datová schránka finančního úřadu: směrování skupin podání v nastavení.
+const ISDS_ROUTE_GROUPS: TaxIsdsRouteGroup[] = ['vat', 'kh', 'sh', 'income']
+const isdsRoutes = ref<TaxIsdsRoutes | null>(null)
+const isdsRoutesError = ref('')
+const isdsRouteSelection = ref<Record<TaxIsdsRouteGroup, number | null>>({ vat: null, kh: null, sh: null, income: null })
+
+// Odeslání datovou schránkou: dialog, doručenka a zprávy od finančního úřadu.
+const isdsDialogFor = ref<TaxSubmission | null>(null)
+const isdsReceiptInput = ref<HTMLInputElement | null>(null)
+const isdsReceiptBusy = ref(false)
+const isdsInbox = ref<Record<number, TaxIsdsInboxItem[]>>({})
+const isdsInboxLoading = ref(false)
+const isdsInboxError = ref('')
+const isdsAttachBusy = ref<number | null>(null)
+
+// Rozsah archivu připravených podání: klient, nebo interní role s `reports.submissions`
+// bez agendy výkazů (RequestAuthorization::usesClientTaxSubmissionScope).
+const clientScope = computed(() => auth.isClientRole || (!auth.canRead('reports') && auth.canRead('reports.submissions')))
 const canWrite = computed(() => auth.canWrite('reports.submit'))
-const canDelete = computed(() => canWrite.value && auth.canWrite('reports.export'))
+const canManage = computed(() => !clientScope.value && (auth.canWrite('reports.submissions.manage') || canWrite.value))
+const canDelete = computed(() => canManage.value && auth.canWrite('reports.export'))
 const selected = computed(() => items.value.find(item => item.id === expandedId.value) ?? null)
 const submitEnvironment = computed<'production' | 'test' | null>(() => {
   if (submitMode.value === 'test') return epoEnvironment.value
@@ -195,7 +296,11 @@ const enabledCredentials = computed(() =>
   credentials.value.filter(credential => credential.enabled_for_supplier && credential.valid_now),
 )
 const credentialStepUpMissing = computed(() => {
+  if (ssoOnly.value) return ssoVerified(stepPasskeyToken.value) ? '' : t('sso.step_up_enforced_required')
   if (stepPasskeyToken.value) return ''
+  if (!passwordAllowed.value) {
+    return hasTotp.value && /^\d{6}$/.test(stepTotpCode.value.trim()) ? '' : t('sso.step_up_local_factor_required')
+  }
   if (!stepPassword.value) return t('reports.submissions.step_up_password_missing')
   if (hasTotp.value && !/^\d{6}$/.test(stepTotpCode.value.trim())) {
     return t('reports.submissions.step_up_totp_missing')
@@ -242,11 +347,13 @@ async function load(showLoader = true) {
   const seq = ++loadSeq
   try {
     const result = await epoSubmissionsApi.list({
-      status: statusFilter.value,
-      form_code: formFilter.value,
-      q: search.value,
+      submission_id: targetSubmissionId.value ?? undefined,
+      status: targetSubmissionId.value ? 'all' : statusFilter.value,
+      form_code: targetSubmissionId.value ? 'all' : formFilter.value,
+      q: targetSubmissionId.value ? '' : search.value,
       limit: perPage,
       offset: (page.value - 1) * perPage,
+      scope: props.scope,
     })
     if (seq !== loadSeq) return
     items.value = result.data
@@ -260,6 +367,8 @@ async function load(showLoader = true) {
       return
     }
     reconcileHandoffLinks()
+    const target = items.value.find(item => item.id === targetSubmissionId.value)
+    if (target && expandedId.value !== target.id) toggleDetail(target)
   } catch (e) {
     if (seq !== loadSeq) return
     error.value = apiErrorMessage(e)
@@ -267,6 +376,12 @@ async function load(showLoader = true) {
     if (seq === loadSeq) loading.value = false
   }
 }
+
+watch(targetSubmissionId, () => {
+  expandedId.value = null
+  if (page.value !== 1) page.value = 1
+  else void load(false)
+})
 
 /** Změna filtru vždy vrací na první stránku — jinak by uživatel skončil za koncem výpisu. */
 watch([statusFilter, formFilter], () => {
@@ -319,13 +434,14 @@ function formCodeLabel(code: string): string {
   return key ? t(`reports.submissions.${key}`) : code
 }
 
-// Přehled je společný pro daně i mzdy a z kódu formuláře to účetní nepozná.
-// Vyúčtování závislé činnosti a srážkové daně vzniká ve mzdách, jen odchází
-// touž cestou jako přiznání — proto se odlišuje štítkem, ne vlastní stránkou.
+// Vyúčtování závislé činnosti a srážkové daně vzniká ve mzdách a má vlastní
+// záložku pod Mzdami (`scope: 'payroll'`); mezi daněmi se neukazuje. Odchází
+// ale touž cestou jako přiznání. Štítek zůstává pro případ, kdy by stránka
+// běžela bez rozsahu a archiv ukázala celý.
 const PAYROLL_FORMS = new Set(['dpzvd6', 'dpsvd2'])
 
 function isPayrollForm(code: string): boolean {
-  return PAYROLL_FORMS.has(code)
+  return props.scope !== 'payroll' && PAYROLL_FORMS.has(code)
 }
 
 // Písmeno varianty je EPO kód a KAŽDÝ formulář má vlastní sadu — „N" je
@@ -337,6 +453,8 @@ const VARIANT_LABELS: Record<string, Record<string, string>> = {
   dphdp3: { B: 'variant_radne', O: 'variant_opravne', D: 'variant_dodatecne', E: 'variant_dodatecne_opravne' },
   dphkh1: { B: 'variant_radne', O: 'variant_radne_opravne', N: 'variant_nasledne', E: 'variant_nasledne_opravne' },
   dphshv: { R: 'variant_radne', N: 'variant_nasledne' },
+  dpzvd6: { B: 'variant_radne', O: 'variant_radne_opravne', D: 'variant_dodatecne', E: 'variant_dodatecne_opravne' },
+  dpsvd2: { B: 'variant_radne', O: 'variant_radne_opravne', D: 'variant_dodatecne', E: 'variant_dodatecne_opravne' },
 }
 
 function variantLabel(item: TaxSubmission): string {
@@ -356,6 +474,15 @@ function formatDate(value: string | null): string {
   if (!value) return '—'
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString(locale.value)
+}
+
+function formatCzk(amount: number): string {
+  return new Intl.NumberFormat(locale.value, { style: 'currency', currency: 'CZK' }).format(amount)
+}
+
+function formatDay(value: string): string {
+  const date = new Date(`${value.slice(0, 10)}T00:00:00`)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(locale.value)
 }
 
 function toLocalInput(value: string): string {
@@ -472,9 +599,154 @@ function isMossOssForm(item: TaxSubmission): boolean {
   return item.form_code === 'ossei1'
 }
 
+/** Stavy zprávy datové schránky, při kterých backend odmítne EPO (`isds_dispatch_active`). */
+const ISDS_ACTIVE_STATES = ['ready', 'sending', 'send_uncertain', 'sent', 'delivered']
+/** Zpráva už odešla nebo odchází — nové odeslání datovkou se nenabízí. */
+const ISDS_IN_FLIGHT_STATES = ['sending', 'send_uncertain', 'sent', 'delivered']
+
+function isdsDispatch(item: TaxSubmission): TaxIsdsDispatch | null {
+  return item.isds_dispatch ?? null
+}
+
+function isdsDispatchActive(item: TaxSubmission): boolean {
+  const dispatch = isdsDispatch(item)
+  return dispatch !== null && ISDS_ACTIVE_STATES.includes(dispatch.dispatch_state)
+}
+
+/** Rozpracované EPO: živý odkaz na portál nebo nedořešené přímé podání. */
+function hasEpoAttemptActive(item: TaxSubmission): boolean {
+  return hasActiveAttempt(item)
+    || !!pendingHandoffLink(item)
+    || hasUnresolvedProductionDirectAttempt(item.attempts)
+}
+
+function canSendIsds(item: TaxSubmission): boolean {
+  const dispatch = isdsDispatch(item)
+  return canWrite.value
+    && props.scope === 'tax'
+    && TAX_ISDS_FORMS.has(item.form_code)
+    && item.validation_status === 'passed'
+    && !['submitted', 'accepted'].includes(item.status)
+    && !hasEpoAttemptActive(item)
+    && (dispatch === null || !ISDS_IN_FLIGHT_STATES.includes(dispatch.dispatch_state))
+}
+
+function isdsSendLabel(item: TaxSubmission): string {
+  return isdsDispatch(item)?.dispatch_state === 'ready'
+    ? t('reports.submissions.isds.finish_send')
+    : t('reports.submissions.isds.send')
+}
+
+function isdsStateLabel(dispatch: TaxIsdsDispatch): string {
+  if (dispatch.dispatch_state === 'sent' && dispatch.external_message_id) {
+    return t('reports.submissions.isds.state_sent_id', { id: dispatch.external_message_id })
+  }
+  return t(`reports.submissions.isds.state_${dispatch.dispatch_state}`)
+}
+
+function isdsStateClass(state: string): string {
+  if (['sent', 'delivered'].includes(state)) return 'bg-success-50 text-success-700 border-success-500/30'
+  if (state === 'failed') return 'bg-danger-50 text-danger-600 border-danger-500/30'
+  if (['ready', 'sending', 'send_uncertain'].includes(state)) return 'bg-warning-50 text-warning-700 border-warning-500/30'
+  return 'bg-neutral-100 text-neutral-600 border-neutral-200'
+}
+
+function isdsOutboxLink(dispatch: TaxIsdsDispatch): string {
+  return `/admin/databox?tab=outbox&outbox=${dispatch.id}`
+}
+
+function openIsdsDialog(item: TaxSubmission) {
+  if (!canSendIsds(item)) return
+  isdsDialogFor.value = item
+}
+
+async function onIsdsSent() {
+  toast.success(t('reports.submissions.isds.sent'))
+  await load(false)
+}
+
+async function loadIsdsInbox(item: TaxSubmission) {
+  if (!isdsDispatch(item)) return
+  isdsInboxLoading.value = true
+  isdsInboxError.value = ''
+  try {
+    const messages = await epoSubmissionsApi.isdsInbox(item.id)
+    isdsInbox.value = { ...isdsInbox.value, [item.id]: messages }
+  } catch (e) {
+    isdsInboxError.value = apiErrorMessage(e)
+  } finally {
+    isdsInboxLoading.value = false
+  }
+}
+
+async function attachIsdsMessage(item: TaxSubmission, message: TaxIsdsInboxItem) {
+  if (isdsAttachBusy.value !== null) return
+  isdsAttachBusy.value = message.id
+  try {
+    await epoSubmissionsApi.attachIsdsInboxMessage(item.id, message.id)
+    toast.success(t('reports.submissions.isds.inbox_attached'))
+    await load(false)
+    await loadIsdsInbox(item)
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    isdsAttachBusy.value = null
+  }
+}
+
+/** Zpráva čekající ve frontě drží EPO zablokované; zrušením se uvolní. */
+async function cancelIsdsDispatch(item: TaxSubmission) {
+  if (isdsDispatch(item)?.dispatch_state !== 'ready') return
+  if (!confirm(t('reports.submissions.isds.cancel_confirm'))) return
+  try {
+    await epoSubmissionsApi.cancelIsds(item.id)
+    toast.success(t('reports.submissions.isds.cancelled'))
+  } catch (e) {
+    toast.error(apiErrorMessage(e, t('reports.submissions.isds.cancel_failed')))
+  }
+  await load(false)
+}
+
+async function onIsdsReceiptChosen(event: Event) {
+  const item = selected.value
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!item || !file || isdsReceiptBusy.value) return
+  isdsReceiptBusy.value = true
+  try {
+    await epoSubmissionsApi.uploadIsdsReceipt(item.id, file)
+    toast.success(t('reports.submissions.isds.receipt_uploaded'))
+    await load(false)
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    isdsReceiptBusy.value = false
+    input.value = ''
+  }
+}
+
+const vatPayment = ref<VatPaymentInstruction | null>(null)
+
+async function loadVatPayment(item: TaxSubmission) {
+  vatPayment.value = null
+  if (item.form_code !== 'dphdp3') return
+  try {
+    const result = await epoSubmissionsApi.vatPayment(item.id)
+    if (expandedId.value === item.id && result.supported) vatPayment.value = result
+  } catch { /* platební údaje jsou doplněk detailu, chyba detail neblokuje */ }
+}
+
+watch(expandedId, () => {
+  const item = selected.value
+  if (item && !clientScope.value && isdsDispatch(item)) void loadIsdsInbox(item)
+  if (item) void loadVatPayment(item)
+  else vatPayment.value = null
+})
+
 function canHandoff(item: TaxSubmission): boolean {
   return canWrite.value
     && !isMossOssForm(item)
+    && !isdsDispatchActive(item)
     && epoEnvironment.value !== null
     && item.validation_status === 'passed'
     && !['submitted', 'accepted'].includes(item.status)
@@ -504,6 +776,7 @@ function latestDirectAttempt(item: TaxSubmission): EpoAttempt | null {
 function canOfferDirectActions(item: TaxSubmission): boolean {
   return canWrite.value
     && !isMossOssForm(item)
+    && !isdsDispatchActive(item)
     && epoEnvironment.value !== null
     && enabledCredentials.value.length > 0
     && selectedCredentialId.value !== null
@@ -518,16 +791,21 @@ function canDirectTest(item: TaxSubmission): boolean {
 }
 
 function canResolveDirectAttempt(attempt: EpoAttempt | null): boolean {
+  if (clientScope.value || !canWrite.value) return false
   if (!attempt || attempt.channel !== 'epo_direct' || attempt.refresh_available) return false
   if (attempt.status === 'uncertain') return true
   if (attempt.status !== 'submitting') return false
   return new Date(attempt.updated_at).getTime() + 15 * 60_000 <= Date.now()
 }
 
+/**
+ * Otevřený odkaz do EPO (asistované předání) tlačítko nezašedí: uživatel smí
+ * podat certifikátem přes něj, dialog podání ho ale varuje a vyžaduje potvrzení
+ * (`submitBlockingHandoff`). Backend odkaz při podání zruší.
+ */
 function canDirectSubmit(item: TaxSubmission): boolean {
   return canOfferDirectActions(item)
     && latestDirectAttempt(item)?.status === 'test_passed'
-    && !blockingAssistedAttempt(item)
     && !directBusy.value
 }
 
@@ -555,13 +833,6 @@ function directSubmitDisabledReason(item: TaxSubmission): string | undefined {
   if (!direct) return t('reports.submissions.direct_reason_test_missing')
   if (direct.status !== 'test_passed') {
     return t('reports.submissions.direct_reason_test_required', { status: lifecycleLabel(direct.status) })
-  }
-  const blocking = blockingAssistedAttempt(item)
-  if (blocking) {
-    return t('reports.submissions.direct_reason_handoff_active', {
-      status: lifecycleLabel(blocking.status),
-      until: formatDate(blocking.handoff_expires_at),
-    })
   }
   return t('reports.submissions.direct_hint_unknown')
 }
@@ -640,6 +911,18 @@ function receipt(item: TaxSubmission): EpoReceiptSummary | null {
     }
   }
   return null
+}
+
+function isPrintableForm(item: TaxSubmission): boolean {
+  return (PRINTABLE_SUBMISSION_FORMS as readonly string[]).includes(item.form_code)
+}
+
+/** Text panelu „Doklad o podání": stav i důvod počítá backend (receipt_evidence). */
+function filingProofText(item: TaxSubmission): string {
+  const evidence = item.receipt_evidence
+  if (!evidence) return ''
+  if (evidence.available) return t('reports.submissions.filing_proof_available')
+  return evidence.reason ? t(`reports.submissions.filing_proof_${evidence.reason}`) : ''
 }
 
 /**
@@ -798,6 +1081,7 @@ async function createHandoff(item: TaxSubmission) {
 }
 
 function openPendingHandoff(item: TaxSubmission) {
+  if (!canWrite.value) return
   const link = handoffLinks.value[item.id]
   if (!link) return
   if (!canOfferHandoffLink(link, item.xml_sha256)) {
@@ -941,6 +1225,34 @@ async function loadCredentials() {
   }
 }
 
+watch(credentialModalOpen, open => {
+  if (!open) {
+    credentialFile.value = null
+    credentialPfxPassword.value = ''
+  }
+})
+
+async function uploadOwnCredential() {
+  if (!canWrite.value || !credentialFile.value || credentialBusy.value || !requireCredentialStepUp()) return
+  credentialBusy.value = true
+  try {
+    const credential = await epoSubmissionsApi.uploadCredential(
+      credentialFile.value, credentialLabel.value, credentialPfxPassword.value, await stepProof(),
+    )
+    credentialFile.value = null
+    credentialLabel.value = ''
+    credentialPfxPassword.value = ''
+    resetCredentialSecrets()
+    await loadCredentials()
+    selectedCredentialId.value = credential.id
+    toast.success(t('reports.submissions.own_certificate_uploaded'))
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    credentialBusy.value = false
+  }
+}
+
 async function openCredentialModal() {
   credentialModalOpen.value = true
   credentialBusy.value = true
@@ -964,7 +1276,7 @@ function requireCredentialStepUp(): boolean {
 }
 
 async function toggleCredential(credential: EpoSigningCredential) {
-  if (credentialBusy.value) return
+  if (auth.crossSupplierCopyDisabled || credentialBusy.value) return
   if (credential.enabled_for_supplier && credential.linked_supplier_profiles_count > 0) {
     toast.error(t('reports.submissions.credential_used_by_company_profiles'))
     return
@@ -975,7 +1287,7 @@ async function toggleCredential(credential: EpoSigningCredential) {
     const result = await epoSubmissionsApi.setCredentialSupplier(
       credential.id,
       !credential.enabled_for_supplier,
-      stepProof(),
+      await stepProof(),
     )
     credentials.value = result.credentials
     resetCredentialSecrets()
@@ -991,6 +1303,7 @@ async function toggleCredential(credential: EpoSigningCredential) {
 }
 
 async function deleteCredential(credential: EpoSigningCredential) {
+  if (clientScope.value || !canWrite.value) return
   if (credential.linked_profiles_count > 0) {
     toast.error(t('reports.submissions.credential_used_by_profiles'))
     return
@@ -1001,7 +1314,7 @@ async function deleteCredential(credential: EpoSigningCredential) {
   try {
     await epoSubmissionsApi.deleteCredential(
       credential.id,
-      stepProof(),
+      await stepProof(),
     )
     resetCredentialSecrets()
     await loadCredentials()
@@ -1032,7 +1345,7 @@ async function testDirect() {
     const result = await epoSubmissionsApi.testDirect(
       item.id,
       selectedCredentialId.value,
-      submitProof(),
+      await submitProof(),
     )
     directMessages.value = { ...directMessages.value, [item.id]: result.messages }
     submitModalOpen.value = false
@@ -1062,6 +1375,8 @@ function openSubmitModal(item: TaxSubmission) {
   expandedId.value = item.id
   submitMode.value = 'submit'
   submitAttemptId.value = attempt.id
+  submitBlockingHandoff.value = blockingAssistedAttempt(item)
+  submitSupersedeConfirmed.value = false
   submitPassword.value = ''
   submitTotpCode.value = ''
   submitPasskeyToken.value = ''
@@ -1076,7 +1391,8 @@ async function submitDirect() {
     const result = await epoSubmissionsApi.submitDirect(
       item.id,
       submitAttemptId.value,
-      submitProof(),
+      await submitProof(),
+      submitBlockingHandoff.value !== null && submitSupersedeConfirmed.value,
     )
     submitModalOpen.value = false
     submitPassword.value = ''
@@ -1154,7 +1470,9 @@ function openStatePassword(item: TaxSubmission) {
 }
 
 function openRecoveryModal(item: TaxSubmission, mode: 'confirmation' | 'not_submitted') {
+  if (!canWrite.value) return
   const attempt = latestDirectAttempt(item)
+  if (mode === 'not_submitted' && !canResolveDirectAttempt(attempt)) return
   if (!attempt) return
   expandedId.value = item.id
   recoveryMode.value = mode
@@ -1175,13 +1493,14 @@ function onRecoveryFile(event: Event) {
 async function confirmRecovery() {
   const item = selected.value
   if (!item || recoveryAttemptId.value === null || directBusy.value) return
+  if (recoveryMode.value === 'not_submitted' && !canResolveDirectAttempt(latestDirectAttempt(item))) return
   directBusy.value = true
   try {
     if (recoveryMode.value === 'state_password') {
       const result = await epoSubmissionsApi.revealStatePassword(
         item.id,
         recoveryAttemptId.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       revealedPassword.value = { ...revealedPassword.value, [item.id]: result.state_password }
       recoveryModalOpen.value = false
@@ -1196,7 +1515,7 @@ async function confirmRecovery() {
         item.id,
         recoveryAttemptId.value,
         recoveryFile.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       toast.success(t('reports.submissions.confirmation_recovered'))
     } else {
@@ -1204,7 +1523,7 @@ async function confirmRecovery() {
         item.id,
         recoveryAttemptId.value,
         recoveryNote.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       toast.success(t('reports.submissions.attempt_released'))
     }
@@ -1251,16 +1570,59 @@ function deleteDisabledReason(item: TaxSubmission): string | undefined {
       return t('reports.submissions.delete_blocked_submitted')
     case 'delivered_attempt':
       return t('reports.submissions.delete_blocked_delivered')
+    case 'isds_pending':
+      return t('reports.submissions.isds.delete_blocked')
     default:
       return undefined
   }
+}
+
+function applyIsdsRoutes(routes: TaxIsdsRoutes) {
+  isdsRoutes.value = routes
+  isdsRouteSelection.value = {
+    vat: routes.groups.vat?.override?.id ?? null,
+    kh: routes.groups.kh?.override?.id ?? null,
+    sh: routes.groups.sh?.override?.id ?? null,
+    income: routes.groups.income?.override?.id ?? null,
+  }
+}
+
+/** Schránky FÚ se nastavují jen u daní; mzdová vyúčtování jdou přes EPO. */
+async function loadIsdsRoutes() {
+  isdsRoutesError.value = ''
+  isdsRoutes.value = null
+  if (props.scope !== 'tax') return
+  try {
+    applyIsdsRoutes(await epoSubmissionsApi.isdsRoutes())
+  } catch (e) {
+    isdsRoutesError.value = apiErrorMessage(e)
+  }
+}
+
+function isdsRecipientLabel(recipient: { name: string; isds_box_id: string | null }): string {
+  return recipient.isds_box_id ? `${recipient.name} (${recipient.isds_box_id})` : recipient.name
+}
+
+function isdsDefaultLabel(group: TaxIsdsRouteGroup): string {
+  const fallback = isdsRoutes.value?.groups[group]?.default ?? null
+  return fallback
+    ? t('reports.submissions.isds.route_default', { office: isdsRecipientLabel(fallback) })
+    : t('reports.submissions.isds.route_default_missing')
+}
+
+function isdsRoutesChanged(): boolean {
+  const routes = isdsRoutes.value
+  if (!routes) return false
+  return ISDS_ROUTE_GROUPS.some(group =>
+    (routes.groups[group]?.override?.id ?? null) !== isdsRouteSelection.value[group],
+  )
 }
 
 async function openSettings() {
   settingsOpen.value = true
   settingsBusy.value = true
   try {
-    const settings = await epoSubmissionsApi.settings()
+    const [settings] = await Promise.all([epoSubmissionsApi.settings(), loadIsdsRoutes()])
     vatRootFolderId.value = settings.vat_root_folder_id
     incomeRootFolderId.value = settings.income_tax_root_folder_id
     folders.value = settings.folders
@@ -1280,6 +1642,9 @@ async function saveSettings() {
       vat_root_folder_id: vatRootFolderId.value,
       income_tax_root_folder_id: incomeRootFolderId.value,
     })
+    if (isdsRoutesChanged()) {
+      applyIsdsRoutes(await epoSubmissionsApi.updateIsdsRoutes({ ...isdsRouteSelection.value }))
+    }
     settingsOpen.value = false
     toast.success(t('common.saved'))
   } catch (e) {
@@ -1290,6 +1655,7 @@ async function saveSettings() {
 }
 
 async function loadEpoEnvironment() {
+  if (clientScope.value && !canWrite.value) return
   try {
     const settings = await epoSubmissionsApi.settings()
     epoEnvironment.value = settings.epo_environment
@@ -1333,7 +1699,7 @@ const submissionActions = computed<ActionItem[]>(() => {
       icon: 'send',
       tier: 'primary',
       variant: 'warning',
-      show: !!pendingHandoffLink(s),
+      show: canWrite.value && !!pendingHandoffLink(s),
       run: () => openPendingHandoff(s),
     },
     {
@@ -1347,6 +1713,24 @@ const submissionActions = computed<ActionItem[]>(() => {
       run: () => createHandoff(s),
     },
     {
+      // Třetí cesta vedle EPO. Rozepsanou zprávu ve frontě dokončuje tatáž akce.
+      key: 'isds_send',
+      label: isdsSendLabel(s),
+      icon: 'inbox',
+      tier: isdsDispatch(s)?.dispatch_state === 'ready' ? 'primary' : 'secondary',
+      variant: 'primary',
+      show: canSendIsds(s),
+      run: () => openIsdsDialog(s),
+    },
+    {
+      key: 'isds_outbox',
+      label: t('reports.submissions.isds.open_outbox'),
+      icon: 'link',
+      tier: 'overflow',
+      show: !clientScope.value && isdsDispatch(s) !== null,
+      to: isdsDispatch(s) ? isdsOutboxLink(isdsDispatch(s)!) : undefined,
+    },
+    {
       key: 'run_test',
       label: t('reports.submissions.run_direct_test'),
       icon: 'badgeCheck',
@@ -1357,6 +1741,15 @@ const submissionActions = computed<ActionItem[]>(() => {
       run: () => openTestModal(s),
     },
     {
+      // PDF podaného výkazu z uloženého XML včetně údajů o doručení.
+      key: 'download_pdf',
+      label: t('reports.submissions.download_pdf'),
+      icon: 'doc',
+      tier: 'secondary',
+      show: isPrintableForm(s),
+      href: epoSubmissionsApi.pdfUrl(s.id),
+    },
+    {
       key: 'download_xml',
       label: t('reports.submissions.download_xml'),
       icon: 'download',
@@ -1364,11 +1757,21 @@ const submissionActions = computed<ActionItem[]>(() => {
       href: epoSubmissionsApi.xmlUrl(s.id),
     },
     {
+      // Soupis dokladů oddílu podle podaného KH a rozdíly proti aktuálním datům (issue #142).
+      key: 'kh_evidence',
+      label: t('reports.kh_evidence.open_submitted'),
+      icon: 'table',
+      tier: 'secondary',
+      variant: 'neutral',
+      show: !clientScope.value && auth.canRead('reports') && s.form_code === 'dphkh1' && ['submitted', 'accepted'].includes(s.status),
+      to: { name: 'reports-submissions-kh-evidence', params: { id: s.id } },
+    },
+    {
       key: 'refresh_status',
       label: t('reports.submissions.refresh_epo_status'),
       icon: 'cycle',
       tier: 'overflow',
-      show: attempt?.refresh_available,
+      show: canWrite.value && attempt?.refresh_available === true,
       disabled: directBusy.value,
       run: () => refreshDirectStatus(s),
     },
@@ -1380,7 +1783,7 @@ const submissionActions = computed<ActionItem[]>(() => {
       label: t('reports.submissions.refresh_epo_status'),
       icon: 'cycle',
       tier: 'overflow',
-      show: !attempt?.refresh_available && assistedStatusAttempt(s) !== null,
+      show: canWrite.value && !attempt?.refresh_available && assistedStatusAttempt(s) !== null,
       disabled: directBusy.value,
       run: () => refreshDirectStatus(s, assistedStatusAttempt(s)),
     },
@@ -1390,7 +1793,7 @@ const submissionActions = computed<ActionItem[]>(() => {
       icon: 'upload',
       tier: 'overflow',
       variant: 'warning',
-      show: attempt?.confirmation_recovery_available
+      show: canWrite.value && attempt?.confirmation_recovery_available === true
         && ['submitting', 'processing', 'confirmed', 'uncertain'].includes(attempt?.status ?? ''),
       disabled: directBusy.value,
       run: () => openRecoveryModal(s, 'confirmation'),
@@ -1419,19 +1822,68 @@ const submissionActions = computed<ActionItem[]>(() => {
   ]
 })
 
+/** Návrat z ověření přes Microsoft: znovu otevře dialog, ze kterého uživatel odešel. */
+async function resumeSsoStepUp(returned: { token: string; detail: string }) {
+  const [dialog, ...rest] = returned.detail.split(':')
+  const itemId = Number(rest[rest.length - 1])
+  const item = items.value.find(candidate => candidate.id === itemId) ?? null
+  if (dialog === 'credential') {
+    await openCredentialModal()
+    stepPasskeyToken.value = returned.token
+  } else if ((dialog === 'test' || dialog === 'submit') && item) {
+    if (dialog === 'test') openTestModal(item)
+    else openSubmitModal(item)
+    if (!submitModalOpen.value) return
+    submitPasskeyToken.value = returned.token
+  } else if (dialog === 'recovery' && item) {
+    const mode = rest[0]
+    if (mode === 'state_password') openStatePassword(item)
+    else if (mode === 'confirmation' || mode === 'not_submitted') openRecoveryModal(item, mode)
+    if (!recoveryModalOpen.value) return
+    recoveryPasskeyToken.value = returned.token
+  } else {
+    return
+  }
+  ssoProof.value = returned.token
+  toast.info(t('sso.step_up_done'))
+}
+
 onMounted(async () => {
   restoreHandoffLinks()
+  const ssoReturn = takeSsoStepUpReturn('epo.certificate', SSO_SCOPE)
   await Promise.all([load(), loadCredentials(), loadEpoEnvironment()])
+  if (ssoReturn) await resumeSsoStepUp(ssoReturn)
 })
+
+/*
+ * Doručenku k podání odeslanému datovkou stahuje Datová schránka při načtení
+ * schránky, tedy v jiném okně nebo záložce. Bez tiché obnovy tu zůstával stav
+ * „odesláno, bez doručenky", dokud se stránka nenačetla znovu.
+ */
+async function refreshSilently() {
+  await load(false)
+  const item = selected.value
+  if (item && !clientScope.value && isdsDispatch(item)) await loadIsdsInbox(item)
+}
+
+useWindowRefresh(refreshSilently, () => !loading.value
+  && !uploadBusy.value && !manualBusy.value && !manualOpen.value && !directBusy.value
+  && !credentialBusy.value && !settingsSaving.value && !isdsReceiptBusy.value
+  && isdsAttachBusy.value === null && isdsDialogFor.value === null)
 </script>
 
 <template>
   <div class="max-w-7xl space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
-        <h1 class="text-2xl font-semibold">{{ t('reports.submissions.title') }}</h1>
-        <p class="text-sm text-neutral-500 mt-1 max-w-3xl">{{ t('reports.submissions.subtitle') }}</p>
-        <p class="text-sm text-neutral-500 mt-2 max-w-3xl">{{ t('reports.submissions.channels_hint') }}</p>
+        <h2 v-if="scope === 'payroll'" class="text-lg font-semibold">
+          {{ t('reports.submissions.payroll_title') }}
+        </h2>
+        <h1 v-else class="text-2xl font-semibold">{{ t('reports.submissions.title') }}</h1>
+        <p class="text-sm text-neutral-500 mt-1 max-w-3xl">
+          {{ t(scope === 'payroll' ? 'reports.submissions.payroll_subtitle' : clientScope ? 'reports.submissions.client_subtitle' : 'reports.submissions.subtitle') }}
+        </p>
+        <p v-if="canWrite || !clientScope" class="text-sm text-neutral-500 mt-2 max-w-3xl">{{ t('reports.submissions.channels_hint') }}</p>
       </div>
       <div class="flex flex-wrap gap-2">
         <button v-if="canWrite" type="button" :class="btnOutline('primary')" @click="openCredentialModal">
@@ -1440,7 +1892,14 @@ onMounted(async () => {
           </svg>
           {{ t('reports.submissions.certificates') }}
         </button>
-        <button v-if="canWrite" type="button" :class="btnOutline('neutral')" @click="openSettings">
+        <button v-if="canWrite && !clientScope && scope === 'tax'" type="button" :class="btnOutline('success')" class="whitespace-nowrap"
+          data-test="record-external-filing" @click="externalOpen = true">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
+          </svg>
+          {{ t('reports.submissions.external.open') }}
+        </button>
+        <button v-if="canManage" type="button" :class="btnOutline('neutral')" @click="openSettings">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 1 0 0 4m0-4a2 2 0 1 1 0 4m-6 8a2 2 0 1 0 0-4m0 4v2m0-6V4m12 14a2 2 0 1 0 0-4m0 4v2m0-6V4"/>
           </svg>
@@ -1468,7 +1927,7 @@ onMounted(async () => {
       </div>
     </div>
     <div
-      v-else-if="epoEnvironment === null"
+      v-else-if="canWrite && epoEnvironment === null"
       class="rounded-lg border border-danger-500/40 bg-danger-50 p-4 flex gap-3 text-danger-700"
     >
       <svg class="w-5 h-5 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -1480,7 +1939,7 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="rounded-lg border border-primary-500/25 bg-primary-50 p-4 flex gap-3">
+    <div v-if="canWrite || !clientScope" class="rounded-lg border border-primary-500/25 bg-primary-50 p-4 flex gap-3">
       <svg class="w-5 h-5 text-primary-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/>
       </svg>
@@ -1496,6 +1955,7 @@ onMounted(async () => {
           ) }}
         </p>
         <p class="mt-1 text-primary-700">{{ t('reports.submissions.assisted_alternative') }}</p>
+        <p v-if="scope === 'tax'" class="mt-1 text-primary-700">{{ t('reports.submissions.isds.page_hint') }}</p>
       </div>
     </div>
 
@@ -1519,27 +1979,42 @@ onMounted(async () => {
     </div>
 
     <div class="flex flex-wrap gap-2">
-      <input v-model="search" type="search"
-        class="h-9 min-w-56 flex-1 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
-        :placeholder="t('reports.submissions.search_placeholder')">
-      <select v-model="statusFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
-        <option value="all">{{ t('reports.submissions.filter_all_statuses') }}</option>
-        <option value="downloaded">{{ lifecycleLabel('downloaded') }}</option>
-        <option value="submitted">{{ lifecycleLabel('submitted') }}</option>
-        <option value="accepted">{{ lifecycleLabel('accepted') }}</option>
-        <option value="rejected">{{ lifecycleLabel('rejected') }}</option>
-      </select>
-      <select v-model="formFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
-        <option value="all">{{ t('reports.submissions.filter_all_forms') }}</option>
-        <option v-for="option in formOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
-      </select>
+      <button v-if="targetSubmissionId" type="button" :class="btnOutline('neutral')" @click="showAllSubmissions">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+        </svg>
+        {{ t('reports.submissions.show_all') }}
+      </button>
+      <template v-else>
+        <input v-model="search" type="search"
+          class="h-9 min-w-56 flex-1 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+          :placeholder="t('reports.submissions.search_placeholder')">
+        <select v-model="statusFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+          <option value="all">{{ t('reports.submissions.filter_all_statuses') }}</option>
+          <option value="downloaded">{{ lifecycleLabel('downloaded') }}</option>
+          <option value="submitted">{{ lifecycleLabel('submitted') }}</option>
+          <option value="accepted">{{ lifecycleLabel('accepted') }}</option>
+          <option value="rejected">{{ lifecycleLabel('rejected') }}</option>
+        </select>
+        <select v-model="formFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+          <option value="all">{{ t('reports.submissions.filter_all_forms') }}</option>
+          <option v-for="option in formOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
+        </select>
+      </template>
     </div>
 
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg p-10 text-center text-sm text-neutral-500">
       {{ t('common.loading') }}…
     </div>
     <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-600 rounded-lg p-4 text-sm">{{ error }}</div>
-    <EmptyState v-else-if="filtered.length === 0" boxed accent="neutral" icon="doc" :title="t('reports.submissions.empty')" />
+    <EmptyState
+      v-else-if="filtered.length === 0"
+      boxed
+      accent="neutral"
+      icon="doc"
+      :title="t(scope === 'payroll' ? 'reports.submissions.payroll_empty' : 'reports.submissions.empty')"
+      :message="scope === 'payroll' ? t('reports.submissions.payroll_empty_hint') : undefined"
+    />
 
     <template v-else>
       <div class="hidden md:block bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-x-auto">
@@ -1556,10 +2031,10 @@ onMounted(async () => {
           </thead>
           <tbody class="divide-y divide-neutral-100">
             <tr v-for="item in filtered" :key="item.id"
-              class="hover:bg-neutral-50 cursor-pointer"
-              :class="{ 'bg-primary-50/50': expandedId === item.id }"
+              class="cursor-pointer"
+              :class="expandedId === item.id ? 'bg-primary-50 hover:bg-primary-50' : 'hover:bg-neutral-50'"
               @click="toggleDetail(item)">
-              <td class="px-4 py-3">
+              <td class="px-4 py-3" :class="{ 'shadow-[inset_3px_0_0_var(--color-primary-500)]': expandedId === item.id }">
                 <div class="font-medium">
                   {{ formCodeLabel(item.form_code) }}
                   <span v-if="isPayrollForm(item.form_code)"
@@ -1584,6 +2059,16 @@ onMounted(async () => {
                 >
                   {{ lifecycleLabel('awaiting_confirmation') }}
                 </div>
+                <div v-if="isdsDispatch(item)" class="mt-1" :data-test="`isds-state-${item.id}`">
+                  <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!.dispatch_state)]"
+                    :title="isdsDispatch(item)!.last_error_message ?? undefined">
+                    {{ t('reports.submissions.isds.badge_prefix') }} · {{ isdsStateLabel(isdsDispatch(item)!) }}
+                  </span>
+                  <div v-if="isdsDispatch(item)!.dispatch_state === 'failed' && isdsDispatch(item)!.last_error_message"
+                    class="text-xs text-danger-600 mt-1 max-w-xs">
+                    {{ isdsDispatch(item)!.last_error_message }}
+                  </div>
+                </div>
               </td>
               <td class="px-3 py-3">
                 <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', validationClass(item.validation_status)]">
@@ -1592,7 +2077,15 @@ onMounted(async () => {
               </td>
               <td class="px-4 py-3">
                 <div class="flex flex-wrap justify-end gap-2" @click.stop>
-                  <button v-if="pendingHandoffLink(item)" type="button" :class="btnFilledSm('warning')" @click="openPendingHandoff(item)">
+                  <button v-if="canSendIsds(item)" type="button" class="whitespace-nowrap"
+                    :class="isdsDispatch(item)?.dispatch_state === 'ready' ? btnFilledSm('primary') : btnOutlineSm('primary')"
+                    :data-test="`isds-send-${item.id}`" @click="openIsdsDialog(item)">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.inbox"/>
+                    </svg>
+                    {{ isdsSendLabel(item) }}
+                  </button>
+                  <button v-if="canWrite && pendingHandoffLink(item)" type="button" :class="btnFilledSm('warning')" @click="openPendingHandoff(item)">
                     <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.send"/>
                     </svg>
@@ -1619,8 +2112,9 @@ onMounted(async () => {
 
       <div class="md:hidden space-y-3">
         <button v-for="item in filtered" :key="item.id" type="button"
-          class="w-full text-left bg-surface border rounded-lg p-4"
-          :class="expandedId === item.id ? 'border-primary-500' : 'border-neutral-200'"
+          class="w-full text-left border rounded-lg p-4"
+          :class="expandedId === item.id ? 'border-primary-500 bg-primary-50' : 'border-neutral-200 bg-surface'"
+          :aria-expanded="expandedId === item.id"
           @click="toggleDetail(item)">
           <div class="flex items-start justify-between gap-3">
             <div>
@@ -1642,6 +2136,11 @@ onMounted(async () => {
               XSD · {{ t(`reports.submissions.status_${item.validation_status}`) }}
             </span>
             <span class="text-xs text-neutral-500">{{ item.artifacts.length }} {{ t('reports.submissions.files') }}</span>
+          </div>
+          <div v-if="isdsDispatch(item)" class="mt-2">
+            <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!.dispatch_state)]">
+              {{ t('reports.submissions.isds.badge_prefix') }} · {{ isdsStateLabel(isdsDispatch(item)!) }}
+            </span>
           </div>
         </button>
       </div>
@@ -1688,7 +2187,7 @@ onMounted(async () => {
 
           <!-- U MOSS/OSS písemností panel nesvítí vůbec: sliboval by cestu, kterou
                portál odmítne, a přitom hned nad ním stojí opačné sdělení. -->
-          <div v-if="!isMossOssForm(selected)" class="rounded-lg border border-primary-500/25 bg-primary-50/60 p-4">
+          <div v-if="!isMossOssForm(selected) && (canWrite || !clientScope)" class="rounded-lg border border-primary-500/25 bg-primary-50/60 p-4">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 class="font-medium text-sm text-primary-900">{{ t('reports.submissions.direct_panel_title') }}</h3>
@@ -1751,7 +2250,7 @@ onMounted(async () => {
             </ul>
           </div>
 
-          <div v-if="pendingHandoffLink(selected)" class="rounded-lg border border-warning-500/30 bg-warning-50 p-3 flex flex-wrap items-center justify-between gap-3">
+          <div v-if="canWrite && pendingHandoffLink(selected)" class="rounded-lg border border-warning-500/30 bg-warning-50 p-3 flex flex-wrap items-center justify-between gap-3">
             <div>
               <div class="font-medium text-warning-800 text-sm">{{ t('reports.submissions.handoff_ready') }}</div>
               <div class="text-xs text-warning-700 mt-1">{{ t('reports.submissions.handoff_window') }}</div>
@@ -1778,7 +2277,146 @@ onMounted(async () => {
             </button>
           </div>
 
-          <div>
+          <div v-if="isdsDispatch(selected)" class="rounded-lg border border-neutral-200 p-4" data-test="isds-detail">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0">
+                <h3 class="font-medium text-sm">{{ t('reports.submissions.isds.detail_title') }}</h3>
+                <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.isds.receipt_note') }}</p>
+              </div>
+              <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(selected)!.dispatch_state)]">
+                {{ isdsStateLabel(isdsDispatch(selected)!) }}
+              </span>
+            </div>
+            <dl class="mt-3 grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
+              <div>
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.recipient') }}</dt>
+                <dd class="mt-0.5">
+                  {{ isdsDispatch(selected)!.recipient_name || '—' }}
+                  <span v-if="isdsDispatch(selected)!.recipient_box_id" class="font-mono text-neutral-500">({{ isdsDispatch(selected)!.recipient_box_id }})</span>
+                </dd>
+              </div>
+              <div>
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.message_id') }}</dt>
+                <dd class="mt-0.5 font-mono">{{ isdsDispatch(selected)!.external_message_id || '—' }}</dd>
+              </div>
+              <div class="sm:col-span-2">
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.subject') }}</dt>
+                <dd class="mt-0.5 break-words">{{ isdsDispatch(selected)!.subject }}</dd>
+              </div>
+              <div v-if="isdsDispatch(selected)!.correlation_reference">
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.correlation_reference') }}</dt>
+                <dd class="mt-0.5 font-mono break-all">{{ isdsDispatch(selected)!.correlation_reference }}</dd>
+              </div>
+              <div>
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.sent_at') }}</dt>
+                <dd class="mt-0.5">{{ formatDate(isdsDispatch(selected)!.sent_at) }}</dd>
+              </div>
+              <div>
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.delivered_at') }}</dt>
+                <dd class="mt-0.5">{{ formatDate(isdsDispatch(selected)!.delivered_at) }}</dd>
+              </div>
+              <div>
+                <dt class="text-neutral-500">{{ t('reports.submissions.isds.receipt') }}</dt>
+                <dd class="mt-0.5">
+                  {{ isdsDispatch(selected)!.receipt_attached_at
+                    ? t('reports.submissions.isds.receipt_attached', { at: formatDate(isdsDispatch(selected)!.receipt_attached_at) })
+                    : t('reports.submissions.isds.receipt_missing') }}
+                </dd>
+              </div>
+            </dl>
+            <div
+              v-if="isdsDispatch(selected)!.last_error_message"
+              class="mt-3 rounded border border-danger-500/30 bg-danger-50 px-3 py-2 text-xs text-danger-700"
+            >
+              {{ isdsDispatch(selected)!.last_error_message }}
+            </div>
+            <div
+              v-if="isdsDispatch(selected)!.dispatch_state === 'send_uncertain'"
+              class="mt-3 rounded border border-warning-500/30 bg-warning-50 px-3 py-2 text-xs text-warning-800"
+            >
+              {{ t('reports.submissions.isds.uncertain_hint') }}
+            </div>
+
+            <div class="mt-3 flex flex-wrap gap-2">
+              <button
+                v-if="canWrite && isdsDispatch(selected)!.dispatch_state === 'ready'"
+                type="button" class="whitespace-nowrap" :class="btnOutlineSm('danger')"
+                data-test="isds-cancel"
+                @click="cancelIsdsDispatch(selected)"
+              >
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x"/>
+                </svg>
+                {{ t('reports.submissions.isds.cancel_queued') }}
+              </button>
+              <template v-if="canWrite">
+                <input ref="isdsReceiptInput" type="file" accept=".zfo" class="hidden" @change="onIsdsReceiptChosen">
+                <button
+                  type="button" class="whitespace-nowrap" :class="btnOutlineSm('success')"
+                  :disabled="isdsReceiptBusy"
+                  data-test="isds-receipt-upload"
+                  @click="isdsReceiptInput?.click()"
+                >
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload"/>
+                  </svg>
+                  {{ isdsReceiptBusy ? t('common.loading') : t('reports.submissions.isds.upload_receipt') }}
+                </button>
+              </template>
+              <RouterLink v-if="!clientScope" :to="isdsOutboxLink(isdsDispatch(selected)!)" class="whitespace-nowrap" :class="btnOutlineSm('neutral')">
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link"/>
+                </svg>
+                {{ t('reports.submissions.isds.open_outbox') }}
+              </RouterLink>
+            </div>
+
+            <div v-if="!clientScope" class="mt-4 border-t border-neutral-100 pt-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h4 class="font-medium text-sm">{{ t('reports.submissions.isds.inbox_title') }}</h4>
+                <button type="button" class="whitespace-nowrap" :class="btnOutlineSm('neutral')" :disabled="isdsInboxLoading" @click="loadIsdsInbox(selected)">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle"/>
+                  </svg>
+                  {{ t('common.refresh') }}
+                </button>
+              </div>
+              <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.isds.inbox_hint') }}</p>
+              <div v-if="isdsInboxError" class="mt-2 text-xs text-danger-600">{{ isdsInboxError }}</div>
+              <div v-else-if="isdsInboxLoading && !isdsInbox[selected.id]" class="mt-2 text-xs text-neutral-500">{{ t('common.loading') }}…</div>
+              <div v-else-if="(isdsInbox[selected.id] ?? []).length === 0" class="mt-2 text-xs text-neutral-500">
+                {{ t('reports.submissions.isds.inbox_empty') }}
+              </div>
+              <ul v-else class="mt-2 divide-y divide-neutral-100 rounded-lg border border-neutral-200">
+                <li v-for="message in isdsInbox[selected.id]" :key="message.id" class="p-3 flex flex-wrap items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <div class="text-sm font-medium break-words">{{ message.subject || '—' }}</div>
+                    <div class="text-xs text-neutral-500 mt-0.5">
+                      {{ message.sender_name || message.sender_box_id || '—' }} · {{ formatDate(message.delivered_at) }}
+                      <template v-if="message.external_message_id"> · <span class="font-mono">{{ message.external_message_id }}</span></template>
+                    </div>
+                    <span v-if="message.classification === 'tax_office_response'"
+                      class="mt-1 inline-flex rounded-full border border-primary-200 bg-primary-50 px-2 py-0.5 text-[11px] text-primary-700">
+                      {{ t('reports.submissions.isds.inbox_from_office') }}
+                    </span>
+                  </div>
+                  <span v-if="message.matched"
+                    class="inline-flex rounded-full border border-success-500/30 bg-success-50 px-2 py-0.5 text-xs font-medium text-success-700">
+                    {{ t('reports.submissions.isds.inbox_matched') }}
+                  </span>
+                  <button v-else-if="canWrite" type="button" class="whitespace-nowrap" :class="btnOutlineSm('primary')"
+                    :disabled="isdsAttachBusy !== null" @click="attachIsdsMessage(selected, message)">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link"/>
+                    </svg>
+                    {{ isdsAttachBusy === message.id ? t('common.loading') : t('reports.submissions.isds.inbox_attach') }}
+                  </button>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div v-if="canWrite">
             <h3 class="font-medium text-sm">{{ t('reports.submissions.upload_title') }}</h3>
             <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.upload_hint') }}</p>
             <input ref="fileInput" type="file" multiple class="hidden"
@@ -1807,12 +2445,21 @@ onMounted(async () => {
             </button>
           </div>
 
+          <div
+            v-if="selected.receipt_evidence"
+            :class="['rounded-lg border p-3 text-xs', selected.receipt_evidence.available ? 'border-success-500/30 bg-success-50 text-success-800' : 'border-warning-500/30 bg-warning-50 text-warning-800']"
+            data-testid="filing-proof"
+          >
+            <div class="font-medium text-sm">{{ t('reports.submissions.filing_proof_title') }}</div>
+            <p class="mt-1">{{ filingProofText(selected) }}</p>
+          </div>
+
           <div>
             <div class="flex items-center justify-between gap-3">
               <h3 class="font-medium text-sm">{{ t('reports.submissions.artifacts_title') }}</h3>
               <div class="flex items-center gap-3">
                 <RouterLink
-                  v-if="artifactsFolderId(selected)"
+                  v-if="!auth.isClientRole && auth.canRead('documents') && artifactsFolderId(selected)"
                   :to="{ name: 'documents', query: { folder: String(artifactsFolderId(selected)) } }"
                   class="text-xs text-primary-600 hover:text-primary-700 hover:underline inline-flex items-center gap-1"
                 >
@@ -1863,6 +2510,51 @@ onMounted(async () => {
         </div>
 
         <aside class="space-y-4">
+          <div v-if="vatPayment" class="rounded-lg border border-neutral-200 p-3" data-testid="vat-payment">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="font-medium text-sm">{{ t('reports.submissions.vat_payment.title') }}</h3>
+              <span
+                v-if="(vatPayment.payable ?? 0) > 0 && vatPayment.payment"
+                class="rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap"
+                :class="vatPayment.payment.paid
+                  ? 'border-success-500/30 bg-success-50 text-success-700'
+                  : 'border-warning-500/30 bg-warning-50 text-warning-700'"
+              >{{ vatPayment.payment.paid ? t('reports.submissions.vat_payment.paid') : t('reports.submissions.vat_payment.unpaid') }}</span>
+            </div>
+            <template v-if="(vatPayment.payable ?? 0) > 0">
+              <dl class="mt-3 space-y-2 text-xs">
+                <div class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.amount') }}</dt><dd class="text-right font-semibold">{{ formatCzk(vatPayment.payable ?? 0) }}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.account') }}</dt><dd class="text-right font-mono select-all">{{ vatPayment.account?.account ?? '—' }}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-neutral-500">IBAN</dt><dd class="text-right font-mono select-all break-all">{{ vatPayment.account?.iban ?? '—' }}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.variable_symbol') }}</dt><dd class="text-right font-mono select-all">{{ vatPayment.variable_symbol ?? '—' }}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.due_date') }}</dt><dd class="text-right">{{ vatPayment.due_date ? formatDay(vatPayment.due_date) : t('reports.submissions.vat_payment.due_amendment') }}</dd></div>
+                <div v-if="vatPayment.account" class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.office') }}</dt><dd class="text-right">{{ vatPayment.account.office_name }}</dd></div>
+                <div v-if="vatPayment.payment?.paid_at" class="flex justify-between gap-3"><dt class="text-neutral-500">{{ t('reports.submissions.vat_payment.paid_at') }}</dt><dd class="text-right">{{ formatDay(vatPayment.payment.paid_at) }} · {{ formatCzk(vatPayment.payment.paid_amount) }}</dd></div>
+              </dl>
+              <img
+                v-if="vatPayment.qr_data_uri && !vatPayment.payment?.paid"
+                :src="vatPayment.qr_data_uri"
+                :alt="t('reports.submissions.vat_payment.qr_alt')"
+                class="mt-3 mx-auto w-40 h-40"
+              >
+              <p v-if="!vatPayment.account" class="mt-3 text-xs text-warning-700">{{ t('reports.submissions.vat_payment.unknown_office') }}</p>
+              <RouterLink
+                v-if="!auth.isClientRole && auth.canWrite('purchase_invoices.payment_orders') && vatPayment.account && !vatPayment.payment?.paid"
+                to="/purchase-invoices/payment-orders"
+                :class="[btnOutlineSm('success'), 'mt-3 w-full justify-center whitespace-nowrap']"
+              >
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" />
+                </svg>
+                {{ t('reports.submissions.vat_payment.to_payment_order') }}
+              </RouterLink>
+            </template>
+            <p v-else-if="(vatPayment.refund ?? 0) > 0" class="mt-2 text-xs text-neutral-600">
+              {{ t('reports.submissions.vat_payment.refund', { amount: formatCzk(vatPayment.refund ?? 0) }) }}
+            </p>
+            <p v-else class="mt-2 text-xs text-neutral-600">{{ t('reports.submissions.vat_payment.nothing') }}</p>
+          </div>
+
           <div class="rounded-lg border border-neutral-200 p-3">
             <h3 class="font-medium text-sm">{{ t('reports.submissions.snapshot_details') }}</h3>
             <dl class="mt-3 space-y-2 text-xs">
@@ -1925,7 +2617,7 @@ onMounted(async () => {
 
             <!-- Heslo pro dotaz na stav: bez něj se na Daňovém portálu nedá stáhnout opis.
                  Odhaluje se vědomě, přes step-up a se záznamem v auditu. -->
-            <div v-if="statePasswordAttemptId(selected)" class="mt-3 border-t border-neutral-100 pt-3">
+            <div v-if="(canWrite || !clientScope) && statePasswordAttemptId(selected)" class="mt-3 border-t border-neutral-100 pt-3">
               <div class="text-xs text-neutral-500">{{ t('reports.submissions.state_password') }}</div>
               <div class="mt-1 flex items-center gap-2">
                 <code v-if="revealedPassword[selected.id]" class="rounded bg-neutral-50 px-2 py-1 text-xs tracking-wider">{{ revealedPassword[selected.id] }}</code>
@@ -1972,7 +2664,7 @@ onMounted(async () => {
                 <div v-if="attempt.error_message" class="text-xs text-danger-600 mt-1">{{ attempt.error_message }}</div>
                 <div v-if="attempt.resolution_code" class="text-xs text-warning-700 mt-1">
                   {{ t('reports.submissions.resolution_recorded') }} · {{ formatDate(attempt.resolved_at) }}
-                  <span v-if="attempt.resolution_note"> — {{ attempt.resolution_note }}</span>
+                  <span v-if="attempt.resolution_note"> - {{ attempt.resolution_note }}</span>
                 </div>
               </li>
             </ol>
@@ -2011,7 +2703,7 @@ onMounted(async () => {
       </div>
     </section>
 
-    <div v-if="settingsOpen" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" @click.self="settingsOpen = false">
+    <div v-if="canManage && settingsOpen" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" @click.self="settingsOpen = false">
       <div class="w-full max-w-xl rounded-xl bg-surface shadow-xl border border-neutral-200">
         <div class="px-5 py-4 border-b border-neutral-200 flex items-center justify-between">
           <div>
@@ -2043,6 +2735,34 @@ onMounted(async () => {
                 <option v-for="folder in folderOptions" :key="folder.id" :value="folder.id">{{ folder.label }}</option>
               </select>
             </label>
+
+            <div v-if="scope === 'tax'" class="border-t border-neutral-200 pt-4" data-test="isds-routes">
+              <h3 class="font-medium text-sm">{{ t('reports.submissions.isds.routes_title') }}</h3>
+              <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.isds.routes_hint') }}</p>
+              <div v-if="isdsRoutesError" class="mt-3 rounded border border-danger-500/30 bg-danger-50 px-3 py-2 text-xs text-danger-700">
+                {{ isdsRoutesError }}
+              </div>
+              <template v-else-if="isdsRoutes">
+                <p class="mt-2 text-xs text-neutral-600">
+                  {{ t('reports.submissions.isds.office_code') }}:
+                  <span class="font-mono">{{ isdsRoutes.office_code || '—' }}</span>
+                </p>
+                <div v-if="!isdsRoutes.office_code" class="mt-2 rounded border border-warning-500/30 bg-warning-50 px-3 py-2 text-xs text-warning-800">
+                  {{ t('reports.submissions.isds.office_code_missing') }}
+                </div>
+                <div class="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label v-for="group in ISDS_ROUTE_GROUPS" :key="group" class="block text-sm">
+                    <span class="font-medium">{{ t(`reports.submissions.isds.route_${group}`) }}</span>
+                    <select v-model="isdsRouteSelection[group]" class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+                      <option :value="null">{{ isdsDefaultLabel(group) }}</option>
+                      <option v-for="recipient in isdsRoutes.recipients" :key="recipient.id" :value="recipient.id">
+                        {{ isdsRecipientLabel(recipient) }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+              </template>
+            </div>
           </template>
         </div>
         <div class="px-5 py-4 border-t border-neutral-200 flex flex-wrap justify-end gap-2">
@@ -2057,7 +2777,19 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div v-if="credentialModalOpen" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" @click.self="credentialModalOpen = false">
+    <ExternalVatFilingDialog v-if="externalOpen && canWrite && !clientScope" v-bind="externalPrefill"
+      @close="closeExternal" @recorded="load()" />
+    <TaxIsdsSendDialog
+      v-if="canWrite && isdsDialogFor"
+      :submission-id="isdsDialogFor.id"
+      :client-mode="clientScope"
+      :title="`${formCodeLabel(isdsDialogFor.form_code)} · ${periodLabel(isdsDialogFor)}`"
+      @close="isdsDialogFor = null"
+      @changed="load(false)"
+      @sent="onIsdsSent"
+    />
+
+    <div v-if="canWrite && credentialModalOpen" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" @click.self="credentialModalOpen = false">
       <div class="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-xl bg-surface shadow-xl border border-neutral-200">
         <div class="sticky top-0 z-10 bg-surface px-5 py-4 border-b border-neutral-200 flex items-center justify-between">
           <div>
@@ -2077,7 +2809,7 @@ onMounted(async () => {
           </div>
 
           <div class="grid sm:grid-cols-2 gap-3 rounded-lg border border-neutral-200 p-4">
-            <div v-if="hasPasskey" class="sm:col-span-2 flex flex-wrap items-center gap-3">
+            <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(stepPasskeyToken)" class="sm:col-span-2 flex flex-wrap items-center gap-3">
               <div v-if="stepPasskeyToken" class="text-sm font-medium text-success-600">
                 ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
               </div>
@@ -2089,23 +2821,27 @@ onMounted(async () => {
                   </svg>
                   {{ passkeyBusy === 'step' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
                 </button>
-                <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+                <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
               </template>
               <p v-else class="text-xs text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
             </div>
+            <SsoStepUpOption v-if="ssoVerified(stepPasskeyToken) || !stepPasskeyToken" class="sm:col-span-2"
+              operation="epo.certificate" :context="`${SSO_SCOPE}:credential`"
+              :verified="ssoVerified(stepPasskeyToken)" :disabled="credentialBusy || passkeyBusy !== ''"
+              @verified="(proof: string) => { stepPasskeyToken = proof; ssoProof = proof }" />
             <template v-if="!stepPasskeyToken">
-              <label class="text-xs text-neutral-600">
+              <label v-if="passwordAllowed" class="text-xs text-neutral-600">
                 {{ t('reports.submissions.current_password') }}
                 <input v-model="stepPassword" type="password" autocomplete="current-password"
                   class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
               </label>
-              <label class="text-xs text-neutral-600">
+              <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="text-xs text-neutral-600">
                 {{ t('reports.submissions.totp_optional') }}
                 <input v-model="stepTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
                   class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
               </label>
             </template>
-            <p class="sm:col-span-2 text-xs text-neutral-500">{{ t('reports.submissions.step_up_hint') }}</p>
+            <p v-if="passwordAllowed" class="sm:col-span-2 text-xs text-neutral-500">{{ t('reports.submissions.step_up_hint') }}</p>
             <p v-if="credentialStepUpMissing" class="sm:col-span-2 text-xs text-warning-700">
               {{ credentialStepUpMissing }}
             </p>
@@ -2156,12 +2892,12 @@ onMounted(async () => {
                   {{ t('reports.submissions.ik_mpsv_warning') }}
                 </div>
                 <div class="mt-3 flex flex-wrap gap-2">
-                  <button type="button" :class="btnOutlineSm(credential.enabled_for_supplier ? 'warning' : 'success')"
+                  <button v-if="!auth.crossSupplierCopyDisabled" type="button" :class="btnOutlineSm(credential.enabled_for_supplier ? 'warning' : 'success')"
                     :disabled="credentialBusy || (credential.enabled_for_supplier && credential.linked_supplier_profiles_count > 0)"
                     @click="toggleCredential(credential)">
                     {{ credential.enabled_for_supplier ? t('reports.submissions.disable_for_company') : t('reports.submissions.enable_for_company') }}
                   </button>
-                  <button type="button" :class="btnOutlineSm('danger')" :disabled="credentialBusy || credential.linked_profiles_count > 0" @click="deleteCredential(credential)">
+                  <button v-if="!clientScope" type="button" :class="btnOutlineSm('danger')" :disabled="credentialBusy || credential.linked_profiles_count > 0" @click="deleteCredential(credential)">
                     {{ t('common.delete') }}
                   </button>
                 </div>
@@ -2169,7 +2905,28 @@ onMounted(async () => {
             </div>
           </div>
 
-          <div class="border-t border-neutral-200 pt-5">
+          <form v-if="clientScope" class="border-t border-neutral-200 pt-5 space-y-3" @submit.prevent="uploadOwnCredential">
+            <h3 class="font-medium text-sm">{{ t('reports.submissions.own_certificate_title') }}</h3>
+            <p class="text-xs text-neutral-500">{{ t('reports.submissions.own_certificate_hint') }}</p>
+            <label class="block text-sm">
+              {{ t('reports.submissions.own_certificate_file') }}
+              <input type="file" accept=".p12,.pfx" required class="block mt-1 w-full text-sm"
+                @change="credentialFile = ($event.target as HTMLInputElement).files?.[0] ?? null">
+            </label>
+            <label class="block text-sm">
+              {{ t('reports.submissions.own_certificate_label') }}
+              <input v-model="credentialLabel" type="text" maxlength="120" class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
+            </label>
+            <label class="block text-sm">
+              {{ t('reports.submissions.own_certificate_password') }}
+              <input v-model="credentialPfxPassword" type="password" autocomplete="new-password" class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
+            </label>
+            <button type="submit" :class="btnFilled('primary')" :disabled="credentialBusy || !credentialFile || !!credentialStepUpMissing">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload"/></svg>
+              {{ t('reports.submissions.own_certificate_upload') }}
+            </button>
+          </form>
+          <div v-else class="border-t border-neutral-200 pt-5">
             <h3 class="font-medium text-sm">{{ t('reports.submissions.upload_moved_title') }}</h3>
             <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.upload_moved_hint') }}</p>
             <RouterLink to="/admin/electronic-signatures" :class="btnOutline('primary')" class="mt-3"
@@ -2228,7 +2985,7 @@ onMounted(async () => {
               <span>{{ t('reports.submissions.resolve_not_submitted_check') }}</span>
             </label>
           </template>
-          <div v-if="hasPasskey" class="flex flex-wrap items-center gap-3">
+          <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(recoveryPasskeyToken)" class="flex flex-wrap items-center gap-3">
             <div v-if="recoveryPasskeyToken" class="text-sm font-medium text-success-600">
               ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
             </div>
@@ -2240,16 +2997,20 @@ onMounted(async () => {
                 </svg>
                 {{ passkeyBusy === 'recovery' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
               </button>
-              <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+              <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
             </template>
             <p v-else class="text-sm text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
           </div>
+          <SsoStepUpOption v-if="ssoVerified(recoveryPasskeyToken) || !recoveryPasskeyToken"
+            operation="epo.certificate" :context="`${SSO_SCOPE}:recovery:${recoveryMode}:${expandedId}`"
+            :verified="ssoVerified(recoveryPasskeyToken)" :disabled="directBusy || passkeyBusy !== ''"
+            @verified="(proof: string) => { recoveryPasskeyToken = proof; ssoProof = proof }" />
           <template v-if="!recoveryPasskeyToken">
-            <label class="block text-sm">
+            <label v-if="passwordAllowed" class="block text-sm">
               {{ t('reports.submissions.current_password') }}
               <input v-model="recoveryPassword" type="password" autocomplete="current-password" class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
-            <label class="block text-sm">
+            <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="block text-sm">
               {{ t('reports.submissions.totp_optional') }}
               <input v-model="recoveryTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
@@ -2260,7 +3021,7 @@ onMounted(async () => {
           <button
             type="button"
             :class="btnFilled(recoveryMode === 'confirmation' ? 'warning' : recoveryMode === 'state_password' ? 'primary' : 'danger')"
-            :disabled="directBusy || !recoveryStepUpReady || (recoveryMode === 'confirmation' ? !recoveryFile : recoveryMode === 'not_submitted' ? (!recoveryVerified || recoveryNote.trim().length < 10) : false)"
+            :disabled="directBusy || !recoveryStepUpReady || (recoveryMode === 'confirmation' ? !recoveryFile : recoveryMode === 'not_submitted' ? (!recoveryVerified || !recoveryNote.trim()) : false)"
             @click="confirmRecovery"
           >
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -2319,10 +3080,21 @@ onMounted(async () => {
           >
             {{ t(submitEnvironment === 'test' ? 'reports.submissions.submit_direct_sandbox_warning' : 'reports.submissions.submit_direct_legal_warning') }}
           </div>
+          <div v-if="submitMode === 'submit' && submitBlockingHandoff"
+            class="rounded-lg border border-warning-500/30 bg-warning-50 p-3 text-sm text-warning-800 space-y-2">
+            <p>{{ t('reports.submissions.supersede_handoff_warning', {
+              status: lifecycleLabel(submitBlockingHandoff.status),
+              until: formatDate(submitBlockingHandoff.handoff_expires_at),
+            }) }}</p>
+            <label class="flex items-start gap-2 font-medium">
+              <input v-model="submitSupersedeConfirmed" type="checkbox" class="mt-0.5">
+              <span>{{ t('reports.submissions.supersede_handoff_confirm') }}</span>
+            </label>
+          </div>
           <div v-else class="rounded-lg border border-primary-500/30 bg-primary-50 p-3 text-sm text-primary-800">
             {{ t('reports.submissions.direct_test_signature_warning') }}
           </div>
-          <div v-if="hasPasskey" class="flex flex-wrap items-center gap-3">
+          <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(submitPasskeyToken)" class="flex flex-wrap items-center gap-3">
             <div v-if="submitPasskeyToken" class="text-sm font-medium text-success-600">
               ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
             </div>
@@ -2334,17 +3106,21 @@ onMounted(async () => {
                 </svg>
                 {{ passkeyBusy === 'submit' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
               </button>
-              <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+              <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
             </template>
             <p v-else class="text-sm text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
           </div>
+          <SsoStepUpOption v-if="ssoVerified(submitPasskeyToken) || !submitPasskeyToken"
+            operation="epo.certificate" :context="`${SSO_SCOPE}:${submitMode}:${expandedId}`"
+            :verified="ssoVerified(submitPasskeyToken)" :disabled="directBusy || passkeyBusy !== ''"
+            @verified="(proof: string) => { submitPasskeyToken = proof; ssoProof = proof }" />
           <template v-if="!submitPasskeyToken">
-            <label class="block text-sm">
+            <label v-if="passwordAllowed" class="block text-sm">
               {{ t('reports.submissions.current_password') }}
               <input v-model="submitPassword" type="password" autocomplete="current-password"
                 class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
-            <label class="block text-sm">
+            <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="block text-sm">
               {{ t('reports.submissions.totp_optional') }}
               <input v-model="submitTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
                 class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
@@ -2356,7 +3132,7 @@ onMounted(async () => {
           <button
             type="button"
             :class="btnFilled(submitMode === 'test' || submitEnvironment === 'test' ? 'primary' : 'danger')"
-            :disabled="directBusy || !submitStepUpReady"
+            :disabled="directBusy || !submitStepUpReady || (submitMode === 'submit' && !!submitBlockingHandoff && !submitSupersedeConfirmed)"
             @click="confirmDirectOperation"
           >
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">

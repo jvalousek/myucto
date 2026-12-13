@@ -1,28 +1,48 @@
 <script setup lang="ts">
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode } from '@/api/errors'
+import { usePayrollServerMessage } from './payrollServerMessage'
 import {
   payrollApi,
   type PayrollJmhzTransportAttempt,
   type PayrollJmhzTransportPoll,
   type PayrollJmhzTransportEnvironment,
   type PayrollRegistrationPreview,
+  type PayrollRegistrationMode,
   type PayrollRegistrationEvent,
   type PayrollRegistrationEventInput,
   type PayrollRegistrationEventInteraction,
   type PayrollRegistrationSubmission,
+  type PayrollRegistrationCurrent,
   type PayrollRegistrationA1Address,
   type PayrollRegistrationA1Draft,
+  type PayrollRegistrationA1ForeignInsurance,
   type PayrollRegistrationA1Problem,
   type PayrollRegistrationA1Profile,
   type PayrollRegistrationA1ProfilePayload,
   type PayrollRegistrationChangeDetection,
   type PayrollRegistrationChangeProposal,
+  type PayrollRegistrationWarning,
   type PayrollEmploymentJmhzEvidenceOptions,
   type PayrollJmhzMunicipalityOption,
+  type PayrollTerminationA2Prefill,
+  type PayrollRegistrationMissingItem,
+  type PayrollRegistrationProblemTarget,
 } from '@/api/payroll'
+import {
+  registrationItemLabel,
+  registrationMissingItems,
+} from './registrationMissingItems'
+import { registrationA1FieldLabel } from './registrationA1FieldLabels'
+import {
+  registrationErrorBeforeStart,
+  registrationRemediation,
+  registrationTooEarly,
+} from './registrationRemediation'
+import { usePersonCardSaveSection } from './personCardSave'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
@@ -33,22 +53,65 @@ import { loadPayrollJmhzOptions } from '@/composables/usePayrollJmhzOptions'
 import { healthInsurerOptions, isHealthInsurerCode } from '@/utils/healthInsurers'
 import { fieldSelector, revealField } from '@/utils/revealField'
 import DateInput from '@/components/ui/DateInput.vue'
+import ProductionSendConfirmDialog from '@/components/payroll/ProductionSendConfirmDialog.vue'
+import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 
 const props = defineProps<{
   employmentId: number
   personId?: number
   canWrite: boolean
+  /** Podklady A2 odvozené ze záznamu „Skončení vztahu" na kartě vztahu. */
+  a2Prefill?: PayrollTerminationA2Prefill | null
+  /** Den skončení vztahu z karty (předvyplní skutečné datum skončení v A2). */
+  terminationEndDate?: string | null
+  /** Zvýší se po každém uložení kmenových dat osoby nebo vztahu (UI-26). */
+  masterDataVersion?: number
 }>()
 
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
+const { errorMessage: serverErrorMessage } = usePayrollServerMessage()
+const {
+  request: sendConfirmRequest,
+  confirmProductionSend,
+  settle: settleSendConfirm,
+} = useProductionSendConfirm()
 const busy = ref(false)
 const error = ref('')
+const errorCode = ref('')
+/**
+ * Všechny chybějící údaje z odmítnuté přípravy — server je posílá najednou,
+ * každý s adresou pole. Seznam nahrazuje dřívější jednu větu, po jejímž
+ * vyřešení vyskočila další.
+ */
+const errorProblems = ref<PayrollRegistrationMissingItem[]>([])
+/**
+ * Český zaměstnanec před nástupem: výchozí je částečné přihlášení (P1), plnou
+ * registraci A1 volí účetní výslovně. Volba se ukáže, až server řekne, že
+ * pro vztah přichází v úvahu (`before_start_choice` v náhledu).
+ */
+const registrationMode = ref<PayrollRegistrationMode>('auto')
+const beforeStartChoice = ref(false)
+/**
+ * Zaměstnanec začal pracovat bez ohlášení: lhůta přihlášení je osm dnů od
+ * prvního plnění (§ 19 odst. 1 písm. b) zákona č. 323/2025 Sb.). Volba se
+ * nabídne až u přímé plné registrace po nástupu.
+ */
+const startNotKnownInAdvance = ref(false)
 const preview = ref<PayrollRegistrationPreview | null>(null)
 const submission = ref<PayrollRegistrationSubmission | null>(null)
 const showXml = ref(false)
-const environment = ref<PayrollJmhzTransportEnvironment>('test')
-const transport = ref<PayrollJmhzTransportPoll | null>(null)
-const transportBusy = ref<'send' | 'poll' | 'close' | null>(null)
+/*
+ * Výchozí je vždy produkce a volba se schválně NEpamatuje (rozhodnutí
+ * uživatele): po obnovení stránky se vrací produkce. Ručně zvolený Test je
+ * zato zřetelně vidět u tlačítek i v oznámení pod hlavičkou.
+ */
+const environment = ref<PayrollJmhzTransportEnvironment>('production')
+const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
+const transport =ref<PayrollJmhzTransportPoll | null>(null)
+const transportBusy = ref<'send' | 'poll' | 'close' | 'reprepare' | null>(null)
+/** Odeslání odmítlo zastaralý formát věty (REGZEC25 od 24. 12. 2026). */
+const staleSendRejected = ref(false)
 const transportMessage = ref('')
 const changeDetection = ref<PayrollRegistrationChangeDetection | null>(null)
 const changesBusy = ref(false)
@@ -56,10 +119,14 @@ const changeError = ref('')
 const proposalBusy = ref<number | null>(null)
 const dismissOpenFor = ref<number | null>(null)
 const dismissNotes = ref<Record<number, string>>({})
+/** Platnost změny podle návrhu; účetní ji před ohlášením smí přepsat. */
+const fileEffectiveOn = ref<Record<number, string>>({})
 const events = ref<PayrollRegistrationEvent[]>([])
 const eventsBusy = ref(false)
 const eventSaving = ref(false)
 const eventError = ref('')
+const eventErrorCode = ref('')
+const a2OverrideReason = ref('')
 const selectedEventId = ref<number | null>(null)
 const eventFormOpen = ref(false)
 const eventInteraction = ref<PayrollRegistrationEventInteraction>('termination')
@@ -67,6 +134,8 @@ const effectiveOn = ref('')
 const sourceReference = ref('')
 const sourceSubmissionId = ref<number | null>(null)
 const discoveredOn = ref('')
+/** A3: den, kdy se zaměstnavatel o změně dozvěděl; prázdné = den platnosti. */
+const learnedOn = ref('')
 const newVariableSymbol = ref('')
 const deltaField = ref('title_prefix')
 const deltaValue = ref('')
@@ -95,13 +164,23 @@ const unemploymentMode = ref<
 const earlyTerminationReason = ref('')
 const averageNetEarnings = ref('')
 const pensionPeriods = ref([{ from: '', to: '' }])
-const employmentType = ref<'omit' | '1' | '2'>('omit')
+const employmentType = ref<'omit' | '1' | '2' | '3' | '4'>('omit')
 const terminationReason = ref('')
 const entitlement = ref<'omit' | 'yes' | 'no'>('omit')
 const paidInFull = ref<'yes' | 'no'>('no')
 const settlementAmountKind = ref('replacement')
 const settlementAmount = ref('')
 const notStartedConfirmed = ref(false)
+/**
+ * Důvod storna A8. Nenastoupení má osmidenní lhůtu a obejde se bez přílohy;
+ * jiný důvod (chybný variabilní symbol, druh činnosti…) lhůtu nemá, ale ČSSZ
+ * ho zpracuje jen s písemným zdůvodněním v příloze.
+ */
+const cancellationReason = ref<'not_started' | 'other'>('not_started')
+const cancellationAttachment = ref<{ name: string, data_base64: string } | null>(null)
+const cancellationAttachmentDescription = ref('')
+/** A2 u zaměstnance z ONZ: ručně zapsané OIČ/ID PPV ověřená v Seznamu zaměstnanců ČSSZ. */
+const identifiersVerifiedInCsszList = ref(false)
 const a1ProfileOpen = ref(false)
 const a1ProfileLoading = ref(false)
 const a1ProfileSaving = ref(false)
@@ -112,6 +191,8 @@ const a1Checking = ref(false)
  * klávesnice, tedy dřív, než účetní stihne projít zbytek seznamu.
  */
 const a1Problems = ref<PayrollRegistrationA1Problem[]>([])
+/** Varování, která podání neblokují — překryv vztahů se stejným druhem činnosti. */
+const a1Warnings = ref<PayrollRegistrationWarning[]>([])
 const a1Checked = ref(false)
 const a1ProfileError = ref('')
 const a1ProfileErrorCode = ref('')
@@ -139,6 +220,41 @@ function emptyA1Address(): PayrollRegistrationA1Address {
     country_code: null,
     ruian_point: null,
   }
+}
+
+/** Číselník CIS Sektor (účel zahraničního pojištění). */
+const FOREIGN_INSURANCE_SECTORS = ['01', '02', '03', '04', '05', '06', '07', '08'] as const
+/** Lhůta A2/A8 zkrácená o oznámení úřadu práce u cizince s povolením nebo kartou (§ 88 ZoZ). */
+const FOREIGN_PERMIT_RULESET_ID = 'cz-regzec-foreign-permit-labour-office-2026-07.v1'
+
+function emptyA1ForeignInsurance(): PayrollRegistrationA1ForeignInsurance {
+  return {
+    current: null,
+    name: null,
+    street: null,
+    house_number: null,
+    orientation_number: null,
+    postal_code: null,
+    city: null,
+    country_code: null,
+    identifier: null,
+    sector: null,
+  }
+}
+
+/**
+ * Oddíl cizozemského nositele pojištění existuje ve formuláři vždy u varianty
+ * OST (u druhu činnosti „N" je povinný, jinde nepovinný). Server klíč vrací jen
+ * u vyplněného oddílu, takže se prázdný oddíl dopočítá — před výpočtem
+ * výchozího stavu formuláře, ať ho nezaložení nemarkuje jako změnu.
+ */
+function withForeignInsuranceSection(
+  payload: PayrollRegistrationA1ProfilePayload,
+): PayrollRegistrationA1ProfilePayload {
+  if (a1IsFull.value && !payload.foreign_insurance) {
+    payload.foreign_insurance = emptyA1ForeignInsurance()
+  }
+  return payload
 }
 
 function emptyA1Profile(): PayrollRegistrationA1ProfilePayload {
@@ -242,7 +358,7 @@ interface A1LocalDraft {
 const a1DraftStorageKey = computed(() => {
   let supplier = '0'
   try {
-    supplier = localStorage.getItem('myinvoice.current_supplier_id') ?? '0'
+    supplier = requestSupplierId() ?? '0'
   } catch {
     supplier = '0'
   }
@@ -301,7 +417,9 @@ function discardA1LocalDraft(): void {
 function restoreA1LocalDraft(): void {
   const draft = a1LocalDraft.value
   if (draft === null) return
-  a1Form.value = JSON.parse(JSON.stringify(draft.payload)) as PayrollRegistrationA1ProfilePayload
+  a1Form.value = withForeignInsuranceSection(
+    JSON.parse(JSON.stringify(draft.payload)) as PayrollRegistrationA1ProfilePayload,
+  )
   if (a1Draft.value !== null) {
     a1Form.value.effective_on = a1Draft.value.effective_on
     a1Form.value.row_version = a1Draft.value.row_version
@@ -348,10 +466,26 @@ function a1Missing(path: string): string | null {
   return a1MissingByField.value[path] ?? null
 }
 
+/**
+ * Hláška problému pole A1 v jazyce UI. Česká věta serveru je bohatší (říká
+ * i kde se údaj vyplňuje), proto zůstává v češtině; v jiném jazyce se hláška
+ * složí z jazykově nezávislého klíče a parametrů. Bez klíče zůstane věta serveru.
+ */
+function a1ProblemText(problem: PayrollRegistrationA1Problem): string {
+  const key = problem.message_key
+    ? `payroll.people.registration.a1.problem.${problem.message_key}`
+    : ''
+  if (locale.value === 'cs' || key === '' || !te(key)) return problem.message
+  return t(key, {
+    field: problem.field ? registrationA1FieldLabel(problem.field, t) : '',
+    ...(problem.params ?? {}),
+  })
+}
+
 const a1ProblemsByField = computed(() => {
   const map: Record<string, string> = {}
   for (const problem of a1Problems.value) {
-    if (problem.field !== null) map[problem.field] ??= problem.message
+    if (problem.field !== null) map[problem.field] ??= a1ProblemText(problem)
   }
   return map
 })
@@ -438,6 +572,56 @@ const a1InsurerOptions = computed(() => {
   return options
 })
 
+/**
+ * Postavení v zaměstnání — jen čtyřmístné kódy NKPZ (ČSSZ kratší odmítá).
+ * U druhu činnosti 15 a 16 číselník podle EDV zužuje na 1341 a 1342. Uložený
+ * kód mimo nabídku (dřív se ukládaly dva znaky) se ukáže označený, aby ho
+ * první uložení tiše nesmazalo. U dřívějšího nástupu se zobrazí tehdy platný název.
+ */
+const a1EmploymentStatusOptions = computed(() => {
+  const activity = a1Form.value.employment.activity_code
+  const restricted = activity === '15' || activity === '16' ? ['1341', '1342'] : null
+  const start = a1Form.value.employment.actual_start_on
+  const revision = jmhzOptions.value?.employment_status_revision
+  const source = a1FromNextVintage.value
+    ? jmhzOptions.value?.from_2027?.employment_status_codes
+    : revision && isIsoDate(start) && start >= revision.effective_from
+      ? revision.options
+      : jmhzOptions.value?.employment_status_codes
+  const options = (source ?? [])
+    .filter(option => restricted === null || restricted.includes(option.code))
+    .map(option => ({ code: option.code, label: `${option.code} · ${option.label}` }))
+  const current = a1Form.value.employment.employment_status_code?.trim() ?? ''
+  if (current !== '' && !options.some(option => option.code === current)) {
+    options.unshift({
+      code: current,
+      label: t('payroll.people.registration.a1.code_unknown', { code: current }),
+    })
+  }
+  return options
+})
+
+/**
+ * Bližší určení PPV: vybírat mezi 1–3 jde jen u druhu činnosti 1 až 9, jinde
+ * je „1 (žádné)" a u druhu 10 se neuvádí vůbec.
+ */
+const a1RelationshipDetailOptions = computed(() => {
+  const all = jmhzOptions.value?.relationship_detail_codes ?? []
+  const activity = a1Form.value.employment.activity_code
+  if (activity === null || activity === '') return all
+  if (activity === '10') return []
+  return /^[1-9]$/.test(activity) ? all : all.filter(option => option.code === '1')
+})
+
+/**
+ * „Práce probíhá převážně" (10258) patří jen zaměstnavateli na chráněném trhu
+ * práce a zaměstnanci se zdravotním omezením; jinde ji ČSSZ nepřijme.
+ */
+const a1PrevailingWorkplaceApplies = computed(
+  () => a1Draft.value?.protected_labor_market === true
+    && (a1Form.value.facts?.health_restrictions.length ?? 0) > 0,
+)
+
 const a1AddressFields: {
   key: keyof PayrollRegistrationA1Address
   label: string
@@ -451,9 +635,48 @@ const a1AddressFields: {
   { key: 'ruian_point', label: 'payroll.people.registration.a1.address.ruian_point' },
 ]
 
-const a1PayloadPreview = computed(
-  () => JSON.stringify(blankToNull(a1Form.value), null, 2),
-)
+/**
+ * „Co odesíláme" jako čitelný seznam, ne syrový JSON.
+ *
+ * Náhled ukazoval celý objekt formuláře (`"attachments": [], "employment":
+ * {"activity_code": "1" …`) — účetní z něj nepoznala, co je vyplněné, a klíče
+ * neznala. Teď jsou tu jen vyplněné položky s TÝMIŽ popisky jako u polí.
+ */
+const a1PayloadRows = computed(() => {
+  const rows: { path: string, label: string, value: string }[] = []
+  const visit = (value: unknown, path: string): void => {
+    if (value === null || value === undefined) return
+    if (Array.isArray(value)) {
+      if (path === 'attachments') {
+        for (const attachment of value as { name?: string }[]) {
+          rows.push({ path, label: registrationA1FieldLabel(path, t), value: attachment.name ?? '—' })
+        }
+        return
+      }
+      if (value.length > 0) {
+        rows.push({ path, label: registrationA1FieldLabel(path, t), value: String(value.length) })
+      }
+      return
+    }
+    if (typeof value === 'object') {
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        visit(item, path === '' ? key : `${path}.${key}`)
+      }
+      return
+    }
+    if (typeof value === 'string' && value.trim() === '') return
+    rows.push({
+      path,
+      label: registrationA1FieldLabel(path, t),
+      value: typeof value === 'boolean'
+        ? t(value ? 'common.yes' : 'common.no')
+        : String(value),
+    })
+  }
+  const { effective_on: _effectiveOn, row_version: _rowVersion, ...payload } = blankToNull(a1Form.value)
+  visit(payload, '')
+  return rows
+})
 
 /**
  * Adresa pobytu v ČR má stát předvyplněný na CZ — „v ČR" je přímo v názvu
@@ -514,7 +737,7 @@ function a1CodeOptions(
 ): Array<{ value: string; label: string }> {
   const options = (list ?? []).map(option => ({
     value: option.code,
-    label: `${option.code} — ${option.label}`,
+    label: `${option.code} - ${option.label}`,
   }))
   const trimmed = current?.trim() ?? ''
   if (trimmed !== '' && !options.some(option => option.value === trimmed)) {
@@ -525,6 +748,52 @@ function a1CodeOptions(
   }
   return options
 }
+
+/** První den, od kterého ČSSZ přijímá hodnoty číselníků EDV 1.5.0.3 (REGZEC27). */
+const FIRST_2027_EVENT_DATE = '2027-01-01'
+/** Státní zaměstnanci vykonávají od tohoto dne práci v pracovním poměru (zákon č. 195/2026 Sb.). */
+const STATE_EMPLOYEES_EMPLOYMENT_FROM = '2026-11-01'
+
+function isIsoDate(value: string | null | undefined): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(value)
+}
+
+/** Nástup z formuláře A1 rozhoduje o ročníku věty, a tím o nabídce číselníků. */
+const a1FromNextVintage = computed(() => {
+  const start = a1Form.value.employment.actual_start_on
+  return isIsoDate(start) && start >= FIRST_2027_EVENT_DATE
+})
+
+/** Důvody volného přístupu: od 1. 1. 2027 přibývají 22 a 23. */
+const freeAccessReasonOptions = computed(() => [
+  ...(jmhzOptions.value?.foreign_worker_free_access_reason_codes ?? []),
+  ...(a1FromNextVintage.value ? jmhzOptions.value?.from_2027?.free_access_reason_codes ?? [] : []),
+])
+
+/** Skončení od 1. 1. 2027 zná i služební poměr podle zákonů č. 361/2003 a 221/1999 Sb. */
+const a2FromNextVintage = computed(
+  () => isIsoDate(effectiveOn.value) && effectiveOn.value >= FIRST_2027_EVENT_DATE,
+)
+
+const a2ServiceReasonOptions = computed(() =>
+  (jmhzOptions.value?.from_2027?.service_termination_reasons ?? [])
+    .filter(option => option.employment_types.includes(employmentType.value))
+    .map(option => ({ code: option.code, label: option.label })),
+)
+
+/**
+ * Státní zaměstnanci od 1. 11. 2026 (zákon č. 195/2026 Sb.): měkké upozornění
+ * podle zvoleného druhu zaměstnání. Nikdy nic nezakazuje, režim vztahu z dat
+ * nepoznáme.
+ */
+const stateEmployeeWarning = computed<'service_1_11' | 'service_after' | null>(() => {
+  if (unemploymentMode.value !== 'provided' || employmentType.value !== '2') return null
+  if (!isIsoDate(effectiveOn.value) || effectiveOn.value < STATE_EMPLOYEES_EMPLOYMENT_FROM) return null
+  if (effectiveOn.value === STATE_EMPLOYEES_EMPLOYMENT_FROM) {
+    return terminationReason.value === '5' ? null : 'service_1_11'
+  }
+  return 'service_after'
+})
 
 const selectedMunicipality = computed(() => {
   const code = a1Form.value.employment.workplace_municipality_code
@@ -544,6 +813,30 @@ async function searchMunicipalities(query: string): Promise<void> {
     municipalityOptions.value = []
   } finally {
     municipalitiesLoading.value = false
+  }
+}
+
+/**
+ * Obec pracoviště z kódu obce, který přišel ze vztahu.
+ *
+ * Návrh A1 přebíral ze sjednaných podmínek jen kód obce, název ne — pole
+ * „Obec pracoviště" zůstalo prázdné s hláškou „aplikace tento údaj nevede"
+ * a výběr kódu obce neměl popisek, takže hledání „Praha" se hned po první
+ * odpovědi samo vynulovalo. Název se dohledá v TÉMŽ číselníku obcí, ze
+ * kterého se vybírá na kartě vztahu; když se nenajde, pole zůstane prázdné.
+ */
+async function fillWorkplaceCityFromCode(): Promise<void> {
+  const employment = a1Form.value.employment
+  const code = employment.workplace_municipality_code?.trim() ?? ''
+  if (code === '' || (employment.workplace_city ?? '').trim() !== '') return
+  try {
+    const found = (await payrollApi.searchJmhzMunicipalities(code, 5))
+      .find(option => option.code === code)
+    if (found === undefined) return
+    employment.workplace_city = found.label
+    municipalityOptions.value = [found]
+  } catch {
+    /* číselník nedostupný — pole zůstane k vyplnění ručně */
   }
 }
 
@@ -592,6 +885,7 @@ async function loadA1Profile(): Promise<void> {
     const view = await payrollApi.employmentRegistrationA1Profile(props.employmentId)
     a1Draft.value = view.draft
     a1Stored.value = view.profile
+    a1Warnings.value = view.warnings ?? []
     // Formulář dostane VLASTNÍ kopii: psaní do sdílené odpovědi přepisovalo
     // i návrh z kmenových dat, na který se vrací „Vrátit návrh z kmenových dat".
     a1Form.value = JSON.parse(JSON.stringify(
@@ -599,14 +893,19 @@ async function loadA1Profile(): Promise<void> {
     )) as PayrollRegistrationA1ProfilePayload
     a1Form.value.effective_on = view.draft.effective_on
     a1Form.value.row_version = view.draft.row_version
+    withForeignInsuranceSection(a1Form.value)
+    await fillWorkplaceCityFromCode()
     a1Baseline.value = a1Comparable(a1Form.value)
     a1LocalDraftArmed.value = false
     const local = readA1LocalDraft()
-    a1LocalDraft.value = local !== null && a1Comparable(local.payload) !== a1Baseline.value
+    a1LocalDraft.value = local !== null
+      && a1Comparable(withForeignInsuranceSection(
+        JSON.parse(JSON.stringify(local.payload)) as PayrollRegistrationA1ProfilePayload,
+      )) !== a1Baseline.value
       ? local
       : null
   } catch (exception) {
-    a1ProfileError.value = apiErrorMessage(
+    a1ProfileError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.a1.load_failed'),
     )
@@ -618,14 +917,15 @@ async function loadA1Profile(): Promise<void> {
 function a1ResetToSuggestion(): void {
   const draft = a1Draft.value
   if (draft === null) return
-  a1Form.value = blankToNull(JSON.parse(
+  a1Form.value = withForeignInsuranceSection(blankToNull(JSON.parse(
     JSON.stringify(draft.suggested),
-  ) as PayrollRegistrationA1ProfilePayload)
+  ) as PayrollRegistrationA1ProfilePayload))
   a1ProfileMessage.value = ''
 }
 
-async function saveA1Profile(): Promise<void> {
-  if (!props.canWrite || a1ProfileSaving.value) return
+async function saveA1Profile(): Promise<boolean> {
+  if (!props.canWrite || a1ProfileSaving.value) return false
+  let succeeded = false
   a1ProfileSaving.value = true
   a1ProfileError.value = ''
   a1ProfileErrorCode.value = ''
@@ -650,7 +950,7 @@ async function saveA1Profile(): Promise<void> {
     a1ProfileMessage.value = profile.status === 'draft'
       ? t('payroll.people.registration.a1.saved_draft', {
         count: a1Problems.value.length,
-      })
+      }, a1Problems.value.length)
       : t('payroll.people.registration.a1.saved')
     resetPreparedFiling()
     await loadA1Profile()
@@ -670,9 +970,10 @@ async function saveA1Profile(): Promise<void> {
       const writable = a1WritebackWritable.value.map(item => item.field)
       if (writable.length > 0) await writeA1MasterData(writable)
     }
+    succeeded = true
   } catch (exception) {
     a1ProfileErrorCode.value = apiErrorCode(exception)
-    a1ProfileError.value = apiErrorMessage(
+    a1ProfileError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.a1.save_failed'),
     )
@@ -687,7 +988,24 @@ async function saveA1Profile(): Promise<void> {
   } finally {
     a1ProfileSaving.value = false
   }
+  return succeeded
 }
+
+/*
+ * Na kartě osoby se profil A1 ukládá společnou lištou dole jako každá jiná
+ * sekce; Kontrola a Vrátit návrh zůstávají u formuláře, protože nic neukládají.
+ */
+const { managed: a1Managed } = usePersonCardSaveSection({
+  label: () => t('payroll.people.card_save.a1_profile'),
+  dirty: () => props.canWrite
+    && a1ProfileOpen.value
+    && !a1ProfileLoading.value
+    && a1Baseline.value !== ''
+    && a1Comparable(a1Form.value) !== a1Baseline.value,
+  save: saveA1Profile,
+  discard: () => { void loadA1Profile() },
+  focus: () => a1ErrorPanel.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }),
+})
 
 /**
  * Kontrola úplnosti. Nic neukládá a nic neblokuje — jen označí pole, na
@@ -706,15 +1024,16 @@ async function checkA1Profile(): Promise<void> {
       blankToNull(a1Form.value),
     )
     a1Problems.value = result.problems
+    a1Warnings.value = result.warnings ?? a1Warnings.value
     a1Checked.value = true
     a1ProfileMessage.value = result.complete
       ? t('payroll.people.registration.a1.check_complete')
       : t('payroll.people.registration.a1.check_incomplete', {
         count: result.problems.length,
-      })
+      }, result.problems.length)
   } catch (exception) {
     a1ProfileErrorCode.value = apiErrorCode(exception)
-    a1ProfileError.value = apiErrorMessage(
+    a1ProfileError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.a1.check_failed'),
     )
@@ -831,6 +1150,17 @@ const A1_GAP_ALIAS: Record<string, string> = {
   permanent_address: 'permanent_address.street',
 }
 
+/** Sjednané podmínky vztahu — tam se mění druh činnosti. */
+function warningEmploymentTarget(employmentId: number) {
+  const query: Record<string, string> = {
+    employment: String(employmentId),
+    panel: 'employment_terms',
+  }
+  if (props.personId !== undefined) query.person = String(props.personId)
+
+  return { name: 'payroll-people', query }
+}
+
 /** Panel karty osoby pro položky, které na tomhle formuláři nejsou. */
 function a1GapPanel(field: string): string | null {
   if (field === 'identity' || field.startsWith('identity.')) {
@@ -929,7 +1259,7 @@ async function writeA1MasterData(fields: string[]): Promise<void> {
   } catch (exception) {
     a1WritebackProblems.value = [{
       label: t('payroll.people.registration.a1.master_data_title'),
-      reason: apiErrorMessage(
+      reason: serverErrorMessage(
         exception,
         t('payroll.people.registration.a1.master_data_failed'),
       ),
@@ -940,14 +1270,47 @@ async function writeA1MasterData(fields: string[]): Promise<void> {
 }
 
 const deltaFieldOptions = computed(() => eventInteraction.value === 'correction'
-  ? ['title_prefix', 'tax_residency', 'relationship_detail_code', 'highest_education_code']
-  : ['title_prefix', 'contact_address', 'tax_residency', 'relationship_detail_code', 'health_insurance_code'])
+  ? ['title_prefix', 'tax_residency', 'relationship_detail_code', 'highest_education_code', 'actual_start_on']
+  : [
+      'title_prefix', 'contact_address', 'tax_residency', 'relationship_detail_code',
+      'health_insurance_code', 'highest_education_code',
+    ])
+
+/**
+ * Rozsah změny A3. `single` = jeden změněný údaj (formulář níž), `full` a
+ * `minimal` = dohlášení údajů zaměstnance přihlášeného dřív přes ONZ — skládá
+ * se na serveru z uloženého profilu A1, formulář nic dalšího nevyplňuje.
+ * Do 10009 jde den odeslání, proto se datum předvyplní dneškem.
+ */
+const changeScope = ref<'single' | 'full' | 'minimal'>('single')
+const isCompletion = computed(
+  () => eventInteraction.value === 'change' && changeScope.value !== 'single',
+)
+
+function localToday(): string {
+  const now = new Date()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${now.getFullYear()}-${month}-${day}`
+}
+
+async function openCompletion(): Promise<void> {
+  eventInteraction.value = 'change'
+  // Změna druhu události formulář vynuluje (watch níž) — předvyplnit až po něm.
+  await nextTick()
+  resetEventForm()
+  changeScope.value = 'full'
+  effectiveOn.value = localToday()
+  eventFormOpen.value = true
+}
 
 const selectedEvent = computed(() => events.value.find(
   event => event.id === selectedEventId.value,
 ) ?? null)
 
-const sourceReferenceRequired = computed(() => eventInteraction.value !== 'termination')
+const sourceReferenceRequired = computed(
+  () => eventInteraction.value !== 'termination' && !isCompletion.value,
+)
 
 const deltaValueReady = computed(() => {
   if (deltaField.value === 'contact_address') {
@@ -993,9 +1356,11 @@ const eventCanSave = computed(() => {
   ) return false
   if (sourceReferenceRequired.value && sourceReference.value.trim() === '') return false
   if (eventInteraction.value === 'termination') return a2Ready.value
+  if (isCompletion.value) return true
   if (eventInteraction.value === 'change') return deltaValueReady.value
   if (eventInteraction.value === 'correction') {
     return deltaValueReady.value
+      && (!correctionNeedsAttachment.value || cancellationAttachment.value !== null)
       && discoveredOn.value !== ''
       && sourceSubmissionId.value !== null
       && sourceSubmissionId.value > 0
@@ -1014,7 +1379,9 @@ const eventCanSave = computed(() => {
   if (eventInteraction.value === 'cancellation') {
     return sourceSubmissionId.value !== null
       && sourceSubmissionId.value > 0
-      && notStartedConfirmed.value
+      && (cancellationReason.value === 'not_started'
+        ? notStartedConfirmed.value
+        : cancellationAttachment.value !== null)
   }
   return true
 })
@@ -1027,6 +1394,50 @@ const eventCanSave = computed(() => {
 const primaryAction = computed<'preview' | 'prepare' | 'done'>(() => {
   if (submission.value) return 'done'
   return preview.value ? 'prepare' : 'preview'
+})
+
+/**
+ * Živá přihláška vztahu načtená se kartou (UI-23). Bez ní karta po obnovení
+ * stránky nevěděla, že podání už čeká ve frontě, a nabízela ho připravit znovu.
+ */
+const currentRegistration = ref<PayrollRegistrationCurrent | null>(null)
+const QUEUE_ROUTE = { name: 'payroll-submissions-tab', params: { tab: 'queue' } } as const
+
+async function loadCurrentRegistration(): Promise<void> {
+  try {
+    currentRegistration.value = await payrollApi.currentEmploymentRegistration(
+      props.employmentId,
+      environment.value,
+    )
+  } catch {
+    currentRegistration.value = null
+  }
+}
+
+/** Připravená přihláška čeká ve frontě: nová příprava se nenabízí. */
+const registrationInQueue = computed(() => submission.value === null
+  && selectedEventId.value === null
+  && currentRegistration.value !== null
+  && !currentRegistration.value.sent)
+
+const currentRegistrationStatus = computed(() => {
+  const status = currentRegistration.value?.status ?? ''
+  const key = `payroll.submissions.overview.status.${status}`
+  return te(key) ? t(key) : status
+})
+
+function todayIso(): string {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+/** Lhůta už uplynula a nic zatím neodešlo (UI-27). */
+const deadlineOverdue = computed(() => {
+  const value = deadline.value
+  if (!value || value.statutory === false || value.derived === false) return false
+  if (transportAttempt.value !== null) return false
+  return typeof value.due_on === 'string' && value.due_on < todayIso()
 })
 
 const agendaLabel = computed(() => {
@@ -1062,17 +1473,39 @@ const canSend = computed(() => transportAttempt.value === null || [
   'expired',
 ].includes(transportAttempt.value.status))
 
+/**
+ * Změna nebo oprava připravená ve formátu REGZEC25, kterou ČSSZ od 24. 12. 2026
+ * nepřijme: místo odeslání se nabízí Připravit znovu.
+ */
+const vintageExpired = computed(() => submission.value !== null
+  && transportAttempt.value === null
+  && (submission.value.vintage_expired === true || staleSendRejected.value))
+
 const transportActions = computed<ActionItem[]>(() => {
   if (!submission.value) return []
 
   return [
+    {
+      key: 'registration-reprepare',
+      label: t('payroll.people.registration.reprepare'),
+      icon: 'cycle',
+      tier: 'primary',
+      variant: 'warning',
+      show: vintageExpired.value,
+      disabled: !props.canWrite || transportBusy.value !== null,
+      disabledReason: !props.canWrite
+        ? t('payroll.people.registration.write_required')
+        : undefined,
+      loading: transportBusy.value === 'reprepare',
+      run: reprepare,
+    },
     {
       key: 'registration-send',
       label: t(`payroll.people.registration.send_${environment.value}`),
       icon: 'send',
       tier: 'primary',
       variant: 'primary',
-      show: canSend.value,
+      show: canSend.value && !vintageExpired.value,
       disabled: !props.canWrite || transportBusy.value !== null,
       disabledReason: !props.canWrite
         ? t('payroll.people.registration.write_required')
@@ -1114,6 +1547,7 @@ const transportActions = computed<ActionItem[]>(() => {
 function resetPreparedFiling(): void {
   preview.value = null
   submission.value = null
+  staleSendRejected.value = false
   transport.value = null
   transportMessage.value = ''
   showXml.value = false
@@ -1124,11 +1558,13 @@ function resetEventForm(): void {
   sourceReference.value = ''
   sourceSubmissionId.value = null
   discoveredOn.value = ''
+  learnedOn.value = ''
   newVariableSymbol.value = ''
   deltaField.value = eventInteraction.value === 'correction'
     ? 'title_prefix'
     : 'title_prefix'
   deltaValue.value = ''
+  changeScope.value = 'single'
   addressStreet.value = ''
   addressHouseNumber.value = ''
   addressOrientationNumber.value = ''
@@ -1159,6 +1595,21 @@ function resetEventForm(): void {
   settlementAmountKind.value = 'replacement'
   settlementAmount.value = ''
   notStartedConfirmed.value = false
+  cancellationReason.value = 'not_started'
+  cancellationAttachment.value = null
+  cancellationAttachmentDescription.value = ''
+  identifiersVerifiedInCsszList.value = false
+}
+
+async function addCancellationAttachment(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  const buffer = new Uint8Array(await file.arrayBuffer())
+  let binary = ''
+  for (const byte of buffer) binary += String.fromCharCode(byte)
+  cancellationAttachment.value = { name: file.name, data_base64: btoa(binary) }
+  input.value = ''
 }
 
 function eventOptionLabel(event: PayrollRegistrationEvent): string {
@@ -1182,7 +1633,7 @@ async function loadEvents(): Promise<void> {
       selectedEventId.value = null
     }
   } catch (exception) {
-    eventError.value = apiErrorMessage(
+    eventError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.event.load_failed'),
     )
@@ -1230,7 +1681,72 @@ function deltaPayload(): Record<string, unknown> {
       },
     }
   }
+  if (deltaField.value === 'actual_start_on') {
+    return { employment: { actual_start_on: deltaValue.value.trim() } }
+  }
   return { [deltaField.value]: deltaValue.value.trim() }
+}
+
+/** Oprava skutečného dne nástupu (A4) jde na ČSSZ jen s průvodním dopisem v příloze. */
+const correctionNeedsAttachment = computed(
+  () => eventInteraction.value === 'correction' && deltaField.value === 'actual_start_on',
+)
+
+/** Proč se čistý průměr nepředvyplnil (typicky daňové zvýhodnění na dítě). */
+const a2NetAverageNote = ref('')
+
+/**
+ * Varianta odhlášky podle druhu činnosti, zrcadlo
+ * `PayrollRegistrationBusinessMatrix::variantFor()`. Bez vyplněného druhu
+ * činnosti (převzatý vztah bez profilu A1) je to běžná varianta OST.
+ */
+function a2VariantIsOst(activityCode: string | null | undefined, detailCode: string | null | undefined): boolean {
+  if (!activityCode) return true
+  if (activityCode === '10') return false
+  if (['11', '12', '13', '14', 'M'].includes(activityCode)) return false
+  return !(/^[1-9]$/.test(activityCode) && detailCode === '2')
+}
+
+/**
+ * Předvyplnění odhlášky A2 ze záznamu o skončení na kartě vztahu. Důvod
+ * skončení se tak zadává jen jednou; schválení A2 jiný kód stejně odmítne.
+ * Doby důchodového pojištění a „vyplaceno v plné výši" zůstávají na účetní.
+ */
+async function applyA2Prefill(): Promise<void> {
+  const prefill = props.a2Prefill
+  if (!prefill) return
+  // Den skončení je týž jako na kartě vztahu; dřív ho účetní opisovala (C-19).
+  if (props.terminationEndDate) effectiveOn.value = props.terminationEndDate
+  // Příznak úmrtí se posílá jen u varianty A2-OST (povinně ano/ne); jinde musí
+  // zůstat prázdný. Dřív se předvyplnilo jen „ano", takže u běžné odhlášky
+  // zůstalo „Nevyplňovat" a schválení ho pak vyžadovalo.
+  if (prefill.ended_by_death) endedByDeath.value = 'yes'
+  else if (a2VariantIsOst(a1Form.value.employment.activity_code, a1Form.value.employment.relationship_detail_code)) {
+    endedByDeath.value = 'no'
+  }
+  a2NetAverageNote.value = prefill.average_net_note ?? ''
+  const unemployment = prefill.unemployment
+  if (unemployment === null) {
+    unemploymentMode.value = 'omit'
+    return
+  }
+  unemploymentMode.value = 'provided'
+  employmentType.value = unemployment.employment_type
+  // Změna druhu zaměstnání přes watch přepíná druh plnění — až po něm.
+  await nextTick()
+  terminationReason.value = unemployment.termination_reason
+  if (unemployment.average_net_earnings !== null) averageNetEarnings.value = unemployment.average_net_earnings
+  if (unemployment.entitlement === undefined) {
+    entitlement.value = 'omit'
+    return
+  }
+  entitlement.value = unemployment.entitlement ? 'yes' : 'no'
+  // Druh (odstupné / náhrada § 271ca) je jistý hned ze záznamu, částka až po
+  // výpočtu nebo zúčtování — bez ní ji účetní doplní, nárok ale nezmizí.
+  if (unemployment.entitlement && unemployment.settlement_kind) {
+    settlementAmountKind.value = unemployment.settlement_kind
+    if (unemployment.settlement_amount) settlementAmount.value = unemployment.settlement_amount
+  }
 }
 
 function a2Payload(): Pick<PayrollRegistrationEventInput, 'ended_by_death' | 'unemployment'> {
@@ -1286,11 +1802,25 @@ function eventPayload(): PayrollRegistrationEventInput {
   }
   if (sourceReferenceRequired.value) payload.source_reference = sourceReference.value.trim()
   if (eventInteraction.value === 'termination') Object.assign(payload, a2Payload())
-  if (eventInteraction.value === 'change') payload.changes = deltaPayload()
+  if (isCompletion.value) {
+    // Stejný klíč jako u hromadného dohlášení — opakované schválení téhož
+    // dne vrátí tutéž událost místo duplicity.
+    payload.source_reference = `dohlaseni:${changeScope.value}:${effectiveOn.value}`
+    payload.completion = changeScope.value as 'full' | 'minimal'
+  } else if (eventInteraction.value === 'change') {
+    payload.changes = deltaPayload()
+    if (learnedOn.value !== '') payload.learned_on = learnedOn.value
+  }
   if (eventInteraction.value === 'correction') {
     payload.corrections = deltaPayload()
     payload.discovered_on = discoveredOn.value
     payload.source_submission_id = sourceSubmissionId.value ?? undefined
+    if (correctionNeedsAttachment.value && cancellationAttachment.value !== null) {
+      payload.explanation_attachment = {
+        ...cancellationAttachment.value,
+        description: optionalText(cancellationAttachmentDescription.value) ?? null,
+      }
+    }
   }
   if (eventInteraction.value === 'variable_symbol_transfer') {
     payload.new_variable_symbol = newVariableSymbol.value
@@ -1300,7 +1830,23 @@ function eventPayload(): PayrollRegistrationEventInput {
   }
   if (eventInteraction.value === 'cancellation') {
     payload.source_submission_id = sourceSubmissionId.value ?? undefined
-    payload.not_started = true
+    if (cancellationReason.value === 'not_started') {
+      payload.not_started = true
+    } else {
+      payload.not_started = false
+      if (cancellationAttachment.value !== null) {
+        payload.explanation_attachment = {
+          ...cancellationAttachment.value,
+          description: optionalText(cancellationAttachmentDescription.value) ?? null,
+        }
+      }
+    }
+  }
+  if (eventInteraction.value === 'termination' && identifiersVerifiedInCsszList.value) {
+    payload.identifiers_verified_in_cssz_list = true
+  }
+  if (eventInteraction.value === 'termination' && a2OverrideReason.value.trim() !== '') {
+    payload.jmhz_corrections_override_reason = a2OverrideReason.value.trim()
   }
   return payload
 }
@@ -1309,6 +1855,7 @@ async function saveEvent(): Promise<void> {
   if (!eventCanSave.value) return
   eventSaving.value = true
   eventError.value = ''
+  eventErrorCode.value = ''
   try {
     const event = await payrollApi.approveEmploymentRegistrationEvent(
       props.employmentId,
@@ -1317,10 +1864,12 @@ async function saveEvent(): Promise<void> {
     events.value = [event, ...events.value.filter(existing => existing.id !== event.id)]
     selectedEventId.value = event.id
     eventFormOpen.value = false
+    a2OverrideReason.value = ''
     resetEventForm()
     await run('preview')
   } catch (exception) {
-    eventError.value = apiErrorMessage(
+    eventErrorCode.value = apiErrorCode(exception)
+    eventError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.event.save_failed'),
     )
@@ -1346,8 +1895,13 @@ async function loadChangeDetection(): Promise<void> {
       props.employmentId,
       environment.value,
     )
+    for (const proposal of changeDetection.value.proposals) {
+      if (proposal.effective_on && fileEffectiveOn.value[proposal.id] === undefined) {
+        fileEffectiveOn.value[proposal.id] = proposal.effective_on
+      }
+    }
   } catch (exception) {
-    changeError.value = apiErrorMessage(
+    changeError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.changes.load_failed'),
     )
@@ -1364,10 +1918,11 @@ async function fileProposal(proposalId: number): Promise<void> {
       props.employmentId,
       proposalId,
       environment.value,
+      fileEffectiveOn.value[proposalId] ?? null,
     )
     await Promise.all([loadChangeDetection(), loadEvents()])
   } catch (exception) {
-    changeError.value = apiErrorMessage(
+    changeError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.changes.file_failed'),
     )
@@ -1392,7 +1947,7 @@ async function dismissProposal(proposalId: number): Promise<void> {
     dismissOpenFor.value = null
     await loadChangeDetection()
   } catch (exception) {
-    changeError.value = apiErrorMessage(
+    changeError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.changes.dismiss_failed'),
     )
@@ -1415,6 +1970,40 @@ function proposalSummary(proposal: PayrollRegistrationChangeProposal): string {
   return groups
     .map(group => t(`payroll.people.registration.changes.group.${group}`))
     .join(', ')
+}
+
+/**
+ * Nálezy, které podání A3 blokují jen proto, že údaj chybí v profilu A1:
+ * kmenová data vedou adresu jedním řádkem (bez čísla popisného zvlášť)
+ * a u povolení cizince jen označení, ne číslo rozhodnutí. Proklik otevře
+ * profil přímo u pole; po uložení detekce navrhne podání znovu.
+ */
+const PROFILE_GAP_FIELDS: Record<string, string> = {
+  registration_change_permanent_address_incomplete: 'permanent_address.house_number',
+  registration_change_foreign_permit_incomplete: 'foreign_worker.permit_identifier',
+  registration_change_czech_residence_address_incomplete: 'czech_residence_address.house_number',
+  registration_change_tax_residence_address_incomplete: 'tax_residency.residence_address.house_number',
+  registration_change_proof_identity_incomplete: 'proof_identity.number',
+}
+
+function proposalProfileGaps(
+  proposal: PayrollRegistrationChangeProposal,
+): { reason_code: string, field: string }[] {
+  const seen = new Set<string>()
+  const gaps: { reason_code: string, field: string }[] = []
+  for (const item of proposal.unsupported) {
+    const field = PROFILE_GAP_FIELDS[item.reason_code]
+    if (field === undefined || seen.has(item.reason_code)) continue
+    seen.add(item.reason_code)
+    gaps.push({ reason_code: item.reason_code, field })
+  }
+  return gaps
+}
+
+async function openProfileGap(field: string): Promise<void> {
+  a1ProfileOpen.value = true
+  await nextTick()
+  await focusA1Gap(field)
 }
 
 function proposalActions(
@@ -1448,17 +2037,31 @@ function proposalActions(
 }
 
 watch(selectedEventId, resetPreparedFiling)
+watch(registrationMode, resetPreparedFiling)
+watch(startNotKnownInAdvance, resetPreparedFiling)
+const unknownStartApplicable = computed(() =>
+  selectedEventId.value === null
+  && (startNotKnownInAdvance.value
+    || (preview.value?.interaction === 'direct_full_registration'
+      && preview.value.before_start_choice !== true)))
 watch(eventInteraction, () => {
   resetEventForm()
   deltaField.value = deltaFieldOptions.value[0] ?? 'title_prefix'
 })
 watch(employmentType, value => {
-  settlementAmountKind.value = value === '2' ? 'severance_pay' : 'replacement'
+  settlementAmountKind.value = ['2', '3', '4'].includes(value) ? 'severance_pay' : 'replacement'
+})
+// UI-26: po uložení kmenových dat na kartě osoby (občanství, rodné příjmení,
+// podmínky vztahu) se profil A1 načte znovu. Dřív držel stav z načtení karty
+// a doplněné údaje hlásil jako chybějící až do obnovení stránky. Neuložené
+// úpravy formuláře nezmizí: zůstávají v lokálním konceptu, který se nabídne.
+watch(() => props.masterDataVersion ?? 0, (version, previous) => {
+  if (version !== previous) void loadA1Profile()
 })
 watch(environment, async () => {
   selectedEventId.value = null
   resetPreparedFiling()
-  await Promise.all([loadEvents(), loadChangeDetection()])
+  await Promise.all([loadEvents(), loadChangeDetection(), loadCurrentRegistration()])
 })
 onMounted(() => {
   void loadPayrollJmhzOptions().then((loaded) => {
@@ -1469,33 +2072,120 @@ onMounted(() => {
     loadEvents(),
     loadA1Profile(),
     loadChangeDetection(),
+    loadCurrentRegistration(),
   ])
 })
+
+/**
+ * Proklik z chybějícího údaje: údaje osoby vedou na kartu osoby s povelem
+ * `?panel=&field=` (rozbalí „Úplnou osobní evidenci" i sbalenou sekci
+ * a zaostří pole), údaje zaměstnavatele do Nastavení mezd.
+ */
+function problemTarget(
+  target: PayrollRegistrationProblemTarget,
+  panel: string | null,
+  field: string,
+) {
+  if (target === 'employer_settings') {
+    return {
+      name: 'payroll-settings',
+      query: { tab: 'employer' },
+      hash: '#payroll-employer-offices',
+    }
+  }
+  if (panel === null) return null
+  const query: Record<string, string> = {
+    employment: String(props.employmentId),
+    panel,
+    field,
+  }
+  if (props.personId !== undefined) query.person = String(props.personId)
+
+  return { name: 'payroll-people', query }
+}
+
+/** Proklik k nápravě blokátoru podle kódu chyby, viz `registrationRemediation.ts`. */
+function remediationTarget(code: string) {
+  const remediation = registrationRemediation(code)
+  if (remediation === null || remediation.kind === 'a1_profile') return null
+  return remediation.kind === 'employer_settings'
+    ? problemTarget('employer_settings', null, 'employer_variable_symbol')
+    : problemTarget('person', remediation.panel, remediation.field)
+}
+
+/**
+ * Do kterého prostředí ČSSZ se podává. Dokud nic neodešlo, musí to být vidět
+ * rovnou u tlačítek — výchozí je produkce a zkouška z testovací instance by
+ * jinak skončila v ostrém registru jen proto, že si nikdo nevšiml přepínače.
+ */
+const nothingSentYet = computed(() => transportAttempt.value === null)
+
+/** UI-25: chybějící profil A1 se opravuje tady na kartě, ne v podmínkách vztahu. */
+async function openA1ProfileFromError(): Promise<void> {
+  a1ProfileOpen.value = true
+  await nextTick()
+  document.querySelector('[data-test="registration-a1-profile"]')
+    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
 async function run(action: 'preview' | 'prepare'): Promise<void> {
   busy.value = true
   error.value = ''
+  errorCode.value = ''
+  errorProblems.value = []
+  staleSendRejected.value = false
   try {
     if (action === 'preview') {
       submission.value = null
       transport.value = null
       transportMessage.value = ''
       preview.value = selectedEventId.value === null
-        ? await payrollApi.previewEmploymentRegistration(
-            props.employmentId,
-            environment.value,
-          )
+        ? await (startNotKnownInAdvance.value
+          ? payrollApi.previewEmploymentRegistration(
+              props.employmentId,
+              environment.value,
+              null,
+              registrationMode.value,
+              { startNotKnownInAdvance: true },
+            )
+          : registrationMode.value === 'full'
+            ? payrollApi.previewEmploymentRegistration(
+                props.employmentId,
+                environment.value,
+                null,
+                'full',
+              )
+            : payrollApi.previewEmploymentRegistration(
+                props.employmentId,
+                environment.value,
+              ))
         : await payrollApi.previewEmploymentRegistration(
             props.employmentId,
             environment.value,
             selectedEventId.value,
           )
+      if (preview.value.before_start_choice === true) beforeStartChoice.value = true
     } else {
       submission.value = selectedEventId.value === null
-        ? await payrollApi.prepareEmploymentRegistration(
-            props.employmentId,
-            environment.value,
-          )
+        ? await (startNotKnownInAdvance.value
+          ? payrollApi.prepareEmploymentRegistration(
+              props.employmentId,
+              environment.value,
+              null,
+              registrationMode.value,
+              { startNotKnownInAdvance: true },
+            )
+          : registrationMode.value === 'full'
+            ? payrollApi.prepareEmploymentRegistration(
+                props.employmentId,
+                environment.value,
+                null,
+                'full',
+              )
+            : payrollApi.prepareEmploymentRegistration(
+                props.employmentId,
+                environment.value,
+              ))
         : await payrollApi.prepareEmploymentRegistration(
             props.employmentId,
             environment.value,
@@ -1515,10 +2205,24 @@ async function run(action: 'preview' | 'prepare'): Promise<void> {
   } catch (exception) {
     // Hláška ze serveru jmenuje konkrétní chybějící údaj — nesmí ji přebít
     // obecný text, jinak uživatel neví, co doplnit.
-    error.value = apiErrorMessage(
-      exception,
-      t('payroll.people.registration.failed'),
-    )
+    errorProblems.value = registrationMissingItems(exception)
+    const code = apiErrorCode(exception)
+    errorCode.value = code
+    // Náhled před nástupem neprošel (brzy, nebo částečné přihlášení nejde):
+    // volba částečná / plná se dřív ukázala až po úspěšném náhledu, takže
+    // rada „podejte plnou registraci" neměla v obrazovce kam vést.
+    if (selectedEventId.value === null && registrationErrorBeforeStart(code)) {
+      beforeStartChoice.value = true
+    }
+    if (code === 'registration_already_prepared' || code === 'registration_already_filed') {
+      void loadCurrentRegistration()
+    }
+    error.value = errorProblems.value.length > 0
+      ? t('payroll.people.registration.missing.title', errorProblems.value.length)
+      : serverErrorMessage(
+        exception,
+        t('payroll.people.registration.failed'),
+      )
   } finally {
     busy.value = false
   }
@@ -1526,6 +2230,11 @@ async function run(action: 'preview' | 'prepare'): Promise<void> {
 
 async function send(): Promise<void> {
   if (!submission.value || !props.canWrite) return
+  const confirmed = await confirmProductionSend(
+    environment.value,
+    t('payroll.production_send.registration', { agenda: submission.value.agenda_code }),
+  )
+  if (!confirmed || !submission.value || transportBusy.value !== null) return
   transportBusy.value = 'send'
   error.value = ''
   transportMessage.value = ''
@@ -1542,9 +2251,38 @@ async function send(): Promise<void> {
       report: null,
     }
   } catch (exception) {
-    error.value = apiErrorMessage(
+    if (apiErrorCode(exception) === 'registration_regzec25_change_stale') {
+      staleSendRejected.value = true
+    }
+    error.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.send_failed'),
+    )
+  } finally {
+    transportBusy.value = null
+  }
+}
+
+/** Nová věta REGZEC27 ze stejné události; zastaralé podání server zruší. */
+async function reprepare(): Promise<void> {
+  if (!submission.value || !props.canWrite || selectedEventId.value === null) return
+  transportBusy.value = 'reprepare'
+  error.value = ''
+  transportMessage.value = ''
+  try {
+    submission.value = await payrollApi.prepareEmploymentRegistration(
+      props.employmentId,
+      environment.value,
+      selectedEventId.value,
+      'auto',
+      { replacesSubmissionId: submission.value.submission_id },
+    )
+    staleSendRejected.value = false
+    transport.value = null
+  } catch (exception) {
+    error.value = serverErrorMessage(
+      exception,
+      t('payroll.people.registration.reprepare_failed'),
     )
   } finally {
     transportBusy.value = null
@@ -1562,7 +2300,7 @@ async function poll(): Promise<void> {
       environment.value,
     )
   } catch (exception) {
-    error.value = apiErrorMessage(
+    error.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.poll_failed'),
     )
@@ -1589,7 +2327,7 @@ async function close(): Promise<void> {
       id: result.attempt.id,
     })
   } catch (exception) {
-    error.value = apiErrorMessage(
+    error.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.close_failed'),
     )
@@ -1618,35 +2356,91 @@ async function copyXml(): Promise<void> {
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <label class="flex items-center gap-2 text-xs text-neutral-600">
+        <label v-if="submissionTestAllowed" class="flex items-center gap-2 text-xs text-neutral-600">
           <span>{{ t('payroll.people.registration.environment_label') }}</span>
           <select
             v-model="environment"
-            class="rounded-md border border-neutral-300 bg-surface px-2 py-1.5 text-xs text-neutral-900 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+            class="rounded-md border px-2 py-1.5 text-xs focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+            :class="environment === 'test'
+              ? 'border-warning-500 bg-warning-50 font-semibold text-warning-800'
+              : 'border-neutral-300 bg-surface text-neutral-900'"
             :disabled="busy || submission !== null"
             data-test="registration-environment"
           >
-            <option value="test">{{ t('payroll.people.registration.environment.test') }}</option>
             <option value="production">{{ t('payroll.people.registration.environment.production') }}</option>
+            <option value="test">{{ t('payroll.people.registration.environment.test') }}</option>
           </select>
         </label>
+        <label
+          v-if="beforeStartChoice && selectedEventId === null"
+          class="flex items-center gap-2 text-xs text-neutral-600"
+          :title="t('payroll.people.registration.before_start.hint')"
+        >
+          <span>{{ t('payroll.people.registration.before_start.label') }}</span>
+          <select
+            v-model="registrationMode"
+            class="rounded-md border border-neutral-300 bg-surface px-2 py-1.5 text-xs text-neutral-900 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+            :disabled="busy || submission !== null"
+            data-test="registration-mode"
+          >
+            <option value="auto">{{ t('payroll.people.registration.before_start.partial') }}</option>
+            <option value="full">{{ t('payroll.people.registration.before_start.full') }}</option>
+          </select>
+        </label>
+        <label
+          v-if="unknownStartApplicable"
+          class="flex items-center gap-2 text-xs text-neutral-600"
+          :title="t('payroll.people.registration.unknown_start.hint')"
+        >
+          <input
+            v-model="startNotKnownInAdvance"
+            type="checkbox"
+            class="rounded border-neutral-300 text-primary-600 focus:ring-primary-500/30"
+            :disabled="busy || submission !== null"
+            data-test="registration-unknown-start"
+          >
+          <span>{{ t('payroll.people.registration.unknown_start.label') }}</span>
+        </label>
+        <!--
+          Náhled a příprava jsou dvě samostatná tlačítka na stálém místě (UI-27):
+          dřív jedno tlačítko měnilo význam „zjistit → připravit", takže dvojklik
+          rovnou připravil úřední podání.
+        -->
         <button
-          v-if="primaryAction !== 'preview'"
           type="button"
-          :class="btnOutline('neutral')"
+          :class="primaryAction === 'preview' ? btnFilled('primary') : btnOutline('neutral')"
           :disabled="busy"
           data-test="registration-preview"
           @click="run('preview')"
         >
-          {{ t('payroll.people.registration.preview') }}
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.eye" />
+          </svg>
+          {{ busy
+            ? t('common.loading')
+            : t(primaryAction === 'preview'
+              ? 'payroll.people.registration.action_preview'
+              : 'payroll.people.registration.preview') }}
         </button>
-        <button
-          v-if="primaryAction !== 'done'"
-          type="button"
+        <RouterLink
+          v-if="registrationInQueue && currentRegistration"
+          :to="QUEUE_ROUTE"
           :class="btnFilled('primary')"
-          :disabled="busy || (primaryAction !== 'preview' && !canWrite)"
-          :data-test="`registration-${primaryAction === 'preview' ? 'preview' : 'prepare'}`"
-          @click="run(primaryAction === 'preview' ? 'preview' : 'prepare')"
+          data-test="registration-open-queue"
+        >
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.link" />
+          </svg>
+          {{ t('payroll.people.registration.filing_state.open_queue') }}
+        </RouterLink>
+        <button
+          v-else-if="primaryAction !== 'done'"
+          type="button"
+          :class="primaryAction === 'prepare' ? btnFilled('primary') : btnOutline('primary')"
+          :disabled="busy || primaryAction !== 'prepare' || !canWrite"
+          :title="primaryAction !== 'prepare' ? t('payroll.people.registration.filing_state.prepare_needs_preview') : undefined"
+          data-test="registration-prepare"
+          @click="run('prepare')"
         >
           <svg
             class="h-4 w-4"
@@ -1658,11 +2452,56 @@ async function copyXml(): Promise<void> {
           >
             <path :d="ICONS.check" />
           </svg>
-          {{ busy
-            ? t('common.loading')
-            : t(`payroll.people.registration.action_${primaryAction}`) }}
+          {{ t('payroll.people.registration.action_prepare') }}
         </button>
       </div>
+    </div>
+    <p
+      v-if="beforeStartChoice && selectedEventId === null"
+      class="mt-2 text-xs text-neutral-500"
+      data-test="registration-mode-hint"
+    >
+      {{ t('payroll.people.registration.before_start.hint') }}
+    </p>
+
+    <p
+      v-if="nothingSentYet && submissionTestAllowed"
+      class="mt-3 rounded-md border px-3 py-2 text-xs"
+      :class="environment === 'production'
+        ? 'border-warning-300 bg-warning-50 text-warning-800'
+        : 'border-primary-200 bg-primary-50 text-primary-800'"
+      role="status"
+      :data-test="`registration-environment-notice-${environment}`"
+    >
+      {{ environment === 'production'
+        ? t('payroll.people.registration.environment_notice.production')
+        : t('payroll.people.registration.environment_notice.test') }}
+    </p>
+
+    <div
+      v-if="currentRegistration && submission === null && selectedEventId === null"
+      class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+      :class="currentRegistration.sent
+        ? 'border-success-500/30 bg-success-50 text-success-800'
+        : 'border-primary-200 bg-primary-50 text-primary-800'"
+      role="status"
+      :data-test="`registration-existing-${currentRegistration.sent ? 'sent' : 'ready'}`"
+    >
+      <span>
+        {{ t(`payroll.people.registration.filing_state.existing_${currentRegistration.sent ? 'sent' : 'ready'}`, {
+          id: currentRegistration.submission_id,
+          status: currentRegistrationStatus,
+        }) }}
+      </span>
+      <RouterLink
+        v-if="currentRegistration.sent"
+        :to="QUEUE_ROUTE"
+        :class="btnOutline('neutral')"
+        class="whitespace-nowrap"
+        data-test="registration-existing-link"
+      >
+        {{ t('payroll.people.registration.filing_state.open_queue') }}
+      </RouterLink>
     </div>
 
     <div class="mt-4 rounded-lg border border-neutral-200 bg-surface p-3" data-test="registration-a1-profile">
@@ -1726,6 +2565,51 @@ async function copyXml(): Promise<void> {
               {{ t('payroll.people.registration.a1.error_person_link') }}
             </RouterLink>
           </template>
+        </div>
+
+        <div
+          v-if="a1Warnings.length > 0"
+          class="rounded-md border border-warning-300 bg-warning-50 p-3"
+          role="status"
+          data-test="registration-warnings"
+        >
+          <h6 class="text-sm font-semibold text-warning-800">
+            {{ t('payroll.people.registration.warnings.title') }}
+          </h6>
+          <ul class="mt-1 space-y-2">
+            <li
+              v-for="warning in a1Warnings"
+              :key="`${warning.code}-${warning.employment_id}`"
+              class="text-xs text-warning-800"
+              :data-test="`registration-warning-${warning.code}`"
+            >
+              <p>{{ warning.message }}</p>
+              <div class="mt-1 flex flex-wrap gap-2">
+                <RouterLink
+                  :to="warningEmploymentTarget(warning.employment_id)"
+                  :class="btnOutline('warning')"
+                  class="whitespace-nowrap"
+                  data-test="registration-warning-open-other"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.eye" />
+                  </svg>
+                  {{ t('payroll.people.registration.warnings.open_other') }}
+                </RouterLink>
+                <RouterLink
+                  :to="warningEmploymentTarget(employmentId)"
+                  :class="btnOutline('neutral')"
+                  class="whitespace-nowrap"
+                  data-test="registration-warning-open-own"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.eye" />
+                  </svg>
+                  {{ t('payroll.people.registration.warnings.open_own') }}
+                </RouterLink>
+              </div>
+            </li>
+          </ul>
         </div>
 
         <div
@@ -1794,7 +2678,7 @@ async function copyXml(): Promise<void> {
           </p>
           <ul class="mt-2 space-y-1.5 text-xs text-warning-800">
             <li v-for="gap in a1Gaps" :key="gap.field">
-              <span class="font-mono">{{ gap.field }}</span> — {{ gap.message }}
+              <span class="font-medium" :data-test="`registration-a1-gap-label-${gap.field}`">{{ registrationA1FieldLabel(gap.field, t) }}</span> - {{ gap.message }}
               <button
                 type="button"
                 class="ml-1 whitespace-nowrap rounded-full bg-warning-100 px-2 py-0.5 font-medium underline underline-offset-2 hover:bg-warning-200 hover:text-warning-900 focus:outline-none focus:ring-2 focus:ring-warning-500/40"
@@ -1831,8 +2715,8 @@ async function copyXml(): Promise<void> {
           </p>
           <ul class="mt-1 space-y-1 text-xs text-danger-800">
             <li v-for="(problem, index) in a1Problems" :key="`${problem.field ?? ''}-${index}`">
-              <span v-if="problem.field" class="font-mono">{{ problem.field }}</span>
-              <span v-if="problem.field"> — </span>{{ problem.message }}
+              <span v-if="problem.field" class="font-medium">{{ registrationA1FieldLabel(problem.field, t) }}</span>
+              <span v-if="problem.field"> — </span><span :data-test="`registration-a1-problem-text-${index}`">{{ a1ProblemText(problem) }}</span>
               <button
                 v-if="problem.field"
                 type="button"
@@ -2235,6 +3119,13 @@ async function copyXml(): Promise<void> {
               >
                 {{ a1NoteText('employment.activity_code') }}
               </span>
+              <span
+                v-if="a1Form.employment.activity_code === '13'"
+                class="mt-1 block text-xs text-neutral-500"
+                data-test="a1-election-commission-hint"
+              >
+                {{ t('payroll.people.registration.a1.employment.election_commission_hint') }}
+              </span>
             </label>
             <label class="block">
               <span :class="a1LabelClass">
@@ -2248,7 +3139,7 @@ async function copyXml(): Promise<void> {
               >
                 <option :value="null">{{ t('payroll.people.registration.a1.unset') }}</option>
                 <option
-                  v-for="option in jmhzOptions?.relationship_detail_codes ?? []"
+                  v-for="option in a1RelationshipDetailOptions"
                   :key="option.code"
                   :value="option.code"
                 >{{ option.code }} · {{ option.label }}</option>
@@ -2317,21 +3208,19 @@ async function copyXml(): Promise<void> {
               <span :class="a1LabelClass">
                 {{ t('payroll.people.registration.a1.employment.employment_status_code') }}
               </span>
-              <input
+              <select
                 v-model="a1Form.employment.employment_status_code"
-                type="text"
                 v-bind="a1FieldAttrs('employment.employment_status_code')"
                 :disabled="a1Busy"
                 data-test="a1-employment-status-code"
               >
-              <!--
-                Číselník existuje (ČSÚ, Klasifikace postavení v zaměstnání /
-                NKPZ, číselník `klasif_postaveni_v_zamestn` v připnutém
-                datovém slovníku JMHZ), ale je hierarchický až na 4 znaky
-                (např. 1111), zatímco tohle pole ukládá nejvýš 2 — nabídnout
-                by ho šlo jen osekaný na nejvyšší úroveň. Radši volný text
-                s odkazem na zdroj než tichá ztráta hloubky klasifikace.
-              -->
+                <option :value="null">{{ t('payroll.people.registration.a1.unset') }}</option>
+                <option
+                  v-for="option in a1EmploymentStatusOptions"
+                  :key="option.code"
+                  :value="option.code"
+                >{{ option.label }}</option>
+              </select>
               <span class="mt-1 block text-xs text-neutral-500">
                 {{ t('payroll.people.registration.a1.employment.employment_status_code_hint') }}
               </span>
@@ -2387,7 +3276,7 @@ async function copyXml(): Promise<void> {
                 {{ a1NoteText('employment.continuous_operation') }}
               </span>
             </label>
-            <label class="block">
+            <label v-if="a1PrevailingWorkplaceApplies" class="block">
               <span :class="a1LabelClass">
                 {{ t('payroll.people.registration.a1.employment.prevailing_workplace_code') }}
               </span>
@@ -2493,6 +3382,7 @@ async function copyXml(): Promise<void> {
               </span>
               <CzIscoPicker
                 v-model="a1Form.employment.profession_code"
+                :effective-on="a1Form.employment.actual_start_on"
                 :class="a1FieldRing('employment.profession_code')"
                 :data-a1-field="'employment.profession_code'"
                 :disabled="a1Busy"
@@ -2811,6 +3701,185 @@ async function copyXml(): Promise<void> {
           </div>
         </div>
 
+        <div v-if="a1IsFull && a1Form.foreign_insurance" :class="a1SectionClass">
+          <h6 class="text-sm font-semibold text-neutral-900">
+            {{ t('payroll.people.registration.a1.section.foreign_insurance') }}
+          </h6>
+          <p class="mt-1 text-xs text-neutral-500">
+            {{ t('payroll.people.registration.a1.foreign_insurance.hint') }}
+          </p>
+          <div :class="a1GridClass">
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.current') }}
+              </span>
+              <select
+                v-model="a1Form.foreign_insurance.current"
+                v-bind="a1FieldAttrs('foreign_insurance.current')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-current"
+              >
+                <option :value="null">{{ t('payroll.people.registration.a1.unset') }}</option>
+                <option value="P">{{ t('payroll.people.registration.a1.foreign_insurance.current_last') }}</option>
+                <option value="S">{{ t('payroll.people.registration.a1.foreign_insurance.current_present') }}</option>
+              </select>
+              <span
+                v-if="a1NoteText('foreign_insurance.current')"
+                :class="a1NoteClass('foreign_insurance.current')"
+              >
+                {{ a1NoteText('foreign_insurance.current') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.country_code') }}
+              </span>
+              <SearchableSelect
+                :class="['mt-1', a1FieldRing('foreign_insurance.country_code')]"
+                :data-a1-field="'foreign_insurance.country_code'"
+                :model-value="a1Form.foreign_insurance.country_code"
+                :options="a1CodeOptions(jmhzOptions?.countries, a1Form.foreign_insurance.country_code)"
+                :placeholder="t('payroll.people.registration.a1.country_select')"
+                :no-results-label="t('payroll.people.registration.a1.country_no_results')"
+                :disabled="a1Busy"
+                accent="payroll"
+                data-test="a1-foreign-insurance-country-code"
+                @update:model-value="a1Form.foreign_insurance.country_code = $event"
+              />
+              <span
+                v-if="a1NoteText('foreign_insurance.country_code')"
+                :class="a1NoteClass('foreign_insurance.country_code')"
+              >
+                {{ a1NoteText('foreign_insurance.country_code') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.name') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.name"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.name')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-name"
+              >
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.identifier') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.identifier"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.identifier')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-identifier"
+              >
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.sector') }}
+              </span>
+              <select
+                v-model="a1Form.foreign_insurance.sector"
+                v-bind="a1FieldAttrs('foreign_insurance.sector')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-sector"
+              >
+                <option :value="null">{{ t('payroll.people.registration.a1.unset') }}</option>
+                <option v-for="code in FOREIGN_INSURANCE_SECTORS" :key="code" :value="code">
+                  {{ code }} · {{ t(`payroll.people.registration.a1.foreign_insurance.sector_option.${code}`) }}
+                </option>
+              </select>
+              <span
+                v-if="a1NoteText('foreign_insurance.sector')"
+                :class="a1NoteClass('foreign_insurance.sector')"
+              >
+                {{ a1NoteText('foreign_insurance.sector') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.street') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.street"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.street')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-street"
+              >
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.house_number') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.house_number"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.house_number')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-house-number"
+              >
+              <span
+                v-if="a1NoteText('foreign_insurance.house_number')"
+                :class="a1NoteClass('foreign_insurance.house_number')"
+              >
+                {{ a1NoteText('foreign_insurance.house_number') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.orientation_number') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.orientation_number"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.orientation_number')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-orientation-number"
+              >
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.postal_code') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.postal_code"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.postal_code')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-postal-code"
+              >
+              <span
+                v-if="a1NoteText('foreign_insurance.postal_code')"
+                :class="a1NoteClass('foreign_insurance.postal_code')"
+              >
+                {{ a1NoteText('foreign_insurance.postal_code') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_insurance.city') }}
+              </span>
+              <input
+                v-model="a1Form.foreign_insurance.city"
+                type="text"
+                v-bind="a1FieldAttrs('foreign_insurance.city')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-insurance-city"
+              >
+              <span
+                v-if="a1NoteText('foreign_insurance.city')"
+                :class="a1NoteClass('foreign_insurance.city')"
+              >
+                {{ a1NoteText('foreign_insurance.city') }}
+              </span>
+            </label>
+          </div>
+        </div>
+
         <div v-if="a1IsForeigner && a1Form.proof_identity" :class="a1SectionClass">
           <h6 class="text-sm font-semibold text-neutral-900">
             {{ t('payroll.people.registration.a1.section.proof_identity') }}
@@ -2934,7 +4003,7 @@ async function copyXml(): Promise<void> {
                 :data-a1-field="'foreign_worker.free_access_reason_code'"
                 :model-value="a1Form.foreign_worker.free_access_reason_code"
                 :options="a1CodeOptions(
-                  jmhzOptions?.foreign_worker_free_access_reason_codes,
+                  freeAccessReasonOptions,
                   a1Form.foreign_worker.free_access_reason_code,
                 )"
                 :placeholder="t('payroll.people.registration.a1.foreign_worker.free_access_reason_select')"
@@ -3025,6 +4094,32 @@ async function copyXml(): Promise<void> {
                 :disabled="a1Busy"
                 data-test="a1-foreign-worker-permit-to" />
             </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_worker.stay_valid_from') }}
+              </span>
+              <DateInput
+                v-model="a1Form.foreign_worker.stay_valid_from"
+                v-bind="a1FieldAttrs('foreign_worker.stay_valid_from')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-worker-stay-valid-from" />
+              <span
+                v-if="a1NoteText('foreign_worker.stay_valid_from')"
+                :class="a1NoteClass('foreign_worker.stay_valid_from')"
+              >
+                {{ a1NoteText('foreign_worker.stay_valid_from') }}
+              </span>
+            </label>
+            <label class="block">
+              <span :class="a1LabelClass">
+                {{ t('payroll.people.registration.a1.foreign_worker.stay_valid_to') }}
+              </span>
+              <DateInput
+                v-model="a1Form.foreign_worker.stay_valid_to"
+                v-bind="a1FieldAttrs('foreign_worker.stay_valid_to')"
+                :disabled="a1Busy"
+                data-test="a1-foreign-worker-stay-valid-to" />
+            </label>
           </div>
         </div>
 
@@ -3078,11 +4173,16 @@ async function copyXml(): Promise<void> {
               ? 'payroll.people.registration.a1.payload_hide'
               : 'payroll.people.registration.a1.payload_show') }}
           </button>
-          <pre
+          <dl
             v-if="a1ShowPayload"
-            class="mt-2 max-h-96 overflow-auto rounded-md bg-neutral-950 p-3 font-mono text-xs text-neutral-100"
+            class="mt-2 grid max-h-96 grid-cols-1 gap-x-4 gap-y-1 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-3 text-xs sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]"
             data-test="registration-a1-payload"
-          >{{ a1PayloadPreview }}</pre>
+          >
+            <template v-for="(row, index) in a1PayloadRows" :key="`${row.path}-${index}`">
+              <dt class="text-neutral-500">{{ row.label }}</dt>
+              <dd class="break-words font-medium text-neutral-900">{{ row.value }}</dd>
+            </template>
+          </dl>
         </div>
 
         <!-- Uložení se pouští z lišty dole, ale výsledek hlásí panel nahoře:
@@ -3101,7 +4201,8 @@ async function copyXml(): Promise<void> {
              dílčí uložení, které neexistuje. -->
         <div
           v-if="canWrite"
-          class="sticky bottom-0 -mx-3 -mb-3 flex flex-wrap items-center justify-end gap-2 border-t border-neutral-200 bg-surface px-3 py-2"
+          class="-mx-3 -mb-3 flex flex-wrap items-center justify-end gap-2 border-t border-neutral-200 bg-surface px-3 py-2"
+          :class="a1Managed ? '' : 'sticky bottom-[var(--app-footer-height,0px)]'"
         >
           <span v-if="a1ProfileMessage" class="mr-auto text-xs text-success-700" data-test="registration-a1-saved">
             {{ a1ProfileMessage }}
@@ -3168,6 +4269,7 @@ async function copyXml(): Promise<void> {
               : t('payroll.people.registration.a1.check') }}
           </button>
           <button
+            v-if="!a1Managed"
             type="button"
             :class="btnFilled('success')"
             :disabled="a1Busy"
@@ -3221,13 +4323,68 @@ async function copyXml(): Promise<void> {
           <p class="mt-1 text-xs text-neutral-500">
             {{ proposal.deadline_source }}
           </p>
-          <p
-            v-if="!proposal.fileable"
-            class="mt-1 text-xs text-warning-800"
-            data-test="registration-change-manual"
+          <div
+            v-if="proposal.fileable && fileEffectiveOn[proposal.id] !== undefined"
+            class="mt-2 flex flex-wrap items-center gap-2"
+            data-test="registration-change-effective"
           >
-            {{ t('payroll.people.registration.changes.manual_only') }}
-          </p>
+            <label
+              class="text-xs font-medium text-neutral-700"
+              :for="`registration-change-effective-on-${proposal.id}`"
+            >
+              {{ t('payroll.people.registration.changes.effective_on') }}
+            </label>
+            <DateInput
+              :input-id="`registration-change-effective-on-${proposal.id}`"
+              v-model="fileEffectiveOn[proposal.id]"
+              class="rounded-md border border-neutral-300 bg-surface px-2 py-1.5 text-sm text-neutral-900"
+              :data-test="`registration-change-effective-on-${proposal.id}`" />
+            <span class="text-xs text-neutral-500">
+              {{ t('payroll.people.registration.changes.effective_hint', {
+                date: formatDate(proposal.detected_on),
+              }) }}
+            </span>
+          </div>
+          <div
+            v-if="proposal.duty_kind === 'health_insurer_change'"
+            class="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-700"
+            data-test="registration-change-health-hoz"
+          >
+            <span>{{ t('payroll.people.registration.changes.health_insurer_hoz') }}</span>
+            <RouterLink
+              :to="{ path: '/payroll/submissions/health', query: { period: proposal.detected_on.slice(0, 7) } }"
+              class="font-semibold underline"
+              data-test="registration-change-open-hoz"
+            >
+              {{ t('payroll.people.registration.changes.open_hoz', { period: proposal.detected_on.slice(0, 7) }) }}
+            </RouterLink>
+          </div>
+          <template v-else-if="!proposal.fileable">
+            <ul
+              v-if="proposalProfileGaps(proposal).length > 0"
+              class="mt-1 space-y-1 text-xs text-warning-800"
+              data-test="registration-change-profile-gaps"
+            >
+              <li v-for="gap in proposalProfileGaps(proposal)" :key="gap.reason_code">
+                {{ t(`payroll.people.registration.changes.gap.${gap.reason_code}`) }}
+                <button
+                  type="button"
+                  class="ml-1 whitespace-nowrap rounded-full bg-warning-100 px-2 py-0.5 font-medium underline underline-offset-2 hover:bg-warning-200 hover:text-warning-900 focus:outline-none focus:ring-2 focus:ring-warning-500/40"
+                  :data-test="`registration-change-open-profile-${gap.reason_code}`"
+                  @click="openProfileGap(gap.field)"
+                >
+                  {{ t('payroll.people.registration.changes.open_profile') }}
+                </button>
+              </li>
+            </ul>
+            <p
+              v-else
+              class="mt-1 text-xs text-warning-800"
+              data-test="registration-change-manual"
+            >
+              {{ t('payroll.people.registration.changes.manual_only') }}
+            </p>
+          </template>
           <ActionBar :actions="proposalActions(proposal)" />
           <div v-if="dismissOpenFor === proposal.id" class="mt-2 flex flex-wrap gap-2">
             <input
@@ -3288,6 +4445,20 @@ async function copyXml(): Promise<void> {
             ? t('payroll.people.registration.event.cancel_new')
             : t('payroll.people.registration.event.new') }}
         </button>
+        <button
+          v-if="!eventFormOpen"
+          type="button"
+          :class="btnOutline('success')"
+          class="whitespace-nowrap"
+          :disabled="!canWrite || busy || submission !== null"
+          data-test="registration-completion-open"
+          @click="openCompletion"
+        >
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.plus" />
+          </svg>
+          {{ t('payroll.people.registration.completion.action') }}
+        </button>
       </div>
       <p v-if="selectedEvent" class="mt-2 text-xs text-neutral-600" data-test="registration-event-selected">
         {{ t('payroll.people.registration.event.selected', {
@@ -3347,10 +4518,40 @@ async function copyXml(): Promise<void> {
           <p class="rounded-md border border-primary-200 bg-primary-50 p-3 text-xs text-primary-800">
             {{ t('payroll.people.registration.event.a2_hint') }}
           </p>
+          <div class="flex flex-wrap items-center gap-2" data-test="registration-a2-prefill">
+            <button
+              type="button"
+              :class="btnOutline('primary')"
+              class="whitespace-nowrap"
+              :disabled="!a2Prefill"
+              data-test="registration-a2-prefill-button"
+              @click="applyA2Prefill"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.copy" /></svg>
+              {{ t('payroll.people.termination.a2_prefill') }}
+            </button>
+            <span class="text-xs text-neutral-500">
+              {{ a2Prefill ? t('payroll.people.termination.a2_prefill_hint') : t('payroll.people.termination.a2_prefill_missing') }}
+            </span>
+          </div>
+          <div class="rounded-md border border-neutral-200 p-3" data-test="registration-a2-identifiers-verified-box">
+            <label class="flex items-start gap-2 text-xs text-neutral-700">
+              <input
+                v-model="identifiersVerifiedInCsszList"
+                type="checkbox"
+                class="mt-0.5 rounded border-neutral-300"
+                data-test="registration-a2-identifiers-verified"
+              />
+              <span>{{ t('payroll.people.registration.event.identifiers_verified') }}</span>
+            </label>
+            <p class="mt-1 text-xs text-neutral-500">
+              {{ t('payroll.people.registration.event.identifiers_verified_hint') }}
+            </p>
+          </div>
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.ended_by_death') }}
-              <select v-model="endedByDeath" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900">
+              <select v-model="endedByDeath" data-test="registration-a2-ended-by-death" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900">
                 <option value="omit">{{ t('payroll.people.registration.event.not_applicable') }}</option>
                 <option value="no">{{ t('common.no') }}</option>
                 <option value="yes">{{ t('common.yes') }}</option>
@@ -3375,6 +4576,11 @@ async function copyXml(): Promise<void> {
             <label class="block text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.average_net_earnings') }}
               <input v-model="averageNetEarnings" inputmode="numeric" maxlength="10" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-xs" />
+              <span
+                v-if="a2NetAverageNote && averageNetEarnings === ''"
+                class="mt-1 block font-normal text-warning-700"
+                data-test="registration-a2-net-average-note"
+              >{{ t('payroll.people.termination.a2_net_average_missing', { reason: a2NetAverageNote }) }}</span>
             </label>
             <fieldset class="rounded-lg border border-neutral-200 bg-surface p-3">
               <legend class="px-1 text-xs font-medium text-neutral-700">
@@ -3403,15 +4609,47 @@ async function copyXml(): Promise<void> {
           <div v-if="unemploymentMode === 'provided'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.employment_type') }}
-              <select v-model="employmentType" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900">
+              <select v-model="employmentType" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-a2-employment-type">
                 <option value="omit">{{ t('payroll.people.registration.event.not_applicable') }}</option>
                 <option value="1">{{ t('payroll.people.registration.event.employment_type_1') }}</option>
                 <option value="2">{{ t('payroll.people.registration.event.employment_type_2') }}</option>
+                <template v-if="a2FromNextVintage">
+                  <option
+                    v-for="option in jmhzOptions?.from_2027?.employment_types ?? []"
+                    :key="option.code"
+                    :value="option.code"
+                  >{{ option.label }}</option>
+                </template>
               </select>
+              <span class="mt-1 block text-xs font-normal text-neutral-500" data-test="registration-a2-state-employee-hint">
+                {{ t('payroll.people.registration.event.state_employee_hint') }}
+              </span>
+              <span
+                v-if="stateEmployeeWarning"
+                class="mt-1 block rounded-md border border-warning-200 bg-warning-50 p-2 text-xs font-normal text-warning-800"
+                data-test="registration-a2-state-employee-warning"
+              >
+                {{ stateEmployeeWarning === 'service_1_11'
+                  ? t('payroll.people.registration.event.state_employee_warning_service_1_11')
+                  : t('payroll.people.registration.event.state_employee_warning_service_after') }}
+              </span>
             </label>
             <label v-if="employmentType !== 'omit'" class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.termination_reason') }}
-              <input v-model="terminationReason" inputmode="numeric" maxlength="3" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" />
+              <select
+                v-if="a2FromNextVintage && employmentType !== '1'"
+                v-model="terminationReason"
+                class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900"
+                data-test="registration-a2-termination-reason"
+              >
+                <option value="">{{ t('payroll.people.registration.event.select_placeholder') }}</option>
+                <option
+                  v-for="option in a2ServiceReasonOptions"
+                  :key="option.code"
+                  :value="option.code"
+                >{{ option.code }} - {{ option.label }}</option>
+              </select>
+              <input v-else v-model="terminationReason" inputmode="numeric" maxlength="3" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-a2-termination-reason" />
             </label>
             <label v-if="employmentType !== 'omit' && settlementNeeded" class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.entitlement') }}
@@ -3430,7 +4668,7 @@ async function copyXml(): Promise<void> {
             </label>
             <label v-if="entitlement === 'yes'" class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.settlement_kind') }}
-              <select v-model="settlementAmountKind" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900">
+              <select v-model="settlementAmountKind" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-a2-settlement-kind">
                 <template v-if="employmentType === '1'">
                   <option value="replacement">{{ t('payroll.people.registration.event.settlement.replacement') }}</option>
                   <option value="golden_handshake">{{ t('payroll.people.registration.event.settlement.golden_handshake') }}</option>
@@ -3443,12 +4681,34 @@ async function copyXml(): Promise<void> {
             </label>
             <label v-if="entitlement === 'yes'" class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.settlement_amount') }}
-              <input v-model="settlementAmount" inputmode="numeric" maxlength="10" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" />
+              <input v-model="settlementAmount" inputmode="numeric" maxlength="10" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-a2-settlement-amount" />
             </label>
           </div>
         </div>
 
-        <div v-if="eventInteraction === 'change' || eventInteraction === 'correction'" class="mt-4 space-y-4" data-test="registration-event-delta">
+        <div v-if="eventInteraction === 'change'" class="mt-4 space-y-2" data-test="registration-event-change-scope-box">
+          <label class="block text-xs font-medium text-neutral-700">
+            {{ t('payroll.people.registration.completion.scope_label') }}
+            <select
+              v-model="changeScope"
+              class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md"
+              data-test="registration-event-change-scope"
+            >
+              <option value="single">{{ t('payroll.people.registration.completion.scope_single') }}</option>
+              <option value="full">{{ t('payroll.people.registration.completion.scope_full') }}</option>
+              <option value="minimal">{{ t('payroll.people.registration.completion.scope_minimal') }}</option>
+            </select>
+          </label>
+          <p
+            v-if="isCompletion"
+            class="rounded-md border border-primary-200 bg-primary-50 p-3 text-xs text-primary-800"
+            data-test="registration-completion-hint"
+          >
+            {{ t('payroll.people.registration.completion.hint') }}
+          </p>
+        </div>
+
+        <div v-if="(eventInteraction === 'change' && !isCompletion) || eventInteraction === 'correction'" class="mt-4 space-y-4" data-test="registration-event-delta">
           <div v-if="eventInteraction === 'correction'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.source_submission_id') }}
@@ -3456,12 +4716,16 @@ async function copyXml(): Promise<void> {
             </label>
             <label class="text-xs font-medium text-neutral-700">
               {{ t('payroll.people.registration.event.discovered_on') }}
-              <DateInput v-model="discoveredOn" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" />
+              <DateInput v-model="discoveredOn" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-event-discovered-on" />
             </label>
           </div>
+          <label v-if="eventInteraction === 'change'" class="block text-xs font-medium text-neutral-700 sm:max-w-md">
+            {{ t('payroll.people.registration.event.learned_on') }}
+            <DateInput v-model="learnedOn" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-event-learned-on" />
+          </label>
           <label class="block text-xs font-medium text-neutral-700">
             {{ t('payroll.people.registration.event.delta_field') }}
-            <select v-model="deltaField" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md">
+            <select v-model="deltaField" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" data-test="registration-event-delta-field">
               <option v-for="field in deltaFieldOptions" :key="field" :value="field">
                 {{ t(`payroll.people.registration.event.delta.${field}`) }}
               </option>
@@ -3488,6 +4752,47 @@ async function copyXml(): Promise<void> {
               {{ t('payroll.people.registration.event.tax_residency_latency_hint') }}
             </p>
           </div>
+          <label v-else-if="deltaField === 'highest_education_code'" class="block text-xs font-medium text-neutral-700">
+            {{ t('payroll.people.registration.event.delta.highest_education_code') }}
+            <select
+              v-model="deltaValue"
+              class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md"
+              data-test="registration-event-delta-education"
+            >
+              <option value="">{{ t('payroll.people.registration.event.select_placeholder') }}</option>
+              <option
+                v-for="option in jmhzOptions?.education_levels ?? []"
+                :key="option.code"
+                :value="option.code"
+              >{{ option.code }} · {{ option.label }}</option>
+            </select>
+          </label>
+          <template v-else-if="deltaField === 'actual_start_on'">
+            <label class="block text-xs font-medium text-neutral-700">
+              {{ t('payroll.people.registration.event.delta.actual_start_on') }}
+              <DateInput v-model="deltaValue" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" data-test="registration-event-delta-actual-start" />
+            </label>
+            <p class="text-xs text-neutral-600" data-test="registration-event-a4-start-hint">
+              {{ t('payroll.people.registration.event.a4_start_hint') }}
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <label :class="btnOutline('primary')" class="cursor-pointer whitespace-nowrap">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>
+                {{ t('payroll.people.registration.event.a4_attachment') }}
+                <input type="file" class="sr-only" data-test="registration-event-a4-attachment" @change="addCancellationAttachment" />
+              </label>
+              <span v-if="cancellationAttachment" class="text-xs text-neutral-700" data-test="registration-event-a4-attachment-name">
+                {{ cancellationAttachment.name }}
+              </span>
+              <span v-else class="text-xs text-warning-700">
+                {{ t('payroll.people.registration.event.a4_attachment_missing') }}
+              </span>
+            </div>
+            <label class="block text-xs font-medium text-neutral-700">
+              {{ t('payroll.people.registration.event.a8_attachment_description') }}
+              <input v-model="cancellationAttachmentDescription" maxlength="255" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" />
+            </label>
+          </template>
           <label v-else class="block text-xs font-medium text-neutral-700">
             {{ t(`payroll.people.registration.event.delta.${deltaField}`) }}
             <input v-model="deltaValue" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" />
@@ -3508,7 +4813,12 @@ async function copyXml(): Promise<void> {
           <label class="text-xs font-medium text-neutral-700">{{ t('payroll.people.registration.event.address.orientation_number') }}<input v-model="foreignOrientationNumber" maxlength="50" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" /></label>
           <label class="text-xs font-medium text-neutral-700">{{ t('payroll.people.registration.event.address.postal_code') }}<input v-model="foreignPostalCode" maxlength="50" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" /></label>
           <label class="text-xs font-medium text-neutral-700">{{ t('payroll.people.registration.event.address.city') }}<input v-model="foreignCity" maxlength="50" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" /></label>
-          <label class="text-xs font-medium text-neutral-700">{{ t('payroll.people.registration.event.foreign_sector') }}<input v-model="foreignSector" maxlength="50" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" /></label>
+          <label class="text-xs font-medium text-neutral-700">{{ t('payroll.people.registration.event.foreign_sector') }}<select v-model="foreignSector" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900" data-test="registration-event-foreign-sector">
+            <option value="">{{ t('payroll.people.registration.a1.unset') }}</option>
+            <option v-for="code in FOREIGN_INSURANCE_SECTORS" :key="code" :value="code">
+              {{ code }} · {{ t(`payroll.people.registration.a1.foreign_insurance.sector_option.${code}`) }}
+            </option>
+          </select></label>
         </div>
 
         <div v-if="eventInteraction === 'cancellation'" class="mt-4 space-y-3" data-test="registration-event-a8">
@@ -3516,11 +4826,46 @@ async function copyXml(): Promise<void> {
             {{ t('payroll.people.registration.event.source_submission_id') }}
             <input v-model.number="sourceSubmissionId" type="number" min="1" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" data-test="registration-event-source-submission-id" />
           </label>
-          <label class="flex items-start gap-2 text-xs text-neutral-700">
-            <input v-model="notStartedConfirmed" type="checkbox" class="mt-0.5 rounded border-neutral-300" data-test="registration-event-not-started" />
-            <span>{{ t('payroll.people.registration.event.not_started_confirmation') }}</span>
+          <label class="block text-xs font-medium text-neutral-700">
+            {{ t('payroll.people.registration.event.a8_reason') }}
+            <select
+              v-model="cancellationReason"
+              class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md"
+              data-test="registration-event-a8-reason"
+            >
+              <option value="not_started">{{ t('payroll.people.registration.event.a8_reason_not_started') }}</option>
+              <option value="other">{{ t('payroll.people.registration.event.a8_reason_other') }}</option>
+            </select>
           </label>
-          <p class="text-xs text-warning-700">{{ t('payroll.people.registration.event.a8_hint') }}</p>
+          <template v-if="cancellationReason === 'not_started'">
+            <label class="flex items-start gap-2 text-xs text-neutral-700">
+              <input v-model="notStartedConfirmed" type="checkbox" class="mt-0.5 rounded border-neutral-300" data-test="registration-event-not-started" />
+              <span>{{ t('payroll.people.registration.event.not_started_confirmation') }}</span>
+            </label>
+            <p class="text-xs text-warning-700">{{ t('payroll.people.registration.event.a8_hint') }}</p>
+          </template>
+          <template v-else>
+            <p class="text-xs text-neutral-600" data-test="registration-event-a8-other-hint">
+              {{ t('payroll.people.registration.event.a8_other_hint') }}
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <label :class="btnOutline('primary')" class="cursor-pointer whitespace-nowrap">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>
+                {{ t('payroll.people.registration.event.a8_attachment') }}
+                <input type="file" class="sr-only" data-test="registration-event-a8-attachment" @change="addCancellationAttachment" />
+              </label>
+              <span v-if="cancellationAttachment" class="text-xs text-neutral-700" data-test="registration-event-a8-attachment-name">
+                {{ cancellationAttachment.name }}
+              </span>
+              <span v-else class="text-xs text-warning-700">
+                {{ t('payroll.people.registration.event.a8_attachment_missing') }}
+              </span>
+            </div>
+            <label class="block text-xs font-medium text-neutral-700">
+              {{ t('payroll.people.registration.event.a8_attachment_description') }}
+              <input v-model="cancellationAttachmentDescription" maxlength="255" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 sm:max-w-md" />
+            </label>
+          </template>
         </div>
 
         <div class="mt-5 flex flex-wrap justify-end gap-2">
@@ -3535,9 +4880,66 @@ async function copyXml(): Promise<void> {
         </div>
       </div>
 
-      <p v-if="eventError" class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700" role="alert" data-test="registration-event-error">
-        {{ eventError }}
-      </p>
+      <div v-if="eventError" class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700" role="alert" data-test="registration-event-error">
+        <p>{{ eventError }}</p>
+        <div
+          v-if="eventErrorCode === 'registration_a2_jmhz_corrections_incomplete' && canWrite"
+          class="mt-2 rounded-lg border border-warning-300 bg-warning-50 p-3 text-warning-900"
+          data-test="registration-a2-override"
+        >
+          <label class="block text-xs font-medium" for="registration-a2-override-reason">
+            {{ t('payroll.people.registration.event.a2_override_reason') }}
+          </label>
+          <textarea
+            id="registration-a2-override-reason"
+            v-model="a2OverrideReason"
+            rows="2"
+            maxlength="500"
+            class="mt-1 w-full rounded-lg border border-neutral-300 bg-surface px-2 py-1 text-sm text-neutral-900"
+            data-test="registration-a2-override-reason"
+          />
+          <button
+            type="button"
+            :class="btnFilled('warning')"
+            class="mt-2"
+            :disabled="eventSaving || !a2OverrideReason.trim()"
+            data-test="registration-a2-override-save"
+            @click="saveEvent"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+            {{ t('payroll.people.registration.event.a2_override_save') }}
+          </button>
+        </div>
+        <div v-if="registrationRemediation(eventErrorCode) !== null" class="mt-2 flex flex-wrap gap-2">
+          <button
+            v-if="registrationRemediation(eventErrorCode)?.kind === 'a1_profile'"
+            type="button"
+            :class="btnFilled('success')"
+            class="whitespace-nowrap"
+            data-test="registration-event-error-open-a1"
+            @click="openA1ProfileFromError"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.eye" />
+            </svg>
+            {{ t('payroll.people.registration.a1.show') }}
+          </button>
+          <RouterLink
+            v-else-if="remediationTarget(eventErrorCode) !== null"
+            :to="remediationTarget(eventErrorCode)!"
+            :class="btnOutline('danger')"
+            class="whitespace-nowrap"
+            data-test="registration-event-error-open-remediation"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.edit" />
+            </svg>
+            {{ registrationRemediation(eventErrorCode)?.kind === 'employer_settings'
+              ? t('payroll.people.registration.missing.open_settings')
+              : t('payroll.people.registration.missing.open') }}
+          </RouterLink>
+        </div>
+      </div>
     </div>
 
     <div
@@ -3548,11 +4950,36 @@ async function copyXml(): Promise<void> {
       <p class="font-medium text-neutral-900">
         {{ agendaLabel }} · {{ interactionLabel }}
       </p>
-      <p class="mt-1">
+      <p v-if="deadline.statutory === false" class="mt-1" data-test="registration-deadline-not-statutory">
+        {{ t('payroll.people.registration.registration_window.not_statutory', {
+          milestone: formatDate(deadline.due_on),
+        }) }}
+      </p>
+      <p v-else-if="deadline.derived === false" class="mt-1 text-warning-700" data-test="registration-deadline-not-derived">
+        {{ t('payroll.people.registration.registration_window.not_derived', {
+          start: formatDate(deadline.due_on),
+        }) }}
+      </p>
+      <p v-else class="mt-1">
         {{ t('payroll.people.registration.window', {
           from: formatDate(deadline.earliest_registration_on),
           to: formatDate(deadline.due_on),
         }) }}
+      </p>
+      <p
+        v-if="deadline.ruleset_id === FOREIGN_PERMIT_RULESET_ID"
+        class="mt-1 text-warning-700"
+        data-test="registration-deadline-foreign-permit"
+      >
+        {{ t('payroll.people.registration.registration_window.foreign_permit') }}
+      </p>
+      <p
+        v-if="deadlineOverdue"
+        class="mt-2 rounded-md border border-danger-500/30 bg-danger-50 px-2 py-1 font-medium text-danger-700"
+        role="alert"
+        data-test="registration-deadline-overdue"
+      >
+        {{ t('payroll.people.registration.filing_state.deadline_overdue', { due: formatDate(deadline.due_on) }) }}
       </p>
       <p
         v-if="preview?.employer_registration"
@@ -3585,6 +5012,14 @@ async function copyXml(): Promise<void> {
       <p class="mt-1 break-all font-mono text-xs text-success-700">
         {{ submission.artifact_sha256.slice(0, 16) }}…
       </p>
+      <p
+        v-if="vintageExpired"
+        class="mt-2 rounded-md border border-warning-300 bg-warning-50 px-2 py-1 text-xs text-warning-800"
+        role="alert"
+        data-test="registration-vintage-expired"
+      >
+        {{ t('payroll.people.registration.vintage_expired') }}
+      </p>
 
       <div class="mt-3 border-t border-success-500/20 pt-3" data-test="registration-transport-actions">
         <ActionBar :actions="transportActions" />
@@ -3616,7 +5051,42 @@ async function copyXml(): Promise<void> {
       </p>
     </div>
 
+    <div
+      v-if="(preview?.warnings ?? []).length > 0 && !submission"
+      class="mt-3 rounded-lg border border-warning-300 bg-warning-50 p-3 text-xs text-warning-800"
+      role="status"
+      data-test="registration-preview-warnings"
+    >
+      <p class="font-semibold">{{ t('payroll.people.registration.warnings.title') }}</p>
+      <ul class="mt-1 space-y-2">
+        <li
+          v-for="warning in preview?.warnings ?? []"
+          :key="warning.code"
+          :data-test="`registration-preview-warning-${warning.code}`"
+        >
+          <p>{{ warning.code === 'employer_variable_symbol_placeholder'
+            ? t('payroll.people.registration.missing.variable_symbol_placeholder')
+            : warning.message }}</p>
+          <RouterLink
+            v-if="problemTarget(warning.target, null, warning.field) !== null"
+            :to="problemTarget(warning.target, null, warning.field)!"
+            :class="btnOutline('warning')"
+            class="mt-1 whitespace-nowrap"
+            data-test="registration-preview-warning-link"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.edit" />
+            </svg>
+            {{ t('payroll.people.registration.missing.open_settings') }}
+          </RouterLink>
+        </li>
+      </ul>
+    </div>
+
     <div v-if="preview && !submission" class="mt-3">
+      <p v-if="preview.schema_validation?.valid" class="mb-2 text-sm font-medium text-success-700" data-test="registration-preview-xsd-valid">
+        {{ t('payroll.people.registration.xml_schema_valid', { schema: preview.schema_validation.schema_version }) }}
+      </p>
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
@@ -3645,13 +5115,74 @@ async function copyXml(): Promise<void> {
       </p>
     </div>
 
-    <p
+    <div
       v-if="error"
-      class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
-      role="alert"
+      class="mt-3 rounded-lg border p-3 text-sm"
+      :class="registrationTooEarly(errorCode)
+        ? 'border-info-500/30 bg-info-50 text-info-700'
+        : 'border-danger-500/30 bg-danger-50 text-danger-700'"
+      :role="registrationTooEarly(errorCode) ? 'status' : 'alert'"
       data-test="registration-error"
     >
-      {{ error }}
-    </p>
+      <p>{{ error }}</p>
+      <button
+        v-if="registrationRemediation(errorCode)?.kind === 'a1_profile'"
+        type="button"
+        :class="[btnFilled('success'), 'mt-2']"
+        data-test="registration-error-open-a1"
+        @click="openA1ProfileFromError"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path :d="ICONS.eye" />
+        </svg>
+        {{ t('payroll.people.registration.a1.show') }}
+      </button>
+      <RouterLink
+        v-else-if="remediationTarget(errorCode) !== null"
+        :to="remediationTarget(errorCode)!"
+        :class="[btnOutline('danger'), 'mt-2 whitespace-nowrap']"
+        data-test="registration-error-open-remediation"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path :d="ICONS.edit" />
+        </svg>
+        {{ registrationRemediation(errorCode)?.kind === 'employer_settings'
+          ? t('payroll.people.registration.missing.open_settings')
+          : t('payroll.people.registration.missing.open') }}
+      </RouterLink>
+      <ul v-if="errorProblems.length > 0" class="mt-2 space-y-1.5" data-test="registration-missing-list">
+        <li
+          v-for="problem in errorProblems"
+          :key="problem.field"
+          class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+          :data-test="`registration-missing-${problem.field}`"
+        >
+          <span class="font-medium">{{ registrationItemLabel(problem, t) }}</span>
+          <span class="text-danger-600">
+            {{ problem.target === 'employer_settings'
+              ? t('payroll.people.registration.missing.where_employer')
+              : t('payroll.people.registration.missing.where_person') }}
+          </span>
+          <RouterLink
+            v-if="problemTarget(problem.target, problem.panel, problem.field) !== null"
+            :to="problemTarget(problem.target, problem.panel, problem.field)!"
+            :class="btnOutline('danger')"
+            class="whitespace-nowrap"
+            :data-test="`registration-missing-link-${problem.field}`"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.edit" />
+            </svg>
+            {{ t('payroll.people.registration.missing.open') }}
+          </RouterLink>
+        </li>
+      </ul>
+    </div>
+    <ProductionSendConfirmDialog
+      v-if="sendConfirmRequest"
+      :message="sendConfirmRequest.message"
+      @confirm="settleSendConfirm(true)"
+      @cancel="settleSendConfirm(false)"
+    />
   </section>
 </template>

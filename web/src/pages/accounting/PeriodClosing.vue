@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, reactive, watch, useId } from 'vue'
+import { requestSupplierId } from '@/workspace/supplierContext'
+import { ref, computed, onMounted, reactive, watch, useId, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, RouterLink, type RouteLocationRaw } from 'vue-router'
 import { accountingApi, postingErrorI18nKey, type ChartAccount } from '@/api/accounting'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import {
   closingApi,
   type ClosingState,
@@ -11,17 +12,22 @@ import {
   type ClosingStepKey,
   type PrecheckItem,
   type FxPreview,
+  type FxUnprovenDocument,
+  type FxSettlementDecision,
   type AssistedEntryRef,
   type EstimatesSuggest,
   type EstimateSuggestItem,
   type LegalProvisionSection,
   type ProvisionsPreview,
   type IncomeTaxPreview,
-  type ProfitDistributionPreview,
+  type PartnerShareInput,
+  type ProfitDistribution500Preview as ProfitDistributionPreview,
+  type ProfitDistribution504Preview,
   type ProfitDistributionAllocation,
   type SmallAssetAccrualPreview,
   type SmallAssetAccrualMode,
   type PrepaidExpenseAccrualPreview,
+  type DeferredRevenueAccrualPreview,
   type StockTotals,
   type StockTotalsGroup,
   type StockWarning,
@@ -31,9 +37,25 @@ import { useToast } from '@/composables/useToast'
 import { formatMoney, formatDate } from '@/composables/useFormat'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import CheckFindings from '@/components/accounting/CheckFindings.vue'
+import PriorPeriodStrayHint from '@/components/accounting/PriorPeriodStrayHint.vue'
+import AccrualAgendaCheckValue from '@/components/accounting/AccrualAgendaCheckValue.vue'
+import ClosingEntriesMisclassified from '@/components/accounting/ClosingEntriesMisclassified.vue'
+import AccrualClosingBlock from '@/components/accounting/AccrualClosingBlock.vue'
+import FxSettlementWarnings from '@/components/accounting/FxSettlementWarnings.vue'
+import FxSaldoDetails from '@/components/accounting/FxSaldoDetails.vue'
+import FxUnprovenDocuments from '@/components/accounting/FxUnprovenDocuments.vue'
+import FxSettlementDecisionList from '@/components/accounting/FxSettlementDecisionList.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
+import ResultDecision504 from '@/components/accounting/ResultDecision504.vue'
+import DeferredTax504Panel from '@/components/accounting/DeferredTax504Panel.vue'
+import DeferredTax500Panel from '@/components/accounting/DeferredTax500Panel.vue'
+import PartnerSharePanel from '@/components/accounting/PartnerSharePanel.vue'
+import AssetReserve504 from '@/components/accounting/AssetReserve504.vue'
+import LegalProvisions504 from '@/components/accounting/LegalProvisions504.vue'
+import FxRevaluation504 from '@/components/accounting/FxRevaluation504.vue'
+import FxBalanceDayRateNotice from '@/components/accounting/FxBalanceDayRateNotice.vue'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -43,11 +65,13 @@ const pageId = useId()
 
 const periodId = Number(route.params.id)
 
-const STEP_ORDER: ClosingStepKey[] = [
-  'precheck', 'depreciation', 'fx_revaluation', 'estimates', 'deferrals', 'provisions', 'income_tax', 'stock', 'close_books', 'open_next',
+const BASE_STEP_ORDER: ClosingStepKey[] = [
+  'precheck', 'depreciation', 'fx_revaluation', 'estimates', 'deferrals', 'provisions', 'income_tax', 'deferred_tax', 'stock', 'close_books', 'open_next',
 ]
 
 const state = ref<ClosingState | null>(null)
+// Pořadí kroků určuje server (u 504 jde krok Zásoby před daň); výchozí pořadí jen dokud stav nedorazí.
+const stepOrder = computed<ClosingStepKey[]>(() => state.value?.step_order ?? BASE_STEP_ORDER)
 const loading = ref(false)
 const busy = ref(false)
 const selected = ref<ClosingStepKey>('precheck')
@@ -109,7 +133,7 @@ async function load() {
   try {
     state.value = await closingApi.state(periodId)
     // Předvyber první nehotový krok — nerelevantní kroky přeskoč.
-    const firstPending = STEP_ORDER.find(
+    const firstPending = stepOrder.value.find(
       k => stepApplicable(k) && (stepsByKey.value[k]?.status ?? 'pending') === 'pending',
     )
     if (firstPending && (stepsByKey.value[selected.value]?.status ?? 'pending') !== 'pending') {
@@ -145,8 +169,11 @@ function handleApiError(e: any) {
 async function mutate(fn: () => Promise<unknown>, successMsg?: string) {
   busy.value = true
   try {
-    await fn()
+    const result = await fn()
     if (successMsg) toast.success(successMsg)
+    // Systémový přepočet nahrazuje zápisy a jejich okruhy párování uvolní (server je spočítá).
+    const released = Number((result as { released_pairings?: unknown } | null)?.released_pairings ?? 0)
+    if (released > 0) toast.warning(t('accounting.closing.pairings_released', { count: released }))
     await load()
     return true
   } catch (e: any) {
@@ -158,8 +185,11 @@ async function mutate(fn: () => Promise<unknown>, successMsg?: string) {
 }
 
 // ── Start / abort ──────────────────────────────────────────────────────────
-function startClosing() {
-  mutate(() => closingApi.start(periodId, rowVersion.value), t('accounting.closing.started'))
+async function startClosing() {
+  let code = ''
+  const ok = await mutate(() => closingApi.start(periodId, rowVersion.value).catch((e) => { code = apiErrorCode(e); throw e }), t('accounting.closing.started'))
+  // Nevypořádaný loňský výsledek řeší karta rozhodnutí pod průvodcem: rovnou ji otevřeme a ukážeme.
+  if (!ok && code === 'profit_not_distributed') await revealProfitDistribution()
 }
 function abortClosing() {
   if (!confirm(t('accounting.closing.abort_confirm'))) return
@@ -167,16 +197,45 @@ function abortClosing() {
 }
 
 // ── Precheck ───────────────────────────────────────────────────────────────
-const precheckItems = computed<PrecheckItem[]>(() => {
+const precheckSnapshot = computed<PrecheckItem[]>(() => {
   const p = step('precheck')?.payload
   if (!p) return []
   if (Array.isArray(p)) return p as unknown as PrecheckItem[]
   return p.checks ?? []
 })
 
+/**
+ * Řádky kontrol počítané živě. Snímek kroku je auditní záznam z okamžiku spuštění, kdežto
+ * popup nálezů čte vždy aktuální data. Ze snímku by řádek hlásil „9 nálezů" a popup žádný,
+ * snímek navíc neobsahuje kontroly přidané později. Bez živých dat zůstává snímek.
+ */
+const liveChecks = ref<PrecheckItem[] | null>(null)
+const liveChecksLoading = ref(false)
+let liveChecksRequest = 0
+
+async function loadLiveChecks() {
+  const request = ++liveChecksRequest
+  liveChecksLoading.value = true
+  try {
+    const result = await closingApi.monthlyCheck(periodId)
+    if (request === liveChecksRequest) liveChecks.value = result.checks
+  } catch {
+    if (request === liveChecksRequest) liveChecks.value = null
+  } finally {
+    if (request === liveChecksRequest) liveChecksLoading.value = false
+  }
+}
+
+watch([selected, state], () => {
+  if (selected.value === 'precheck' && step('precheck')?.status === 'done') void loadLiveChecks()
+})
+
+const precheckItems = computed<PrecheckItem[]>(() => liveChecks.value ?? precheckSnapshot.value)
+
 // Uložený precheck snímek zastaral (BE porovná živé error-kontroly proti snímku).
 // Typicky po uzavření předchozího období: staré červené chyby už neplatí.
-const precheckStale = computed(() => state.value?.precheck_stale ?? false)
+// Živé řádky zastarat nemohou.
+const precheckStale = computed(() => liveChecks.value === null && (state.value?.precheck_stale ?? false))
 
 // Blokují jen SKUTEČNĚ NEsplněné (ok=false) error kontroly — ne error-severity kontrola,
 // která prošla (např. u prvního období „předchozí období není uzavřené" = ok, není žádné).
@@ -197,9 +256,25 @@ const closeBlockedReason = computed<string | null>(() => {
       checks: failing.map(c => checkLabel(c.key)).join(', '),
     })
   }
+  if (incomeTaxStale.value) return t('accounting.closing.close.blocked_income_tax_stale')
+  const blockers = state.value.close_blockers ?? []
+  if (blockers.includes('closing_taken_over_residual')) {
+    return t('accounting.closing.close.blocked_taken_over_residual', {
+      accounts: (state.value.taken_over_residual_accounts ?? []).slice(0, 5).join(', '),
+    })
+  }
+  if (blockers.includes('partner_share_stale')) return t('accounting.closing.close.blocked_partner_share_stale')
+  if (blockers.length) {
+    return t('accounting.closing.close.blocked_assessment', { items: blockers.map(k => checkLabel(k)).join(', ') })
+  }
   if (!(state.value.can_close ?? true)) return t('accounting.closing.close.blocked_steps')
   return null
 })
+
+/** Daň z příjmů označená k přepočtu po vrácení kroku, který mění výsledek hospodaření. */
+const incomeTaxStale = computed(() => state.value?.income_tax_stale ?? null)
+const incomeTaxStaleSteps = computed(() =>
+  (incomeTaxStale.value?.caused_by ?? []).map(k => t(`accounting.closing.steps.${k}.title`)).join(', '))
 
 function runPrecheck() {
   mutate(() => closingApi.runStep(periodId, 'precheck', { row_version: rowVersion.value }),
@@ -227,7 +302,7 @@ function checkValue(value: unknown): string {
  */
 function checkExportUrl(key: string): string | undefined {
   if (!periodId) return undefined
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   const q = sid ? `?supplier_id=${encodeURIComponent(sid)}` : ''
   return `/api/accounting/periods/${periodId}/checks/${key}/export${q}`
 }
@@ -240,9 +315,15 @@ const DOC_CHECK_LIST: Record<string, RouteLocationRaw> = {
   unposted_purchases: { path: '/purchase-invoices', query: { booked: '0' } },
   attachment_vat_period: { name: 'scan-attach', hash: '#attachment-discrepancies' },
   attachment_mismatch: { name: 'scan-attach', hash: '#attachment-discrepancies' },
+  asset_sale_without_derecognition: { name: 'accounting-internal-documents' },
 }
 
 function docListLink(key: string): RouteLocationRaw | null {
+  // Karty v konceptu s převzatými odpisy: seznam s hromadným zařazením za rok období.
+  if (key === 'draft_assets_551') {
+    const year = state.value?.period?.fiscal_year
+    return { name: 'accounting-assets', query: { status: 'taken_over_draft', ...(year ? { taken_over_year: String(year) } : {}) } }
+  }
   return DOC_CHECK_LIST[key] ?? null
 }
 
@@ -285,6 +366,7 @@ async function bookDepreciation() {
     } else {
       toast.success(t('accounting.assets.book.result', { booked: r.booked, skipped: r.skipped }))
     }
+    if (r.accounting_skipped === 'closing_taken_over') toast.info(t('accounting.assets.book.closing_taken_over'))
     await load()
   } catch (e: any) {
     toast.error(apiErrorMessage(e))
@@ -295,7 +377,30 @@ async function bookDepreciation() {
 
 // ── Kurzové rozdíly ────────────────────────────────────────────────────────
 const fxPreview = ref<FxPreview | null>(null)
+const fxLedgerSections = computed(() => [
+  { title: 'ledger_section', lines: fxPreview.value?.ledger?.lines ?? [] },
+  { title: 'other_items_section', lines: fxPreview.value?.other_items?.lines ?? [] },
+].filter(section => section.lines.length > 0))
 const fxLoading = ref(false)
+// Kurz ČNB k rozvahovému dni ještě nevyhlášený: zaúčtovat jde jen s odůvodněním (server ho vyžaduje).
+const fxStaleReason = ref('')
+const fxStaleRates = computed(() => (fxPreview.value?.rate_info ?? []).filter(r => r.stale))
+const fxBookBlocked = computed(() => fxStaleRates.value.length > 0 && fxStaleReason.value.trim().length < 10)
+const fxError = ref<string | null>(null)
+// Doklady, které přecenění zastavily (422 fx_settlement_unproven), a rozhodnutí účetní o nich.
+const fxUnproven = ref<FxUnprovenDocument[] | null>(null)
+const fxDecisions = ref<FxSettlementDecision[]>([])
+const canDecideFx = computed(() => !!state.value
+  && ['open', 'closing'].includes(state.value.period.status)
+  && step('fx_revaluation')?.status !== 'done'
+  && auth.canWrite('accounting.periods.close'))
+async function loadFxDecisions() {
+  try {
+    fxDecisions.value = await closingApi.fxDecisions(periodId)
+  } catch {
+    fxDecisions.value = []
+  }
+}
 interface BankRowForm { account_code: string; currency_code: string; foreign_balance: number | null }
 const bankRows = ref<BankRowForm[]>([])
 const fxLoaded = ref(false)
@@ -311,9 +416,12 @@ function validBankRows() {
 }
 
 async function loadFxPreview(withRows: boolean) {
+  if (state.value?.accounting_framework === 'cz_504') return
   fxLoading.value = true
+  loadFxDecisions()
   try {
     fxPreview.value = await closingApi.fxPreview(periodId, withRows ? validBankRows() : undefined)
+    fxUnproven.value = null
     if (!withRows) {
       const lines = fxPreview.value.bank?.lines ?? []
       if (lines.length) {
@@ -335,8 +443,19 @@ async function loadFxPreview(withRows: boolean) {
       }
     }
     fxLoaded.value = true
+    fxError.value = null
   } catch (e: any) {
-    handleApiError(e)
+    // Bez náhledu je panel prázdný, důvod proto musí zůstat vidět i po zmizení hlášky.
+    fxError.value = e?.response?.data?.error?.message ?? null
+    const unproven = e?.response?.data?.error?.code === 'fx_settlement_unproven' ? e.response.data.error.details?.documents : null
+    if (Array.isArray(unproven)) {
+      // Seznam s nápravou nahradí náhled; hláška by jen opakovala to, co je v panelu.
+      fxUnproven.value = unproven
+      fxPreview.value = null
+    } else {
+      fxUnproven.value = null
+      handleApiError(e)
+    }
   } finally {
     fxLoading.value = false
   }
@@ -361,7 +480,8 @@ function bookFx() {
   mutate(() => closingApi.runStep(periodId, 'fx_revaluation', {
     row_version: rowVersion.value,
     bank_rows: validBankRows(),
-  }), t('accounting.closing.fx.booked')).then(ok => { if (ok) loadFxPreview(true) })
+    ...(fxStaleRates.value.length ? { stale_rate_reason: fxStaleReason.value.trim() } : {}),
+  }), t('accounting.closing.fx.booked')).then(() => { fxStaleReason.value = ''; return loadFxPreview(true) })
 }
 
 function revertFx() {
@@ -506,6 +626,30 @@ function runPrepaidExpenseAccrual() {
   })
 }
 
+// ── Časové rozlišení výnosů příštích období (384 z označených vydaných faktur) ──
+const drAccrualPreview = ref<DeferredRevenueAccrualPreview | null>(null)
+const drAccrualLoading = ref(false)
+
+async function loadDeferredRevenueAccrual() {
+  drAccrualLoading.value = true
+  try {
+    drAccrualPreview.value = await closingApi.deferredRevenueAccrualPreview(periodId)
+  } catch {
+    toast.error(t('accounting.closing.deferred_revenue.load_failed'))
+  } finally {
+    drAccrualLoading.value = false
+  }
+}
+
+function runDeferredRevenueAccrual() {
+  mutate(() => closingApi.runStep(periodId, 'deferrals', {
+    row_version: rowVersion.value,
+    deferred_revenue_accrual: true,
+  }), t('accounting.closing.deferred_revenue.posted')).then(ok => {
+    if (ok) loadDeferredRevenueAccrual()
+  })
+}
+
 // ── K10: návrh dohadných položek pasivních (389) ───────────────────────────
 const estimatesSuggest = ref<EstimatesSuggest | null>(null)
 const estimatesSuggestLoading = ref(false)
@@ -581,12 +725,30 @@ function runProvisions() {
 // ── D11: splatná daň z příjmů (591/341) ────────────────────────────────────
 const incomeTaxPreview = ref<IncomeTaxPreview | null>(null)
 const incomeTaxAmount = ref<number | null>(null)
+const incomeTaxActivity = ref<'main' | 'economic' | null>(null)
+/** Daň je v roce zaúčtovaná jiným zápisem než průvodcem (ruční zápis, převzatá uzávěrka). */
+const incomeTaxBookedOutside = computed(() => Math.abs(incomeTaxPreview.value?.booked_outside_wizard ?? 0) >= 0.005)
+/** Účetní potvrdila, že zápisy mimo průvodce jsou daň minulých let (dodatečné přiznání, rozdíl odhadu). */
+const incomeTaxPriorYear = ref(false)
+/** Nový předpis daně: ne u FO, ne v roce s převzatou uzávěrkou a ne přes daň zaúčtovanou jinde
+ *  (leda jde o daň minulých let, kterou účetní výslovně potvrdila). */
+const canBookIncomeTax = computed(() => incomeTaxPreview.value?.applicable !== false
+  && !incomeTaxPreview.value?.closing_taken_over && (!incomeTaxBookedOutside.value || incomeTaxPriorYear.value))
+
+/** Potvrdí daň zaúčtovanou mimo průvodce (status done bez částky), nový zápis nevznikne. */
+function confirmIncomeTaxBooked() {
+  const note = stepNote.income_tax?.trim()
+  mutate(() => closingApi.runStep(periodId, 'income_tax', {
+    row_version: rowVersion.value, status: 'done', ...(note ? { note } : {}),
+  }), t('common.saved')).then(ok => { if (ok) loadIncomeTax() })
+}
 
 async function loadIncomeTax() {
   try {
     const p = await closingApi.incomeTaxPreview(periodId)
     incomeTaxPreview.value = p
     incomeTaxAmount.value = p.existing_amount ?? p.suggested_amount ?? null
+    incomeTaxActivity.value = p.existing_activity ?? null
   } catch (e: any) {
     handleApiError(e)
   }
@@ -597,14 +759,23 @@ function bookIncomeTax() {
     toast.warning(t('accounting.closing.income_tax.amount_required'))
     return
   }
-  mutate(() => closingApi.runStep(periodId, 'income_tax', { row_version: rowVersion.value, amount: Number(incomeTaxAmount.value) }),
+  if (incomeTaxPreview.value?.activity_required && !incomeTaxActivity.value) {
+    toast.warning(t('accounting.closing.income_tax.activity_required'))
+    return
+  }
+  mutate(() => closingApi.runStep(periodId, 'income_tax', {
+    row_version: rowVersion.value, amount: Number(incomeTaxAmount.value),
+    ...(incomeTaxPreview.value?.activity_required ? { activity: incomeTaxActivity.value } : {}),
+    ...(incomeTaxBookedOutside.value && incomeTaxPriorYear.value ? { prior_year_outside: true } : {}),
+  }),
     t('accounting.closing.income_tax.booked')).then(ok => { if (ok) loadIncomeTax() })
 }
 
 watch(selected, (k) => {
-  if (k === 'provisions' && !provisionsPreview.value) loadProvisions()
+  if (k === 'provisions' && state.value?.accounting_framework !== 'cz_504' && !provisionsPreview.value) loadProvisions()
   if (k === 'income_tax' && !incomeTaxPreview.value) loadIncomeTax()
   if (k === 'deferrals' && !peAccrualPreview.value) loadPrepaidExpenseAccrual()
+  if (k === 'deferrals' && !drAccrualPreview.value) loadDeferredRevenueAccrual()
   // Task 14: předvyplň účetní politiku rozlišení drobného majetku z uloženého nastavení firmy.
   if (k === 'deferrals' && !saAccrualPreview.value) loadSmallAssetAccrual(true)
 })
@@ -612,6 +783,7 @@ watch(selected, (k) => {
 // ── D10: rozdělení výsledku hospodaření (431 → 428/429/364…) ────────────────
 const showProfitDistribution = ref(false)
 const pdPreview = ref<ProfitDistributionPreview | null>(null)
+const pd504Preview = ref<ProfitDistribution504Preview | null>(null)
 const pdAllocations = ref<ProfitDistributionAllocation[]>([])
 const pdDecisionDate = ref('')
 const pdWithholdingRate = ref(0.15)
@@ -619,10 +791,24 @@ const pdWithholdingRate = ref(0.15)
 const pdSum = computed(() => pdAllocations.value.reduce((s, a) => s + (Number(a.amount) || 0), 0))
 const pdRemaining = computed(() => Math.abs(pdPreview.value?.available_profit ?? 0) - pdSum.value)
 
+const profitDistributionCard = ref<HTMLElement | null>(null)
+async function revealProfitDistribution() {
+  if (!showProfitDistribution.value) await openProfitDistribution()
+  await nextTick()
+  profitDistributionCard.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+}
+
 async function openProfitDistribution() {
   showProfitDistribution.value = true
   try {
-    pdPreview.value = await closingApi.profitDistributionPreview(periodId)
+    const preview = await closingApi.profitDistributionPreview(periodId)
+    if (preview.accounting_framework === 'cz_504') {
+      pd504Preview.value = preview
+      pdPreview.value = null
+      return
+    }
+    pd504Preview.value = null
+    pdPreview.value = preview
     pdWithholdingRate.value = pdPreview.value.withholding_rate
     if (!pdAllocations.value.length) {
       pdAllocations.value = [{ account_code: pdPreview.value.is_loss ? '429' : '428', amount: 0, kind: pdPreview.value.is_loss ? 'loss_coverage' : 'retained' }]
@@ -681,6 +867,7 @@ const showOpenConfirm = ref(false)
 // EP-10b: override nezaúčtovaných dokladů — dialog s doloženým důvodem, jen s oprávněním.
 const showUnpostedOverride = ref(false)
 const overrideReason = ref('')
+const unpostedMessage = ref('')
 
 async function closeBooks(override = false) {
   showCloseConfirm.value = false
@@ -693,9 +880,10 @@ async function closeBooks(override = false) {
     overrideReason.value = ''
     await load()
   } catch (e: any) {
-    if (e?.response?.data?.error?.code === 'unposted_documents_block'
-      && auth.canWrite('accounting.periods.close_override')) {
-      showUnpostedOverride.value = true // vyžádá důvod a nabídne override
+    if (e?.response?.data?.error?.code === 'unposted_documents_block') {
+      // Dialog nabídne cestu k zaúčtování dokladů a override jen s oprávněním.
+      unpostedMessage.value = e?.response?.data?.error?.message ?? ''
+      showUnpostedOverride.value = true
     } else {
       handleApiError(e)
     }
@@ -737,6 +925,20 @@ function takeoverBadge(status: string): string {
   return 'bg-neutral-100 text-neutral-500'
 }
 
+/** Převod podílu (v.o.s., k.s.) brání uzavření knih: krok čeká, nebo už neodpovídá výsledku. */
+const partnerShareBlocksClose = computed(() => !!state.value?.partnership && isClosing.value
+  && ((state.value.close_blockers ?? []).includes('partner_share_stale') || step('partner_share')?.status === 'pending'))
+
+function bookPartnerShare(partners: PartnerShareInput[]) {
+  mutate(() => closingApi.runStep(periodId, 'partner_share', { row_version: rowVersion.value, partners }),
+    t('accounting.closing.partner_share.booked'))
+}
+
+function bookDeferredTax(body: { amount: number; reason?: string; prudence_confirmed?: boolean }) {
+  mutate(() => closingApi.runStep(periodId, 'deferred_tax', { row_version: rowVersion.value, ...body }),
+    t('accounting.closing.deferred_tax500.booked'))
+}
+
 function revertStep(key: ClosingStepKey) {
   if (!confirm(t('accounting.closing.revert.confirm'))) return
   mutate(() => closingApi.revertStep(periodId, key, rowVersion.value), t('accounting.closing.revert.done'))
@@ -757,7 +959,7 @@ function stepIcon(key: ClosingStepKey): string {
   const st = step(key)?.status ?? 'pending'
   if (st === 'done') return '✓'
   if (st === 'skipped') return '–'
-  return String(STEP_ORDER.indexOf(key) + 1)
+  return String(stepOrder.value.indexOf(key) + 1)
 }
 function stepIconClass(key: ClosingStepKey): string {
   if (!stepApplicable(key)) return 'bg-neutral-100 text-neutral-400'
@@ -790,9 +992,14 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
           </span>
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <RouterLink to="/accounting/periods" class="text-sm text-neutral-500 hover:text-neutral-700">
           {{ t('common.back') }}
+        </RouterLink>
+        <RouterLink v-if="state?.accounting_framework === 'cz_504' && auth.can('accounting')"
+          :to="{ name: 'accounting-nonprofit-tax', params: { id: periodId } }" :class="btnOutline('neutral')">
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.chart" /></svg>
+          {{ t('nonprofitTax.title') }}
         </RouterLink>
         <RouterLink v-if="auth.can('accounting')" :to="{ name: 'accounting-statement-notes', params: { id: periodId } }"
           :class="btnOutline('neutral')">
@@ -816,12 +1023,28 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
       </div>
     </div>
 
+    <p v-if="state?.expired_reopen_deadline" data-test="reopen-deadline-expired"
+      class="mb-4 rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-sm text-warning-800">
+      {{ t('accounting.closing.reopen.expired', { date: formatDate(state.expired_reopen_deadline) }) }}
+    </p>
+
+    <!-- Rok převedený i s uzávěrkou původního systému: průvodce ji znovu neúčtuje a dimenze
+         roku jsou kvůli převzaté uzávěrce zmrazené (jinak by se ptali, proč nejdou změnit). -->
+    <div v-if="state?.closing_taken_over" data-test="closing-taken-over"
+      class="mb-4 rounded-lg border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-4 py-3 text-sm text-primary-800 dark:text-primary-200 space-y-1">
+      <p class="font-medium">{{ t('accounting.closing.taken_over.title') }}</p>
+      <p>{{ t('accounting.closing.taken_over.text') }}</p>
+      <p>{{ t('accounting.closing.taken_over.dimensions') }}</p>
+      <ClosingEntriesMisclassified v-if="state?.relabeled_closing_entry_ids?.length" revert hide-list :ok="false"
+        :value="{ period_id: periodId, relabel_ids: state?.relabeled_closing_entry_ids ?? [] }" @changed="load(); loadLiveChecks()" />
+    </div>
+
     <div v-if="loading && !state" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
     <div v-else-if="state" class="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4">
       <!-- Levý sloupec: kroky -->
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-2 h-fit">
-        <button v-for="key in STEP_ORDER" :key="key" @click="selected = key"
+        <button v-for="key in stepOrder" :key="key" @click="selected = key"
           class="cursor-pointer w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-left text-sm"
           :class="selected === key ? 'bg-primary-50 text-primary-700 font-medium' : 'hover:bg-neutral-50'">
           <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold shrink-0"
@@ -838,7 +1061,9 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 space-y-4 min-w-0">
         <div>
           <h2 class="text-lg font-semibold">{{ t(`accounting.closing.steps.${selected}.title`) }}</h2>
-          <p class="text-sm text-neutral-500 mt-0.5">{{ t(`accounting.closing.steps.${selected}.description`) }}</p>
+          <p class="text-sm text-neutral-500 mt-0.5">{{ t(selected === 'deferred_tax' && state.accounting_framework !== 'cz_504'
+            ? 'accounting.closing.steps.deferred_tax.description_500'
+            : `accounting.closing.steps.${selected}.description`) }}</p>
         </div>
 
         <!-- 1) Precheck -->
@@ -859,7 +1084,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
           <div v-if="precheckStale" class="rounded-lg border border-warning-200 bg-warning-50 dark:bg-warning-500/[0.06] px-3 py-2 text-sm text-warning-800 dark:text-warning-200">
             {{ t('accounting.closing.precheck_stale_hint') }}
           </div>
-          <div v-if="precheckItems.length" class="overflow-x-auto" :class="{ 'opacity-50': precheckStale }">
+          <div v-if="precheckItems.length" class="overflow-x-auto" :class="{ 'opacity-50': precheckStale || liveChecksLoading }">
             <table class="w-full text-sm">
               <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
                 <tr>
@@ -886,11 +1111,27 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                          s tisícem nálezů je to pořád zeď textu a navíc se to chovalo jinak
                          než ostatní kontroly. CheckFindings rozhoduje podle TVARU dat, takže
                          nová kontrola se zachová správně, aniž by o ní kdokoli věděl. -->
-                    <CheckFindings v-if="c.value !== null && typeof c.value === 'object'"
+                    <AccrualAgendaCheckValue v-if="c.key === 'deferrals_agenda_difference'" :value="c.value" />
+                    <CheckFindings v-else-if="c.value !== null && typeof c.value === 'object'"
                       :check-key="c.key" :label="checkLabel(c.key)"
                       :value="c.value" :export-url="checkExportUrl(c.key)"
                       :list-link="docListLink(c.key)" :period-id="periodId" />
                     <span v-else class="font-mono break-all">{{ checkValue(c.value) }}</span>
+                    <PriorPeriodStrayHint v-if="c.key === 'prior_period_open' && !c.ok" :value="c.value" />
+                    <ClosingEntriesMisclassified v-if="c.key === 'closing_entries_misclassified' && !c.ok && c.value && typeof c.value === 'object'"
+                      :value="c.value as Record<string, unknown>" :ok="c.ok" hide-list @changed="load(); loadLiveChecks()" />
+                    <div v-if="c.key === 'entity_category_unavailable' && c.value && typeof c.value === 'object'
+                        && 'mapping_period_id' in c.value && typeof c.value.mapping_period_id === 'number'"
+                      class="mt-1 flex flex-wrap justify-end gap-x-3 gap-y-1">
+                      <span v-if="'mapping_fiscal_year' in c.value" class="text-neutral-500">
+                        {{ t('accounting.closing.turnover_mapping.period', { year: c.value.mapping_fiscal_year }) }}
+                      </span>
+                      <RouterLink v-for="form in ['income_statement', 'income_statement_purpose']" :key="form"
+                        :to="{ name: 'accounting-statement-mapping', query: { period_id: c.value.mapping_period_id, statement_type: form } }"
+                        class="text-primary-700 underline">
+                        {{ t(`accounting.closing.turnover_mapping.${form}`) }}
+                      </RouterLink>
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -942,49 +1183,39 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
 
         <!-- 3) Kurzové rozdíly -->
         <template v-else-if="selected === 'fx_revaluation'">
-          <div v-if="!isClosing && step('fx_revaluation')?.status === 'pending'" class="text-sm text-neutral-500">
+          <div v-if="state.closing_taken_over && isClosing && step('fx_revaluation')?.status === 'pending' && auth.canWrite('accounting.periods.close')"
+            class="rounded-md border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-3 py-2 text-sm text-primary-800 dark:text-primary-200 space-y-2" data-test="taken-over-skip-fx_revaluation">
+            <p>{{ t('accounting.closing.taken_over.skip_hint') }}</p>
+            <button @click="confirmStep('fx_revaluation', 'skipped')" :disabled="busy" :class="btnOutline('neutral')">{{ t('accounting.closing.taken_over.skip') }}</button>
+          </div>
+          <FxRevaluation504 v-if="state.accounting_framework === 'cz_504'" :supplier-id="state.period.supplier_id" :period-id="state.period.id"
+            :row-version="rowVersion" :ends-on="state.period.ends_on" :can-write="isClosing && auth.canWrite('accounting.periods.close')"
+            :can-revert="!!state.can_revert_fx_revaluation" @updated="load" />
+          <div v-else-if="!isClosing && step('fx_revaluation')?.status === 'pending'" class="text-sm text-neutral-500">
             {{ t('accounting.closing.fx.needs_closing') }}
           </div>
           <template v-else>
+            <FxSettlementDecisionList :decisions="fxDecisions" :period-id="periodId" :can-revoke="canDecideFx" @changed="loadFxPreview(true)" />
             <div v-if="fxLoading" class="text-sm text-neutral-500">{{ t('common.loading') }}</div>
+            <FxUnprovenDocuments v-else-if="fxUnproven" :documents="fxUnproven" :period-id="periodId" :can-decide="canDecideFx" @changed="loadFxPreview(true)" />
+            <div v-else-if="fxError && !fxPreview" data-testid="fx-error" class="rounded-lg border border-warning-200 bg-warning-50 dark:bg-warning-500/[0.06] px-3 py-2 text-sm text-warning-800 dark:text-warning-200">
+              {{ fxError }}
+            </div>
             <template v-else-if="fxPreview">
               <div v-if="fxPreview.rate_info?.length" class="flex flex-wrap gap-2 text-xs text-neutral-500">
                 <span v-for="ri in fxPreview.rate_info" :key="ri.currency"
                   class="px-2 py-0.5 rounded bg-neutral-100">
-                  {{ ri.currency }}: {{ ri.rate }} ({{ formatDate(ri.rate_date) }})<template v-if="ri.fallback_used"> ⚠</template>
+                  {{ ri.currency }}: {{ ri.rate }} ({{ formatDate(ri.rate_date) }})<template v-if="ri.stale"> ⚠</template>
                 </span>
               </div>
+              <FxBalanceDayRateNotice :rate-info="fxPreview.rate_info ?? []" :as-of="state.period.ends_on" v-model:reason="fxStaleReason"
+                :can-confirm="isClosing && auth.canWrite('accounting.periods.close')" :disabled="busy || fxLoading" @refreshed="loadFxPreview(true)" />
+
+              <FxSettlementWarnings :warnings="fxPreview.warnings ?? []" />
 
               <!-- Saldokonto -->
-              <div v-if="fxPreview.saldo?.detail?.length" class="overflow-x-auto">
-                <table class="w-full text-sm">
-                  <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
-                    <tr>
-                      <th class="px-3 py-2 text-left font-medium">{{ t('accounting.closing.fx.col_document') }}</th>
-                      <th class="px-3 py-2 text-left font-medium w-20">{{ t('accounting.closing.fx.col_currency') }}</th>
-                      <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.closing.fx.col_remaining') }}</th>
-                      <th class="px-3 py-2 text-right font-medium w-28">{{ t('accounting.closing.fx.col_doc_rate') }}</th>
-                      <th class="px-3 py-2 text-right font-medium w-28">{{ t('accounting.closing.fx.col_cnb_rate') }}</th>
-                      <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.closing.fx.col_diff') }}</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-neutral-100">
-                    <tr v-for="(d, i) in fxPreview.saldo.detail" :key="i">
-                      <td class="px-3 py-1.5">
-                        {{ t(`accounting.closing.fx.doc_type.${d.doc_type}`) }} {{ d.varsymbol || `#${d.doc_id}` }}
-                      </td>
-                      <td class="px-3 py-1.5">{{ d.currency_code }}</td>
-                      <td class="px-3 py-1.5 text-right font-mono">{{ formatMoney(d.remaining_foreign, d.currency_code) }}</td>
-                      <td class="px-3 py-1.5 text-right font-mono">{{ d.fx_rate }}</td>
-                      <td class="px-3 py-1.5 text-right font-mono">{{ d.rate_cnb }}</td>
-                      <td class="px-3 py-1.5 text-right font-mono" :class="d.diff >= 0 ? 'text-success-600' : 'text-danger-500'">
-                        {{ formatMoney(d.diff) }}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <EmptyState v-else dense accent="neutral" icon="swap" :title="t('accounting.closing.fx.no_open_items')" />
+              <FxSaldoDetails v-if="fxPreview.saldo?.detail?.length" :rows="fxPreview.saldo.detail" />
+              <EmptyState v-else-if="!fxPreview.other_items?.lines?.length" dense accent="neutral" icon="swap" :title="t('accounting.closing.fx.no_open_items')" />
 
               <!-- Banka / valutová pokladna -->
               <div>
@@ -996,7 +1227,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                   </button>
                 </div>
                 <datalist :id="`${pageId}-closing-fx-coa-options`">
-                  <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} — {{ a.name }}</option>
+                  <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} - {{ a.name }}</option>
                 </datalist>
                 <div class="space-y-2">
                   <div v-for="(r, i) in bankRows" :key="i" class="grid grid-cols-12 gap-2 items-center">
@@ -1016,6 +1247,43 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 </div>
               </div>
 
+              <div v-for="section in fxLedgerSections" :key="section.title">
+                <h3 class="text-sm font-medium text-neutral-700">{{ t(`accounting.closing.fx.${section.title}`) }}</h3>
+                <p class="text-xs text-neutral-500 mb-2">{{ t('accounting.closing.fx.ledger_hint') }}</p>
+                <div class="overflow-x-auto">
+                  <table class="w-full text-sm">
+                    <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
+                      <tr>
+                        <th class="px-3 py-2 text-left font-medium">{{ t('accounting.closing.fx.account') }}</th>
+                        <th class="px-3 py-2 text-left font-medium w-20">{{ t('accounting.closing.fx.col_currency') }}</th>
+                        <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.closing.fx.foreign_balance') }}</th>
+                        <th class="px-3 py-2 text-right font-medium w-28">{{ t('accounting.closing.fx.col_cnb_rate') }}</th>
+                        <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.closing.fx.col_ledger_czk') }}</th>
+                        <th class="px-3 py-2 text-right font-medium w-32">{{ t('accounting.closing.fx.col_new_czk') }}</th>
+                        <th class="px-3 py-2 text-right font-medium w-32">{{ t(section.title === 'other_items_section' ? 'accounting.closing.fx.col_increment' : 'accounting.closing.fx.col_diff') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-neutral-100">
+                      <tr v-for="(l, i) in section.lines" :key="i">
+                        <td class="px-3 py-1.5">
+                          <span class="font-mono">{{ l.account_code }}</span>
+                          <RouterLink v-if="'doc_id' in l" :to="`/other-items/${l.doc_id}`" class="ml-1 text-primary-700 hover:underline">{{ l.document_no || `#${l.doc_id}` }}</RouterLink>
+                          <template v-else> {{ l.label }}</template>
+                        </td>
+                        <td class="px-3 py-1.5">{{ l.currency_code }}</td>
+                        <td class="px-3 py-1.5 text-right font-mono">{{ formatMoney(l.foreign_balance, l.currency_code) }}</td>
+                        <td class="px-3 py-1.5 text-right font-mono">{{ l.rate_cnb }}</td>
+                        <td class="px-3 py-1.5 text-right font-mono">{{ formatMoney(l.ledger_czk) }}</td>
+                        <td class="px-3 py-1.5 text-right font-mono">{{ formatMoney(l.new_czk) }}</td>
+                        <td class="px-3 py-1.5 text-right font-mono" :class="{ 'text-success-600': l.direction === 'gain', 'text-danger-500': l.direction === 'loss' }">
+                          {{ formatMoney(l.diff) }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
               <!-- Součty + akce -->
               <div class="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-3">
                 <div class="flex items-center gap-4 text-sm">
@@ -1024,12 +1292,12 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                   <span class="text-neutral-500">Σ 663:
                     <strong class="font-mono text-success-600">{{ formatMoney(fxPreview.totals?.gain) }}</strong></span>
                 </div>
-                <div class="flex gap-2">
+                <div class="flex flex-wrap gap-2">
                   <button @click="loadFxPreview(true)" :disabled="fxLoading" :class="btnOutline('neutral')">
                     <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
                     {{ t('accounting.closing.fx.recalc') }}
                   </button>
-                  <button v-if="isClosing" @click="bookFx" :disabled="busy" :class="btnFilled('success')">
+                  <button v-if="isClosing" @click="bookFx" :disabled="busy || fxBookBlocked" :class="btnFilled('success')">
                     <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
                     {{ t('accounting.closing.fx.book') }}
                   </button>
@@ -1045,6 +1313,9 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
 
         <!-- 4/5) Dohady + časové rozlišení -->
         <template v-else-if="selected === 'estimates' || selected === 'deferrals'">
+          <!-- Položky agendy Časové rozlišení: roční rozpuštění zaúčtuje krok, měsíční řádky patří do agendy. -->
+          <AccrualClosingBlock v-if="selected === 'deferrals'" :period-id="periodId" :period-status="state?.period.status ?? null"
+            :row-version="rowVersion" class="mb-3 max-w-3xl" @posted="load" />
           <div v-if="!isClosing && step(selected)?.status === 'pending'" class="text-sm text-neutral-500">
             {{ t('accounting.closing.assist.needs_closing') }}
           </div>
@@ -1112,7 +1383,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 <input v-model="assistForm.counter_account" :list="`${pageId}-closing-assist-coa-options`" type="text"
                   class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
                 <datalist :id="`${pageId}-closing-assist-coa-options`">
-                  <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} — {{ a.name }}</option>
+                  <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} - {{ a.name }}</option>
                 </datalist>
               </div>
               <div class="sm:col-span-2">
@@ -1189,7 +1460,16 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 <div v-if="saAccrualPreview.existing" class="text-xs text-success-600">
                   {{ t('accounting.closing.small_asset.existing', { amount: formatMoney(saAccrualPreview.existing.amount ?? 0) }) }}
                 </div>
-                <button v-if="isClosing" @click="runSmallAssetAccrual" :disabled="busy" :class="btnFilled('primary')">
+                <div v-if="saAccrualPreview.post_blocked" data-test="small-asset-post-blocked"
+                  class="rounded-md border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-3 py-2 text-sm text-primary-800 dark:text-primary-200">
+                  {{ saAccrualPreview.post_blocked === 'closing_taken_over'
+                    ? t('accounting.closing.small_asset.taken_over')
+                    : t('accounting.closing.small_asset.booked_outside', {
+                      amount: formatMoney(saAccrualPreview.booked_outside?.amount ?? 0),
+                      entries: (saAccrualPreview.booked_outside?.entries ?? []).map(e => e.document_no ?? `#${e.entry_id}`).join(', '),
+                    }) }}
+                </div>
+                <button v-if="isClosing && !saAccrualPreview.post_blocked" @click="runSmallAssetAccrual" :disabled="busy" :class="btnFilled('primary')" data-test="small-asset-post">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
                   {{ t('accounting.closing.small_asset.post') }}
                 </button>
@@ -1218,8 +1498,12 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                       </tr>
                     </thead>
                     <tbody>
-                      <tr v-for="it in peAccrualPreview.items" :key="it.item_id" class="border-b border-neutral-100">
-                        <td class="py-1 pr-2">{{ it.vendor_invoice_number }}<span class="block text-xs text-neutral-400">{{ it.description }}</span></td>
+                      <tr v-for="(it, i) in peAccrualPreview.items" :key="`${it.source}:${it.item_id}:${it.credit_account}:${i}`" class="border-b border-neutral-100">
+                        <td class="py-1 pr-2">
+                          <RouterLink v-if="it.other_item_id !== null" :to="`/other-items/${it.other_item_id}`" class="text-primary-700 hover:underline">{{ it.vendor_invoice_number }}</RouterLink>
+                          <span v-else>{{ it.vendor_invoice_number }}</span>
+                          <span class="block text-xs text-neutral-400">{{ it.description }}</span>
+                        </td>
                         <td class="py-1 px-2 whitespace-nowrap">{{ formatDate(it.accrual_from) }} – {{ formatDate(it.accrual_to) }}</td>
                         <td class="py-1 px-2 text-right font-mono">{{ it.credit_account }}</td>
                         <td class="py-1 pl-2 text-right font-mono">{{ formatMoney(it.deferred_amount) }}</td>
@@ -1237,6 +1521,56 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 <button v-if="isClosing" @click="runPrepaidExpenseAccrual" :disabled="busy" :class="btnFilled('primary')">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
                   {{ t('accounting.closing.prepaid_expense.post') }}
+                </button>
+              </template>
+            </div>
+
+            <!-- Časové rozlišení výnosů příštích období (384) z označených vydaných faktur -->
+            <div v-if="selected === 'deferrals'" class="border border-neutral-200 rounded-md p-3 space-y-3" data-test="deferred-revenue-block">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-sm font-medium text-neutral-700 mr-auto">{{ t('accounting.closing.deferred_revenue.title') }}</h3>
+                <button @click="loadDeferredRevenueAccrual" :disabled="busy || drAccrualLoading" :class="btnOutline('neutral')">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
+                  {{ t('accounting.closing.deferred_revenue.reload') }}
+                </button>
+              </div>
+              <p class="text-xs text-neutral-500">{{ t('accounting.closing.deferred_revenue.hint') }}</p>
+              <template v-if="drAccrualPreview">
+                <div class="overflow-x-auto" v-if="drAccrualPreview.items.length">
+                  <table class="w-full text-sm">
+                    <thead>
+                      <tr class="text-left text-neutral-500 border-b border-neutral-200">
+                        <th class="py-1 pr-2">{{ t('accounting.closing.deferred_revenue.col_document') }}</th>
+                        <th class="py-1 px-2">{{ t('accounting.closing.deferred_revenue.col_period') }}</th>
+                        <th class="py-1 px-2 text-right">{{ t('accounting.closing.deferred_revenue.col_account') }}</th>
+                        <th class="py-1 pl-2 text-right">{{ t('accounting.closing.deferred_revenue.col_deferred') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(it, i) in drAccrualPreview.items" :key="`${it.source}:${it.item_id}:${it.debit_account}:${i}`" class="border-b border-neutral-100">
+                        <td class="py-1 pr-2">
+                          <RouterLink v-if="it.invoice_id !== null" :to="`/invoices/${it.invoice_id}`" class="text-primary-700 hover:underline">{{ it.invoice_number }}</RouterLink>
+                          <RouterLink v-else-if="it.other_item_id !== null" :to="`/other-items/${it.other_item_id}`" class="text-primary-700 hover:underline">{{ it.invoice_number }}</RouterLink>
+                          <span v-else>{{ it.invoice_number }}</span>
+                          <span class="block text-xs text-neutral-400">{{ it.description }}</span>
+                        </td>
+                        <td class="py-1 px-2 whitespace-nowrap">{{ formatDate(it.accrual_from) }} – {{ formatDate(it.accrual_to) }}</td>
+                        <td class="py-1 px-2 text-right font-mono">{{ it.debit_account }}</td>
+                        <td class="py-1 pl-2 text-right font-mono">{{ formatMoney(it.deferred_amount) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <EmptyState v-else dense accent="neutral" icon="doc" :title="t('accounting.closing.deferred_revenue.no_items')" />
+                <div class="text-sm space-y-1">
+                  <div class="flex justify-between"><span>{{ t('accounting.closing.deferred_revenue.total_deferred') }}</span><span class="font-mono font-medium">{{ formatMoney(drAccrualPreview.total) }}</span></div>
+                </div>
+                <div v-if="drAccrualPreview.existing" class="text-xs text-success-600">
+                  {{ t('accounting.closing.deferred_revenue.existing', { amount: formatMoney(drAccrualPreview.existing.amount ?? 0) }) }}
+                </div>
+                <button v-if="isClosing" @click="runDeferredRevenueAccrual" :disabled="busy" :class="btnFilled('primary')">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
+                  {{ t('accounting.closing.deferred_revenue.post') }}
                 </button>
               </template>
             </div>
@@ -1281,10 +1615,12 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
 
         <!-- D9) Opravné položky k pohledávkám -->
         <template v-else-if="selected === 'provisions'">
-          <div v-if="!isClosing && step('provisions')?.status === 'pending'" class="text-sm text-neutral-500">
+          <AssetReserve504 v-if="state?.accounting_framework === 'cz_504' && auth.can('assets')" :period-id="periodId" :row-version="rowVersion" :can-write="auth.canWrite('accounting.periods.close')" :is-closing="isClosing" @updated="load" />
+          <LegalProvisions504 v-if="state?.accounting_framework === 'cz_504'" :period-id="periodId" :row-version="rowVersion" :can-write="auth.canWrite('accounting.periods.close')" :is-closing="isClosing" @updated="load" />
+          <div v-if="state?.accounting_framework !== 'cz_504' && !isClosing && step('provisions')?.status === 'pending'" class="text-sm text-neutral-500">
             {{ t('accounting.closing.assist.needs_closing') }}
           </div>
-          <template v-else>
+          <template v-else-if="state?.accounting_framework !== 'cz_504'">
             <div class="flex flex-wrap items-center gap-2">
               <button @click="loadProvisions()" :disabled="busy || provisionsLoading" :class="btnOutline('neutral')">
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
@@ -1387,24 +1723,87 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
           </template>
         </template>
 
+        <template v-else-if="selected === 'deferred_tax' && state?.accounting_framework === 'cz_504'">
+          <DeferredTax504Panel :period-id="periodId" :row-version="rowVersion" :can-write="isClosing && auth.canWrite('accounting.periods.close') && !busy" @updated="load" />
+        </template>
+
+        <!-- Odložená daň u ostatních firem (500): volitelný krok, uzavření knih neblokuje. -->
+        <template v-else-if="selected === 'deferred_tax'">
+          <div v-if="!isClosing && step('deferred_tax')?.status === 'pending'" class="text-sm text-neutral-500">
+            {{ t('accounting.closing.assist.needs_closing') }}
+          </div>
+          <DeferredTax500Panel v-else :period-id="periodId" :row-version="rowVersion" :step="step('deferred_tax')"
+            :is-closing="isClosing" :can-write="auth.canWrite('accounting.periods.close')" :busy="busy"
+            @book="bookDeferredTax" @skip="confirmStep('deferred_tax', 'skipped')" @revert="revertStep('deferred_tax')" />
+        </template>
+
+        <!-- Převod podílu na výsledku hospodaření společníkům (v.o.s., k.s.) -->
+        <template v-else-if="selected === 'partner_share'">
+          <div v-if="!isClosing && step('partner_share')?.status === 'pending'" class="text-sm text-neutral-500">
+            {{ t('accounting.closing.assist.needs_closing') }}
+          </div>
+          <PartnerSharePanel v-else :period-id="periodId" :row-version="rowVersion" :step="step('partner_share')"
+            :is-closing="isClosing" :can-write="auth.canWrite('accounting.periods.close')" :busy="busy"
+            @book="bookPartnerShare" @revert="revertStep('partner_share')" @select="k => selected = k" />
+        </template>
+
         <!-- D11) Splatná daň z příjmů -->
         <template v-else-if="selected === 'income_tax'">
           <div v-if="!isClosing && step('income_tax')?.status === 'pending'" class="text-sm text-neutral-500">
             {{ t('accounting.closing.assist.needs_closing') }}
           </div>
           <template v-else>
+            <div v-if="incomeTaxStale" data-test="income-tax-stale"
+              class="rounded-md border border-warning-500/30 bg-warning-50 px-3 py-2 text-sm text-warning-800 space-y-2">
+              <p>{{ t('accounting.closing.income_tax.stale', { steps: incomeTaxStaleSteps }) }}</p>
+              <button v-if="isClosing && auth.canWrite('accounting.periods.close')"
+                @click="confirmStep('income_tax', step('income_tax')?.status === 'skipped' ? 'skipped' : 'done')"
+                :disabled="busy" :class="btnOutline('neutral')" data-test="income-tax-stale-confirm">
+                {{ t('accounting.closing.income_tax.stale_confirm') }}
+              </button>
+            </div>
             <div v-if="incomeTaxPreview" class="text-sm space-y-1">
               <div v-if="!incomeTaxPreview.applicable" class="rounded-md bg-warning-50 px-3 py-2 text-warning-800">
-                {{ t('accounting.closing.income_tax.not_applicable_fo') }}
+                {{ t(incomeTaxPreview.not_applicable_reason === 'partnership_vos' ? 'accounting.closing.income_tax.not_applicable_vos' : 'accounting.closing.income_tax.not_applicable_fo') }}
               </div>
               <template v-else>
               <div v-if="incomeTaxPreview.suggested_source === 'finalized_return'">
                 {{ t('accounting.closing.income_tax.suggested') }}:
                 <strong class="font-mono">{{ formatMoney(incomeTaxPreview.suggested_amount || 0) }}</strong>
+                <p v-if="incomeTaxPreview.return_books?.reason === 'vh_differs_tax_same'" class="text-xs text-neutral-500" data-test="income-tax-return-vh-differs">
+                  {{ t('accounting.closing.income_tax.return_vh_differs', { difference: formatMoney(incomeTaxPreview.return_books.vh_difference ?? 0) }) }}
+                </p>
               </div>
               <div v-else-if="incomeTaxPreview.suggested_source === 'computed_from_ledger'" class="text-warning-700">
                 {{ t('accounting.closing.income_tax.computed_from_ledger') }}:
                 <strong class="font-mono">{{ formatMoney(incomeTaxPreview.suggested_amount || 0) }}</strong>
+              </div>
+              <div v-else-if="incomeTaxPreview.suggested_source === 'computed_from_assessment'" class="text-warning-700" data-test="income-tax-from-assessment">
+                {{ t('accounting.closing.income_tax.computed_from_assessment') }}:
+                <strong class="font-mono">{{ formatMoney(incomeTaxPreview.suggested_amount || 0) }}</strong>
+              </div>
+              <div v-else-if="incomeTaxPreview.suggested_unavailable" class="rounded-md bg-warning-50 px-3 py-2 text-warning-800 space-y-2" data-test="income-tax-unavailable">
+                <p>{{ t('accounting.closing.income_tax.suggestion_unavailable', { reason: incomeTaxPreview.suggested_unavailable.message }) }}</p>
+                <template v-if="incomeTaxPreview.suggested_unavailable.code.startsWith('nonprofit_') && auth.can('accounting')">
+                  <p class="text-sm" data-test="income-tax-unavailable-hint">{{ t(incomeTaxPreview.suggested_unavailable.code === 'nonprofit_dppo_sources_incomplete'
+                    ? 'accounting.closing.income_tax.nonprofit_sources_hint' : 'accounting.closing.income_tax.nonprofit_assessment_hint') }}</p>
+                  <RouterLink data-test="income-tax-unavailable-fix" class="whitespace-nowrap" :class="btnOutline('primary')"
+                    :to="{ name: 'accounting-nonprofit-tax', params: { id: periodId }, query: incomeTaxPreview.suggested_unavailable.code === 'nonprofit_dppo_sources_incomplete' ? { findings: '1' } : {} }">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.search" /></svg>
+                    {{ t(incomeTaxPreview.suggested_unavailable.code === 'nonprofit_dppo_sources_incomplete'
+                      ? 'accounting.closing.income_tax.nonprofit_sources_fix' : 'accounting.closing.income_tax.nonprofit_assessment_fix') }}
+                  </RouterLink>
+                  <RouterLink v-if="incomeTaxPreview.suggested_unavailable.code === 'nonprofit_dppo_sources_incomplete' && auth.can('accounting', 'write')" data-test="income-tax-unavailable-bulk"
+                    class="whitespace-nowrap ml-2" :class="btnOutline('primary')" :to="{ name: 'accounting-nonprofit-tax', params: { id: periodId }, query: { findings: '1', bulk: '1' } }">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.clipboardCheck" /></svg>
+                    {{ t('accounting.closing.income_tax.nonprofit_bulk_fix') }}
+                  </RouterLink>
+                  <RouterLink v-if="incomeTaxPreview.suggested_unavailable.code === 'nonprofit_dppo_sources_incomplete'" data-test="income-tax-unavailable-dimensions"
+                    class="whitespace-nowrap ml-2" :class="btnOutline('neutral')" :to="{ name: 'company-dimensions' }">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.settings" /></svg>
+                    {{ t('accounting.closing.income_tax.nonprofit_dimensions_fix') }}
+                  </RouterLink>
+                </template>
               </div>
               <!-- Uzávěrka zásob (krok 8) je AŽ ZA tímhle krokem, přitom mění náklady:
                    způsobem B se konečný stav zásob odúčtuje z 501/504, takže základ daně
@@ -1418,19 +1817,60 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 341: <span class="font-mono">{{ formatMoney(incomeTaxPreview.balance_341) }}</span> ·
                 591: <span class="font-mono">{{ formatMoney(incomeTaxPreview.balance_591) }}</span>
               </div>
+              <!-- Daň zaúčtovaná mimo průvodce (ruční zápis, převzatá uzávěrka): krok ji jen potvrdí,
+                   nový předpis by ji zdvojil (server ho odmítne). -->
+              <div v-if="incomeTaxBookedOutside && step('income_tax')?.status !== 'done'" data-test="income-tax-booked-outside"
+                class="rounded-md border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-3 py-2 text-primary-800 dark:text-primary-200 space-y-2">
+                <p>{{ t(incomeTaxPreview.closing_taken_over ? 'accounting.closing.income_tax.booked_taken_over' : 'accounting.closing.income_tax.booked_outside',
+                  { amount: formatMoney(incomeTaxPreview.booked_outside_wizard ?? 0) }) }}</p>
+                <ul v-if="!incomeTaxPreview.closing_taken_over && incomeTaxPreview.booked_outside_entries?.length" class="text-xs space-y-0.5" data-test="income-tax-outside-entries">
+                  <li v-for="e in incomeTaxPreview.booked_outside_entries" :key="e.entry_id">
+                    <span class="font-mono">{{ e.document_no ?? `#${e.entry_id}` }}</span> · {{ formatDate(e.entry_date) }}
+                    · <span class="font-mono">{{ formatMoney(e.amount) }}</span><span v-if="e.description"> · {{ e.description }}</span>
+                  </li>
+                </ul>
+                <label v-if="!incomeTaxPreview.closing_taken_over && isClosing" class="flex items-start gap-2 text-sm" data-test="income-tax-prior-year">
+                  <input v-model="incomeTaxPriorYear" type="checkbox" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
+                  <span>{{ t('accounting.closing.income_tax.prior_year_outside') }}</span>
+                </label>
+                <button v-if="isClosing && auth.canWrite('accounting.periods.close') && !incomeTaxPriorYear" @click="confirmIncomeTaxBooked"
+                  :disabled="busy" :class="btnFilled('success')" data-test="income-tax-confirm-booked">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
+                  {{ t(incomeTaxPreview.closing_taken_over ? 'accounting.closing.income_tax.confirm_taken_over' : 'accounting.closing.income_tax.confirm_booked') }}
+                </button>
+              </div>
+              <div v-else-if="incomeTaxPreview.closing_taken_over && step('income_tax')?.status === 'pending'" data-test="income-tax-taken-over-no-tax"
+                class="rounded-md border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-3 py-2 text-primary-800 dark:text-primary-200">
+                {{ t('accounting.closing.income_tax.taken_over_no_tax') }}
+              </div>
+              <div v-if="incomeTaxPreview.existing_prior_year_outside && step('income_tax')?.status === 'done'" class="text-neutral-600" data-test="income-tax-prior-year-done">
+                {{ t('accounting.closing.income_tax.prior_year_outside_done', { amount: formatMoney(incomeTaxPreview.existing_prior_year_outside ?? 0) }) }}
+              </div>
+              <div v-if="incomeTaxPreview.existing_booked_outside && step('income_tax')?.status === 'done'" class="text-neutral-600" data-test="income-tax-confirmed-outside">
+                {{ t('accounting.closing.income_tax.confirmed_outside', { amount: formatMoney(incomeTaxPreview.existing_amount ?? 0) }) }}
+              </div>
               <RouterLink :to="{ path: '/accounting/reports/tax-base-adjustments', query: { fiscal_year: incomeTaxPreview.period.fiscal_year } }"
                 class="text-primary-600 hover:text-primary-700 hover:underline inline-block">
                 {{ t('accounting.closing.income_tax.tax_base_link') }}
               </RouterLink>
               </template>
             </div>
-            <div v-if="incomeTaxPreview?.applicable !== false" class="max-w-xs">
+            <div v-if="canBookIncomeTax" class="max-w-xs">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('accounting.closing.income_tax.amount') }} (591 / 341)</label>
               <input v-model.number="incomeTaxAmount" type="number" step="0.01" min="0" :disabled="!isClosing"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm text-right font-mono" />
             </div>
+            <fieldset v-if="incomeTaxPreview?.activity_required && canBookIncomeTax" class="text-sm" data-test="income-tax-activity">
+              <legend class="block text-sm font-medium text-neutral-700 mb-1">{{ t('accounting.closing.income_tax.activity') }}</legend>
+              <div class="flex flex-wrap gap-4">
+                <label v-for="a in (['main', 'economic'] as const)" :key="a" class="inline-flex items-center gap-2 whitespace-nowrap">
+                  <input v-model="incomeTaxActivity" type="radio" :value="a" :disabled="!isClosing" class="border-neutral-300 text-primary-600" />
+                  {{ t('accounting.closing.income_tax.activity_' + a) }}
+                </label>
+              </div>
+            </fieldset>
             <div class="flex flex-wrap gap-2 border-t border-neutral-200 pt-3">
-              <button v-if="isClosing && incomeTaxPreview?.applicable !== false" @click="bookIncomeTax" :disabled="busy" :class="btnFilled('primary')">
+              <button v-if="isClosing && canBookIncomeTax" @click="bookIncomeTax" :disabled="busy" :class="btnFilled('primary')" data-test="income-tax-book">
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
                 {{ t('accounting.closing.income_tax.book') }}
               </button>
@@ -1451,6 +1891,11 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
 
         <!-- Zásoby (SKLAD §3.4 — uzávěrka způsobem B) -->
         <template v-else-if="selected === 'stock'">
+          <div v-if="state.closing_taken_over && isClosing && step('stock')?.status === 'pending' && auth.canWrite('accounting.periods.close')"
+            class="rounded-md border border-primary-200 bg-primary-50 dark:bg-primary-500/[0.06] px-3 py-2 text-sm text-primary-800 dark:text-primary-200 space-y-2" data-test="taken-over-skip-stock">
+            <p>{{ t('accounting.closing.taken_over.skip_hint') }}</p>
+            <button @click="confirmStep('stock', 'skipped')" :disabled="busy" :class="btnOutline('neutral')">{{ t('accounting.closing.taken_over.skip') }}</button>
+          </div>
           <!-- Firma bez skladu v podvojném účetnictví: krok se přeskakuje sám, neblokuje. -->
           <p v-if="!stockRequired" class="text-sm text-neutral-500">
             {{ t('accounting.closing.stock.not_applicable') }}
@@ -1572,6 +2017,12 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 {{ t('accounting.closing.close.journal_link') }}
               </RouterLink>
             </div>
+            <div v-if="closeBooksPayload?.warning || closeBooksPayload?.notes_warning" data-test="close-books-freeze-warning"
+              class="rounded-lg border border-warning-200 bg-warning-50 dark:bg-warning-500/[0.06] px-3 py-2 text-sm text-warning-800 dark:text-warning-200 space-y-1">
+              <div class="font-medium">{{ t('accounting.closing.close.freeze_warning') }}</div>
+              <div v-if="closeBooksPayload?.warning">{{ closeBooksPayload.warning_detail || t('accounting.closing.close.category_freeze_failed') }}</div>
+              <div v-if="closeBooksPayload?.notes_warning">{{ closeBooksPayload.notes_warning_detail || t('accounting.closing.close.notes_freeze_failed') }}</div>
+            </div>
             <button v-if="state.can_revert_close_books && auth.canWrite('accounting.periods.close')" @click="revertStep('close_books')" :disabled="busy" :class="btnOutline('danger')">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" /></svg>
               {{ t('accounting.closing.revert.close_books') }}
@@ -1585,6 +2036,11 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
             <div v-if="auth.canWrite('accounting.periods.close') && closeBlockedReason"
               class="rounded-md border border-warning-500/30 bg-warning-50 px-3 py-2 text-sm text-warning-800">
               {{ closeBlockedReason }}
+              <button v-if="partnerShareBlocksClose" type="button" @click="selected = 'partner_share'"
+                :class="btnOutline('neutral')" class="mt-2 whitespace-nowrap" data-test="close-goto-partner-share">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.chevronRight" /></svg>
+                {{ t('accounting.closing.steps.partner_share.title') }}
+              </button>
             </div>
             <button v-if="auth.canWrite('accounting.periods.close')" @click="showCloseConfirm = true"
               :disabled="busy || !isClosing || !(state.can_close ?? true) || precheckHasErrors"
@@ -1633,6 +2089,9 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
               <p v-if="openingTakeover.status !== 'to_create' && openingTakeover.preliminary" class="text-xs text-warning-700">
                 {{ t('accounting.closing.opening_takeover.preliminary') }}
               </p>
+              <p v-if="openingTakeover.compare_level === 'account'" class="text-xs text-neutral-500" data-test="opening-takeover-account-level">
+                {{ t(openingTakeover.compare_reason === 'opening_without_dimensions' ? 'accounting.closing.opening_takeover.account_level_no_dimensions' : 'accounting.closing.opening_takeover.account_level') }}
+              </p>
               <div v-if="openingTakeover.entries.length" class="text-xs text-neutral-500">
                 {{ t('accounting.closing.opening_takeover.entries') }}:
                 <span v-for="(e, i) in openingTakeover.entries" :key="e.id" class="font-mono">
@@ -1650,8 +2109,13 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="row in openingTakeover.diff" :key="row.account_code" class="border-b border-neutral-100">
-                      <td class="py-1 pr-3 font-mono">{{ row.account_code }}</td>
+                    <tr v-for="(row, index) in openingTakeover.diff" :key="index" class="border-b border-neutral-100">
+                      <td class="py-1 pr-3">
+                        <span class="font-mono">{{ row.account_code }}</span>
+                        <div v-for="label in row.dimension_labels" :key="label" class="text-xs text-neutral-500">{{ label }}</div>
+                        <div v-if="row.cost_center" class="text-xs text-neutral-500">{{ t('accounting.closing.opening_takeover.cost_center') }}: {{ row.cost_center }}</div>
+                        <div v-if="row.project_name" class="text-xs text-neutral-500">{{ t('accounting.closing.opening_takeover.project') }}: {{ row.project_name }}</div>
+                      </td>
                       <td class="py-1 pr-3 font-mono text-right whitespace-nowrap">{{ formatMoney(row.expected) }}</td>
                       <td class="py-1 pr-3 font-mono text-right whitespace-nowrap">{{ formatMoney(row.existing) }}</td>
                       <td class="py-1 font-mono text-right whitespace-nowrap text-danger-600">{{ formatMoney(row.difference) }}</td>
@@ -1692,12 +2156,12 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
          `closing` je tu schválně: kdo zahájil uzávěrku dřív, než rozdělil loňský výsledek,
          se jinak zasekne — uzavření knih blokuje precheck a přerušit uzávěrku po prvních
          zápisech už nejde. -->
-    <div v-if="state && ['approved', 'open', 'closing'].includes(state.period.status)"
-      class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 mt-4 space-y-3">
+    <div v-if="state && ['approved', 'open', 'closing'].includes(state.period.status)" ref="profitDistributionCard"
+      data-test="profit-distribution-card" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 mt-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-lg font-semibold">{{ t('accounting.closing.profit_distribution.title') }}</h2>
-          <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.closing.profit_distribution.description') }}</p>
+          <h2 class="text-lg font-semibold">{{ t(state.accounting_framework === 'cz_504' ? 'accounting.result504.title' : 'accounting.closing.profit_distribution.title') }}</h2>
+          <p v-if="state.accounting_framework !== 'cz_504'" class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.closing.profit_distribution.description') }}</p>
         </div>
         <button v-if="!showProfitDistribution" @click="openProfitDistribution" :disabled="busy" :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" /></svg>
@@ -1705,6 +2169,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
         </button>
       </div>
 
+      <ResultDecision504 v-if="showProfitDistribution && pd504Preview" :period-id="periodId" :initial="pd504Preview" :can-write="auth.canWrite('accounting.periods.close')" @updated="load" />
       <template v-if="showProfitDistribution && pdPreview">
         <div class="text-sm flex flex-wrap gap-x-6 gap-y-1">
           <div>{{ t('accounting.closing.profit_distribution.target_period') }}: <strong>{{ pdPreview.target_period.fiscal_year }}</strong></div>
@@ -1718,6 +2183,9 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
             <strong class="font-mono">{{ formatMoney(pdPreview.distributable_resources) }}</strong>
           </div>
         </div>
+        <p v-if="pdPreview.source === 'opening'" class="text-xs text-neutral-500" data-test="profit-distribution-opening-source">
+          {{ t('accounting.closing.profit_distribution.opening_source', { year: pdPreview.source_fiscal_year }) }}
+        </p>
 
         <div v-if="pdPreview.existing_entry_id" class="text-sm text-warning-600 flex items-center gap-2">
           {{ t('accounting.closing.profit_distribution.already_booked') }}
@@ -1766,7 +2234,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
                 class="cursor-pointer h-9 px-2 text-danger-500 hover:text-danger-600 disabled:opacity-30">✕</button>
             </div>
             <datalist :id="`${pageId}-pd-coa-options`">
-              <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} — {{ a.name }}</option>
+              <option v-for="a in pickableAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} - {{ a.name }}</option>
             </datalist>
             <button @click="addAllocation" :class="btnOutline('neutral')">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" /></svg>
@@ -1812,16 +2280,31 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
     <div v-if="showUnpostedOverride" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
       <div class="bg-surface rounded-xl shadow-lg max-w-md w-full p-5">
         <h3 class="text-lg font-semibold mb-2">{{ t('accounting.closing.close.override_title') }}</h3>
-        <p class="text-sm text-neutral-600 mb-3">{{ t('accounting.closing.close.override_text') }}</p>
-        <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.closing.close.override_reason') }}</label>
-        <textarea v-model="overrideReason" rows="3" maxlength="500"
-          :placeholder="t('accounting.closing.close.override_reason_ph')"
-          class="w-full px-2 py-1.5 border border-neutral-300 rounded-md text-sm bg-surface"></textarea>
+        <p v-if="unpostedMessage" class="text-sm text-neutral-700 mb-2" data-test="unposted-message">{{ unpostedMessage }}</p>
+        <p class="text-sm text-neutral-600 mb-3">{{ t('accounting.closing.close.unposted_fix_text') }}</p>
+        <div class="flex flex-wrap gap-2 mb-3">
+          <RouterLink :to="{ name: 'manual-posting-queue' }" :class="btnFilled('primary')" class="whitespace-nowrap" data-test="unposted-queue">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.clipboardCheck" /></svg>
+            {{ t('accounting.closing.close.unposted_open_queue') }}
+          </RouterLink>
+          <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" data-test="unposted-checks"
+            @click="showUnpostedOverride = false; selected = 'precheck'">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" /></svg>
+            {{ t('accounting.closing.close.unposted_show_list') }}
+          </button>
+        </div>
+        <template v-if="auth.canWrite('accounting.periods.close_override')">
+          <p class="text-sm text-neutral-600 mb-3">{{ t('accounting.closing.close.override_text') }}</p>
+          <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.closing.close.override_reason') }}</label>
+          <textarea v-model="overrideReason" rows="3" maxlength="500"
+            :placeholder="t('accounting.closing.close.override_reason_ph')"
+            class="w-full px-2 py-1.5 border border-neutral-300 rounded-md text-sm bg-surface"></textarea>
+        </template>
         <div class="flex justify-end gap-2 mt-4">
           <button @click="showUnpostedOverride = false" :class="btnOutline('neutral')">
             {{ t('common.cancel') }}
           </button>
-          <button @click="closeBooks(true)" :disabled="busy || overrideReason.trim().length < 3" :class="btnFilled('danger')">
+          <button v-if="auth.canWrite('accounting.periods.close_override')" @click="closeBooks(true)" :disabled="busy || !overrideReason.trim()" :class="btnFilled('danger')">
             {{ t('accounting.closing.close.override_button') }}
           </button>
         </div>
@@ -1860,7 +2343,7 @@ const canOpenNextStage = computed(() => ['closed', 'reviewed', 'approved'].inclu
           <button @click="showReplaceOpening = false" :class="[btnOutline('neutral'), 'whitespace-nowrap']">
             {{ t('common.cancel') }}
           </button>
-          <button @click="replaceTakenOverOpening" :disabled="busy || replaceOpeningReason.trim().length < 3" :class="[btnFilled('danger'), 'whitespace-nowrap']">
+          <button @click="replaceTakenOverOpening" :disabled="busy || !replaceOpeningReason.trim()" :class="[btnFilled('danger'), 'whitespace-nowrap']">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" /></svg>
             {{ t('accounting.closing.opening_takeover.replace_confirm') }}
           </button>

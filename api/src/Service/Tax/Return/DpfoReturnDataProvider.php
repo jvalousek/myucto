@@ -6,10 +6,12 @@ namespace MyInvoice\Service\Tax\Return;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Accounting\Assets\DisposalResiduals;
 use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\PayrollMonthlyRecordRepository;
 use MyInvoice\Repository\TaxProfileRepository;
 use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Payroll\Report\PayrollAnnualReportService;
 use MyInvoice\Service\Tax\DpfoCalculator;
 use MyInvoice\Service\TaxEvidence\CashJournalService;
@@ -18,7 +20,8 @@ use MyInvoice\Service\Vat\VatStatusService;
 /**
  * Podklady §7 pro DPFO přiznání ({@see DpfoReturnCalculator}) — Epic DP (issue #18).
  *
- * §7 dílčí základ = příjmy − výdaje. Zdroj příjmů:
+ * §7 dílčí základ `s7_base` = příjmy − výdaje + úpravy § 23 z roční uzávěrky daňové
+ * evidence, tj. konečný ř. 113 Přílohy 1 ({@see DpfoReturnCalculator::section7}). Zdroj příjmů:
  *   - režim tax_evidence → daňový příjem z peněžního deníku (CashJournalService, kasová
  *     báze: hotovostní tržby bez faktury i částečné úhrady, ne jen faktury status='paid')
  *     bez ohledu na to, zda se výdaje uplatňují paušálem nebo skutečné;
@@ -53,6 +56,9 @@ final class DpfoReturnDataProvider
     /**
      * @param array<string,mixed> $inputs ruční vstupy přiznání (jen manual_increase_items/
      *   manual_decrease_items se použijí, a jen pro accounting_mode='double_entry')
+     * @param 'actual'|'pausal'|null $expenseModeOverride způsob uplatnění výdajů místo
+     *   volby v profilu; jen pro srovnání variant v odhadu daně, přiznání ho nepředává.
+     *   Na podvojné účetnictví nemá vliv (výdaje jsou vždy náklady z VH).
      * @return array{
      *   profile: array<string,mixed>,
      *   s7_income: float, s7_expenses: float, s7_base: float,
@@ -62,7 +68,7 @@ final class DpfoReturnDataProvider
      *   bank_account: array{account_number:?string,bank_code:?string,bank_name:?string,iban:?string}|null
      * }
      */
-    public function gather(int $supplierId, int $year, array $inputs = []): array
+    public function gather(int $supplierId, int $year, array $inputs = [], ?string $expenseModeOverride = null): array
     {
         $warnings = [];
         $blockingIssues = [];
@@ -72,12 +78,21 @@ final class DpfoReturnDataProvider
         $isVatPayer = $this->vatStatus->isVatPayerAt($supplierId, sprintf('%04d-12-31', $year));
         $accountingMode = $this->accountingModes->forYear($supplierId, $year);
 
-        $profile = $this->profiles->find($supplierId, $year) ?? $this->defaultProfile($year);
+        $storedProfile = $this->profiles->find($supplierId, $year);
+        $profile = $storedProfile ?? $this->defaultProfile($year);
+        if ($storedProfile === null && $accountingMode !== 'double_entry') {
+            // Bez uloženého daňového profilu roku počítá přiznání s výchozím paušálem —
+            // u daňové evidence se skutečnými výdaji to dá úplně jinou daň, proto nahlas.
+            $warnings[] = 'Daňový profil roku ' . $year . ' není uložený — výpočet použil výchozí výdajový '
+                . 'paušál ' . (int) ($profile['activity_rate'] ?? 60) . ' %. Zvolte způsob uplatnění výdajů '
+                . 'a činnosti § 7 v přiznání (záložka Úpravy a profil) a profil uložte.';
+        }
         $rate = (int) ($profile['activity_rate'] ?? 60);
-        $useActual = !empty($profile['use_actual_expenses']);
+        $profileActual = !empty($profile['use_actual_expenses']);
+        $useActual = $expenseModeOverride !== null ? $expenseModeOverride === 'actual' : $profileActual;
         $previousProfile = $this->profiles->find($supplierId, $year - 1);
-        if ($previousProfile !== null && !empty($previousProfile['use_actual_expenses']) !== $useActual) {
-            $warnings[] = $this->expenseModeTransitionWarning($supplierId, $year, $useActual);
+        if ($previousProfile !== null && !empty($previousProfile['use_actual_expenses']) !== $profileActual) {
+            $warnings[] = $this->expenseModeTransitionWarning($supplierId, $year, $profileActual);
         }
 
         if (($profile['flat_tax_band'] ?? 'none') !== 'none') {
@@ -133,7 +148,15 @@ final class DpfoReturnDataProvider
         }
         $increase = round((float) ($closing['adjustments']['increase'] ?? 0), 2);
         $decrease = round((float) ($closing['adjustments']['decrease'] ?? 0), 2);
-        $base = round($income - $expenses + $increase - $decrease, 2);
+        // Konečný dílčí základ § 7 (ř. 113) ze stejného výpočtu jako přiznání, včetně
+        // činností na profilu. Přehledy ČSSZ a ZP ho berou odsud, takže nesmí vzniknout jinak.
+        $base = DpfoReturnCalculator::section7([
+            's7_income' => $income,
+            's7_expenses' => $expenses,
+            's7_increase' => $increase,
+            's7_decrease' => $decrease,
+            'activities' => (array) ($profile['activities'] ?? []),
+        ], $c)['base'];
 
         [$payrollGross, $payrollWarning] = $this->payrollGross($supplierId, $year);
         if ($payrollWarning !== null) {
@@ -143,6 +166,7 @@ final class DpfoReturnDataProvider
         return [
             'year' => $year,
             'profile' => $profile,
+            'profile_saved' => $storedProfile !== null,
             's7_income' => round($income, 2),
             's7_expenses' => round($expenses, 2),
             's7_base' => $base,
@@ -162,6 +186,9 @@ final class DpfoReturnDataProvider
             // k datu; null = agenda nic za rok nedává (nevyplňuje se a nevaruje se).
             'payroll_gross' => $payrollGross,
             'source_manifest' => (array) ($cash['source_manifest'] ?? []),
+            // Rozpad skutečných výdajů daňové evidence (peněžní deník, potvrzené daňové
+            // odpisy, zůstatkové ceny vyřazeného majetku); null mimo daňovou evidenci.
+            'cash_expense_parts' => $cash['parts'] ?? null,
             'blocking_issues' => $blockingIssues,
             'warnings' => $warnings,
             'bank_account' => $this->bankAccount($supplierId),
@@ -214,7 +241,7 @@ final class DpfoReturnDataProvider
         $endsOn = sprintf('%04d-12-31', $year);
         $stmt = $this->db->pdo()->prepare(
             "WITH RECURSIVE " . JournalTaxOrigin::cte($supplierId) . " SELECT a.account_type,
-                    COALESCE(SUM(CASE WHEN l.side = 'credit' THEN l.amount ELSE -l.amount END), 0) AS bal
+                    COALESCE(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END), 0) AS bal
                FROM journal_entry_lines l
                JOIN journal_entries e   ON e.id = l.entry_id
                " . JournalTaxOrigin::join() . "
@@ -244,15 +271,35 @@ final class DpfoReturnDataProvider
         // zvýšení základu (= snížení výdajů) PLUS §23 manuální snížení základu (= zvýšení
         // výdajů) — zrcadlí DppoReturnCalculator ř. 40/62/162, jen promítnuté do výdajů §7
         // místo samostatných řádků formuláře DPFDP7 (Příloha 1 nemá ekvivalent ř. 40/62/162).
-        $expenses = max(0.0, round($ledgerExpenses - $nonDeductible - $manualIncrease + $manualDecrease, 2));
+        // § 24 odst. 2 písm. w) platí i pro podíly v obchodním majetku FO — stejné pravidlo
+        // jako DPPO ř. 40 ze stejného zdroje ({@see SecuritiesSaleCostLimit}). Týká se jen
+        // podvojného účetnictví: v daňové evidenci 561/661 nejsou a prodej cenných papírů
+        // mimo obchodní majetek je příjem podle § 10 (Příloha č. 2, výdaje se tam párují
+        // s příjmem téhož druhu už ve výpočtu § 10), takže tam omezení deník nepotřebuje.
+        $securitiesAddback = (new SecuritiesSaleCostLimit($this->db))->forPeriod($supplierId, $startsOn, $endsOn)['addback'];
+        $expenses = max(0.0, round($ledgerExpenses - $nonDeductible - $securitiesAddback - $manualIncrease + $manualDecrease, 2));
 
         $warnings = [
             'Fyzická osoba s podvojným účetnictvím: dílčí základ §7 je odvozen z výsledku hospodaření '
             . 'deníku (výnosy − náklady, §23 odst. 2 ZDP), nikoli z kasové báze faktur.',
         ];
-        if ($nonDeductible > 0) {
-            $warnings[] = 'Nedaňové náklady (§25 ZDP, ' . number_format($nonDeductible, 0, ',', ' ')
+        // Rozpuštění účetních rezerv a OP (§ 23 odst. 3 písm. c) bod 3) je v součtu nedaňových
+        // nákladů se záporným znaménkem: výdaje § 7 se o ně vrátí na skutečné daňové náklady,
+        // takže je základ nezdaní. DPFO nemá řádky ř. 40/112 DPPO, záporný řádek tu nevzniká.
+        $release = $this->nonDeductibleCostsService->provisionReleases($supplierId, $startsOn, $endsOn);
+        $created = round($nonDeductible + $release, 2);
+        if ($created > 0) {
+            $warnings[] = 'Nedaňové náklady (§25 ZDP, ' . number_format($created, 0, ',', ' ')
                 . ' Kč, dle příznaku „Daňová uznatelnost" na účtech) byly z výdajů §7 vyloučeny (přičteny zpět k základu).';
+        }
+        if ($release > 0) {
+            $warnings[] = 'Rozpuštění účetních rezerv a opravných položek (' . number_format($release, 0, ',', ' ')
+                . ' Kč), jejichž tvorba nebyla daňovým výdajem, základ §7 nezvyšuje (§ 23 odst. 3 písm. c) bod 3 ZDP).';
+        }
+        if ($securitiesAddback > 0) {
+            $warnings[] = 'Nabývací cena prodaných podílů (561P) převyšuje příjmy z prodeje (661) o '
+                . number_format($securitiesAddback, 0, ',', ' ') . ' Kč; převis je podle § 24 odst. 2 písm. w) ZDP '
+                . 'nedaňový a byl z výdajů §7 vyloučen.';
         }
         if ($manualIncrease > 0 || $manualDecrease > 0) {
             $warnings[] = 'Ruční položky §23 promítnuty do §7: zvýšení základu '
@@ -264,7 +311,7 @@ final class DpfoReturnDataProvider
         return [$revenues, $expenses, $warnings];
     }
 
-    /** @return array{income:float|null,expenses:float,warnings:list<string>,blocking_issues:list<array<string,mixed>>,source_manifest:list<array<string,mixed>>} */
+    /** @return array{income:float|null,expenses:float,parts:array{cash_journal:float,confirmed_depreciation:float,disposal_residuals:float}|null,warnings:list<string>,blocking_issues:list<array<string,mixed>>,source_manifest:list<array<string,mixed>>} */
     private function cashBase(int $supplierId, int $year): array
     {
         try {
@@ -272,19 +319,56 @@ final class DpfoReturnDataProvider
             $totals = (array) ($j['totals'] ?? []);
             $income = round((float) ($totals['prijem_danovy'] ?? 0), 2);
             $expenses = round((float) ($totals['vydaj_danovy'] ?? 0), 2);
+            $cashExpenses = $expenses;
             $depreciation = $this->db->pdo()->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM depreciation_entries
                   WHERE supplier_id = ? AND fiscal_year = ? AND kind = 'tax' AND status = 'confirmed'"
             );
             $depreciation->execute([$supplierId, $year]);
-            $expenses = round($expenses + (float) $depreciation->fetchColumn(), 2);
+            $confirmedDepreciation = round((float) $depreciation->fetchColumn(), 2);
+            $expenses = round($expenses + $confirmedDepreciation, 2);
             $warn = [];
             $blocking = [];
+            // Daňová zůstatková cena majetku prodaného nebo zlikvidovaného v roce je výdajem
+            // § 24 odst. 2 písm. b) ZDP. Pořízení majetku peněžní deník z výdajů vyřazuje
+            // (is_fixed_asset), takže se ZC uplatní jen tady a jen jednou.
+            $residuals = (new DisposalResiduals($this->db))->forPeriod(
+                $supplierId,
+                sprintf('%04d-01-01', $year),
+                sprintf('%04d-12-31', $year),
+            );
+            $residualExpense = 0.0;
+            foreach ($residuals['rows'] as $row) {
+                $deductibility = DisposalResiduals::deductibility($row['disposal_type']);
+                if ($deductibility === 'full' && $row['tax_residual_value'] !== null) {
+                    $residualExpense += $row['tax_residual_value'];
+                } elseif ($deductibility === 'limited') {
+                    $warn[] = 'Majetek ' . $row['inventory_number'] . ' vyřazený jako škoda: daňová zůstatková cena je výdajem jen '
+                        . 'do výše náhrad, nebo při živelní pohromě či neznámém pachateli (§ 24 odst. 2 písm. l) ZDP). '
+                        . 'Uznatelnou část zadejte v roční uzávěrce daňové evidence.';
+                }
+            }
+            foreach ($residuals['warnings'] as $residualWarning) {
+                $warn[] = $residualWarning;
+            }
+            if ($residualExpense > 0.0) {
+                $expenses = round($expenses + $residualExpense, 2);
+                $warn[] = 'Do výdajů § 7 je zahrnuta daňová zůstatková cena prodaného nebo zlikvidovaného majetku '
+                    . number_format($residualExpense, 2, ',', ' ') . ' Kč (§ 24 odst. 2 písm. b) ZDP).';
+            }
             if (!empty($j['warnings'])) {
                 $warn[] = 'Peněžní deník obsahuje nezařazené/varovné pohyby — zkontrolujte daňovou evidenci před podáním.';
                 foreach ((array) $j['warnings'] as $warning) {
                     if (is_array($warning) && !empty($warning['blocking'])) {
-                        $blocking[] = ['key' => (string) ($warning['type'] ?? 'cash_journal'), 'message' => (string) ($warning['message'] ?? 'Blokující chyba peněžního deníku.')];
+                        // Zdroj pohybu jde dál, aby předfinalizační kontrola mohla odkázat
+                        // přímo na řádek peněžního deníku, kde se nález opraví.
+                        $blocking[] = [
+                            'key' => (string) ($warning['type'] ?? 'cash_journal'),
+                            'message' => (string) ($warning['message'] ?? 'Blokující chyba peněžního deníku.'),
+                            'source_type' => (string) ($warning['source_type'] ?? ''),
+                            'source_id' => (int) ($warning['source_id'] ?? 0),
+                            'date' => (string) ($warning['date'] ?? ''),
+                        ];
                     }
                 }
             }
@@ -311,11 +395,23 @@ final class DpfoReturnDataProvider
                 'base' => round((float) ($row['base'] ?? 0), 2),
                 'vat' => round((float) ($row['vat'] ?? 0), 2),
             ], (array) ($j['rows'] ?? []));
-            return ['income' => $income, 'expenses' => $expenses, 'warnings' => $warn, 'blocking_issues' => $blocking, 'source_manifest' => $manifest];
+            return [
+                'income' => $income,
+                'expenses' => $expenses,
+                'parts' => [
+                    'cash_journal' => $cashExpenses,
+                    'confirmed_depreciation' => $confirmedDepreciation,
+                    'disposal_residuals' => round($residualExpense, 2),
+                ],
+                'warnings' => $warn,
+                'blocking_issues' => $blocking,
+                'source_manifest' => $manifest,
+            ];
         } catch (\Throwable $e) {
             return [
                 'income' => null,
                 'expenses' => 0.0,
+                'parts' => null,
                 'warnings' => ['Pracovní náhled použil příjem ze zaplacených faktur, protože se peněžní deník nepodařilo načíst.'],
                 'blocking_issues' => [['key' => 'cash_journal_error', 'message' => 'Peněžní deník se nepodařilo načíst: ' . $e->getMessage()]],
                 'source_manifest' => [],
@@ -432,21 +528,22 @@ final class DpfoReturnDataProvider
     private function expenseModeTransitionWarning(int $supplierId, int $year, bool $useActual): string
     {
         $asOf = sprintf('%04d-12-31', $year - 1);
+        $remaining = IssuedCzkAmounts::remainingSql('i', 'COALESCE(p.paid, 0)',
+            "GREATEST(i.amount_to_pay - COALESCE(p.paid, 0), 0) * CASE WHEN c.code = 'CZK' THEN 1 ELSE COALESCE(i.exchange_rate, 1) END");
         $receivables = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(GREATEST(i.amount_to_pay - COALESCE(p.paid, 0), 0) *
-                    CASE WHEN c.code = 'CZK' THEN 1 ELSE COALESCE(i.exchange_rate, 1) END), 0)
+            "SELECT COALESCE(SUM({$remaining}), 0)
                FROM invoices i
           LEFT JOIN currencies c ON c.id = i.currency_id
           LEFT JOIN (
                 SELECT ip.invoice_id, SUM(ip.amount) AS paid
                   FROM invoice_payments ip
-                 WHERE ip.paid_on <= ?
+                 WHERE ip.supplier_id = ? AND ip.paid_on <= ?
               GROUP BY ip.invoice_id
           ) p ON p.invoice_id = i.id
               WHERE i.supplier_id = ? AND i.issue_date <= ?
-                AND i.invoice_type NOT IN ('proforma','tax_document') AND i.status <> 'cancelled'"
+                AND i.invoice_type NOT IN ('proforma','tax_document','rent_calendar','advance_calendar') AND i.status <> 'cancelled'"
         );
-        $receivables->execute([$asOf, $supplierId, $asOf]);
+        $receivables->execute([$supplierId, $asOf, $supplierId, $asOf]);
         $receivableTotal = round((float) $receivables->fetchColumn(), 2);
 
         $payables = $this->db->pdo()->prepare(
@@ -488,6 +585,8 @@ final class DpfoReturnDataProvider
             'disability_12_months' => 0,
             'disability_3_months' => 0,
             'ztpp_months' => 0,
+            'eet_surcharge_months' => 0,
+            'sales_evidence_credit' => false,
             'donations' => 0.0,
             'activities' => [],
             'children' => [],

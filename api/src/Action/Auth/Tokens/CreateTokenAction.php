@@ -7,28 +7,29 @@ namespace MyInvoice\Action\Auth\Tokens;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
-use MyInvoice\Repository\PasskeyCredentialRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Auth\ApiTokenService;
+use MyInvoice\Service\Auth\ApiTokenStepUpPolicy;
+use MyInvoice\Service\Auth\ReauthException;
 use MyInvoice\Service\Auth\BruteForceGuard;
-use MyInvoice\Service\Auth\MfaPolicyService;
 use MyInvoice\Service\Auth\MfaProtectedOperationService;
 use MyInvoice\Service\Auth\OneTimeTokenException;
 use MyInvoice\Service\Auth\PasswordHasher;
-use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Auth\StepUpOperationException;
-use MyInvoice\Service\Auth\TotpService;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\License\LicenseSeatLimitExceeded;
 use MyInvoice\Repository\UserSupplierRepository;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
  * POST /api/auth/tokens — vytvoří nový API token.
  *
- * Body: { name, password, supplier_id?, scope: 'read'|'read_write',
- *         expires_at?, never_expires?, totp_code? }
+ * Body: { name, password, supplier_id?, role_id?, scope: 'read'|'read_write',
+ *         expires_at?, never_expires?, allow_payroll_submission_docs?,
+ *         allow_issued_invoice_edit?, allow_system_write?, totp_code? }
  *
  * Vyžaduje:
  *   - aktivní session (NE bearer — token by si nemohl vytvořit další token)
@@ -44,25 +45,23 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  */
 final class CreateTokenAction
 {
-    /** Výchozí životnost tokenu, když volající expiraci neuvede. */
-    private const DEFAULT_EXPIRY_DAYS = 90;
-
     /** Horní strop explicitní expirace — delší = fakticky věčný token. */
     private const MAX_EXPIRY_DAYS = 730;
 
     public function __construct(
         private readonly Connection $db,
         private readonly ApiTokenService $tokens,
-        private readonly TotpService $totp,
-        private readonly SecretEncryption $crypto,
+        private readonly ApiTokenStepUpPolicy $verification,
         private readonly ActivityLogger $activity,
         private readonly IpMatcher $ipMatcher,
         private readonly UserSupplierRepository $memberships,
         private readonly PasswordHasher $hasher,
-        private readonly PasskeyCredentialRepository $credentials,
-        private readonly MfaPolicyService $mfaPolicy,
         private readonly BruteForceGuard $bruteForce,
         private readonly MfaProtectedOperationService $protectedOperations,
+        private readonly \MyInvoice\Service\Auth\LoginPolicyService $loginPolicy,
+        private readonly \MyInvoice\Security\CrossSupplierAuthorization $crossSupplier,
+        private readonly \MyInvoice\Service\Auth\SystemWriteTokenFeature $systemWrite,
+        private readonly ?SupplierAccessResolver $supplierAccess = null,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
@@ -82,7 +81,7 @@ final class CreateTokenAction
         // defense-in-depth pro případ změny pravidel; fail-open BC větev membershipu
         // níže by jinak pro klienta bez řádků byla eskalace).
         if (RequestAuthorization::isClientType($request)) {
-            return Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
 
         $body = (array) ($request->getParsedBody() ?? []);
@@ -96,7 +95,21 @@ final class CreateTokenAction
         // ⚠️ Také least-privilege: mzdovou evidenci podání token nedostane, dokud
         // ji člověk výslovně nezaškrtne. Zbytek mzdové evidence nejde odemknout
         // vůbec — viz RequestAuthorization::tokenAllowsPayrollSubmissionDocs().
-        $allowPayrollSubmissionDocs = !empty($body['allow_payroll_submission_docs']);
+        $allowPayrollSubmissionDocs = \MyInvoice\Service\Payroll\PayrollInstanceAvailability::allowsRequest($request)
+            && !empty($body['allow_payroll_submission_docs']);
+        $allowIssuedInvoiceEdit = !empty($body['allow_issued_invoice_edit']);
+        $allowSystemWrite = !empty($body['allow_system_write']);
+        $roleId = null;
+        if (isset($body['role_id'])) {
+            $rawRoleId = $body['role_id'];
+            $roleId = is_int($rawRoleId) || is_string($rawRoleId)
+                ? filter_var($rawRoleId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+            if ($roleId === false || !in_array($roleId, array_column($this->tokens->assignableRoles(), 'id'), true)) {
+                return Json::error($response, 'validation_failed', 'Vybraná role není pro API token dostupná.', 400);
+            }
+            $scope = 'read_write';
+            $allowPayrollSubmissionDocs = $allowIssuedInvoiceEdit = $allowSystemWrite = false;
+        }
         $expiresRaw = trim((string) ($body['expires_at'] ?? ''));
         $neverExpires = ($body['never_expires'] ?? false) === true;
         $totpCode = trim((string) ($body['totp_code'] ?? ''));
@@ -124,8 +137,65 @@ final class CreateTokenAction
             // na firmu mimo své přiřazení — jinak by tím obešel supplier scope
             // (bound PAT jinak firmu forcuje). Bez membershipu = BC (bez omezení).
             $allowed = $this->memberships->allowedSupplierIds($userId);
-            if (($user['is_superadmin'] ?? false) !== true && !in_array($supplierId, $allowed, true)) {
-                return Json::error($response, 'forbidden_supplier', 'K této firmě nemáš oprávnění.', 403);
+            if ((($user['is_superadmin'] ?? false) !== true && !in_array($supplierId, $allowed, true))
+                || $this->supplierAccess?->filterAllowedSupplierIds($request, [$supplierId]) === []) {
+                return Json::error($response, 'forbidden_supplier', 'K této firmě nemáte oprávnění.', 403);
+            }
+        }
+
+        // Vynucená úprava vystavené faktury přes token (#355): jen token vázaný na firmu,
+        // se zápisem, a jen od toho, kdo ji ve firmě smí provést sám. Před spotřebou proofu.
+        if ($allowIssuedInvoiceEdit) {
+            if ($supplierId === null || $scope !== 'read_write') {
+                return Json::error(
+                    $response,
+                    'issued_invoice_edit_not_allowed',
+                    'Úpravu vystavených faktur lze povolit jen tokenu vázanému na jednu firmu s právem zápisu.',
+                    422,
+                );
+            }
+            $scoped = $this->crossSupplier->scopedRequest($request, $supplierId);
+            if ($scoped === null || !RequestAuthorization::canEditIssuedInvoice($scoped)) {
+                return Json::error(
+                    $response,
+                    'issued_invoice_edit_not_allowed',
+                    'Úpravu vystavených faktur může tokenu povolit jen správce firmy nebo role s právem upravit vystavenou fakturu.',
+                    422,
+                );
+            }
+        }
+
+        // Plný zápis (#371): jen na instanci, která ho povoluje, jen se zápisem a jen od toho,
+        // kdo za firmu rozhoduje (RequestAuthorization::canGrantSystemWriteToken()). Před
+        // spotřebou proofu.
+        if ($allowSystemWrite) {
+            if (!$this->systemWrite->isEnabled()) {
+                return Json::error(
+                    $response,
+                    'system_write_disabled',
+                    'Plný zápis přes API token tato instalace nepovoluje.',
+                    422,
+                );
+            }
+            if ($scope !== 'read_write') {
+                return Json::error(
+                    $response,
+                    'system_write_not_allowed',
+                    'Plný zápis lze povolit jen tokenu s právem zápisu.',
+                    422,
+                );
+            }
+            $scoped = $supplierId !== null ? $this->crossSupplier->scopedRequest($request, $supplierId) : $request;
+            $mayGrant = $scoped !== null && RequestAuthorization::canGrantSystemWriteToken($scoped, $supplierId !== null);
+            if (!$mayGrant) {
+                return Json::error(
+                    $response,
+                    'system_write_not_allowed',
+                    $supplierId !== null
+                        ? 'Plný zápis může tokenu vázanému na firmu povolit jen správce této firmy.'
+                        : 'Plný zápis tokenu bez vazby na firmu může povolit jen superadmin; ostatní ho vážou na firmu, kterou spravují.',
+                    422,
+                );
             }
         }
 
@@ -134,7 +204,7 @@ final class CreateTokenAction
         // Věčný token je teď vědomá volba (`never_expires`) a pro read_write ho
         // smí zvolit jen superadmin. Formát: ISO-8601 nebo YYYY-MM-DD.
         $now = new \DateTimeImmutable();
-        $expiresAt = $now->modify('+' . self::DEFAULT_EXPIRY_DAYS . ' days');
+        $expiresAt = $now->modify('+' . ApiTokenService::DEFAULT_EXPIRY_DAYS . ' days');
 
         if ($expiresRaw !== '') {
             try {
@@ -174,13 +244,8 @@ final class CreateTokenAction
         );
         $stmt->execute([$userId]);
         $u = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
-        // Zaregistrovaný TOTP je step-up požadavek bez ohledu na allowed_mfa_methods.
-        // Jinak by zúžení seznamu na ['passkey'] u uživatele bez passkey step-up
-        // úplně zrušilo a token by vznikl jen z heslové session.
-        $totpAvailable = (int) ($u['totp_enabled'] ?? 0) === 1
-            && !empty($u['totp_secret']);
-        $passkeyAvailable = $this->mfaPolicy->isMethodAllowed('passkey')
-            && $this->credentials->countActiveForUser($userId) > 0;
+        $methods = $this->verification->localMethods($userId, $u);
+        $passkeyAvailable = in_array('passkey', $methods, true);
 
         $out = null;
         if ($stepUpToken !== '') {
@@ -194,6 +259,9 @@ final class CreateTokenAction
                     $scope,
                     $expiresAt,
                     $allowPayrollSubmissionDocs,
+                    $allowIssuedInvoiceEdit,
+                    $allowSystemWrite,
+                    $roleId,
                 );
             } catch (OneTimeTokenException|StepUpOperationException) {
                 return Json::error(
@@ -204,35 +272,34 @@ final class CreateTokenAction
                 );
             } catch (\DomainException) {
                 return Json::error($response, 'session_expired', 'Session vypršela.', 401);
+            } catch (LicenseSeatLimitExceeded) {
+                return self::seatLimitError($response);
             }
-        } elseif ($totpAvailable) {
+        } elseif ($this->loginPolicy->isEnforced()) {
+            // Vynucený poskytovatel identity: heslo ani přímý TOTP kód neplatí,
+            // token vznikne jen s jednorázovým step-up proofem.
+            return Json::error(
+                $response,
+                'step_up_required',
+                'Pro vytvoření tokenu je vyžadováno ověření přes poskytovatele identity organizace.',
+                401,
+                ['methods' => ['sso']],
+            );
+        } elseif (in_array('totp', $methods, true)) {
             if ($totpCode === '') {
                 return Json::error(
                     $response,
                     $passkeyAvailable ? 'step_up_required' : 'totp_required',
                     'Pro vytvoření tokenu je vyžadováno nové ověření.',
                     401,
-                    ['methods' => $passkeyAvailable ? ['passkey', 'totp'] : ['totp']],
-                );
-            }
-            if ($this->bruteForce->isTotpLocked($userId)) {
-                return Json::error(
-                    $response,
-                    'too_many_attempts',
-                    'Příliš mnoho TOTP pokusů. Zkus to později.',
-                    429,
+                    ['methods' => $methods],
                 );
             }
             try {
-                $secret = $this->crypto->decrypt((string) $u['totp_secret']);
-            } catch (\RuntimeException) {
-                return Json::error($response, 'server_error', 'Chyba konfigurace serveru.', 500);
+                $this->verification->verifyTotp($userId, (string) $u['totp_secret'], $totpCode);
+            } catch (ReauthException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
             }
-            if (!$this->totp->verifyAndConsume($this->db, $secret, $totpCode)) {
-                $this->bruteForce->recordTotpFailure($userId);
-                return Json::error($response, 'invalid_code', 'Neplatný TOTP kód.', 401);
-            }
-            $this->bruteForce->recordTotpSuccess($userId);
         } elseif ($passkeyAvailable) {
             return Json::error(
                 $response,
@@ -260,14 +327,27 @@ final class CreateTokenAction
             }
         }
 
-        $out ??= $this->tokens->generate(
-            $userId,
-            $supplierId,
-            $name,
-            $scope,
-            $expiresAt,
-            $allowPayrollSubmissionDocs,
-        );
+        try {
+            $out ??= $this->tokens->generate(
+                $userId,
+                $supplierId,
+                $name,
+                $scope,
+                $expiresAt,
+                $allowPayrollSubmissionDocs,
+                $allowIssuedInvoiceEdit,
+                $allowSystemWrite,
+                $roleId,
+            );
+        } catch (LicenseSeatLimitExceeded) {
+            return self::seatLimitError($response);
+        }
+
+        // Firma vyžadující poskytovatele identity přijme jen token vydaný ze sezení
+        // tohoto poskytovatele (SupplierScopeMiddleware).
+        $session = (array) $request->getAttribute(AuthMiddleware::ATTR_SESSION, []);
+        $this->db->pdo()->prepare('UPDATE api_tokens SET issued_auth_method = ? WHERE id = ?')
+            ->execute([isset($session['auth_method']) ? (string) $session['auth_method'] : null, $out['id']]);
 
         $this->activity->log(
             'api_token.created',
@@ -278,10 +358,13 @@ final class CreateTokenAction
                 'name' => $name,
                 'scope' => $scope,
                 'supplier_id' => $supplierId,
+                'role_id' => $roleId,
                 'prefix' => $out['prefix'],
                 'expires_at' => $expiresAt?->format('Y-m-d H:i:s'),
                 'never_expires' => $expiresAt === null,
                 'allow_payroll_submission_docs' => $allowPayrollSubmissionDocs,
+                'allow_issued_invoice_edit' => $allowIssuedInvoiceEdit,
+                'allow_system_write' => $allowSystemWrite,
             ],
             $ip,
             $userAgent,
@@ -293,5 +376,22 @@ final class CreateTokenAction
             'prefix' => $out['prefix'],
             'warning' => 'Plain-text token se zobrazí pouze jednou. Ulož si ho — později už ho znovu neuvidíš.',
         ], 201);
+    }
+
+    /**
+     * Token se zápisem by podle parametru licence zabral další licenční místo.
+     * Token jen pro čtení jde vytvořit vždy. Sdílí ji výměna hesla za token
+     * (PasswordTokenAction).
+     */
+    public static function seatLimitError(Response $response): Response
+    {
+        return Json::error(
+            $response,
+            'license_user_limit',
+            'Token s právem zápisu se podle vaší licence započítává jako aktivní uživatel '
+                . 'a počet uživatelů podle licence je vyčerpaný. Vytvořte token jen pro čtení, '
+                . 'zrušte jiný token se zápisem, nebo rozšiřte předplatné.',
+            403,
+        );
     }
 }

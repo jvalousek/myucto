@@ -5,11 +5,19 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\Submission\CsszEmployerVariableSymbol;
 use PDO;
 use PDOException;
 
 final class PayrollRegistrationEventRepository
 {
+    /**
+     * Stavy podání, ve kterých událost u ČSSZ je: odeslané a nezamítnuté.
+     * Připravené, zrušené a zamítnuté podání ČSSZ nezná.
+     */
+    private const SENT_STATUSES_SQL = '"submitted", "processing", "waiting_for_identity",'
+        . ' "accepted", "partially_accepted", "correction_required", "superseded"';
+
     public function __construct(private readonly Connection $db) {}
 
     /**
@@ -147,7 +155,19 @@ final class PayrollRegistrationEventRepository
                          AND part.environment = event.environment
                          AND part.source_entity_type = "payroll_registration_event"
                          AND part.source_entity_reference = CONCAT("payroll_registration_event:", event.id)
-                    ) AS consumed
+                    ) AS consumed,
+                    EXISTS (
+                      SELECT 1 FROM payroll_submission_parts part
+                        JOIN payroll_submissions submission
+                          ON submission.supplier_id = part.supplier_id
+                         AND submission.environment = part.environment
+                         AND submission.id = part.submission_id
+                       WHERE part.supplier_id = event.supplier_id
+                         AND part.environment = event.environment
+                         AND part.source_entity_type = "payroll_registration_event"
+                         AND part.source_entity_reference = CONCAT("payroll_registration_event:", event.id)
+                         AND submission.status IN (' . self::SENT_STATUSES_SQL . ')
+                    ) AS sent
                FROM payroll_registration_event_snapshots event
               WHERE event.supplier_id = ? AND event.environment = ?
                 AND event.employment_id = ?
@@ -161,18 +181,27 @@ final class PayrollRegistrationEventRepository
         ));
     }
 
-    /** @return array<string,mixed>|null */
+    /**
+     * `social_security_variable_symbol` je symbol platný pro prostředí
+     * ({@see CsszEmployerVariableSymbol}): do testu ČSSZ testovací VS účtárny.
+     *
+     * @return array<string,mixed>|null
+     */
     public function employmentSourceAt(
         int $supplierId,
         int $employmentId,
         string $effectiveOn,
+        string $environment,
     ): ?array {
         $statement = $this->db->pdo()->prepare(
             'SELECT employment.id, employment.employee_id, employment.status,
                     employment.start_date, employment.actual_start_date,
                     employment.end_date, employment.row_version,
+                    employment.relation_type,
                     supplier.company_name,
+                    supplier.city AS company_city,
                     office.social_security_variable_symbol,
+                    office.test_social_security_variable_symbol,
                     settings.social_security_office_code,
                     terms.id AS terms_id, terms.row_version AS terms_row_version,
                     terms.activity_code,
@@ -197,8 +226,21 @@ final class PayrollRegistrationEventRepository
             $effectiveOn, $effectiveOn, $supplierId, $employmentId,
         ]);
         $row = $statement->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return null;
+        }
+        $row['social_security_variable_symbol'] = CsszEmployerVariableSymbol::forEnvironment(
+            $environment,
+            is_string($row['social_security_variable_symbol'] ?? null)
+                ? $row['social_security_variable_symbol']
+                : null,
+            is_string($row['test_social_security_variable_symbol'] ?? null)
+                ? $row['test_social_security_variable_symbol']
+                : null,
+        );
+        unset($row['test_social_security_variable_symbol']);
 
-        return is_array($row) ? $row : null;
+        return $row;
     }
 
     /** @return array<string,mixed>|null */

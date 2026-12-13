@@ -6,14 +6,11 @@ namespace MyInvoice\Service\Accounting\Reports;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Service\Accounting\EntryForm\EntryFormService;
 use PDO;
 
 /**
  * Přehled o peněžních tocích — § 18 odst. 2 ZoÚ, § 40 až § 43 vyhl. 500/2002 Sb.
- *
- * U velké a střední účetní jednotky (a u každé, která má povinný audit) je součástí
- * závěrky stejně jako rozvaha a výsledovka. Systém ho neuměl vůbec, takže balíček
- * závěrky takové firmě hlásil „hotovo" u závěrky, které dvě povinné části chyběly.
  *
  * ── Proč PŘÍMÁ klasifikace pohybů, a ne nepřímá metoda ──────────────────────
  * Nepřímá metoda staví provozní tok jako výsledek hospodaření upravený o nepeněžní
@@ -39,6 +36,11 @@ use PDO;
  *
  * Převod mezi vlastními peněžními účty (211 ↔ 221, peníze na cestě 261) se vylučuje —
  * není to tok „ven ani dovnitř", jen přesun uvnitř skupiny peněžních prostředků.
+ *
+ * Jednoduchý zápis: řádek dvojice se zařadí podle svého protiúčtu, tedy jen když je
+ * partnerem dvojice peněžní účet. Zápis, který vedle platby nese i nepeněžní dvojice
+ * (předpis a úhrada v jednom), tak do toků přispěje jen úhradou. Starší složené zápisy
+ * zůstávají u dnešního výpočtu; firma bez jednoduchého zápisu jde dnešním SQL.
  *
  * Read-only: nic neúčtuje.
  */
@@ -68,9 +70,11 @@ final class CashFlowStatementService
     public function __construct(
         private readonly Connection $db,
         private readonly AccountingPeriodRepository $periods,
+        private readonly StatementSupplementPolicy $supplements,
         // Mezičlen plateb kartou může ležet pod 261 — jeho analytiky ale peníze nejsou:
         // platba kartou odešla z banky v den platby, ne až při vypořádání s dokladem.
         private readonly \MyInvoice\Service\Accounting\Card\CardClearingAccounts $cardAccounts,
+        private readonly EntryFormService $entryForms,
     ) {}
 
     /** SQL podmínka „účet není analytikou mezičlenu karty" pro alias účtu (prázdná, když karty nejsou). */
@@ -98,6 +102,7 @@ final class CashFlowStatementService
      */
     public function build(int $supplierId, int $periodId): array
     {
+        $this->supplements->assert500Supplement($supplierId, $periodId);
         $period = $this->periods->findById($supplierId, $periodId);
         if ($period === null) {
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
@@ -187,28 +192,56 @@ final class CashFlowStatementService
             self::CASH_PREFIXES,
         )) . ') AND ' . $this->notCardClearing($supplierId, 'ca');
         $bookkeeping = "'" . implode("', '", self::BOOKKEEPING_SOURCE_TYPES) . "'";
-
-        $sql =
-            "SELECT a.account_code AS counter_code,
-                    MIN(a.name) AS counter_name,
-                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.amount ELSE -l.amount END), 2) AS amount
-               FROM journal_entry_lines l
-               JOIN journal_entries e    ON e.id = l.entry_id
-               JOIN chart_of_accounts a  ON a.id = l.account_id
-              WHERE l.supplier_id = ?
-                AND e.posted_at IS NOT NULL
-                AND e.reversed_by IS NULL
-                AND e.entry_date BETWEEN ? AND ?
-                AND e.source_type NOT IN ({$bookkeeping})
-                AND {$nonCash}
-                AND EXISTS (
+        $touchesCashSql = "EXISTS (
                         SELECT 1
                           FROM journal_entry_lines c
                           JOIN chart_of_accounts ca ON ca.id = c.account_id
                          WHERE c.entry_id = l.entry_id
                            AND c.supplier_id = l.supplier_id
                            AND ({$touchesCash})
+                    )";
+        if ($this->entryForms->hasAnySingle($supplierId)) {
+            // Dvojice: tok jen když je partnerem dvojice peněžní účet (lookup po
+            // idx_jel_supplier_entry_pair). Řádky bez dvojice jen mezi sebou dnešním
+            // pravidlem; jejich podmnožina je vyvážená, rozklad dál sedí konstrukčně.
+            $touchesCashSql = "(CASE WHEN l.pair_no IS NOT NULL
+                    THEN EXISTS (
+                        SELECT 1
+                          FROM journal_entry_lines c
+                          JOIN chart_of_accounts ca ON ca.id = c.account_id
+                         WHERE c.supplier_id = l.supplier_id
+                           AND c.entry_id = l.entry_id
+                           AND c.pair_no = l.pair_no
+                           AND c.id <> l.id
+                           AND ({$touchesCash})
                     )
+                    ELSE EXISTS (
+                        SELECT 1
+                          FROM journal_entry_lines c
+                          JOIN chart_of_accounts ca ON ca.id = c.account_id
+                         WHERE c.entry_id = l.entry_id
+                           AND c.supplier_id = l.supplier_id
+                           AND c.pair_no IS NULL
+                           AND ({$touchesCash})
+                    )
+                END)";
+        }
+
+        $sql =
+            "SELECT a.account_code AS counter_code,
+                    MIN(a.name) AS counter_name,
+                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END), 2) AS amount
+               FROM journal_entry_lines l
+               JOIN journal_entries e    ON e.id = l.entry_id
+               JOIN chart_of_accounts a  ON a.id = l.account_id
+              WHERE l.supplier_id = ?
+                AND e.posted_at IS NOT NULL
+                -- Stornovaný zápis i jeho storno se počítají oba jako v hlavní knize
+                -- (vyruší se); filtr jen na nestornované by nechal storno bez originálu.
+                AND e.entry_date BETWEEN ? AND ?
+                AND e.source_type NOT IN ({$bookkeeping})
+                AND {$nonCash}
+                AND {$touchesCashSql}
            GROUP BY a.account_code
              HAVING amount <> 0
               ORDER BY a.account_code";
@@ -236,12 +269,11 @@ final class CashFlowStatementService
         $notCard = $this->notCardClearing($supplierId, 'a');
 
         $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(CASE WHEN l.side = 'debit' THEN l.amount ELSE -l.amount END), 0)
+            "SELECT COALESCE(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 0)
                FROM journal_entry_lines l
                JOIN journal_entries e   ON e.id = l.entry_id
                JOIN chart_of_accounts a ON a.id = l.account_id
               WHERE l.supplier_id = :supplier_id AND e.posted_at IS NOT NULL
-                AND e.reversed_by IS NULL
                 AND e.entry_date <= :as_of
                 -- Zápis datovaný přesně na PRVNÍ den období se nesmí započítat
                 -- zároveň do počátečního stavu i mezi pohyby (rozdělení VH bývá

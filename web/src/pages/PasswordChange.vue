@@ -4,10 +4,11 @@
  *   - Heslo  (změna hesla, self-service)
  *   - 2FA    (TOTP setup, status, aktivace)
  *   - Passkeys (registrace a správa přístupových klíčů)
+ *   - Účet organizace (propojení s poskytovatelem identity, jen když je zapnutý)
  *   - Zámek aplikace (osobní interval nečinnosti)
  *   - Klávesové zkratky (osobní ovládání aplikace)
  */
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { authApi, type SessionLockPreference, type TotpSetup } from '@/api/auth'
@@ -16,12 +17,22 @@ import { apiErrorMessage } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionSecurityStore } from '@/stores/sessionSecurity'
 import Passkeys from '@/pages/Passkeys.vue'
+import ExternalIdentities from '@/components/security/ExternalIdentities.vue'
 import KeyboardShortcuts from '@/pages/KeyboardShortcuts.vue'
+import CompanyMessageEmailPreferences from '@/components/settings/CompanyMessageEmailPreferences.vue'
 import { getCredential, webAuthnErrorKey } from '@/security/webauthn'
 import RecoveryCodesOnce from '@/components/security/RecoveryCodesOnce.vue'
+import TotpAppRecommendation from '@/components/security/TotpAppRecommendation.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { hasStrongProvider, takeSsoStepUpProof } from '@/security/oidc'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
 import {
+  advanceCanonicalDomainLoginSession,
   authorizePendingDomainLogin,
+  canonicalDomainLoginSessionCsrf,
   hasPendingCanonicalDomainLogin,
+  isDomainLoginConfirmationRequired,
+  pendingCanonicalDomainLoginQuery,
 } from '@/security/domainLogin'
 
 const { t } = useI18n()
@@ -29,6 +40,8 @@ const toast = useToast()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+// Volba ověření přes Microsoft jen tam, kde je silný poskytovatel zapnutý.
+const ssoStrongEnabled = computed(() => hasStrongProvider(auth.setupStatus?.sso_providers, 'entra'))
 const sessionSecurity = useSessionSecurityStore()
 const domainReturnPending = ref(hasPendingCanonicalDomainLogin())
 const domainReturnBusy = ref(false)
@@ -41,18 +54,35 @@ async function returnToClientDomain() {
   try {
     await authorizePendingDomainLogin()
   } catch (e: any) {
-    domainReturnPending.value = false
+    if (isDomainLoginConfirmationRequired(e)) {
+      // Potvrzení předání na vlastní doménu zobrazuje přihlašovací stránka.
+      await router.replace({ name: 'login', query: pendingCanonicalDomainLoginQuery() ?? {} })
+      return
+    }
+    domainReturnPending.value = hasPendingCanonicalDomainLogin()
     domainReturnError.value = e?.response?.data?.error?.message || t('domain_login.authorize_failed')
   } finally {
     domainReturnBusy.value = false
   }
 }
 
-type Tab = 'password' | 'totp' | 'passkeys' | 'session-lock' | 'shortcuts'
+type Tab = 'password' | 'totp' | 'passkeys' | 'sso' | 'session-lock' | 'shortcuts' | 'notifications'
+const ssoEnabled = computed(() => (auth.setupStatus?.sso_providers ?? []).length > 0)
+const notificationsAvailable = computed(() => auth.isClientRole && !auth.isInstanceAdmin)
+// Vynucené přihlášení přes organizaci: heslo se nemění vůbec, místní faktory
+// (TOTP, passkey a s nimi záložní kódy) jen tam, kde poskytovatel není silný.
+const { passwordAllowed, localFactorsAllowed } = useSsoEnforcement()
+function defaultTab(): Tab {
+  if (passwordAllowed.value) return 'password'
+  return ssoEnabled.value ? 'sso' : 'session-lock'
+}
 function tabFromQuery(value: unknown): Tab {
-  return value === 'totp' || value === 'passkeys' || value === 'session-lock' || value === 'shortcuts'
+  if (!localFactorsAllowed.value && (value === 'totp' || value === 'passkeys')) return defaultTab()
+  return value === 'totp' || value === 'passkeys' || value === 'session-lock' || (value === 'shortcuts' && !auth.isInstanceAdmin)
+    || (value === 'notifications' && notificationsAvailable.value)
+    || (value === 'sso' && ssoEnabled.value)
     ? value
-    : 'password'
+    : defaultTab()
 }
 const tab = ref<Tab>(tabFromQuery(route.query.tab))
 function setTab(next: Tab) {
@@ -61,7 +91,7 @@ function setTab(next: Tab) {
 function setTabFromSelect(event: Event) {
   setTab((event.target as HTMLSelectElement).value as Tab)
 }
-watch(() => route.query.tab, value => {
+watch([() => route.query.tab, passwordAllowed, localFactorsAllowed, notificationsAvailable], ([value]) => {
   tab.value = tabFromQuery(value)
 })
 
@@ -118,6 +148,14 @@ const totpRequiresPasskeyStepUp = computed(() =>
   auth.user?.mfa_methods?.includes('passkey') === true
   || (auth.user?.passkey_count ?? 0) > 0,
 )
+// Nefunkční klíč nejde ceremonií potvrdit. Server pro `totp.enable` přijme
+// i záložní kód (každý platí jen jednou), takže se nabídne tomu, komu nějaký
+// zbývá; v session ze záložního kódu rovnou.
+const totpRecoveryAvailable = computed(() =>
+  totpRequiresPasskeyStepUp.value && (auth.user?.recovery_codes_remaining ?? 0) > 0,
+)
+const totpUseRecovery = ref(auth.recoveryLoginPending === true)
+const totpRecoveryCode = ref('')
 
 async function loadTotpStatus() {
   try {
@@ -147,6 +185,25 @@ function applyTotpSetupError(e: any) {
 
 async function startTotpSetup() {
   totpError.value = ''
+  if (totpRequiresPasskeyStepUp.value && totpUseRecovery.value && totpRecoveryAvailable.value) {
+    if (!totpRecoveryCode.value.trim()) {
+      totpError.value = t('auth.recovery_hint')
+      return
+    }
+    totpBusy.value = true
+    try {
+      const proof = await authApi.recoveryStepUp('totp.enable', totpRecoveryCode.value.trim())
+      totpRecoveryCode.value = ''
+      totpSetup.value = await authApi.totpSetup({ step_up_token: proof.step_up_token })
+    } catch (e: any) {
+      applyTotpSetupError(e)
+    } finally {
+      totpBusy.value = false
+      // Počet zbývajících kódů se změnil i při neúspěchu (kód se spotřebuje).
+      void auth.refresh()
+    }
+    return
+  }
   if (totpRequiresPasskeyStepUp.value) {
     totpBusy.value = true
     try {
@@ -159,6 +216,10 @@ async function startTotpSetup() {
     } finally {
       totpBusy.value = false
     }
+    return
+  }
+  if (!passwordAllowed.value) {
+    totpError.value = t('sso.local_factor_setup_unavailable')
     return
   }
   if (!totpCurrentPassword.value) {
@@ -184,7 +245,12 @@ async function activateTotp() {
   totpBusy.value = true
   totpError.value = ''
   try {
-    const result = await authApi.totpEnable(totpCode.value)
+    const previousCsrf = canonicalDomainLoginSessionCsrf()
+    const result = await authApi.totpEnable(totpCode.value, previousCsrf ?? undefined)
+    if (result.csrf_token) {
+      if (previousCsrf) advanceCanonicalDomainLoginSession(previousCsrf, result.csrf_token)
+      auth.setSessionCsrfToken(result.csrf_token)
+    }
     totpSetup.value = null
     totpCode.value = ''
     if (result.recovery_codes?.length) {
@@ -222,7 +288,17 @@ function cancelTotpSetup() {
   totpSetup.value = null
   totpCode.value = ''
   totpCurrentPassword.value = ''
+  totpRecoveryCode.value = ''
   totpError.value = ''
+}
+
+// Trvalé varování v profilu na docházející záložní kódy (banner v layoutu jde
+// skrýt, tohle ne). V session ze záložního kódu mluví banner, tady se neopakuje.
+const showRecoveryLowWarning = computed(() => auth.recoveryCodesLow && !auth.recoveryLoginPending && localFactorsAllowed.value)
+async function openRecoveryCodes() {
+  await router.replace({ query: { ...route.query, tab: 'passkeys' }, hash: '#recovery-codes' })
+  await nextTick()
+  document.getElementById('recovery-codes')?.scrollIntoView({ block: 'start' })
 }
 
 // ── Automatický zámek aplikace ──────────────────────────────────────
@@ -295,8 +371,24 @@ watch(tab, next => {
   }
 })
 
+// Po ověření přes účet organizace se secret TOTP vydá rovnou.
+async function totpSetupWithSsoProof(proof: string) {
+  if (!totpStatus.value || totpStatus.value.enabled) return
+  totpBusy.value = true
+  try {
+    totpSetup.value = await authApi.totpSetup({ step_up_token: proof })
+    toast.info(t('sso.step_up_done'))
+  } catch (e: any) {
+    applyTotpSetupError(e)
+  } finally {
+    totpBusy.value = false
+  }
+}
+
 onMounted(() => {
-  loadTotpStatus()
+  const ssoProof = takeSsoStepUpProof('totp.enable')
+  const status = loadTotpStatus()
+  if (ssoProof) void status.then(() => totpSetupWithSsoProof(ssoProof))
   if (tab.value === 'session-lock') {
     void loadLockPreference()
   }
@@ -304,7 +396,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="max-w-2xl mx-auto">
+  <div class="max-w-4xl mx-auto">
     <div class="mb-4">
       <h1 class="text-2xl font-semibold">{{ t('auth.profile_title') }}</h1>
       <p class="text-sm text-neutral-500 mt-0.5">{{ t('auth.profile_subtitle') }}</p>
@@ -328,25 +420,41 @@ onMounted(() => {
       {{ domainReturnError }}
     </p>
 
+    <div v-if="showRecoveryLowWarning" data-test="profile-recovery-low"
+         class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning-300 bg-warning-50 px-4 py-3">
+      <p class="min-w-0 flex-1 text-sm text-warning-800">
+        {{ t('mfa_recovery.low_text', auth.user?.recovery_codes_remaining ?? 0) }}
+      </p>
+      <button type="button" @click="openRecoveryCodes"
+              class="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-warning-500/50 px-3 text-sm font-medium text-warning-600 hover:bg-warning-50 hover:border-warning-500/80">
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M4 9a8 8 0 0 1 14.13-4.06M20 20v-5h-5M20 15a8 8 0 0 1-14.13 4.06" />
+        </svg>
+        {{ t('mfa_recovery.regenerate') }}
+      </button>
+    </div>
+
     <!-- Tabs: na mobilu a tabletu select, aby se pět názvů nemačkalo ani nescrollovalo -->
     <select :value="tab" @change="setTabFromSelect"
             class="md:hidden w-full h-10 px-3 mb-4 border border-neutral-300 rounded-md bg-surface text-sm">
-      <option value="password">{{ t('auth.change_password_title') }}</option>
-      <option value="totp">{{ t('auth.totp_tab') }}</option>
-      <option value="passkeys">{{ t('passkeys.title') }}</option>
+      <option v-if="passwordAllowed" value="password">{{ t('auth.change_password_title') }}</option>
+      <option v-if="localFactorsAllowed" value="totp">{{ t('auth.totp_tab') }}</option>
+      <option v-if="localFactorsAllowed" value="passkeys">{{ t('passkeys.title') }}</option>
+      <option v-if="ssoEnabled" value="sso">{{ t('sso.profile_tab') }}</option>
+      <option v-if="notificationsAvailable" value="notifications">{{ t('auth.notifications.tab') }}</option>
       <option value="session-lock">{{ t('session_lock.preference_tab') }}</option>
-      <option value="shortcuts">{{ t('keyboard_shortcuts.title') }}</option>
+      <option v-if="!auth.isInstanceAdmin" value="shortcuts">{{ t('keyboard_shortcuts.title') }}</option>
     </select>
 
     <div class="hidden md:flex flex-wrap border-b border-neutral-200 mb-4 gap-1">
-      <button type="button" @click="setTab('password')"
+      <button v-if="passwordAllowed" type="button" @click="setTab('password')"
         class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
         :class="tab === 'password'
           ? 'border-primary-600 text-primary-700 font-medium'
           : 'border-transparent text-neutral-600 hover:text-neutral-900'">
         {{ t('auth.change_password_title') }}
       </button>
-      <button type="button" @click="setTab('totp')"
+      <button v-if="localFactorsAllowed" type="button" @click="setTab('totp')"
         class="cursor-pointer px-3 py-2 text-sm border-b-2 transition inline-flex items-center gap-2"
         :class="tab === 'totp'
           ? 'border-primary-600 text-primary-700 font-medium'
@@ -357,12 +465,26 @@ onMounted(() => {
           {{ t('auth.totp_badge_on') }}
         </span>
       </button>
-      <button type="button" @click="setTab('passkeys')"
+      <button v-if="localFactorsAllowed" type="button" @click="setTab('passkeys')"
         class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
         :class="tab === 'passkeys'
           ? 'border-primary-600 text-primary-700 font-medium'
           : 'border-transparent text-neutral-600 hover:text-neutral-900'">
         {{ t('passkeys.title') }}
+      </button>
+      <button v-if="ssoEnabled" type="button" @click="setTab('sso')"
+        class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
+        :class="tab === 'sso'
+          ? 'border-primary-600 text-primary-700 font-medium'
+          : 'border-transparent text-neutral-600 hover:text-neutral-900'">
+        {{ t('sso.profile_tab') }}
+      </button>
+      <button v-if="notificationsAvailable" type="button" @click="setTab('notifications')"
+        class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
+        :class="tab === 'notifications'
+          ? 'border-primary-600 text-primary-700 font-medium'
+          : 'border-transparent text-neutral-600 hover:text-neutral-900'">
+        {{ t('auth.notifications.tab') }}
       </button>
       <button type="button" @click="setTab('session-lock')"
         class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
@@ -371,7 +493,7 @@ onMounted(() => {
           : 'border-transparent text-neutral-600 hover:text-neutral-900'">
         {{ t('session_lock.preference_tab') }}
       </button>
-      <button type="button" @click="setTab('shortcuts')"
+      <button v-if="!auth.isInstanceAdmin" type="button" @click="setTab('shortcuts')"
         class="cursor-pointer px-3 py-2 text-sm border-b-2 transition"
         :class="tab === 'shortcuts'
           ? 'border-primary-600 text-primary-700 font-medium'
@@ -475,7 +597,10 @@ onMounted(() => {
       <!-- Čerstvé ověření před vydáním secretu: bez passkey heslem, s ní
            step-up ceremonií pro operaci 'totp.enable'. -->
       <div v-if="totpStatus && !totpStatus.enabled && !totpSetup" class="space-y-3">
-        <div v-if="!totpRequiresPasskeyStepUp">
+        <p v-if="!passwordAllowed && !totpRequiresPasskeyStepUp" class="text-sm text-warning-700" data-test="totp-needs-passkey">
+          {{ t('sso.local_factor_setup_unavailable') }}
+        </p>
+        <div v-else-if="!totpRequiresPasskeyStepUp">
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('auth.current_password') }}</label>
           <input
             v-model="totpCurrentPassword"
@@ -487,19 +612,39 @@ onMounted(() => {
           />
         </div>
 
+        <template v-if="totpRecoveryAvailable">
+          <button type="button" data-test="totp-toggle-recovery"
+                  class="block text-sm text-primary-600 hover:underline"
+                  @click="totpUseRecovery = !totpUseRecovery; totpRecoveryCode = ''; totpError = ''">
+            {{ totpUseRecovery ? t('passkeys.use_passkey_instead') : t('passkeys.use_recovery_instead') }}
+          </button>
+          <div v-if="totpUseRecovery">
+            <label for="totp-recovery-code" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('auth.recovery_code') }}</label>
+            <input id="totp-recovery-code" v-model="totpRecoveryCode" type="text" autocomplete="one-time-code"
+                   data-test="totp-recovery-code"
+                   class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono"
+                   @keydown.enter="startTotpSetup" />
+            <p class="text-xs text-neutral-500 mt-1">
+              {{ t('mfa_recovery.totp_recovery_hint', { remaining: auth.user?.recovery_codes_remaining ?? 0 }) }}
+            </p>
+          </div>
+        </template>
+
         <div v-if="totpError" class="rounded-md bg-danger-50 border border-danger-500/40 px-3 py-2 text-sm text-danger-500">
           {{ totpError }}
         </div>
 
         <button data-test="totp-start"
-                @click="startTotpSetup" :disabled="totpBusy"
+                @click="startTotpSetup" :disabled="totpBusy || (!passwordAllowed && !totpRequiresPasskeyStepUp)"
                 class="cursor-pointer h-10 px-4 bg-primary-600 hover:bg-primary-700 disabled:bg-neutral-300 text-white font-medium rounded-md">
-          {{ totpBusy ? '…' : (totpRequiresPasskeyStepUp ? t('auth.totp_setup_verify_passkey_btn') : t('auth.totp_setup_btn')) }}
+          {{ totpBusy ? '…' : (totpRequiresPasskeyStepUp && !(totpUseRecovery && totpRecoveryAvailable) ? t('auth.totp_setup_verify_passkey_btn') : t('auth.totp_setup_btn')) }}
         </button>
+        <SsoStepUpOption v-if="ssoStrongEnabled" operation="totp.enable" :disabled="totpBusy"
+          @verified="(proof: string) => totpSetupWithSsoProof(proof)" />
       </div>
 
       <div v-if="totpSetup" class="space-y-4 pt-2 border-t border-neutral-200">
-        <p class="text-sm text-neutral-700">{{ t('auth.totp_setup_step1') }}</p>
+        <TotpAppRecommendation />
         <div class="flex justify-center bg-neutral-50 rounded-md p-4">
           <img :src="totpSetup.qr_data_uri" :alt="totpSetup.uri" class="border border-neutral-200 rounded" />
         </div>
@@ -536,7 +681,12 @@ onMounted(() => {
     </div>
 
     <!-- ── Passkeys ── -->
-    <Passkeys v-else-if="tab === 'passkeys'" />
+    <Passkeys v-else-if="tab === 'passkeys'" @registered="returnToClientDomain" />
+
+    <!-- ── Přihlášení přes účet organizace ── -->
+    <ExternalIdentities v-else-if="tab === 'sso'" />
+
+    <CompanyMessageEmailPreferences v-else-if="tab === 'notifications' && notificationsAvailable" />
 
     <!-- ── Automatický zámek ── -->
     <form v-else-if="tab === 'session-lock'" @submit.prevent="saveLockPreference"

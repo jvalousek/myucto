@@ -58,20 +58,22 @@ final class VatClassificationMapper
     public function predictDph(int $supplierId, int $year, int $month, string $period = 'monthly'): array
     {
         [$start, $end] = $this->periodRange($year, $month, $period);
-        $rows = $this->ledger->rows($supplierId, $start, $end, includeDrafts: true);
-        $totals = $this->dphSummaryTotals($this->projectDphLines($rows));
 
         $saleInv = []; $saleDraft = []; $purInv = []; $purDraft = [];
-        foreach ($rows as $r) {
-            $documentKey = VatLedgerService::documentIdentity($r);
-            if ($r['source'] === 'sale') {
-                $saleInv[$documentKey] = true;
-                if ($r['is_draft']) $saleDraft[$documentKey] = true;
-            } else {
-                $purInv[$documentKey] = true;
-                if ($r['is_draft']) $purDraft[$documentKey] = true;
+        $counted = (function () use ($supplierId, $start, $end, &$saleInv, &$saleDraft, &$purInv, &$purDraft): \Generator {
+            foreach ($this->ledger->iterateRows($supplierId, $start, $end, includeDrafts: true) as $r) {
+                $documentKey = VatLedgerService::documentIdentity($r);
+                if ($r['source'] === 'sale') {
+                    $saleInv[$documentKey] = true;
+                    if ($r['is_draft']) $saleDraft[$documentKey] = true;
+                } else {
+                    $purInv[$documentKey] = true;
+                    if ($r['is_draft']) $purDraft[$documentKey] = true;
+                }
+                yield $r;
             }
-        }
+        })();
+        $totals = $this->dphSummaryTotals($this->projectDphLines($counted));
         return [
             'vat_output'           => $totals['output'],
             'vat_input'            => $totals['input'],
@@ -136,7 +138,7 @@ final class VatClassificationMapper
     public function aggregateForDphPriznani(int $supplierId, int $year, int $month, string $period = 'monthly'): array
     {
         [$start, $end] = $this->periodRange($year, $month, $period);
-        return $this->projectDphLines($this->ledger->rows($supplierId, $start, $end, includeDrafts: false));
+        return $this->projectDphLines($this->ledger->iterateReturnRows($supplierId, $start, $end, includeDrafts: false));
     }
 
     /**
@@ -150,7 +152,7 @@ final class VatClassificationMapper
     {
         [$start, $end] = $this->periodRange($year, $month, $period);
         return VatLedgerService::missingExchangeRateRows(
-            $this->ledger->rows($supplierId, $start, $end, includeDrafts: false)
+            $this->ledger->iterateReturnRows($supplierId, $start, $end, includeDrafts: false)
         );
     }
 
@@ -165,102 +167,29 @@ final class VatClassificationMapper
     {
         $start = sprintf('%04d-01-01', $year);
         $end   = sprintf('%04d-12-31', $year);
-        return $this->projectDphLines($this->ledger->rows($supplierId, $start, $end, includeDrafts: false));
+        return $this->projectDphLines($this->ledger->iterateReturnRows($supplierId, $start, $end, includeDrafts: false));
     }
 
     /**
      * Projekce kanonických řádků (VatLedgerService) na řádky DPHDP3. Sdílená logika
      * (klasifikace, CZK, RC samovyměření, rate bucket) žije ve službě; tady jen agregace
-     * po dphdp3_line + mirror ř.43 (secondary) + ř.47 (majetek).
+     * po dphdp3_line + mirror ř.43 (secondary) + ř.47 (majetek), viz {@see DphLineProjection}.
      *
-     * @param list<array<string,mixed>> $rows
+     * @param iterable<array<string,mixed>> $rows
      * @return array<string, array{base:float, vat:float, count:int, label:string}>
      */
-    public function projectDphLines(array $rows): array
+    public function projectDphLines(iterable $rows): array
     {
-        $byLine = [];
-        $invoiceLineSeen = []; // per document identity × line → distinct count
+        return $this->dphLineProjection($rows)->lines();
+    }
+
+    /** @param iterable<array<string,mixed>> $rows */
+    public function dphLineProjection(iterable $rows): DphLineProjection
+    {
+        $projection = new DphLineProjection();
         foreach ($rows as $r) {
-            $primary = $r['dphdp3_line'];
-            if ($r['code'] === null || $primary === null) continue; // bez řádku DPHDP3 → přeskoč
-
-            $baseCzk = (float) $r['base_czk'];
-            $vatCzk  = (float) $r['vat_czk'];
-            $label   = (string) $r['label'];
-            // Count distinct dokladů per řádek včetně odděleného namespace pokladny.
-            $documentKey = VatLedgerService::documentIdentity($r);
-
-            $this->addLine($byLine, $primary, $baseCzk, $vatCzk, $documentKey, $invoiceLineSeen, $label);
-
-            // Secondary (typicky ř.43 — mirror odpočet u RC / dovozu služby). U plnění bez
-            // nároku na odpočet ('none', § 72/4 — např. reprezentace ze zahraničí v RC) se
-            // zrcadlový odpočet POTLAČÍ: výstupní samovyměření (primární ř.) zůstává, odpočet ne.
-            $secondary = $r['dphdp3_line_secondary'];
-            if ($secondary !== null && $secondary !== '' && $secondary !== $primary && empty($r['vat_deduction_none'])) {
-                // Ř.51 je pouze doplňující základ plnění vyloučeného z koeficientu §76;
-                // daň zůstává výhradně na primárním ř.1/2.
-                $secondaryVat = in_array($secondary, ['51', '51b'], true)
-                    ? 0.0
-                    : (float) ($r['deduction_vat_czk'] ?? $vatCzk);
-                $this->addLine(
-                    $byLine,
-                    $secondary,
-                    (float) ($r['deduction_base_czk'] ?? $baseCzk),
-                    $secondaryVat,
-                    $documentKey,
-                    $invoiceLineSeen,
-                    $label,
-                );
-            }
-
-            // ř.47 — hodnota pořízeného majetku (doplňující údaj k ř.40-45).
-            if ($r['is_fixed_asset']) {
-                $assetEligibleLine = $this->countsAsFixedAssetLine($primary)
-                    ? $primary
-                    : (($secondary !== null && $this->countsAsFixedAssetLine($secondary)) ? $secondary : null);
-                if ($assetEligibleLine !== null) {
-                    $assetBase = $assetEligibleLine === $secondary
-                        ? (float) ($r['deduction_base_czk'] ?? $baseCzk)
-                        : $baseCzk;
-                    $assetVat = $assetEligibleLine === $secondary
-                        ? (float) ($r['deduction_vat_czk'] ?? $vatCzk)
-                        : $vatCzk;
-                    $this->addLine($byLine, '47', $assetBase, $assetVat, $documentKey, $invoiceLineSeen, 'Hodnota pořízeného majetku (§ 4 odst. 4 písm. c)');
-                }
-            }
+            $projection->add($r);
         }
-
-        return $byLine;
-    }
-
-    /**
-     * @param array<string, array{base:float, vat:float, count:int, label:string}> $byLine by-ref
-     * @param array<string, bool> $invoiceLineSeen by-ref
-     */
-    private function addLine(array &$byLine, string $line, float $baseCzk, float $vatCzk, string $documentKey, array &$invoiceLineSeen, string $label): void
-    {
-        if (!isset($byLine[$line])) {
-            $byLine[$line] = ['base' => 0.0, 'vat' => 0.0, 'count' => 0, 'label' => $label];
-        }
-        $byLine[$line]['base'] += $baseCzk;
-        $byLine[$line]['vat']  += $vatCzk;
-        $seenKey = $documentKey . ':' . $line;
-        if (!isset($invoiceLineSeen[$seenKey])) {
-            $invoiceLineSeen[$seenKey] = true;
-            $byLine[$line]['count']++;
-        }
-    }
-
-    /**
-     * Smí dané plnění figurovat na ř. 47 (hodnota pořízeného majetku)?
-     *
-     * Doplňující údaj k odpočtu — vstup do ř. 40-45 (tuzemsko 40/41, dovoz CÚ 42,
-     * RC mirror 43, korekce 44, registrace 45). NE pro výstupové řádky 3-13
-     * samotné (ty se počítají odděleně přes secondary='43' mirror).
-     */
-    private function countsAsFixedAssetLine(string $primaryLine): bool
-    {
-        $n = (int) $primaryLine;
-        return $n >= 40 && $n <= 45;
+        return $projection;
     }
 }

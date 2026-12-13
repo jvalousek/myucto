@@ -12,6 +12,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payment\PaymentOrderService;
+use MyInvoice\Service\Payment\VatPaymentReviewRequired;
 use MyInvoice\Support\Pagination;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -23,7 +24,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   POST   /api/purchase-invoices/payment-orders                          → vytvoř dávku (write)
  *   GET    /api/purchase-invoices/payment-orders                          → historie dávek (read)
  *   GET    /api/purchase-invoices/payment-orders/{id}                     → detail dávky (read)
- *   GET    /api/purchase-invoices/payment-orders/{id}/download?format=abo|csv|pdf → soubor (read)
+ *   GET    /api/purchase-invoices/payment-orders/{id}/download?format=abo|csv|pdf|pdf_qr|sepa → soubor (read)
  *
  * RBAC (defense-in-depth): PermissionMiddleware gatuje celou rodinu
  * /purchase-invoices/payment-orders na 'purchase_invoices.payment_orders' (GET = read,
@@ -39,7 +40,7 @@ final class PaymentOrderAction
     public function archive(Request $request, Response $response, array $args): Response
     {
         if ($err = $this->denied($request, $response, AccessLevel::WRITE)) return $err;
-        if (!RequestAuthorization::isSessionAuth($request)) return Json::sessionRequired($response);
+        if (!RequestAuthorization::actsAsSession($request)) return Json::sessionRequired($response);
         $body = $request->getParsedBody();
         if (!is_array($body) || ($body['bank_cancellation_confirmed'] ?? null) !== true) {
             return Json::error($response, 'bank_cancellation_confirmation_required', 'Potvrďte zrušení dávky v bance.', 422);
@@ -84,7 +85,7 @@ final class PaymentOrderAction
         if (RequestAuthorization::allows($request, self::PERMISSION, $minimum)) {
             return null;
         }
-        return Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+        return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
     }
 
     /** GET candidates + payer accounts (stránkovaně). */
@@ -107,6 +108,11 @@ final class PaymentOrderAction
         $result = $this->service->candidates($supplierId, $currency, $p['per_page'], $p['offset'], $includeNonTransfer);
         $envelope = Pagination::envelope($result['candidates'], $result['total'], $p['page'], $p['per_page']);
         $envelope['payer_accounts'] = $result['payer_accounts'];
+        if (array_key_exists('refund_candidates', $result)) {
+            $envelope['refund_candidates'] = $result['refund_candidates'];
+        }
+        $envelope['tax_candidates'] = $result['tax_candidates'] ?? [];
+        $envelope['other_candidates'] = $result['other_candidates'] ?? [];
         return Json::ok($response, $envelope);
     }
 
@@ -122,13 +128,20 @@ final class PaymentOrderAction
         $body = (array) ($request->getParsedBody() ?? []);
         try {
             $result = $this->service->create($supplierId, [
-                'invoice_ids'       => (array) ($body['invoice_ids'] ?? []),
-                'payer_currency_id' => (int) ($body['payer_currency_id'] ?? 0),
-                'payment_date'      => (string) ($body['payment_date'] ?? ''),
-                'constant_symbol'   => $body['constant_symbol'] ?? null,
-                'note'              => $body['note'] ?? null,
-                'mark_paid'         => (bool) ($body['mark_paid'] ?? false),
+                'invoice_ids'        => (array) ($body['invoice_ids'] ?? []),
+                'refund_invoice_ids' => (array) ($body['refund_invoice_ids'] ?? []),
+                'tax_submission_ids' => (array) ($body['tax_submission_ids'] ?? []),
+                'tax_advance_ids'    => (array) ($body['tax_advance_ids'] ?? []),
+                'other_items'        => (array) ($body['other_items'] ?? []),
+                'payer_currency_id'  => (int) ($body['payer_currency_id'] ?? 0),
+                'payment_date'       => (string) ($body['payment_date'] ?? ''),
+                'constant_symbol'    => $body['constant_symbol'] ?? null,
+                'note'               => $body['note'] ?? null,
+                'mark_paid'          => (bool) ($body['mark_paid'] ?? false),
+                'vat_risk_decisions' => $body['vat_risk_decisions'] ?? [],
             ], $userId);
+        } catch (VatPaymentReviewRequired $e) {
+            return Json::error($response, 'payment_order_vat_review_required', $e->getMessage(), 409, ['rows' => $e->rows]);
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
@@ -140,6 +153,7 @@ final class PaymentOrderAction
             'currency'   => $result['view']['currency'] ?? null,
             'mark_paid'  => $result['view']['mark_paid'] ?? false,
             'skipped'    => count($result['skipped']),
+            'vat_risk_decisions' => $result['vat_risk_decisions'],
         ], $ip, $request->getHeaderLine('User-Agent'), $supplierId);
 
         return Json::ok($response, $result, 201);
@@ -170,10 +184,11 @@ final class PaymentOrderAction
 
         $body = (array) ($request->getParsedBody() ?? []);
         $ids = (array) ($body['invoice_ids'] ?? []);
-        if ($ids === []) {
+        $refundIds = (array) ($body['refund_invoice_ids'] ?? []);
+        if ($ids === [] && $refundIds === []) {
             return Json::error($response, 'validation_failed', 'Není vybrána žádná faktura.', 422);
         }
-        $count = $this->service->markOrdered($supplierId, $ids, (bool) ($body['mark_paid'] ?? false));
+        $count = $this->service->markOrdered($supplierId, $ids, (bool) ($body['mark_paid'] ?? false), $refundIds);
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('payment_order.marked', $userId, null, null, [
@@ -209,7 +224,7 @@ final class PaymentOrderAction
         return Json::ok($response, $view);
     }
 
-    /** GET — stažení souboru (csv/pdf/abo). */
+    /** GET — stažení souboru (csv/pdf/pdf_qr/abo/sepa). */
     public function download(Request $request, Response $response, array $args): Response
     {
         if ($err = $this->denied($request, $response, AccessLevel::READ)) return $err;

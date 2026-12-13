@@ -13,6 +13,7 @@ use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Support\PdfBytes;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Http\Message\UploadedFileInterface;
@@ -45,6 +46,7 @@ final class UploadPurchaseInvoicePdfAction
         private readonly IpMatcher $ipMatcher,
         private readonly \MyInvoice\Service\Import\ImageToPdfConverter $imageToPdf,
         private readonly DocumentLockService $locks,
+        private readonly \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService $approvals,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -116,7 +118,12 @@ final class UploadPurchaseInvoicePdfAction
         // Obrázek (fotka z telefonu, issue #75) → konvertuj na PDF a pokračuj
         // standardní cestou (magic/MIME checky pak projdou, ukládá se .pdf).
         $convertedFromImage = false;
-        $head = (string) @file_get_contents($tmpPath, false, null, 0, 16);
+        // PDF s hlavičkou posunutou o prázdný řádek / BOM ({@see PdfBytes}) se opraví.
+        $head = (string) @file_get_contents($tmpPath, false, null, 0, 1024);
+        if (($offset = PdfBytes::headerOffset($head)) !== null && $offset > 0) {
+            @file_put_contents($tmpPath, PdfBytes::normalize((string) @file_get_contents($tmpPath)));
+            $head = (string) @file_get_contents($tmpPath, false, null, 0, 16);
+        }
         if (!str_starts_with($head, self::PDF_MAGIC)) {
             $raw = (string) @file_get_contents($tmpPath);
             $imgMime = $this->imageToPdf->detectImageMime($raw);
@@ -170,7 +177,7 @@ final class UploadPurchaseInvoicePdfAction
         }
 
         // Dedup: existuje už faktura se stejným hash u tenanta?
-        $existingByHash = $this->repo->findIdByPdfHash($supplierId, $sha256);
+        $existingByHash = $this->repo->findIdByPdfHash($supplierId, $sha256, activeOnly: true);
         if ($existingByHash !== null && (int) $existingByHash !== $id) {
             @unlink($tmpPath);
             return Json::error($response, 'pdf_already_archived',
@@ -208,6 +215,9 @@ final class UploadPurchaseInvoicePdfAction
         $this->repo->setPdfMetadata($id, $supplierId, $relativePath, $sha256, $size, $originalName);
 
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        if ($existing['status'] === 'draft') {
+            $this->approvals->onDraftChanged($supplierId, $id, isset($user['id']) ? (int) $user['id'] : null);
+        }
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('purchase_invoice.pdf_uploaded', $user['id'] ?? null, 'purchase_invoice', $id, [
             'sha256'       => $sha256,

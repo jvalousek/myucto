@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { personalNumberLabel } from './employmentLifecycleUi'
 import type { RouteLocationRaw } from 'vue-router'
@@ -8,6 +8,7 @@ import {
   payrollApi,
   type PayrollJmhzControlFinding,
   type PayrollJmhzControlReport,
+  type PayrollJmhzDeferralContext,
   type PayrollJmhzPvpojOffice,
   type PayrollJmhzXmlDryRun,
   type PayrollJmhzXmlDryRunBlocker,
@@ -21,11 +22,25 @@ import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import { useAuthStore } from '@/stores/auth'
 import { formatDate, formatPeriod } from '@/composables/useFormat'
 import { averageEarningsTarget } from './payrollRemediation'
+import {
+  jmhzBlockerLabel,
+  jmhzErrorMessage,
+  jmhzRemediationKind,
+  jmhzRemediationTarget,
+  ANNUAL_REQUEST_CODES,
+  annualSettlementRequestTarget,
+} from './jmhzBlockerRemediation'
 import PayrollWorkplaceBulkFillDialog from '@/components/payroll/PayrollWorkplaceBulkFillDialog.vue'
+import PayrollJmhzDeferralList from './PayrollJmhzDeferralList.vue'
+import JmhzBulkDefer from './JmhzBulkDefer.vue'
 
 const workplaceBulkDialogRun = ref<PayrollRun | null>(null)
 
-const props = defineProps<{ runs: PayrollRun[] }>()
+const props = withDefaults(defineProps<{
+  runs: PayrollRun[]
+  /** Prostředí přípravy a případného odložení vztahů. */
+  environment?: 'test' | 'production'
+}>(), { environment: 'production' })
 
 interface DryRunState {
   running: boolean
@@ -34,7 +49,7 @@ interface DryRunState {
   showXml: boolean
 }
 
-const { t, te } = useI18n()
+const { t, te, locale } = useI18n()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.canWrite('payroll.submissions'))
 const states = ref<Record<number, DryRunState>>({})
@@ -129,19 +144,21 @@ function state(run: PayrollRun): DryRunState | null {
 async function run(payrollRun: PayrollRun) {
   const id = revisionId(payrollRun)
   if (id === null || !canWrite.value) return
-  const current: DryRunState = {
+  const environment = props.environment
+  const current = reactive<DryRunState>({
     running: true,
     error: '',
     result: null,
     showXml: false,
-  }
+  })
   states.value = { ...states.value, [id]: current }
   try {
     // Registrace se mohou ještě načítat — spustit test dřív, než je známý
     // seznam účtáren, by u víceúčtárenské revize znamenalo nacvičit naslepo.
     await ensureOffices(id)
+    if (states.value[id] !== current) return
     if (submittableOffices(id).length > 1 && selectedOffice.value[id] == null) {
-      states.value[id].error = t(
+      current.error = t(
         'payroll.submissions.overview.jmhz_social_multiple_offices',
       )
       return
@@ -149,34 +166,51 @@ async function run(payrollRun: PayrollRun) {
     const preparation = await payrollApi.freezeJmhzPreparation(
       id,
       crypto.randomUUID(),
+      environment,
     )
+    if (states.value[id] !== current) return
     const result = await payrollApi.jmhzXmlDryRun(
       preparation.id,
-      'test',
+      environment,
       selectedOffice.value[id] ?? null,
     )
-    states.value[id].result = result
-    if (result.status === 'blocked'
-      && result.blockers.some(blocker => blocker.entity_id !== null)
+    if (states.value[id] !== current) return
+    current.result = result
+    if ((result.status === 'blocked'
+      && result.blockers.some(blocker => blocker.entity_id !== null))
+      || (result.deferred?.employment_ids.length ?? 0) > 0
     ) {
       await ensureRemediationContext()
     }
   } catch (exception) {
-    states.value[id].error = apiErrorMessage(
+    current.error = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.jmhz_dry_run_failed'),
     )
   } finally {
-    states.value[id].running = false
+    current.running = false
   }
 }
 
-function blockerLabel(code: string): string {
-  const key = `payroll.submissions.overview.jmhz_dry_run_blockers.${code}`
-  const translated = t(key)
-  return translated === key
-    ? t('payroll.submissions.overview.jmhz_dry_run_blockers.unknown')
-    : translated
+/**
+ * Co je špatně. Popisek z katalogu kódů; bez něj věta serveru, nikdy
+ * „neznámá blokace" s odkazem na podporu, když server příčinu zná.
+ */
+function blockerLabel(blocker: PayrollJmhzXmlDryRunBlocker): string {
+  return jmhzBlockerLabel(t, te, blocker, locale.value)
+}
+
+/**
+ * Kde a jak to opravit. Česky nese podrobný krok server; v jiném jazyce se
+ * použije přeložený krok podle druhu nápravy.
+ */
+function blockerStep(blocker: PayrollJmhzXmlDryRunBlocker): string {
+  if (locale.value === 'cs' && blocker.action) return blocker.action
+  // Nález, u kterého obecný krok druhu nápravy radí špatně (např. nevyhlášený
+  // číselník obcí: „podejte ručně přes ePortál" by bylo zavádějící).
+  const codeStep = `payroll.jmhz_gate.code_steps.${blocker.code}`
+  if (te(codeStep)) return t(codeStep)
+  return t(`payroll.jmhz_gate.steps.${jmhzRemediationKind(blocker)}`)
 }
 
 interface BlockerGroup {
@@ -260,7 +294,6 @@ function blockerTarget(
   payrollRun?: PayrollRun,
 ): RouteLocationRaw | null {
   const periodQuery = payrollRun ? { period: payrollRun.period_start.slice(0, 7) } : {}
-  if (!te(`payroll.submissions.overview.jmhz_dry_run_blockers.${blocker.code}`)) return '/admin/support'
   const identity = identityTarget(blocker, entityId)
   if (identity !== null) return identity
   if (blocker.code === 'jmhz_primary_employment_unresolved') {
@@ -280,10 +313,12 @@ function blockerTarget(
           : { person: String(entityId) }
     return { name: 'payroll-people', query: { ...scope, panel: 'employment_terms', field: 'is_primary' } }
   }
-  if (['effective_term_missing', 'jmhz_scenario_activity_code_missing', 'jmhz_employer_part_time_discount_reason_missing', 'jmhz_employer_part_time_discount_working_time_missing'].includes(blocker.code)) {
+  if (['effective_term_missing', 'jmhz_scenario_activity_code_missing', 'jmhz_employer_part_time_discount_reason_missing', 'jmhz_employer_part_time_discount_working_time_missing', 'jmhz_temporary_assignment_user_missing', 'jmhz_risk_categorization_missing'].includes(blocker.code)) {
     const field = blocker.code === 'jmhz_scenario_activity_code_missing' ? 'activity_code'
       : blocker.code === 'jmhz_employer_part_time_discount_reason_missing' ? 'social_part_time_discount_reason'
-        : blocker.code === 'jmhz_employer_part_time_discount_working_time_missing' ? 'weekly_hours' : undefined
+        : blocker.code === 'jmhz_employer_part_time_discount_working_time_missing' ? 'weekly_hours'
+          : blocker.code === 'jmhz_temporary_assignment_user_missing' ? 'jmhz_assignment_user_kind'
+            : blocker.code === 'jmhz_risk_categorization_missing' ? 'jmhz_risk_categorization_code' : undefined
     return { name: 'payroll-people', query: { ...(entityId === null ? {} : { employment: String(entityId) }), panel: 'employment_terms', ...(field ? { field } : {}) } }
   }
   if ([
@@ -294,7 +329,11 @@ function blockerTarget(
     'jmhz_interaction_in30_unresolved',
     'jmhz_ordinary_evidence_missing',
   ].includes(blocker.code)) {
-    return { name: 'payroll-submissions', query: periodQuery, hash: '#jmhz-ordinary-evidence' }
+    return jmhzRemediationTarget(
+      { ...blocker, remediation: { kind: 'ordinary_evidence', field: null } },
+      entityId,
+      { period: periodQuery.period },
+    )
   }
   if (blocker.code === 'jmhz_average_hourly_earning_missing') {
     if (entityId !== null && payrollRun) return averageEarningsTarget(entityId, Number(payrollRun.period_start.slice(0, 4)), Math.ceil(Number(payrollRun.period_start.slice(5, 7)) / 3))
@@ -327,39 +366,17 @@ function blockerTarget(
     // musí mířit na Mzdové běhy, ne na kartu zaměstnance.
     return { name: 'payroll-runs', query: periodQuery }
   }
-  switch (blocker.entity_type) {
-    case 'employment':
-      return entityId === null
-        ? { name: 'payroll-people' }
-        : { name: 'payroll-people', query: { employment: String(entityId) } }
-    case 'person':
-    case 'employee':
-      return entityId === null
-        ? { name: 'payroll-people' }
-        : { name: 'payroll-people', query: { person: String(entityId) } }
-    case 'component':
-      return { name: 'payroll-components' }
-    case 'office':
-      return { name: 'payroll-settings', query: { tab: 'employer' }, hash: '#payroll-employer-offices' }
-    case 'run':
-    case 'revision':
-    case 'preparation':
-      return { name: 'payroll-runs', query: periodQuery }
-    default:
-      return null
-  }
+  // Ostatní kódy nese server s druhem nápravy (JmhzBlockerCatalog).
+  return jmhzRemediationTarget(blocker, entityId, {
+    period: payrollRun ? payrollRun.period_start.slice(0, 7) : null,
+    employments: remediationEmployments.value,
+  })
 }
 
 function blockerActionLabel(blocker: PayrollJmhzXmlDryRunBlocker): string {
-  if (!te(`payroll.submissions.overview.jmhz_dry_run_blockers.${blocker.code}`)) return t('nav.support')
   const codeKey = `payroll.submissions.overview.jmhz_dry_run_action_codes.${blocker.code}`
-  const codeTranslated = t(codeKey)
-  if (codeTranslated !== codeKey) return codeTranslated
-  const key = `payroll.submissions.overview.jmhz_dry_run_actions.${blocker.entity_type}`
-  const translated = t(key)
-  return translated === key
-    ? t('payroll.submissions.overview.jmhz_dry_run_actions.default')
-    : translated
+  if (te(codeKey)) return t(codeKey)
+  return t(`payroll.jmhz_gate.remediation.${jmhzRemediationKind(blocker)}`)
 }
 
 function blockerUsesSharedTarget(code: string): boolean {
@@ -375,10 +392,28 @@ function blockerUsesSharedTarget(code: string): boolean {
 }
 
 function blockerUsesAgendaTarget(group: BlockerGroup): boolean {
-  return blockerUsesSharedTarget(group.blocker.code) || group.entityIds.length > 10
+  return blockerUsesSharedTarget(group.blocker.code)
+    || ANNUAL_REQUEST_CODES.includes(group.blocker.code)
+    || group.entityIds.length > 10
+}
+
+/**
+ * Nerozhodnutá žádost o roční zúčtování se řeší hromadně: Roční zúčtování
+ * za minulý rok zúžené na nerozhodnuté osoby tohoto hlášení, všechny vybrané.
+ * Dřív odkaz otevřel stránku bez filtru a dotčené osoby se hledaly ručně.
+ */
+function annualRequestGroupTarget(group: BlockerGroup, payrollRun: PayrollRun): RouteLocationRaw {
+  const employeeIds = group.blocker.entity_type === 'employment'
+    ? group.entityIds
+      .map(id => remediationEmployments.value.find(item => item.id === id)?.employee_id ?? null)
+      .filter((id): id is number => id !== null)
+    : group.entityIds
+  const here = typeof window === 'undefined' ? null : `${window.location.pathname}${window.location.search}`
+  return annualSettlementRequestTarget(payrollRun.period_start.slice(0, 7), employeeIds, true, here)
 }
 
 function blockerGroupTarget(group: BlockerGroup, payrollRun: PayrollRun): RouteLocationRaw | null {
+  if (ANNUAL_REQUEST_CODES.includes(group.blocker.code)) return annualRequestGroupTarget(group, payrollRun)
   return blockerUsesAgendaTarget(group)
     ? blockerTarget(group.blocker, null, payrollRun)
     : blockerTarget(group.blocker, group.blocker.entity_id, payrollRun)
@@ -455,13 +490,17 @@ interface ControlGroup {
  * podání zneplatní, propustná ho nechá projít s chybnými daty a mezera
  * v pokrytí znamená, že jsme kontrolu vůbec nevykonali.
  */
-function controlGroups(report: PayrollJmhzControlReport): ControlGroup[] {
+function controlGroups(report: PayrollJmhzControlReport, result?: PayrollJmhzXmlDryRun): ControlGroup[] {
+  // Před koncem měsíce selžou kontroly 43, 44 a 90 jen kvůli dnešnímu datu.
+  // Říká to jedna věta závory; vypsat je jako „nepropustné vady" by účetní
+  // poslalo hledat chybu v údajích, které jsou v pořádku.
+  const dateOnly = periodNotFinished(result) ? (result?.date_only_control_ids ?? []) : []
   return ([
     {
       key: 'blocking',
       title: 'payroll.submissions.overview.jmhz_controls_blocking',
       tone: 'border-danger-500/30 bg-danger-50 text-danger-700',
-      findings: report.blocking,
+      findings: report.blocking.filter(finding => !dateOnly.includes(finding.control_id)),
     },
     {
       key: 'gaps',
@@ -476,6 +515,41 @@ function controlGroups(report: PayrollJmhzControlReport): ControlGroup[] {
       findings: report.warnings,
     },
   ] satisfies ControlGroup[]).filter(group => group.findings.length > 0)
+}
+
+/**
+ * Nálezy, které má smysl ukázat jako kroky k doplnění.
+ *
+ * U ročníku, který aplikace ještě neumí sestavit (číselníky obcí a států pro
+ * rok nejsou vyhlášené), nese důvod, radu i termín závora nahoře. Nález
+ * číselníků u každého vztahu by vedle ní stál jako krok, na kterém účetní
+ * nemá co udělat, a počítal by se do „N kroků k doplnění".
+ */
+function visibleBlockers(result: PayrollJmhzXmlDryRun): PayrollJmhzXmlDryRunBlocker[] {
+  return result.preparation_gate?.code === 'jmhz_spec_version_unavailable'
+    ? result.blockers.filter(blocker => blocker.code !== 'jmhz_workplace_codebooks_not_published')
+    : result.blockers
+}
+
+/** Hlášené období ještě neskončilo: hlášení půjde zmrazit až od data v závoře. */
+function periodNotFinished(result?: PayrollJmhzXmlDryRun | null): boolean {
+  return result?.preparation_gate?.code === 'jmhz_period_not_finished'
+}
+
+/**
+ * Nadpis výsledku testu, který neprošel až do „lze odeslat". Dřív tu stála
+ * jediná věta o nevykonaném katalogu kontrol, i když katalog proběhl celý
+ * a hlášení zastavila konkrétní kontrola, nebo jen datum.
+ */
+function incompleteTitle(result: PayrollJmhzXmlDryRun): string {
+  if (result.waiting_for_period_end) return t('payroll.submissions.overview.jmhz_dry_run_waiting')
+  if ((result.controls?.blocking.length ?? 0) > 0) return t('payroll.submissions.overview.jmhz_dry_run_controls_failed')
+  return t('payroll.submissions.overview.jmhz_dry_run_incomplete')
+}
+
+/** Mzdové běhy měsíce, kde se po opravě údaje čteného ze schváleného běhu otevírá oprava. */
+function revisionTarget(payrollRun: PayrollRun): RouteLocationRaw {
+  return { name: 'payroll-runs', query: { period: payrollRun.period_start.slice(0, 7) } }
 }
 
 /**
@@ -497,6 +571,167 @@ function startBlockedReason(payrollRun: PayrollRun): string {
     return t('payroll.submissions.overview.jmhz_social_multiple_offices')
   }
   return ''
+}
+
+/*
+ * ─── Odložení vztahu z řádného hlášení ─────────────────────────────────────
+ *
+ * Jeden zaměstnanec s neúplnými daty nesmí zablokovat hlášení za ostatní.
+ * Účetní u nálezu na vztahu (nebo osobě) zvolí „Odložit z hlášení", uvede
+ * důvod a řádné hlášení se sestaví bez jeho formuláře. Pojistná část zůstává
+ * za všechny, formulář se doplní opravným hlášením ze seznamu odložených.
+ */
+interface DeferralDraft {
+  revision: number
+  run: PayrollRun
+  employmentId: number
+  label: string
+  concurrent: string[]
+  reason: string
+  showValidation: boolean
+  busy: boolean
+  error: string
+}
+
+const deferralDraft = ref<DeferralDraft | null>(null)
+const deferralRefresh = ref<Record<number, number>>({})
+
+watch(() => props.environment, () => {
+  states.value = {}
+  deferralDraft.value = null
+})
+
+/** Vztah, za který se odkládá: u nálezu na osobě její vztah v běhu. */
+function deferralEmploymentId(blocker: PayrollJmhzXmlDryRunBlocker, entityId: number): number | null {
+  if (blocker.entity_type === 'employment') return entityId
+  const own = remediationEmployments.value.filter(item => item.employee_id === entityId)
+  return own[0]?.id ?? null
+}
+
+function canDefer(blocker: PayrollJmhzXmlDryRunBlocker, entityId: number | null): boolean {
+  return canWrite.value
+    && blocker.deferrable === true
+    && entityId !== null
+    && deferralEmploymentId(blocker, entityId) !== null
+}
+
+function bulkDeferral(payrollRun: PayrollRun): PayrollJmhzDeferralContext | null {
+  const result = state(payrollRun)?.result
+  const revision = revisionId(payrollRun)
+  if (!result || revision === null) return null
+  const people = new Set<string>()
+  let firm = 0
+  for (const blocker of result.blockers) {
+    if (blocker.deferrable !== true || blocker.entity_id === null) {
+      firm++
+      continue
+    }
+    const employee = blocker.entity_type === 'employment'
+      ? remediationEmployments.value.find(item => item.id === blocker.entity_id)?.employee_id ?? `employment:${blocker.entity_id}`
+      : blocker.entity_id
+    people.add(String(employee))
+  }
+  if (people.size === 0) return null
+  return {
+    preparation_id: result.preparation_id,
+    environment: props.environment,
+    office_id: selectedOffice.value[revision] ?? null,
+    employment_ids: null,
+    count: people.size,
+    firm_blocker_count: firm,
+  }
+}
+
+async function afterBulkDefer(payrollRun: PayrollRun) {
+  const revision = revisionId(payrollRun)
+  if (revision === null) return
+  deferralRefresh.value = { ...deferralRefresh.value, [revision]: (deferralRefresh.value[revision] ?? 0) + 1 }
+  await run(payrollRun)
+}
+
+async function afterDeferralChange(payrollRun: PayrollRun) {
+  if (state(payrollRun)?.result) await run(payrollRun)
+}
+
+function askDefer(payrollRun: PayrollRun, blocker: PayrollJmhzXmlDryRunBlocker, entityId: number, index: number) {
+  const revision = revisionId(payrollRun)
+  const employmentId = deferralEmploymentId(blocker, entityId)
+  if (revision === null || employmentId === null) return
+  const employment = remediationEmployments.value.find(item => item.id === employmentId)
+  const concurrent = employment === undefined
+    ? []
+    : remediationEmployments.value
+      .filter(item => item.employee_id === employment.employee_id && item.id !== employmentId)
+      .map(item => [item.full_name, personalNumberLabel(t, item.code)].filter(part => part !== '').join(' · '))
+  deferralDraft.value = {
+    revision,
+    run: payrollRun,
+    employmentId,
+    label: remediationLabel(blocker, entityId, index),
+    concurrent,
+    reason: '',
+    showValidation: false,
+    busy: false,
+    error: '',
+  }
+}
+
+const deferralReasonValid = computed(() => Boolean(deferralDraft.value?.reason.trim()))
+
+async function confirmDefer() {
+  const draft = deferralDraft.value
+  if (draft === null || draft.busy || !canWrite.value) return
+  if (!deferralReasonValid.value) {
+    draft.showValidation = true
+    return
+  }
+  const result = states.value[draft.revision]?.result
+  if (!result) return
+  draft.busy = true
+  draft.error = ''
+  try {
+    await payrollApi.deferJmhzEmployment({
+      environment: props.environment,
+      preparationId: result.preparation_id,
+      employmentId: draft.employmentId,
+      officeId: selectedOffice.value[draft.revision] ?? null,
+      reason: draft.reason.trim(),
+    })
+    if (deferralDraft.value !== draft) return
+    deferralDraft.value = null
+    deferralRefresh.value = {
+      ...deferralRefresh.value,
+      [draft.revision]: (deferralRefresh.value[draft.revision] ?? 0) + 1,
+    }
+    await run(draft.run)
+  } catch (exception) {
+    draft.error = jmhzErrorMessage(t, te, locale.value, exception, 'payroll.jmhz_gate.deferral.defer_failed')
+  } finally {
+    draft.busy = false
+  }
+}
+
+/** Jména odložených vztahů v hotovém testu. */
+function deferredNames(result: PayrollJmhzXmlDryRun): string[] {
+  return (result.deferred?.employment_ids ?? []).map((employmentId) => {
+    const employment = remediationEmployments.value.find(item => item.id === employmentId)
+    return employment === undefined
+      ? t('payroll.jmhz_gate.deferral.unnamed_employment', { id: employmentId })
+      : [employment.full_name, personalNumberLabel(t, employment.code)].filter(part => part !== '').join(' · ')
+  })
+}
+
+function expectedWarning(result: PayrollJmhzXmlDryRun, finding: PayrollJmhzControlFinding): boolean {
+  return result.deferred?.expected_warning_control_ids.includes(finding.control_id) ?? false
+}
+
+/** XML jednoho dílčího balíku do schránky (pro ruční nahrání na ePortál). */
+async function copyPackageXml(xml: string) {
+  try {
+    await navigator.clipboard.writeText(xml)
+  } catch {
+    // Schránku může prohlížeč zakázat; XML zůstává dostupné pod „Zobrazit XML".
+  }
 }
 
 /** Kopírovat se nemusí podařit — schránku umí prohlížeč zakázat politikou. */
@@ -604,24 +839,37 @@ async function copyXml(payrollRun: PayrollRun) {
         </p>
 
         <template v-if="state(payrollRun)?.result">
+          <!--
+            Závora přípravy: období ještě neskončilo, nebo ročník hlášení
+            aplikace neumí sestavit. Účetní to vlastními údaji nezmění, proto
+            to stojí nahoře jednou větou s datem, ne jako další krok k doplnění.
+          -->
+          <p
+            v-if="state(payrollRun)!.result!.preparation_gate"
+            class="mt-3 rounded-lg border border-primary-500/30 bg-primary-50 p-3 text-sm text-primary-900"
+            :data-test="`jmhz-dry-run-gate-${payrollRun.revision_id}`"
+          >
+            {{ state(payrollRun)!.result!.preparation_gate!.message }}
+          </p>
           <div
             v-if="state(payrollRun)!.result!.status !== 'blocked'"
             class="mt-3 rounded-lg p-3"
-            :class="state(payrollRun)!.result!.status === 'dry_run_valid'
+            :class="state(payrollRun)!.result!.status === 'dry_run_valid' || state(payrollRun)!.result!.waiting_for_period_end
               ? 'border border-success-500/30 bg-success-50'
               : 'border border-warning-500/30 bg-warning-50'"
           >
             <p
               class="text-sm font-medium"
-              :class="state(payrollRun)!.result!.status === 'dry_run_valid'
+              :class="state(payrollRun)!.result!.status === 'dry_run_valid' || state(payrollRun)!.result!.waiting_for_period_end
                 ? 'text-success-700'
                 : 'text-warning-700'"
+              data-test="jmhz-dry-run-status"
             >
               {{ state(payrollRun)!.result!.status === 'dry_run_valid'
                 ? t('payroll.submissions.overview.jmhz_dry_run_valid', {
                   version: state(payrollRun)!.result!.schema?.data_version ?? '',
                 })
-                : t('payroll.submissions.overview.jmhz_dry_run_incomplete') }}
+                : incompleteTitle(state(payrollRun)!.result!) }}
             </p>
             <p
               class="mt-1 break-all text-xs"
@@ -677,7 +925,7 @@ async function copyXml(payrollRun: PayrollRun) {
                 </ul>
               </details>
               <div
-                v-for="group in controlGroups(state(payrollRun)!.result!.controls!)"
+                v-for="group in controlGroups(state(payrollRun)!.result!.controls!, state(payrollRun)!.result!)"
                 :key="group.key"
                 class="rounded-lg border p-3"
                 :class="group.tone"
@@ -693,6 +941,11 @@ async function copyXml(payrollRun: PayrollRun) {
                     o dva sloupce doprava.
                   -->
                   <li v-for="finding in group.findings" :key="`${group.key}-${finding.control_id}-${finding.form_ordinal ?? ''}`">
+                    <span
+                      v-if="group.key === 'warnings' && expectedWarning(state(payrollRun)!.result!, finding)"
+                      class="mr-1 inline-flex whitespace-nowrap rounded-full border border-primary-500/30 bg-primary-50 px-1.5 text-xs font-medium text-primary-700"
+                      :data-test="`jmhz-controls-expected-${finding.control_id}`"
+                    >{{ t('payroll.jmhz_gate.deferral.expected_badge') }}</span>
                     {{ finding.message }}
                     <span class="font-mono text-xs opacity-75">
                       {{ finding.error_code ?? finding.control_id }}
@@ -708,6 +961,38 @@ async function copyXml(payrollRun: PayrollRun) {
                   </li>
                 </ul>
               </div>
+            </div>
+
+            <div
+              v-if="(state(payrollRun)!.result!.packages?.length ?? 0) > 1"
+              class="mt-3 rounded-lg border border-primary-500/30 bg-surface p-3 text-sm text-neutral-800"
+              data-test="jmhz-dry-run-packages"
+            >
+              <p class="font-medium">
+                {{ t('payroll.jmhz_gate.packages.title', { count: state(payrollRun)!.result!.packages!.length }) }}
+              </p>
+              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.jmhz_gate.packages.hint') }}</p>
+              <ul class="mt-2 space-y-2">
+                <li
+                  v-for="pkg in state(payrollRun)!.result!.packages!"
+                  :key="pkg.ordinal"
+                  class="flex flex-wrap items-center justify-between gap-2"
+                  :data-test="`jmhz-dry-run-package-${pkg.ordinal}`"
+                >
+                  <span>
+                    {{ t('payroll.jmhz_gate.packages.package', { ordinal: pkg.ordinal }) }}
+                    <span class="ml-1 text-xs" :class="pkg.submittable ? 'text-success-700' : 'text-warning-700'">
+                      {{ pkg.submittable ? t('payroll.jmhz_gate.packages.valid') : t('payroll.jmhz_gate.packages.invalid', { count: pkg.blocking.length }) }}
+                    </span>
+                  </span>
+                  <button type="button" :class="btnOutline('neutral')" @click="copyPackageXml(pkg.xml)">
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.copy" />
+                    </svg>
+                    {{ t('payroll.jmhz_gate.packages.copy') }}
+                  </button>
+                </li>
+              </ul>
             </div>
 
             <div class="mt-3 flex flex-wrap gap-2">
@@ -747,22 +1032,36 @@ async function copyXml(payrollRun: PayrollRun) {
             v-else
             class="mt-3 rounded-lg border border-warning-500/30 bg-warning-50 p-3"
           >
-            <p class="text-sm font-medium text-warning-700">
-              {{ t('payroll.submissions.overview.jmhz_dry_run_blocked', {
-                count: groupedBlockers(state(payrollRun)!.result!.blockers).length,
-                records: state(payrollRun)!.result!.blockers.length,
-              }) }}
+            <p class="text-sm font-medium text-warning-700" data-test="jmhz-dry-run-blocked-title">
+              {{ visibleBlockers(state(payrollRun)!.result!).length === 0
+                ? t('payroll.submissions.overview.jmhz_dry_run_blocked_nothing_to_fix')
+                : t('payroll.submissions.overview.jmhz_dry_run_blocked', {
+                  steps: t('payroll.submissions.overview.jmhz_dry_run_blocked_steps', {
+                    count: groupedBlockers(visibleBlockers(state(payrollRun)!.result!)).length,
+                  }, groupedBlockers(visibleBlockers(state(payrollRun)!.result!)).length),
+                  records: t('payroll.submissions.overview.jmhz_dry_run_blocked_records', {
+                    count: visibleBlockers(state(payrollRun)!.result!).length,
+                  }, visibleBlockers(state(payrollRun)!.result!).length),
+                }) }}
             </p>
+            <JmhzBulkDefer
+              v-if="canWrite && bulkDeferral(payrollRun)"
+              class="mt-3"
+              :context="bulkDeferral(payrollRun)!"
+              :can-write="canWrite"
+              @deferred="afterBulkDefer(payrollRun)"
+            />
             <ul class="mt-3 space-y-3 text-sm text-warning-700">
               <li
-                v-for="group in groupedBlockers(state(payrollRun)!.result!.blockers)"
+                v-for="group in groupedBlockers(visibleBlockers(state(payrollRun)!.result!))"
                 :key="group.key"
                 class="rounded-lg border border-warning-500/20 bg-surface/60 p-3"
                 data-test="jmhz-dry-run-blocker"
               >
                 <div class="flex flex-wrap items-start justify-between gap-2">
                   <div class="min-w-0 flex-1">
-                    <p class="font-medium">{{ blockerLabel(group.blocker.code) }}</p>
+                    <p class="font-medium" data-test="jmhz-dry-run-blocker-label">{{ blockerLabel(group.blocker) }}</p>
+                    <p class="mt-1 text-xs" data-test="jmhz-dry-run-blocker-step">{{ blockerStep(group.blocker) }}</p>
                     <p
                       v-if="groupLabels(group).length"
                       class="mt-1 text-xs font-semibold"
@@ -776,6 +1075,24 @@ async function copyXml(payrollRun: PayrollRun) {
                       {{ t('payroll.submissions.overview.jmhz_dry_run_blocker_occurrences', {
                         count: group.count,
                       }) }}
+                    </p>
+                    <!--
+                      Údaj čtený ze schváleného běhu: samotná oprava nález
+                      neodstraní, test by dál ukazoval totéž.
+                    -->
+                    <p
+                      v-if="group.blocker.needs_revision"
+                      class="mt-2 text-xs"
+                      data-test="jmhz-dry-run-revision-hint"
+                    >
+                      {{ t('payroll.jmhz_gate.freeze_blockers.revision_hint') }}
+                      <RouterLink
+                        :to="revisionTarget(payrollRun)"
+                        class="font-medium underline decoration-dotted underline-offset-4"
+                        data-test="jmhz-dry-run-revision-link"
+                      >
+                        {{ t('payroll.jmhz_gate.freeze_blockers.open_run') }}
+                      </RouterLink>
                     </p>
                   </div>
                   <button
@@ -803,7 +1120,57 @@ async function copyXml(payrollRun: PayrollRun) {
                     </svg>
                     {{ blockerActionLabel(group.blocker) }}
                   </RouterLink>
+                  <button
+                    v-else-if="jmhzRemediationKind(group.blocker) === 'retry' && canWrite"
+                    type="button"
+                    :class="btnOutline('warning')"
+                    data-test="jmhz-dry-run-retry"
+                    :disabled="state(payrollRun)?.running"
+                    @click="run(payrollRun)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.cycle" />
+                    </svg>
+                    {{ t('payroll.jmhz_gate.remediation.retry') }}
+                  </button>
+                  <button
+                    v-if="group.entityIds.length === 1 && canDefer(group.blocker, group.entityIds[0]!)"
+                    type="button"
+                    :class="btnOutline('neutral')"
+                    :data-test="`jmhz-dry-run-defer-${group.entityIds[0]}`"
+                    @click="askDefer(payrollRun, group.blocker, group.entityIds[0]!, 0)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.pause" />
+                    </svg>
+                    {{ t('payroll.jmhz_gate.deferral.defer') }}
+                  </button>
                 </div>
+                <details
+                  v-if="group.entityIds.length > 1 && group.entityIds.length <= 10
+                    && canDefer(group.blocker, group.entityIds[0]!)"
+                  class="mt-2"
+                  data-test="jmhz-dry-run-defer-list"
+                >
+                  <summary class="cursor-pointer font-medium underline decoration-dotted underline-offset-4">
+                    {{ t('payroll.jmhz_gate.deferral.defer_multiple', { count: group.entityIds.length }) }}
+                  </summary>
+                  <div class="mt-2 flex flex-wrap gap-2">
+                    <button
+                      v-for="(entityId, index) in group.entityIds"
+                      :key="entityId"
+                      type="button"
+                      :class="btnOutline('neutral')"
+                      :data-test="`jmhz-dry-run-defer-${entityId}`"
+                      @click="askDefer(payrollRun, group.blocker, entityId, index)"
+                    >
+                      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path :d="ICONS.pause" />
+                      </svg>
+                      {{ remediationLabel(group.blocker, entityId, index) }}
+                    </button>
+                  </div>
+                </details>
                 <details
                   v-if="group.blocker.code !== 'jmhz_workplace_codebooks_unverified'
                     && blockerTarget(group.blocker) && group.entityIds.length > 1
@@ -850,7 +1217,7 @@ async function copyXml(payrollRun: PayrollRun) {
                       :key="attributeId"
                       class="font-mono"
                     >
-                      {{ attributeId }}<template v-if="attributeGloss(attributeId)"> — {{ attributeGloss(attributeId) }}</template>
+                      {{ attributeId }}<template v-if="attributeGloss(attributeId)"> - {{ attributeGloss(attributeId) }}</template>
                     </li>
                   </ul>
                   <p v-if="group.entityIds.length" class="mt-1 font-mono">
@@ -862,10 +1229,107 @@ async function copyXml(payrollRun: PayrollRun) {
               </li>
             </ul>
           </div>
+          <div
+            v-if="state(payrollRun)!.result!.deferred"
+            class="mt-3 rounded-lg border border-primary-500/30 bg-primary-50 p-3 text-sm text-primary-900"
+            data-test="jmhz-dry-run-deferred"
+          >
+            <p class="font-medium">
+              {{ t('payroll.jmhz_gate.deferral.in_report', {
+                count: state(payrollRun)!.result!.deferred!.employment_ids.length,
+                names: deferredNames(state(payrollRun)!.result!).join(', '),
+              }) }}
+            </p>
+            <p class="mt-1 text-xs">{{ t('payroll.jmhz_gate.deferral.in_report_hint') }}</p>
+            <p
+              v-if="state(payrollRun)!.result!.deferred!.summary_excluded_employee_ids.length"
+              class="mt-1 text-xs text-warning-700"
+              data-test="jmhz-dry-run-deferred-summary"
+            >
+              {{ t('payroll.jmhz_gate.deferral.summary_excluded', {
+                count: state(payrollRun)!.result!.deferred!.summary_excluded_employee_ids.length,
+              }) }}
+            </p>
+            <p
+              v-if="state(payrollRun)!.result!.deferred!.expected_warning_control_ids.length"
+              class="mt-1 text-xs"
+              data-test="jmhz-dry-run-deferred-expected"
+            >
+              {{ t('payroll.jmhz_gate.deferral.expected_warnings', {
+                controls: state(payrollRun)!.result!.deferred!.expected_warning_control_ids.join(', '),
+              }) }}
+            </p>
+          </div>
           <p class="mt-3 text-xs text-neutral-500">
             {{ state(payrollRun)!.result!.official_submission.reason }}
           </p>
         </template>
+
+        <div
+          v-if="deferralDraft && deferralDraft.revision === payrollRun.revision_id"
+          class="mt-3 rounded-lg border border-warning-500/40 bg-warning-50 p-3 text-sm text-warning-900"
+          data-test="jmhz-defer-form"
+        >
+          <p class="font-medium">
+            {{ t('payroll.jmhz_gate.deferral.form_title', { name: deferralDraft.label }) }}
+          </p>
+          <ul class="mt-1 list-disc space-y-0.5 pl-4 text-xs">
+            <li>{{ t('payroll.jmhz_gate.deferral.form_obligation') }}</li>
+            <li>{{ t('payroll.jmhz_gate.deferral.form_pvpoj') }}</li>
+            <li v-if="deferralDraft.concurrent.length" data-test="jmhz-defer-form-concurrent">
+              {{ t('payroll.jmhz_gate.deferral.form_concurrent', { names: deferralDraft.concurrent.join(', ') }) }}
+            </li>
+          </ul>
+          <label class="mt-2 block text-xs font-medium" for="jmhz-defer-reason">
+            {{ t('payroll.jmhz_gate.deferral.reason_label') }}
+          </label>
+          <textarea
+            id="jmhz-defer-reason"
+            v-model="deferralDraft.reason"
+            rows="2"
+            maxlength="500"
+            class="mt-1 w-full rounded-lg border border-neutral-300 bg-surface px-2 py-1 text-sm text-neutral-900"
+            :placeholder="t('payroll.jmhz_gate.deferral.reason_placeholder')"
+            data-test="jmhz-defer-reason"
+          />
+          <p v-if="deferralDraft.showValidation && !deferralReasonValid" class="mt-1 text-xs text-danger-700">
+            {{ t('payroll.jmhz_gate.deferral.reason_required') }}
+          </p>
+          <p v-if="deferralDraft.error" class="mt-2 rounded-lg border border-danger-500/30 bg-danger-50 p-2 text-xs text-danger-700" role="alert">
+            {{ deferralDraft.error }}
+          </p>
+          <div class="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              :class="btnFilled('warning')"
+              :disabled="deferralDraft.busy"
+              data-test="jmhz-defer-confirm"
+              @click="confirmDefer"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path :d="ICONS.pause" />
+              </svg>
+              {{ deferralDraft.busy ? t('common.loading') : t('payroll.jmhz_gate.deferral.confirm') }}
+            </button>
+            <button type="button" :class="btnOutline('neutral')" @click="deferralDraft = null">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path :d="ICONS.x" />
+              </svg>
+              {{ t('common.cancel') }}
+            </button>
+          </div>
+        </div>
+
+        <PayrollJmhzDeferralList
+          v-if="payrollRun.revision_id"
+          :revision-id="payrollRun.revision_id"
+          :environment="environment"
+          :can-write="canWrite"
+          :refresh-key="deferralRefresh[payrollRun.revision_id] ?? 0"
+          :preparation-id="state(payrollRun)?.result?.preparation_id ?? null"
+          :office-id="selectedOffice[payrollRun.revision_id] ?? null"
+          @changed="afterDeferralChange(payrollRun)"
+        />
 
         <p
           v-if="state(payrollRun)?.error"

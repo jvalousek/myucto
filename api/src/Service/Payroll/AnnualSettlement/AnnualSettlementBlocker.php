@@ -77,6 +77,41 @@ enum AnnualSettlementBlocker: string
     case AnnualOnlyClaimsUnknown = 'annual_only_claims_unknown';
 
     /**
+     * Žádost tvrdí, že poplatník ročně uplatňuje položky, ale v evidenci žádné
+     * nejsou — nebo naopak v evidenci jsou, ale žádost říká „žádné" či „nevíme".
+     * Rozpor se nerozhoduje za účetní ani jedním směrem: vynechat evidované
+     * položky by poplatníka připravilo o odpočet, uplatnit je proti žádosti by
+     * znamenalo uznat něco, co poplatník nežádal.
+     */
+    case AnnualClaimsInconsistent = 'annual_claims_inconsistent';
+
+    /**
+     * Ročně uplatňovaná položka (§ 15, § 35 odst. 4, sleva na manžela) nemá
+     * doložení. § 38l odst. 1 a 2 vyjmenovává doklady (potvrzení o daru,
+     * o zaplacených úrocích, o příspěvcích, o příjmu manžela …), bez nichž ji
+     * plátce uznat nesmí.
+     */
+    case AnnualClaimEvidenceUnverified = 'annual_claim_evidence_unverified';
+
+    /**
+     * Sleva na manžela je uplatněná, ale podle evidence nejsou splněné podmínky
+     * § 35bb: příjem manžela nad limit nebo neznámý, v některém označeném měsíci
+     * není na jeho počátku vyživované dítě do 3 let nebo manžel, ZTP/P mimo
+     * měsíce nároku. Které podmínky to jsou, nese stopa výsledku.
+     */
+    case SpouseCreditConditionsNotMet = 'spouse_credit_conditions_not_met';
+
+    /**
+     * Sleva za umístění dítěte (§ 35bd) je uplatněná, ale podle evidence nejsou
+     * splněné podmínky: rok před účinností (2027), vnuk bez péče nahrazující péči
+     * rodičů, dítě v roce nežilo s poplatníkem, slevu v téže domácnosti uplatňuje
+     * jiný poplatník, výdaje jsou uplatněné jako výdaj na dosažení příjmů, dohoda
+     * o stropu nad minimální mzdou nebo ruleset bez minimální mzdy. Které
+     * podmínky to jsou, nese stopa výsledku (`preschool_credit_failures`).
+     */
+    case PreschoolCreditConditionsNotMet = 'preschool_credit_conditions_not_met';
+
+    /**
      * § 38ch odst. 4 mluví o ÚHRNU mezd od všech plátců. Potvrzení od
      * předchozího plátce, které je v evidenci vedené jako nedoložené, do úhrnu
      * vzít nejde.
@@ -132,18 +167,11 @@ enum AnnualSettlementBlocker: string
     case TaxYearNotFinished = 'tax_year_not_finished';
 
     /**
-     * Prohlášení k dani je podepsané, ale v evidenci nároků na slevy chybí
-     * řádek slevy na poplatníka podle § 35ba odst. 1 písm. a).
-     *
-     * Podepsané prohlášení a nárok na slevu jsou v modulu dvě různé tabulky.
-     * Když druhá chybí, roční zúčtování by proběhlo BEZ slevy na poplatníka —
-     * spočítalo by roční daň o 30 840 Kč vyšší, než jaká poplatníkovi náleží,
-     * a vykázalo nedoplatek nebo „vše sedí" tam, kde měl vyjít přeplatek. Sleva
-     * na poplatníka není volitelná: náleží každému poplatníkovi, který u plátce
-     * podepsal prohlášení, takže její nepřítomnost v evidenci není „nemá na ni
-     * nárok", ale „chybí evidence".
-     *
-     * Účetní ji doplní v kartě zaměstnance, v evidenci nároků na slevy.
+     * Dřívější překážka „prohlášení podepsané, ale chybí řádek slevy na
+     * poplatníka". Už se NEVYDÁVÁ: sleva na poplatníka se odvozuje přímo
+     * z podepsaného prohlášení ({@see \MyInvoice\Service\Payroll\IncomeTax\TaxpayerCreditEntitlement}),
+     * takže mezera, kterou hlídala, nemůže vzniknout. Hodnota zůstává, aby
+     * šel přečíst dřív uložený výsledek posouzení.
      */
     case TaxpayerCreditEvidenceMissing = 'taxpayer_credit_evidence_missing';
 
@@ -181,6 +209,17 @@ enum AnnualSettlementBlocker: string
      * údaj nelze bezpečně doplňovat až při pozdějším podání JMHZ.
      */
     case ChildJmhzEvidenceIncomplete = 'child_jmhz_evidence_incomplete';
+
+    /**
+     * V měsících převzatých z předchozího mzdového programu se uplatnilo
+     * daňové zvýhodnění na dítě (sleva nebo bonus), ale evidence dětí v MyÚčtu
+     * na ně nárok nemá — typicky proto, že dítě je zadané až od měsíce, kdy
+     * firma začala vést mzdy v MyÚčtu. Roční nárok se počítá z evidence
+     * (§ 35c odst. 10), takže by zúčtování zvýhodnění, které zaměstnanec
+     * u předchozího programu dostal, vyrovnalo jako neoprávněné. Náprava je
+     * zpětné zadání nároku od prvního měsíce, kdy ho zaměstnanec uplatňoval.
+     */
+    case TakeoverChildClaimMissing = 'takeover_child_claim_missing';
 
     /** Roční zúčtování už za tento rok proběhlo (§ 38ch odst. 4 — jednou ročně). */
     case AlreadySettled = 'already_settled';

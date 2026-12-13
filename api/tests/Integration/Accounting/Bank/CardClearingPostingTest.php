@@ -31,6 +31,26 @@ final class CardClearingPostingTest extends BankPostingTestCase
         $this->enableCards('2099-01-01');
     }
 
+    public function testOpenCardClearingStaysUnmatchedInListAndExportUntilWriteoff(): void
+    {
+        $card = $this->card('4321');
+        $tx = $this->cardTx(-1234.50, '4321');
+        $res = $this->service->handleTransaction($tx, $this->userId);
+        self::assertSame('posted', $res['action']);
+        $filters = ['scope' => 'all', 'status' => 'unmatched', 'account' => self::ACCOUNT, 'year' => self::YEAR];
+        $list = $this->suggestionRepo->paginateUnposted($this->supplierId, 100, 0, $filters);
+        self::assertContains($tx, array_column($list['items'], 'id'));
+        $info = $this->service->transactionPostingInfo($this->supplierId, [$tx]);
+        self::assertFalse($info[$tx]['outside_saldo']);
+        self::assertSame([$this->cardCode($card)], $info[$tx]['counter_account_codes']);
+        $export = new \MyInvoice\Service\Bank\UnmatchedBankExportService($this->db);
+        self::assertSame(1, $export->preview($this->supplierId, (int) $list['items'][0]['statement_id'])['count']);
+        $this->postPredpis('card_writeoff', $tx, '548', $this->cardCode($card), 1234.50);
+        $closed = $this->suggestionRepo->paginateUnposted($this->supplierId, 100, 0, $filters);
+        self::assertNotContains($tx, array_column($closed['items'], 'id'));
+        self::assertSame(0, $export->preview($this->supplierId, (int) $list['items'][0]['statement_id'])['count']);
+    }
+
     public function testCardPaymentWithoutDocumentPostsClearingAgainstBank(): void
     {
         $card = $this->card('4321');
@@ -87,6 +107,24 @@ final class CardClearingPostingTest extends BankPostingTestCase
         self::assertEqualsWithDelta(500.00, $sl[$code]['credit'], 0.001);
         self::assertEqualsWithDelta(0.00, $this->balance($code), 0.001);
         self::assertEqualsWithDelta(0.00, $this->balance('321'), 0.001);
+    }
+
+    /** Vypořádání se opírá o týž bankovní výpis jako zápis platby, nese proto jeho číslo dokladu. */
+    public function testSettlementCarriesBankDocumentNumber(): void
+    {
+        $this->card('4321');
+        $pi = $this->postedPurchase(500.00);
+        $tx = $this->cardTx(-500.00, '4321');
+        $this->match($tx, $pi, 500.00);
+
+        $res = $this->service->handleTransaction($tx, $this->userId);
+
+        $stmt = $this->db->pdo()->prepare('SELECT document_no FROM journal_entries WHERE id = ?');
+        $stmt->execute([(int) $res['entry_id']]);
+        $bankNo = $stmt->fetchColumn();
+        $stmt->execute([(int) $this->liveSettlement($tx)]);
+        self::assertNotEmpty($bankNo);
+        self::assertSame($bankNo, $stmt->fetchColumn());
     }
 
     public function testRepeatedRunDoesNotDuplicateAnything(): void
@@ -183,6 +221,48 @@ final class CardClearingPostingTest extends BankPostingTestCase
             $payableLines,
         ));
         self::assertEqualsWithDelta(0.00, $this->balance($code), 0.001);
+    }
+
+    /**
+     * Haléřové dorovnání vypořádání se navrhuje na 548, ale účtuje se na jeho jedinou
+     * analytiku. Opakovaný průchod proto musí vypořádání poznat jako nezměněné, jinak
+     * se přepisovalo při každém dalším načtení pohybu.
+     */
+    public function testRepeatedRunKeepsSettlementWithRoundingOnSingleAnalytic(): void
+    {
+        $parent = $this->accounts->findByCode($this->supplierId, '548');
+        self::assertNotNull($parent);
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE chart_of_accounts SET is_active = 0 WHERE supplier_id = ? AND parent_id = ? AND tax_deductibility = 'deductible'")
+            ->execute([$this->supplierId, (int) $parent['id']]);
+        $analyticId = $this->accounts->insert($this->supplierId, [
+            'account_code' => '548.777', 'name' => 'Dorovnání test',
+            'account_type' => $parent['account_type'], 'normal_side' => $parent['normal_side'],
+            'is_synthetic' => false, 'parent_id' => (int) $parent['id'], 'is_active' => true,
+        ]);
+        $this->accounts->setTaxDeductibility($this->supplierId, $analyticId, 'deductible');
+        $pdo->prepare('UPDATE accounting_supplier_settings SET single_analytic_redirect = 1 WHERE supplier_id = ?')
+            ->execute([$this->supplierId]);
+
+        $this->card('4321');
+        $pi = $this->postedPurchase(499.60);
+        $tx = $this->cardTx(-500.00, '4321');
+        $this->match($tx, $pi, 500.00);
+
+        $this->service->handleTransaction($tx, $this->userId);
+        $settlement = $this->liveSettlement($tx);
+        self::assertArrayHasKey('548.777', $this->linesByAccountCode((int) $settlement), 'Předpoklad: dorovnání na analytice.');
+        $state = static fn (\PDO $pdo, int $entryId): array => [
+            $pdo->query("SELECT row_version FROM journal_entries WHERE id = {$entryId}")->fetchColumn(),
+            $pdo->query("SELECT GROUP_CONCAT(id ORDER BY id) FROM journal_entry_lines WHERE entry_id = {$entryId}")->fetchColumn(),
+        ];
+        $before = $state($pdo, (int) $settlement);
+
+        $this->service->handleTransaction($tx, $this->userId);
+        $this->service->syncCardSettlement($this->supplierId, $tx, $this->userId);
+
+        self::assertSame($settlement, $this->liveSettlement($tx));
+        self::assertSame($before, $state($pdo, (int) $settlement), 'Vypořádání se nepřepisuje.');
     }
 
     public function testRoundingDifferenceGoesTo548(): void

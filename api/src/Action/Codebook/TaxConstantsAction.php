@@ -50,6 +50,7 @@ final class TaxConstantsAction
         }
         $body = (array) ($request->getParsedBody() ?? []);
         $data = isset($body['data']) && is_array($body['data']) ? $body['data'] : $body;
+        $data = $this->repo->mergeWithOverride($year, $data);
         $err = $this->validate($data, $year);
         if ($err !== null) {
             return Json::error($response, 'validation_failed', $err, 422);
@@ -102,6 +103,17 @@ final class TaxConstantsAction
         foreach ($scalars as $k) {
             if (!isset($d[$k]) || !is_numeric($d[$k])) {
                 return "Chybí nebo není číslo: {$k}";
+            }
+        }
+        try {
+            \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoReduction::configuration($d);
+        } catch (\MyInvoice\Service\Tax\Return\TaxReturnException $e) {
+            return $e->getMessage();
+        }
+        foreach (['tax_loss_carryback_years','tax_loss_carryback_limit'] as $key) {
+            $value = $d[$key] ?? null;
+            if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value) || $value < 0 || $value > ($key === 'tax_loss_carryback_years' ? 100 : 99999999999999) || floor($value) !== (float) $value) {
+                return "{$key} musí být nezáporné celé číslo v povoleném rozsahu.";
             }
         }
         // Měsíční hranice §38h odst. 2 — přibyla později než ostatní skaláry, proto stejně

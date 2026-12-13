@@ -5,21 +5,37 @@
  * jen role accountant/admin/readonly (nav gate v AppLayout, route RBAC v BE).
  * Každá firma má vlastní kartu: hlavička, co je potřeba udělat, objem dat.
  */
-import { ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { portfolioApi, type PortfolioCompany } from '@/api/portfolio'
+import { portfolioApi, type PortfolioCompany, type PortfolioCheckSummary } from '@/api/portfolio'
+import Modal from '@/components/ui/Modal.vue'
 import { useSupplierStore } from '@/stores/supplier'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierSwitch } from '@/composables/useSupplierSwitch'
 import { apiErrorMessage } from '@/api/errors'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PortfolioVolumeChips from './PortfolioVolumeChips.vue'
+import PortfolioAgendaBoard from './PortfolioAgendaBoard.vue'
+import { unreadCompanyMessagesPath } from '@/api/companyMessages'
+import { companyMessageWorkloadPath, type CompanyMessageWorkloadFilter } from '@/api/companyMessageWorkload'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import SupplierUrgency from '@/components/supplier/SupplierUrgency.vue'
+import { applyListing, COLLECTION_FILTERS, DEFAULT_DIR, listingFromQuery, messageCount, queryFromListing, type PortfolioListing } from './portfolioListing'
 
 const { t } = useI18n()
+const workloadFilters: CompanyMessageWorkloadFilter[] = ['action_required', 'waiting_client', 'mine', 'unassigned', 'overdue']
+const workloadChips: CompanyMessageWorkloadFilter[] = ['action_required', 'overdue', 'waiting_client']
+const route = useRoute()
 const router = useRouter()
+const views = ['cards', 'agendas'] as const
+const agendasView = computed(() => route.query.view === 'agendas')
+const currentView = computed(() => agendasView.value ? 'agendas' : 'cards')
+const tabs = ref<HTMLElement | null>(null)
 const supplierStore = useSupplierStore()
 const auth = useAuthStore()
+const supplierSwitch = useSupplierSwitch()
 // Správa firem je v menu Systém jen pro superadmina a Admin Plus, tlačítko má stejnou viditelnost.
 const canManageCompanies = computed(() => auth.isSuperadmin || auth.isAdminPlusRole)
 
@@ -33,21 +49,83 @@ async function load() {
   error.value = ''
   try {
     const res = await portfolioApi.overview()
-    companies.value = [...res.companies].sort((a, b) => a.company_name.localeCompare(b.company_name, 'cs'))
+    companies.value = res.companies
     generatedAt.value = res.generated_at
+    if (!agendasView.value) void loadChecks(companies.value)
   } catch (e) {
     error.value = apiErrorMessage(e)
   } finally {
     loading.value = false
   }
 }
-onMounted(load)
+watch(agendasView, (showAgendas) => { if (!showAgendas) void load() }, { immediate: true })
+useWindowRefresh(async () => {
+  const res = await portfolioApi.overview()
+  companies.value = res.companies
+  generatedAt.value = res.generated_at
+}, () => !agendasView.value && !loading.value)
+
+function showView(view: typeof views[number]) {
+  if (view === currentView.value) return
+  void router.replace({ query: { ...route.query, view: view === 'agendas' ? view : undefined } })
+}
+
+function navigateTabs(event: KeyboardEvent) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const target = event.key === 'Home' ? 'cards' : event.key === 'End' ? 'agendas' : agendasView.value ? 'cards' : 'agendas'
+  showView(target)
+  tabs.value?.querySelector<HTMLElement>(`#portfolio-tab-${target}`)?.focus()
+}
+
+// Řazení a filtry žijí v URL, aby šel odkaz na konkrétní pohled sdílet.
+const listing = reactive<PortfolioListing>(listingFromQuery(route.query))
+const search = ref(listing.q)
+const visible = computed(() => applyListing(companies.value, listing))
+const hasActiveFilters = computed(() => !!(listing.q || listing.vat || listing.mode || listing.urgency || listing.messages || listing.collection))
+
+function applyFilters() {
+  const { q: _q, vat: _vat, mode: _mode, urgency: _urgency, messages: _messages, collection: _collection,
+    sort: _sort, dir: _dir, ...other } = route.query
+  void router.replace({ query: { ...other, ...queryFromListing(listing) } })
+}
+
+function onSortChange() {
+  listing.dir = DEFAULT_DIR[listing.sort]
+  applyFilters()
+}
+
+function toggleDir() {
+  listing.dir = listing.dir === 'asc' ? 'desc' : 'asc'
+  applyFilters()
+}
+
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+watch(search, (value) => {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    listing.q = value.trim()
+    applyFilters()
+  }, 200)
+})
+onBeforeUnmount(() => clearTimeout(searchTimer))
+
+watch(() => route.query, (q) => {
+  Object.assign(listing, listingFromQuery(q))
+  if (listing.q !== search.value.trim()) search.value = listing.q
+})
+
+function clearFilters() {
+  clearTimeout(searchTimer)
+  search.value = ''
+  Object.assign(listing, { q: '', vat: undefined, mode: undefined, urgency: undefined, messages: undefined, collection: undefined })
+  applyFilters()
+}
 
 /** Přepne aktivní firmu (X-Supplier-Id) a naviguje na cílovou agendu — mirror SupplierSwitcher.pick(). */
 function switchTo(supplierId: number, path: string) {
   if (supplierId !== supplierStore.currentSupplierId) {
-    supplierStore.setSupplier(supplierId)
-    window.location.href = path
+    void supplierSwitch.switchTo(supplierId, path)
     return
   }
   router.push(path)
@@ -68,7 +146,7 @@ function countClass(n: number): string {
 function accentClass(c: PortfolioCompany): string {
   const days = c.next_deadline?.days
   if (days !== undefined && days <= 2) return 'bg-danger-500'
-  const pending = c.unbooked_documents + c.unmatched_bank_transactions + c.purchase_drafts
+  const pending = c.unbooked_documents + c.unmatched_bank_transactions + c.purchase_drafts + (c.inbox_pending ?? 0)
   if ((days !== undefined && days <= 7) || pending > 0) return 'bg-warning-500'
   return 'bg-success-500'
 }
@@ -88,6 +166,106 @@ function unbookedLink(c: PortfolioCompany): string {
   return c.unbooked_breakdown?.[0]?.link ?? '/invoices?booked=0'
 }
 
+// ── Měsíční kontrola per firma ──────────────────────────────────────────────
+// Dotahuje se AŽ PO přehledu a po firmách: kontroly jsou o řád dražší než zbytek
+// karty a tabulka by na ně čekala celá. Souběh je omezený, ať padesát firem
+// nepošle padesát dotazů naráz.
+const CHECK_CONCURRENCY = 6
+
+type CheckState =
+  | { status: 'loading' }
+  | { status: 'error' }
+  | { status: 'done'; summary: PortfolioCheckSummary | null }
+
+const checks = ref<Record<number, CheckState>>({})
+const openCheck = ref<PortfolioCompany | null>(null)
+
+const openCheckSummary = computed<PortfolioCheckSummary | null>(() => {
+  const c = openCheck.value
+  if (!c) return null
+  const state = checks.value[c.supplier_id]
+  return state?.status === 'done' ? state.summary : null
+})
+
+// Nové načtení nebo odchod ze stránky zastaví frontu předchozího běhu. Jinak by
+// se k jejím dotazům přidaly další a server by počítal tytéž firmy vícekrát.
+let checksRun = 0
+onBeforeUnmount(() => { checksRun++ })
+
+async function loadChecks(list: PortfolioCompany[]) {
+  const run = ++checksRun
+  const queue = list.filter(c => c.accounting_mode === 'double_entry')
+  checks.value = Object.fromEntries(queue.map(c => [c.supplier_id, { status: 'loading' } as CheckState]))
+  let next = 0
+  const worker = async () => {
+    while (next < queue.length && run === checksRun) {
+      const c = queue[next++]
+      try {
+        const summary = await portfolioApi.monthlyCheck(c.supplier_id)
+        if (run !== checksRun) return
+        checks.value = { ...checks.value, [c.supplier_id]: { status: 'done', summary } }
+      } catch {
+        if (run !== checksRun) return
+        checks.value = { ...checks.value, [c.supplier_id]: { status: 'error' } }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, queue.length) }, worker))
+}
+
+function checkState(c: PortfolioCompany): CheckState | undefined {
+  return checks.value[c.supplier_id]
+}
+
+/** Hotový souhrn firmy, nebo null (načítá se, spadlo, daňová evidence). */
+function checkSummaryOf(c: PortfolioCompany): PortfolioCheckSummary | null {
+  const s = checks.value[c.supplier_id]
+  return s?.status === 'done' ? s.summary : null
+}
+
+/** Pruh kontroly: červený u chyb, jantarový u varování, zelený když nic. */
+function checkBandClass(s: PortfolioCheckSummary): string {
+  if (s.errors > 0) return 'border-danger-500/30 bg-danger-50 text-danger-600'
+  if (s.warnings > 0) return 'border-warning-500/30 bg-warning-50 text-warning-600'
+  return 'border-success-500/30 bg-success-50 text-success-600'
+}
+
+/** Kolik nálezů se vejde do pruhu, než se z něj stane zeď textu. */
+const BAND_FINDING_LIMIT = 6
+
+function visibleFindings(s: PortfolioCheckSummary) {
+  return s.findings.slice(0, BAND_FINDING_LIMIT)
+}
+
+function hiddenFindingCount(s: PortfolioCheckSummary): number {
+  return Math.max(0, s.findings.length - BAND_FINDING_LIMIT)
+}
+
+/** „3 chyby · 7 varování", nebo „Kontrola v pořádku", když nic nesvítí. */
+function checkSummaryLabel(s: PortfolioCheckSummary): string {
+  if (s.errors === 0 && s.warnings === 0) return t('portfolio.check_ok')
+  const parts: string[] = []
+  if (s.errors > 0) parts.push(t('portfolio.check_errors', { n: s.errors }))
+  if (s.warnings > 0) parts.push(t('portfolio.check_warnings', { n: s.warnings }))
+  return parts.join(' · ')
+}
+
+/** Popisek kontroly bere tytéž překlady jako stránka měsíční kontroly. */
+function checkLabel(key: string): string {
+  const k = `accounting.closing.checks.${key}`
+  const label = t(k)
+  return label === k ? key : label
+}
+
+function openMonthlyCheck(c: PortfolioCompany) {
+  const s = checks.value[c.supplier_id]
+  const summary = s?.status === 'done' ? s.summary : null
+  const query = summary
+    ? `?period_id=${summary.period.id}&date_from=${summary.range_from}&date_to=${summary.range_to}`
+    : ''
+  switchTo(c.supplier_id, `/accounting/monthly-check${query}`)
+}
+
 function periodBadgeClass(status: string): string {
   if (status === 'open') return 'bg-success-50 text-success-600 ring-success-500/20'
   if (status === 'closing') return 'bg-warning-50 text-warning-600 ring-warning-500/20'
@@ -96,31 +274,100 @@ function periodBadgeClass(status: string): string {
 </script>
 
 <template>
-  <div class="max-w-7xl">
+  <div class="min-w-0 max-w-7xl">
     <div class="flex items-center justify-between mb-5 flex-wrap gap-2">
       <div>
         <h1 class="text-2xl font-semibold">{{ t('portfolio.title') }}</h1>
-        <p class="text-sm text-neutral-500 mt-0.5">{{ t('portfolio.subtitle') }}</p>
+        <p v-if="!agendasView" class="text-sm text-neutral-500 mt-0.5">{{ t('portfolio.subtitle') }}</p>
       </div>
       <div class="flex items-center gap-2 flex-wrap">
-        <button type="button" @click="load" :class="btnOutline('neutral')" class="whitespace-nowrap">
+        <button v-if="!agendasView" type="button" @click="load" :class="btnOutline('neutral')" class="whitespace-nowrap">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
           {{ t('common.refresh') }}
         </button>
-        <router-link v-if="canManageCompanies" to="/admin/suppliers" :class="btnFilled('primary')" class="whitespace-nowrap" data-testid="portfolio-companies-link">
+        <router-link v-if="canManageCompanies && !agendasView" to="/admin/suppliers" :class="btnFilled('primary')" class="whitespace-nowrap" data-testid="portfolio-companies-link">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.factory" /></svg>
           {{ t('nav.suppliers') }}
         </router-link>
       </div>
     </div>
 
+    <nav ref="tabs" class="mb-4 flex gap-1 overflow-x-auto border-b border-neutral-200" role="tablist" :aria-label="t('portfolio.title')" @keydown="navigateTabs">
+      <button v-for="view in views" :id="`portfolio-tab-${view}`" :key="view" type="button" role="tab"
+        :aria-selected="currentView === view" :aria-controls="`portfolio-panel-${view}`" :tabindex="currentView === view ? 0 : -1"
+        :data-test="view === 'agendas' ? 'portfolio-agendas-view' : 'portfolio-cards-view'"
+        class="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap border-b-2 px-3 py-2.5 text-sm hover:bg-neutral-100 sm:px-4"
+        :class="currentView === view ? 'border-primary-600 font-medium text-primary-700' : 'border-transparent text-neutral-700'" @click="showView(view)">
+        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="view === 'agendas' ? ICONS.calendar : ICONS.factory" /></svg>
+        {{ t(view === 'agendas' ? 'portfolio.agendas.title' : 'portfolio.agendas.cards') }}
+      </button>
+    </nav>
+
+    <div id="portfolio-panel-agendas" role="tabpanel" aria-labelledby="portfolio-tab-agendas" :hidden="!agendasView" tabindex="0">
+      <PortfolioAgendaBoard v-if="agendasView" @open="switchTo" />
+    </div>
+    <div id="portfolio-panel-cards" role="tabpanel" aria-labelledby="portfolio-tab-cards" :hidden="agendasView" tabindex="0">
+    <template v-if="!agendasView">
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg p-8 text-center text-sm text-neutral-400">{{ t('common.loading') }}…</div>
     <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-500 rounded-md p-3 text-sm">{{ error }}</div>
     <EmptyState v-else-if="companies.length === 0" boxed icon="chart" :title="t('portfolio.empty')" />
 
     <template v-else>
+      <div class="flex flex-wrap items-center gap-2 mb-4">
+        <input v-model="search" type="search" :placeholder="t('portfolio.search_placeholder')" data-testid="portfolio-search"
+          class="flex-1 min-w-[12rem] h-9 px-3 border border-neutral-300 rounded-md text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+        <select v-model="listing.sort" @change="onSortChange" :title="t('common.sort_by')" data-testid="portfolio-sort"
+          class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface">
+          <option value="urgency">{{ t('supplier.listing.sort_urgency') }}</option>
+          <option value="name">{{ t('supplier.listing.sort_name') }}</option>
+          <option value="deadline">{{ t('portfolio.sort_deadline') }}</option>
+          <option value="unbooked">{{ t('portfolio.sort_unbooked') }}</option>
+          <option value="bank">{{ t('portfolio.sort_bank') }}</option>
+          <option value="inbox">{{ t('portfolio.sort_inbox') }}</option>
+          <option value="overdue">{{ t('supplier.listing.sort_overdue') }}</option>
+          <option value="last_invoice">{{ t('supplier.listing.sort_last_invoice') }}</option>
+          <option value="last_activity">{{ t('supplier.listing.sort_last_activity') }}</option>
+        </select>
+        <button type="button" @click="toggleDir" :class="btnOutline('neutral')" class="whitespace-nowrap" data-testid="portfolio-dir">
+          <svg class="w-4 h-4 transition-transform" :class="{ 'rotate-180': listing.dir === 'asc' }" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.chevron" /></svg>
+          {{ listing.dir === 'asc' ? t('supplier.listing.dir_asc') : t('supplier.listing.dir_desc') }}
+        </button>
+        <select v-model="listing.vat" @change="applyFilters" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface" data-testid="portfolio-vat">
+          <option :value="undefined">{{ t('supplier.listing.vat_all') }}</option>
+          <option value="payer">{{ t('supplier.listing.vat_payer') }}</option>
+          <option value="non_payer">{{ t('supplier.listing.vat_non_payer') }}</option>
+        </select>
+        <select v-model="listing.mode" @change="applyFilters" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface" data-testid="portfolio-mode">
+          <option :value="undefined">{{ t('supplier.listing.mode_all') }}</option>
+          <option value="double_entry">{{ t('supplier.listing.mode_double_entry') }}</option>
+          <option value="tax_evidence">{{ t('supplier.listing.mode_tax_evidence') }}</option>
+        </select>
+        <select v-model="listing.urgency" @change="applyFilters" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface" data-testid="portfolio-urgency">
+          <option :value="undefined">{{ t('supplier.listing.urgency_all') }}</option>
+          <option value="with">{{ t('supplier.listing.urgency_with') }}</option>
+          <option value="without">{{ t('supplier.listing.urgency_without') }}</option>
+        </select>
+        <select v-model="listing.messages" @change="applyFilters" :aria-label="t('company_messages.title')"
+          class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface" data-testid="portfolio-messages">
+          <option :value="undefined">{{ t('company_messages.portfolio_all') }}</option>
+          <option value="unread">{{ t('company_messages.portfolio_unread') }}</option>
+          <option v-for="filter in workloadFilters" :key="filter" :value="filter">
+            {{ t('company_messages.workload.' + filter) }}
+          </option>
+        </select>
+        <select v-if="listing.collection || companies.some(c => c.document_collection)" v-model="listing.collection" @change="applyFilters"
+          :aria-label="t('portfolio.collection_all')" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface">
+          <option :value="undefined">{{ t('portfolio.collection_all') }}</option>
+          <option v-for="filter in COLLECTION_FILTERS" :key="filter" :value="filter">{{ t('portfolio.collection_' + filter) }}</option>
+        </select>
+      </div>
+      <p class="text-xs text-neutral-500 mb-2">{{ t('supplier.listing.count', { n: visible.length }) }}</p>
+
+      <EmptyState v-if="!visible.length && hasActiveFilters" boxed variant="filtered"
+        :cta="t('common.empty_state.clear_filters')" @action="clearFilters" />
+
       <div class="space-y-5">
-        <article v-for="c in companies" :key="c.supplier_id" data-testid="company-card"
+        <article v-for="c in visible" :key="c.supplier_id" data-testid="company-card"
           class="relative bg-surface border border-neutral-200 rounded-xl shadow-sm overflow-hidden transition-shadow hover:shadow-md">
           <span class="absolute inset-y-0 left-0 w-1.5" :class="accentClass(c)" aria-hidden="true"></span>
 
@@ -138,6 +385,30 @@ function periodBadgeClass(status: string): string {
                 <span v-if="c.period_status" class="inline-flex items-center px-2 py-0.5 rounded-full font-medium ring-1 ring-inset whitespace-nowrap" :class="periodBadgeClass(c.period_status.status)">
                   {{ c.period_status.fiscal_year }} · {{ t('portfolio.period_status_' + c.period_status.status) }}
                 </span>
+                <SupplierUrgency v-if="c.urgency" :urgency="c.urgency" />
+                <button v-if="c.unread_message_topics" type="button" data-testid="unread-messages"
+                  class="cursor-pointer rounded-full bg-primary-100 px-2 py-0.5 font-semibold text-primary-800 hover:underline"
+                  @click="switchTo(c.supplier_id, unreadCompanyMessagesPath)">
+                  {{ t('company_messages.unread_count', c.unread_message_topics) }}
+                </button>
+                <template v-for="filter in workloadChips" :key="filter">
+                  <button v-if="messageCount(c, filter)" type="button"
+                    class="cursor-pointer rounded-full px-2 py-0.5 font-semibold hover:underline"
+                    :class="filter === 'overdue' ? 'bg-danger-50 text-danger-700' : 'bg-neutral-100 text-neutral-700'"
+                    @click="switchTo(c.supplier_id, companyMessageWorkloadPath(filter))">
+                    {{ t('company_messages.workload.' + filter) }} · {{ messageCount(c, filter) }}
+                  </button>
+                </template>
+                <template v-for="filter in COLLECTION_FILTERS" :key="filter">
+                  <button v-if="c.document_collection?.[filter]" type="button"
+                    class="cursor-pointer rounded-full px-2 py-0.5 font-semibold hover:underline"
+                    :class="filter === 'overdue' ? 'bg-danger-50 text-danger-700' : 'bg-neutral-100 text-neutral-700'"
+                    @click="switchTo(c.supplier_id, '/documents/collection')">
+                    {{ t('portfolio.collection_' + filter) }}<template v-if="filter !== 'received'"> · {{ c.document_collection[filter] }}</template>
+                  </button>
+                </template>
+                <span v-if="checkState(c)?.status === 'loading'" class="text-neutral-400">{{ t('portfolio.check_loading') }}</span>
+                <span v-else-if="checkState(c)?.status === 'error'" class="text-neutral-400">{{ t('portfolio.check_failed') }}</span>
               </div>
             </div>
             <button type="button" class="cursor-pointer inline-flex items-center gap-1.5 px-4 h-9 text-sm bg-primary-600 hover:bg-primary-700 text-white font-medium rounded-lg whitespace-nowrap shadow-sm"
@@ -146,8 +417,39 @@ function periodBadgeClass(status: string): string {
             </button>
           </header>
 
+          <!-- Účetní kontrola: pruh přes celou šířku karty. Pilulka „4 varování"
+               v hlavičce neřekla, CO nesedí — a právě to účetní z rozcestníku
+               potřebuje vědět dřív, než firmu vůbec otevře. -->
+          <div v-if="checkSummaryOf(c)" class="pl-6 pr-5 pb-4">
+            <div class="rounded-lg border px-3 py-2.5" :class="checkBandClass(checkSummaryOf(c)!)">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <span class="text-[11px] uppercase tracking-wide font-semibold">
+                  {{ t('portfolio.check_band_title') }} · {{ checkSummaryLabel(checkSummaryOf(c)!) }}
+                </span>
+                <button type="button" data-testid="check-badge"
+                  class="cursor-pointer text-xs font-medium hover:underline whitespace-nowrap" @click="openCheck = c">
+                  {{ t('portfolio.check_detail') }} →
+                </button>
+              </div>
+              <div v-if="checkSummaryOf(c)!.findings.length" class="flex flex-wrap gap-1.5 mt-2">
+                <button v-for="f in visibleFindings(checkSummaryOf(c)!)" :key="f.key" type="button"
+                  class="cursor-pointer inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-surface border border-neutral-200 hover:border-primary-300 text-xs text-neutral-700 text-left"
+                  :title="checkLabel(f.key)" @click="openMonthlyCheck(c)">
+                  <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="f.severity === 'error' ? 'bg-danger-500' : 'bg-warning-500'" aria-hidden="true"></span>
+                  <span>{{ checkLabel(f.key) }}</span>
+                  <span class="font-semibold tabular-nums">{{ f.count }}</span>
+                </button>
+                <button v-if="hiddenFindingCount(checkSummaryOf(c)!) > 0" type="button"
+                  class="cursor-pointer inline-flex items-center px-2 py-1 rounded-md text-xs text-neutral-500 hover:text-primary-600"
+                  @click="openCheck = c">
+                  {{ t('portfolio.check_more', { n: hiddenFindingCount(checkSummaryOf(c)!) }) }}
+                </button>
+              </div>
+            </div>
+          </div>
+
           <!-- Co je potřeba udělat -->
-          <div class="grid grid-cols-2 lg:grid-cols-5 gap-3 pl-6 pr-5 pb-5">
+          <div class="grid grid-cols-2 lg:grid-cols-6 gap-3 pl-6 pr-5 pb-5">
             <div class="col-span-2 lg:col-span-1 rounded-lg bg-neutral-50 border border-neutral-100 px-3 py-2.5">
               <div class="text-[11px] uppercase tracking-wide text-neutral-500">{{ t('portfolio.col_deadline') }}</div>
               <button v-if="c.next_deadline" type="button" class="cursor-pointer text-left mt-0.5 font-semibold"
@@ -178,6 +480,10 @@ function periodBadgeClass(status: string): string {
               <div class="text-[11px] uppercase tracking-wide text-neutral-500">{{ t('portfolio.col_purchase_drafts') }}</div>
               <div class="text-2xl font-semibold tabular-nums leading-tight" :class="countClass(c.purchase_drafts)">{{ c.purchase_drafts }}</div>
             </button>
+            <button type="button" data-testid="inbox-pending" class="cursor-pointer text-left rounded-lg bg-neutral-50 border border-neutral-100 hover:border-primary-200 px-3 py-2.5" @click="switchTo(c.supplier_id, '/purchase-invoices/incoming')">
+              <div class="text-[11px] uppercase tracking-wide text-neutral-500">{{ t('portfolio.col_inbox_pending') }}</div>
+              <div class="text-2xl font-semibold tabular-nums leading-tight" :class="countClass(c.inbox_pending ?? 0)">{{ c.inbox_pending ?? 0 }}</div>
+            </button>
             <div class="col-span-2 lg:col-span-1 rounded-lg bg-neutral-50 border border-neutral-100 px-3 py-2.5">
               <div class="text-[11px] uppercase tracking-wide text-neutral-500">{{ t('portfolio.col_last_bank_import') }}</div>
               <div class="mt-0.5 text-sm text-neutral-700">{{ c.last_bank_import_at ? new Date(c.last_bank_import_at).toLocaleString() : '—' }}</div>
@@ -194,5 +500,39 @@ function periodBadgeClass(status: string): string {
 
       <p class="text-xs text-neutral-400 mt-4">{{ t('portfolio.generated_at') }}: {{ new Date(generatedAt).toLocaleString() }}</p>
     </template>
+    </template>
+    </div>
+
+    <!-- Co v měsíční kontrole té firmy nesedí. Jen klíče a počty — na nálezy vede
+         proklik do měsíční kontroly, kde je celý kontext i opravy. -->
+    <Modal v-if="openCheck" :title="t('portfolio.check_modal_title', { company: openCheck.company_name })"
+      width-class="max-w-3xl" @close="openCheck = null">
+      <template v-if="openCheckSummary">
+        <p class="text-xs text-neutral-500 mb-3">
+          {{ openCheckSummary.period.fiscal_year }} · {{ openCheckSummary.range_from }} – {{ openCheckSummary.range_to }}
+        </p>
+        <p v-if="openCheckSummary.findings.length === 0" class="text-sm text-success-600">
+          {{ t('portfolio.check_ok_long') }}
+        </p>
+        <ul v-else class="divide-y divide-neutral-100 text-sm">
+          <!-- Počet ve vlastním sloupci: zkrácený popisek jinak končí těsně u čísla
+               a na první pohled to vypadá jako jeden údaj. -->
+          <li v-for="f in openCheckSummary.findings" :key="f.key" class="flex items-center py-2">
+            <span class="flex items-center gap-2 min-w-0 flex-1">
+              <span class="w-2 h-2 rounded-full shrink-0" :class="f.severity === 'error' ? 'bg-danger-500' : 'bg-warning-500'" aria-hidden="true"></span>
+              <span>{{ checkLabel(f.key) }}</span>
+            </span>
+            <span class="font-mono tabular-nums text-neutral-600 shrink-0 w-12 pl-4 text-right">{{ f.count }}</span>
+          </li>
+        </ul>
+        <p class="text-xs text-neutral-400 mt-3">{{ t('portfolio.check_subset_hint') }}</p>
+      </template>
+      <template #footer>
+        <button type="button" :class="btnOutline('neutral')" @click="openCheck = null">{{ t('common.close') }}</button>
+        <button type="button" :class="btnFilled('primary')" @click="openMonthlyCheck(openCheck!)">
+          {{ t('portfolio.check_open') }} →
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>

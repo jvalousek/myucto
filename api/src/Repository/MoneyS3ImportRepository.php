@@ -4,21 +4,16 @@ declare(strict_types=1);
 
 namespace MyInvoice\Repository;
 
-use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Migration\MoneyS3\MoneyS3Exception;
-use PDO;
 
 /**
  * Převody z Money S3: běhy průvodce s protokolem (`money_s3_imports`) a mapa „co už
  * z agendy v MyÚčtu vzniklo" (`money_s3_import_map`, migrace 1806).
  *
- * Mapa je nosič idempotence — opakovaný import nezaloží nic, co už v mapě je.
- * Všechno je tenantové: stejná agenda nahraná do jiné firmy má vlastní mapu.
- *
- * Převod jedné firmy smí běžet jen jednou naráz ({@see acquireLock()}): dva běhy nad
- * toutéž mapou by založily tytéž doklady dvakrát.
+ * Mapa, běhy i zámek převodu firmy jsou společné s ostatními převody
+ * ({@see AbstractMigrationImportRepository}).
  */
-final class MoneyS3ImportRepository
+final class MoneyS3ImportRepository extends AbstractMigrationImportRepository
 {
     public const KIND_PERIOD = 'period';
     public const KIND_JOURNAL_ENTRY = 'journal_entry';
@@ -31,235 +26,126 @@ final class MoneyS3ImportRepository
     public const KIND_BANK_STATEMENT = 'bank_statement';
     public const KIND_BANK_TRANSACTION = 'bank_transaction';
     public const KIND_PAYMENT = 'payment';
+    public const KIND_COST_CENTER = 'cost_center';
+    public const KIND_DIMENSION_VALUE = 'dimension_value';
+    public const KIND_ASSET = 'asset';
+    public const KIND_SMALL_ASSET = 'small_asset';
+    /** Čerpání poskytnuté (klíč `pad|…`) nebo přijaté zálohy (`iad|…`), které převod spároval podle saldokonta ({@see \MyInvoice\Service\Migration\MoneyS3\AdvanceDeductionMatcher}). */
+    public const KIND_ADVANCE_DEDUCTION = 'advance_deduction';
+    /** Daňová evidence: úhrada z peněžního deníku, zápočet, zařazení pohybu, ostatní položka, podání DPH. */
+    public const KIND_TAX_PAYMENT = 'tax_payment';
+    public const KIND_TAX_OFFSET = 'tax_offset';
+    public const KIND_TAX_CLASSIFICATION = 'tax_classification';
+    public const KIND_OTHER_ITEM = 'other_item';
+    public const KIND_VAT_FILING = 'vat_filing';
 
-    /** Jméno zámku je na serveru globální — obsahuje proto i databázi (instalace sdílí server). */
-    private const LOCK_SQL = "CONCAT('money_s3:', DATABASE(), ':', ?)";
-
-    public function __construct(private readonly Connection $db) {}
-
-    public function get(int $supplierId, string $kind, string $key): ?int
+    /**
+     * Otisky zdrojových záznamů druhu (volitelně jen klíče s předponou): klíč => otisk,
+     * null = záznam převedený před zavedením otisků.
+     *
+     * @return array<string,?string>
+     */
+    public function fingerprints(int $supplierId, string $kind, ?string $keyPrefix = null): array
     {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT target_id FROM money_s3_import_map WHERE supplier_id = ? AND kind = ? AND money_key = ?'
-        );
-        $stmt->execute([$supplierId, $kind, self::key($key)]);
-        $id = $stmt->fetchColumn();
-        return $id === false ? null : (int) $id;
-    }
-
-    /** @return array<string,int> money_key => target_id */
-    public function all(int $supplierId, string $kind): array
-    {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT money_key, target_id FROM money_s3_import_map WHERE supplier_id = ? AND kind = ? ORDER BY money_key'
-        );
-        $stmt->execute([$supplierId, $kind]);
+        $sql = 'SELECT money_key, fingerprint FROM money_s3_import_map WHERE supplier_id = ? AND kind = ?';
+        $params = [$supplierId, $kind];
+        if ($keyPrefix !== null) {
+            $sql .= ' AND money_key LIKE ?';
+            $params[] = addcslashes($keyPrefix, '%_\\') . '%';
+        }
+        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt->execute($params);
         $out = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $out[(string) $r['money_key']] = (int) $r['target_id'];
+        foreach ($stmt->fetchAll(\PDO::FETCH_NUM) as [$key, $fingerprint]) {
+            $out[(string) $key] = $fingerprint === null ? null : (string) $fingerprint;
         }
         return $out;
     }
 
     /**
-     * Zápis do mapy. Klíč, který už v mapě je, je chyba: znamená, že tentýž záznam
-     * z Money založil v MyÚčtu dva doklady (souběžný běh nebo chyba kroku). Tiché
-     * přepsání cíle by první doklad z mapy vyřadilo a další běh by ho založil znovu.
+     * Otisky zdrojových záznamů, jak je převod právě zapsal nebo ověřil, po dávkách.
+     * Jen u existujících řádků mapy (`$rows` klíč => [cíl, otisk]); cíl se nemění.
+     *
+     * @param array<string,array{0:int,1:string}> $rows
      */
-    public function put(int $supplierId, string $kind, string $key, int $targetId, ?int $runId): void
+    public function setFingerprints(int $supplierId, string $kind, array $rows): void
     {
-        try {
-            $this->db->pdo()->prepare(
-                'INSERT INTO money_s3_import_map (supplier_id, kind, money_key, target_id, run_id) VALUES (?, ?, ?, ?, ?)'
-            )->execute([$supplierId, $kind, self::key($key), $targetId, $runId]);
-        } catch (\PDOException $e) {
-            if ((string) $e->getCode() !== '23000') {
-                throw $e;
+        foreach (array_chunk($rows, 500, true) as $chunk) {
+            $values = [];
+            $params = [];
+            foreach ($chunk as $key => [$targetId, $fingerprint]) {
+                $values[] = '(?, ?, ?, ?, ?)';
+                array_push($params, $supplierId, $kind, self::key((string) $key), $targetId, $fingerprint);
             }
-            throw new MoneyS3Exception('map_conflict', "Záznam {$kind} {$key} z Money už v MyÚčtu převedený je — převod se zastavil, aby nic nezdvojil.");
+            $this->db->pdo()->prepare(
+                'INSERT INTO money_s3_import_map (supplier_id, kind, money_key, target_id, fingerprint) VALUES ' . implode(', ', $values)
+                . ' ON DUPLICATE KEY UPDATE fingerprint = VALUES(fingerprint)'
+            )->execute($params);
         }
     }
 
-    public function countAll(int $supplierId): int
+    /** Řádek mapy záznamu, který převod smazal, protože ho smazalo Money. */
+    public function forget(int $supplierId, string $kind, string $key): void
     {
-        $stmt = $this->db->pdo()->prepare('SELECT COUNT(*) FROM money_s3_import_map WHERE supplier_id = ?');
-        $stmt->execute([$supplierId]);
-        return (int) $stmt->fetchColumn();
+        $this->db->pdo()->prepare('DELETE FROM money_s3_import_map WHERE supplier_id = ? AND kind = ? AND money_key = ?')
+            ->execute([$supplierId, $kind, self::key($key)]);
     }
 
-    /** @param array<string,mixed> $meta */
-    public function startRun(int $supplierId, ?int $jobId, string $mode, array $meta, ?int $userId): int
+    protected function runsTable(): string
     {
-        $this->db->pdo()->prepare(
-            'INSERT INTO money_s3_imports
-                (supplier_id, job_id, mode, status, agenda_ico, agenda_name, money_version, backup_sha256, created_by)
-             VALUES (?, ?, ?, "running", ?, ?, ?, ?, ?)'
-        )->execute([
-            $supplierId,
-            $jobId,
-            $mode === 'import' ? 'import' : 'dry_run',
-            self::str($meta['agenda_ico'] ?? null, 20),
-            self::str($meta['agenda_name'] ?? null, 190),
-            self::str($meta['money_version'] ?? null, 20),
-            self::str($meta['backup_sha256'] ?? null, 64),
-            $userId,
-        ]);
-        return (int) $this->db->pdo()->lastInsertId();
-    }
-
-    /** @param array<string,mixed> $protocol */
-    public function finishRun(int $id, int $supplierId, string $status, array $protocol): void
-    {
-        $json = json_encode($protocol, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
-        $this->db->pdo()->prepare(
-            'UPDATE money_s3_imports SET status = ?, protocol = ?, finished_at = NOW()
-              WHERE id = ? AND supplier_id = ?'
-        )->execute([$status, $json === false ? null : $json, $id, $supplierId]);
+        return 'money_s3_imports';
     }
 
     /**
-     * Běhy, které zůstaly „running", ale žádný worker je už nedrží (spadl, byl ukončen
-     * pro nečinnost). Volá se se zámkem firmy ({@see acquireLock()}) — kdo ho drží, je
-     * jediný živý převod, takže každý jiný „running" řádek je mrtvý.
+     * Převzal převod z Money S3 zaúčtování mezd dnů `$from` až `$until` (bez něj)? Rozhoduje
+     * živý převzatý zápis s předpisem na účet zaměstnanců (Dal 331): hrubé mzdy z interního
+     * dokladu mezd nebo čistá mzda závazku. Počáteční stavy a uzávěrka se nepočítají, úhrada
+     * mezd (MD 331) také ne. Mzdy téhož měsíce z mzdového programu by deník i závazky zdvojily.
      */
-    public function closeInterruptedRuns(int $supplierId): int
-    {
-        $protocol = json_encode(['status' => 'failed', 'failure' => 'interrupted', 'error' => 'Převod byl přerušen (worker neodpovídá).', 'steps' => []], JSON_UNESCAPED_UNICODE);
-        $stmt = $this->db->pdo()->prepare(
-            "UPDATE money_s3_imports
-                SET status = 'failed', finished_at = NOW(), protocol = COALESCE(protocol, ?)
-              WHERE supplier_id = ? AND status = 'running'"
-        );
-        $stmt->execute([$protocol, $supplierId]);
-        return $stmt->rowCount();
-    }
-
-    /** @return array<string,mixed>|null */
-    public function findRun(int $id, int $supplierId): ?array
+    public function payrollMonthConverted(int $supplierId, string $from, string $until): bool
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id, supplier_id, job_id, mode, status, agenda_ico, agenda_name, money_version,
-                    backup_sha256, protocol, created_by, created_at, finished_at
-               FROM money_s3_imports WHERE id = ? AND supplier_id = ?'
-        );
-        $stmt->execute([$id, $supplierId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row === false) {
-            return null;
-        }
-        $row = self::cast($row);
-        $decoded = $row['protocol'] !== null ? json_decode((string) $row['protocol'], true) : null;
-        $row['protocol'] = is_array($decoded) ? $decoded : null;
-        return $row;
-    }
-
-    /** @return list<array<string,mixed>> běhy bez protokolu (ten je velký — stahuje se v detailu) */
-    public function listRuns(int $supplierId, int $limit = 20): array
-    {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT id, supplier_id, job_id, mode, status, agenda_ico, agenda_name, money_version,
-                    backup_sha256, created_by, created_at, finished_at
-               FROM money_s3_imports
-              WHERE supplier_id = ?
-              ORDER BY id DESC
-              LIMIT ?'
-        );
-        $stmt->bindValue(1, $supplierId, PDO::PARAM_INT);
-        $stmt->bindValue(2, max(1, min(100, $limit)), PDO::PARAM_INT);
-        $stmt->execute();
-        return array_map(self::cast(...), $stmt->fetchAll(PDO::FETCH_ASSOC));
-    }
-
-    /**
-     * Stav automatiky, na který se má vrátit: snímek NEJSTARŠÍHO ostrého běhu, po kterém
-     * se automatika ještě neobnovila. Novější neobnovené běhy už snímaly automatiku
-     * vypnutou po předchozím neúspěšném (nebo spadlém) běhu.
-     *
-     * Snímek se ukládá před vypnutím automatiky ({@see saveAutomationSnapshot()}), ne až
-     * s protokolem na konci běhu — spadlý worker protokol nezapíše.
-     *
-     * @return array<string,mixed>|null
-     */
-    public function pendingAutomationSnapshot(int $supplierId): ?array
-    {
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT automation_snapshot FROM money_s3_imports
-              WHERE supplier_id = ? AND mode = 'import'
-                AND automation_snapshot IS NOT NULL AND automation_restored_at IS NULL
-              ORDER BY id
+            "SELECT 1 FROM journal_entries e
+               JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
+               JOIN chart_of_accounts ca ON ca.id = l.account_id AND ca.supplier_id = l.supplier_id
+              WHERE e.supplier_id = ? AND e.entry_date >= ? AND e.entry_date < ?
+                AND e.source_type NOT IN ('opening', 'closing') AND e.reversed_by IS NULL
+                AND l.side = 'credit' AND (ca.account_code = '331' OR ca.account_code LIKE '331.%')
+                AND EXISTS (SELECT 1 FROM money_s3_import_map m
+                             WHERE m.supplier_id = e.supplier_id AND m.kind = 'journal_entry' AND m.target_id = e.id)
               LIMIT 1"
         );
-        $stmt->execute([$supplierId]);
-        $json = $stmt->fetchColumn();
-        if (!is_string($json)) {
-            return null;
-        }
-        $snapshot = json_decode($json, true);
-        return is_array($snapshot) ? $snapshot : null;
+        $stmt->execute([$supplierId, $from, $until]);
+        return $stmt->fetchColumn() !== false;
     }
 
-    /** @param array<string,mixed> $snapshot */
-    public function saveAutomationSnapshot(int $runId, int $supplierId, array $snapshot): void
+    protected function mapTable(): string
     {
-        $this->db->pdo()->prepare(
-            'UPDATE money_s3_imports SET automation_snapshot = ?
-              WHERE id = ? AND supplier_id = ? AND automation_snapshot IS NULL'
-        )->execute([json_encode($snapshot, JSON_UNESCAPED_UNICODE), $runId, $supplierId]);
+        return 'money_s3_import_map';
     }
 
-    /** Automatika je zpět — žádný dosavadní snímek firmy už nečeká na obnovení. */
-    public function markAutomationRestored(int $supplierId): void
+    protected function keyColumn(): string
     {
-        $this->db->pdo()->prepare(
-            'UPDATE money_s3_imports SET automation_restored_at = NOW()
-              WHERE supplier_id = ? AND automation_snapshot IS NOT NULL AND automation_restored_at IS NULL'
-        )->execute([$supplierId]);
+        return 'money_key';
     }
 
-    /**
-     * Zámek převodu firmy (MariaDB named lock, drží ho spojení workeru a uvolní se
-     * i při pádu procesu). Neblokuje: druhý běh se odmítne, nečeká.
-     */
-    public function acquireLock(int $supplierId): bool
+    protected function lockPrefix(): string
     {
-        $stmt = $this->db->pdo()->prepare('SELECT GET_LOCK(' . self::LOCK_SQL . ', 0)');
-        $stmt->execute([$supplierId]);
-        return (int) $stmt->fetchColumn() === 1;
+        return 'money_s3';
     }
 
-    public function releaseLock(int $supplierId): void
+    protected function runMeta(array $meta): array
     {
-        $this->db->pdo()->prepare('SELECT RELEASE_LOCK(' . self::LOCK_SQL . ')')->execute([$supplierId]);
+        return [
+            'agenda_ico' => self::str($meta['agenda_ico'] ?? null, 20),
+            'agenda_name' => self::str($meta['agenda_name'] ?? null, 190),
+            'money_version' => self::str($meta['money_version'] ?? null, 20),
+            'backup_sha256' => self::str($meta['backup_sha256'] ?? null, 64),
+        ];
     }
 
-    /** Neběží teď převod firmy? (Zámek nedrží žádné spojení.) */
-    public function isLockFree(int $supplierId): bool
+    protected function mapConflict(string $kind, string $key): \RuntimeException
     {
-        $stmt = $this->db->pdo()->prepare('SELECT IS_FREE_LOCK(' . self::LOCK_SQL . ')');
-        $stmt->execute([$supplierId]);
-        return (int) $stmt->fetchColumn() === 1;
-    }
-
-    private static function key(string $key): string
-    {
-        return mb_substr($key, 0, 190);
-    }
-
-    private static function str(mixed $value, int $max): ?string
-    {
-        if ($value === null || $value === '') {
-            return null;
-        }
-        return mb_substr((string) $value, 0, $max);
-    }
-
-    /** @param array<string,mixed> $row */
-    private static function cast(array $row): array
-    {
-        $row['id'] = (int) $row['id'];
-        $row['supplier_id'] = (int) $row['supplier_id'];
-        $row['job_id'] = $row['job_id'] !== null ? (int) $row['job_id'] : null;
-        $row['created_by'] = $row['created_by'] !== null ? (int) $row['created_by'] : null;
-        return $row;
+        return new MoneyS3Exception('map_conflict', "Záznam {$kind} {$key} z Money už v MyÚčtu převedený je — převod se zastavil, aby nic nezdvojil.");
     }
 }

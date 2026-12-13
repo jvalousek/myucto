@@ -7,7 +7,6 @@ namespace MyInvoice\Tests\Unit\Payroll\Submission;
 use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets2026;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1Blocker;
-use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1ControlValidator;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1DocumentService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1NormalizedDocument;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1Resolution;
@@ -18,6 +17,7 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario2Resolution;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecialScenarioNormalizedDocument;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecialScenarioResolution;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionGuidFactory;
+use MyInvoice\Tests\Support\JmhzControlValidatorFactory;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -48,6 +48,33 @@ final class JmhzScenario1XmlDryRunServiceTest extends TestCase
         self::assertSame('jmhz_taxpayer_declaration_unresolved', $result['blockers'][0]['code']);
         self::assertArrayNotHasKey('xml', $result);
         self::assertArrayNotHasKey('controls', $result);
+    }
+
+    /**
+     * Neschválená docházka a chybějící pracovní souhrn ELDP mají jednu
+     * příčinu. Hlášené obojí zdvojnásobilo nálezy celé firmy.
+     */
+    public function testMissingEldpWorkSummaryIsNotRepeatedForUnapprovedWorkMonth(): void
+    {
+        $result = $this->service(
+            new JmhzScenario1Resolution(null, [
+                new JmhzScenario1Blocker('jmhz_work_month_not_approved', 'employment', 101, ['10259']),
+                new JmhzScenario1Blocker('jmhz_eldp_work_summary_missing', 'employment', 101, ['10240']),
+                new JmhzScenario1Blocker('jmhz_eldp_work_summary_missing', 'employment', 102, ['10240']),
+            ]),
+            $this->createStub(JmhzScenario1XmlValidator::class),
+        )->dryRun(1, 'test', 77);
+
+        self::assertSame(
+            [
+                ['jmhz_work_month_not_approved', 101],
+                ['jmhz_eldp_work_summary_missing', 102],
+            ],
+            array_map(
+                static fn (array $blocker): array => [$blocker['code'], $blocker['entity_id']],
+                $result['blockers'],
+            ),
+        );
     }
 
     public function testSpecialScopeReturnsScenarioTwoCandidateAndExactBlocker(): void
@@ -210,9 +237,8 @@ final class JmhzScenario1XmlDryRunServiceTest extends TestCase
     private function validatorReturning(string $xml): JmhzScenario1XmlValidator
     {
         $validator = $this->createStub(JmhzScenario1XmlValidator::class);
-        $validator->method('dryRun')->willReturn([
-            'xml' => $xml,
-            'sha256' => hash('sha256', $xml),
+        $validator->method('dryRunPackages')->willReturn([
+            'packages' => [['ordinal' => 1, 'xml' => $xml, 'sha256' => hash('sha256', $xml)]],
             'schema' => [
                 'package_key' => 'jmhz-1.4.3.6',
                 'data_version' => '1.4.3',
@@ -243,10 +269,9 @@ final class JmhzScenario1XmlDryRunServiceTest extends TestCase
             $documents,
             $validator,
             new JmhzSubmissionGuidFactory(),
-            JmhzScenario1ControlValidator::create(
-                CzechPayrollRulesets2026::provider(),
-            ),
+            JmhzControlValidatorFactory::create(),
             new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new \Symfony\Component\Clock\NativeClock(),
         );
     }
 }

@@ -9,6 +9,7 @@ use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\Ai\AiSuggestionRepository;
+use MyInvoice\Service\PurchaseInvoice\Review\PurchaseInvoiceReviewNeeds;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -24,6 +25,8 @@ final class GetPurchaseInvoiceAction
         private readonly PurchaseInvoiceRepository $repo,
         private readonly DocumentLockService $locks,
         private readonly AiSuggestionRepository $aiSuggestions,
+        private readonly PurchaseInvoiceReviewNeeds $reviewNeeds,
+        private readonly \MyInvoice\Service\Vat\DocumentCounterpartyDicService $documentDic,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -40,6 +43,11 @@ final class GetPurchaseInvoiceAction
 
         // Jednotný kontrakt zámku pro FE (Epic F6, §4.5) — FE nikdy neodvozuje ze status.
         $invoice['locked'] = $this->locks->forPurchaseInvoice($invoice)->toArray();
+        // DIČ dodavatele, se kterým doklad jde do Knihy DPH a KH, proti kartě dodavatele
+        // (upozornění na rozdíl a převzetí údajů z karty v detailu).
+        if (!\MyInvoice\Security\RequestAuthorization::isClientType($request)) {
+            $invoice['vendor_dic_check'] = $this->documentDic->purchaseCheck(SupplierGuard::currentId($request), $invoice);
+        }
         $aiSuggestion = $invoice['status'] === 'draft'
             ? $this->aiSuggestions->pendingForEntity(SupplierGuard::currentId($request), 'purchase_invoice', $id)
             : null;
@@ -53,6 +61,11 @@ final class GetPurchaseInvoiceAction
         $invoice['expense_classification'] = $this->repo->expenseClassificationProvenance(
             SupplierGuard::currentId($request),
             $id,
+        );
+        // Proč doklad potřebuje okno Kontrola vytěžených dokladů (hlášení vytěžení,
+        // chybějící povinná dimenze…) — okno i seznam rozhodují podle tohohle.
+        $invoice['review'] = PurchaseInvoiceReviewNeeds::toApi(
+            $this->reviewNeeds->forInvoice(SupplierGuard::currentId($request), $invoice),
         );
 
         return Json::ok($response, $invoice);

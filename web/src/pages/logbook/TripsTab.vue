@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed, watch, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useIsPhone } from '@/composables/useIsPhone'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMonth } from '@/composables/useFormat'
 import {
@@ -13,6 +14,8 @@ import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { appIsoDate } from '@/utils/date'
 import DateInput from '@/components/ui/DateInput.vue'
+import OdometerGapsPanel from './OdometerGapsPanel.vue'
+import { useTripTemplates } from '@/composables/useTripTemplates'
 
 const { t, locale } = useI18n()
 const toast = useToast()
@@ -45,6 +48,8 @@ const perPage = 25
 const years = ref<number[]>([])
 const purposes = ref<string[]>([])
 const places = ref<string[]>([])
+const { templates, loadTemplates } = useTripTemplates()
+const gapsPanel = ref<InstanceType<typeof OdometerGapsPanel> | null>(null)
 
 const monthOptions = computed(() => {
   const loc = locale.value === 'en' ? 'en-US' : 'cs-CZ'
@@ -122,10 +127,11 @@ async function load() {
     categories.value = categoriesRes
     logbookApi.tripPurposes().then(p => { purposes.value = p }).catch(() => {})
     logbookApi.tripPlaces().then(p => { places.value = p }).catch(() => {})
+    void loadTemplates()
   } finally { loading.value = false; maybeOpenNew() }
 }
 // Reset na 1. stranu (změna filtru / po uložení). goToPage = navigace v rámci pageru.
-function reload() { page.value = 1; load() }
+function reload() { page.value = 1; load(); gapsPanel.value?.reload() }
 function goToPage(p: number) {
   const np = Math.min(Math.max(1, p), pages.value)
   if (np !== page.value) { page.value = np; load() }
@@ -177,17 +183,51 @@ watch(() => draft.odometer_start, () => {
 // Reset filtrů na default při kliku na menu (LogbookPage bumpne resetToken).
 watch(() => props.resetToken, () => { resetFilters() })
 
+// Telefon: formulář jízdy přes celou obrazovku, nahoře auto, „Do km", účel a cíl,
+// ostatní pole pod „Další". Nová jízda dostane jako konec jízdy aktuální čas
+// (datum je dnešní už teď). Mimo telefon formulář beze změny.
+const isPhone = useIsPhone()
+const tripMoreOpen = ref(false)
+const showTripMore = computed(() => !isPhone.value || tripMoreOpen.value)
+function nowTime(): string {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 function newTrip() {
+  if (!auth.canWrite('logbook.write') && !auth.isDemo) return
   const defCar = cars.value.find(c => c.is_default) ?? cars.value[0]
   Object.assign(draft, {
     id: 0, car_id: defCar?.id ?? 0, trip_date: appIsoDate(),
     time_start: '', time_end: '', odometer_start: defCar?.last_odometer ?? null, odometer_end: null, distance_km: null,
     category_id: (categories.value.find(c => c.is_default) ?? categories.value[0])?.id ?? null, purpose: '', origin: '', destination: '', note: '',
   })
+  tripMoreOpen.value = false
+  if (isPhone.value && !draft.time_end) draft.time_end = nowTime()
   open.value = true
 }
 
+// Pravidelné cesty pro auto jízdy (bez auta = pro libovolné auto).
+const tripTemplates = computed(() => templates.value.filter(tt => tt.car_id === null || tt.car_id === Number(draft.car_id)))
+function applyTemplate(e: Event) {
+  const select = e.target as HTMLSelectElement
+  const tt = templates.value.find(x => x.id === Number(select.value))
+  select.value = ''
+  if (!tt) return
+  Object.assign(draft, {
+    origin: tt.origin ?? '', destination: tt.destination ?? '', purpose: tt.purpose ?? '',
+    time_start: tt.time_start ?? draft.time_start, time_end: tt.time_end ?? draft.time_end,
+    category_id: tt.category_id ?? draft.category_id, distance_km: tt.distance_km,
+  })
+  recomputeEndFromDistance()
+}
+
+// Konečný stav tachometru před úpravou: když se změní, nabídneme přepočet navazujících jízd.
+let editedOdometerEnd: number | null = null
+
 function editTrip(tr: Trip) {
+  tripMoreOpen.value = false
+  editedOdometerEnd = tr.odometer_end
   Object.assign(draft, {
     id: tr.id, car_id: tr.car_id, trip_date: tr.trip_date, time_start: tr.time_start ?? '', time_end: tr.time_end ?? '',
     odometer_start: tr.odometer_start, odometer_end: tr.odometer_end, distance_km: tr.distance_km,
@@ -210,12 +250,16 @@ async function save() {
       purpose: draft.purpose || null, origin: draft.origin || null, destination: draft.destination || null, note: draft.note || null,
     }
     const wasNew = !draft.id
-    if (draft.id) await logbookApi.updateTrip(draft.id, payload)
-    else await logbookApi.createTrip(payload)
+    const saved = draft.id ? await logbookApi.updateTrip(draft.id, payload) : await logbookApi.createTrip(payload)
     open.value = false
     toast.success(t('common.saved'))
+    if (!wasNew && saved.odometer_end != null && saved.odometer_end !== editedOdometerEnd
+        && confirm(t('logbook.recalc_following_confirm'))) {
+      await recalculate({ after_trip_id: saved.id })
+    }
     if (wasNew) page.value = 1 // nová jízda je nejnovější → skoč na 1. stranu (řazení date DESC)
     await load()
+    gapsPanel.value?.reload()
   } catch (e: any) {
     toast.error(e?.response?.data?.error?.message ?? t('common.error'))
   } finally { saving.value = false }
@@ -227,9 +271,89 @@ async function removeTrip(tr: Trip) {
     await logbookApi.deleteTrip(tr.id)
     toast.success(t('common.deleted'))
     await load()
+    gapsPanel.value?.reload()
     // Smazání poslední položky na poslední straně → posuň se o stranu zpět.
     if (trips.value.length === 0 && page.value > 1) goToPage(page.value - 1)
   } catch (e: any) { toast.error(e?.response?.data?.error?.message ?? t('common.error')) }
+}
+
+// ── Přepočet stavu tachometru ───────────────────────────────────
+const recalculating = ref(false)
+
+async function recalculate(body: { after_trip_id: number } | { car_id: number }) {
+  recalculating.value = true
+  try {
+    const r = await logbookApi.recalculateOdometer(body)
+    toast.success(t('logbook.recalc_done', { n: r.updated }))
+    gapsPanel.value?.reload()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.error?.message ?? t('common.error'))
+  } finally { recalculating.value = false }
+}
+
+async function recalculateCar() {
+  const carId = filterCar.value || (cars.value.length === 1 ? cars.value[0].id : 0)
+  if (!carId) { toast.error(t('logbook.recalc_select_car')); return }
+  const car = cars.value.find(c => c.id === carId)
+  if (!confirm(t('logbook.recalc_car_confirm', { car: car?.registration ?? '' }))) return
+  await recalculate({ car_id: carId })
+  await load()
+}
+
+// ── Hromadné mazání ─────────────────────────────────────────────
+// Výběr drží napříč stránkami; „všech dle filtru" maže na serveru vše, co odpovídá filtru.
+const canBulkDelete = computed(() => auth.canWrite('logbook.delete'))
+const selected = ref(new Set<number>())
+const allMatching = ref(false)
+const bulkDeleting = ref(false)
+const selectedCount = computed(() => allMatching.value ? total.value : selected.value.size)
+const pageAllSelected = computed(() => trips.value.length > 0 && trips.value.every(tr => selected.value.has(tr.id)))
+
+function clearSelection() { selected.value = new Set(); allMatching.value = false }
+function isSelected(id: number) { return allMatching.value || selected.value.has(id) }
+function toggleTrip(id: number) {
+  if (allMatching.value) {
+    selected.value = new Set(trips.value.map(tr => tr.id))
+    allMatching.value = false
+  }
+  const next = new Set(selected.value)
+  if (next.has(id)) next.delete(id); else next.add(id)
+  selected.value = next
+}
+function groupAllSelected(g: { trips: Trip[] }) { return g.trips.every(tr => isSelected(tr.id)) }
+function toggleGroup(g: { trips: Trip[] }) {
+  const select = !groupAllSelected(g)
+  if (allMatching.value) {
+    selected.value = new Set(trips.value.map(tr => tr.id))
+    allMatching.value = false
+  }
+  const next = new Set(selected.value)
+  for (const tr of g.trips) { if (select) next.add(tr.id); else next.delete(tr.id) }
+  selected.value = next
+}
+function currentFilters(): Record<string, string | number> {
+  const f: Record<string, string | number> = {}
+  if (filterCar.value) f.car_id = filterCar.value
+  if (yearFilter.value) f.year = yearFilter.value
+  if (monthFilter.value) f.month = monthFilter.value
+  return f
+}
+watch([yearFilter, monthFilter, filterCar], () => { clearSelection() })
+
+async function removeSelected() {
+  if (selectedCount.value === 0) return
+  if (!confirm(t('logbook.confirm_delete_trips', { n: selectedCount.value }))) return
+  bulkDeleting.value = true
+  try {
+    const r = allMatching.value
+      ? await logbookApi.bulkDeleteTrips({ all_matching: true, filters: currentFilters() })
+      : await logbookApi.bulkDeleteTrips({ ids: [...selected.value] })
+    toast.success(t('logbook.trips_deleted', { n: r.deleted }))
+    clearSelection()
+    reload()
+  } catch (e: any) {
+    toast.error(e?.response?.data?.error?.message ?? t('common.error'))
+  } finally { bulkDeleting.value = false }
 }
 
 // ── Import CSV/XLSX ─────────────────────────────────────────────
@@ -321,10 +445,20 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
           {{ t('logbook.export') }}
         </button>
-        <button v-if="auth.canWrite('logbook.write')" @click="importOpen = true; importReport = null"
+        <button v-if="auth.canWrite('logbook.import')" @click="importOpen = true; importReport = null"
           :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
           {{ t('logbook.import') }}
+        </button>
+        <button v-if="cars.length > 0" @click="gapsPanel?.openReadings(filterCar || null)"
+          :class="btnOutline('primary')" class="whitespace-nowrap">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.gauge" /></svg>
+          {{ t('logbook.readings_button') }}
+        </button>
+        <button v-if="auth.canWrite('logbook.write')" @click="recalculateCar" :disabled="total === 0 || recalculating"
+          :title="t('logbook.recalc_odometer_hint')" :class="btnOutline('warning')" class="whitespace-nowrap">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
+          {{ t('logbook.recalc_odometer') }}
         </button>
       <template #actions>
         <button v-if="auth.canWrite('logbook.write')" @click="newTrip" :disabled="cars.length === 0"
@@ -335,6 +469,8 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
       </template>
     </FilterBar>
 
+    <OdometerGapsPanel v-if="cars.length > 0" ref="gapsPanel" :cars="cars" :categories="categories" @changed="reload" />
+
     <EmptyState v-if="cars.length === 0 && !loading" icon="box" :title="t('logbook.no_cars_hint')" dense boxed />
     <div v-else-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
     <EmptyState v-else-if="total === 0" icon="cycle" :title="t('logbook.no_trips')" dense boxed />
@@ -342,9 +478,30 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
     <template v-else>
       <div class="text-xs text-neutral-500 mb-3">{{ t('logbook.trips_summary', { count: total, km: fmtKm(totalKm) }) }}</div>
 
+      <div v-if="canBulkDelete && selectedCount > 0"
+        class="flex flex-wrap items-center gap-2 mb-3 px-4 py-2.5 border border-primary-200 bg-primary-50 rounded-lg text-sm">
+        <span class="font-medium text-neutral-800 whitespace-nowrap">{{ t('logbook.trips_selected', { n: selectedCount }) }}</span>
+        <button v-if="!allMatching && pageAllSelected && total > selected.size" @click="allMatching = true"
+          class="cursor-pointer text-primary-700 hover:underline whitespace-nowrap">
+          {{ t('logbook.select_all_matching', { n: total }) }}
+        </button>
+        <div class="flex flex-wrap gap-2 ml-auto">
+          <button @click="clearSelection" :class="btnOutline('neutral')" class="whitespace-nowrap">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>
+            {{ t('logbook.clear_selection') }}
+          </button>
+          <button @click="removeSelected" :disabled="bulkDeleting" :class="btnFilled('danger')" class="whitespace-nowrap">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+            {{ t('logbook.delete_selected') }}
+          </button>
+        </div>
+      </div>
+
       <section v-for="g in groups" :key="g.month" class="mb-5">
         <header class="flex items-center justify-between bg-neutral-50 border border-neutral-200 rounded-t-lg px-4 py-2.5">
           <div class="flex items-center gap-3">
+            <input v-if="canBulkDelete" type="checkbox" :checked="groupAllSelected(g)" @change="toggleGroup(g)"
+              :title="t('logbook.select_month')" :aria-label="t('logbook.select_month')" class="cursor-pointer" />
             <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-700">{{ formatMonth(g.month) }}</h2>
             <span class="text-xs text-neutral-500">{{ g.trips.length }}</span>
           </div>
@@ -355,10 +512,11 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
         <div class="hidden md:block bg-surface border border-t-0 border-neutral-200 rounded-b-lg overflow-hidden">
           <table class="w-full text-sm table-fixed">
             <colgroup>
-              <col class="w-32" /><col class="w-20" /><col /><col /><col class="w-24" /><col class="w-20" /><col class="w-20" /><col class="w-52" />
+              <col v-if="canBulkDelete" class="w-10" /><col class="w-32" /><col class="w-20" /><col /><col /><col class="w-24" /><col class="w-20" /><col class="w-20" /><col class="w-52" />
             </colgroup>
             <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
               <tr>
+                <th v-if="canBulkDelete" class="px-3 py-2"></th>
                 <th class="px-3 py-2 text-left font-medium">{{ t('logbook.date') }}</th>
                 <th class="px-3 py-2 text-left font-medium">{{ t('logbook.car') }}</th>
                 <th class="px-3 py-2 text-left font-medium">{{ t('logbook.route') }}</th>
@@ -370,7 +528,8 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
               </tr>
             </thead>
             <tbody class="divide-y divide-neutral-100">
-              <tr v-for="tr in g.trips" :key="tr.id" class="hover:bg-neutral-50">
+              <tr v-for="tr in g.trips" :key="tr.id" :class="isSelected(tr.id) ? 'bg-primary-50' : 'hover:bg-neutral-50'">
+                <td v-if="canBulkDelete" class="px-3 py-2"><input type="checkbox" :checked="isSelected(tr.id)" @change="toggleTrip(tr.id)" class="cursor-pointer" /></td>
                 <td class="px-3 py-2 whitespace-nowrap">{{ formatDate(tr.trip_date) }}<span v-if="tr.time_start" class="block text-xs text-neutral-400">{{ tr.time_start }}</span></td>
                 <td class="px-3 py-2 font-mono text-xs">{{ tr.car_registration }}</td>
                 <td class="px-3 py-2">{{ [tr.origin, tr.destination].filter(Boolean).join(' → ') || '—' }}</td>
@@ -382,12 +541,12 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
                 <td class="px-3 py-2 text-right font-mono">{{ fmtKm(tr.odometer_start) }}</td>
                 <td class="px-3 py-2 text-right font-mono">{{ fmtKm(tr.distance_km) }}</td>
                 <td class="px-3 py-2">
-                  <div v-if="auth.canWrite('logbook.write')" class="flex justify-end gap-1.5">
-                    <button @click="editTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 rounded-md hover:bg-neutral-50">
+                  <div v-if="auth.canWrite('logbook.write') || auth.canWrite('logbook.delete')" class="flex justify-end gap-1.5">
+                    <button v-if="auth.canWrite('logbook.write')" @click="editTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 rounded-md hover:bg-neutral-50">
                       <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5m-1.414-9.414a2 2 0 1 1 2.828 2.828L11.828 15H9v-2.828z"/></svg>
                       {{ t('common.edit') }}
                     </button>
-                    <button @click="removeTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 text-danger-600 rounded-md hover:bg-danger-50">
+                    <button v-if="auth.canWrite('logbook.delete')" @click="removeTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 text-danger-600 rounded-md hover:bg-danger-50">
                       <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0 1 16.138 21H7.862a2 2 0 0 1-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v3M4 7h16"/></svg>
                       {{ t('common.delete') }}
                     </button>
@@ -400,9 +559,9 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
 
         <!-- Mobile karty -->
         <div class="md:hidden bg-surface border border-t-0 border-neutral-200 rounded-b-lg divide-y divide-neutral-100 overflow-hidden">
-          <div v-for="tr in g.trips" :key="`m-${tr.id}`" class="px-4 py-3">
+          <div v-for="tr in g.trips" :key="`m-${tr.id}`" class="px-4 py-3" :class="isSelected(tr.id) ? 'bg-primary-50' : ''">
             <div class="flex items-baseline justify-between gap-2">
-              <span class="font-medium text-neutral-900">{{ formatDate(tr.trip_date) }}<span v-if="tr.time_start" class="text-neutral-400 text-xs ml-1">{{ tr.time_start }}</span></span>
+              <span class="font-medium text-neutral-900"><input v-if="canBulkDelete" type="checkbox" :checked="isSelected(tr.id)" @change="toggleTrip(tr.id)" class="cursor-pointer mr-2" />{{ formatDate(tr.trip_date) }}<span v-if="tr.time_start" class="text-neutral-400 text-xs ml-1">{{ tr.time_start }}</span></span>
               <span class="font-mono text-sm">{{ fmtKm(tr.distance_km) }} km</span>
             </div>
             <div class="text-sm text-neutral-700 mt-0.5">{{ [tr.origin, tr.destination].filter(Boolean).join(' → ') || '—' }}</div>
@@ -410,12 +569,12 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
               <span class="truncate">{{ tr.purpose || '—' }} · {{ tr.car_registration }}</span>
               <span v-if="tr.category_label" class="shrink-0 px-1.5 py-0.5 rounded" :class="tr.category_is_private ? 'bg-warning-50 text-warning-600' : 'bg-success-50 text-success-600'">{{ tr.category_label }}</span>
             </div>
-            <div v-if="auth.canWrite('logbook.write')" class="flex gap-2 mt-2">
-              <button @click="editTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 rounded-md hover:bg-neutral-50">
+            <div v-if="auth.canWrite('logbook.write') || auth.canWrite('logbook.delete')" class="flex gap-2 mt-2">
+              <button v-if="auth.canWrite('logbook.write')" @click="editTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 rounded-md hover:bg-neutral-50">
                 <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5m-1.414-9.414a2 2 0 1 1 2.828 2.828L11.828 15H9v-2.828z"/></svg>
                 {{ t('common.edit') }}
               </button>
-              <button @click="removeTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 text-danger-600 rounded-md hover:bg-danger-50 ml-auto">
+              <button v-if="auth.canWrite('logbook.delete')" @click="removeTrip(tr)" class="cursor-pointer inline-flex items-center gap-1 h-7 px-2 text-xs border border-neutral-300 text-danger-600 rounded-md hover:bg-danger-50 ml-auto">
                 <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0 1 16.138 21H7.862a2 2 0 0 1-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v3M4 7h16"/></svg>
                 {{ t('common.delete') }}
               </button>
@@ -437,52 +596,67 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
     </template>
 
     <!-- Modal: trip -->
-    <div v-if="open" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-      <div class="bg-surface rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
-        <form @submit.prevent="save" class="p-5 space-y-4">
+    <div v-if="open" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4 max-md:p-0 max-md:items-stretch">
+      <div class="bg-surface rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto max-md:max-w-none max-md:max-h-none max-md:h-full max-md:rounded-none max-md:pt-[env(safe-area-inset-top)]"
+        data-test="trip-modal">
+        <form @submit.prevent="save" class="p-5 space-y-4 max-md:p-4 max-md:min-h-full max-md:flex max-md:flex-col max-md:gap-4 max-md:space-y-0">
           <h2 class="text-lg font-semibold">{{ draft.id ? t('logbook.trip_edit') : t('logbook.trip_new') }}</h2>
+          <div v-if="!draft.id && tripTemplates.length">
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.trip_from_template') }}</label>
+            <select @change="applyTemplate" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+              <option value="">{{ t('logbook.trip_from_template_placeholder') }}</option>
+              <option v-for="tt in tripTemplates" :key="tt.id" :value="tt.id">{{ tt.label }} ({{ fmtKm(tt.distance_km) }} km)</option>
+            </select>
+          </div>
           <div class="grid grid-cols-2 gap-3">
-            <div>
+            <button v-if="isPhone" type="button" data-test="trip-more-toggle" :aria-expanded="tripMoreOpen"
+              class="col-span-2 cursor-pointer min-h-10 inline-flex items-center justify-between gap-2 rounded-md border border-neutral-200 px-3 text-sm font-medium text-neutral-700"
+              @click="tripMoreOpen = !tripMoreOpen">
+              {{ t('logbook.trip_more') }}
+              <svg class="w-4 h-4 transition-transform" :class="{ 'rotate-180': tripMoreOpen }" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
+            </button>
+            <div class="max-md:col-span-2 max-md:-order-4">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.car') }} *</label>
               <select v-model.number="draft.car_id" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
                 <option v-for="c in cars" :key="c.id" :value="c.id">{{ c.registration }}{{ c.name ? ` — ${c.name}` : '' }}</option>
               </select>
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.date') }} *</label>
               <DateInput v-model="draft.trip_date" required class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.time_start') }}</label>
               <input v-model="draft.time_start" type="time" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.time_end') }}</label>
               <input v-model="draft.time_end" type="time" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.odometer_start') }}</label>
               <input v-model.number="draft.odometer_start" type="number" min="0" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
             </div>
-            <div>
+            <div class="max-md:col-span-2 max-md:-order-3">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.odometer_end') }}</label>
-              <input v-model.number="draft.odometer_end" type="number" min="0" @input="recomputeDistanceFromEnd" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
+              <input v-model.number="draft.odometer_end" type="number" min="0" @input="recomputeDistanceFromEnd" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono max-md:h-14 max-md:text-2xl max-md:font-semibold"
+                :inputmode="isPhone ? 'numeric' : undefined" data-test="trip-odometer-end" />
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.distance_km') }}</label>
               <input v-model.number="draft.distance_km" type="number" min="0" step="0.1" @input="recomputeEndFromDistance"
                 :placeholder="computedDistance != null ? String(computedDistance) : ''"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
               <p class="text-xs text-neutral-400 mt-0.5">{{ t('logbook.distance_hint') }}</p>
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.category') }}</label>
               <select v-model="draft.category_id" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
                 <option :value="null">—</option>
                 <option v-for="c in categories" :key="c.id" :value="c.id">{{ c.label }}</option>
               </select>
             </div>
-            <div class="col-span-2">
+            <div class="col-span-2 max-md:-order-2">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.purpose') }}</label>
               <input v-model="draft.purpose" type="text" maxlength="255" :list="`${pageId}-trip-purposes`" autocomplete="off"
                 :placeholder="t('logbook.purpose_placeholder')" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
@@ -490,11 +664,11 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
                 <option v-for="p in purposes" :key="p" :value="p" />
               </datalist>
             </div>
-            <div>
+            <div v-if="showTripMore">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.origin') }}</label>
               <input v-model="draft.origin" type="text" maxlength="255" :list="`${pageId}-trip-places`" autocomplete="off" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div class="max-md:col-span-2 max-md:-order-1">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('logbook.destination') }}</label>
               <input v-model="draft.destination" type="text" maxlength="255" :list="`${pageId}-trip-places`" autocomplete="off" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
@@ -502,7 +676,8 @@ function fmtKm(n: number | null): string { return n == null ? '—' : n.toLocale
               <option v-for="p in places" :key="p" :value="p" />
             </datalist>
           </div>
-          <div class="flex justify-end gap-2 pt-2">
+          <div class="flex justify-end gap-2 pt-2 max-md:mt-auto max-md:sticky max-md:bottom-[0px] max-md:z-10 max-md:-mx-4 max-md:-mb-4 max-md:border-t max-md:border-neutral-200 max-md:bg-surface max-md:px-4 max-md:pt-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-md:[&>button]:h-11 max-md:[&>button[type=submit]]:flex-1 max-md:[&>button]:justify-center"
+            data-test="trip-modal-footer">
             <button type="button" @click="open = false" class="cursor-pointer h-9 px-4 text-sm border border-neutral-300 rounded-md hover:bg-neutral-50 inline-flex items-center gap-1.5">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
               {{ t('common.cancel') }}

@@ -98,12 +98,16 @@ const defaultAccounts: PayrollEmployerAccounts = {
   withholding_tax_credit: '342',
   other_deductions_credit: '379',
   enforcement_deductions_credit: '379',
+  enforcement_fee_revenue_credit: '648',
+  statutory_nonpartner_gross_credit: '331',
   partner_settlement_credit: '365',
   risky_savings_debit: '527',
   risky_savings_credit: '379',
   employee_receivable_debit: '335',
   non_deductible_benefit_debit: '528',
   travel_expense_debit: '512',
+  accident_insurance_debit: '548',
+  accident_insurance_credit: '379',
 }
 
 function chartAccount(
@@ -125,11 +129,13 @@ function chartAccount(
 
 function chartAccounts(): PayrollAccountOption[] {
   return [
-    ...['512', '521', '522', '523', '524', '527', '528'].map(code => chartAccount(code, 'expense')),
+    ...['512', '521', '522', '523', '524', '527', '528', '548'].map(code => chartAccount(code, 'expense')),
     ...['331', '336', '342', '365', '366', '379'].map(code => chartAccount(code, 'liability')),
     // 335 je jediný AKTIVNÍ účet v sadě — přeplatek čisté mzdy je pohledávka
     // za zaměstnancem, ne závazek.
     chartAccount('335', 'asset'),
+    // Výnos z paušálu plátce mzdy (§ 270 odst. 2 o. s. ř.).
+    chartAccount('648', 'revenue', true, 'Ostatní provozní výnosy'),
     // Analytiky pojistného z migrace 1618. Firma je mít nemusí (pak platí
     // syntetika 336), ale výběr je musí zvládnout — proto jsou v nabídce.
     chartAccount('336.100', 'liability', true, 'Závazek vůči ČSSZ'),
@@ -149,6 +155,7 @@ function settings(accounts: PayrollEmployerAccounts = defaultAccounts): PayrollE
     payroll_contact_name: 'Testovací účetní',
     payroll_contact_email: 'payroll@example.test',
     payroll_contact_phone: '+420 000 000 000',
+    wage_rounding: 'ceil',
     default_office_code: 'MAIN',
     accounts,
     offices: [{
@@ -203,6 +210,23 @@ async function mountPage(value = settings()) {
   return wrapper
 }
 
+function csszVsError(details: Record<string, string>) {
+  return {
+    isAxiosError: true,
+    response: {
+      status: 422,
+      data: {
+        error: {
+          code: 'payroll_office_variable_symbol_invalid',
+          message: 'Variabilní symbol ČSSZ není platný.',
+          reason: 'nesouhlasí kontrolní číslice',
+          ...details,
+        },
+      },
+    },
+  }
+}
+
 async function openAccounting(wrapper: Awaited<ReturnType<typeof mountPage>>) {
   await wrapper.findAll('[role="tab"]')[2]!.trigger('click')
 }
@@ -212,6 +236,23 @@ describe('EmployerSettings — účtová osnova', () => {
     vi.clearAllMocks()
     m.routeQuery = {}
     document.body.innerHTML = ''
+  })
+
+  it('v daňové evidenci uloží zaměstnavatele bez účtové osnovy i po příchodu na účetní záložku', async () => {
+    m.routeQuery = { tab: 'accounting' }
+    const wrapper = await mountPage({ ...settings(), posting_accounts_required: false })
+
+    expect(m.accountOptions).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).not.toContain('payroll.employer.tabs.accounting')
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('payroll.employer.tabs.employer')
+
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(m.saveEmployerSettings).toHaveBeenCalledOnce()
+    expect(m.saveEmployerSettings.mock.calls[0][0]).not.toHaveProperty('accounts')
+    expect(m.saveEmployerSettings.mock.calls[0][0]).not.toHaveProperty('posting_granularity')
+    wrapper.unmount()
   })
 
   it('uloží VS pouze přes dialog účinné registrace, ne přes bulk nastavení', async () => {
@@ -234,6 +275,8 @@ describe('EmployerSettings — účtová osnova', () => {
       social_security_variable_symbol: '0012345678',
       source_reference: 'synthetic-approved-source',
     }))
+    // Po uložení se dialog zavře sám; dřív zůstal otevřený s prázdným formulářem.
+    expect(document.querySelector('[data-registration-vs]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -378,28 +421,70 @@ describe('EmployerSettings — účtová osnova', () => {
    * chybějící klíč doplní výchozím účtem. Účetní si ale předkontaci nenastaví
    * a nikdy se nedozví, že podle ní modul účtuje.
    */
-  it.each([
-    ['risky_savings_debit', '527'],
-    ['risky_savings_credit', '379'],
-    ['employee_receivable_debit', '335'],
-    ['non_deductible_benefit_debit', '528'],
-    ['travel_expense_debit', '512'],
-    // Ú-13: srážková daň má vlastní předkontaci; firma založená dřív ji má
-    // srovnanou na účet zálohové daně, takže se pošle zpátky 342.
-    ['withholding_tax_credit', '342'],
-  ] as const)('nabízí předkontaci %s a pošle ji zpět', async (key, code) => {
+  it('nabízí všechny doplněné předkontace a pošle je zpět', async () => {
+    const accounts = [
+      ['risky_savings_debit', '527'],
+      ['risky_savings_credit', '379'],
+      ['employee_receivable_debit', '335'],
+      ['non_deductible_benefit_debit', '528'],
+      ['travel_expense_debit', '512'],
+      // Zákonné pojištění odpovědnosti — předpis vzniká se čtvrtletním závazkem.
+      ['accident_insurance_debit', '548'],
+      ['accident_insurance_credit', '379'],
+      // Ú-13: srážková daň má vlastní předkontaci; firma založená dřív ji má
+      // srovnanou na účet zálohové daně, takže se pošle zpátky 342.
+      ['withholding_tax_credit', '342'],
+      // Výnos z paušálu plátce mzdy (§ 270 odst. 2 o. s. ř.) — jediný výnosový klíč.
+      ['enforcement_fee_revenue_credit', '648'],
+    ] as const
     const wrapper = await mountPage()
     await openAccounting(wrapper)
 
-    const picker = wrapper.findAll(`[data-account-key="${key}"]`)[0]
-    expect(picker).toBeTruthy()
-    expect(picker.find('input').attributes('aria-invalid')).not.toBe('true')
+    for (const [key] of accounts) {
+      const picker = wrapper.findAll(`[data-account-key="${key}"]`)[0]
+      expect(picker, key).toBeTruthy()
+      expect(picker.find('input').attributes('aria-invalid'), key).not.toBe('true')
+    }
 
     const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
     await save!.trigger('click')
     await flushPromises()
 
-    expect(m.saveEmployerSettings.mock.calls[0][0].accounts[key]).toBe(code)
+    expect(m.saveEmployerSettings).toHaveBeenCalledTimes(1)
+    for (const [key, code] of accounts) {
+      expect(m.saveEmployerSettings.mock.calls[0][0].accounts[key], key).toBe(code)
+    }
+    wrapper.unmount()
+  })
+
+  /*
+   * Výnos z paušálu plátce mzdy je nepovinný: firma bez výnosového účtu
+   * v osnově ho nechá prázdný a nastavení mezd musí jít uložit.
+   */
+  it('nenastavený výnos z paušálu plátce mzdy neblokuje uložení a řekne, co to znamená', async () => {
+    const wrapper = await mountPage(settings({ ...defaultAccounts, enforcement_fee_revenue_credit: '' }))
+    await openAccounting(wrapper)
+
+    const picker = wrapper.findAll('[data-account-key="enforcement_fee_revenue_credit"]')[0]
+    expect(picker.find('input').attributes('aria-invalid')).not.toBe('true')
+    expect(picker.text()).toContain('payroll.employer.account_not_set')
+
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+
+    expect(m.saveEmployerSettings).toHaveBeenCalledTimes(1)
+    expect(m.saveEmployerSettings.mock.calls[0][0].accounts.enforcement_fee_revenue_credit).toBe('')
+    wrapper.unmount()
+  })
+
+  it('výnos z paušálu nabízí jen výnosové účty', async () => {
+    const wrapper = await mountPage(settings({ ...defaultAccounts, enforcement_fee_revenue_credit: '379' }))
+    await openAccounting(wrapper)
+
+    const picker = wrapper.findAll('[data-account-key="enforcement_fee_revenue_credit"]')[0]
+    expect(picker.find('input').attributes('aria-invalid')).toBe('true')
+    expect(picker.text()).toContain('payroll.employer.validation.account_wrong_type')
     wrapper.unmount()
   })
 
@@ -412,7 +497,7 @@ describe('EmployerSettings — účtová osnova', () => {
     await openAccounting(wrapper)
 
     for (const row of ['risky_savings', 'employee_receivable',
-      'non_deductible_benefit', 'travel_expense', 'withholding_tax']) {
+      'non_deductible_benefit', 'travel_expense', 'withholding_tax', 'enforcement_fee_revenue']) {
       expect(wrapper.find(`[data-account-row-hint="${row}"]`).text())
         .toBe(`payroll.employer.accounting_row_hint.${row}`)
     }
@@ -492,6 +577,44 @@ describe('EmployerSettings — účtová osnova', () => {
       test_social_security_variable_symbol: '9988776655',
     })
 
+    wrapper.unmount()
+  })
+
+  it('chybu kontroly ČSSZ u testovacího VS ukáže u pole dané účtárny', async () => {
+    const wrapper = await mountPage()
+    m.saveEmployerSettings.mockRejectedValueOnce(csszVsError({ office_code: 'MAIN', field: 'test_social_security_variable_symbol' }))
+    await wrapper.get('[data-office-test-vs]').setValue('1112223334')
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-office-test-vs-error]').text())
+      .toBe('payroll.employer.validation.cssz_variable_symbol_invalid:{"reason":"nesouhlasí kontrolní číslice"}')
+    expect(wrapper.get('[data-office-test-vs]').attributes('aria-invalid')).toBe('true')
+
+    await wrapper.get('[data-office-test-vs]').setValue('1112223332')
+    expect(wrapper.find('[data-office-test-vs-error]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('chybu kontroly ČSSZ u nové registrace ukáže pod VS v dialogu', async () => {
+    const wrapper = await mountPage()
+    m.createOfficeRegistration.mockRejectedValueOnce(csszVsError({ field: 'social_security_variable_symbol' }))
+    const open = wrapper.findAll('button').find(button => button.text().includes('manage_registration'))
+    await open!.trigger('click')
+    await flushPromises()
+    const variableSymbol = document.querySelector<HTMLInputElement>('[data-registration-vs]')!
+    variableSymbol.value = '1101234560'
+    variableSymbol.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    const save = Array.from(document.querySelectorAll('[role="dialog"] button'))
+      .find(button => button.textContent === 'common.save') as HTMLButtonElement
+    await save.click()
+    await flushPromises()
+
+    expect(document.querySelector('[data-registration-vs-server-error]')?.textContent)
+      .toBe('payroll.employer.validation.cssz_variable_symbol_invalid:{"reason":"nesouhlasí kontrolní číslice"}')
+    expect(m.toastError).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -619,8 +742,10 @@ describe('EmployerSettings — účtová osnova', () => {
     const wrapper = await mountPage()
     const tabs = wrapper.findAll('[role="tab"]')
 
-    // Šestá záložka je Dimenze (MZ-03-W05, střediska/zakázky/činnosti).
-    expect(tabs).toHaveLength(6)
+    // Šestá záložka je Dimenze (MZ-03-W05, střediska/zakázky/činnosti),
+    // Po dosavadních sekcích následují šablony dohod.
+    expect(tabs).toHaveLength(8)
+    expect(tabs[7].text()).toContain('payroll.employer.tabs.agreement_templates')
     expect(tabs[0].attributes('aria-selected')).toBe('true')
     expect(wrapper.text()).toContain('payroll.employer.registration_title')
     expect(wrapper.text()).not.toContain('payroll.employer.health_accounts.title')

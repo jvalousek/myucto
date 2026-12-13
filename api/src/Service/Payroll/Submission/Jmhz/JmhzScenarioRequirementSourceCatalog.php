@@ -9,7 +9,7 @@ use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 final class JmhzScenarioRequirementSourceCatalog
 {
     public const CATALOG_KEY = 'jmhz-scenario-requirements-1.4.0.2-source-v1';
-    public const MANIFEST_SHA256 = '31d8b0f859ab0ac197e08d08b0b7d9c4814b8bba62a5ef3c287e7122978aa0e1';
+    public const MANIFEST_SHA256 = 'fb631105f714f9d4ba757259d58a83e04096f07df5371511a8872afb3b75ed85';
     public const SOURCE_SHA256 = 'cc282115d58a3744348b500a2dcc6eec4a5899b12753ec756f01fe261fd7ff37';
 
     private const EXPECTED_COUNTS = [
@@ -54,6 +54,13 @@ final class JmhzScenarioRequirementSourceCatalog
 
     /** @var array<string, JmhzSourceEvidenceAxis> */
     private array $evidenceAxes = [];
+
+    /**
+     * Katalog z přibalených zdrojů, ověřený jednou za proces. Zdroje mají připnutý hash
+     * a za běhu se nemění; plné ověření stojí desítky milisekund a volá se u každého
+     * schválení pracovního měsíce (převod 250 lidí × 8 měsíců).
+     */
+    private static ?self $bundled = null;
 
     /**
      * @param array{manifest_sha256:string,payload:array<string, mixed>} $manifest
@@ -135,6 +142,9 @@ final class JmhzScenarioRequirementSourceCatalog
 
     public static function load(?string $resourceRoot = null): self
     {
+        if ($resourceRoot === null && self::$bundled !== null) {
+            return self::$bundled;
+        }
         $root = $resourceRoot ?? dirname(__DIR__, 5) . '/resources/payroll/jmhz';
         $directory = $root . DIRECTORY_SEPARATOR . 'dictionary-1.4.1.6';
         $manifest = self::decode(
@@ -169,6 +179,9 @@ final class JmhzScenarioRequirementSourceCatalog
                     "Scénář JMHZ {$scenario->key} odkazuje na neznámé XSD.",
                 );
             }
+        }
+        if ($resourceRoot === null) {
+            self::$bundled = $catalog;
         }
 
         return $catalog;

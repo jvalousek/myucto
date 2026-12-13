@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Support;
 
 use MyInvoice\Action\Payroll\PayrollAbsenceAction;
+use MyInvoice\Action\Payroll\PayrollJmhzDeferralAction;
 use MyInvoice\Action\Payroll\PayrollJmhzPreparationAction;
+use MyInvoice\Action\Payroll\PayrollJmhzSubmissionFreezeAction;
 use MyInvoice\Action\Payroll\PayrollJmhzXmlDryRunAction;
 use MyInvoice\Action\Payroll\PayrollTimeAction;
 use MyInvoice\Bootstrap;
@@ -29,6 +31,11 @@ use MyInvoice\Service\Payroll\Run\PayrollRunWorkflow;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzExternalCodebookCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenPayloadReader;
+use MyInvoice\Service\Payroll\Submission\PayrollReceiptVerifierInterface;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
+use MyInvoice\Service\Payroll\Submission\PayrollVerifiedReceipt;
+use MyInvoice\Service\Payroll\Submission\PayrollVerifiedReceiptFormOutcome;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 use MyInvoice\Service\Payroll\Time\CzechHolidayCalendar;
 use PDO;
@@ -67,7 +74,7 @@ trait PayrollFullFlowTrait
 
     private function bootPayrollFullFlow(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         $absences = $this->container->get(PayrollAbsenceAction::class);
         $time = $this->container->get(PayrollTimeAction::class);
@@ -176,7 +183,7 @@ trait PayrollFullFlowTrait
     private function createOffice(
         string $code = 'FLOW',
         string $name = 'Syntetická účtárna',
-        string $variableSymbol = '1234567890',
+        string $variableSymbol = '1101234563',
     ): int
     {
         $this->db->pdo()->prepare(
@@ -558,6 +565,12 @@ trait PayrollFullFlowTrait
             $this->supplierId,
             $person['employment_id'],
         ]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employment_checklist_items
+                SET status = "completed"
+              WHERE supplier_id = ? AND employment_id = ?
+                AND phase = "onboarding" AND item_key = "social_jmhz_registration"',
+        )->execute([$this->supplierId, $person['employment_id']]);
         if (!$withIdentity) {
             return;
         }
@@ -790,10 +803,13 @@ trait PayrollFullFlowTrait
         int $dailyMinutes = 480,
     ): ResponseInterface {
         $this->ensureRegularCalendar($employmentId, $dailyMinutes);
-        $monthVersion = $workedDates === []
-            ? $this->timeMonthRowVersion($employmentId, $period)
-            : $this->recordWorkedDays($employmentId, $workedDates, $dailyMinutes);
-        $preview = $this->timeMonthPreview($employmentId, $period);
+        // Mřížka docházky vrací po uložení přenačtený měsíc, náhled se proto bere z něj.
+        $item = $workedDates === []
+            ? $this->timeMonthItem($employmentId, $period)
+            : $this->recordWorkedDaysItem($employmentId, $workedDates, $dailyMinutes);
+        $monthVersion = (int) ($item['month']['row_version'] ?? 0);
+        $preview = $item['jmhz_work_summary']['preview'] ?? null;
+        self::assertIsArray($preview, "Měsíc {$period} vztahu {$employmentId} nemá náhled pracovního souhrnu.");
         $suggestions = $preview['suggestions'];
         $summary = [
             'source_snapshot_sha256' => $preview['source_snapshot_sha256'],
@@ -877,30 +893,59 @@ trait PayrollFullFlowTrait
      */
     private function recordWorkedDays(int $employmentId, array $dates, int $workedMinutes = 480): int
     {
-        $monthVersion = 0;
-        foreach ($dates as $date) {
-            $end = (new \DateTimeImmutable("{$date} 08:00:00"))
-                ->modify('+' . ($workedMinutes + 30) . ' minutes')
-                ->format('H:i:s');
-            $entry = $this->time->entry(
-                $this->request('POST', '/api/payroll/time/entries')->withParsedBody([
-                    'employment_id' => $employmentId,
-                    'starts_at' => "{$date}T08:00:00+02:00",
-                    'ends_at' => "{$date}T{$end}+02:00",
-                    'timezone' => 'Europe/Prague',
-                    'category' => 'regular',
-                    'break_minutes' => 30,
-                    'row_version' => 0,
-                    'month_row_version' => $monthVersion,
-                    'supersedes_id' => null,
-                ]),
-                new Response(),
-            );
-            self::assertSame(201, $entry->getStatusCode(), (string) $entry->getBody());
-            $monthVersion = (int) $this->json($entry)['month']['row_version'];
+        if ($dates === []) {
+            return 0;
         }
 
-        return $monthVersion;
+        return (int) ($this->recordWorkedDaysItem($employmentId, $dates, $workedMinutes)['month']['row_version'] ?? 0);
+    }
+
+    /**
+     * Dny měsíce jedním uložením mřížky docházky, jak je účetní vyplní v měsíčním
+     * přehledu. Každý den je dál vlastní zápis přes saveEntry(); vrací položku
+     * přenačteného měsíce vztahu.
+     *
+     * @param list<string> $dates neprázdné, dny jednoho měsíce
+     * @return array<string,mixed>
+     */
+    private function recordWorkedDaysItem(int $employmentId, array $dates, int $workedMinutes = 480): array
+    {
+        $period = substr($dates[0], 0, 7);
+        // Měsíc už může mít verzi (např. kalendář založený v témže měsíci).
+        $monthVersion = $this->timeMonthRowVersion($employmentId, $period);
+        $cells = [];
+        foreach ($dates as $date) {
+            // Posun podle data: v zimních měsících platí +01:00, v letních +02:00.
+            $start = new \DateTimeImmutable("{$date} 08:00:00", new \DateTimeZone('Europe/Prague'));
+            $end = $start->modify('+' . ($workedMinutes + 30) . ' minutes');
+            $cells[] = [
+                'employment_id' => $employmentId,
+                'starts_at' => $start->format('Y-m-d\TH:i:sP'),
+                'ends_at' => $end->format('Y-m-d\TH:i:sP'),
+                'timezone' => 'Europe/Prague',
+                'category' => 'regular',
+                'break_minutes' => 30,
+                'row_version' => 0,
+                'month_row_version' => $monthVersion,
+                'supersedes_id' => null,
+            ];
+        }
+        $batch = $this->time->entryBatch(
+            $this->request('POST', '/api/payroll/time/entries/batch')
+                ->withQueryParams(['period' => $period, 'employment_id' => (string) $employmentId])
+                ->withParsedBody(['period' => $period, 'cells' => $cells]),
+            new Response(),
+        );
+        self::assertSame(200, $batch->getStatusCode(), (string) $batch->getBody());
+        $body = $this->json($batch);
+        self::assertSame([], $body['failures'], CanonicalJson::encode($body['failures']));
+        self::assertSame(count($dates), $body['saved']);
+        foreach ($body['month']['items'] as $candidate) {
+            if (($candidate['employment']['id'] ?? null) === $employmentId) {
+                return $candidate;
+            }
+        }
+        self::fail("Měsíc {$period} neobsahuje vztah {$employmentId}.");
     }
 
     /** @return array<string,mixed> položka měsíce pro vztah */
@@ -908,7 +953,7 @@ trait PayrollFullFlowTrait
     {
         $overview = $this->time->month(
             $this->request('GET', '/api/payroll/time/month')
-                ->withQueryParams(['period' => $period]),
+                ->withQueryParams(['period' => $period, 'employment_id' => (string) $employmentId]),
             new Response(),
         );
         self::assertSame(200, $overview->getStatusCode(), (string) $overview->getBody());
@@ -1040,6 +1085,8 @@ trait PayrollFullFlowTrait
                     'selected_top_up_employer_reference' => null,
                     'selected_top_up_employer_evidence_reference' => null,
                 ]] : [],
+                'health_minimum_reductions' => [],
+                'health_other_employer_bases' => [],
             ],
         ];
     }
@@ -1285,11 +1332,59 @@ trait PayrollFullFlowTrait
     }
 
     /**
+     * Oprava schváleného běhu: vyžádání opravy, nová revize nad aktuálními
+     * podklady, přepočet a schválení. Tudy vede náprava dat, která běh
+     * zmrazil (průměr, podmínky vztahu …).
+     *
+     * @param array<string,mixed> $approvedRun řádek běhu ze schválené revize
+     */
+    private function correctPayrollRun(array $approvedRun, string $key, string $reason): PayrollRunCommandResult
+    {
+        $runId = (int) $approvedRun['id'];
+        $requested = $this->runs->requestCorrection(
+            $this->supplierId,
+            $runId,
+            (int) $approvedRun['row_version'],
+            "{$key}-request",
+            $this->actors[0],
+            $reason,
+        );
+        $reopened = $this->runs->reopen(
+            $this->supplierId,
+            $runId,
+            (int) $requested->run['row_version'],
+            "{$key}-reopen",
+            $this->actors[0],
+            $reason,
+        );
+        $calculated = $this->runs->calculate(
+            $this->supplierId,
+            $runId,
+            (int) $reopened->run['row_version'],
+            "{$key}-calculate",
+            $this->actors[0],
+        );
+        self::assertSame(
+            [],
+            $this->blockingValidations((int) $calculated->revision['id']),
+            'Zaseknutí: přepočet opravy běhu.',
+        );
+
+        return $this->runs->approve(
+            $this->supplierId,
+            $runId,
+            (int) $calculated->run['row_version'],
+            "{$key}-approve",
+            $this->actors[0],
+        );
+    }
+
+    /**
      * Příprava měsíčního hlášení JMHZ ze schválené revize (testovací prostředí).
      *
      * @return array{status:int,body:array<string,mixed>}
      */
-    private function prepareJmhz(int $revisionId, string $key): array
+    private function prepareJmhz(int $revisionId, string $key, string $environment = 'test'): array
     {
         $prepare = $this->container->get(PayrollJmhzPreparationAction::class);
         if (!$prepare instanceof PayrollJmhzPreparationAction) {
@@ -1298,7 +1393,7 @@ trait PayrollFullFlowTrait
         $response = $prepare(
             $this->request('POST', "/api/payroll/jmhz/preparations/{$revisionId}")
                 ->withHeader('Idempotency-Key', $key)
-                ->withParsedBody(['environment' => 'test']),
+                ->withParsedBody(['environment' => $environment]),
             new Response(),
             ['revisionId' => (string) $revisionId],
         );
@@ -1325,6 +1420,211 @@ trait PayrollFullFlowTrait
         );
 
         return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /**
+     * Zmrazení řádného hlášení z přípravy (testovací prostředí) - cesta
+     * tlačítka Odeslat, bez samotného odeslání.
+     *
+     * @return array{status:int,body:array<string,mixed>}
+     */
+    private function freezeJmhzSubmission(int $preparationId, int $officeId, string $environment = 'test'): array
+    {
+        $freeze = $this->container->get(PayrollJmhzSubmissionFreezeAction::class);
+        if (!$freeze instanceof PayrollJmhzSubmissionFreezeAction) {
+            throw new \RuntimeException('Zmrazení hlášení JMHZ není dostupné.');
+        }
+        $response = $freeze(
+            $this->request('POST', "/api/payroll/submissions/jmhz-freeze/{$preparationId}")
+                ->withParsedBody(['environment' => $environment, 'office' => (string) $officeId]),
+            new Response(),
+            ['preparationId' => (string) $preparationId],
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /**
+     * „Odložit všechny dotčené" jedním důvodem.
+     *
+     * @param list<int>|null $employmentIds
+     * @return array{status:int,body:array<string,mixed>}
+     */
+    private function bulkDeferJmhz(
+        int $preparationId,
+        int $officeId,
+        string $reason,
+        string $environment = 'test',
+        ?array $employmentIds = null,
+    ): array {
+        $response = $this->jmhzDeferrals()->createMany(
+            $this->request('POST', '/api/payroll/submissions/jmhz-deferrals/bulk')->withParsedBody([
+                'environment' => $environment,
+                'preparation_id' => $preparationId,
+                'office' => (string) $officeId,
+                'reason' => $reason,
+                ...($employmentIds === null ? [] : ['employment_ids' => $employmentIds]),
+            ]),
+            new Response(),
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /** @return array{status:int,body:array<string,mixed>} */
+    private function carryOverJmhzDeferrals(int $preparationId, int $officeId): array
+    {
+        $response = $this->jmhzDeferrals()->carryOver(
+            $this->request('POST', '/api/payroll/submissions/jmhz-deferrals/carry-over')->withParsedBody([
+                'environment' => 'test',
+                'preparation_id' => $preparationId,
+                'office' => (string) $officeId,
+            ]),
+            new Response(),
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /** @return array{status:int,body:array<string,mixed>} */
+    private function completeAllJmhzDeferrals(int $revisionId): array
+    {
+        $response = $this->jmhzDeferrals()->completeAll(
+            $this->request('POST', '/api/payroll/submissions/jmhz-deferrals/complete-all')
+                ->withParsedBody(['revision' => $revisionId, 'environment' => 'test']),
+            new Response(),
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /**
+     * Odložení vztahu z řádného hlášení, jak ho zadá účetní v testu hlášení.
+     *
+     * @return array{status:int,body:array<string,mixed>}
+     */
+    private function deferJmhzEmployment(int $preparationId, int $employmentId, int $officeId, string $reason): array
+    {
+        $response = $this->jmhzDeferrals()->create(
+            $this->request('POST', '/api/payroll/submissions/jmhz-deferrals')->withParsedBody([
+                'environment' => 'test',
+                'preparation_id' => $preparationId,
+                'employment_id' => $employmentId,
+                'office' => (string) $officeId,
+                'reason' => $reason,
+            ]),
+            new Response(),
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /**
+     * Přehled odložení za revizi (testovací prostředí).
+     *
+     * @return array{status:int,body:array<string,mixed>}
+     */
+    private function listJmhzDeferrals(int $revisionId): array
+    {
+        $response = $this->jmhzDeferrals()->list(
+            $this->request('GET', '/api/payroll/submissions/jmhz-deferrals')
+                ->withQueryParams(['revision' => (string) $revisionId, 'environment' => 'test']),
+            new Response(),
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    /**
+     * „Doplnit opravným hlášením" u odloženého vztahu.
+     *
+     * @return array{status:int,body:array<string,mixed>}
+     */
+    private function completeJmhzDeferral(int $deferralId): array
+    {
+        $response = $this->jmhzDeferrals()->complete(
+            $this->request('POST', "/api/payroll/submissions/jmhz-deferrals/{$deferralId}/complete")
+                ->withParsedBody(['environment' => 'test']),
+            new Response(),
+            ['id' => (string) $deferralId],
+        );
+
+        return ['status' => $response->getStatusCode(), 'body' => $this->json($response)];
+    }
+
+    private function jmhzDeferrals(): PayrollJmhzDeferralAction
+    {
+        $action = $this->container->get(PayrollJmhzDeferralAction::class);
+        if (!$action instanceof PayrollJmhzDeferralAction) {
+            throw new \RuntimeException('Odložení vztahu JMHZ není dostupné.');
+        }
+
+        return $action;
+    }
+
+    /**
+     * Přijetí zmrazeného podání ČSSZ: odesláno a protokol s výsledkem pro
+     * každý formulář podání.
+     */
+    private function acceptJmhzSubmission(int $submissionId, string $status = 'accepted'): void
+    {
+        $submissions = $this->container->get(PayrollSubmissionService::class);
+        $frozen = $this->container->get(JmhzFrozenPayloadReader::class);
+        if (!$submissions instanceof PayrollSubmissionService || !$frozen instanceof JmhzFrozenPayloadReader) {
+            throw new \RuntimeException('Platforma podání není dostupná.');
+        }
+        $rowVersion = (int) $this->scalar(
+            'SELECT row_version FROM payroll_submissions WHERE supplier_id = ? AND id = ?',
+            [$this->supplierId, $submissionId],
+        );
+        $reference = "VREP-FLOW-{$submissionId}";
+        $submitted = $submissions->transition($this->supplierId, $submissionId, $rowVersion, 'submitted', $reference);
+        $outcomes = [];
+        foreach ($frozen->describe($this->supplierId, 'test', $submissionId)['forms'] as $form) {
+            $outcomes[] = new PayrollVerifiedReceiptFormOutcome(
+                $form['form_guid'],
+                null,
+                1,
+                'ProcessedAndComplete',
+                'accepted',
+                $form['person_external_identifier'],
+                $form['employment_external_identifier'],
+                [],
+            );
+        }
+        $verifier = new class ($status, $outcomes) implements PayrollReceiptVerifierInterface {
+            /** @param list<PayrollVerifiedReceiptFormOutcome> $outcomes */
+            public function __construct(private readonly string $status, private readonly array $outcomes) {}
+
+            public function verify(
+                string $bytes,
+                string $channel,
+                string $environment,
+                ?string $expectedCorrelationReference,
+            ): PayrollVerifiedReceipt {
+                return new PayrollVerifiedReceipt(
+                    $this->status,
+                    $expectedCorrelationReference,
+                    [],
+                    $this->outcomes,
+                );
+            }
+        };
+        $submissions->importReceipt(
+            $this->supplierId,
+            $submissionId,
+            $submitted['row_version'],
+            null,
+            '<signed-jmhz-protocol/>',
+            "receipt:flow-{$submissionId}",
+            $reference,
+            'CSSZ_JMHZ',
+            $status,
+            'vrep_apep',
+            "receipt-flow-{$submissionId}",
+            $this->actors[0],
+            $verifier,
+        );
     }
 
     /** @param list<mixed> $params */

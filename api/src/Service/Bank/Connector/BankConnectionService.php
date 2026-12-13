@@ -10,13 +10,22 @@ use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Bank\GpcParser;
 use MyInvoice\Service\Bank\StatementReconciliationException;
 use MyInvoice\Service\Bank\StatementImporter;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Clock\NativeClock;
 
 final class BankConnectionService
 {
     private const INITIAL_DAYS = 14;
     private const OVERLAP_DAYS = 3;
-    private const MAX_AUTOMATIC_DAYS = 89;
+    /**
+     * Nejdelší období jednoho stažení ve dnech (ruční je kratší, MAX_MANUAL_DAYS). Pohyb dne
+     * proto může poprvé přinést jen stažení končící nejvýš tolik dní po něm, viz
+     * {@see \MyInvoice\Service\Bank\StatementBalanceService} (doplnění zůstatku na konec dne).
+     */
+    public const MAX_AUTOMATIC_DAYS = 89;
     private const MAX_MANUAL_DAYS = 31;
+    /** Banky, jejichž kvóta volání platí pro celou aplikaci (WEB-API-key), ne pro jeden účet. */
+    private const PROVIDER_WIDE_QUOTA = ['csas'];
 
     public function __construct(
         private readonly BankConnectionRepository $connections,
@@ -25,6 +34,7 @@ final class BankConnectionService
         private readonly SecretEncryption $secrets,
         private readonly GpcParser $parser,
         private readonly StatementImporter $importer,
+        private readonly ClockInterface $clock = new NativeClock(),
     ) {}
 
     public function overview(int $supplierId): array
@@ -89,7 +99,7 @@ final class BankConnectionService
                 throw new BankConnectorOperationException('token_required');
             }
 
-            $today = date('Y-m-d');
+            $today = $this->bankToday($provider)->format('Y-m-d');
             try {
                 $parsed = $this->calls->call(
                     $connector instanceof BankConnectorCredentialKeyProvider ? $connector->callGuardCredential($token) : $token,
@@ -161,12 +171,14 @@ final class BankConnectionService
             try {
                 $this->assertEncryptionKey();
                 $this->assertConnectionUsable($connection);
-                [$periodFrom, $periodTo] = $this->period($connection, $from, $to);
+                $today = $this->bankToday((string) $connection['provider']);
+                [$periodFrom, $periodTo] = $this->period($connection, $from, $to, $today);
                 $watermarkTo = $this->watermarkAfterSuccessfulPeriod(
                     $connection,
                     $periodFrom,
                     $periodTo,
                     $from === null,
+                    $today,
                 );
                 $token = $this->decryptToken($connection);
                 $connector = $this->connectors->get((string) $connection['provider']);
@@ -176,7 +188,7 @@ final class BankConnectionService
                         static fn (): string => $connector->downloadStatement($token, $periodFrom, $periodTo),
                     );
                 } catch (BankConnectorException $e) {
-                    throw new BankConnectorOperationException($e->errorCode);
+                    throw new BankConnectorOperationException($e->errorCode, previous: $e);
                 }
                 $parsed = $this->parseStatement($content, $connector);
                 $statementAccount = (string) ($parsed['header']['account_number'] ?? '');
@@ -261,7 +273,7 @@ final class BankConnectionService
                 throw $e;
             } catch (\Throwable $e) {
                 $this->connections->recordSyncError($supplierId, $connectionId, 'bank_sync_failed');
-                throw new BankConnectorOperationException('bank_sync_failed');
+                throw new BankConnectorOperationException('bank_sync_failed', [], $e);
             }
         });
     }
@@ -269,8 +281,18 @@ final class BankConnectionService
     public function syncAll(): array
     {
         $summary = ['processed' => 0, 'succeeded' => 0, 'skipped' => 0, 'errors' => 0, 'details' => []];
+        $quotaExhausted = [];
         foreach ($this->connections->enabledWithCredentials() as $connection) {
             $summary['processed']++;
+            $provider = (string) $connection['provider'];
+            if (isset($quotaExhausted[$provider])) {
+                $summary['skipped']++;
+                $summary['details'][] = [
+                    'connection_id' => (int) $connection['id'],
+                    'skipped' => 'provider_quota_exhausted',
+                ];
+                continue;
+            }
             if ($this->pacedOut($connection)) {
                 $summary['skipped']++;
                 $summary['details'][] = [
@@ -292,6 +314,12 @@ final class BankConnectionService
                 ];
             } catch (BankConnectorOperationException $e) {
                 if (self::isRateLimit($e->errorCode)) {
+                    // Kvóta celé aplikace u banky: další účty téhož poskytovatele by v tomto běhu
+                    // jen dál čerpaly vyčerpanou kvótu, zkusí se v příštím běhu.
+                    if ($e->errorCode === BankConnectorException::RATE_LIMITED
+                        && in_array($provider, self::PROVIDER_WIDE_QUOTA, true)) {
+                        $quotaExhausted[$provider] = true;
+                    }
                     $summary['skipped']++;
                     $summary['details'][] = [
                         'connection_id' => (int) $connection['id'],
@@ -300,10 +328,16 @@ final class BankConnectionService
                     continue;
                 }
                 $summary['errors']++;
-                $summary['details'][] = [
+                $detail = [
                     'connection_id' => (int) $connection['id'],
+                    'provider' => $provider,
                     'error_code' => $e->errorCode,
                 ];
+                $cause = $e->getPrevious();
+                if ($cause instanceof BankConnectorException && $cause->remoteHttpStatus !== null) {
+                    $detail['remote_http_status'] = $cause->remoteHttpStatus;
+                }
+                $summary['details'][] = $detail;
             }
         }
         return $summary;
@@ -340,13 +374,22 @@ final class BankConnectionService
         return $elapsed < $interval;
     }
 
+    private function bankToday(string $provider): \DateTimeImmutable
+    {
+        $now = $this->clock->now();
+        $localDate = $now->format('Y-m-d');
+        if ($provider === 'csas') {
+            $localDate = min($localDate, $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d'));
+        }
+        return $this->date($localDate);
+    }
+
     /** @return array{0:string,1:string} */
-    private function period(array $connection, ?string $from, ?string $to): array
+    private function period(array $connection, ?string $from, ?string $to, \DateTimeImmutable $today): array
     {
         if (($from === null) !== ($to === null)) {
             throw new BankConnectorOperationException('period_incomplete');
         }
-        $today = new \DateTimeImmutable('today');
         if ($from !== null && $to !== null) {
             $start = $this->date($from);
             $end = $this->date($to);
@@ -359,9 +402,9 @@ final class BankConnectionService
 
         $end = $today;
         $watermark = trim((string) ($connection['sync_watermark_date'] ?? ''));
-        $start = $watermark !== ''
+        $start = $this->afterTakeover($connection, $watermark !== ''
             ? $this->date($watermark)->modify('-' . self::OVERLAP_DAYS . ' days')
-            : $end->modify('-' . (self::INITIAL_DAYS - 1) . ' days');
+            : $end->modify('-' . (self::INITIAL_DAYS - 1) . ' days'));
         $oldest = $end->modify('-' . (self::MAX_AUTOMATIC_DAYS - 1) . ' days');
         if ($start < $oldest) {
             throw new BankConnectorOperationException('history_gap');
@@ -377,6 +420,7 @@ final class BankConnectionService
         string $from,
         string $to,
         bool $automatic,
+        \DateTimeImmutable $today,
     ): ?string {
         if ($automatic) {
             return $to;
@@ -388,8 +432,29 @@ final class BankConnectionService
             $current = $this->date($watermark);
             return $start <= $current->modify('+1 day') && $end > $current ? $to : null;
         }
-        $requiredStart = (new \DateTimeImmutable('today'))->modify('-' . (self::INITIAL_DAYS - 1) . ' days');
-        return $start <= $requiredStart && $end >= new \DateTimeImmutable('today') ? $to : null;
+        $requiredStart = $this->afterTakeover($connection, $today->modify('-' . (self::INITIAL_DAYS - 1) . ' days'));
+        return $start <= $requiredStart && $end >= $today ? $to : null;
+    }
+
+    /**
+     * Automatické stažení nezačíná ve dnech, které už pokrývá výpis převzatý z jiného
+     * programu. Banka tytéž pohyby popisuje jinak (vlastní reference, protiúčet, popis),
+     * takže by se s převzatými shodovaly jen datem a částkou a čekaly na potvrzení
+     * uživatelem, které cron dát nemůže. Ruční načtení zvoleného období se neomezuje,
+     * tam shodu potvrdí uživatel.
+     */
+    private function afterTakeover(array $connection, \DateTimeImmutable $start): \DateTimeImmutable
+    {
+        $through = $this->connections->takenOverThrough(
+            (int) $connection['supplier_id'],
+            strtoupper((string) ($connection['verified_currency'] ?? $connection['account_code'] ?? '')),
+            (string) ($connection['verified_account_number'] ?? ''),
+            (string) ($connection['verified_bank_code'] ?? ''),
+            $start->format('Y-m-d'),
+        );
+        if ($through === null) return $start;
+        $next = $this->date($through)->modify('+1 day');
+        return $next > $start ? $next : $start;
     }
 
     private function assertConnectionUsable(array $connection): void
@@ -454,8 +519,9 @@ final class BankConnectionService
     {
         try {
             return $connector instanceof StructuredBankConnector ? $connector->parseStatement($content) : $this->parser->parse($content);
-        } catch (\Throwable) {
-            throw new BankConnectorOperationException('statement_invalid');
+        } catch (\Throwable $e) {
+            // Důvod (pozice a druh vady, bez údajů pohybu) jde do diagnostiky, jinak nejde poznat, co banka poslala jinak.
+            throw new BankConnectorOperationException('statement_invalid', [], $e);
         }
     }
 

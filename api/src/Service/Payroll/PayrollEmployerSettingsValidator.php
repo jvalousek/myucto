@@ -6,7 +6,10 @@ namespace MyInvoice\Service\Payroll;
 
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Service\Codebook\HealthInsurers;
+use MyInvoice\Service\Payroll\Calculation\PayrollWageRounding;
 use MyInvoice\Service\Payroll\Posting\PayrollPostingAccountPolicy;
+use MyInvoice\Service\Payroll\Submission\CsszEmployerVariableSymbol;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollCsszDistrictCodebook;
 
 final class PayrollEmployerSettingsValidator
 {
@@ -16,6 +19,9 @@ final class PayrollEmployerSettingsValidator
      * položek právě tři číslice. Délkový limit 16 sám o sobě propouštěl cokoliv
      * až do zákonného podání i do platebních příkazů.
      */
+    /** Zaúčtování mzdového předpisu: souhrnně za firmu a středisko, nebo po zaměstnancích. */
+    public const POSTING_GRANULARITIES = ['summary', 'employee'];
+
     private const SOCIAL_SECURITY_OFFICE_CODE_PATTERN = '/^[0-9]{3}$/';
 
     /**
@@ -56,6 +62,17 @@ final class PayrollEmployerSettingsValidator
     public function __construct(private readonly ChartOfAccountsRepository $accounts) {}
 
     /**
+     * Kód OSSZ po ořezání mezer; totéž pravidlo platí pro převzetí z Nastavení
+     * firmy. Musí to být kód z číselníku okresů ČSSZ (C_COKR) - jiný kód
+     * ČSSZ v `employee/@dep` odmítne.
+     */
+    public static function isValidSocialSecurityOfficeCode(string $code): bool
+    {
+        return preg_match(self::SOCIAL_SECURITY_OFFICE_CODE_PATTERN, $code) === 1
+            && PayrollCsszDistrictCodebook::contains($code);
+    }
+
+    /**
      * @param array<string,mixed> $input
      * @return array{
      *   default_office_code:string,
@@ -65,7 +82,9 @@ final class PayrollEmployerSettingsValidator
      *   payroll_contact_name:?string,
      *   payroll_contact_email:?string,
      *   payroll_contact_phone:?string,
-     *   accounts:array<string,string>,
+     *   wage_rounding:?string,
+     *   posting_granularity:?string,
+     *   accounts:?array<string,string>,
      *   offices:list<array{
      *     code:string,
      *     name:string,
@@ -76,7 +95,7 @@ final class PayrollEmployerSettingsValidator
      *   }>
      * }
      */
-    public function validate(int $supplierId, array $input): array
+    public function validate(int $supplierId, array $input, bool $postingRequired = true): array
     {
         $normalized = [];
         foreach (self::OPTIONAL_FIELDS as $field => $maxLength) {
@@ -91,13 +110,10 @@ final class PayrollEmployerSettingsValidator
             throw new \InvalidArgumentException('E-mailový kontakt mzdové účtárny není platný.');
         }
         if ($normalized['social_security_office_code'] !== null
-            && preg_match(
-                self::SOCIAL_SECURITY_OFFICE_CODE_PATTERN,
-                $normalized['social_security_office_code'],
-            ) !== 1) {
+            && !self::isValidSocialSecurityOfficeCode($normalized['social_security_office_code'])) {
             throw new \InvalidArgumentException(
-                'Kód správy sociálního zabezpečení musí být trojmístné číslo, '
-                . 'například 110 pro Prahu 10. Kód najdete na potvrzení o '
+                'Kód správy sociálního zabezpečení musí být trojmístné číslo z číselníku '
+                . 'okresních správ ČSSZ, například 110 pro Prahu 10. Kód najdete na potvrzení o '
                 . 'registraci zaměstnavatele u ČSSZ. Pole můžete nechat prázdné.',
             );
         }
@@ -111,6 +127,21 @@ final class PayrollEmployerSettingsValidator
             );
         }
 
+        // Chybějící volba nemění uloženou: starší klient ji neposílá.
+        $rounding = $input['wage_rounding'] ?? null;
+        if ($rounding !== null && PayrollWageRounding::tryFrom((string) $rounding) === null) {
+            throw new \InvalidArgumentException('Zaokrouhlení mzdy musí být ceil nebo half_up.');
+        }
+        $normalized['wage_rounding'] = $rounding === null ? null : (string) $rounding;
+
+        // Zaúčtování předpisu souhrnně, nebo po zaměstnancích; chybějící volba
+        // nemění uloženou stejně jako u zaokrouhlení.
+        $granularity = $postingRequired ? ($input['posting_granularity'] ?? null) : null;
+        if ($granularity !== null && !in_array($granularity, self::POSTING_GRANULARITIES, true)) {
+            throw new \InvalidArgumentException('Zaúčtování mezd musí být summary nebo employee.');
+        }
+        $normalized['posting_granularity'] = $granularity;
+
         $offices = $this->offices($input['offices'] ?? null);
         $defaultOfficeCode = strtoupper(trim((string) ($input['default_office_code'] ?? '')));
         $activeByCode = array_column($offices, 'is_active', 'code');
@@ -120,7 +151,7 @@ final class PayrollEmployerSettingsValidator
 
         $normalized['default_office_code'] = $defaultOfficeCode;
         $normalized['offices'] = $offices;
-        $normalized['accounts'] = $this->accountCodes($supplierId, $input['accounts'] ?? null);
+        $normalized['accounts'] = $postingRequired ? $this->accountCodes($supplierId, $input['accounts'] ?? null) : null;
 
         return $normalized;
     }
@@ -204,6 +235,42 @@ final class PayrollEmployerSettingsValidator
         return $offices;
     }
 
+    /**
+     * Testovací VS, který se uložením MĚNÍ nebo zakládá, musí projít stejnou
+     * kontrolou ČSSZ jako při podání (v testovacím prostředí jde do registrací
+     * i JMHZ místo ostrého). Hodnotu beze změny nechává být: existující
+     * instalace mají zástupné symboly a uložení jiného pole účtárny kvůli nim
+     * selhat nesmí.
+     *
+     * @param list<array{code:string,test_social_security_variable_symbol:?string}> $offices
+     * @param list<array<string,mixed>> $storedOffices
+     */
+    public function assertChangedTestVariableSymbols(array $offices, array $storedOffices): void
+    {
+        $stored = [];
+        foreach ($storedOffices as $office) {
+            $stored[strtoupper((string) ($office['code'] ?? ''))] =
+                trim((string) ($office['test_social_security_variable_symbol'] ?? ''));
+        }
+        foreach ($offices as $office) {
+            $symbol = $office['test_social_security_variable_symbol'];
+            if ($symbol === null || ($stored[$office['code']] ?? null) === $symbol) {
+                continue;
+            }
+            $reason = CsszEmployerVariableSymbol::invalidReason($symbol);
+            if ($reason !== null) {
+                throw new PayrollOfficeVariableSymbolInvalidException(
+                    $office['code'],
+                    'test_social_security_variable_symbol',
+                    $reason,
+                    "Testovací VS ČSSZ účtárny {$office['code']} ({$symbol}) není platný: "
+                        . "{$reason}. ČSSZ by podání odmítla. Opište symbol přesně "
+                        . 'z oznámení ČSSZ.',
+                );
+            }
+        }
+    }
+
     /** @return array<string,string> */
     private function accountCodes(int $supplierId, mixed $value): array
     {
@@ -217,6 +284,28 @@ final class PayrollEmployerSettingsValidator
             // Předkontace, které do sady přibyly později, starší klient
             // neposílá. Doplní se výchozím účtem ze směrné osnovy — jinak by
             // přidání nové předkontace znemožnilo uložit nastavení mezd.
+            // Předkontaci, kterou smí firma nechat nenastavenou, nevynucujeme:
+            // prázdná hodnota znamená „účtovat jako dřív" (viz
+            // PayrollAccountingDefaults::NULLABLE_ACCOUNTS). Výchozí účet se
+            // doplní jen klientovi, který klíč vůbec neposlal — a jen když ho
+            // firma v osnově má.
+            // Předkontaci, která by stávající firmě změnila zápis (odměna
+            // jednatele bez podílu), nezapne klient, který ji neposlal.
+            if ($code === ''
+                && PayrollAccountingDefaults::isExplicitOnly($key)
+                && !array_key_exists($key, $value)
+            ) {
+                $result[$key] = '';
+                continue;
+            }
+            if ($code === ''
+                && PayrollAccountingDefaults::isNullable($key)
+                && (array_key_exists($key, $value)
+                    || ($available[$definition['code']]['is_active'] ?? false) !== true)
+            ) {
+                $result[$key] = '';
+                continue;
+            }
             if ($code === '' && PayrollAccountingDefaults::isOptional($key)) {
                 $code = $definition['code'];
                 // Výchozí účet už nemusí být SYNTETIKA: od Ú-08 (336.100/336.200)

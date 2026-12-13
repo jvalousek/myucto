@@ -6,6 +6,7 @@ namespace MyInvoice\Action\Payroll;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\Payroll\PayrollRunConflictException;
 use MyInvoice\Repository\Payroll\PayrollRunDeletionException;
 use MyInvoice\Repository\Payroll\PayrollRunIdempotencyException;
@@ -27,9 +28,12 @@ use MyInvoice\Service\Payroll\Run\PayrollRunCommandResult;
 use MyInvoice\Service\Payroll\Run\PayrollRunCommandService;
 use MyInvoice\Service\Payroll\Run\PayrollRunPaymentsUnsettledException;
 use MyInvoice\Service\Payroll\Run\PayrollRunReadinessService;
+use MyInvoice\Service\Payroll\Run\PayrollRunSnapshotFixableException;
 use MyInvoice\Service\Payroll\Run\PayrollRunSourceDriftDetector;
 use MyInvoice\Service\Payroll\Run\PayrollRunStatus;
 use MyInvoice\Service\Payroll\Run\PayrollRunWorkflow;
+use MyInvoice\Service\Payroll\Run\PayrollTakeoverRunService;
+use MyInvoice\Service\Payroll\Security\PayrollEnforcementDisclosure;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -59,6 +63,20 @@ final class PayrollRunsAction
         private readonly PayrollRunAutoSettlementService $autoSettlement,
         // Otevřená revize se zastaralým snímkem — varování s počtem u běhu.
         private readonly PayrollRunSourceDriftDetector $sourceDrift,
+        // Rok přechodu z jiného mzdového programu — převzatý běh (PAM-17)
+        // a doložení jeho plateb (PAM-18). Vědomě mimo `PayrollRunCommandService`:
+        // převzatý běh neprochází workflow.
+        private readonly PayrollTakeoverRunService $takeoverRuns,
+        // Nabídka posunout začátek vedení mezd za měsíce zpracované předchozím
+        // programem, když seznam běhů hlásí díru před zvoleným obdobím.
+        private readonly \MyInvoice\Service\Payroll\Migration\PayrollMigrationModuleSetup $migrationSetup,
+        // Trvale skrytá varování se do kontrol běhu ani do jejich počtů nepočítají.
+        private readonly \MyInvoice\Service\Payroll\Run\PayrollWarningSuppressionService $warningSuppressions,
+        // Vztahy, které do období uzavřeného běhu patří, ale v jeho revizi
+        // nejsou (zaměstnanec založený až po schválení měsíce).
+        private readonly \MyInvoice\Repository\Payroll\PayrollRunMissingEmploymentRepository $missingEmployments,
+        private readonly \MyInvoice\Service\Payroll\Run\PayrollRunAverageChangeService $averageChanges,
+        private readonly AccountingModeRepository $accountingModes,
     ) {}
 
     /**
@@ -406,7 +424,28 @@ final class PayrollRunsAction
             $offset,
         );
         $items = $page['items'];
+        $postingRequired = $period === null || $items === [] ? null : $this->accountingModes->forYear(
+            $this->currentSupplierId($request),
+            (int) substr($period, 0, 4),
+        ) === 'double_entry';
+        $suppressions = $this->warningSuppressions->activeSet($this->currentSupplierId($request));
+        // Součet exekučních srážek běhu je u malého zaměstnavatele srážka
+        // jednoho člověka; bez práva na agendu se nevrací.
+        $canSeeEnforcement = PayrollEnforcementDisclosure::canSeeEnforcement($request);
+        // Jedním dotazem za celou stránku; uzavřené běhy si vybere dotaz sám.
+        $missingEmployments = $this->missingEmployments->forRuns(
+            $this->currentSupplierId($request),
+            array_map(static fn (array $row): int => (int) ($row['id'] ?? 0), $items),
+        );
+        try {
+            $averageChanges = $this->averageChanges->forRuns($this->currentSupplierId($request), $items);
+        } catch (\Throwable) {
+            $averageChanges = [];
+        }
         foreach ($items as &$item) {
+            if ($postingRequired !== null) {
+                $item['posting_required'] = $postingRequired;
+            }
             $status = PayrollTimeValue::string(
                 $item['status'] ?? null,
                 'run.status',
@@ -422,6 +461,10 @@ final class PayrollRunsAction
                     static fn ($command): string => $command->value,
                     $this->workflow->availableCommands(
                         PayrollRunStatus::from($status),
+                        // Opravná revize vzniká jen nad schválenou, takže
+                        // otevřená opravná revize = je kam se vrátit.
+                        ($item['revision_kind'] ?? null) === 'correction'
+                            && in_array($item['revision_status'] ?? null, ['snapshot', 'calculated', 'reviewed'], true),
                     ),
                 )),
             );
@@ -436,17 +479,31 @@ final class PayrollRunsAction
                 $this->currentSupplierId($request),
                 $revisionId,
             );
-            $item['validations'] = $revisionId === null
+            $filtered = $suppressions->filterRows($revisionId === null
                 ? []
                 : $this->runs->validations(
                     $this->currentSupplierId($request),
                     $revisionId,
-                );
+                ));
+            $item['validations'] = $filtered['visible'];
+            $item['hidden_validation_count'] = $filtered['hidden_count'];
             $item['source_drift'] = $this->sourceDriftFor(
                 $this->currentSupplierId($request),
                 PayrollRunStatus::from($status),
                 PayrollTimeValue::int($item['id'] ?? null, 'run.id'),
             );
+            /*
+             * Vztahy, které do období patří, ale schválená revize je nezná:
+             * zaměstnanec založený po schválení, nástup posunutý dozadu. Běh je
+             * neměnný, takže jediná cesta je oprava běhu; bez tohohle výčtu
+             * osoba tiše zůstala bez mzdy i bez měsíčního hlášení.
+             */
+            $item['missing_employments'] = $missingEmployments[(int) ($item['id'] ?? 0)] ?? [];
+            $item['exclusions'] = $this->runs->exclusions(
+                $this->currentSupplierId($request),
+                PayrollTimeValue::int($item['id'] ?? null, 'run.id'),
+            );
+            $item['average_change'] = $averageChanges[(int) ($item['id'] ?? 0)] ?? null;
             $deletion = $this->runs->canDelete(
                 $this->currentSupplierId($request),
                 PayrollTimeValue::int($item['id'] ?? null, 'run.id'),
@@ -461,6 +518,10 @@ final class PayrollRunsAction
             $item['delete_blocker'] = $deletion === null
                 ? null
                 : $deletion->blockerMessage;
+            $snapshot = $item['result_snapshot'] ?? null;
+            if (!$canSeeEnforcement && is_array($snapshot)) {
+                $item['result_snapshot'] = PayrollEnforcementDisclosure::redactRunTotals($snapshot);
+            }
         }
         unset($item);
 
@@ -480,12 +541,32 @@ final class PayrollRunsAction
                 "{$period}-01",
             );
 
+        $missingPeriods = $period === null
+            ? []
+            : $this->runs->missingPreviousPeriods($this->currentSupplierId($request), "{$period}-01");
+
         return Json::ok($response, [
             'runs' => $items,
             'total' => $page['total'],
             'limit' => $limit,
             'offset' => $offset,
             'suggested_payment_date' => $suggestedPaymentDate,
+            /*
+             * Měsíce od začátku vedení mezd před dotázaným obdobím, za které
+             * neexistuje žádný běh (ani převzatý). Běh staví na předchozích
+             * měsících — roční kumulace, průměry, zálohová daň — a převod, který
+             * nastavil začátek vedení mezd dřív, než skončil předchozí program,
+             * nechal mezi převzatými měsíci a prvním během díru, o které
+             * obrazovka mlčela.
+             */
+            'missing_previous_periods' => $missingPeriods,
+            // Měsíc po posledním měsíci, který zpracoval předchozí program — týž
+            // cíl, jaký radí kontrola převodu. Dřív se nabízelo právě zobrazené
+            // období a po posunu převod hlásil, že začátek je pořád pozadu.
+            // `null` = posun nenabízet.
+            'advance_start_to' => $missingPeriods !== []
+                ? $this->migrationSetup->suggestedStart($this->currentSupplierId($request))
+                : null,
             /*
              * KONTROLA PŘED ZAHÁJENÍM. Čtecí, nic neukládá, nic neblokuje —
              * stejný vzor jako `GET /payroll/year-close/{year}`, který vrací
@@ -525,16 +606,22 @@ final class PayrollRunsAction
             return null;
         }
         try {
-            $revision = $this->runs->currentRevision($supplierId, $runId);
-            if (!is_array($revision['input_snapshot'] ?? null)) {
+            // Jen vstupní snímek: výsledkový (u 150 osob další megabajty) se
+            // s podklady neporovnává.
+            $revision = $this->runs->currentInputSnapshot($supplierId, $runId);
+            if ($revision === null) {
                 return null;
             }
 
             return [
                 ...$this->sourceDrift
-                    ->detect($supplierId, $revision['input_snapshot'])
+                    ->detect(
+                        $supplierId,
+                        $revision['input_snapshot'],
+                        $this->runs->excludedEmploymentIds($supplierId, $runId),
+                    )
                     ->toArray(),
-                'snapshot_created_at' => (string) $revision['created_at'],
+                'snapshot_created_at' => $revision['created_at'],
             ];
         } catch (\Throwable) {
             return null;
@@ -628,8 +715,136 @@ final class PayrollRunsAction
     }
 
     /**
+     * Přehled roku přechodu: které měsíce jdou převzít a které už převzaté jsou.
+     *
+     * @param array<string,string> $args
+     */
+    public function takeoverOverview(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (($error = $this->authorize(
+            $request,
+            $response,
+            'payroll',
+            AccessLevel::READ,
+        )) !== null) {
+            return $error;
+        }
+        try {
+            $overview = $this->takeoverRuns->overview(
+                $this->currentSupplierId($request),
+                (int) ($args['year'] ?? 0),
+            );
+        } catch (\InvalidArgumentException|\DomainException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+
+        return Json::ok($response, ['takeover_overview' => $overview]);
+    }
+
+    /**
+     * Postaví převzatý mzdový běh za jeden historický měsíc.
+     *
+     * Není to příkaz workflow a ani se tak nejmenuje: převzatý běh neprochází
+     * výpočtem, kontrolou ani schválením, takže by ho `commands/{command}`
+     * jen zamaskoval mezi kroky, které s ním nemají nic společného.
+     */
+    public function takeoverBuild(Request $request, Response $response): Response
+    {
+        if (($error = $this->authorize(
+            $request,
+            $response,
+            'payroll.inputs.write',
+            AccessLevel::WRITE,
+        )) !== null) {
+            return $error;
+        }
+        $body = $this->input($request);
+        try {
+            $result = $this->takeoverRuns->build(
+                $this->currentSupplierId($request),
+                $this->requiredString($body, 'period'),
+                $this->requiredUserId($request),
+            );
+        } catch (PayrollYearClosedException $e) {
+            return self::yearClosedError($response, $e);
+        } catch (\OutOfBoundsException $e) {
+            return Json::error($response, 'not_found', $e->getMessage(), 404);
+        } catch (\InvalidArgumentException|\DomainException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+
+        return Json::ok($response, $result, 201);
+    }
+
+    /** @param array<string,string> $args */
+    public function takeoverDetail(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (($error = $this->authorize(
+            $request,
+            $response,
+            'payroll',
+            AccessLevel::READ,
+            true,
+        )) !== null) {
+            return $error;
+        }
+        try {
+            $result = $this->takeoverRuns->detail(
+                $this->currentSupplierId($request),
+                (int) ($args['id'] ?? 0),
+            );
+        } catch (\OutOfBoundsException $e) {
+            return Json::error($response, 'not_found', $e->getMessage(), 404);
+        } catch (\DomainException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+
+        return Json::ok($response, $result);
+    }
+
+    /** @param array<string,string> $args */
+    public function takeoverDiscard(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (($error = $this->authorize(
+            $request,
+            $response,
+            'payroll.inputs.write',
+            AccessLevel::WRITE,
+        )) !== null) {
+            return $error;
+        }
+        $body = $this->input($request);
+        try {
+            $result = $this->takeoverRuns->discard(
+                $this->currentSupplierId($request),
+                (int) ($args['id'] ?? 0),
+                (string) ($body['reason'] ?? ''),
+                $this->requiredUserId($request),
+            );
+        } catch (PayrollYearClosedException $e) {
+            return self::yearClosedError($response, $e);
+        } catch (\OutOfBoundsException $e) {
+            return Json::error($response, 'not_found', $e->getMessage(), 404);
+        } catch (\InvalidArgumentException|\DomainException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+
+        return Json::ok($response, $result);
+    }
+
+    /**
      * Detail běhu s CELÝM výsledkovým snapshotem — objemná data, která seznam
-     * záměrně neposílá. Frontend si je dotahuje pro jeden rozbalený běh.
+     * záměrně neposílá. Nese souhrn výsledku a nálezy kontrol; výsledky osob
+     * stránkuje {@see PayrollRunPeopleAction}.
      *
      * @param array<string,string> $args
      */
@@ -651,12 +866,29 @@ final class PayrollRunsAction
         if ($run === null) {
             return Json::error($response, 'not_found', 'Mzdový běh neexistuje.', 404);
         }
+        $revisionId = ($run['revision_id'] ?? null) === null
+            ? null
+            : (int) $run['revision_id'];
         $run['payment_coverage'] = $this->autoSettlement->coverageSummary(
             $this->currentSupplierId($request),
-            ($run['revision_id'] ?? null) === null
-                ? null
-                : (int) $run['revision_id'],
+            $revisionId,
         );
+        // Nálezy kontrol revize, stejně zúžené o trvale skrytá varování jako
+        // v seznamu běhů.
+        $filtered = $this->warningSuppressions
+            ->activeSet($this->currentSupplierId($request))
+            ->filterRows($revisionId === null
+                ? []
+                : $this->runs->validations($this->currentSupplierId($request), $revisionId));
+        $run['validations'] = $filtered['visible'];
+        $run['hidden_validation_count'] = $filtered['hidden_count'];
+        // Výsledky osob detail nenese (stránkuje je PayrollRunPeopleAction),
+        // zbývá souhrn. Součet exekučních srážek se bez práva na agendu
+        // nevrací, stejně jako v seznamu.
+        $snapshot = $run['result_snapshot'] ?? null;
+        if (is_array($snapshot) && !PayrollEnforcementDisclosure::canSeeEnforcement($request)) {
+            $run['result_snapshot'] = PayrollEnforcementDisclosure::redactRunTotals($snapshot);
+        }
 
         return Json::ok($response, ['run' => $run]);
     }
@@ -681,6 +913,10 @@ final class PayrollRunsAction
         );
         if ($history === null) {
             return Json::error($response, 'not_found', 'Mzdový běh neexistuje.', 404);
+        }
+
+        if (!PayrollEnforcementDisclosure::canSeeEnforcement($request)) {
+            $history = PayrollEnforcementDisclosure::redactRunHistory($history);
         }
 
         return Json::ok($response, ['history' => $history]);
@@ -725,6 +961,8 @@ final class PayrollRunsAction
             return Json::error($response, 'payroll_period_owned', $e->getMessage(), 409);
         } catch (\InvalidArgumentException|\DomainException|\OutOfBoundsException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        } catch (\PDOException $e) {
+            return PayrollRunBusyResponse::from($response, $e) ?? throw $e;
         }
         /*
          * Nulové počáteční stavy kumulací tam, kde je nula prokazatelná.
@@ -808,6 +1046,8 @@ final class PayrollRunsAction
                 $e->getMessage(),
                 422,
             );
+        } catch (\PDOException $e) {
+            return PayrollRunBusyResponse::from($response, $e) ?? throw $e;
         }
 
         return Json::ok($response, [
@@ -832,7 +1072,16 @@ final class PayrollRunsAction
             // sloučený krok zamyká nově schválené vstupy, takže i ona projde
             // oběma branami.
             'refresh_inputs' => 'payroll.calculate',
-            'review', 'request_correction' => 'payroll.review',
+            // Změna data výplaty u běhu se snímkem založí novou revizi stejnou
+            // cestou jako obnova podkladů, proto tytéž dvě brány.
+            'change_payment_date' => 'payroll.calculate',
+            // Zahození opravy je protějšek vyžádání opravy: vrací běh na
+            // schválenou revizi, nic nového neschvaluje ani neruší.
+            'review', 'request_correction', 'withdraw_correction', 'discard_correction' => 'payroll.review',
+            // Vyřazení osoby je rozhodnutí „tuhle osobu teď nevyplácím" — stejná
+            // váha jako výjimka u kontroly, kterou smí schválit jen `payroll.approve`.
+            // Nová revize navíc zamyká vstupy, takže i `payroll.inputs.write`.
+            'exclude_employee', 'include_employee' => 'payroll.approve',
             'approve' => 'payroll.approve',
             'reopen' => 'payroll.reopen',
             // `post` vytváří účetní zápis v hlavní knize — patří pod stejné
@@ -860,7 +1109,13 @@ final class PayrollRunsAction
         )) !== null) {
             return $error;
         }
-        if (in_array($command, ['lock_and_calculate', 'refresh_inputs'], true)
+        if (in_array($command, [
+            'lock_and_calculate',
+            'refresh_inputs',
+            'change_payment_date',
+            'exclude_employee',
+            'include_employee',
+        ], true)
             && ($error = $this->authorize(
                 $request,
                 $response,
@@ -898,6 +1153,7 @@ final class PayrollRunsAction
                 $idempotencyKey,
                 $this->requiredUserId($request),
                 $reason,
+                $body,
             );
         } catch (PayrollYearClosedException $e) {
             return self::yearClosedError($response, $e);
@@ -916,6 +1172,8 @@ final class PayrollRunsAction
                 $e->getMessage(),
                 409,
             );
+        } catch (\MyInvoice\Service\Payroll\PayrollHourlyWageConflictException $e) {
+            return Json::error($response, $e::ERROR_CODE, $e->getMessage(), 409, $e->responseExtra());
         } catch (PayrollRunPaymentsUnsettledException $e) {
             $hasIncomingRefund =
                 $e->coverage['incoming_unsettled_count'] > 0;
@@ -937,10 +1195,19 @@ final class PayrollRunsAction
             );
         } catch (\OutOfBoundsException $e) {
             return Json::error($response, 'not_found', $e->getMessage(), 404);
+        } catch (PayrollRunSnapshotFixableException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422, [
+                'finding_code' => $e->findingCode,
+                'remediation_path' => $e->remediationPath,
+            ]);
+        } catch (PostingException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
         } catch (\InvalidArgumentException|\DomainException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        } catch (\PDOException $e) {
+            return PayrollRunBusyResponse::from($response, $e) ?? throw $e;
         }
-        $payload = $this->serialize($result);
+        $payload = $this->serialize($result, $request);
         if ($command === PayrollRunCommand::PREPARE_PAYMENTS->value) {
             /*
              * Běh, kde není co platit (celá čistá mzda je zápočet na účet
@@ -960,6 +1227,7 @@ final class PayrollRunsAction
         return Json::ok($response, $payload);
     }
 
+    /** @param array<string,mixed> $body */
     private function dispatch(
         string $command,
         int $supplierId,
@@ -968,6 +1236,7 @@ final class PayrollRunsAction
         string $idempotencyKey,
         int $userId,
         string $reason,
+        array $body,
     ): PayrollRunCommandResult {
         return match ($command) {
             'lock_inputs' => $this->commands->lockInputs(
@@ -1027,24 +1296,104 @@ final class PayrollRunsAction
             'close' => $this->commands->close(
                 $supplierId, $runId, $version, $idempotencyKey, $userId,
             ),
+            'withdraw_correction' => $this->commands->withdrawCorrection(
+                $supplierId, $runId, $version, $idempotencyKey, $userId, $reason,
+            ),
+            'discard_correction' => $this->commands->discardCorrection(
+                $supplierId, $runId, $version, $idempotencyKey, $userId, $reason,
+            ),
+            'change_payment_date' => $this->commands->changePaymentDate(
+                $supplierId,
+                $runId,
+                $version,
+                $idempotencyKey,
+                $userId,
+                $this->requiredString($body, 'payment_date'),
+            ),
+            'exclude_employee' => $this->commands->excludeEmployee(
+                $supplierId,
+                $runId,
+                $version,
+                $idempotencyKey,
+                $userId,
+                $this->targetEmployee($supplierId, $body),
+                $reason,
+            ),
+            'include_employee' => $this->commands->includeEmployee(
+                $supplierId,
+                $runId,
+                $version,
+                $idempotencyKey,
+                $userId,
+                $this->targetEmployee($supplierId, $body),
+            ),
             default => throw new \InvalidArgumentException(
                 'Nepodporovaný příkaz mzdového běhu.',
             ),
         };
     }
 
+    /**
+     * Osoba, které se vyřazení týká. Nález zákonného výpočtu nese buď osobu,
+     * nebo pracovní vztah; vztah se převede na osobu.
+     *
+     * @param array<string,mixed> $body
+     */
+    private function targetEmployee(int $supplierId, array $body): int
+    {
+        $employeeId = filter_var($body['employee_id'] ?? null, FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1],
+        ]);
+        if (is_int($employeeId)) {
+            return $employeeId;
+        }
+        $employmentId = filter_var($body['employment_id'] ?? null, FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1],
+        ]);
+        if (is_int($employmentId)) {
+            return $this->runs->employeeOfEmployment($supplierId, $employmentId)
+                ?? throw new \OutOfBoundsException('Pracovní vztah neexistuje.');
+        }
+
+        throw new \InvalidArgumentException('Vyberte osobu (employee_id nebo employment_id).');
+    }
+
     /** @return array<string,mixed> */
-    private function serialize(PayrollRunCommandResult $result): array
+    private function serialize(PayrollRunCommandResult $result, Request $request): array
     {
         return [
             'command' => $result->command->value,
             'from_status' => $result->from->value,
             'to_status' => $result->to->value,
             'run' => $result->run,
-            'revision' => $result->revision,
+            'revision' => self::disclosedRevision($result->revision, $request),
             'idempotent_replay' => $result->idempotentReplay,
             'outcome' => $result->outcome?->toArray(),
         ];
+    }
+
+    /**
+     * Revize v odpovědi příkazu: hlavička, stav, otisky a souhrn výsledku bez
+     * osob ({@see PayrollRunRepository::revisionSummary()}). Oba snímky dělaly
+     * z odpovědi na jedno kliknutí megabajty (u 150 osob přes 10 MB) a žádná
+     * obrazovka je z ní nečetla. Součet exekučních srážek se bez práva na
+     * agendu nevrací, stejně jako v seznamu běhů.
+     *
+     * @param array<string,mixed>|null $revision
+     * @return array<string,mixed>|null
+     */
+    private static function disclosedRevision(?array $revision, Request $request): ?array
+    {
+        $summary = PayrollRunRepository::revisionSummary($revision);
+        if ($summary === null) {
+            return null;
+        }
+        $snapshot = $summary['result_snapshot'] ?? null;
+        if (is_array($snapshot) && !PayrollEnforcementDisclosure::canSeeEnforcement($request)) {
+            $summary['result_snapshot'] = PayrollEnforcementDisclosure::redactRunTotals($snapshot);
+        }
+
+        return $summary;
     }
 
     private function authorize(
@@ -1054,7 +1403,7 @@ final class PayrollRunsAction
         AccessLevel $level,
         bool $allowBearer = false,
     ): ?Response {
-        if (!$allowBearer && !RequestAuthorization::isSessionAuth($request)) {
+        if (!$allowBearer && !RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

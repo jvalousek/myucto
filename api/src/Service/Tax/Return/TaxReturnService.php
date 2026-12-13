@@ -10,6 +10,7 @@ use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Repository\TaxReturnRepository;
 use MyInvoice\Service\Accounting\Reports\EntityCategoryService;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
+use MyInvoice\Service\Accounting\Reports\StatementSupplementPolicy;
 use MyInvoice\Service\Codebook\HealthInsurers;
 use MyInvoice\Service\Report\EpoEnvelope;
 use MyInvoice\Service\Report\TaxSubmissionArchiver;
@@ -67,6 +68,11 @@ final class TaxReturnService
         private readonly \MyInvoice\Service\Pdf\EquityChangesPdfRenderer $equityChangesPdf,
         // Zastoupení daňovým poradcem (§29/2 DŘ) do dan_por/pln_moc — viz representationMeta().
         private readonly TaxRepresentationService $representation,
+        // Rodná čísla rodiny z daňového profilu (H28): do XML odhalená, ven maskovaná.
+        private readonly \MyInvoice\Service\Tax\TaxFamilyIdentifierService $familyIdentifiers,
+        // Průměrný přepočtený počet zaměstnanců (tabulka K ř. 2) ze stejného zdroje jako
+        // kategorizace a příloha závěrky.
+        private readonly \MyInvoice\Service\Accounting\Reports\AverageEmployeesService $averageEmployees,
     ) {}
 
     private const TYPES = ['fo', 'po'];
@@ -81,15 +87,25 @@ final class TaxReturnService
      *
      * @return array<string,mixed>
      */
-    public function getReturn(int $supplierId, int $year, string $type, ?int $userId, string $variant = 'radne', int $variantSeq = 1): array
+    public function getReturn(int $supplierId, int $year, string $type, ?int $userId, string $variant = 'radne', int $variantSeq = 1, bool $sideEffects = true): array
     {
+        $this->assertAccountingDecree($supplierId, $year, $type);
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
         $this->assertVariant($variant);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
         $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
         if ($row === null) {
-            $row = $this->returns->create($supplierId, $year, $type, [], $userId, $variant, $seq);
+            // Čtení přes API token koncept nezakládá: výpočet proběhne nad prázdnými vstupy
+            // a vrátí se neuložený řádek.
+            $row = $sideEffects
+                ? $this->returns->create($supplierId, $year, $type, [], $userId, $variant, $seq)
+                : [
+                    'year' => $year, 'taxpayer_type' => $type, 'variant' => $variant, 'variant_seq' => $seq,
+                    'status' => 'draft', 'row_version' => 0, 'inputs' => [], 'computed' => null,
+                    'last_submission_id' => null, 'final_snapshot_id' => null,
+                    'finalized_at' => null, 'finalized_by' => null, 'updated_at' => null,
+                ];
         }
 
         // Párování dle účtu FÚ AUTOMATICKY při náhledu řádného přiznání: reálně zaplacené
@@ -97,11 +113,17 @@ final class TaxReturnService
         // platby". Jen JISTÉ (exact) shody se zapíšou do zaplacených záloh a předvyplní do
         // prázdného pole; nejisté/doplatky zůstanou jako návrh k potvrzení. Best-effort —
         // nikdy nesmí shodit náhled; po prefillu se řádek načte znovu, aby ho výpočet viděl.
-        if ($row['status'] !== 'final' && $variant === 'radne') {
+        if ($sideEffects && $row['status'] !== 'final' && $variant === 'radne') {
             $this->autoMatchAdvancesQuietly($supplierId, $year, $type);
             $row = $this->returns->find($supplierId, $year, $type, $variant, $seq) ?? $row;
         }
 
+        $native = null;
+        if ($this->isNonprofit($supplierId,$year,$type) && $row['status'] === 'final') {
+            $native = $row['final_snapshot_id'] === null ? null : $this->returns->snapshot($supplierId,(int)$row['final_snapshot_id']);
+            if ($native === null || \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules::hash((array)$row['computed']) !== \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules::hash((array)$native['snapshot_json'])) throw new TaxReturnException('nonprofit_dppo_stored_proof_invalid','Finální přiznání504 vyžaduje úplný shodný nativní snapshot.',409);
+            \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof::verify($native['snapshot_json'],$native['source_manifest'],$native['xml_content']);
+        }
         $stored = is_array($row['computed'] ?? null) ? (array) $row['computed'] : [];
         if ($row['status'] === 'final' && $type !== 'po' && !is_array($stored['computed'] ?? null)) {
             throw new TaxReturnException('final_snapshot_required', 'Finální přiznání nemá uložený výpočet. Vraťte ho do rozpracovaného stavu, ověřte a znovu finalizujte.', 409);
@@ -113,9 +135,13 @@ final class TaxReturnService
                 'warnings' => (array) ($stored['warnings'] ?? []),
             ]
             : $this->compute($supplierId, $year, $type, (array) $row['inputs'], $variant);
+        if ($native !== null && DppoReturnCalculator::missesUnusedReductionAppendix($computation['podklady'], (string) $native['xml_content'])) {
+            $computation['warnings'][] = DppoReturnCalculator::UNUSED_REDUCTION_APPENDIX_MISSING;
+        }
 
         if ($type === 'po' && $row['status'] === 'final'
             && ($row['final_snapshot_id'] === null || $this->returns->snapshot($supplierId, (int) $row['final_snapshot_id']) === null)) {
+            if ($this->isNonprofit($supplierId,$year,$type)) throw new TaxReturnException('nonprofit_dppo_stored_proof_invalid','Finální504 nelze rekonstruovat bez původního nativního důkazu.',409);
             $computation = $this->legacyDppoComputation($supplierId, $year, $row, $variant);
         }
 
@@ -128,6 +154,11 @@ final class TaxReturnService
             $prefinalize = $this->preFinalizeChecks->run($supplierId, $year, $type, (array) $row['inputs'], $computation);
         }
 
+        $booksAssessment = $type === 'po' && $row['status'] === 'final'
+            ? (new DppoBooksFingerprint($this->db))->assess($supplierId, $year, $row['books_fingerprint'] ?? null,
+                is_array($row['computed']) ? $row['computed'] : [], (array) $row['inputs'])
+            : null;
+
         return [
             'return' => $this->publicRow($row),
             'form_code' => $type === 'po' ? 'dppdp9' : 'dpfdp7',
@@ -135,10 +166,22 @@ final class TaxReturnService
             'variant_seq' => $seq,
             'available_variants' => $this->returns->listVariants($supplierId, $year, $type),
             'last_known_tax_suggested' => $variant === 'dodatecne'
-                ? $this->returns->findLastKnownTax($supplierId, $year, $type)
+                ? $this->returns->findLastKnownTax($supplierId, $year, $type, false)
                 : null,
-            'computed' => $computation['result'],
-            'podklady' => $computation['podklady'],
+            // Finalizované DPPO: odpovídá účetnictví období ještě stavu při finalizaci?
+            // null = nelze posoudit (koncept, DPFO, finalizace bez otisku i bez uloženého VH).
+            // Důvod a u přiznání bez otisku rozdíl VH viz books_current_reason / books_vh.
+            'books_current' => $booksAssessment['current'] ?? null,
+            'books_current_reason' => $booksAssessment['reason'] ?? null,
+            'books_vh' => isset($booksAssessment['vh_difference']) ? [
+                'stored' => $booksAssessment['stored_vh'],
+                'current' => $booksAssessment['current_vh'],
+                'difference' => $booksAssessment['vh_difference'],
+            ] : null,
+            // Rodná čísla rodiny jen maskovaná (H28) — i u starších finálních přiznání,
+            // jejichž uložený výpočet je ještě nese otevřeně.
+            'computed' => $this->familyIdentifiers->maskResult($computation['result']),
+            'podklady' => $this->familyIdentifiers->maskPodklady($computation['podklady']),
             'warnings' => $computation['warnings'],
             'tax_losses' => $this->losses->card($supplierId, $year, $type),
             'prefinalize_check' => $prefinalize,
@@ -146,6 +189,7 @@ final class TaxReturnService
                 ? $this->snapshotMetadata($supplierId, (int) $row['final_snapshot_id'])
                 : null,
             'constants_year' => $year,
+            ...isset($computation['podklady']['nonprofit_calculation']) ? ['nonprofit_filing_proof_hash' => $computation['podklady']['nonprofit_calculation']['filing_proof_hash']] : [],
         ];
     }
 
@@ -170,6 +214,7 @@ final class TaxReturnService
         if ($row === null) {
             return null;
         }
+        $this->assertAccountingDecree($supplierId, $year, $type);
         if ($row['status'] === 'final') {
             $result = (array) ($row['computed']['computed'] ?? []);
             return [
@@ -190,20 +235,141 @@ final class TaxReturnService
     }
 
     /**
+     * Výpočet pro peněžní predikci bez zakládání draftu a bez automatického párování záloh.
+     * U rozpracovaného DPPO zahrnuje také dosud nezaúčtované závěrkové projekce.
+     * @return array{balance_due:float,filing_deadline_input:string,status:string}|null
+     */
+    public function balanceDueReadOnly(int $supplierId, int $year, string $type): ?array
+    {
+        $this->assertType($type);
+        $this->assertSupplierType($supplierId, $type);
+        $row = $this->returns->find($supplierId, $year, $type, 'radne', 1);
+        if ($row === null) {
+            return null;
+        }
+        $this->assertAccountingDecree($supplierId, $year, $type);
+        $result = $row['status'] === 'final'
+            ? (array) ($row['computed']['computed'] ?? [])
+            : $this->compute($supplierId, $year, $type, (array) $row['inputs'], 'radne')['result'];
+        $balanceDue = (float) ($result['balance_due'] ?? 0);
+        $projection = $result['projection'] ?? null;
+        if ($type === 'po' && $row['status'] === 'draft' && is_array($projection)
+            && ($projection['is_projection'] ?? false) === true) {
+            $balanceDue = (float) ($projection['projected_tax'] ?? 0)
+                - (float) ($result['advances_paid'] ?? 0);
+        }
+        return [
+            'balance_due' => round($balanceDue, 2),
+            'filing_deadline_input' => trim((string) ($row['inputs']['filing_deadline'] ?? '')),
+            'status' => (string) $row['status'],
+        ];
+    }
+
+    /**
+     * Náhled řádného přiznání jen ke čtení: stejný výpočet jako {@see getReturn()} nad
+     * uloženými ručními vstupy (úpravy §23–§25, ztráta, dary, slevy), ale bez založení
+     * draftu a bez párování záloh s bankou. getReturn před výpočtem doplní do PRÁZDNÉHO
+     * pole zaplacených záloh jisté (exact) spárované zálohy z evidence; tady se totéž
+     * udělá jen v paměti, aby čísla seděla se stránkou náhledu. Finalizované přiznání
+     * vrací uložený výpočet.
+     *
+     * @return array{status:'none'|'draft'|'final', result:array<string,mixed>, podklady:array<string,mixed>,
+     *     advances_source:'return'|'schedules'|'none'}
+     */
+    public function previewReadOnly(int $supplierId, int $year, string $type): array
+    {
+        $this->assertAccountingDecree($supplierId, $year, $type);
+        $this->assertType($type);
+        $this->assertSupplierType($supplierId, $type);
+        $row = $this->returns->find($supplierId, $year, $type, 'radne', 1);
+        $stored = $row !== null && is_array($row['computed'] ?? null) ? (array) $row['computed'] : [];
+        if ($row !== null && $row['status'] === 'final' && is_array($stored['computed'] ?? null)) {
+            $paid = (float) ($stored['computed']['advances_paid'] ?? 0);
+            return [
+                'status' => 'final',
+                'result' => $this->familyIdentifiers->maskResult((array) $stored['computed']),
+                'podklady' => $this->familyIdentifiers->maskPodklady((array) ($stored['podklady'] ?? [])),
+                'advances_source' => $paid > 0 ? 'return' : 'none',
+            ];
+        }
+
+        $read = $this->readOnlyInputs($supplierId, $year, $type);
+        $computation = $this->compute($supplierId, $year, $type, $read['inputs'], 'radne');
+
+        return [
+            'status' => $read['status'],
+            'result' => $this->familyIdentifiers->maskResult($computation['result']),
+            'podklady' => $this->familyIdentifiers->maskPodklady($computation['podklady']),
+            'advances_source' => $read['advances_source'],
+        ];
+    }
+
+    /**
+     * Ruční vstupy řádného přiznání tak, jak s nimi počítá náhled jen ke čtení: uložené
+     * vstupy a do PRÁZDNÉHO pole zaplacených záloh na daň jisté spárované zálohy z evidence
+     * § 38a (jen v paměti, nic se neukládá). Sdílí ho {@see previewReadOnly()} a odhad daně
+     * daňové evidence, aby oba počítaly se stejnými zálohami.
+     *
+     * @return array{inputs:array<string,mixed>, status:'none'|'draft'|'final', advances_source:'return'|'schedules'|'none'}
+     */
+    public function readOnlyInputs(int $supplierId, int $year, string $type): array
+    {
+        $this->assertType($type);
+        $row = $this->returns->find($supplierId, $year, $type, 'radne', 1);
+        $inputs = $row !== null ? (array) $row['inputs'] : [];
+        $source = 'none';
+        if ((float) ($inputs['tax_paid_advances'] ?? 0) > 0.0) {
+            $source = 'return';
+        } elseif ($row === null || $row['status'] === 'draft') {
+            $exact = (float) ($this->advanceSchedules->paidTotals($supplierId, $type, $year)['exact']['tax'] ?? 0);
+            if ($exact > 0.0) {
+                $inputs['tax_paid_advances'] = round($exact, 2);
+                $source = 'schedules';
+            }
+        }
+
+        return [
+            'inputs' => $inputs,
+            'status' => $row === null ? 'none' : (string) $row['status'],
+            'advances_source' => $source,
+        ];
+    }
+
+    /**
      * Uloží ruční vstupy (draft, CAS na row_version). Vrací aktualizovaný stav.
      *
      * @param array<string,mixed> $inputs
      * @return array<string,mixed>
      */
-    public function saveInputs(int $supplierId, int $year, string $type, array $inputs, int $expectedRowVersion, ?int $userId, string $variant = 'radne', int $variantSeq = 1): array
+    public function saveInputs(int $supplierId, int $year, string $type, array $inputs, int $expectedRowVersion, ?int $userId, string $variant = 'radne', int $variantSeq = 1, bool $partial = false): array
     {
+        if ($type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504') {
+            return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $year, $type, $inputs, $expectedRowVersion, $userId, $variant, $variantSeq, $partial): array {
+                (new \MyInvoice\Service\Property\Payments\PaymentLocks($this->db))->acquire($supplierId);
+                return $this->saveInputsInTransaction($supplierId, $year, $type, $inputs, $expectedRowVersion, $userId, $variant, $variantSeq, $partial);
+            });
+        }
+        return $this->saveInputsInTransaction($supplierId, $year, $type, $inputs, $expectedRowVersion, $userId, $variant, $variantSeq, $partial);
+    }
+
+    private function saveInputsInTransaction(int $supplierId, int $year, string $type, array $inputs, int $expectedRowVersion, ?int $userId, string $variant, int $variantSeq, bool $partial): array
+    {
+        $this->assertAccountingDecree($supplierId, $year, $type);
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
         $this->assertVariant($variant);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
-        $clean = $this->sanitizeInputs($type, $inputs, $variant);
-
         $existing = $this->returns->find($supplierId, $year, $type, $variant, $seq);
+        if ($partial && $existing !== null) {
+            $inputs = self::mergeStoredInputs((array) ($existing['inputs'] ?? []), $inputs);
+        }
+        $clean = $this->sanitizeInputs($type, $inputs, $variant);
+        if ($type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504') {
+            if (($userId ?? 0) <= 0) throw new TaxReturnException('nonprofit_dppo_session_required', 'Přiznání 504 vyžaduje oprávněnou uživatelskou relaci.', 403);
+            $clean['puz_to_registry'] = false;
+            $this->compute($supplierId, $year, $type, $clean, $variant);
+        }
+
         if ($existing === null) {
             if ($expectedRowVersion !== 0) {
                 throw new TaxReturnException('version_conflict', 'Přiznání bylo mezitím založeno jinde — načtěte znovu.', 409);
@@ -222,39 +388,103 @@ final class TaxReturnService
     }
 
     /**
+     * Částečný update vstupů (issue #113, PUT .../inputs): vynechaný klíč drží uloženou
+     * hodnotu, vnořené objekty (s6_employment, s9_rental, …) se slučují po klíčích,
+     * seznamy položek poslané v těle nahrazují celé. Převzetí podání (FiledDppoImporter)
+     * dál přepisuje celé vstupy — sám si skládá úplnou sadu.
+     *
+     * `s10_items` a starší souhrn `s10_other` tvoří jeden oddíl: poslaný jeden z nich bez
+     * druhého nahrazuje celý § 10. Jinak by se souhrn přičetl k uloženým položkám znovu
+     * (opakované PUT staršího klienta se jen souhrnem by ho započítalo dvakrát).
+     *
+     * @param array<string,mixed> $stored
+     * @param array<string,mixed> $sent
+     * @return array<string,mixed>
+     */
+    private static function mergeStoredInputs(array $stored, array $sent): array
+    {
+        if (array_key_exists('s10_items', $sent) && !array_key_exists('s10_other', $sent)) {
+            unset($stored['s10_other']);
+        }
+        if (array_key_exists('s10_other', $sent) && !array_key_exists('s10_items', $sent)) {
+            unset($stored['s10_items']);
+        }
+        foreach ($sent as $key => $value) {
+            if (is_array($value) && !array_is_list($value) && is_array($stored[$key] ?? null) && !array_is_list($stored[$key])) {
+                $stored[$key] = array_replace($stored[$key], $value);
+            } else {
+                $stored[$key] = $value;
+            }
+        }
+        return $stored;
+    }
+
+    /**
      * Zmrazí přiznání: uloží snapshot vypočtených řádků, status → final.
      *
      * @return array<string,mixed>
      */
-    public function finalize(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant = 'radne', int $variantSeq = 1): array
+    /**
+     * Ruční zaevidování daňové ztráty z let před MyÚčtem (karta Daňové ztráty přiznání roku
+     * `$year`). Vrací aktualizovanou kartu ztrát pro tento rok.
+     *
+     * @param array<string,mixed> $body origin_year, amount, applied_before, applied_until_year, starts_on, ends_on
+     * @return array<string,mixed>
+     */
+    public function registerOpeningLoss(int $supplierId, int $year, string $type, int $originYear, array $body): array
     {
-        $pdo = $this->db->pdo();
-        $ownTx = !$pdo->inTransaction();
-        if ($ownTx) {
-            $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-            $pdo->beginTransaction();
+        $this->assertType($type);
+        $this->assertSupplierType($supplierId, $type);
+        if ($originYear >= $year) {
+            throw new TaxReturnException('loss_opening_invalid', 'Ručně se eviduje ztráta z let před přiznáním (rok vzniku před rokem ' . $year . ').', 422);
         }
-        try {
-            $result = $this->finalizeInTransaction($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq);
-            if ($ownTx) {
-                $pdo->commit();
-            }
-            return $result;
-        } catch (\Throwable $e) {
-            if ($ownTx && $pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $e;
-        }
+        $date = fn (mixed $v): ?string => is_string($v) && $v !== '' ? $v : null;
+        $until = $body['applied_until_year'] ?? null;
+        $this->losses->registerOpening(
+            $supplierId,
+            $type,
+            $originYear,
+            (float) ($body['amount'] ?? 0),
+            (float) ($body['applied_before'] ?? 0),
+            is_numeric($until) ? (int) $until : null,
+            $date($body['starts_on'] ?? null),
+            $date($body['ends_on'] ?? null),
+        );
+        return $this->losses->card($supplierId, $year, $type);
     }
 
-    private function finalizeInTransaction(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant, int $variantSeq): array
+    /** @return array<string,mixed> aktualizovaná karta ztrát roku `$year` */
+    public function deleteOpeningLoss(int $supplierId, int $year, string $type, int $originYear): array
+    {
+        $this->assertType($type);
+        $this->assertSupplierType($supplierId, $type);
+        $this->losses->deleteOpening($supplierId, $type, $originYear);
+        return $this->losses->card($supplierId, $year, $type);
+    }
+
+    public function finalize(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant = 'radne', int $variantSeq = 1, ?string $expectedNonprofitFilingProofHash = null): array
+    {
+        $this->assertAccountingDecree($supplierId, $year, $type, Dppo504CapabilityService::FINALIZE);
+        if ($type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504') {
+            return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq, $expectedNonprofitFilingProofHash): array {
+                (new \MyInvoice\Service\Property\Payments\PaymentLocks($this->db))->acquire($supplierId);
+                return $this->finalizeInTransaction($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq, $expectedNonprofitFilingProofHash);
+            });
+        }
+        if (!$this->db->pdo()->inTransaction()) $this->db->pdo()->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(fn (): array =>
+            $this->finalizeInTransaction($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq)
+        );
+    }
+
+    private function finalizeInTransaction(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant, int $variantSeq, ?string $expectedNonprofitFilingProofHash = null): array
     {
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
         $this->assertVariant($variant);
+        $this->losses->lockNativeContext($supplierId, $type);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
-        $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
+        $row = $this->returns->find($supplierId, $year, $type, $variant, $seq, true);
         if ($row === null) {
             $row = $this->returns->create($supplierId, $year, $type, [], $userId, $variant, $seq);
             $expectedRowVersion = (int) $row['row_version'];
@@ -263,7 +493,22 @@ final class TaxReturnService
             throw new TaxReturnException('already_final', 'Přiznání je již finální.', 409);
         }
         $computation = $this->compute($supplierId, $year, $type, (array) $row['inputs'], $variant);
+        $nonprofit = isset($computation['podklady']['nonprofit_calculation']);
+        if ($nonprofit && (($userId ?? 0) <= 0 || !is_string($expectedNonprofitFilingProofHash) || !hash_equals($computation['podklady']['nonprofit_calculation']['filing_proof_hash'], $expectedNonprofitFilingProofHash))) {
+            throw new TaxReturnException('nonprofit_dppo_filing_proof_changed', 'Podklady přiznání se změnily. Načtěte výpočet a znovu potvrďte jeho aktuální důkaz.', 409);
+        }
+        $lastBefore = $this->returns->findLastFinalized($supplierId, $year, $type, null, true);
+        $previousOwnerId = $lastBefore === null ? null : (int) $lastBefore['id'];
+        [$candidateYearLoss, $candidateLoss] = $this->lossFigures($type, $computation['result']);
+        $candidatePlan = $this->losses->allocationPlan($supplierId, $type, $year, $candidateLoss, $previousOwnerId, (int) $row['id']);
+        $this->losses->assertExact($candidatePlan);
+        if(isset($computation['podklady']['nonprofit_calculation']))DppoLossAppendix::assertPlan($computation['podklady']['nonprofit_calculation']['data']['loss_appendix'],$candidatePlan,$candidateYearLoss);
         $preFinalize = $this->preFinalizeChecks->run($supplierId, $year, $type, (array) $row['inputs'], $computation);
+        if (($preFinalize['can_finalize'] ?? true) !== true) {
+            $blocking = array_values(array_filter($preFinalize['checks'], static fn (array $c): bool =>
+                ($c['severity'] ?? '') === PreFinalizeCheckService::BLOCKING && !($c['ok'] ?? false)));
+            throw new TaxReturnException('prefinalize_blocked', self::blockingMessage($blocking), 422);
+        }
         $snapshot = [
             'computed' => $computation['result'],
             'podklady' => $computation['podklady'],
@@ -283,8 +528,17 @@ final class TaxReturnService
             // se čte k dnešku, ne k datu žádného předchozího řádku.
             $meta = ['verze_sw' => $this->loadAppVersion() ?? '0']
                 + $this->amendmentXmlMeta($type, $variant, $computation['result'])
-                + $this->representationMeta($supplierId, null);
-            $built = $this->dpfoXml->build($supplier, $year, $computation['result'], $meta);
+                + $this->representationMeta($supplierId, null)
+                + $this->dpfoNetTurnoverMeta($supplierId, $year, $computation['podklady']);
+            // Rodná čísla rodiny jsou náležitostí podání: odhalí se jen pro sestavení XML,
+            // uložený výpočet (snapshot níže) je nese dál jen maskovaná (H28).
+            $built = $this->dpfoXml->build(
+                $supplier,
+                $year,
+                $this->familyIdentifiers->withFilingIdentifiers($supplierId, $year, $computation['result']),
+                $meta,
+                $this->dpfoStatementAppendix($supplierId, $year, $computation['podklady']),
+            );
             $snapshotXml = $built['xml'];
             $snapshot['warnings'] = array_values(array_unique(array_merge($snapshot['warnings'], $built['warnings'])));
             $xsd = $this->xmlValidator->validate($snapshotXml, 'dpfdp7');
@@ -295,6 +549,7 @@ final class TaxReturnService
             $xsd = $this->xmlValidator->validate($snapshotXml, 'dppdp9');
         }
         $snapshot['xml_validation'] = $xsd;
+        if ($nonprofit && $xsd['status'] !== 'passed') throw new TaxReturnException('nonprofit_dppo_xml_invalid', 'Nativní přiznání 504 musí projít úplnou kontrolou XSD.', 422);
         $validationErrors = array_merge($businessErrors, (array) $xsd['errors']);
         $snapshot['warnings'] = array_values(array_unique(array_merge(
             $snapshot['warnings'],
@@ -305,19 +560,28 @@ final class TaxReturnService
         )));
         $effectiveResult = $computation['result'];
         $effectiveReturnId = (int) ($row['id'] ?? 0) ?: null;
-        $lastBefore = $this->returns->findLastFinalized($supplierId, $year, $type);
         if ($lastBefore !== null && $this->variantPosition((string) $lastBefore['variant'], (int) $lastBefore['variant_seq'])
             > $this->variantPosition($variant, $seq)) {
             $previousSnapshot = (array) ($lastBefore['computed'] ?? []);
             $effectiveResult = (array) ($previousSnapshot['computed'] ?? []);
             $effectiveReturnId = (int) ($lastBefore['id'] ?? 0) ?: null;
         }
+        $nonprofitEffective = $nonprofit && $effectiveReturnId === (int) $row['id'];
+        if ($nonprofitEffective) {
+            (new \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsService($this->db))->preparePeriodReplacement($supplierId, (int) $computation['podklady']['period']['id'], (int) $userId, 'finalize-' . $row['id'] . '-' . $expectedRowVersion);
+        }
+        if ($nonprofit) \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof::verify($snapshot, $computation['podklady']['source_manifest'], $snapshotXml);
         [$yearLoss, $appliedLoss] = $this->lossFigures($type, $effectiveResult);
         try {
             $this->losses->assertLossAmountCanBeSet($supplierId, $type, $year, $yearLoss);
         } catch (\DomainException $e) {
             throw new TaxReturnException('loss_already_applied', $e->getMessage(), 409);
         }
+        $effectiveChanged = $effectiveReturnId === (int) $row['id'];
+        $effectivePlan = $effectiveChanged ? $candidatePlan
+            : $this->losses->currentAllocationPlan($supplierId, $type, $year, $appliedLoss, $previousOwnerId);
+        $originPeriod=$nonprofit?(array)($computation['podklady']['period']??[]):null;
+        if ($effectiveChanged) $this->losses->reconcileExact($effectivePlan, $yearLoss, $originPeriod);
         $snapshotId = null;
         if ($snapshotXml !== null) {
             $snapshotId = $this->returns->createSnapshot(
@@ -341,11 +605,13 @@ final class TaxReturnService
             $seq,
             $snapshotId,
             $userId,
+            $type === 'po' ? (new DppoBooksFingerprint($this->db))->forYear($supplierId, $year) : null,
         );
         if ($updated === null) {
             throw new TaxReturnException('version_conflict', 'Přiznání bylo mezitím změněno — načtěte znovu.', 409);
         }
-        $this->losses->reconcileFinalize($supplierId, $type, $year, $yearLoss, $appliedLoss, $effectiveReturnId);
+        $this->losses->assertPersistedPlan($effectivePlan);
+        if ($nonprofitEffective) (new \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsLedger($this->db))->registerFinal($supplierId, (int) $snapshotId, (int) $userId);
 
         if ($variant === 'radne') {
             // E9 — z finalizovaného řádného přiznání vygeneruj předpisy záloh na příští rok
@@ -421,13 +687,16 @@ final class TaxReturnService
     /**
      * E9 — předpisy záloh za rok (period_year), volitelně jen daný typ. @return array<string,mixed>
      */
-    public function advanceScheduleList(int $supplierId, int $periodYear, ?string $type = null): array
+    public function advanceScheduleList(int $supplierId, int $periodYear, ?string $type = null, bool $sideEffects = true): array
     {
         if ($type !== null) {
             $this->assertType($type);
             // Karta záloh: spáruj reálné platby dle účtu FÚ automaticky (best-effort), ať
-            // se zaplacené zálohy zobrazí bez ručního „Spárovat platby".
-            $this->autoMatchAdvancesQuietly($supplierId, $periodYear, $type);
+            // se zaplacené zálohy zobrazí bez ručního „Spárovat platby". Čtení přes API
+            // token jen čte.
+            if ($sideEffects) {
+                $this->autoMatchAdvancesQuietly($supplierId, $periodYear, $type);
+            }
         }
         return ['year' => $periodYear, 'schedules' => $this->advanceSchedules->listForYear($supplierId, $periodYear, $type)];
     }
@@ -522,6 +791,13 @@ final class TaxReturnService
     {
         $this->assertType($type);
         $before = $this->advanceSchedules->findTaxOverride($supplierId, $id);
+        // Vynechaný klíč = uložená hodnota (issue #113); explicitní null zůstává nullem.
+        if ($before !== null) {
+            $body += array_intersect_key(
+                $before,
+                array_flip(['effective_from', 'effective_to', 'amount', 'periodicity', 'note', 'source']),
+            );
+        }
         $saved = $this->advanceSchedules->updateTaxOverride(
             $supplierId,
             $id,
@@ -684,8 +960,11 @@ final class TaxReturnService
     {
         $summary = (array) ($result['summary'] ?? []);
         if ($type === 'po') {
-            $base = (float) ($summary['base'] ?? 0);
-            $yearLoss = $base < 0 ? round(-$base, 2) : 0.0;
+            // Ztráta společnosti: u v.o.s. a k.s. jen část, která nepřipadá společníkům
+            // (ř. 220, § 34 odst. 2 ZDP), {@see PartnershipTaxShare}.
+            $base = (float) ($summary['base_after_partners'] ?? $summary['base'] ?? 0);
+            // § 34 odst. 3: ztráta o.p.s. (mimo výjimky) se nestanoví k odečtu v dalších letech.
+            $yearLoss = $base < 0 && ($summary['loss_deduction_excluded'] ?? false) !== true ? round(-$base, 2) : 0.0;
         } else {
             $yearLoss = round(max(0.0, (float) ($summary['year_tax_loss'] ?? 0)), 2);
         }
@@ -705,19 +984,38 @@ final class TaxReturnService
     /** Vrátí finální přiznání zpět do draftu. @return array<string,mixed> */
     public function reopen(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant = 'radne', int $variantSeq = 1): array
     {
+        $this->assertAccountingDecree($supplierId, $year, $type);
+        if ($type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504') {
+            return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq): array {
+                (new \MyInvoice\Service\Property\Payments\PaymentLocks($this->db))->acquire($supplierId);
+                if (($userId ?? 0) <= 0) throw new TaxReturnException('nonprofit_dppo_session_required', 'Změna přiznání vyžaduje oprávněnou uživatelskou relaci.', 403);
+                return $this->reopenInTransaction($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq);
+            });
+        }
+        return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(fn (): array =>
+            $this->reopenInTransaction($supplierId, $year, $type, $expectedRowVersion, $userId, $variant, $variantSeq)
+        );
+    }
+
+    private function reopenInTransaction(int $supplierId, int $year, string $type, int $expectedRowVersion, ?int $userId, string $variant, int $variantSeq): array
+    {
+        $this->assertAccountingDecree($supplierId, $year, $type);
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
         $this->assertVariant($variant);
+        $this->losses->lockNativeContext($supplierId, $type);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
-        $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
+        $row = $this->returns->find($supplierId, $year, $type, $variant, $seq, true);
         if ($row === null || $row['status'] !== 'final') {
             throw new TaxReturnException('not_final', 'Přiznání není ve finálním stavu.', 409);
         }
-        $lastFinal = $this->returns->findLastFinalized($supplierId, $year, $type, (int) $row['id']);
+        $lastFinal = $this->returns->findLastFinalized($supplierId, $year, $type, (int) $row['id'], true);
+        $effectiveBefore = $this->returns->findLastFinalized($supplierId, $year, $type, null, true);
         $previousYearLoss = 0.0;
+        $previousAppliedLoss = 0.0;
         if ($lastFinal !== null) {
             $snapshot = (array) ($lastFinal['computed'] ?? []);
-            [$previousYearLoss] = $this->lossFigures($type, (array) ($snapshot['computed'] ?? []));
+            [$previousYearLoss, $previousAppliedLoss] = $this->lossFigures($type, (array) ($snapshot['computed'] ?? []));
         }
         try {
             $this->losses->assertLossAmountCanBeSet($supplierId, $type, $year, $previousYearLoss);
@@ -730,25 +1028,25 @@ final class TaxReturnService
             $pdo->beginTransaction();
         }
         try {
+            $nonprofit = $type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504';
+            if ($nonprofit) {
+                $current = $this->returns->findLastFinalized($supplierId, $year, $type);
+                if ((int) ($current['id'] ?? 0) === (int) $row['id']) (new \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsService($this->db))->preparePeriodReplacement($supplierId, (int) $row['computed']['podklady']['period']['id'], (int) $userId, 'reopen-' . $row['id'] . '-' . $expectedRowVersion);
+            }
+            $previousOwnerId = $effectiveBefore === null ? null : (int) $effectiveBefore['id'];
+            $nextOwnerId = $lastFinal === null ? null : (int) $lastFinal['id'];
+            $effectiveChanged = $previousOwnerId !== $nextOwnerId;
+            $plan = $effectiveChanged
+                ? $this->losses->allocationPlan($supplierId, $type, $year, $previousAppliedLoss, $previousOwnerId, $nextOwnerId)
+                : $this->losses->currentAllocationPlan($supplierId, $type, $year, $previousAppliedLoss, $previousOwnerId);
+            $originPeriod=$lastFinal!==null&&isset($lastFinal['computed']['podklady']['nonprofit_calculation'])?(array)($lastFinal['computed']['podklady']['period']??[]):null;
+            if ($effectiveChanged) $this->losses->reconcileExact($plan, $previousYearLoss, $originPeriod);
             $updated = $this->returns->reopen($supplierId, $year, $type, $expectedRowVersion, $variant, $seq);
             if ($updated === null) {
                 throw new TaxReturnException('version_conflict', 'Přiznání bylo mezitím změněno — načtěte znovu.', 409);
             }
-            $this->losses->releaseReturn($supplierId, $type, $year);
-            if ($lastFinal !== null) {
-                $snapshot = (array) ($lastFinal['computed'] ?? []);
-                [$yearLoss, $appliedLoss] = $this->lossFigures($type, (array) ($snapshot['computed'] ?? []));
-                $this->losses->reconcileFinalize(
-                    $supplierId,
-                    $type,
-                    $year,
-                    $yearLoss,
-                    $appliedLoss,
-                    (int) ($lastFinal['id'] ?? 0) ?: null
-                );
-            } else {
-                $this->losses->reconcileFinalize($supplierId, $type, $year, 0.0, 0.0, null);
-            }
+            if ($nonprofit) (new \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsService($this->db))->restoreEffective($supplierId, $year, (int) $userId, 'reopen-' . $row['id'] . '-' . $expectedRowVersion);
+            $this->losses->assertPersistedPlan($plan);
             if ($ownTx) {
                 $pdo->commit();
             }
@@ -775,6 +1073,95 @@ final class TaxReturnService
     }
 
     /**
+     * Roční úhrn čistého obratu (§ 1d odst. 2 ZoÚ) pro Přílohu 1 DPFO u FO s účetnictvím —
+     * ze stejného výkazu zisku a ztráty a stejným přepočtem na rok jako DPPO (kc_dpp_i1),
+     * {@see NetTurnoverProjection}, {@see EntityCategoryPeriodPolicy}. Mimo účetnictví prázdné.
+     *
+     * @param array<string,mixed> $podklady
+     * @return array{net_turnover_annual_kc?:string,net_turnover_finding?:string}
+     */
+    private function dpfoNetTurnoverMeta(int $supplierId, int $year, array $podklady): array
+    {
+        if (($podklady['accounting_mode'] ?? '') !== 'double_entry') {
+            return [];
+        }
+        $period = (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->findByYear($supplierId, $year);
+        if ($period === null) {
+            return ['net_turnover_finding' => 'period_missing'];
+        }
+        try {
+            // Výchozí datum období jako u DPPO: uzavřené ke konci, rozběhnuté k dnešku. Neúplný
+            // rok se do ročního úhrnu nepřepočítává ({@see DppoXmlBuilder} net_turnover_period_incomplete).
+            $statement = $this->statements->incomeStatement($supplierId, (int) $period['id'], null, 'full');
+        } catch (\Throwable) {
+            return ['net_turnover_finding' => 'statement_failed'];
+        }
+        $turnover = \MyInvoice\Service\Accounting\Reports\NetTurnoverProjection::fromStatementDecimal($statement);
+        if ($turnover['finding'] !== null) {
+            return ['net_turnover_finding' => (string) $turnover['finding']];
+        }
+        if (array_key_exists('as_of', $statement) && $statement['as_of'] !== (string) $period['ends_on']) {
+            return ['net_turnover_finding' => 'net_turnover_period_incomplete'];
+        }
+        try {
+            return ['net_turnover_annual_kc' => \MyInvoice\Service\Accounting\Reports\EntityCategoryPeriodPolicy::annualTurnoverWhole(
+                $turnover['amount'], (string) $period['starts_on'], (string) $period['ends_on'],
+            )];
+        } catch (\InvalidArgumentException) {
+            return ['net_turnover_finding' => 'net_turnover_period_invalid'];
+        }
+    }
+
+    /**
+     * Účetní výkazy pro DPFDP7 FO s podvojným účetnictvím (VetaUA/UB/UD,
+     * {@see StatementAppendixBuilder}): rozvaha a VZZ účetního období roku ze stejného
+     * zdroje jako příloha DPPO ({@see buildDppoAppendix()}). Mimo účetnictví prázdné.
+     * Nezdar se nevynechává potichu, jde ven jako varování přiznání.
+     *
+     * @param array<string,mixed> $podklady
+     * @return array<string,mixed>
+     */
+    private function dpfoStatementAppendix(int $supplierId, int $year, array $podklady): array
+    {
+        if (($podklady['accounting_mode'] ?? '') !== 'double_entry') {
+            return [];
+        }
+        $period = (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->findByYear($supplierId, $year);
+        if ($period === null) {
+            return ['warnings' => [
+                'Účetní výkazy (rozvaha a výkaz zisku a ztráty) nebyly k přiznání připojeny — chybí účetní období roku '
+                . $year . '. Založte ho v Účetnictví → Účetní období a přiznání vygenerujte znovu.',
+            ]];
+        }
+        try {
+            // Výchozí datum období stejně jako příloha DPPO: uzavřené ke konci, rozběhnuté k dnešku.
+            $endsOn = null;
+            $appendix = [
+                'balance_sheet' => $this->statements->balanceSheet($supplierId, (int) $period['id'], $endsOn, 'auto'),
+                'income_statement' => $this->statements->incomeStatement($supplierId, (int) $period['id'], $endsOn, 'full'),
+                'category' => $this->categories->evaluate($supplierId, (int) $period['id']),
+                'settings' => $this->supplierSettings->get($supplierId),
+                'warnings' => [],
+            ];
+        } catch (\Throwable $e) {
+            return ['warnings' => [
+                'Účetní výkazy (rozvaha a výkaz zisku a ztráty) se nepodařilo sestavit (' . $e->getMessage()
+                . '). Ověřte mapování výkazů v Účetnictví → Výkazy a přiznání vygenerujte znovu.',
+            ]];
+        }
+        // Opis přílohy v účetní závěrce (PP_OPISPUV) stejnou cestou jako u DPPO.
+        $usedBytes = 0;
+        $this->attachIfWithinBudget(
+            $appendix,
+            'statement_notes_attachment',
+            'Příloha v účetní závěrce',
+            $this->buildStatementNotesAttachment($supplierId, (int) $period['id'], $period),
+            $usedBytes,
+        );
+        return $appendix;
+    }
+
+    /**
      * Pracovní XML DPFO spolu s výpočtem, ze kterého vzniklo. Veřejný {@see previewXml()}
      * vrací jen `built`, pracovní PDF sestava ({@see reportSource()}) čte obojí, aby neměla
      * vlastní druhý výpočet.
@@ -783,10 +1170,33 @@ final class TaxReturnService
      */
     private function previewXmlWithComputation(int $supplierId, int $year, string $type, string $variant, int $variantSeq): array
     {
+        $this->assertAccountingDecree($supplierId, $year, $type, Dppo504CapabilityService::EXPORT_XML);
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
-        if ($type !== 'fo') {
-            throw new TaxReturnException('preview_not_supported', 'Pracovní XML je určeno pro DPFO.', 400);
+        if ($type === 'po') {
+            $buildPreview = function () use ($supplierId, $year, $type, $variant, $variantSeq): array {
+                $this->assertVariant($variant);
+                $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
+                $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
+                $inputs = (array) ($row['inputs'] ?? []);
+                $computation = $this->compute($supplierId, $year, $type, $inputs, $variant);
+                $built = $this->buildDppoXml($supplierId, $year, $inputs, $computation, $variant, $seq);
+                $xsd = $this->xmlValidator->validate($built['xml'], 'dppdp9');
+                $built['form_code'] = 'dppdp9-preview';
+                $built['filename'] = sprintf('dppdp9-%04d-pracovni.xml', $year);
+                $built['xsd_status'] = $xsd['status'];
+                $built['business_errors'] = [];
+                $built['warnings'] = array_values(array_unique(array_merge($built['warnings'], $xsd['errors'])));
+                return ['computation' => $computation, 'built' => $built];
+            };
+            if (!$this->isNonprofit($supplierId, $year, $type)) {
+                return $buildPreview();
+            }
+            return (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $buildPreview): array {
+                (new \MyInvoice\Service\Property\Payments\PaymentLocks($this->db))->acquire($supplierId);
+
+                return $buildPreview();
+            });
         }
         $this->assertVariant($variant);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
@@ -796,9 +1206,16 @@ final class TaxReturnService
         // Pracovní náhled, nic zmrazené — zastoupení k dnešku (viz representationMeta()).
         $meta = ['verze_sw' => $this->loadAppVersion() ?? '0']
             + $this->amendmentXmlMeta($type, $variant, $computation['result'])
-            + $this->representationMeta($supplierId, null);
+            + $this->representationMeta($supplierId, null)
+            + $this->dpfoNetTurnoverMeta($supplierId, $year, $computation['podklady']);
         $supplier = $this->loadSupplier($supplierId);
-        $built = $this->dpfoXml->build($supplier, $year, $computation['result'], $meta);
+        $built = $this->dpfoXml->build(
+            $supplier,
+            $year,
+            $this->familyIdentifiers->withFilingIdentifiers($supplierId, $year, $computation['result']),
+            $meta,
+            $this->dpfoStatementAppendix($supplierId, $year, $computation['podklady']),
+        );
         $businessErrors = $this->dpfoBusinessValidator->validate($computation['result'], $computation['podklady']);
         $unsupported = UnsupportedCaseDetector::detectForSupplier(
             $supplier, 'fo', $computation['podklady'], $computation['result'], $inputs
@@ -835,21 +1252,27 @@ final class TaxReturnService
      * finálního přiznání výpočet uložený ve snapshotu). {@see buildXml()} bere jen `built`;
      * pracovní PDF sestava ({@see reportSource()}) bere obojí.
      *
-     * @return array{built: array<string,mixed>, computation: array{result: array<string,mixed>, podklady: array<string,mixed>, warnings: list<string>}}
+     * @return array{built: array<string,mixed>, computation: array{result: array<string,mixed>, podklady: array<string,mixed>, warnings: list<string>}, is_final:bool}
      */
-    private function buildXmlWithComputation(int $supplierId, int $year, string $type, string $variant, int $variantSeq): array
+    private function buildXmlWithComputation(int $supplierId, int $year, string $type, string $variant, int $variantSeq, bool $requireFinalNonprofit = false): array
     {
+        $this->assertAccountingDecree($supplierId, $year, $type, Dppo504CapabilityService::EXPORT_XML);
         $this->assertType($type);
         $this->assertSupplierType($supplierId, $type);
         $this->assertVariant($variant);
         $seq = $this->resolveSeq($supplierId, $year, $type, $variant, $variantSeq);
         $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
+        if ($requireFinalNonprofit && ($row['status'] ?? null) !== 'final' && $this->isNonprofit($supplierId, $year, $type)) {
+            throw new TaxReturnException('final_snapshot_required', 'Archivace504 vyžaduje potvrzené finální přiznání. Pro kontrolu použijte pracovní náhled.', 409);
+        }
         if ($type === 'po' && $row !== null && $row['status'] === 'final'
             && ($row['final_snapshot_id'] === null || $this->returns->snapshot($supplierId, (int) $row['final_snapshot_id']) === null)) {
+            if ($this->isNonprofit($supplierId,$year,$type)) throw new TaxReturnException('nonprofit_dppo_stored_proof_invalid','Finální504 nelze rekonstruovat bez původního nativního důkazu.',409);
             $computation = $this->legacyDppoComputation($supplierId, $year, $row, $variant);
             return [
                 'built' => $this->buildDppoXml($supplierId, $year, (array) $row['inputs'], $computation, $variant, $seq),
                 'computation' => $computation,
+                'is_final' => true,
             ];
         }
         if ($type === 'fo' || ($row !== null && $row['status'] === 'final')) {
@@ -860,10 +1283,18 @@ final class TaxReturnService
             if ($stored === null) {
                 throw new TaxReturnException('snapshot_not_found', 'Finální snapshot přiznání nebyl nalezen.', 409);
             }
+            if ($type === 'po') {
+                (new AccountingDecreeService($this->db))->assertDppoExportSupported($supplierId, [
+                    'form_code' => 'dppdp9', 'period_year' => $year, 'xml_content' => $stored['xml_content'],
+                ]);
+            }
             $snapshot = (array) $stored['snapshot_json'];
             $summary = (array) (($snapshot['computed']['summary'] ?? []));
             $summary['variant'] = $variant;
             $summary['warnings'] = (array) ($snapshot['warnings'] ?? []);
+            if ($type === 'po' && DppoReturnCalculator::missesUnusedReductionAppendix((array) ($snapshot['podklady'] ?? []), (string) $stored['xml_content'])) {
+                $summary['warnings'][] = DppoReturnCalculator::UNUSED_REDUCTION_APPENDIX_MISSING;
+            }
             $suffix = $variant === 'radne' ? '' : '-' . $variant . ($variant === 'dodatecne' && $seq > 1 ? '-' . $seq : '');
             return [
                 'built' => [
@@ -872,6 +1303,7 @@ final class TaxReturnService
                     'filename' => sprintf('%s-%04d%s.xml', $type === 'po' ? 'dppdp9' : 'dpfdp7', $year, $suffix),
                     'summary' => $summary,
                     'warnings' => $summary['warnings'],
+                    'business_errors' => $type === 'fo' ? (array) $stored['business_errors'] : [],
                     'variant' => $variant,
                     'variant_seq' => $seq,
                 ],
@@ -880,6 +1312,7 @@ final class TaxReturnService
                     'podklady' => (array) ($snapshot['podklady'] ?? []),
                     'warnings' => (array) ($snapshot['warnings'] ?? []),
                 ],
+                'is_final' => true,
             ];
         }
         $inputs = $row !== null ? (array) $row['inputs'] : [];
@@ -888,6 +1321,7 @@ final class TaxReturnService
         return [
             'built' => $this->buildDppoXml($supplierId, $year, $inputs, $computation, $variant, $seq),
             'computation' => $computation,
+            'is_final' => false,
         ];
     }
 
@@ -915,7 +1349,7 @@ final class TaxReturnService
         $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
         $isFinal = $row !== null && $row['status'] === 'final';
 
-        $source = $type === 'fo' && !$isFinal
+        $source = ($type === 'fo' || $this->isNonprofit($supplierId, $year, $type)) && !$isFinal
             ? $this->previewXmlWithComputation($supplierId, $year, $type, $variant, $seq)
             : $this->buildXmlWithComputation($supplierId, $year, $type, $variant, $seq);
         $built = $source['built'];
@@ -968,10 +1402,12 @@ final class TaxReturnService
     {
         $type = 'po';
         $supplier = $this->loadSupplier($supplierId);
+        $manualDecree = $supplier['tax_accounting_decree'] ?? null;
+        $supplier['tax_accounting_decree'] = (new AccountingDecreeService($this->db))->assertDppoSupported($supplierId, $year, Dppo504CapabilityService::EXPORT_XML);
         $appVersion = $this->loadAppVersion();
         $amendMeta = $this->amendmentXmlMeta($type, $variant, $computation['result']);
 
-        $meta = ['verze_sw' => $appVersion ?? '0']
+        $meta = ['verze_sw' => $appVersion ?? '0', 'accounting_decree' => $supplier['tax_accounting_decree']]
             + $this->periodMeta($computation['podklady']['period'] ?? null, $year)
             + $amendMeta
             + $this->representationMeta($supplierId, null)
@@ -984,14 +1420,30 @@ final class TaxReturnService
             // nepodporovaných případů na to u rizikové firmy upozorní.
             + ['typ_popldpp' => TaxpayerTypeCodebook::normalize($supplier['epo_taxpayer_code'] ?? null)
                 ?? TaxpayerTypeCodebook::DEFAULT_CODE];
-        $appendix = $this->buildDppoAppendix($supplierId, (array) ($computation['podklady']['period'] ?? []), $year);
-        $appendixWarnings = (array) ($appendix['warnings'] ?? []);
-        unset($appendix['warnings']);
-        $built = $this->dppoXml->build($supplier, $year, $computation['result'], $meta, $appendix);
+        if ($supplier['tax_accounting_decree'] === '504') {
+            $record = $computation['podklady']['nonprofit_calculation'];
+            $supplier = $record['entity_proof']['supplier'] + ['tax_accounting_decree' => '504'];
+            $built = (new \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoArchiveBuilder($this->dppoXml, $this->statementNotesPdf))->build($record, $computation['result'], $meta);
+            $appendixWarnings = [];
+        } else {
+            $appendix = $this->buildDppoAppendix($supplierId, (array) ($computation['podklady']['period'] ?? []), $year);
+            $appendixWarnings = (array) ($appendix['warnings'] ?? []);
+            unset($appendix['warnings']);
+            $appendix['loss_appendix'] = $computation['podklady']['loss_appendix'] ?? null;
+            $built = $this->dppoXml->build($supplier, $year, $computation['result'], $meta, $appendix);
+        }
         $formCode = 'dppdp9';
 
+        // Detektor dostane ruční vyhlášku firmy; s rámcem ji srovná sám (501–503 rámec nevyjádří).
+        $detectorSupplier = $supplier['tax_accounting_decree'] === '504'
+            ? $supplier
+            : ['tax_accounting_decree' => $manualDecree] + $supplier;
         $unsupported = UnsupportedCaseDetector::detectForSupplier(
-            $supplier, $type, $computation['podklady'], $computation['result'], $inputs
+            $detectorSupplier,
+            $type,
+            ['accounting_decree' => $supplier['tax_accounting_decree']] + $computation['podklady'],
+            $computation['result'],
+            $inputs
         );
 
         $summary = $computation['result']['summary'] ?? [];
@@ -1035,25 +1487,34 @@ final class TaxReturnService
     }
 
     /**
-     * Vygeneruje validované EPO XML, zarchivuje (tax_submissions) a naváže na přiznání.
-     * Samotný build deleguje na {@see buildXml()} — společná cesta s uzávěrkovým balíčkem.
+     * Vydá EPO XML a výsledek kontroly. Rozpracované DPPO a DPFO se známými
+     * věcnými chybami se stahují pro kontrolu, bez záznamu v archivu podání.
      *
-     * @return array{xml:string,form_code:string,filename:string,validation_status:string,validation_errors:list<string>,submission_id:int}
+     * @return array{xml:string,form_code:string,filename:string,validation_status:string,validation_errors:list<string>,business_errors:list<string>,submission_id:int}
      */
-    public function generateXml(int $supplierId, int $year, string $type, ?int $userId, string $variant = 'radne', int $variantSeq = 1): array
+    public function generateXml(int $supplierId, int $year, string $type, ?int $userId, string $variant = 'radne', int $variantSeq = 1, bool $sideEffects = true): array
     {
-        $built = $this->buildXml($supplierId, $year, $type, $variant, $variantSeq);
-        $seq = (int) $built['variant_seq'];
-        $row = $this->returns->find($supplierId, $year, $type, $variant, $seq);
-
-        $archived = $this->archiver->archive(
-            $supplierId, $built['form_code'], $year, null, null,
-            $built['xml'], $built['summary'], $userId,
-            true,
-            self::FORMA[$variant] ?? 'B',
-        );
-        if ($row !== null) {
-            $this->returns->setLastSubmission($supplierId, $year, $type, (int) $archived['submission_id'], $variant, $seq);
+        $this->assertAccountingDecree($supplierId, $year, $type);
+        $source = $this->buildXmlWithComputation($supplierId, $year, $type, $variant, $variantSeq, requireFinalNonprofit: true);
+        $built = $source['built'];
+        $businessErrors = $built['business_errors'] ?? [];
+        if ($source['is_final'] && $businessErrors === []) {
+            $archived = $this->archiver->archive(
+                $supplierId, $built['form_code'], $year, null, null,
+                $built['xml'], $built['summary'], $userId,
+                $sideEffects,
+                self::FORMA[$variant] ?? 'B',
+            );
+        } else {
+            $validation = $this->xmlValidator->validate($built['xml'], $built['form_code']);
+            $archived = [
+                'submission_id' => null,
+                'validation_status' => $validation['status'],
+                'validation_errors' => $validation['errors'],
+            ];
+        }
+        if ($sideEffects && $archived['submission_id'] !== null) {
+            $this->returns->setLastSubmission($supplierId, $year, $type, (int) $archived['submission_id'], $variant, (int) $built['variant_seq']);
         }
 
         return [
@@ -1062,6 +1523,7 @@ final class TaxReturnService
             'filename' => $built['filename'],
             'validation_status' => (string) $archived['validation_status'],
             'validation_errors' => (array) $archived['validation_errors'],
+            'business_errors' => $businessErrors,
             'submission_id' => (int) $archived['submission_id'],
         ];
     }
@@ -1176,7 +1638,7 @@ final class TaxReturnService
      * dřív se stavěla jako `ObecnaPriloha`, což je špatná přihrádka.
      *
      * Stejnou cestou (`Prilohy/PredepsanaPriloha`) nese podání i další dvě přílohy, KDYŽ
-     * je pro danou ÚJ § 18 odst. 2 ZoÚ vyžaduje (viz needsSection18Statements()):
+     * je pro danou ÚJ § 18 odst. 2 ZoÚ vyžaduje (viz StatementSupplementPolicy):
      * přehled o peněžních tocích (`PP_PTOK`, {@see buildCashFlowAttachment()}) a přehled
      * o změnách vlastního kapitálu (`PP_ZVKAP`, {@see buildEquityChangesAttachment()}).
      * `PP_UZMUS` (IFRS závěrka) se NESTAVÍ — aplikace IFRS nepodporuje.
@@ -1189,7 +1651,7 @@ final class TaxReturnService
      * — je to strukturální oprava (správná přihrádka v EPO), ne pokus o odstranění 2602.
      *
      * @param array{id?:int,starts_on?:string,ends_on?:string} $period
-     * @return array{balance_sheet?:array<string,mixed>,income_statement?:array<string,mixed>,category?:array<string,mixed>,settings?:array<string,mixed>,statement_notes_attachment?:array{content:string,filename:string,label:string},cash_flow_attachment?:array{content:string,filename:string,label:string},equity_changes_attachment?:array{content:string,filename:string,label:string},warnings:list<string>}
+     * @return array{balance_sheet?:array<string,mixed>,income_statement?:array<string,mixed>,category?:array<string,mixed>,settings?:array<string,mixed>,employees?:array{value:?float,source:string,warning:?string}|null,statement_notes_attachment?:array{content:string,filename:string,label:string},cash_flow_attachment?:array{content:string,filename:string,label:string},equity_changes_attachment?:array{content:string,filename:string,label:string},warnings:list<string>}
      */
     private function buildDppoAppendix(int $supplierId, array $period, int $fiscalYear = 0): array
     {
@@ -1202,21 +1664,34 @@ final class TaxReturnService
                 . 'účetní období v Účetnictví → Uzávěrka a přiznání vygenerujte znovu.',
             ]];
         }
+        // Počet zaměstnanců (VetaS) nezávisí na výkazech: tabulka K ho nese i tehdy, když se
+        // příloha závěrky sestavit nepodaří. Selhání zjištění nesmí shodit sestavení přiznání,
+        // VetaS pak dosadí výchozí údaj firmy, případně 0 s varováním EPO 1704.
+        $employeeWarnings = [];
+        try {
+            $employees = $this->averageEmployeesFor($supplierId, $periodId);
+        } catch (\Throwable $e) {
+            $employees = null;
+            $employeeWarnings[] = 'Průměrný přepočtený počet zaměstnanců za období se nepodařilo zjistit ('
+                . $e->getMessage() . '). Ověřte ho v Účetnictví → Uzávěrka → Nastavení uzávěrky a výkazů.';
+        }
         try {
             $appendix = [
                 'balance_sheet' => $this->statements->balanceSheet($supplierId, $periodId, null, 'auto'),
                 'income_statement' => $this->statements->incomeStatement($supplierId, $periodId, null, 'full'),
                 'category' => $this->categories->evaluate($supplierId, $periodId),
                 'settings' => $this->supplierSettings->get($supplierId),
-                'warnings' => [],
+                'employees' => $employees,
+                'warnings' => $employeeWarnings,
             ];
         } catch (\Throwable $e) {
-            return ['warnings' => [
+            return ['employees' => $employees, 'warnings' => [
                 'Příloha účetní závěrky (VetaUA/UB/UD/UZ) se nepodařilo sestavit ('
                 . $e->getMessage() . ') — EPO to při skutečném podání vytkne jako chybu 2602 '
                 . '„Není vložena příloha účetní závěrky". Ověřte, že je účetní období '
                 . 'uzavřené a výkazy (rozvaha/VZZ) mají platné mapování, a přiznání '
                 . 'vygenerujte znovu.',
+                ...$employeeWarnings,
             ]];
         }
 
@@ -1237,12 +1712,7 @@ final class TaxReturnService
             $usedBytes,
         );
 
-        // § 18 odst. 2 ZoÚ — jen velká/střední ÚJ a každá s povinným auditem (stejné
-        // kritérium jako Section18StatementsAction/ClosingService, viz
-        // needsSection18Statements()). Mikro/malá ÚJ bez auditu povinnost nemá — tam se
-        // přehledy k DPPO NEPŘIKLÁDAJÍ, i kdyby šly sestavit (appendix by nesl přílohu,
-        // kterou zákon nevyžaduje).
-        if ($this->needsSection18Statements((array) $appendix['category'])) {
+        if (StatementSupplementPolicy::requiredForCategory($appendix['category']['category'])) {
             $this->attachIfWithinBudget(
                 $appendix,
                 'cash_flow_attachment',
@@ -1268,27 +1738,6 @@ final class TaxReturnService
      * velikost SOUBORU (před base64), protože to je částka, kterou dokumentace jmenuje.
      */
     private const STATEMENT_NOTES_MAX_BYTES = 10_240 * 1024;
-
-    /**
-     * § 18 odst. 2 ZoÚ: přehled o peněžních tocích a o změnách vlastního kapitálu jsou
-     * POVINNOU součástí závěrky jen u velké a střední ÚJ a u KAŽDÉ ÚJ s povinným auditem
-     * (auditovaná mikro/malá ÚJ dostane plný `scope`, i když by jinak byla zkrácená —
-     * R18/Epic F4, {@see \MyInvoice\Service\Accounting\Reports\EntityCategoryService::evaluate()}).
-     * Mikro a malá ÚJ bez auditu povinnost NEMAJÍ.
-     *
-     * Stejné kritérium jako {@see \MyInvoice\Action\Accounting\Reports\Section18StatementsAction::get()}
-     * (`required` v odpovědi) a kontrola `section18_statements_required` v
-     * {@see \MyInvoice\Service\Accounting\Closing\ClosingService} — JEDNO místo pravdy;
-     * kdyby se rozešlo, uzávěrka/report/přiznání by o téže povinnosti tvrdily každé něco
-     * jiného.
-     *
-     * @param array<string,mixed> $category výstup EntityCategoryService::evaluate()
-     */
-    private function needsSection18Statements(array $category): bool
-    {
-        return in_array((string) ($category['category'] ?? ''), ['large', 'medium'], true)
-            || (($category['scope_override'] ?? null) === null && (string) ($category['scope'] ?? '') === 'full');
-    }
 
     /**
      * Připojí e-přílohu k appendixu, jen když se s dosavadním součtem vejde do limitu
@@ -1354,6 +1803,7 @@ final class TaxReturnService
      */
     private function buildStatementNotesAttachment(int $supplierId, int $periodId, array $period): array
     {
+        $decree = (new AccountingDecreeService($this->db))->forYear($supplierId, (int) ($period['fiscal_year'] ?? substr($period['ends_on'], 0, 4)));
         $path = sprintf(
             'Účetnictví → Uzávěrka a přiznání → Příloha v účetní závěrce (/accounting/periods/%d/statement-notes).',
             $periodId,
@@ -1390,7 +1840,10 @@ final class TaxReturnService
         return ['file' => [
             'content'  => $pdf,
             'filename' => sprintf('priloha-ucetni-zaverky-%d.pdf', $fiscalYear),
-            'label'    => sprintf('Příloha v účetní závěrce za rok %d (§ 39 vyhl. 500/2002 Sb.)', $fiscalYear),
+            // Rámec 500 drží původní název přílohy v podání (§ 39); 504 cituje jen vyhlášku.
+            'label'    => $decree === '500'
+                ? sprintf('Příloha v účetní závěrce za rok %d (§ 39 vyhl. 500/2002 Sb.)', $fiscalYear)
+                : sprintf('Příloha v účetní závěrce za rok %d (vyhl. %s/2002 Sb.)', $fiscalYear, $decree),
         ], 'warning' => null];
     }
 
@@ -1400,7 +1853,7 @@ final class TaxReturnService
      * ({@see \MyInvoice\Service\Export\ClosingPackageService}, část `cash_flow`) — žádný
      * druhý generátor, jen jiný výstupní kontejner (příloha DPPO místo souboru v ZIPu).
      *
-     * Volá se JEN když {@see needsSection18Statements()} vrátí true (přehled je pro tuhle
+     * Volá se, pokud {@see StatementSupplementPolicy::requiredForCategory()} vrátí true (přehled je pro tuto
      * ÚJ povinný) — proto je selhání sestavení/renderu vždy warning „je povinný, ale…",
      * ne tiché vynechání.
      *
@@ -1472,7 +1925,8 @@ final class TaxReturnService
         if ($type !== 'fo') {
             throw new TaxReturnException('invalid_type', 'Přehledy pojistného jsou jen pro fyzické osoby (OSVČ).', 400);
         }
-        return $this->insurance->build($supplierId, $year);
+        return $this->insurance->build($supplierId, $year)
+            + ['cssz_xml_available' => CsszPrehledXmlBuilder::supportsYear($year)];
     }
 
     /** PDF Přehledů pojistného OSVČ. @return array{pdf:string,filename:string} */
@@ -1553,6 +2007,7 @@ final class TaxReturnService
         if ($type !== 'fo') {
             throw new TaxReturnException('invalid_type', 'Přehled ČSSZ je jen pro fyzické osoby (OSVČ).', 400);
         }
+        CsszPrehledXmlBuilder::assertSupportedYear($year);
         $summary = $this->insurance->build($supplierId, $year);
         $supplier = $this->loadSupplierCssz($supplierId);
         $meta = [
@@ -1580,12 +2035,87 @@ final class TaxReturnService
 
     // ── Interní ────────────────────────────────────────────────────────────
 
+    public function isNonprofit(int $supplierId, int $year, string $type): bool
+    {return $type === 'po' && (new AccountingDecreeService($this->db))->forYear($supplierId, $year) === '504';}
+
+    public function nonprofitEntityProof(int $supplierId, int $periodId): array
+    {
+        // Kategorie ÚJ (§ 1b ZoÚ) jde do VetaD.kat_uj; EPO ji vyžaduje i u neziskové organizace.
+        // Nezdar vyhodnocení podání nezastaví, kat_uj pak chybí stejně jako dřív.
+        try {
+            $category = $this->categories->evaluate($supplierId, $periodId);
+        } catch (\Throwable) {
+            $category = null;
+        }
+        return ['supplier' => $this->loadSupplier($supplierId), 'representation' => $this->representationMeta($supplierId, null), 'settings' => $this->supplierSettings->get($supplierId), 'employees' => $this->averageEmployeesFor($supplierId, $periodId), 'notes' => $this->statementNotes->build($supplierId, $periodId), 'entity_header' => $this->statements->entityHeader($supplierId), 'category' => $category];
+    }
+
+    /**
+     * Zaměstnanci účetního období pro VetaS bez rozpisu návrhu (ten do podání ani do
+     * uloženého dokladu neztratitelného podání nepatří).
+     *
+     * @return array{value:?float,source:string,warning:?string}|null
+     */
+    private function averageEmployeesFor(int $supplierId, int $periodId): ?array
+    {
+        $period = (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->findById($supplierId, $periodId);
+        if ($period === null) {
+            return null;
+        }
+        $resolved = $this->averageEmployees->forPeriod($supplierId, $period);
+        return ['value' => $resolved['value'], 'source' => $resolved['source'], 'warning' => $resolved['warning']];
+    }
+
+    public function currentNonprofitProof(int $supplierId,int $year,array $inputs):array
+    {
+        $record=$this->compute($supplierId,$year,'po',$inputs)['podklady']['nonprofit_calculation']??null;if(!is_array($record))throw new TaxReturnException('nonprofit_dppo_stored_proof_invalid','Aktuální důkaz DPPO 504 nelze sestavit.',409);return$record;
+    }
+
+    private function assertAccountingDecree(int $supplierId, int $year, string $type, string $operation = Dppo504CapabilityService::COMPUTE): void
+    {
+        if ($type === 'po') {
+            (new AccountingDecreeService($this->db))->assertDppoSupported($supplierId, $year, $operation);
+        }
+    }
+
+    /**
+     * Text chyby finalizace blokované předfinalizační kontrolou.
+     *
+     * @param list<array<string,mixed>> $checks nesplněné blokující kontroly
+     */
+    private static function blockingMessage(array $checks): string
+    {
+        $parts = [];
+        foreach ($checks as $check) {
+            $value = (array) ($check['value'] ?? []);
+            $parts[] = $check['key'] === 'draft_assets_551'
+                ? sprintf(
+                    'Karty majetku v konceptu (%d) mají v deníku roku účetní odpisy %s Kč, ke kterým přiznání nemá daňový odpis. '
+                    . 'Karty doplňte a zařaďte do užívání (Majetek), pak přiznání finalizujte.',
+                    (int) ($value['assets'] ?? 0),
+                    number_format((float) ($value['amount'] ?? 0), 2, ',', ' '),
+                )
+                : ($check['key'] === \MyInvoice\Service\Accounting\Closing\MisclassifiedClosingEntries::CHECK_KEY
+                    ? sprintf(
+                        'Deník roku obsahuje %d ručních zápisů, které převádějí výsledkové účty na 710/702 (uzávěrka původního programu). '
+                        . 'Výsledek hospodaření je bez nich nulový. Přeznačte je na převzatou uzávěrku nebo je stornujte, pak přiznání finalizujte.',
+                        (int) ($value['transfers_pl'] ?? 0),
+                    )
+                    : ($check['key'] === 'period_status'
+                        ? 'Pro rok přiznání neexistuje účetní období, přiznání by neslo nuly nepodložené účetnictvím. '
+                            . 'Založte účetní období roku, nebo přiznání podané jinde převezměte (záložka Export, Rekonciliace proti podanému přiznání).'
+                        : 'Předfinalizační kontrola ' . $check['key'] . ' blokuje finalizaci.'));
+        }
+        return 'Přiznání nejde finalizovat. ' . implode(' ', $parts);
+    }
+
     /**
      * @param array<string,mixed> $inputs
      * @return array{result:array<string,mixed>,podklady:array<string,mixed>,warnings:list<string>}
      */
     private function compute(int $supplierId, int $year, string $type, array $inputs, string $variant = 'radne'): array
     {
+        $this->assertAccountingDecree($supplierId, $year, $type);
         try {
             $const = $this->constants->forExactYear($year);
         } catch (\OutOfRangeException $e) {
@@ -1597,12 +2127,18 @@ final class TaxReturnService
             $result = $this->dppoCalc->compute($data, $inputs, $const);
             $newTax = (float) ($result['summary']['total_tax'] ?? 0);
             $podklady = [
+                'accounting_decree' => $data['accounting_decree'],
+                // Právní forma: formulář podle ní nabízí výjimku z § 34 odst. 3 (o.p.s.)
+                // a odkaz do nastavení firmy, když chybí.
+                'legal_form' => $data['legal_form'] ?? null,
                 'period' => $data['period'],
                 'vh' => $data['vh'],
                 'non_deductible_costs' => $data['non_deductible_costs'],
                 'depreciation' => $data['depreciation'],
+                'depreciation_warnings' => $data['depreciation_warnings'] ?? [],
                 'disposal_nondeductible_residual' => $data['disposal_nondeductible_residual'],
                 'disposals' => $data['disposals'],
+                'securities_sale' => $data['securities_sale'] ?? SecuritiesSaleCostLimit::empty(),
                 // Feature 1 (projekce VH) + Feature 2 (auto-návrhy §25/§20/§34) pro náhled DPPO.
                 'closing_projection' => $data['closing_projection'] ?? null,
                 'suggestions' => $data['suggestions'] ?? ['addbacks' => [], 'deductions' => []],
@@ -1612,7 +2148,17 @@ final class TaxReturnService
                 'bank_account' => $data['bank_account'] ?? null,
                 'bank_accounts' => $data['bank_accounts'] ?? [],
             ];
+            if ($data['accounting_decree'] === '504') {
+                [$yearLoss,$appliedLoss]=$this->lossFigures('po',$result);$data['loss_appendix']=$this->losses->dppoAppendixCard($supplierId,$year,$data['period'],$appliedLoss,$yearLoss);$data['source_manifest']['loss_appendix_hash']=$data['loss_appendix']['proof_hash'];
+                $capture = \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof::capture($data, $inputs, $const, $this->nonprofitEntityProof($supplierId, (int) $data['period']['id']));
+                $podklady += ['nonprofit' => $data['nonprofit'], 'statements' => $data['statements'], 'nonprofit_calculation' => $capture];
+                $podklady['source_manifest'] = $data['source_manifest'] + ['nonprofit_filing_proof_hash' => $capture['filing_proof_hash'], 'nonprofit_data_manifest_hash' => \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules::hash($data['source_manifest'])];
+            }
             $warnings = array_merge($data['warnings'], $result['warnings']);
+            $periodStart = (string) ($data['period']['starts_on'] ?? sprintf('%04d-01-01', $year));
+            if (!EpoFormPeriods::dppoAcceptsStart($periodStart)) {
+                $warnings[] = EpoFormPeriods::dppoUnsupportedWarning($periodStart);
+            }
         } else {
             // DPFO — §6–§10, Příloha 1 §7 (kasová báze / paušál / VH pro double_entry).
             // Dřív uložené vstupy mohou nést jednořádkový agregát § 10; převede se na
@@ -1620,6 +2166,16 @@ final class TaxReturnService
             $inputs = Section10Codebook::mergeLegacyAggregate($inputs);
             $data = $this->dpfoData->gather($supplierId, $year, $inputs);
             $result = $this->dpfoCalc->compute($data, $inputs, (array) $data['profile'], $const);
+            // Příloha k ř. 44 (VetaM) z evidence ztrát; pokryje-li celý odpočet, odpadá
+            // výzva k ručnímu doložení samostatné přílohy.
+            $lossAppendix = $this->losses->dpfoAppendixRows($supplierId, $year, (float) ($result['fields']['kc_ztrata2'] ?? 0));
+            if ($lossAppendix !== []) {
+                $result['loss_appendix'] = $lossAppendix;
+                $result['warnings'] = array_values(array_filter(
+                    (array) $result['warnings'],
+                    static fn (string $w): bool => !str_contains($w, 'povinnou samostatnou přílohu'),
+                ));
+            }
             $newTax = (float) ($result['tax'] ?? 0);
             $podklady = [
                 'year' => $year,
@@ -1631,6 +2187,7 @@ final class TaxReturnService
                 'is_vat_payer' => $data['is_vat_payer'],
                 'accounting_mode' => $data['accounting_mode'],
                 'profile' => $data['profile'],
+                'profile_saved' => $data['profile_saved'] ?? true,
                 'activities' => $data['activities'] ?? [],
                 'closing' => $data['closing'] ?? null,
                 'blocking_issues' => $data['blocking_issues'] ?? [],
@@ -1645,14 +2202,18 @@ final class TaxReturnService
                 'payroll_gross' => $data['payroll_gross'] ?? null,
             ];
             $warnings = array_merge($data['warnings'], $result['warnings']);
+            if (!EpoFormPeriods::dpfoAcceptsYear($year)) {
+                $warnings[] = EpoFormPeriods::dpfoUnsupportedWarning($year);
+            }
         }
 
         // Fáze E nález N2: zadaná ztráta k uplatnění (§34) MUSÍ jít proti evidenci
         // (tax_losses) — bez kontroly by fat-finger vstup (např. 1 200 000 místo 120 000)
         // prošel kalkulátorem (ten jen ořízne do výše ř. 41/§7-10, ne proti evidenci) a
         // v XML/kc_ztrata2 by se uplatnila neexistující ztráta → podhodnocená daň beze stopy.
-        // Ponecháno jako VÝRAZNÉ varování (ne blok) — legitimní edge case jsou historické
-        // ztráty vzniklé před zavedením evidence v systému (evidence=0, ztráta reálně existuje).
+        // Při výpočtu jde o VÝRAZNÉ varování; finalizace pak odpočet nad evidencí odmítne
+        // s 409 loss_allocation_insufficient (TaxLossService::assertExact). Historickou ztrátu
+        // vzniklou před zavedením evidence je proto nutné do evidence nejprve doplnit.
         $requestedLoss = max(0.0, (float) ($inputs['loss_carryforward'] ?? 0));
         if ($requestedLoss > 0.0) {
             $available = (float) ($this->losses->card($supplierId, $year, $type)['available_total'] ?? 0.0);
@@ -1661,6 +2222,29 @@ final class TaxReturnService
                     . ' Kč) PŘESAHUJE evidovanou dostupnou ztrátu (' . number_format($available, 0, ',', ' ')
                     . ' Kč, karta Daňové ztráty §34). Ověřte částku PŘED finalizací přiznání — pokud jde o '
                     . 'historickou ztrátu vzniklou před zavedením evidence v systému, doplňte ji nejprve do evidence.';
+            }
+        }
+
+        // Odečet ztráty musí jít přiřadit k evidovaným ztrátám stejně, jako to udělá finalizace
+        // ({@see TaxLossService::allocationPlan()}); jinak by předfinalizační kontrola pustila
+        // přiznání, které finalizace odmítne (409/422).
+        [$yearLossPreview, $appliedLossPreview] = $this->lossFigures($type, $result);
+        if ($appliedLossPreview > 0.0) {
+            $lastFinal = $this->returns->findLastFinalized($supplierId, $year, $type);
+            $owner = $this->returns->find($supplierId, $year, $type, $variant);
+            $problem = $this->losses->previewAllocationProblem($supplierId, $type, $year, $appliedLossPreview,
+                $lastFinal === null ? null : (int) $lastFinal['id'], $owner === null ? null : (int) $owner['id']);
+            if ($problem !== null) {
+                $podklady['loss_allocation_error'] = $problem;
+            }
+        }
+        // Tabulka E přílohy č. 1 (DPPO 500): ř. 230 musí souhlasit se sloupcem 4 celkem (XSD).
+        if ($type === 'po' && ($podklady['accounting_decree'] ?? '500') !== '504' && is_array($podklady['period'] ?? null)
+            && !isset($podklady['loss_allocation_error'])) {
+            try {
+                $podklady['loss_appendix'] = $this->losses->dppoLedgerAppendixCard($supplierId, $year, (array) $podklady['period'], $appliedLossPreview, $yearLossPreview);
+            } catch (TaxReturnException $e) {
+                $podklady['loss_allocation_error'] = ['code' => $e->errorCode, 'message' => $e->getMessage()];
             }
         }
 
@@ -1687,7 +2271,7 @@ final class TaxReturnService
     {
         $warnings = [];
         $manualLast = isset($inputs['last_known_tax']) ? (float) $inputs['last_known_tax'] : null;
-        $derivedLast = $this->returns->findLastKnownTax($supplierId, $year, $type);
+        $derivedLast = $this->returns->findLastKnownTax($supplierId, $year, $type, false);
         $lastKnown = $manualLast ?? $derivedLast ?? 0.0;
 
         if ($manualLast === null && $derivedLast === null) {
@@ -1734,9 +2318,20 @@ final class TaxReturnService
         $out['notes'] = $this->text($inputs['notes'] ?? '', 2000);
 
         if ($type === 'po') {
-            $out['manual_increase_items'] = $this->items($inputs['manual_increase_items'] ?? []);
-            $out['manual_decrease_items'] = $this->items($inputs['manual_decrease_items'] ?? []);
+            if (array_key_exists('nonprofit', $inputs)) {
+                $n = $inputs['nonprofit'];
+                if (!is_array($n) || array_diff(array_keys($n), ['reduction_kc','reduction_evidence','documented_lines','adjustments']) !== [] || (isset($n['reduction_kc']) && (!is_int($n['reduction_kc']) || $n['reduction_kc'] < 0)) || (isset($n['reduction_evidence']) && !is_string($n['reduction_evidence'])) || (isset($n['documented_lines']) && !is_array($n['documented_lines'])) || (isset($n['adjustments']) && (!is_array($n['adjustments']) || !array_is_list($n['adjustments'])))) throw new TaxReturnException('nonprofit_dppo_inputs_invalid', 'Volby 504 musí obsahovat přesné doložené údaje.', 422);
+                $out['nonprofit'] = $n;
+            }
+            $out['manual_increase_items'] = $this->items($inputs['manual_increase_items'] ?? [], DppoReturnCalculator::INCREASE_ITEM_LINES);
+            $out['manual_decrease_items'] = $this->items($inputs['manual_decrease_items'] ?? [], DppoReturnCalculator::DECREASE_ITEM_LINES);
             $out['loss_carryforward'] = $this->money($inputs['loss_carryforward'] ?? 0);
+            // § 34 odst. 3 — výjimka o.p.s. (vysoká škola, poskytovatel zdravotních služeb).
+            $exception = $inputs['loss_exception_34_3'] ?? null;
+            if ($exception !== null && $exception !== '' && !in_array($exception, LossDeductionEligibility::EXCEPTIONS, true)) {
+                throw new TaxReturnException('validation_failed', 'Výjimka z § 34 odst. 3 je jen vysoká škola nebo poskytovatel zdravotních služeb.', 422);
+            }
+            $out['loss_exception_34_3'] = $exception === '' ? null : $exception;
             $out['donations'] = $this->money($inputs['donations'] ?? 0);
             // Položkové dary §20/8 (min. 2 000 Kč/dar) — preferováno před agregátem `donations`.
             $out['donation_items'] = $this->items($inputs['donation_items'] ?? []);
@@ -1751,6 +2346,13 @@ final class TaxReturnService
             // § 35 odst. 4 — sleva za zastavenou exekuci (ř. 3 tabulky H, `kc_dpp_f3`).
             // Z účetnictví se odvodit nedá (nárok zakládá usnesení exekutora), proto vstup.
             $out['stopped_execution_credit'] = $this->money($inputs['stopped_execution_credit'] ?? 0);
+            // Komanditní společnost: podíl komplementářů na zisku podle společenské smlouvy (%),
+            // ř. 201 ({@see PartnershipTaxShare}). Prázdné = zákonná polovina.
+            $share = $inputs['general_partner_share_pct'] ?? null;
+            if ($share !== null && $share !== '' && (!is_numeric($share) || (float) $share < 0 || (float) $share > 100)) {
+                throw new TaxReturnException('validation_failed', 'Podíl komplementářů na zisku zadejte v procentech 0 až 100.', 422);
+            }
+            $out['general_partner_share_pct'] = $share === null || $share === '' ? null : round((float) $share, 4);
             $out['filing_deadline'] = $this->date($inputs['filing_deadline'] ?? '');
             $out['nace_code'] = $this->text($inputs['nace_code'] ?? '', 10);
             // Účet pro vrácení přeplatku (VetaNP) — volba poplatníka místo tichého výběru
@@ -1763,6 +2365,17 @@ final class TaxReturnService
             // výchozí ANO (rozhodnutí zadavatele 31. 8. 2026, viz DppoXmlBuilder::buildVetaUZ),
             // ruční vstup umožňuje vypnout.
             $out['puz_to_registry'] = filter_var($inputs['puz_to_registry'] ?? true, FILTER_VALIDATE_BOOLEAN);
+            // Evidence, že vstupy vznikly převzetím podaného přiznání (FiledDppoImporter).
+            $source = $inputs['filed_source'] ?? null;
+            if (is_array($source) && $this->text($source['forma'] ?? '', 1) !== '') {
+                $out['filed_source'] = [
+                    'forma' => $this->text($source['forma'] ?? '', 1),
+                    'verze_pis' => $this->text($source['verze_pis'] ?? '', 10),
+                    'period_to' => $this->date($source['period_to'] ?? ''),
+                    'file_sha1' => $this->text($source['file_sha1'] ?? '', 40),
+                    'imported_at' => $this->text($source['imported_at'] ?? '', 25),
+                ];
+            }
         } else {
             // DPFO — sekce §6/§8/§9/§10 (typované) + zálohy pojistného (pro přehledy DP4).
             $s6 = (array) ($inputs['s6_employment'] ?? []);
@@ -1836,10 +2449,14 @@ final class TaxReturnService
      * označí, což ale nešlo natrvalo udělat. Propouští se jen ZNÁMÝ druh: neznámý řetězec
      * by heuristiku vypnul, aniž by ji cokoli nahradilo.
      *
+     * `line` je řádek přiznání, na který položka patří (u DPPO položek převzatých
+     * z podaného přiznání); propouští se jen řádek z `$lines`.
+     *
      * @param mixed $items
-     * @return list<array{text:string,amount:float,kind?:string}>
+     * @param list<int> $lines
+     * @return list<array{text:string,amount:float,kind?:string,line?:int}>
      */
-    private function items(mixed $items): array
+    private function items(mixed $items, array $lines = []): array
     {
         if (!is_array($items)) {
             return [];
@@ -1857,6 +2474,10 @@ final class TaxReturnService
             $row = ['text' => $text, 'amount' => $amount];
             if ($this->text($item['kind'] ?? '', 30) === DppoReturnCalculator::KIND_FLAT_RATE_TRAVEL) {
                 $row['kind'] = DppoReturnCalculator::KIND_FLAT_RATE_TRAVEL;
+            }
+            $line = $item['line'] ?? null;
+            if (is_numeric($line) && in_array((int) $line, $lines, true)) {
+                $row['line'] = (int) $line;
             }
             $out[] = $row;
         }
@@ -2055,7 +2676,7 @@ final class TaxReturnService
                     s.ic, s.dic, s.taxpayer_type, s.financial_office_code,
                     s.workplace_code, s.cz_nace_code, s.phone, s.email,
                     s.street_number_pop, s.street_number_orient,
-                    s.opr_jmeno, s.opr_prijmeni, s.opr_postaveni,
+                    s.opr_jmeno, s.opr_prijmeni, s.opr_postaveni, s.person_title,
                     -- Vědomé příznaky poplatníka (migrace 1782) — čte je
                     -- {@see UnsupportedCaseDetector} i typ poplatníka do XML.
                     s.epo_taxpayer_code, s.tax_entity_status, s.tax_entity_status_date,
@@ -2082,7 +2703,7 @@ final class TaxReturnService
                     s.dic, s.email, s.phone, s.data_box_id,
                     s.street_number_pop, s.street_number_orient,
                     s.cssz_vsdp, s.cssz_ossz_code, s.health_insurance_number,
-                    s.opr_jmeno, s.opr_prijmeni
+                    s.opr_jmeno, s.opr_prijmeni, s.person_title
                FROM supplier s
           LEFT JOIN countries c ON c.id = s.country_id
               WHERE s.id = ?"

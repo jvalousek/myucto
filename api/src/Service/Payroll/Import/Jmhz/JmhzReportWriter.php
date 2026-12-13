@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Import\Jmhz;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\Payroll\PayrollDependantRepository;
 use MyInvoice\Repository\Payroll\PayrollEmploymentRepository;
 use MyInvoice\Repository\Payroll\PayrollPersonStatutoryEvidenceRepository;
@@ -62,7 +63,7 @@ final class JmhzReportWriter
         $operations = [];
         $notes = [];
 
-        $this->atomic('jmhz_import_form', function () use (
+        $form = function () use (
             $supplierId,
             $environment,
             $item,
@@ -77,6 +78,8 @@ final class JmhzReportWriter
             &$operations,
             &$notes,
         ): void {
+            $operations = [];
+            $notes = [];
             $identifiers = $steps['identifiers'];
             if ($identifiers['person'] !== null || $identifiers['employment'] !== null) {
                 $this->optional('Identifikátory ČSSZ', $notes, $operations, 'identifiers', fn () => $this->writeIdentifiers(
@@ -127,6 +130,7 @@ final class JmhzReportWriter
                         $monthStart,
                         $item->form->credits,
                         $reference,
+                        $item->form->birthDate,
                     )['sections'],
                     $userId,
                     $ip,
@@ -162,7 +166,10 @@ final class JmhzReportWriter
                     $userAgent,
                 ));
             }
-        });
+        };
+        // Odvolanou transakci (1020/1213) zopakuje celou: rollback vrátil všechny skupiny
+        // formuláře a každá si stav čte znovu těsně před zápisem.
+        TransactionFailure::retrying($this->db->pdo(), fn () => $this->atomic('jmhz_import_form', $form));
 
         return [
             'status' => 'applied',
@@ -205,6 +212,8 @@ final class JmhzReportWriter
             $reference,
             true,
             $userId,
+            false,
+            'jmhz_import',
         );
     }
 
@@ -231,7 +240,7 @@ final class JmhzReportWriter
             'Údaje z importovaného měsíčního hlášení JMHZ za ' . $item->period() . '.',
         );
         foreach ($desired as $field => $value) {
-            $body[$field] = $value;
+            $body[$field] = $field === 'workload_basis_points' ? (int) $value : $value;
         }
         if (($body['jmhz_workplace_municipality_code'] ?? null) === null) {
             $body['jmhz_workplace_country_code'] = null;
@@ -395,6 +404,11 @@ final class JmhzReportWriter
             $this->atomic('jmhz_import_step', $work);
             $operations[] = $operation;
         } catch (\Exception $e) {
+            // Odvolaná transakce nevrátila jen tuhle skupinu, ale celý formulář: další
+            // skupiny by se zapsaly v autocommitu bez identifikátorů a prohlášení.
+            if (TransactionFailure::aborted($e) || !$this->db->pdo()->inTransaction()) {
+                throw $e;
+            }
             $notes[] = "{$label}: {$e->getMessage()}";
         }
     }
@@ -423,13 +437,19 @@ final class JmhzReportWriter
 
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e) || !$pdo->inTransaction()) {
+                throw $e;
+            }
             if ($owns) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-            } elseif ($pdo->inTransaction()) {
+                $pdo->rollBack();
+                throw $e;
+            }
+            try {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . $name);
                 $pdo->exec('RELEASE SAVEPOINT ' . $name);
+            } catch (\PDOException) {
+                // Savepoint zmizel s transakcí, kterou MariaDB odvolala pod přebalenou chybou.
+                $pdo->rollBack();
             }
             throw $e;
         }

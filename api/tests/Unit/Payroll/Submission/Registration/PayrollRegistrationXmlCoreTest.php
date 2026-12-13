@@ -18,6 +18,8 @@ use PHPUnit\Framework\TestCase;
 
 final class PayrollRegistrationXmlCoreTest extends TestCase
 {
+    private const P1_GUID = 'AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB';
+
     public function testResolverChoosesP1AndP2ButKeepsIncompleteA1Closed(): void
     {
         $resolver = new PayrollRegistrationInteractionResolver();
@@ -35,7 +37,7 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         );
 
         $this->expectCode(
-            'registration_regzec_a1_activity_missing',
+            'registration_regzec_a1_profile_missing',
             static fn () => $resolver->resolve(
                 self::snapshot('CZ', 'REGZEC25'),
                 [
@@ -90,12 +92,12 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
             actualStartOn: '2026-08-05',
         );
         $this->expectCode(
-            'registration_regzec_a1_activity_missing',
+            'registration_regzec_a1_profile_missing',
             static fn () => (new PayrollRegistrationXmlSerializer())
                 ->serialize($payload),
         );
         $this->expectCode(
-            'registration_regzec_a1_activity_missing',
+            'registration_regzec_a1_profile_missing',
             static fn () => (new PayrollRegistrationXmlValidator(
                 new PayrollRegistrationSchemaCatalog(),
             ))->validate($payload, '<REGZEC/>'),
@@ -112,6 +114,7 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
                 10,
             ),
             expectedStartOn: null,
+            referencedFormGuid: self::P1_GUID,
         );
         $xml = (new PayrollRegistrationXmlSerializer())->serialize($payload);
 
@@ -119,6 +122,53 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         (new PayrollRegistrationXmlValidator(
             new PayrollRegistrationSchemaCatalog(),
         ))->validate($payload, $xml);
+    }
+
+    /**
+     * REG-02: P2 s čerstvým GUID (a tedy bez odkazu na přijatou P1) ČSSZ
+     * nespáruje a předregistrace zůstane otevřená. Soubor nesmí vzniknout.
+     */
+    public function testPrezecP2WithoutReferenceToP1CannotBeSerialized(): void
+    {
+        $payload = self::payload(
+            self::snapshot('CZ'),
+            new PayrollRegistrationInteraction(
+                'PREZEC26',
+                'pre_registration_no_show',
+                10,
+            ),
+            expectedStartOn: null,
+        );
+
+        $this->expectCode(
+            'registration_prezec_p1_guid_missing',
+            static fn () => (new PayrollRegistrationXmlSerializer())
+                ->serialize($payload),
+        );
+        $this->expectCode(
+            'registration_prezec_p1_guid_missing',
+            static fn () => (new PayrollRegistrationXmlValidator(
+                new PayrollRegistrationSchemaCatalog(),
+            ))->validate($payload, '<PREZEC/>'),
+        );
+    }
+
+    public function testPrezecP2CarriesTheReferencedGuidNotTheFreshOne(): void
+    {
+        $payload = self::payload(
+            self::snapshot('CZ'),
+            new PayrollRegistrationInteraction(
+                'PREZEC26',
+                'pre_registration_no_show',
+                10,
+            ),
+            expectedStartOn: null,
+            referencedFormGuid: self::P1_GUID,
+        );
+        $xml = (new PayrollRegistrationXmlSerializer())->serialize($payload);
+
+        self::assertStringContainsString('idform="' . self::P1_GUID . '"', $xml);
+        self::assertStringNotContainsString($payload->formGuid, $xml);
     }
 
     public function testPrezecRejectsForeignIdentityAndTamperedBytes(): void
@@ -464,6 +514,39 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         );
     }
 
+    /**
+     * Storno z jiného důvodu než nenastoupení („Zaměstnanec nenastoupil =
+     * NE") ČSSZ zpracuje jen s písemným zdůvodněním v příloze (zásady REGZEC,
+     * kód akce 8). Dřív šlo připravit jen storno nenastoupení.
+     */
+    public function testA8OtherReasonCarriesTheExplanationAttachmentThroughXsd(): void
+    {
+        $payload = self::payload(
+            self::snapshot('SK'),
+            new PayrollRegistrationInteraction('REGZEC25', 'cancellation', 8),
+            expectedStartOn: null,
+            actualStartOn: null,
+            eventSnapshot: self::eventSnapshot('cancellation', 8, [
+                'not_started' => false,
+                'source_submission_id' => 7,
+                'explanation_attachment' => [
+                    'name' => 'zduvodneni.pdf',
+                    'description' => 'Chybný variabilní symbol',
+                    'data_base64' => base64_encode('%PDF-synthetic'),
+                ],
+                'activity_code' => '1',
+                'relationship_detail_code' => '1',
+            ]),
+        );
+
+        $xml = (new PayrollRegistrationXmlSerializer())->serialize($payload);
+        (new PayrollRegistrationXmlValidator(new PayrollRegistrationSchemaCatalog()))
+            ->validate($payload, $xml);
+
+        self::assertStringContainsString('notstart="N"', $xml);
+        self::assertMatchesRegularExpression('/<attachs>\s*<attach name="zduvodneni\.pdf"/', $xml);
+    }
+
     public function testDirectEventPayloadCannotBypassTheA5ToA8VariantMatrix(): void
     {
         $payload = self::payload(
@@ -557,6 +640,7 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         ?string $expectedStartOn = '2026-08-05',
         ?string $actualStartOn = null,
         ?array $eventSnapshot = null,
+        ?string $referencedFormGuid = null,
     ): PayrollRegistrationXmlPayload {
         return new PayrollRegistrationXmlPayload(
             identity: $snapshot,
@@ -566,12 +650,13 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
             preparedOn: '2026-08-04',
             expectedStartOn: $expectedStartOn,
             actualStartOn: $actualStartOn,
-            employerVariableSymbol: '1234567890',
+            employerVariableSymbol: '1100000007',
             employerName: 'Syntetický zaměstnavatel s.r.o.',
             csszWorkplaceCode: '110',
             eventSnapshot: $eventSnapshot,
             productName: 'MyÚčto.cz',
             productVersion: '5.6.0',
+            referencedFormGuid: $referencedFormGuid,
         );
     }
 
@@ -602,7 +687,7 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
                 'value' => '200000000000000000002',
             ],
             'employer' => [
-                'variable_symbol' => '1234567890',
+                'variable_symbol' => '1100000007',
                 'name' => 'Syntetický zaměstnavatel s.r.o.',
                 'workplace_code' => '110',
             ],
@@ -791,6 +876,54 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         }
     }
 
+    /**
+     * PREZEC26-vs-3: VS10 musí projít Luhnovým součtem a začínat kódem
+     * okresu z C_COKR (zahraniční VS 1868… okres nemá).
+     */
+    public function testPrezecRejectsVariableSymbolFailingChecksumOrDistrict(): void
+    {
+        $validator = new PayrollRegistrationXmlValidator(
+            new PayrollRegistrationSchemaCatalog(),
+        );
+        $base = self::payload(
+            self::snapshot('CZ'),
+            new PayrollRegistrationInteraction(
+                'PREZEC26',
+                'limited_pre_registration',
+                9,
+            ),
+        );
+        $withSymbol = static fn (string $symbol): PayrollRegistrationXmlPayload
+            => new PayrollRegistrationXmlPayload(
+                identity: $base->identity,
+                interaction: $base->interaction,
+                sequenceNumber: $base->sequenceNumber,
+                formGuid: $base->formGuid,
+                preparedOn: $base->preparedOn,
+                expectedStartOn: $base->expectedStartOn,
+                actualStartOn: $base->actualStartOn,
+                employerVariableSymbol: $symbol,
+                employerName: $base->employerName,
+                csszWorkplaceCode: $base->csszWorkplaceCode,
+            );
+        // 1100000008: překlep v kontrolní číslici; 9990000003: Luhn sedí,
+        // ale 999 není okres ČSSZ.
+        foreach (['1100000008', '9990000003'] as $symbol) {
+            $this->expectCode(
+                'registration_employer_variable_symbol_invalid',
+                static fn () => $validator->validate($withSymbol($symbol), '<PREZEC/>'),
+            );
+        }
+        // Platný český i zahraniční VS10 a starší osmimístný symbol projdou
+        // touhle branou a padnou až na porovnání bajtů.
+        foreach (['1100000007', '1868000009', '12345678'] as $symbol) {
+            $this->expectCode(
+                'registration_xml_snapshot_mismatch',
+                static fn () => $validator->validate($withSymbol($symbol), '<PREZEC/>'),
+            );
+        }
+    }
+
     /** Chybějící údaje zaměstnavatele musí být pojmenované, ne spočítané. */
     public function testMissingEmployerMetadataNamesWhichFieldIsMissing(): void
     {
@@ -870,7 +1003,7 @@ final class PayrollRegistrationXmlCoreTest extends TestCase
         <birth nam="Nováková" cit="Testov"/>
         <stat cnt="CZ"/>
       </client>
-      <comp vs="1234567890"/>
+      <comp vs="1100000007"/>
     </employee>
   </employees>
 </PREZEC>
@@ -884,9 +1017,9 @@ XML;
 <PREZEC xmlns="http://schemas.cssz.cz/PREZEC/2026" version="1.2" partialAccept="A">
   <VENDOR productName="MyÚčto.cz" productVersion="5.6.0"/>
   <employees>
-    <employee sqnr="1" act="10" idform="12345678-1234-1234-1234-123456789ABC" dat="2026-08-04">
+    <employee sqnr="1" act="10" idform="AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB" dat="2026-08-04">
       <client bno="9152031234"/>
-      <comp vs="1234567890"/>
+      <comp vs="1100000007"/>
     </employee>
   </employees>
 </PREZEC>

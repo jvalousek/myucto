@@ -291,7 +291,12 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
         );
     }
 
-    public function testMissingAverageEarningAndPrimaryEmploymentStayBlocked(): void
+    /**
+     * Vztah bez jediného zúčtovaného příjmu se hlásí nulovým formulářem
+     * s 10345 = 0 (Pravidla podání 1.4.5, kap. 4). Chybějící průměr ho proto
+     * nezastaví — dohoda, která v měsíci nic nevydělala, průměr nemá.
+     */
+    public function testMissingAverageEarningDoesNotBlockMonthWithoutIncome(): void
     {
         $source = $this->source();
         $input = json_decode(
@@ -300,8 +305,47 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
             flags: JSON_THROW_ON_ERROR,
         );
         self::assertIsArray($input);
+        self::assertSame([], $input['people'][0]['employments'][0]['inputs']);
         unset($input['people'][0]['employments'][0]['average_earning']);
-        $input['people'][0]['employments'][0]['employment']['is_primary'] = false;
+        $source['revision']['input_snapshot_json'] = CanonicalJson::encode($input);
+        $source['revision']['input_snapshot_hash'] = hash(
+            'sha256',
+            $source['revision']['input_snapshot_json'],
+        );
+        $result = json_decode(
+            $source['revision']['result_snapshot_json'],
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        self::assertIsArray($result);
+        $result['source_snapshot_hash'] = $source['revision']['input_snapshot_hash'];
+        $source['revision']['result_snapshot_json'] = CanonicalJson::encode($result);
+        $source['revision']['result_snapshot_hash'] = hash(
+            'sha256',
+            $source['revision']['result_snapshot_json'],
+        );
+
+        $snapshot = (new JmhzPreparationSnapshotBuilder())->build(7, 'test', $source, [], []);
+
+        self::assertNotContains(
+            'jmhz_average_hourly_earning_missing',
+            $snapshot->payload['readiness_issue_codes'],
+        );
+        self::assertNull($snapshot->payload['people'][0]['employments'][0]['average_earning']);
+    }
+
+    public function testMissingAverageEarningAndPrimaryEmploymentStayBlocked(): void
+    {
+        // Vztah S příjmem: tam průměr chybět nesmí.
+        $source = $this->source(negativeIncomeComponent: true);
+        $input = json_decode(
+            $source['revision']['input_snapshot_json'],
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        self::assertIsArray($input);
+        unset($input['people'][0]['employments'][0]['average_earning']);
+        $input['people'][0]['employments'][0]['employment']['is_primary'] = null;
         $source['revision']['input_snapshot_json'] = CanonicalJson::encode($input);
         $source['revision']['input_snapshot_hash'] = hash(
             'sha256',
@@ -338,7 +382,83 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
         );
     }
 
+    /**
+     * Navazující DPP agentury: nová dohoda vznikla jako vedlejší, protože ta
+     * předchozí byla v evidenci ještě primární. V měsíci je ale jediným
+     * vykázaným vztahem osoby, takže je primární (10495, kontroly 255 a 260).
+     */
+    public function testSoleReportedSecondaryEmploymentIsPrimary(): void
+    {
+        $source = $this->source();
+        $input = json_decode(
+            $source['revision']['input_snapshot_json'],
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        self::assertIsArray($input);
+        self::assertCount(1, $input['people'][0]['employments']);
+        $input['people'][0]['employments'][0]['employment']['is_primary'] = false;
+        $source['revision']['input_snapshot_json'] = CanonicalJson::encode($input);
+        $source['revision']['input_snapshot_hash'] = hash(
+            'sha256',
+            $source['revision']['input_snapshot_json'],
+        );
+        $result = json_decode(
+            $source['revision']['result_snapshot_json'],
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        self::assertIsArray($result);
+        $result['source_snapshot_hash'] = $source['revision']['input_snapshot_hash'];
+        $source['revision']['result_snapshot_json'] = CanonicalJson::encode($result);
+        $source['revision']['result_snapshot_hash'] = hash(
+            'sha256',
+            $source['revision']['result_snapshot_json'],
+        );
+
+        $snapshot = (new JmhzPreparationSnapshotBuilder())->build(7, 'test', $source, [], []);
+
+        self::assertNotContains(
+            'jmhz_primary_employment_unresolved',
+            $snapshot->payload['readiness_issue_codes'],
+        );
+    }
+
+    /**
+     * Měsíc dovršení důchodového věku nese dvě sekce ELDP (pravidla podání
+     * JMHZ 1.4.5, kap. 4). Příprava je nesmí odmítnout jako nesoulad evidence.
+     */
+    public function testEldpEvidenceWithPensionAgeSplitIsAccepted(): void
+    {
+        $snapshot = $this->snapshotWithEldpSections([
+            ['ordinal' => 1, 'code' => '1++'],
+            ['ordinal' => 2, 'code' => '1D+'],
+        ]);
+
+        self::assertNotContains('jmhz_eldp_evidence_mismatch', $snapshot->payload['readiness_issue_codes']);
+        self::assertCount(2, $snapshot->payload['people'][0]['employments'][0]['eldp']['eldp_sections']);
+    }
+
     public function testVerifiedEldpEvidenceRemovesOnlyEldpBlocker(): void
+    {
+        $snapshot = $this->snapshotWithEldpSections([['ordinal' => 1, 'code' => '1++']]);
+
+        self::assertNotContains(
+            'jmhz_eldp_evidence_missing',
+            $snapshot->payload['readiness_issue_codes'],
+        );
+        self::assertSame(
+            '1++',
+            $snapshot->payload['people'][0]['employments'][0]['eldp']['eldp_sections'][0]['code'],
+        );
+        self::assertSame(
+            901,
+            $snapshot->payload['source_versions']['employments'][0]['eldp_evidence_id'],
+        );
+    }
+
+    /** @param list<array<string,mixed>> $sections */
+    private function snapshotWithEldpSections(array $sections): \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshot
     {
         $source = $this->source();
         $input = json_decode(
@@ -396,14 +516,11 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
                         'scenario_key' => 'scenario_1',
                     ],
                 ],
-                'eldp_sections' => [[
-                    'ordinal' => 1,
-                    'code' => '1++',
-                ]],
+                'eldp_sections' => $sections,
             ],
         ];
 
-        $snapshot = (new JmhzPreparationSnapshotBuilder())->build(
+        return (new JmhzPreparationSnapshotBuilder())->build(
             7,
             'test',
             $source,
@@ -411,19 +528,6 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
             [],
             [],
             [101 => $eldp],
-        );
-
-        self::assertNotContains(
-            'jmhz_eldp_evidence_missing',
-            $snapshot->payload['readiness_issue_codes'],
-        );
-        self::assertSame(
-            '1++',
-            $snapshot->payload['people'][0]['employments'][0]['eldp']['eldp_sections'][0]['code'],
-        );
-        self::assertSame(
-            901,
-            $snapshot->payload['source_versions']['employments'][0]['eldp_evidence_id'],
         );
     }
 
@@ -809,6 +913,32 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
     }
 
     /**
+     * Od verze 2027 nese souhrn typy kolektivních smluv (10214) každý měsíc:
+     * bez roční evidence zaměstnavatele se na ně příprava ptá i mimo prosinec.
+     * Roční údaje (forma vlastnictví, OZP) zůstávají prosincové; za období
+     * 2026 se mimo prosinec nic nemění.
+     */
+    public function testVersion2027NamesMissingCollectiveAgreementsEveryMonth(): void
+    {
+        $builder = new JmhzPreparationSnapshotBuilder();
+        $april2027 = $builder->build(7, 'test', $this->sourceForPeriod('2027-04-01'), [], []);
+        self::assertContains(
+            'jmhz_employer_annual_collective_agreement_missing',
+            $april2027->payload['readiness_issue_codes'],
+        );
+        self::assertNotContains(
+            'jmhz_employer_annual_ownership_missing',
+            $april2027->payload['readiness_issue_codes'],
+        );
+
+        $april2026 = $builder->build(7, 'test', $this->sourceForPeriod('2026-04-01'), [], []);
+        self::assertNotContains(
+            'jmhz_employer_annual_collective_agreement_missing',
+            $april2026->payload['readiness_issue_codes'],
+        );
+    }
+
+    /**
      * @param array<string,mixed> $relationship
      * @return array<string,mixed>
      */
@@ -835,6 +965,12 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
     /** @return array<string,mixed> */
     private function sourceForDecember(): array
     {
+        return $this->sourceForPeriod('2026-12-01');
+    }
+
+    /** @return array<string,mixed> */
+    private function sourceForPeriod(string $periodStart): array
+    {
         $source = $this->source();
         $input = json_decode(
             $source['revision']['input_snapshot_json'],
@@ -842,10 +978,13 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
             flags: JSON_THROW_ON_ERROR,
         );
         self::assertIsArray($input);
-        $input['period_start'] = '2026-12-01';
-        $input['period_end'] = '2026-12-31';
-        $input['people'][0]['employments'][0]['average_earning']['applicable_quarter'] = 4;
-        $source['revision']['period_start'] = '2026-12-01';
+        $start = new \DateTimeImmutable($periodStart);
+        $input['period_start'] = $periodStart;
+        $input['period_end'] = $start->modify('last day of this month')->format('Y-m-d');
+        $input['people'][0]['employments'][0]['average_earning']['applicable_year'] = (int) $start->format('Y');
+        $input['people'][0]['employments'][0]['average_earning']['applicable_quarter']
+            = intdiv((int) $start->format('n') - 1, 3) + 1;
+        $source['revision']['period_start'] = $periodStart;
         $source['revision']['input_snapshot_json'] = CanonicalJson::encode($input);
         $source['revision']['input_snapshot_hash'] = hash(
             'sha256',
@@ -1005,6 +1144,37 @@ final class JmhzPreparationSnapshotBuilderTest extends TestCase
         $evidence = $snapshot->payload['people'][0]['child_credit_evidence'];
         self::assertSame('present', $evidence['other_household_caregiver_status']);
         self::assertCount(1, $evidence['other_household_caregivers']);
+    }
+
+    /**
+     * Rodné číslo jiné vyživující osoby (10434) zmrazená evidence nenese; přidá se
+     * podle `id` nároku a tatáž osoba z jiného nároku bez něj se nezdvojí.
+     */
+    public function testOtherCaregiverBirthNumberIsAttachedByClaimId(): void
+    {
+        $caregiver = [
+            'shared_household_confirmed' => true,
+            'other_household_caregiver_status' => 'present',
+            'other_caregiver_given_name' => 'Petr',
+            'other_caregiver_family_name' => 'Novák',
+            'other_caregiver_birth_date' => '1988-06-06',
+        ];
+        $snapshot = (new JmhzPreparationSnapshotBuilder())->build(
+            7,
+            'test',
+            $this->source(childClaims: [
+                ['id' => 41, 'child_reference' => 'dependant-9', 'child_order' => 2, 'ztp_p' => false, 'evidence_status' => 'verified', 'other_claimant_excluded' => true] + $caregiver,
+                ['id' => 42, 'child_reference' => 'dependant-8', 'child_order' => 1, 'ztp_p' => false, 'evidence_status' => 'verified', 'other_claimant_excluded' => true] + $caregiver,
+            ]),
+            [],
+            [],
+            caregiverBirthNumberSources: [11 => [42 => '8806060005']],
+        );
+
+        self::assertSame(
+            [['given_name' => 'Petr', 'family_name' => 'Novák', 'birth_date' => '1988-06-06', 'birth_number' => '8806060005']],
+            $snapshot->payload['people'][0]['child_credit_evidence']['other_household_caregivers'],
+        );
     }
 
     /** Odpovědi „ne" a „ano" u téže domácnosti si odporují dál. */

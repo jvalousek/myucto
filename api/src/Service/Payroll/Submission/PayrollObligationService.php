@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Payroll\Submission;
 
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 use Psr\Clock\ClockInterface;
 
 final class PayrollObligationService
@@ -262,6 +263,15 @@ final class PayrollObligationService
         $this->assertActor($responsibleUserId);
         $this->assertActor($createdBy);
         $this->assertCode($agendaCode, 48, 'Agenda');
+        // `JMHZ27`/`REGZEC27` je ročník datové věty, ne agenda: povinnost za
+        // 01/2027 zůstává pod `JMHZ25`, jinak by ji minula jedinečnost řádného
+        // hlášení (migrace 1731) i odklady ({@see JmhzSpecVersion}).
+        if (JmhzSpecVersion::isEnvelopeOnlyCode($agendaCode)) {
+            throw new \InvalidArgumentException(
+                'Agenda ' . $agendaCode . ' je ročník datové věty; povinnost se eviduje pod '
+                    . JmhzSpecVersion::canonicalAgendaCode($agendaCode) . '.',
+            );
+        }
         $this->assertCode($sourceEventType, 64, 'Zdrojová událost');
         $this->assertReference($subjectReference);
         $this->assertReference($sourceEventReference);
@@ -411,6 +421,23 @@ final class PayrollObligationService
             return;
         }
 
+        // Řádné hlášení zmrazené, ale ještě neodeslané (povinnost `open` nebo
+        // `prepared`): opravné hlášení na něj navázat nejde, dokud ho úřad
+        // nepřijme. Samotná věta o opravném hlášení by účetní poslala do slepé
+        // uličky, proto říká obě cesty: neodeslané hlášení zrušit a připravit
+        // znovu ({@see PayrollUnsentSubmissionWithdrawService}), nebo ho
+        // odeslat a změny poslat opravným hlášením.
+        if (in_array($live['status'], ['open', 'prepared'], true)) {
+            throw new \DomainException(
+                "Za období od {$periodStart} už je připravené řádné hlášení agendy "
+                . "{$agendaCode} (povinnost #{$live['id']}), které ještě nebylo odesláno. "
+                . 'Druhé řádné hlášení za totéž období založit nejde. Změnila-li se mzda, '
+                . 'připravené hlášení ve frontě podání zrušte (Mzdy → Podání a hlášení, '
+                . '„Zrušit přípravu“) a připravte ho znovu; nebo ho nejdřív odešlete a změny '
+                . 'pak pošlete opravným hlášením, které lze navázat až na přijaté řádné hlášení.',
+            );
+        }
+
         throw new \DomainException(
             "Za období od {$periodStart} už je evidované řádné hlášení agendy "
             . "{$agendaCode} (povinnost #{$live['id']}). Další změny za tohle "
@@ -528,9 +555,7 @@ final class PayrollObligationService
                 'Datum splatnosti povinnosti není platné.',
             );
         }
-        $today = \DateTimeImmutable::createFromInterface($this->clock->now())
-            ->setTimezone(new \DateTimeZone('Europe/Prague'))
-            ->setTime(0, 0);
+        $today = PayrollSubmissionCalendar::now($this->clock->now())->setTime(0, 0);
 
         return $dueDate < $today;
     }

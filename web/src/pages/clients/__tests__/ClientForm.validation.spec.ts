@@ -27,6 +27,7 @@ vi.mock('@/api/clients', () => ({
 }))
 
 vi.mock('@/api/invoices', () => ({ PAYMENT_METHODS: [] }))
+vi.mock('@/composables/useFormat', () => ({ formatDate: (d: string | null | undefined) => d ?? '' }))
 
 vi.mock('@/api/codebooks', () => ({
   codebooksApi: {
@@ -37,10 +38,13 @@ vi.mock('@/api/codebooks', () => ({
 
 vi.mock('@/api/expenseCategories', () => ({ expenseCategoriesApi: { list: vi.fn(async () => []) } }))
 vi.mock('@/api/revenueCategories', () => ({ revenueCategoriesApi: { list: vi.fn(async () => []) } }))
-vi.mock('@/api/settings', () => ({ settingsApi: { listBrandingProfiles: vi.fn(async () => []) } }))
+vi.mock('@/api/settings', () => ({ settingsApi: { listAvailableBrandingProfiles: vi.fn(async () => []) } }))
 
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ error: vi.fn(), warning: vi.fn(), success: vi.fn() }),
+}))
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({ canRead: () => false, canWrite: () => false }),
 }))
 vi.mock('@/composables/useDemoMode', () => ({
   useDemoMode: () => ({ blockDemoMutation: () => false }),

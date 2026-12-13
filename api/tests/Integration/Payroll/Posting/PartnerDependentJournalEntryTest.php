@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll\Posting;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\Payroll\PayrollEmployerPolicyRepository;
@@ -125,7 +124,7 @@ final class PartnerDependentJournalEntryTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         if (!$db instanceof Connection) {
             throw new \RuntimeException('Databázové spojení není dostupné.');
@@ -688,6 +687,8 @@ final class PartnerDependentJournalEntryTest extends TestCase
                     // § 3 odst. 10 z. 592/1992 Sb.: dopočet do minima hradí
                     // zaměstnanec. Přesně tak ho vede i účetní zadavatele.
                     'health_month_evidence' => [],
+                    'health_minimum_reductions' => [],
+                    'health_other_employer_bases' => [],
                 ],
             ],
             date('Y-m-t', strtotime(self::PERIOD_START)),

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Submission;
 
 use MyInvoice\Repository\Submission\SubmissionChannelCredentialRepository;
+use MyInvoice\Repository\Submission\SubmissionInboxListQuery;
 use MyInvoice\Repository\Submission\SubmissionInboxRepository;
 use MyInvoice\Repository\Submission\SubmissionRecipientRepository;
 use MyInvoice\Service\ActivityLogger;
@@ -15,6 +16,7 @@ use MyInvoice\Service\Submission\Channel\ChannelStatus;
 use MyInvoice\Service\Submission\Channel\InboxMessageHeader;
 use MyInvoice\Service\Submission\Channel\SubmissionChannelException;
 use MyInvoice\Service\Submission\Channel\SubmissionInboxChannel;
+use MyInvoice\Support\PeriodFilter;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -65,6 +67,7 @@ final readonly class SubmissionInboxService
         private ActivityLogger $activity,
         private LoggerInterface $logger,
         private ?SubmissionInboxMessageProcessor $messageProcessor = null,
+        private ?SubmissionInboxCategoryService $categories = null,
     ) {}
 
     /**
@@ -101,6 +104,9 @@ final readonly class SubmissionInboxService
                 'Zpráva nebyla nalezena.',
                 404,
             );
+        }
+        if (($message['matched_payroll_submission_id'] ?? null) !== null) {
+            return self::alreadyLinkedJmhz($messageId, (int) $message['matched_payroll_submission_id']);
         }
         if ((string) $message['local_content_state'] !== 'available'
             || $message['document_id'] === null
@@ -154,7 +160,9 @@ final readonly class SubmissionInboxService
             ? null
             : (int) $message['matched_outbox_id'];
         $linked = false;
-        if ($existingLink === null && $verdict['matched_outbox_id'] !== null) {
+        if ($existingLink === null && $verdict['matched_outbox_id'] !== null
+            && ($message['matched_payroll_submission_id'] ?? null) === null
+        ) {
             $linked = $this->inbox->reclassify(
                 $supplierId,
                 $messageId,
@@ -162,6 +170,17 @@ final readonly class SubmissionInboxService
                 (int) $verdict['matched_outbox_id'],
                 (int) $message['lifecycle_row_version'],
             );
+            if (!$linked) {
+                $current = $this->inbox->findById($supplierId, $messageId);
+                if (($current['matched_payroll_submission_id'] ?? null) !== null) {
+                    return self::alreadyLinkedJmhz($messageId, (int) $current['matched_payroll_submission_id']);
+                }
+                throw new SubmissionChannelException(
+                    'isds_inbox_message_changed',
+                    'Zpráva se mezitím změnila. Obnovte seznam a ověřte její aktuální přiřazení.',
+                    409,
+                );
+            }
         } else {
             // Existující vazba má přednost: přepsat ji automatem by znamenalo
             // tiše přehodit výsledek na jiné podání.
@@ -186,6 +205,8 @@ final readonly class SubmissionInboxService
                     $bytes,
                     $actorUserId,
                 );
+                $linked = $linked || ($processed['code'] === 'inbox_payroll_vrep_linked'
+                    && ($message['matched_payroll_submission_id'] ?? null) === null);
             } catch (\Throwable $exception) {
                 // Selhání automatu je stav zprávy, ne pád obrazovky. Stejně to
                 // dělá i cesta při stahování ({@see ingest()}): zpráva zůstane
@@ -230,6 +251,22 @@ final readonly class SubmissionInboxService
             'matched_outbox_id' => $verdict['matched_outbox_id'],
             'linked' => $linked,
             ...$processed,
+        ];
+    }
+
+    /** @return array{message_id:int,classification:string,matched_outbox_id:null,linked:false,status:string,code:string,submission_id:int,receipt_id:null,remote_status:null} */
+    private static function alreadyLinkedJmhz(int $messageId, int $submissionId): array
+    {
+        return [
+            'message_id' => $messageId,
+            'classification' => InboxMessageClassifier::CSSZ_PROTOCOL,
+            'matched_outbox_id' => null,
+            'linked' => false,
+            'status' => 'processed',
+            'code' => 'inbox_payroll_vrep_linked',
+            'submission_id' => $submissionId,
+            'receipt_id' => null,
+            'remote_status' => null,
         ];
     }
 
@@ -436,6 +473,7 @@ final readonly class SubmissionInboxService
         int $limit = SubmissionInboxRepository::LIST_DEFAULT_LIMIT,
         int $offset = 0,
         string $visibility = 'active',
+        ?PeriodFilter $period = null,
     ): array {
         return $this->inbox->listRecentPage(
             $supplierId,
@@ -444,7 +482,46 @@ final readonly class SubmissionInboxService
             $limit,
             $offset,
             $visibility,
+            $period,
         );
+    }
+
+    /** Umí databáze kategorie, filtry a hledání v seznamu (migrace 1982)? */
+    public function supportsBrowse(): bool
+    {
+        return $this->categories !== null
+            && $this->categories->isAvailable()
+            && $this->inbox->supportsCategories();
+    }
+
+    /**
+     * Seznam s kategoriemi, filtry a hledáním. Zprávy bez kategorie se před
+     * výpisem dorovnají ({@see SubmissionInboxCategoryService::ensureCategorized()}),
+     * takže počty u kategorií nikdy nevynechají nezařazené zprávy.
+     *
+     * @return array<string,mixed>
+     */
+    public function browse(int $supplierId, string $environment, SubmissionInboxListQuery $query): array
+    {
+        if ($this->categories === null || !$this->supportsBrowse()) {
+            throw new \DomainException('Kategorie příchozích zpráv nejsou k dispozici (chybí migrace 1982).');
+        }
+        $this->categories->ensureCategorized($supplierId);
+
+        return [
+            ...$this->inbox->browse($supplierId, $environment, $query),
+            'categories' => $this->categories->listCategories($supplierId),
+        ];
+    }
+
+    public function markAllRead(int $supplierId, string $environment, SubmissionInboxListQuery $query, ?int $userId): int
+    {
+        return $this->inbox->markAllRead($supplierId, $environment, $query, $userId);
+    }
+
+    public function markRead(int $supplierId, int $messageId, bool $read, ?int $userId): bool
+    {
+        return $this->inbox->markRead($supplierId, $messageId, $read, $userId);
     }
 
     /** @return array<string,mixed>|null */
@@ -488,6 +565,15 @@ final readonly class SubmissionInboxService
         $current = $this->inbox->findById($supplierId, $messageId);
         if ($current === null) {
             return false;
+        }
+        if (($current['matched_payroll_submission_id'] ?? null) !== null
+            && ($classification !== InboxMessageClassifier::CSSZ_PROTOCOL || $outboxId !== null)
+        ) {
+            throw new SubmissionChannelException(
+                'isds_inbox_business_link_immutable',
+                'Zpráva už je navázaná na mzdové podání a tuto evidenční vazbu nelze ručním zařazením změnit.',
+                409,
+            );
         }
         if ($current['matched_outbox_id'] !== null
             && (int) $current['matched_outbox_id'] !== $outboxId
@@ -590,17 +676,14 @@ final readonly class SubmissionInboxService
             $actorUserId,
         );
 
-        $ingested = $this->documents->ingestZfoBytes(
-            $bytes,
-            $context->supplierId,
-            $folderId,
-            'datova-zprava-' . $header->externalMessageId . '.zfo',
-            $actorUserId,
-        );
-
         $verdict = $this->classifier->classify($context->supplierId, $context->environment, $header, $boxKinds);
 
-        $message = $this->inbox->record([
+        // Záznam zprávy se zakládá PŘED uložením do Dokumentů. Dřív vznikal až
+        // po něm, takže fatal během ingestu (vyčerpaná paměť, timeout; není to
+        // \Throwable) zprávu nezaznamenal a každé další stažení ji zkoušelo a
+        // padalo znovu. Teď po fatalu zpráva zůstane založená bez dokumentu
+        // a schránka jde dál; obyčejná výjimka záznam zruší, aby se zkusila znovu.
+        $message = $this->inbox->claim([
             'supplier_id' => $context->supplierId,
             'environment' => $context->environment,
             'channel' => $channelCode,
@@ -611,16 +694,40 @@ final readonly class SubmissionInboxService
             'sender_ident' => $header->senderIdent,
             'classification' => $verdict['classification'],
             'matched_outbox_id' => $verdict['matched_outbox_id'],
-            'document_id' => $ingested['container_id'] > 0 ? $ingested['container_id'] : null,
+            'document_id' => null,
             'delivered_at' => $header->deliveredAt?->format('Y-m-d H:i:s'),
             'accepted_at' => $header->acceptedAt?->format('Y-m-d H:i:s'),
             'raw_sha256' => hash('sha256', $bytes),
+            'downloaded_via_isds' => true,
         ]);
+        if ($message === null) {
+            // Zprávu mezitím založilo souběžné stažení a zpracuje ji samo.
+            return $verdict;
+        }
+
+        try {
+            $ingested = $this->documents->ingestZfoBytes(
+                $bytes,
+                $context->supplierId,
+                $folderId,
+                'datova-zprava-' . $header->externalMessageId . '.zfo',
+                $actorUserId,
+            );
+        } catch (\Throwable $e) {
+            $this->inbox->releaseClaim($context->supplierId, (int) $message['id']);
+            throw $e;
+        }
+        $message = $this->inbox->attachDocument(
+            $context->supplierId,
+            (int) $message['id'],
+            $ingested['container_id'] > 0 ? $ingested['container_id'] : null,
+        ) ?? $message;
 
         // Rozhodný den doručení se určuje hned při uložení. Kdyby se počítal až
         // při čtení, měnil by se podle toho, kdy se kdo podívá — a od něj běží
         // lhůty, takže musí být uložený a dohledatelný.
         $this->resolveDelivery($message);
+        $this->categorize($context->supplierId);
 
         $this->applyDeliveryReceipt($context, $verdict, $header);
 
@@ -722,6 +829,25 @@ final readonly class SubmissionInboxService
             $this->logger->warning('Delivery resolution failed for inbox message', [
                 'supplier_id' => $message['supplier_id'] ?? null,
                 'message_id' => $message['id'] ?? null,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Zařazení do kategorie hned po uložení. Selhání nesmí položit stažení:
+     * zpráva bez kategorie se dorovná při dalším načtení seznamu.
+     */
+    private function categorize(int $supplierId): void
+    {
+        if ($this->categories === null) {
+            return;
+        }
+        try {
+            $this->categories->ensureCategorized($supplierId);
+        } catch (\Throwable $e) {
+            $this->logger->warning('Inbox message categorization failed', [
+                'supplier_id' => $supplierId,
                 'error' => $e->getMessage(),
             ]);
         }

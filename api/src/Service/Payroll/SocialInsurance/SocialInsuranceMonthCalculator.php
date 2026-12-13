@@ -314,7 +314,7 @@ final class SocialInsuranceMonthCalculator
         );
 
         if ($input->jurisdiction !== SocialJurisdictionEvidence::CzechRegimeVerified) {
-            return $this->nonCzechPersonResult($input, $facts);
+            return $this->nonCzechPersonResult($input, $facts, $smallScaleThreshold, $dppThreshold);
         }
 
         $decisions = $this->participationResolver->resolve(
@@ -370,9 +370,6 @@ final class SocialInsuranceMonthCalculator
         if ($input->workingPensionerDiscount === SocialDiscountEvidence::Unverified) {
             $issues[] = 'working_pensioner_discount_unverified';
         }
-        $issues = array_values(array_unique($issues));
-        sort($issues, SORT_STRING);
-
         $participatingBase = 0;
         $participates = false;
         foreach ($facts as $fact) {
@@ -386,6 +383,21 @@ final class SocialInsuranceMonthCalculator
                 $fact->assessmentBaseMinorUnits,
             );
         }
+        /*
+         * Neznámý úhrn předchozích měsíců roku (převzetí mezd v průběhu roku
+         * bez počátečních stavů) mění pojistné jen přes roční maximální
+         * vyměřovací základ (§ 15a zákona č. 589/1992 Sb.). Ten nemohl být
+         * dosažen, když ani měsíční základ násobený počtem měsíců roku do
+         * tohoto včetně na něj nedosáhne; jinak výpočet počká na počáteční stav.
+         */
+        if ($input->yearToDateUnknown && $participatingBase > 0) {
+            $months = (int) substr($calculationDate, 5, 2);
+            if ($participatingBase * $months >= $this->moneyParameter($ruleset, 'maximum_assessment_base.yearly')) {
+                $issues[] = 'annual_accumulator_missing';
+            }
+        }
+        $issues = array_values(array_unique($issues));
+        sort($issues, SORT_STRING);
 
         if ($issues !== []) {
             return new SocialPersonMonthResult(
@@ -447,6 +459,36 @@ final class SocialInsuranceMonthCalculator
             $decisions,
             $employee->cappedAssessmentBaseMinorUnits,
         );
+        $contributions = $this->relationshipEmployeeContributions(
+            $ruleset,
+            $allocations,
+            $participates
+                && $input->workingPensionerDiscount === SocialDiscountEvidence::Verified,
+        );
+        $before = 0;
+        $discount = 0;
+        $contributing = 0;
+        foreach ($contributions as $relationshipId => $contribution) {
+            $before = $this->add($before, $contribution['before']);
+            $discount = $this->add($discount, $contribution['discount']);
+            if ($allocations[$relationshipId] > 0) {
+                $contributing++;
+            }
+        }
+        /*
+         * Jediný vztah se základem dává po vztazích totéž co výpočet za osobu
+         * (stejný základ, stejná sazba, jedno zaokrouhlení). Kdyby ne, rozešla
+         * by se dvě cesty k témuž číslu a v měsíčním hlášení by kontrola 118
+         * ČSSZ napočítala jiné pojistné než výplatní páska.
+         */
+        if ($contributing <= 1
+            && ($before !== $employee->employeeContributionBeforeDiscountMinorUnits
+                || $discount !== $employee->workingPensionerDiscountMinorUnits)
+        ) {
+            throw new LogicException(
+                'Single-relationship employee contribution must match the person calculator.',
+            );
+        }
 
         return new SocialPersonMonthResult(
             $input->personId,
@@ -457,19 +499,91 @@ final class SocialInsuranceMonthCalculator
             $input->yearToDateAssessmentBaseBeforeMonthMinorUnits,
             $participatingBase,
             $employee->cappedAssessmentBaseMinorUnits,
-            $employee->employeeContributionBeforeDiscountMinorUnits,
-            $employee->workingPensionerDiscountMinorUnits,
-            $employee->employeeContributionMinorUnits,
-            $employee->contributionStep,
-            $employee->discountStep,
+            $before,
+            $discount,
+            $before - $discount,
+            // Víc vztahů se základem se počítá víc kroky; ty nese každý vztah
+            // sám, jeden krok za osobu by částku nedal.
+            $contributing <= 1 ? $employee->contributionStep : null,
+            $contributing <= 1 ? $employee->discountStep : null,
             $this->relationshipResults(
                 $facts,
                 $decisions,
                 $allocations,
                 $this->partTimeDiscountOutcomes($ruleset, $facts),
+                $contributions,
             ),
             [],
         );
+    }
+
+    /**
+     * Pojistné zaměstnance a sleva pracujícího důchodce PO VZTAZÍCH.
+     *
+     * Měsíční hlášení vykazuje pojistné zaměstnance na formuláři každého
+     * vztahu (10370) a kontrola 118 ČSSZ (nepropustná) chce na něm přesně
+     * 7,1 % z vyměřovacího základu toho formuláře (10477), zaokrouhleno na
+     * celé koruny nahoru. Pojistná část pak vykazuje úhrn (10028), který
+     * kontrola 12 poměřuje se součtem 10370 přes formuláře, a pokyny MPSV
+     * k 10028 zaokrouhlují „v každém jednotlivém případě". Sleva pracujícího
+     * důchodce se podle pokynů k 10487 stanovuje a zaokrouhluje „u každého
+     * zaměstnance (a každého jeho zaměstnání, má-li jich u zaměstnavatele více)
+     * samostatně".
+     *
+     * Jedno zaokrouhlení z úhrnu vztahů by u osoby se dvěma účastnými vztahy
+     * dalo o korunu méně, než kolik formuláře musí vykázat, a hlášení by pak
+     * neprošlo buď kontrolou 118, nebo kontrolou 12. Proto se počítá po
+     * vztazích z jejich podílu základu po ročním maximu a osoba je součet.
+     *
+     * @param array<string,int> $allocations
+     * @return array<string,array{before:int,discount:int,contribution_step:?CalculationStep,discount_step:?CalculationStep}>
+     */
+    private function relationshipEmployeeContributions(
+        PayrollRulesetVersion $ruleset,
+        array $allocations,
+        bool $workingPensionerDiscount,
+    ): array {
+        $contributions = [];
+        foreach ($allocations as $relationshipId => $base) {
+            if ($base <= 0) {
+                $contributions[$relationshipId] = [
+                    'before' => 0,
+                    'discount' => 0,
+                    'contribution_step' => null,
+                    'discount_step' => null,
+                ];
+                continue;
+            }
+            $contributionStep = CalculationStep::calculate(
+                'monthly-employee-social-insurance-relationship',
+                $base,
+                $this->rateParameter($ruleset, 'employee.rate.ordinary'),
+                RoundingMode::Ceil,
+            );
+            $before = PayrollRounding::ceilToCzk($contributionStep->outputMinorUnits);
+            $discountStep = null;
+            $discount = 0;
+            if ($workingPensionerDiscount) {
+                $discountStep = CalculationStep::calculate(
+                    'monthly-working-pensioner-social-discount-relationship',
+                    $base,
+                    $this->rateParameter($ruleset, 'employee.discount.working_pensioner'),
+                    RoundingMode::Ceil,
+                );
+                $discount = min(
+                    $before,
+                    PayrollRounding::ceilToCzk($discountStep->outputMinorUnits),
+                );
+            }
+            $contributions[$relationshipId] = [
+                'before' => $before,
+                'discount' => $discount,
+                'contribution_step' => $contributionStep,
+                'discount_step' => $discountStep,
+            ];
+        }
+
+        return $contributions;
     }
 
     /**
@@ -533,8 +647,12 @@ final class SocialInsuranceMonthCalculator
      * Sazba se pak podle § 7b odst. 2 počítá jen z vyměřovacího základu toho
      * zaměstnání, ze kterého se sleva uplatňuje.
      *
+     * Vedle výsledku vrací i úhrn sjednané týdenní doby, nad kterým se
+     * rozhodlo: týž úhrn vykazuje měsíční hlášení jako rozsah kratší pracovní
+     * doby (10373), takže se nesmí počítat podruhé jinde.
+     *
      * @param list<SocialRelationshipFacts> $facts
-     * @return array<string,SocialPartTimeDiscountOutcome>
+     * @return array<string,array{outcome:SocialPartTimeDiscountOutcome,weekly_millihours:int}>
      */
     private function partTimeDiscountOutcomes(
         PayrollRulesetVersion $ruleset,
@@ -558,8 +676,11 @@ final class SocialInsuranceMonthCalculator
         $weeklyMillihours = 0;
         $employmentDays = 0;
         $monthDays = 0;
+        $listedInPartialWorkOverview = false;
         foreach ($facts as $fact) {
             $relationship = $fact->relationship;
+            $listedInPartialWorkOverview = $listedInPartialWorkOverview
+                || $relationship->listedInPartialWorkOverview;
             if ($relationship->kind !== SocialEmploymentKind::Employment) {
                 continue;
             }
@@ -578,7 +699,19 @@ final class SocialInsuranceMonthCalculator
 
         $averageWage = $this->moneyParameter($ruleset, 'average_wage.monthly');
         $outcome = SocialPartTimeDiscountOutcome::Applied;
-        if (
+        if ($listedInPartialWorkOverview) {
+            // § 7a odst. 3 písm. e): zaměstnanec uvedený v měsíčním přehledu
+            // nákladů na náhrady mezd pro příspěvek v době částečné práce
+            // (§ 120e odst. 5 zákona o zaměstnanosti).
+            $outcome = SocialPartTimeDiscountOutcome::PartialWorkContribution;
+        } elseif (
+            // § 7a odst. 3 písm. d): zaměstnanec s postižením (odst. 1 písm. f)
+            // v pracovním poměru k zaměstnavateli na chráněném trhu práce.
+            $reason === SocialPartTimeDiscountReason::DisabledPerson
+            && $claim->relationship->employerOnProtectedLaborMarket
+        ) {
+            $outcome = SocialPartTimeDiscountOutcome::ProtectedLaborMarket;
+        } elseif (
             $reason->requiresShorterWorkingTime()
             && ($weeklyMillihours < $this->integerParameter(
                 $ruleset,
@@ -609,7 +742,10 @@ final class SocialInsuranceMonthCalculator
             $outcome = SocialPartTimeDiscountOutcome::WorkedHoursAboveLimit;
         }
 
-        return [$claim->relationship->relationshipId => $outcome];
+        return [$claim->relationship->relationshipId => [
+            'outcome' => $outcome,
+            'weekly_millihours' => $weeklyMillihours,
+        ]];
     }
 
     /**
@@ -677,13 +813,38 @@ final class SocialInsuranceMonthCalculator
     private function nonCzechPersonResult(
         SocialPersonMonthInput $input,
         array $facts,
+        int $smallScaleThreshold,
+        int $dppThreshold,
     ): SocialPersonMonthResult {
-        $manual = $input->jurisdiction === SocialJurisdictionEvidence::Unverified;
+        /*
+         * Neznámá příslušnost nevadí tam, kde pojistné nevznikne v žádném
+         * režimu: v cizím se české neplatí a v českém dohoda pod rozhodným
+         * příjmem účast nezakládá (§ 7 zákona č. 187/2006 Sb.). Typicky
+         * dohoda bez práce v měsíci (0 Kč) nebo brigádník pod limitem.
+         */
+        $czechDecisions = $input->jurisdiction === SocialJurisdictionEvidence::Unverified
+            ? $this->participationResolver->resolve($facts, $smallScaleThreshold, $dppThreshold)
+            : null;
+        $noLiabilityInAnyRegime = $czechDecisions !== null
+            && array_filter(
+                $czechDecisions,
+                static fn (SocialParticipationDecision $decision): bool =>
+                    $decision->status !== SocialParticipationStatus::DoesNotParticipate,
+            ) === [];
+        $manual = $input->jurisdiction === SocialJurisdictionEvidence::Unverified
+            && !$noLiabilityInAnyRegime;
         $reason = $manual
-            ? 'social_security_jurisdiction_unverified'
+            ? ($input->jurisdictionEvidenceMissing
+                ? 'social_jurisdiction_evidence_missing'
+                : 'social_security_jurisdiction_unverified')
             : 'foreign_social_security_regime_verified';
         $decisions = [];
         foreach ($facts as $fact) {
+            if ($noLiabilityInAnyRegime) {
+                $decisions[$fact->relationship->relationshipId] =
+                    $czechDecisions[$fact->relationship->relationshipId];
+                continue;
+            }
             $decisions[$fact->relationship->relationshipId] =
                 new SocialParticipationDecision(
                     $fact->relationship->relationshipId,
@@ -713,7 +874,25 @@ final class SocialInsuranceMonthCalculator
             $manual ? null : 0,
             null,
             null,
-            $this->relationshipResults($facts, $decisions, []),
+            $this->relationshipResults(
+                $facts,
+                $decisions,
+                [],
+                [],
+                $manual ? null : array_fill_keys(
+                    array_map(
+                        static fn (SocialRelationshipFacts $fact): string =>
+                            $fact->relationship->relationshipId,
+                        $facts,
+                    ),
+                    [
+                        'before' => 0,
+                        'discount' => 0,
+                        'contribution_step' => null,
+                        'discount_step' => null,
+                    ],
+                ),
+            ),
             $manual ? [$reason] : [],
         );
     }
@@ -771,7 +950,8 @@ final class SocialInsuranceMonthCalculator
      * @param list<SocialRelationshipFacts> $facts
      * @param array<string, SocialParticipationDecision> $decisions
      * @param array<string,int> $allocations
-     * @param array<string,SocialPartTimeDiscountOutcome> $discountOutcomes
+     * @param array<string,array{outcome:SocialPartTimeDiscountOutcome,weekly_millihours:int}> $discountOutcomes
+     * @param array<string,array{before:int,discount:int,contribution_step:?CalculationStep,discount_step:?CalculationStep}> $contributions
      * @return list<SocialRelationshipResult>
      */
     private function relationshipResults(
@@ -779,14 +959,18 @@ final class SocialInsuranceMonthCalculator
         array $decisions,
         array $allocations,
         array $discountOutcomes = [],
+        ?array $contributions = null,
     ): array {
         return array_map(
             static function (SocialRelationshipFacts $fact) use (
                 $decisions,
                 $allocations,
                 $discountOutcomes,
+                $contributions,
             ): SocialRelationshipResult {
                 $relationship = $fact->relationship;
+                $contribution = $contributions[$relationship->relationshipId] ?? null;
+                $discountOutcome = $discountOutcomes[$relationship->relationshipId] ?? null;
 
                 return new SocialRelationshipResult(
                     $relationship->relationshipId,
@@ -804,8 +988,13 @@ final class SocialInsuranceMonthCalculator
                     $relationship->partTimeEmployerDiscountEvidenceReference,
                     $relationship->employerRateCategoryEvidenceReference,
                     $relationship->partTimeEmployerDiscountReason,
-                    $discountOutcomes[$relationship->relationshipId] ?? null,
+                    $discountOutcome['outcome'] ?? null,
                     $relationship->agreedWeeklyWorkingMillihours,
+                    $contribution['before'] ?? null,
+                    $contribution === null ? null : $contribution['discount'],
+                    $contribution['contribution_step'] ?? null,
+                    $contribution['discount_step'] ?? null,
+                    $discountOutcome['weekly_millihours'] ?? null,
                 );
             },
             $facts,

@@ -4,13 +4,19 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Bank;
 
+use Mpdf\Mpdf;
 use MyInvoice\Action\Bank\BankStatementAction;
+use MyInvoice\Action\Bank\GpcExportAction;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
+use MyInvoice\Service\Bank\GpcParser;
+use MyInvoice\Service\Bank\StatementBalanceService;
+use MyInvoice\Service\Pdf\MpdfFontConfig;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 use Slim\Psr7\Response;
@@ -33,8 +39,13 @@ final class StatementAccountResolutionTest extends TestCase
 {
     private Connection $db;
     private BankStatementAction $action;
+    /** Vlastní účet třídy (projde mod-11): sdílený placeholder 1000000005 používají desítky jiných testů a jejich zbytky by měnily počty i zůstatky. */
+    private const ACCOUNT = '1000000128';
+
     private int $supplierId = 0;
     private int $userId = 0;
+    /** Nejvyšší ID výpisu před testem: počítají se jen výpisy tohoto testu, ne zbytky jiných tříd na sdíleném účtu. */
+    private int $statementBaseline = 0;
 
     /** @var int[] */
     private array $currencyIds = [];
@@ -50,7 +61,7 @@ final class StatementAccountResolutionTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection (CI runner skipne).');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             if ($container === null) {
                 $this->markTestSkipped('Container nedostupný.');
             }
@@ -64,6 +75,7 @@ final class StatementAccountResolutionTest extends TestCase
             $this->markTestSkipped('Chybí supplier v DB.');
         }
         $this->userId = (int) ($this->db->pdo()->query('SELECT id FROM users ORDER BY id LIMIT 1')->fetchColumn() ?: 0);
+        $this->statementBaseline = (int) $this->db->pdo()->query('SELECT COALESCE(MAX(id), 0) FROM bank_statements')->fetchColumn();
     }
 
     protected function tearDown(): void
@@ -175,6 +187,41 @@ final class StatementAccountResolutionTest extends TestCase
     }
 
     /**
+     * Korunový a EUR účet se stejným číslem i bankou (Raiffeisenbank): detail, seznam
+     * i „Všechny pohyby" korunového výpisu nesou název korunového účtu, ne prvního
+     * nalezeného (EUR je založený dřív).
+     */
+    public function testSameNumberInTwoCurrenciesUsesLabelOfStatementCurrency(): void
+    {
+        $account = '9912345681';
+        $this->registerCurrency('EUR', $account, '5500');
+        $this->registerCurrency('CZK', $account, '5500');
+        $this->db->pdo()->prepare(
+            "INSERT INTO bank_statements (source, file_name, file_hash, account_number, bank_code, currency, statement_date, curr_balance)
+             VALUES ('pdf', 'TEST-label-czk.pdf', ?, ?, '5500', 'CZK', '2026-06-30', 100.00)"
+        )->execute([hash('sha256', uniqid('label-czk', true)), $account]);
+        $statementId = (int) $this->db->pdo()->lastInsertId();
+        $this->statementIds[] = $statementId;
+        $this->db->pdo()->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount) VALUES (?, '2026-06-30', 100.00)")
+            ->execute([$statementId]);
+
+        $detail = json_decode((string) $this->action->detail(
+            $this->mockRequest($this->supplierId, 'admin', [], []), new Response(), ['id' => (string) $statementId],
+        )->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame('TEST CZK/5500 #206', $detail['account_label'] ?? null, 'detail korunového výpisu nese název korunového účtu');
+
+        $list = json_decode((string) $this->action->list(
+            $this->mockRequest($this->supplierId, 'admin', [], [], ['filter' => ['account' => $account]]), new Response(),
+        )->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        $listed = array_values(array_filter($list['items'] ?? [], static fn (array $i): bool => (int) $i['id'] === $statementId));
+        $this->assertSame('TEST CZK/5500 #206', $listed[0]['account_label'] ?? null);
+
+        $movements = Bootstrap::buildContainer()->get(\MyInvoice\Repository\BankPostingSuggestionRepository::class);
+        $page = $movements->paginateUnposted($this->supplierId, 10, 0, ['scope' => 'all', 'account' => $account]);
+        $this->assertSame(['TEST CZK/5500 #206'], array_column($page['items'], 'account_label'), 'pohyb korunového výpisu nese název korunového účtu');
+    }
+
+    /**
      * Jediný odpovídající účet → import proběhne automaticky (regrese #167/#206 nesmí
      * rozbít běžný jednoúčtový případ).
      */
@@ -193,7 +240,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testGpcReconciliationRequiresExplicitConfirmationAndRetriesSameUpload(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $currencyId = $this->registerCurrency('CZK', $account, '0100');
         $apiStatementId = $this->insertStatement('bank_api', $account, '0100', '2026-03-31', 1337.00, 'reconciliation-api');
         $this->db->pdo()->prepare('UPDATE bank_statements SET supplier_id = ? WHERE id = ?')
@@ -253,7 +300,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testGpcReconciliationConfirmationsRejectMalformedMultipartJson(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $invalidValues = [
             'not-json',
             json_encode([str_repeat('a', 63)], JSON_THROW_ON_ERROR),
@@ -318,7 +365,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testAccountBalancesAndListUseCalculatedApiClosing(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $currencyId = $this->registerCurrency('CZK', $account, '2250');
         $this->insertStatement('gpc', $account, '2250', '2099-06-30', 100.0, 'balance-anchor');
         $apiId = $this->insertStatement('bank_api', $account, '2250', '2099-07-15', 0.0, 'balance-api');
@@ -346,13 +393,139 @@ final class StatementAccountResolutionTest extends TestCase
         self::assertArrayNotHasKey('transactions', $items[$apiId]['balance_calculation']);
     }
 
+    #[TestWith(['gpc', '5500', '015'])]
+    #[TestWith(['bank_api', '0300', null])]
+    public function testOrdinaryStatementDetailKeepsOwnHeaderAndExportsKeepTheirScope(
+        string $source,
+        string $bankCode,
+        ?string $statementNumber,
+    ): void {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, $bankCode);
+        $this->insertStatement('gpc', $account, $bankCode, '2099-06-30', 100.0, 'ordinary-header-opening');
+        $first = $this->insertStatement('gpc', $account, $bankCode, '2099-07-04', 110.0, 'ordinary-header-earlier');
+        $selected = $this->insertStatement($source, $account, $bankCode, '2099-07-15', 150.0, 'ordinary-header-selected');
+        $pdo = $this->db->pdo();
+        $original = $source === 'gpc' ? $this->gpc($account) : '{"test":"bank_api"}';
+        $pdo->prepare('UPDATE bank_statements SET supplier_id = ?, statement_number = ?, prev_balance = 110,
+            credit_total = 60, debit_total = 20, file_content = ? WHERE id = ?')
+            ->execute([$this->supplierId, $statementNumber, $original, $selected]);
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency, source)
+            VALUES (?, '2099-07-04', 10, 'CZK', 'statement'), (?, '2099-07-15', 60, 'CZK', 'statement'),
+                   (?, '2099-07-15', -20, 'CZK', 'statement')")
+            ->execute([$first, $selected, $selected]);
+
+        $request = $this->mockRequest($this->supplierId, 'admin', [], []);
+        $args = ['id' => (string) $selected];
+        $detail = $this->action->detail($request, new Response(), $args);
+        self::assertSame(200, $detail->getStatusCode());
+        $data = json_decode((string) $detail->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertEquals([110, 150, 60, 20], array_map('floatval', [
+            $data['prev_balance'], $data['curr_balance'], $data['credit_total'], $data['debit_total'],
+        ]));
+        self::assertCount(2, $data['transactions']);
+        $monthly = $data['balance_calculation'];
+        self::assertSame('confirmed', $monthly['status']);
+        self::assertArrayNotHasKey('fio_month_verified', $monthly);
+        self::assertEquals([100, 150, 70, 20], [
+            $monthly['opening'], $monthly['closing'], $monthly['credit'], $monthly['debit'],
+        ]);
+
+        if ($source === 'gpc') {
+            $download = $this->action->download($request, new Response(), $args);
+            self::assertSame(200, $download->getStatusCode());
+            self::assertSame($original, (string) $download->getBody());
+        } else {
+            $exportAction = Bootstrap::buildContainer()->get(GpcExportAction::class);
+            $export = $exportAction($request, new Response(), $args);
+            self::assertSame(200, $export->getStatusCode());
+            $parsed = (new GpcParser())->parse((string) $export->getBody());
+            self::assertSame([10.0, 60.0, -20.0], array_column($parsed['transactions'], 'amount'));
+        }
+    }
+
+    public function testFioPdfVerifiesMovementAlreadyLinkedToTheGpcByImport(): void
+    {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, '2010');
+        $gpc = $this->insertStatement('gpc', $account, '2010', '2099-07-31', 850, 'fio-aggregate-linked');
+        $api = $this->insertStatement('bank_api', $account, '2010', '2099-07-07', 0, 'fio-aggregate-evidence');
+        $pdf = new Mpdf(['tempDir' => sys_get_temp_dir() . '/myucto-fio-test', ...MpdfFontConfig::options()]);
+        $pdf->WriteHTML(<<<HTML
+            <div>Číslo účtu: {$account}/2010</div>
+            <div>BIC FIOBCZPPXXX</div>
+            <div>Měna účtu Kč</div>
+            <div>Výpis za období 1.7.2099-31.7.2099</div>
+            <div>Starý zůstatek 1 000,00</div>
+            <div>Suma příjmů 0,00</div>
+            <div>Suma výdajů -150,00</div>
+            <div>Nový zůstatek 850,00</div>
+            <div>Výpis operací</div>
+            <div>6.7.2099 Platba kartou -100,00</div>
+            <div>6.7.2099 Nákup v obchodě</div>
+            <div>12345678901 VS: 1</div>
+            <div>7.7.2099 Platba kartou -50,00</div>
+            <div>7.7.2099 Nákup v obchodě</div>
+            <div>12345678902 VS: 2</div>
+            <div>===== konec sestavy =====</div>
+            HTML);
+        $pdo = $this->db->pdo();
+        $original = $this->gpc($account);
+        $pdo->prepare("UPDATE bank_statements SET supplier_id = ?, statement_number = '000',
+            prev_balance = 2000, credit_total = 0, debit_total = 1150, file_content = ? WHERE id = ?")
+            ->execute([$this->supplierId, $original, $gpc]);
+        $pdo->prepare('UPDATE bank_statements SET supplier_id = ?, curr_balance = NULL WHERE id = ?')
+            ->execute([$this->supplierId, $api]);
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency, source, bank_ref)
+            VALUES (?, '2099-06-05', -1000, 'CZK', 'statement', NULL),
+                   (?, '2099-07-06', -100, 'CZK', 'statement', '12345678901'),
+                   (?, '2099-07-07', -50, 'CZK', 'statement', '12345678902')")
+            ->execute([$gpc, $gpc, $api]);
+        $pdo->prepare('INSERT INTO bank_transaction_imports
+                (statement_id, bank_transaction_id, import_fingerprint, supplier_id, original_statement_id)
+            SELECT ?, id, SHA2(CONCAT(?, id), 256), ?, statement_id FROM bank_transactions WHERE statement_id = ?')
+            ->execute([$gpc, 'fio-aggregate-linked', $this->supplierId, $api]);
+
+        $balances = new StatementBalanceService($this->db);
+        $before = $balances->summaries($this->supplierId, [$api])[$api];
+        $pdo->prepare('UPDATE bank_statements SET pdf_content = ? WHERE id = ?')->execute([$pdf->Output('', 'S'), $gpc]);
+        self::assertSame($before, $balances->summaries($this->supplierId, [$api])[$api]);
+        self::assertSame($before, $balances->summary($this->supplierId, $api));
+        self::assertArrayNotHasKey('fio_month_verified', $before);
+
+        $request = $this->mockRequest($this->supplierId, 'admin', [], []);
+        $args = ['id' => (string) $gpc];
+        $response = $this->action->detail($request, new Response(), $args);
+        self::assertSame(200, $response->getStatusCode());
+        $detail = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertEquals(2000, $detail['prev_balance']);
+        self::assertCount(3, $detail['transactions']);
+        $monthly = $detail['balance_calculation'];
+        self::assertSame('confirmed', $monthly['status']);
+        self::assertTrue($monthly['fio_month_verified'] ?? false);
+        self::assertEquals([1000, 850, 0, 150, 2], [
+            $monthly['opening'], $monthly['closing'], $monthly['credit'], $monthly['debit'], $monthly['transaction_count'],
+        ]);
+        self::assertNull($monthly['bank_statement_id']);
+
+        $download = $this->action->download($request, new Response(), $args);
+        self::assertSame(200, $download->getStatusCode());
+        self::assertSame($original, (string) $download->getBody());
+
+        $exportAction = Bootstrap::buildContainer()->get(GpcExportAction::class);
+        $export = $exportAction($request, new Response(), $args);
+        self::assertSame(200, $export->getStatusCode());
+        $parsed = (new GpcParser())->parse((string) $export->getBody());
+        self::assertSame(['12345678901', '12345678902'], array_column($parsed['transactions'], 'bank_ref'));
+    }
+
     /**
      * Výpis převzatý z jiného programu (`import`) soubor nemá — GPC se skládá ze zůstatků.
      * Seznam výpisů mu proto stav počítá stejně jako výpisu z API, jinak by GPC nešlo nabídnout.
      */
     public function testListCalculatesBalanceForImportedStatement(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $this->registerCurrency('CZK', $account, '2250');
         $id = $this->insertStatement('import', $account, '2250', '2099-07-31', 125.0, 'money-s3-import');
         $pdo = $this->db->pdo();
@@ -369,7 +542,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testApiWithoutInitialBalanceUsesMovementsInListAndAccountBalances(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $currencyId = $this->registerCurrency('CZK', $account, '2250');
         $id = $this->insertStatement('bank_api', $account, '2250', '2099-07-15', 0.0, 'zero-start-api');
         $pdo = $this->db->pdo();
@@ -534,7 +707,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testApiBalanceIsAuthoritativeOnlyWhenProvided(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $currencyId = $this->registerCurrency('CZK', $account, '2250');
         $this->insertStatement('bank_api', $account, '2250', '2099-06-30', 100.0, 'api-known');
         $unknown = $this->insertStatement('bank_api', $account, '2250', '2099-07-31', 0.0, 'api-unknown');
@@ -550,7 +723,7 @@ final class StatementAccountResolutionTest extends TestCase
 
     public function testReportedApiBalanceWinsOverSameDateCalculation(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $currencyId = $this->registerCurrency('CZK', $account, '2250');
         $this->insertStatement('gpc', $account, '2250', '2099-06-30', 100.0, 'reported-anchor');
         $this->insertStatement('bank_api', $account, '2250', '2099-07-15', 200.0, 'reported-api');
@@ -564,11 +737,39 @@ final class StatementAccountResolutionTest extends TestCase
         self::assertSame(200.0, (float) $months['2099-07']);
     }
 
+    /**
+     * Ranní stažení z API nese stav z okamžiku stažení. Pohyb, který přišel později téhož dne
+     * až s dalším stažením, do něj patří: měsíc ukáže zůstatek konce dne, ne ranní stav.
+     */
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    public function testMonthClosingUsesDayEndBalanceInsteadOfMorningDownload(bool $projectionFirst): void
+    {
+        $account = self::ACCOUNT;
+        $currencyId = $this->registerCurrency('CZK', $account, '2250');
+        $pdo = $this->db->pdo();
+        $this->insertStatement('gpc', $account, '2250', '2099-06-30', 1000.0, 'dayend-anchor');
+        if ($projectionFirst) $projection = $this->insertStatement('bank_api', $account, '2250', '2099-07-31', 0.0, 'dayend-projection');
+        $morning = $this->insertBankStatementWithBalances('bank_api', $account, '2250', '2099-07-31', 1000.0, 1000.0, null, null, 'dayend-morning');
+        if (!$projectionFirst) $projection = $this->insertStatement('bank_api', $account, '2250', '2099-07-31', 0.0, 'dayend-projection');
+        $pdo->prepare('UPDATE bank_statements SET curr_balance = NULL WHERE id = ?')->execute([$projection]);
+        $nextDay = $this->insertBankStatementWithBalances('bank_api', $account, '2250', '2099-08-01', 1000.0, 900.0, null, null, 'dayend-next');
+        $pdo->prepare("UPDATE bank_statements SET imported_at = CONCAT(statement_date, ' 00:05:00') WHERE id IN (?, ?)")->execute([$morning, $nextDay]);
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-31', -100, 'CZK')")->execute([$nextDay]);
+
+        $response = $this->action->accountBalances($this->mockRequest($this->supplierId, 'admin', [], [], ['filter' => ['year' => 2099, 'account' => $account]]), new Response());
+        $body = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        $accounts = array_column($body['accounts'], null, 'id');
+        $months = array_column($accounts[$currencyId]['months'], 'balance', 'month');
+        self::assertSame(900.0, (float) $months['2099-07']);
+        self::assertSame(900.0, (float) $months['2099-08']);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     public function testLinkedApiMovementAppearsInGpcListFiltersAndSuggestions(): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $this->registerCurrency('CZK', $account, '2250');
         $apiId = $this->insertStatement('bank_api', $account, '2250', '2099-07-31', 100.0, 'alias-api');
         $gpcId = $this->insertStatement('gpc', $account, '2250', '2099-07-31', 100.0, 'alias-gpc');
@@ -623,6 +824,37 @@ final class StatementAccountResolutionTest extends TestCase
         self::assertSame('monthly_api_statement', json_decode((string) $deleted->getBody(), true)['error']['code']);
     }
 
+    /**
+     * Import z MyÚčta přenese měsíční výpis API, ale ne jeho evidenci (`bank_api_months`,
+     * vazby podkladů). Další načtení z banky pak zakládalo měsíc znovu a padalo
+     * na duplicitním otisku výpisu.
+     */
+    public function testProjectionAdoptsMonthlyStatementWithoutMonthEvidence(): void
+    {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, '2250');
+        $apiId = $this->insertStatement('bank_api', $account, '2250', '2099-08-31', 100.0, 'orphan-month');
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE bank_statements SET supplier_id = ? WHERE id = ?')->execute([$this->supplierId, $apiId]);
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-08-15', 100, 'CZK')")->execute([$apiId]);
+        $monthly = new \MyInvoice\Service\Bank\BankApiMonthlyStatements($pdo);
+        $pdo->beginTransaction();
+        $monthId = $monthly->projectAccount($this->supplierId, $account, '2250', 'CZK')[$apiId][0];
+        $pdo->commit();
+        $this->statementIds[] = $monthId;
+
+        $pdo->prepare('DELETE FROM bank_transaction_imports WHERE statement_id = ?')->execute([$monthId]);
+        $pdo->prepare('DELETE FROM bank_api_evidence_months WHERE monthly_statement_id = ?')->execute([$monthId]);
+        $pdo->prepare('DELETE FROM bank_api_months WHERE statement_id = ?')->execute([$monthId]);
+
+        $pdo->beginTransaction();
+        $mapping = $monthly->projectAccount($this->supplierId, $account, '2250', 'CZK');
+        $pdo->commit();
+        self::assertSame([$apiId => [$monthId]], $mapping);
+        self::assertSame([$monthId], $monthly->monthIds($apiId, $this->supplierId));
+        self::assertSame(1, (int) $pdo->query('SELECT transaction_count FROM bank_statements WHERE id = ' . $monthId)->fetchColumn());
+    }
+
     public static function pdfEvidenceCases(): array
     {
         return [['gpc', false], ['bank_api', false], ['gpc', true]];
@@ -631,7 +863,7 @@ final class StatementAccountResolutionTest extends TestCase
     #[\PHPUnit\Framework\Attributes\DataProvider('pdfEvidenceCases')]
     public function testCompleteEvidencePdfRemainsAccessibleOnMonthlyStatement(string $source, bool $partial): void
     {
-        $account = '1000000005';
+        $account = self::ACCOUNT;
         $this->registerCurrency('CZK', $account, '2250');
         $apiId = $this->insertStatement('bank_api', $account, '2250', '2099-08-31', 100.0, 'pdf-api');
         $gpcId = $this->insertStatement($source, $account, '2250', '2099-08-31', 100.0, 'pdf-gpc');
@@ -738,19 +970,21 @@ final class StatementAccountResolutionTest extends TestCase
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT COUNT(*) FROM bank_statements
-              WHERE TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(account_number, ''), '[^0-9]', ''))
+              WHERE id > ?
+                AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(account_number, ''), '[^0-9]', ''))
                   = TRIM(LEADING '0' FROM REGEXP_REPLACE(?, '[^0-9]', ''))"
         );
-        $stmt->execute([$account]);
+        $stmt->execute([$this->statementBaseline, $account]);
         $n = (int) $stmt->fetchColumn();
         // Uklidit případné (nemělo by nastat) osiřelé řádky, ať tearDown nenechá smetí.
         if ($n > 0) {
             $ids = $this->db->pdo()->prepare(
                 "SELECT id FROM bank_statements
-                  WHERE TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(account_number, ''), '[^0-9]', ''))
+                  WHERE id > ?
+                    AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(account_number, ''), '[^0-9]', ''))
                       = TRIM(LEADING '0' FROM REGEXP_REPLACE(?, '[^0-9]', ''))"
             );
-            $ids->execute([$account]);
+            $ids->execute([$this->statementBaseline, $account]);
             foreach ($ids->fetchAll(PDO::FETCH_COLUMN) as $id) {
                 $this->statementIds[] = (int) $id;
             }
@@ -762,12 +996,133 @@ final class StatementAccountResolutionTest extends TestCase
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT COUNT(*) FROM bank_statements
-              WHERE source = ?
+              WHERE id > ?
+                AND source = ?
                 AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(account_number, ''), '[^0-9]', ''))
                   = TRIM(LEADING '0' FROM REGEXP_REPLACE(?, '[^0-9]', ''))"
         );
-        $stmt->execute([$source, $account]);
+        $stmt->execute([$this->statementBaseline, $source, $account]);
         return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Nově napojený účet bez historie: stažený výpis z bankovního API nese OBA zůstatky,
+     * takže měsíc má čím kotvit. Dřív se `bank_api` mezi kotvy nepočítal, zůstatky v řádku
+     * zůstaly nevyužité a měsíc skončil jako `missing_anchor` — s ním i navždy zablokovaný
+     * export GPC, přestože banka počáteční i konečný stav dodala.
+     */
+    public function testDownloadedApiStatementWithBothBalancesAnchorsFreshAccount(): void
+    {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, '0100');
+        $pdo = $this->db->pdo();
+        $id = $this->insertBankStatementWithBalances('bank_api', $account, '0100', '2099-07-10', 0.0, 10000.0, 10000.0, 0.0, 'api-fresh-zero');
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-10', 10000, 'CZK')")->execute([$id]);
+
+        $snapshot = (new \MyInvoice\Service\Bank\StatementBalanceService($this->db))->summary($this->supplierId, $id);
+
+        self::assertNotSame('missing_anchor', $snapshot['status'], 'Banka počáteční i konečný stav dodala — měsíc nesmí zůstat bez kotvy.');
+        self::assertSame(0.0, (float) $snapshot['opening'], 'Nově napojený účet začíná na nule, ne na zůstatku po první platbě.');
+        self::assertSame(10000.0, (float) $snapshot['closing']);
+    }
+
+    /**
+     * Výpis, který začíná až UVNITŘ měsíce, nesmí měsíc otevřít svým počátečním zůstatkem:
+     * ten už dřívější pohyby obsahuje a dopočet by je započetl podruhé. Přesně tak vznikl
+     * na nově napojeném účtu počáteční zůstatek 10 000 Kč, ačkoli účet začínal na nule.
+     */
+    public function testMidMonthStatementDoesNotOpenMonthWithBalanceAfterEarlierMovements(): void
+    {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, '0100');
+        $pdo = $this->db->pdo();
+        // Dřívější pohyb měsíce přišel jiným výpisem (jiný feed, jiné připojení).
+        $earlier = $this->insertBankStatementWithBalances('bank_api', $account, '0100', '2099-07-05', null, null, null, null, 'api-earlier-movement');
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-05', 10000, 'CZK')")->execute([$earlier]);
+        // Výpis za 10.–20. 7.: jeho počáteční zůstatek 10 000 platí k 10. 7., ne k 1. 7.
+        $mid = $this->insertBankStatementWithBalances('gpc', $account, '0100', '2099-07-20', 10000.0, 9000.0, 0.0, 1000.0, 'gpc-mid-month');
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-20', -1000, 'CZK')")->execute([$mid]);
+
+        $snapshot = (new \MyInvoice\Service\Bank\StatementBalanceService($this->db))->summary($this->supplierId, $mid);
+
+        self::assertNull($snapshot['opening'], 'Zůstatek zevnitř měsíce není počátečním stavem měsíce.');
+        self::assertSame('missing_anchor', $snapshot['status']);
+    }
+
+    /**
+     * První měsíc nově napojeného účtu: banka pošle výpis za JEDEN den uprostřed měsíce,
+     * takže jeho počáteční zůstatek je stav UPROSTŘED měsíce, ne na jeho začátku. Použít
+     * ho jako počáteční stav měsíce nelze (pohyby před ním by se započetly dvakrát), ale
+     * účet v evidenci před tímhle měsícem neexistoval — měsíc tedy začíná na nule.
+     *
+     * Bez toho zůstal měsíc `missing_anchor` a export GPC zablokovaný natrvalo, ačkoli
+     * dopočet sedí na bankou potvrzený konečný zůstatek na haléř.
+     */
+    public function testFreshAccountOpensMonthAtZeroWhenOnlyMidMonthStatementExists(): void
+    {
+        $account = self::ACCOUNT;
+        $this->registerCurrency('CZK', $account, '0100');
+        $pdo = $this->db->pdo();
+
+        // Přírůstek pohybů z API (bez zůstatků) — příchozí platba 10. 7.
+        $slice = $this->insertBankStatementWithBalances('bank_api', $account, '0100', '2099-07-14', null, null, null, null, 'fresh-api-slice');
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-10', 10000, 'CZK')")->execute([$slice]);
+        // Výpis banky za jediný den (15. 7.): jeho počáteční zůstatek 10 000 platí k 15. 7.
+        $daily = $this->insertBankStatementWithBalances('gpc', $account, '0100', '2099-07-15', 10000.0, 9986.67, 0.0, 13.33, 'fresh-daily-gpc');
+        $pdo->prepare("INSERT INTO bank_transactions (statement_id, posted_at, amount, currency) VALUES (?, '2099-07-15', -13.33, 'CZK')")->execute([$daily]);
+
+        $pdo->beginTransaction();
+        $mapping = (new \MyInvoice\Service\Bank\BankApiMonthlyStatements($pdo))
+            ->projectAccount($this->supplierId, $account, '0100', 'CZK');
+        $pdo->commit();
+        $monthId = $mapping[$slice][0];
+        foreach ($mapping as $ids) foreach ($ids as $id) $this->statementIds[] = $id;
+
+        $snapshot = (new \MyInvoice\Service\Bank\StatementBalanceService($this->db))->summary($this->supplierId, $monthId);
+
+        self::assertNotNull($snapshot['opening'], 'Měsíc nesmí zůstat bez kotvy — účet prokazatelně začíná tímhle měsícem.');
+        self::assertSame(0.0, (float) $snapshot['opening'], 'Nově napojený účet začíná na nule, ne na zůstatku zevnitř měsíce.');
+        self::assertSame(9986.67, (float) $snapshot['closing']);
+        self::assertSame(9986.67, (float) $snapshot['confirmed_closing']);
+        self::assertSame('confirmed', $snapshot['status'], 'Dopočet sedí na bankou potvrzený zůstatek — export GPC se nesmí blokovat.');
+    }
+
+    private function insertBankStatementWithBalances(
+        string $source,
+        string $accountNumber,
+        string $bankCode,
+        string $date,
+        ?float $prevBalance,
+        ?float $currBalance,
+        ?float $creditTotal,
+        ?float $debitTotal,
+        string $hashSuffix,
+    ): int {
+        $this->db->pdo()->prepare(
+            'INSERT INTO bank_statements
+                (source, file_name, file_hash, file_content, account_number, bank_code, currency,
+                 statement_date, prev_balance, curr_balance, credit_total, debit_total, supplier_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )->execute([
+            $source,
+            "TEST-BAL-{$hashSuffix}.{$source}",
+            hash('sha256', "test-balance-anchor:{$hashSuffix}"),
+            // Obsah = doklad, který konektor stáhl; `has_file` odlišuje stažený výpis
+            // od syntetické měsíční projekce.
+            '{"test":"' . $hashSuffix . '"}',
+            $accountNumber,
+            $bankCode,
+            'CZK',
+            $date,
+            $prevBalance,
+            $currBalance,
+            $creditTotal,
+            $debitTotal,
+            $this->supplierId,
+        ]);
+        $id = (int) $this->db->pdo()->lastInsertId();
+        $this->statementIds[] = $id;
+        return $id;
     }
 
     private function insertStatement(

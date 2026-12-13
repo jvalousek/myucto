@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
 
 const m = vi.hoisted(() => ({
   get: vi.fn(),
   save: vi.fn(),
+  reveal: vi.fn(),
 }))
 
 vi.mock('@/api/payroll', () => ({
   payrollApi: {
     jmhzIdentity: m.get,
     saveJmhzIdentity: m.save,
+    revealJmhzIdentity: m.reveal,
   },
 }))
 
@@ -23,6 +27,10 @@ vi.mock('vue-i18n', () => ({
     t: (key: string) => key,
     locale: { value: 'cs' },
   }),
+}))
+
+vi.mock('@/composables/useFormat', () => ({
+  formatDate: (value: string) => value,
 }))
 
 import EmploymentJmhzIdentityPanel from '@/pages/payroll/EmploymentJmhzIdentityPanel.vue'
@@ -57,7 +65,11 @@ const complete = {
   },
 }
 
-function mountPanel(canWriteEmployment = true, canWritePerson = true) {
+function mountPanel(
+  canWriteEmployment = true,
+  canWritePerson = true,
+  canReadSensitive = false,
+) {
   return mount(EmploymentJmhzIdentityPanel, {
     props: {
       employmentId: 17,
@@ -65,6 +77,7 @@ function mountPanel(canWriteEmployment = true, canWritePerson = true) {
       endDate: null,
       canWriteEmployment,
       canWritePerson,
+      canReadSensitive,
     },
   })
 }
@@ -79,11 +92,65 @@ async function openPanel(wrapper: ReturnType<typeof mountPanel>) {
 describe('EmploymentJmhzIdentityPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    setActivePinia(createPinia())
+    useAuthStore().submissionTestEnvironmentAllowed = true
     m.get.mockResolvedValue(missing)
     m.save.mockResolvedValue({
       person_external_identifier: { created: true },
       employment_external_identifier: { created: true },
     })
+    m.reveal.mockResolvedValue({
+      person_external_identifier: { id: 71, value: '1000000001' },
+      employment_external_identifier: { id: 72, value: '200000000000000000002' },
+    })
+  })
+
+  /*
+   * Bez „Zobrazit" vedla k hodnotě jediná cesta — „Opravit", které ji přepíše.
+   * Porovnat číslo s protokolem ČSSZ tak stálo zahození správné hodnoty.
+   */
+  it('odkryje jen ten identifikátor, o který si uživatel řekl', async () => {
+    m.get.mockResolvedValue(complete)
+    const wrapper = mountPanel(true, true, true)
+    await openPanel(wrapper)
+
+    await wrapper.get('[data-test="jmhz-identity-reveal-person"]').trigger('click')
+    await flushPromises()
+
+    expect(m.reveal).toHaveBeenCalledWith(17, 'production', expect.any(String))
+    expect(wrapper.text()).toContain('1000000001')
+    expect(wrapper.text()).not.toContain('200000000000000000002')
+
+    await wrapper.get('[data-test="jmhz-identity-reveal-person"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('1000000001')
+    expect(wrapper.text()).toContain('******0001')
+  })
+
+  it('bez práva na citlivé údaje tlačítko vůbec nenabídne', async () => {
+    m.get.mockResolvedValue(complete)
+    const wrapper = mountPanel()
+    await openPanel(wrapper)
+
+    expect(wrapper.find('[data-test="jmhz-identity-reveal-person"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="jmhz-identity-reveal-employment"]').exists()).toBe(false)
+  })
+
+  /* Odkrytá hodnota patří k prostředí a dni, ke kterému se načetl stav. */
+  it('po přepnutí prostředí odkrytou hodnotu zahodí', async () => {
+    m.get.mockResolvedValue(complete)
+    const wrapper = mountPanel(true, true, true)
+    await openPanel(wrapper)
+    await wrapper.get('[data-test="jmhz-identity-reveal-employment"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('200000000000000000002')
+
+    await wrapper.get('[data-test="jmhz-identity-environment"] [data-test="environment-switch-test"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('200000000000000000002')
+    expect(wrapper.text()).toContain('******************0002')
   })
 
   it('načte identifikátory až po vědomém otevření panelu', async () => {
@@ -93,7 +160,7 @@ describe('EmploymentJmhzIdentityPanel', () => {
     await openPanel(wrapper)
 
     expect(m.get).toHaveBeenCalledTimes(1)
-    expect(m.get).toHaveBeenCalledWith(17, 'test', expect.any(String))
+    expect(m.get).toHaveBeenCalledWith(17, 'production', expect.any(String))
     expect(wrapper.find('[data-test="jmhz-identity-form"]').exists()).toBe(true)
   })
 
@@ -104,7 +171,7 @@ describe('EmploymentJmhzIdentityPanel', () => {
     await wrapper.get('[data-test="jmhz-employment-identifier"]').setValue('200000000000000000002')
     await wrapper.get('[data-test="jmhz-identity-confirmed"]').setValue(true)
 
-    await wrapper.get('[data-test="jmhz-identity-environment"] [data-test="environment-switch-production"]')
+    await wrapper.get('[data-test="jmhz-identity-environment"] [data-test="environment-switch-test"]')
       .trigger('click')
     await flushPromises()
 
@@ -114,7 +181,7 @@ describe('EmploymentJmhzIdentityPanel', () => {
       .toBe('')
     expect((wrapper.get('[data-test="jmhz-identity-confirmed"]').element as HTMLInputElement).checked)
       .toBe(false)
-    expect(m.get).toHaveBeenLastCalledWith(17, 'production', expect.any(String))
+    expect(m.get).toHaveBeenLastCalledWith(17, 'test', expect.any(String))
   })
 
   it('uloží oba identifikátory bez povinného odkazu na zdroj a znovu načte jen masky', async () => {
@@ -130,7 +197,7 @@ describe('EmploymentJmhzIdentityPanel', () => {
     await flushPromises()
 
     expect(m.save).toHaveBeenCalledWith(17, {
-      environment: 'test',
+      environment: 'production',
       person_external_identifier: '1000000001',
       employment_external_identifier: '200000000000000000002',
       valid_from: '2026-08-01',
@@ -166,7 +233,7 @@ describe('EmploymentJmhzIdentityPanel', () => {
     await flushPromises()
 
     expect(m.save).toHaveBeenCalledWith(17, {
-      environment: 'test',
+      environment: 'production',
       person_external_identifier: '1000000002',
       employment_external_identifier: null,
       valid_from: '2026-08-01',
@@ -218,5 +285,42 @@ describe('EmploymentJmhzIdentityPanel', () => {
     expect(wrapper.get('[data-test="jmhz-identity-save"]').attributes('disabled'))
       .toBeDefined()
     expect(wrapper.text()).toContain('payroll.people.jmhz_identity.permission_required')
+  })
+
+  /*
+   * Holé „Chybí" svádí k ručnímu opisu čísla, které ještě nikdo nepřidělil:
+   * přihláška teprve čeká ve frontě nebo na protokol ČSSZ.
+   */
+  it('u přihlášky na cestě řekne, na co se čeká, místo výzvy k doplnění', async () => {
+    m.get.mockResolvedValue({
+      ...missing,
+      pending_registration: { submission_id: 31, state: 'awaiting_result', submitted_on: '2026-11-11' },
+    })
+    const wrapper = mountPanel()
+    await openPanel(wrapper)
+
+    expect(wrapper.get('[data-test="jmhz-identity-pending-registration"]').text())
+      .toBe('payroll.people.jmhz_identity.pending_awaiting')
+    expect(wrapper.text()).toContain('payroll.people.jmhz_identity.pending_badge.awaiting_result')
+    expect(wrapper.text()).not.toContain('payroll.people.jmhz_identity.incomplete')
+
+    m.get.mockResolvedValue({
+      ...missing,
+      pending_registration: { submission_id: 31, state: 'queued', submitted_on: null },
+    })
+    const queued = mountPanel()
+    await openPanel(queued)
+
+    expect(queued.get('[data-test="jmhz-identity-pending-registration"]').text())
+      .toBe('payroll.people.jmhz_identity.pending_queued')
+    expect(queued.text()).toContain('payroll.people.jmhz_identity.pending_badge.queued')
+  })
+
+  it('bez přihlášky na cestě zůstane výzva k doplnění', async () => {
+    const wrapper = mountPanel()
+    await openPanel(wrapper)
+
+    expect(wrapper.find('[data-test="jmhz-identity-pending-registration"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('payroll.people.jmhz_identity.incomplete')
   })
 })

@@ -9,6 +9,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Accounting\Vat\VatClearingService;
@@ -49,7 +50,7 @@ final class VatClearingServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db       = $container->get(Connection::class);
             $this->clearing = $container->get(VatClearingService::class);
             $this->posting  = $container->get(PostingService::class);
@@ -96,19 +97,19 @@ final class VatClearingServiceTest extends TestCase
     }
 
     /** Zaúčtuje ručně DPH na výstupu (311/343.200) k danému datu. */
-    private function bookOutputVat(float $amount, string $date, int $sourceId): void
+    private function bookOutputVat(float $amount, string $date, int $sourceId, string $account = '343.200'): void
     {
         $this->posting->postDocument($this->supplierId, 'manual', $sourceId, [
             ['account_code' => '311', 'side' => 'debit', 'amount' => $amount],
-            ['account_code' => '343.200', 'side' => 'credit', 'amount' => $amount],
+            ['account_code' => $account, 'side' => 'credit', 'amount' => $amount],
         ], ['entry_date' => $date, 'description' => 'DPH na výstupu']);
     }
 
     /** Zaúčtuje ručně DPH na vstupu (343.100/321) k danému datu. */
-    private function bookInputVat(float $amount, string $date, int $sourceId): void
+    private function bookInputVat(float $amount, string $date, int $sourceId, string $account = '343.100'): void
     {
         $this->posting->postDocument($this->supplierId, 'manual', $sourceId, [
-            ['account_code' => '343.100', 'side' => 'debit', 'amount' => $amount],
+            ['account_code' => $account, 'side' => 'debit', 'amount' => $amount],
             ['account_code' => '321', 'side' => 'credit', 'amount' => $amount],
         ], ['entry_date' => $date, 'description' => 'DPH na vstupu']);
     }
@@ -171,6 +172,93 @@ final class VatClearingServiceTest extends TestCase
         self::assertEqualsWithDelta(4000.00, $byCode['343.900']['debit'], 0.001);
     }
 
+    /**
+     * Daň dokladů na analytice 343 mimo nastavené účty (343.000 převzatý z POHODY pro vstup
+     * i výstup) se převede čistým obratem. Bankovní úhrada daně na témže účtu se nepřevádí.
+     */
+    public function testClearsOtherVatAnalyticFromDocumentsButNotBankPayments(): void
+    {
+        $this->accounts->insert($this->supplierId, [
+            'account_code' => '343.000', 'name' => 'DPH z převodu', 'account_type' => 'liability', 'normal_side' => null,
+            'parent_id' => $this->accounts->findByCode($this->supplierId, '343')['id'],
+        ]);
+        $this->bookOutputVat(10000.00, self::YEAR . '-06-10', 900101, '343.000');
+        $this->bookInputVat(3000.00, self::YEAR . '-06-12', 900102, '343.000');
+        $this->bookInputVat(1000.00, self::YEAR . '-06-15', 900103);
+        $this->posting->postDocument($this->supplierId, 'bank', 900104, [
+            ['account_code' => '343.000', 'side' => 'debit', 'amount' => 5000.00],
+            ['account_code' => '221', 'side' => 'credit', 'amount' => 5000.00],
+        ], ['entry_date' => self::YEAR . '-06-25', 'description' => 'Úhrada DPH']);
+
+        $result = $this->clearing->postForPeriod($this->supplierId, self::YEAR, 6);
+
+        self::assertSame(VatClearingService::STATUS_POSTED, $result['status']);
+        self::assertEqualsWithDelta(6000.00, $result['settlement'], 0.001, 'Výstup 10 000 - vstup 3 000 - vstup 1 000.');
+        $byCode = $this->linesByCode((int) $result['entry_id']);
+        self::assertEqualsWithDelta(7000.00, $byCode['343.000']['debit'], 0.001, 'Čistý obrat dokladů na 343.000 bez bankovní úhrady.');
+        self::assertSame('ok', $this->clearing->status($this->supplierId, self::YEAR, 6)['freshness']);
+    }
+
+    /**
+     * Bankovní zápisy se z obratu vylučují stejným pravidlem na nastavených účtech daně
+     * i na ostatních analytikách 343 ({@see \MyInvoice\Service\Report\Vat343Turnover}):
+     * úhrada daně (jen 343 proti peněžnímu účtu) nikde, daň z bankovního poplatku všude.
+     * Dřív `turnover()` bral bankovní zápisy všechny a `otherVatTurnover()` žádný.
+     */
+    public function testBankEntriesAreExcludedConsistentlyOnAllVatAccounts(): void
+    {
+        $this->accounts->insert($this->supplierId, [
+            'account_code' => '343.000', 'name' => 'DPH z převodu', 'account_type' => 'liability', 'normal_side' => null,
+            'parent_id' => $this->accounts->findByCode($this->supplierId, '343')['id'],
+        ]);
+        $this->bookOutputVat(10000.00, self::YEAR . '-06-10', 900201);
+        // Úhrada daně za minulé období bankou přímo na účet výstupu: vypořádání, ne daň období.
+        $this->posting->postDocument($this->supplierId, 'bank', 900202, [
+            ['account_code' => '343.200', 'side' => 'debit', 'amount' => 4000.00],
+            ['account_code' => '221', 'side' => 'credit', 'amount' => 4000.00],
+        ], ['entry_date' => self::YEAR . '-06-25', 'description' => 'Úhrada DPH']);
+        // Bankovní poplatek s DPH na jiné analytice 343: daň na vstupu za období.
+        $this->posting->postDocument($this->supplierId, 'bank', 900203, [
+            ['account_code' => '568', 'side' => 'debit', 'amount' => 100.00],
+            ['account_code' => '343.000', 'side' => 'debit', 'amount' => 21.00],
+            ['account_code' => '221', 'side' => 'credit', 'amount' => 121.00],
+        ], ['entry_date' => self::YEAR . '-06-26', 'description' => 'Poplatek s DPH']);
+
+        $result = $this->clearing->preview($this->supplierId, self::YEAR, 6);
+
+        self::assertEqualsWithDelta(10000.00, $result['output_vat'], 0.001, 'Úhrada daně bankou obrat výstupu nesnižuje.');
+        self::assertEqualsWithDelta(21.00, $result['input_vat'], 0.001, 'Daň z bankovního poplatku se převádí.');
+        self::assertEqualsWithDelta(9979.00, $result['settlement'], 0.001);
+    }
+
+    /**
+     * Období s deníkem převzatým z jiného programu: DPH vyrovnal (nebo nevyrovnal) zdroj.
+     * Cron ani obnova konceptu přiznání do něj nic nezapíšou; ruční zúčtování projde,
+     * náhled ale nese `taken_over`, aby to bylo vědomé.
+     */
+    public function testAutomaticClearingSkipsPeriodWithTakenOverEntries(): void
+    {
+        $this->bookOutputVat(10000.00, self::YEAR . '-05-10', 900011);
+        $entry = $this->journal->findBySource($this->supplierId, 'manual', 900011);
+        $this->db->pdo()->prepare("INSERT INTO premier_import_map (supplier_id, kind, premier_key, target_id) VALUES (?, 'journal_entry', ?, ?)")
+            ->execute([$this->supplierId, 'synth|ID-05', (int) $entry['id']]);
+
+        foreach ([VatClearingService::TRIGGER_CRON, VatClearingService::TRIGGER_RETURN_DRAFT] as $trigger) {
+            $auto = $this->clearing->postForPeriod($this->supplierId, self::YEAR, 5, ['trigger' => $trigger]);
+            self::assertSame(VatClearingService::STATUS_TAKEN_OVER, $auto['status'], $trigger);
+            self::assertNull($this->journal->findBySource($this->supplierId, VatClearingService::SOURCE_TYPE, (int) $auto['source_id']));
+        }
+
+        $manual = $this->clearing->postForPeriod($this->supplierId, self::YEAR, 5, ['trigger' => VatClearingService::TRIGGER_MANUAL]);
+        self::assertTrue($manual['taken_over']);
+        self::assertSame(VatClearingService::STATUS_POSTED, $manual['status']);
+
+        $this->bookOutputVat(500.00, self::YEAR . '-07-10', 900012);
+        $native = $this->clearing->postForPeriod($this->supplierId, self::YEAR, 7, ['trigger' => VatClearingService::TRIGGER_CRON]);
+        self::assertFalse($native['taken_over']);
+        self::assertSame(VatClearingService::STATUS_POSTED, $native['status'], 'nativní období cron vyrovná dál');
+    }
+
     /** Smysl celé věci: po dokladu jsou vstup i výstup za období nulové. */
     public function testAfterClearingInputAndOutputAreZeroForThePeriod(): void
     {
@@ -184,6 +272,51 @@ final class VatClearingServiceTest extends TestCase
         self::assertEqualsWithDelta(0.0, $this->netCredit('343.200', $from, $to), 0.001, '343.200 je po zúčtování za období nulová.');
         self::assertEqualsWithDelta(0.0, $this->netCredit('343.100', $from, $to), 0.001, '343.100 je po zúčtování za období nulová.');
         self::assertEqualsWithDelta(1260.00, $this->netCredit('343.900', $from, $to), 0.001, 'Na 343.900 zůstal celý závazek k odvodu.');
+    }
+
+    public function testClearsAllVatAccountsAndDetectsReclassificationWithoutTotalChange(): void
+    {
+        $rules = new PostingRuleRepository($this->db);
+        $accounts = ['output.21' => '343.310', 'output.12' => '343.320', 'input.21' => '343.110', 'input.12' => '343.120'];
+        $parent = $this->accounts->findByCode($this->supplierId, '343')['id'];
+        foreach ($accounts as $key => $code) {
+            $this->accounts->insert($this->supplierId, [
+                'account_code' => $code, 'name' => 'Vzorová analytika DPH', 'account_type' => 'liability',
+                'normal_side' => null, 'parent_id' => $parent,
+            ]);
+            $input = str_starts_with($key, 'input.');
+            $rules->upsertOverride($this->supplierId, 'invoice.vat.' . $key, $input ? $code : null, $input ? null : $code, 'Vzorová DPH');
+        }
+        $rules->upsertOverride($this->supplierId, 'invoice.vat.output.15', null, '343.310', 'Druhá sazba na stejném účtu');
+        $date = self::YEAR . '-06-15';
+        $this->bookOutputVat(210, $date, 900101, '343.310');
+        $this->bookOutputVat(120, $date, 900102, '343.320');
+        $this->bookOutputVat(20, $date, 900103);
+        $this->bookInputVat(105, $date, 900104, '343.110');
+        $this->bookInputVat(60, $date, 900105, '343.120');
+        $this->bookInputVat(10, $date, 900106);
+
+        $result = $this->clearing->postForPeriod($this->supplierId, self::YEAR, 6);
+        self::assertSame(VatClearingService::STATUS_POSTED, $result['status']);
+        self::assertSame(350.0, $result['output_vat']);
+        self::assertSame(175.0, $result['input_vat']);
+        self::assertCount(6, $result['accounts_detail']);
+        foreach ([...array_values($accounts), '343.100', '343.200'] as $code) {
+            self::assertEqualsWithDelta(0.0, $this->netCredit($code, self::YEAR . '-06-01', self::YEAR . '-06-30'), 0.001);
+        }
+        self::assertSame(175.0, $this->netCredit('343.900', self::YEAR . '-06-01', self::YEAR . '-06-30'));
+        $status = $this->clearing->status($this->supplierId, self::YEAR, 6);
+        self::assertSame(VatClearingService::FRESHNESS_OK, $status['freshness']);
+        self::assertSame(350.0, $status['run']['output_vat']);
+        self::assertSame(175.0, $status['run']['input_vat']);
+
+        $this->posting->postDocument($this->supplierId, 'manual', 900107, [
+            ['account_code' => '343.310', 'side' => 'debit', 'amount' => 30.0],
+            ['account_code' => '343.320', 'side' => 'credit', 'amount' => 30.0],
+        ], ['entry_date' => $date, 'description' => 'Přeúčtování DPH']);
+        $status = $this->clearing->status($this->supplierId, self::YEAR, 6);
+        self::assertSame($status['output_vat'], $status['posted']['output_vat']);
+        self::assertSame(VatClearingService::FRESHNESS_STALE, $status['freshness']);
     }
 
     /**

@@ -84,6 +84,7 @@ function response(overrides: Partial<PayrollDependantsResponse> = {}): PayrollDe
         other_caregiver_given_name: null,
         other_caregiver_family_name: null,
         other_caregiver_birth_date: null,
+        other_caregiver_birth_number_masked: null,
         effective_from: '2026-01-01',
         effective_to: null,
         superseded_by_id: null,
@@ -127,6 +128,29 @@ function mountWithActions() {
 }
 
 describe('PayrollPersonDependantsPanel', () => {
+  it('posune úpravu nároku do zobrazení i při přepnutí otevřeného editoru', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    const original = HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      await wrapper.find('tbody [aria-expanded]').trigger('click')
+      await wrapper.get('[data-test="edit-dependant-7"]').trigger('click')
+      await flushPromises()
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      await wrapper.findAll('tbody button')
+        .find(button => button.text() === 'payroll.people.dependants.edit_claim')!.trigger('click')
+      await flushPromises()
+      expect(scrollIntoView).toHaveBeenCalledTimes(2)
+      expect((scrollIntoView.mock.contexts[1] as HTMLElement).getAttribute('data-test')).toBe('dependant-editor')
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' })
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+      wrapper.unmount()
+    }
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.personDependants.mockResolvedValue(response())
@@ -160,6 +184,32 @@ describe('PayrollPersonDependantsPanel', () => {
     expect(blockers.text()).toContain(
       'payroll.people.dependants.blockers.shared_household_unconfirmed',
     )
+  })
+
+  /**
+   * Otázka „vyživuje tytéž děti i jiná osoba" je označená jako povinná, ale
+   * „Zatím nerozhodnuto" uložit jde. Formulář i seznam nároků proto říkají,
+   * že do rozhodnutí se měsíční hlášení nesestaví; uložení to nebrání.
+   */
+  it('u nerozhodnuté otázky k dětem upozorní, že hlášení nepůjde sestavit, a nechá uložit', async () => {
+    mocks.createPersonDependantClaim.mockResolvedValue(response())
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('tbody [aria-expanded]').trigger('click')
+
+    expect(wrapper.get('[data-test="claim-caregiver-undecided-91"]').text())
+      .toContain('payroll.people.dependants.form.other_household_caregiver_undecided')
+
+    await wrapper.find('[data-test="add-claim-7"]').trigger('click')
+    expect(wrapper.get('[data-test="claim-caregiver-undecided"]').text())
+      .toContain('payroll.people.dependants.form.other_household_caregiver_undecided')
+    await wrapper.find('[data-test="claim-effective-from"]').setValue('2026-01-01')
+    await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
+    await flushPromises()
+
+    expect(mocks.createPersonDependantClaim).toHaveBeenCalledWith(21, 7, expect.objectContaining({
+      other_household_caregiver_status: 'unknown',
+    }))
   })
 
   it('saves a new claim through a single save button', async () => {
@@ -237,6 +287,56 @@ describe('PayrollPersonDependantsPanel', () => {
     }))
   })
 
+  it('u nového držitele ZTP/P vyžaduje den přiznání průkazu a pošle ho', async () => {
+    mocks.createPersonDependant.mockResolvedValue(response())
+    const wrapper = mountWithActions()
+    await flushPromises()
+    await wrapper.find('[data-test="add-dependant"]').trigger('click')
+
+    const dates = wrapper.findAll('[data-test="dependant-editor"] input[type="date"]')
+    await dates[0].setValue('2019-02-02')
+    await wrapper.find('[data-test="dependant-full-name"]').setValue('Adam Testovací')
+    expect(wrapper.find('[data-test="dependant-ztp-p-granted"]').exists()).toBe(false)
+    await wrapper.find('[data-test="dependant-ztp-p"]').setValue(true)
+    expect(wrapper.find('[data-test="dependant-ztp-p-granted-missing"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
+    await flushPromises()
+    expect(mocks.createPersonDependant).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="dependant-error"]').text())
+      .toContain('payroll.people.dependants.ztp_p_grant.required')
+
+    await wrapper.find('[data-test="dependant-ztp-p-granted-on"]').setValue('2026-05-12')
+    await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
+    await flushPromises()
+    expect(mocks.createPersonDependant).toHaveBeenCalledWith(21, expect.objectContaining({
+      ztp_p: true,
+      ztp_p_granted_on: '2026-05-12',
+    }))
+  })
+
+  it('u nároku se ZTP/P před měsícem přiznání předem řekne, že se nárok rozdělí', async () => {
+    const base = response()
+    mocks.personDependants.mockResolvedValue(response({
+      dependants: [{
+        ...base.dependants[0],
+        ztp_p: true,
+        ztp_p_granted_on: '2026-05-12',
+        ztp_p_double_from: '2026-06-01',
+        claims: [],
+      }],
+    }))
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('tbody [aria-expanded]').trigger('click')
+    await wrapper.find('[data-test="add-claim-7"]').trigger('click')
+    await wrapper.find('[data-test="claim-effective-from"]').setValue('2026-01-01')
+
+    expect(wrapper.find('[data-test="claim-ztp-p-split"]').exists()).toBe(true)
+    await wrapper.find('[data-test="claim-effective-from"]').setValue('2026-06-01')
+    expect(wrapper.find('[data-test="claim-ztp-p-split"]').exists()).toBe(false)
+  })
+
   it('surfaces the API validation message instead of a generic failure', async () => {
     mocks.createPersonDependantClaim.mockRejectedValue({
       response: { data: { error: { code: 'validation_failed', message: 'Pořadí dítěte 1 už je obsazené.' } } },
@@ -267,6 +367,7 @@ describe('PayrollPersonDependantsPanel', () => {
     await wrapper.find('[data-test="claim-caregiver-given-name"]').setValue('Petr')
     await wrapper.find('[data-test="claim-caregiver-family-name"]').setValue('Novák')
     await wrapper.find('[data-test="claim-caregiver-birth-date"]').setValue('1990-04-11')
+    await wrapper.find('[data-test="claim-caregiver-birth-number"]').setValue(' 900411/0006 ')
     await wrapper.find('[data-test="claim-effective-from"]').setValue('2026-01-01')
     await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
     await flushPromises()
@@ -279,6 +380,7 @@ describe('PayrollPersonDependantsPanel', () => {
       other_caregiver_given_name: 'Petr',
       other_caregiver_family_name: 'Novák',
       other_caregiver_birth_date: '1990-04-11',
+      other_caregiver_birth_number: '900411/0006',
       ztp_p: false,
     }))
   })
@@ -298,6 +400,74 @@ describe('PayrollPersonDependantsPanel', () => {
     const claim = wrapper.find('[data-test="claim-91"]')
     expect(claim.text()).toContain('payroll.people.dependants.order_claimed_by_other')
     expect(claim.text()).toContain('payroll.people.dependants.credit_claimed_by_other')
+  })
+
+  describe('měsíc události podle § 35c odst. 10 ZDP', () => {
+    function withChild(overrides: Partial<PayrollDependantsResponse['dependants'][number]>) {
+      const base = response()
+      base.dependants[0] = { ...base.dependants[0], ...overrides, claims: [] }
+      mocks.personDependants.mockResolvedValue(base)
+    }
+
+    async function openNewClaim() {
+      mocks.createPersonDependantClaim.mockResolvedValue(response())
+      const wrapper = mountPanel()
+      await flushPromises()
+      await wrapper.find('tbody [aria-expanded]').trigger('click')
+      await wrapper.find('[data-test="add-claim-7"]').trigger('click')
+      return wrapper
+    }
+
+    it('dítě narozené 15. 5. má nárok předvyplněný od května', async () => {
+      withChild({ birth_date: '2026-05-15', existence_from: '2026-05-15' })
+      const wrapper = await openNewClaim()
+
+      expect((wrapper.find('[data-test="claim-effective-from"]').element as HTMLInputElement).value)
+        .toBe('01. 05. 2026')
+      expect(wrapper.find('[data-test="claim-from-too-early"]').exists()).toBe(false)
+      expect(wrapper.find('[data-test="claim-from-hint"]').exists()).toBe(true)
+
+      await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
+      await flushPromises()
+      expect(mocks.createPersonDependantClaim).toHaveBeenCalledWith(21, 7, expect.objectContaining({
+        effective_from: '2026-05-01',
+      }))
+    })
+
+    it('osvojené dítě dostane důvod osvojení a nárok od měsíce osvojení', async () => {
+      withChild({ relation: 'child_adopted', existence_from: '2026-05-15' })
+      const wrapper = await openNewClaim()
+
+      expect((wrapper.find('[data-test="claim-effective-from"]').element as HTMLInputElement).value)
+        .toBe('01. 05. 2026')
+      await wrapper.find('[data-test="dependant-editor"]').trigger('submit')
+      await flushPromises()
+      expect(mocks.createPersonDependantClaim).toHaveBeenCalledWith(21, 7, expect.objectContaining({
+        claim_reason: 'adoption',
+        effective_from: '2026-05-01',
+      }))
+    })
+
+    it('přestěhování v průběhu měsíce bez události začíná až dalším měsícem', async () => {
+      withChild({ relation: 'child_of_spouse', existence_from: '2026-05-15' })
+      const wrapper = await openNewClaim()
+
+      expect((wrapper.find('[data-test="claim-effective-from"]').element as HTMLInputElement).value)
+        .toBe('01. 06. 2026')
+      await wrapper.find('[data-test="claim-effective-from"]').setValue('2026-05-01')
+      expect(wrapper.find('[data-test="claim-from-too-early"]').exists()).toBe(true)
+    })
+
+    it('konec studia 15. 6. předvyplní konec nároku koncem června', async () => {
+      withChild({ birth_date: '2004-03-03', existence_from: '2004-03-03', existence_to: '2026-06-15' })
+      const wrapper = await openNewClaim()
+
+      expect((wrapper.find('[data-test="claim-effective-to"]').element as HTMLInputElement).value)
+        .toBe('30. 06. 2026')
+      expect(wrapper.find('[data-test="claim-to-too-late"]').exists()).toBe(false)
+      await wrapper.find('[data-test="claim-effective-to"]').setValue('2026-07-31')
+      expect(wrapper.find('[data-test="claim-to-too-late"]').exists()).toBe(true)
+    })
   })
 
   it('hides write actions without permission', async () => {

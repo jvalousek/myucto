@@ -8,6 +8,8 @@ use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\Payroll\PayrollPostingReconciliationRepository;
 use MyInvoice\Repository\Payroll\PayrollStatutoryResultRepository;
 use MyInvoice\Service\Payroll\ControlTotals\PayrollControlTotalsService;
+use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
+use MyInvoice\Service\Payroll\Travel\BusinessTripMaterializer;
 
 /**
  * MZ-18-W07 — odvozený read model, nic nemění. Pro dané období porovná tři
@@ -180,7 +182,9 @@ final class PayrollPostingReconciliationService
          * Závazky, které se PLATÍ, ale ÚČTUJÍ se mimo mzdový můstek: zákonné
          * pojištění odpovědnosti zaměstnavatele (§ 205d zákoníku práce, vyhl.
          * 125/1993 Sb.) a benefity placené třetí straně. Účtují se vlastním
-         * dokladem (přijatá faktura, interní doklad), takže mzdová ani deníková
+         * dokladem (přijatá faktura, interní doklad; pojištění odpovědnosti
+         * vlastním předpisem `payroll_accident_insurance` za čtvrtletí, ne
+         * zápisem revize), takže mzdová ani deníková
          * strana tu být NEMŮŽE — kdyby se doplnila kategorie s porovnáním,
          * vyrobila by trvalý falešný rozdíl. Vykazují se proto jmenovitě jako
          * NEÚČTOVANÉ; účetní tak vidí, že o nich modul ví, a nehledá je jinde.
@@ -295,6 +299,17 @@ final class PayrollPostingReconciliationService
         $resultSnapshot = $this->verifiedResultSnapshot($revision);
         $inputSnapshot = $this->verifiedInputSnapshot($revision);
         $enforcementTotal = $this->enforcementWithheldTotal($resultSnapshot);
+        // Paušál plátce mzdy (§ 270 odst. 2 o. s. ř.) se oprávněnému neposílá.
+        // U revize, jejíž snapshot nese výnosový účet paušálu, ho můstek z 379
+        // převede na výnos — závazek vůči oprávněným je pak sraženo MÍNUS
+        // paušál, stejně jako platební strana. Starší revize zůstávají beze změny.
+        $employerAccounts = $inputSnapshot['employer']['accounting_accounts'] ?? [];
+        $enforcementPayable = PayrollAccountingDefaults::snapshotAllowsSplit(
+            is_array($employerAccounts) ? $employerAccounts : [],
+            'enforcement_fee_revenue_credit',
+        )
+            ? $enforcementTotal - $this->enforcementFeeTotal($resultSnapshot)
+            : $enforcementTotal;
         $employerContributions = $this->employerContributions(
             $supplierId,
             $revision['id'],
@@ -317,8 +332,13 @@ final class PayrollPostingReconciliationService
             // se náklad zaúčtoval podruhé. Porovnává se proto ÚČTOVATELNÁ
             // hrubá mzda; vyloučená částka nemizí, vykazuje ji informativní
             // kategorie `non_monetary_neutral`.
+            //
+            // Odpočet zálohy na pracovní cestu je v kontrolním součtu záporná
+            // složka, ale hrubou mzdou ani nákladem není — můstek ho účtuje
+            // mimo nákladové účty (MD 331 / D 335). Vrací se proto zpátky.
             'gross_wages' => (int) $controlTotals->company['source_amount_minor']
-                - $nonMonetaryNeutral,
+                - $nonMonetaryNeutral
+                - $this->travelAdvanceOffsetTotal($resultSnapshot),
             'employer_contributions' => $employerContributions,
             'social_health_insurance' =>
                 ($liabilitiesByKind['social_insurance'] ?? 0)
@@ -333,7 +353,7 @@ final class PayrollPostingReconciliationService
                 + ($liabilitiesByKind['withholding_tax'] ?? 0)
                 - $taxBonusReceivable,
             'other_deductions' => $liabilitiesByKind['standard_deduction'] ?? 0,
-            'enforcement' => $enforcementTotal,
+            'enforcement' => $enforcementPayable,
             // Zápočet na účet společníka se nevyplácí ani nezůstává na 331/366 —
             // deník i platební strana jsou o něj nižší. Vlastní kategorie
             // `partner_settlement` ho vykazuje a porovnává samostatně.
@@ -520,6 +540,18 @@ final class PayrollPostingReconciliationService
      */
     private function enforcementWithheldTotal(array $decoded): int
     {
+        return $this->enforcementResultSum($decoded, 'total_withheld_minor_units');
+    }
+
+    /** @param array<string,mixed> $decoded ověřený výsledný snapshot revize */
+    private function enforcementFeeTotal(array $decoded): int
+    {
+        return $this->enforcementResultSum($decoded, 'employer_flat_fee_minor_units');
+    }
+
+    /** @param array<string,mixed> $decoded */
+    private function enforcementResultSum(array $decoded, string $field): int
+    {
         if (!is_array($decoded['people'] ?? null)) {
             throw new \UnexpectedValueException(
                 'Výsledný snapshot revize nemá seznam osob.',
@@ -541,7 +573,7 @@ final class PayrollPostingReconciliationService
             if (!is_array($result) || ($result['status'] ?? null) !== 'supported') {
                 continue;
             }
-            $withheld = $result['total_withheld_minor_units'] ?? null;
+            $withheld = $result[$field] ?? null;
             if (!is_int($withheld) || $withheld < 0) {
                 throw new \UnexpectedValueException(
                     'Exekuční výsledek osoby má neplatnou částku.',
@@ -694,6 +726,35 @@ final class PayrollPostingReconciliationService
         return $total;
     }
 
+    /**
+     * Součet odpočtů záloh na pracovní cesty (záporné číslo, nebo nula).
+     *
+     * @param array<string,mixed> $decoded ověřený výsledný snapshot revize
+     */
+    private function travelAdvanceOffsetTotal(array $decoded): int
+    {
+        $total = 0;
+        foreach ($this->objectList($decoded['people'] ?? null) as $person) {
+            foreach ($this->objectList($person['employments'] ?? null) as $employment) {
+                foreach ($this->objectList($employment['inputs'] ?? null) as $input) {
+                    if (($input['component_code'] ?? null)
+                        !== BusinessTripMaterializer::COMPONENT_ADVANCE
+                    ) {
+                        continue;
+                    }
+                    $source = is_array($input['totals'] ?? null)
+                        ? ($input['totals']['source_amount_minor'] ?? null)
+                        : null;
+                    if (is_int($source)) {
+                        $total += $source;
+                    }
+                }
+            }
+        }
+
+        return $total;
+    }
+
     /** @return list<array<string,mixed>> */
     private function objectList(mixed $value): array
     {
@@ -718,8 +779,11 @@ final class PayrollPostingReconciliationService
         }
         foreach ($rows as $row) {
             foreach (self::CATEGORIES as $key => $definition) {
+                // Účtotvorná dimenze (Firma → Dimenze) může alokaci na syntetiku (518)
+                // zaúčtovat na její analytiku (518.100) — deník se pak páruje přes syntetiku.
                 $matchesGrossAllocation = $key === 'gross_wages'
-                    && isset($grossDebitAccountSet[$row['account_code']]);
+                    && (isset($grossDebitAccountSet[$row['account_code']])
+                        || isset($grossDebitAccountSet[$row['prefix']]));
                 if (!$matchesGrossAllocation
                     && !in_array($row['prefix'], $definition['prefixes'], true)
                 ) {

@@ -11,10 +11,27 @@ use PHPUnit\Framework\TestCase;
 
 final class RoutePermissionMapTest extends TestCase
 {
+    public function testNaceCodebookSupportsEetSettingsWithoutCompanySettings(): void
+    {
+        $map = new RoutePermissionMap();
+        $read = $map->match('GET', '/api/settings/nace-codes');
+
+        self::assertSame('settings.company', $read?->key);
+        self::assertSame(AccessLevel::READ, $read?->minimum);
+        self::assertSame(['eet.settings'], $read?->alternativeKeys);
+        self::assertSame([], $map->match('GET', '/api/settings/supplier')?->alternativeKeys);
+        self::assertSame([], $map->match('PUT', '/api/settings/nace-codes')?->alternativeKeys);
+    }
+
     public function testSpecificActionsPrecedeModuleFallbacks(): void
     {
         $map = new RoutePermissionMap();
         $cases = [
+            ['POST', '/api/stock/items/7/serial-assignments', 'stock.documents.write', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/invoice-defaults', 'settings.invoice_defaults', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/invoice-defaults', 'settings.invoice_defaults', AccessLevel::WRITE],
+            ['POST', '/api/accounting/assets/7/depreciation/revision', 'assets.depreciation', AccessLevel::WRITE],
+            ['POST', '/api/accounting/assets/7/depreciation/revision/preview', 'assets.depreciation', AccessLevel::WRITE],
             ['POST', '/api/recurring/7/reschedule', 'recurring', AccessLevel::WRITE],
             ['POST', '/api/invoices/7/issue', 'invoices.issue', AccessLevel::WRITE],
             ['POST', '/api/invoices/7/send', 'invoices.send', AccessLevel::WRITE],
@@ -22,36 +39,98 @@ final class RoutePermissionMapTest extends TestCase
             ['POST', '/api/invoices/bulk-reissue', 'invoices.clone', AccessLevel::WRITE],
             ['DELETE', '/api/invoices/7', 'invoices.delete', AccessLevel::WRITE],
             ['GET', '/api/invoices/7', 'invoices', AccessLevel::READ],
+            ['GET', '/api/invoices/7/tax-document-advance-candidates', 'invoices', AccessLevel::READ],
+            ['POST', '/api/invoices/7/tax-document-advance', 'invoices', AccessLevel::WRITE],
+            ['DELETE', '/api/invoices/7/tax-document-advance', 'invoices', AccessLevel::WRITE],
             ['GET', '/api/purchase-invoices/payment-orders/history', 'purchase_invoices.payment_orders', AccessLevel::READ],
             ['POST', '/api/purchase-invoices/scan-inbox', 'purchase_invoices.scan', AccessLevel::WRITE],
             ['POST', '/api/purchase-invoices/import-structured', 'purchase_invoices.create', AccessLevel::WRITE],
+            ['POST', '/api/purchase-invoices/import-ai', 'purchase_invoices.extract', AccessLevel::WRITE],
             ['GET', '/api/purchase-invoice-submissions', 'documents.inbox', AccessLevel::READ],
             ['POST', '/api/purchase-invoice-submissions', 'documents.inbox', AccessLevel::WRITE],
             ['DELETE', '/api/purchase-invoice-submissions/7', 'documents.inbox.delete', AccessLevel::WRITE],
             ['GET', '/api/purchase-invoice-submissions/7/preview', 'documents.inbox', AccessLevel::READ],
+            ['GET', '/api/purchase-invoice-submissions/email-status', 'documents.inbox', AccessLevel::READ],
+            ['POST', '/api/purchase-invoice-submissions/email-oversized/7/dismiss', 'documents.inbox', AccessLevel::WRITE],
             ['POST', '/api/purchase-invoice-submissions/7/extract', 'documents.inbox', AccessLevel::WRITE],
-            ['GET', '/api/portal/purchase-invoice-submissions', 'documents.submit', AccessLevel::READ],
+            ['GET', '/api/portal/purchase-invoice-submissions', 'documents.submit', AccessLevel::WRITE],
+            ['GET', '/api/portal/purchase-invoice-submissions/7/preview', 'documents.submit', AccessLevel::WRITE],
             ['POST', '/api/portal/purchase-invoice-submissions/7/resubmit', 'documents.submit', AccessLevel::WRITE],
             ['GET', '/api/portal/document-requests', 'documents.submit', AccessLevel::READ],
             ['POST', '/api/portal/document-requests/7/upload', 'documents.submit', AccessLevel::WRITE],
             ['DELETE', '/api/purchase-invoices/7/link-advance', 'purchase_invoices', AccessLevel::WRITE],
             ['DELETE', '/api/purchase-invoices/7/advance-suggestion', 'purchase_invoices', AccessLevel::WRITE],
             ['DELETE', '/api/purchase-invoices/7/pdf', 'purchase_invoices', AccessLevel::WRITE],
+            // Schvalování manažerem střediska (F6): rozhodnutí stačí na úrovni čtení,
+            // aby šlo oprávnění dát i roli jen pro čtení.
+            ['GET', '/api/purchase-invoice-approvals', 'purchase_invoices.approve', AccessLevel::READ],
+            ['GET', '/api/purchase-invoice-approvals/count', 'purchase_invoices.approve', AccessLevel::READ],
+            ['POST', '/api/purchase-invoice-approvals/7/decide', 'purchase_invoices.approve', AccessLevel::READ],
+            ['POST', '/api/purchase-invoice-approvals/7/remind', 'purchase_invoices.transition', AccessLevel::WRITE],
+            ['GET', '/api/purchase-invoices/7/approvals', 'purchase_invoices', AccessLevel::READ],
+            ['POST', '/api/purchase-invoices/7/approvals/request', 'purchase_invoices.transition', AccessLevel::WRITE],
+            ['POST', '/api/purchase-invoices/7/approvals/cancel', 'purchase_invoices.transition', AccessLevel::WRITE],
+            ['GET', '/api/projects/7/work-report-link', 'clients.public_links', AccessLevel::READ],
+            ['GET', '/api/projects/7/work-report-link/recipients', 'clients.public_links', AccessLevel::READ],
+            ['POST', '/api/projects/7/work-report-link/send', 'clients.public_links', AccessLevel::WRITE],
+            ['DELETE', '/api/projects/7/work-report-link', 'clients.public_links', AccessLevel::WRITE],
             ['GET', '/api/clients/7/work-report-link', 'clients.public_links', AccessLevel::READ],
             ['POST', '/api/clients/7/work-report-link/send', 'clients.public_links', AccessLevel::WRITE],
             ['GET', '/api/reports/monthly-export/preview', 'reports.export', AccessLevel::READ],
             ['POST', '/api/reports/monthly-export/start', 'reports.export', AccessLevel::WRITE],
             ['POST', '/api/reports/monthly-export/jobs/7/cancel', 'reports.export', AccessLevel::WRITE],
             ['DELETE', '/api/reports/monthly-export/jobs/7', 'reports.export', AccessLevel::WRITE],
-            ['GET', '/api/reports/submissions/settings', 'reports.submit', AccessLevel::WRITE],
+            ['GET', '/api/reports/submissions/settings', 'reports.submit', AccessLevel::READ],
             ['GET', '/api/reports/submissions/7/artifacts/9/download', 'reports.export', AccessLevel::READ],
             ['POST', '/api/accounting/periods/4/close', 'accounting.periods.close', AccessLevel::WRITE],
             ['POST', '/api/accounting/assets/4/dispose', 'assets.dispose', AccessLevel::WRITE],
             ['POST', '/api/accounting/cash-documents', 'cash.document.write', AccessLevel::WRITE],
+            ['GET', '/api/property/service-lifecycles', 'property', AccessLevel::READ],
+            ['GET', '/api/property/service-lifecycles/choices', 'property', AccessLevel::READ],
+            ['GET', '/api/property/service-lifecycles/sources/estimates', 'property', AccessLevel::READ],
+            ['GET', '/api/property/service-lifecycles/7', 'property', AccessLevel::READ],
+            ['POST', '/api/property/service-lifecycles/preview/start', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/preview/start_opening', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/preview/unwind', 'property.settlements.unwind', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/preview/finalize', 'property.settlements.post', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/commands/start', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/commands/start_opening', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/commands/unwind', 'property.settlements.unwind', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/policies', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-settlements/12/objections', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-settlements/objections/3/resolve', 'property.settlements.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/service-lifecycles/commands/finalize', 'property.settlements.post', AccessLevel::WRITE],
+            ['GET', '/api/property/payments/debts', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/debts/7', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/source', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/candidates', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/context', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/history', 'property', AccessLevel::READ],
+            ['GET', '/api/property/payments/card', 'property', AccessLevel::READ],
+            ['POST', '/api/property/payments/source-revisions/preview', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/source-revisions/confirm', 'property.payments.post', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/preview', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/confirm', 'property.payments.post', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/debts/register', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/debts/7/accessories', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/credits/7/reserve', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/reservations/7/cancel', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/reservations/7/cancel-submission', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/reservations/abo/preview', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/reservations/abo/confirm', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/reservations/abo/9/download', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/setoffs/preview', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/setoffs/confirm', 'property.payments.post', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/corrections/preview', 'property.payments.manage', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/corrections/confirm', 'property.payments.post', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/operations/7/reverse', 'property.payments.reverse', AccessLevel::WRITE],
+            ['POST', '/api/property/payments/corrections/7/reverse', 'property.payments.reverse', AccessLevel::WRITE],
             ['GET', '/api/accounting/bank-accounts', 'accounting', AccessLevel::READ],
             ['PATCH', '/api/accounting/bank-accounts/7', 'accounting', AccessLevel::WRITE],
             ['GET', '/api/accounting/bank-posting-unposted', 'bank.rules', AccessLevel::READ],
             ['GET', '/api/accounting/bank-posting-unposted/count', 'bank.rules', AccessLevel::READ],
+            // #136: přehled všech pohybů patří k výpisům, ne k účetnictví.
+            ['GET', '/api/bank-transactions', 'bank', AccessLevel::READ],
             // §DM — pravidla klasifikace výdaje spadají pod fallback `accounting`; role
             // „client" ho nemá, takže na ně (včetně GETů bez self-checku v Action) nedosáhne.
             ['GET', '/api/accounting/expense-rules', 'accounting', AccessLevel::READ],
@@ -63,6 +142,8 @@ final class RoutePermissionMapTest extends TestCase
             ['POST', '/api/accounting/setup-assistant/analysis', 'accounting.templates', AccessLevel::WRITE],
             ['PUT', '/api/accounting/setup-assistant/runs/7/proposals/9', 'accounting.templates', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/runs/7/approve', 'accounting.templates', AccessLevel::WRITE],
+            ['POST', '/api/accounting/setup-assistant/runs/7/approval-preview', 'accounting.templates', AccessLevel::WRITE],
+            ['POST', '/api/accounting/setup-assistant/runs/7/reject', 'accounting.templates', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/bundles/7/reclassification', 'accounting.journal.post', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/jobs/7/cancel', 'accounting', AccessLevel::READ],
             ['POST', '/api/accounting/setup-assistant/jobs/7/rollback', 'accounting.journal.post', AccessLevel::WRITE],
@@ -77,20 +158,35 @@ final class RoutePermissionMapTest extends TestCase
             // Klientsky delegovatelná provozní nastavení mají vlastní přesný allowlist.
             // Nikdy nesmí propadnout na široké settings.company.write, které otevírá
             // i daňové, účetní a právně významné údaje dodavatele.
-            ['GET', '/api/settings/client/email-profiles', 'settings.company', AccessLevel::WRITE],
-            ['POST', '/api/settings/client/email-profiles', 'settings.company', AccessLevel::WRITE],
-            ['POST', '/api/settings/client/email-profiles/7/imap-test', 'settings.company', AccessLevel::WRITE],
-            ['GET', '/api/settings/client/branding', 'settings.company', AccessLevel::WRITE],
-            ['PUT', '/api/settings/client/branding', 'settings.company', AccessLevel::WRITE],
-            ['POST', '/api/settings/client/branding/profiles/7/logo', 'settings.company', AccessLevel::WRITE],
-            ['GET', '/api/settings/client/payment-qr', 'settings.company', AccessLevel::WRITE],
-            ['PUT', '/api/settings/client/payment-qr', 'settings.company', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/signing', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/signing/profiles', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/signing/profiles/7/credentials/certificate', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/signing/profiles/7/credentials/certificate', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['DELETE', '/api/settings/client/signing/profiles/7', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/pdf-signing', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/pdf-signing/output-settings', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/pdf-signing/test', 'settings.signing_profiles', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/email-profiles', 'settings.email_profiles', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/email-profiles', 'settings.email_profiles', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/email-templates', 'settings.email_templates', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/email-templates/invoice_send/cs', 'settings.email_templates', AccessLevel::WRITE],
+            ['DELETE', '/api/settings/client/email-templates/invoice_send/en', 'settings.email_templates', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/email-templates/invoice_send/cs/preview', 'settings.email_templates', AccessLevel::WRITE],
+            ['GET', '/api/settings/email-templates', 'settings.email_templates', AccessLevel::WRITE],
+            ['POST', '/api/settings/email-templates/invoice_send/cs/preview', 'settings.email_templates', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/email-profiles/7/imap-test', 'settings.email_profiles', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/branding', 'settings.branding', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/branding', 'settings.branding', AccessLevel::WRITE],
+            ['POST', '/api/settings/client/branding/profiles/7/logo', 'settings.branding', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/payment-qr', 'settings.payment_qr', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/payment-qr', 'settings.payment_qr', AccessLevel::WRITE],
             ['PUT', '/api/settings/supplier', 'settings.company.write', AccessLevel::WRITE],
             ['GET', '/api/settings/accounting-activation/status', 'settings.company', AccessLevel::READ],
             ['POST', '/api/settings/accounting-activation/start', 'accounting.periods.manage', AccessLevel::WRITE],
-            ['GET', '/api/price-list-items', 'invoices', AccessLevel::READ],
-            ['GET', '/api/price-list-items/7/resolve', 'invoices', AccessLevel::READ],
+            ['GET', '/api/price-list-items', 'price_list', AccessLevel::READ],
+            ['GET', '/api/price-list-items/7/resolve', 'price_list', AccessLevel::READ],
             ['GET', '/api/bank-statements/7/match-suggestions', 'bank', AccessLevel::READ],
+            ['GET', '/api/bank-match-suggestions', 'bank', AccessLevel::READ],
             ['POST', '/api/bank-match-suggestions/7/accept', 'bank.match', AccessLevel::WRITE],
             ['POST', '/api/bank-match-suggestions/7/reject', 'bank.match', AccessLevel::WRITE],
             ['GET', '/api/payroll/capabilities', 'payroll', AccessLevel::READ],
@@ -145,6 +241,9 @@ final class RoutePermissionMapTest extends TestCase
             ['GET', '/api/payroll/submissions/42/jmhz-content-correction', 'payroll.submissions', AccessLevel::WRITE],
             ['GET', '/api/payroll/submissions/42/jmhz-content-correction-preparations', 'payroll.submissions', AccessLevel::WRITE],
             ['POST', '/api/payroll/submissions/42/jmhz-content-correction', 'payroll.submissions', AccessLevel::WRITE],
+            ['GET', '/api/payroll/submissions/jmhz-post20/42', 'payroll.submissions', AccessLevel::READ],
+            ['GET', '/api/payroll/submissions/42/jmhz-zero-amendment', 'payroll.submissions', AccessLevel::WRITE],
+            ['POST', '/api/payroll/submissions/42/jmhz-zero-amendment', 'payroll.submissions', AccessLevel::WRITE],
             ['GET', '/api/payroll/submissions/42', 'payroll.submissions', AccessLevel::READ],
             ['GET', '/api/payroll/submissions/health-overviews/42', 'payroll.submissions', AccessLevel::READ],
             ['GET', '/api/payroll/submissions/health-overviews/42/111/download', 'payroll.submissions', AccessLevel::READ],
@@ -194,6 +293,14 @@ final class RoutePermissionMapTest extends TestCase
             ['GET', '/api/payroll/documents/annual', 'payroll.documents', AccessLevel::READ],
             ['POST', '/api/payroll/people/7/documents/payroll-sheet/2026', 'payroll.documents', AccessLevel::WRITE],
             ['POST', '/api/payroll/runs/7/revisions/9/documents/monthly-bundle', 'payroll.documents', AccessLevel::WRITE],
+            ['GET', '/api/payroll/employments/7/termination', 'payroll.employment.write', AccessLevel::READ],
+            ['PUT', '/api/payroll/employments/7/termination', 'payroll.employment.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/employments/7/termination/leave-settlement', 'payroll.employment.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/employments/7/termination/leave-settlement/reverse', 'payroll.employment.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/employments/7/termination/severance-input', 'payroll.employment.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/employments/7/termination/survivors', 'payroll.employment.write', AccessLevel::WRITE],
+            ['DELETE', '/api/payroll/employments/7/termination/survivors/3', 'payroll.employment.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/employments/7/termination/death-tax-assessment', 'payroll.employment.write', AccessLevel::WRITE],
             ['GET', '/api/payroll/employments/7/documents/exit', 'payroll.documents', AccessLevel::READ],
             ['POST', '/api/payroll/employments/7/documents/exit/employment-certificate', 'payroll.documents', AccessLevel::WRITE],
             ['POST', '/api/payroll/employments/7/documents/exit/average-earnings-certificate', 'payroll.documents', AccessLevel::WRITE],
@@ -247,7 +354,7 @@ final class RoutePermissionMapTest extends TestCase
             ['GET', '/api/admin/imports/idoklad/credentials', 'utilities.import', AccessLevel::WRITE],
             ['PUT', '/api/admin/imports/fakturoid/credentials', 'utilities.import', AccessLevel::WRITE],
             ['DELETE', '/api/admin/imports/idoklad/credentials', 'utilities.import', AccessLevel::WRITE],
-            ['POST', '/api/admin/imports/ai-extract-pdf', 'purchase_invoices.scan', AccessLevel::WRITE],
+            ['POST', '/api/admin/imports/ai-extract-pdf', 'purchase_invoices.extract', AccessLevel::WRITE],
             ['POST', '/api/admin/imports/ai-extract-pdf-issued', 'invoices.create', AccessLevel::WRITE],
         ] as [$method, $path, $key, $level]) {
             $match = $map->match($method, $path);
@@ -255,6 +362,20 @@ final class RoutePermissionMapTest extends TestCase
             self::assertSame($key, $match?->key, "$method $path");
             self::assertSame($level, $match?->minimum, "$method $path");
         }
+    }
+
+    public function testStereoNxJsonAndPdfProtocolsUseReadImportPermission(): void
+    {
+        $map = new RoutePermissionMap();
+        $base = '/api/admin/imports/stereo-nx/uploads/' . str_repeat('a', 32) . '/runs/42';
+        foreach ([$base, $base . '/pdf'] as $path) {
+            $match = $map->match('GET', $path);
+            self::assertSame(RoutePermissionMap::PERMISSION, $match?->kind, $path);
+            self::assertSame('utilities.import', $match?->key, $path);
+            self::assertSame(AccessLevel::READ, $match?->minimum, $path);
+        }
+        self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('POST', $base . '/pdf')?->kind);
+        self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('GET', $base . '/pdf/extra')?->kind);
     }
 
     /** Klíče z admin výjimek musí existovat v katalogu — jinak by je nešlo v rolích nastavit. */
@@ -271,6 +392,21 @@ final class RoutePermissionMapTest extends TestCase
         ] as [$method, $path]) {
             $key = (string) $map->match($method, $path)?->key;
             self::assertTrue($catalog->has($key), "$method $path → $key");
+        }
+    }
+
+    /** Stav AI pro vytěžení má stejné právo jako samotné vytěžení dané strany dokladů. */
+    public function testAiExtractionStatusUsesExtractionPermission(): void
+    {
+        $map = new RoutePermissionMap();
+        foreach ([
+            '/api/admin/imports/ai-extract-pdf/status' => 'purchase_invoices.extract',
+            '/api/admin/imports/ai-extract-pdf-issued/status' => 'invoices.create',
+        ] as $path => $key) {
+            $rule = $map->match('GET', $path);
+            self::assertSame(RoutePermissionMap::PERMISSION, $rule?->kind, $path);
+            self::assertSame($key, $rule->key, $path);
+            self::assertSame(AccessLevel::WRITE, $rule->minimum, $path);
         }
     }
 
@@ -297,9 +433,27 @@ final class RoutePermissionMapTest extends TestCase
             ['PUT', '/api/admin/imports/ai/credentials'],
             ['DELETE', '/api/admin/imports/anthropic/credentials'],
             ['POST', '/api/admin/imports/ai/credentials/test'],
+            ['POST', '/api/admin/imports/ai/ollama/models'],
         ] as [$method, $path]) {
             self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match($method, $path)?->kind, "$method $path");
         }
+    }
+
+    /**
+     * Seznam modelů Ollamy otevírá spojení ze serveru na zadanou adresu. Jako GET by ho
+     * spustil i podvržený odkaz (SameSite=Lax cookie, CSRF kontrola jen pro ne-GET).
+     */
+    public function testOllamaModelsRouteIsPostOnly(): void
+    {
+        $app = \Slim\Factory\AppFactory::create();
+        \MyInvoice\Routes::register($app);
+        $methods = [];
+        foreach ($app->getRouteCollector()->getRoutes() as $route) {
+            if ($route->getPattern() === '/api/admin/imports/ai/ollama/models') {
+                $methods = array_merge($methods, $route->getMethods());
+            }
+        }
+        self::assertSame(['POST'], $methods);
     }
 
     public function testApprovalInboxUsesCompanyPermission(): void
@@ -334,8 +488,10 @@ final class RoutePermissionMapTest extends TestCase
     {
         $map = new RoutePermissionMap();
         self::assertSame(RoutePermissionMap::ADMIN_PLUS, $map->match('POST', '/api/suppliers')?->kind);
+        self::assertSame(RoutePermissionMap::ADMIN_PLUS, $map->match('GET', '/api/suppliers/carry-over')?->kind);
         self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('PUT', '/api/suppliers/7')?->kind);
         self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('DELETE', '/api/suppliers/7')?->kind);
+        self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('GET', '/api/suppliers/7/delete-preview')?->kind);
     }
 
     /** Metoda mimo pravidlo nesmí propadnout na permission větev (GET nespouští import). */

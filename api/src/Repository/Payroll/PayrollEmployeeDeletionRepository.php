@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\ActivityLogger;
 use PDO;
 
@@ -50,7 +51,7 @@ final class PayrollEmployeeDeletionRepository
                 . 'deaktivujte.',
         ],
         'run' => [
-            'tables' => ['payroll_run_persons'],
+            'tables' => ['payroll_run_persons', 'payroll_run_exclusions'],
             'code' => 'payroll_employee_in_run',
             'message' => 'Zaměstnanec je zahrnutý v revizi mzdového běhu. '
                 . 'Nejdřív smažte nebo zrušte ten mzdový běh, teprve pak půjde osobu smazat.',
@@ -87,15 +88,6 @@ final class PayrollEmployeeDeletionRepository
             'message' => 'Za zaměstnance je evidovaný záměr uplatňovat slevu na pojistném '
                 . '(OZUSPOJ). Je to doklad k odvedenému pojistnému, takže osobu smazat nelze.',
         ],
-        // Nemocenský případ je podklad pro dávku, kterou vyplácí ČSSZ, a evidence
-        // úkonu podle § 97 zákona č. 187/2006 Sb. Smazat osobu i s ním by
-        // odstranilo doklad o tom, co a kdy se úřadu předalo.
-        'sickness' => [
-            'tables' => ['payroll_sickness_cases'],
-            'code' => 'payroll_employee_has_sickness_case',
-            'message' => 'Za zaměstnance je evidovaný nemocenský případ (NEMPRI nebo HZUPN). '
-                . 'Je to podklad pro dávku předaný ČSSZ, takže osobu smazat nelze.',
-        ],
         'calculation' => [
             'tables' => ['payroll_net_results', 'payroll_statutory_accumulator_openings'],
             'code' => 'payroll_employee_has_calculation',
@@ -124,6 +116,14 @@ final class PayrollEmployeeDeletionRepository
             'message' => 'Na zaměstnance jsou navázané peníze — platební závazek, výplata '
                 . 'nebo sražená částka. Smazat ho nelze.',
         ],
+        // Personální spis má soubory na disku; smazat je potichu spolu s osobou
+        // by znamenalo přijít o pracovní smlouvu jedním kliknutím.
+        'personnel_file' => [
+            'tables' => ['payroll_personnel_documents', 'payroll_personnel_notes'],
+            'code' => 'payroll_employee_has_personnel_file',
+            'message' => 'Zaměstnanec má v personálním spisu dokumenty nebo poznámky. '
+                . 'Nejdřív je ve spisu smažte, teprve pak půjde osobu smazat.',
+        ],
         'deduction' => [
             'tables' => ['payroll_deduction_agreements'],
             'code' => 'payroll_employee_has_deduction_agreement',
@@ -138,6 +138,9 @@ final class PayrollEmployeeDeletionRepository
                 'payroll_enforcement_person_month_evidence',
                 'payroll_insolvency_payment_instructions',
                 'payroll_enforcement_xmlzam_requests',
+                // Oznámení soudu nebo exekutorovi o skončení poměru (§ 295
+                // odst. 2 o. s. ř.) je vnější úkon plátce.
+                'payroll_enforcement_termination_notices',
             ],
             'code' => 'payroll_employee_has_enforcement',
             'message' => 'Na zaměstnance je vedená exekuce nebo insolvence. '
@@ -185,17 +188,40 @@ final class PayrollEmployeeDeletionRepository
             // Provedené zúčtování mazání blokuje dál, takže se tím nemaže nic,
             // o co by se pak někdo opřel.
             'payroll_annual_settlement_certificates',
+            // Ročně uplatňované položky (§ 15, § 35 odst. 4) jsou podklad téhož
+            // neprovedeného zúčtování. Slevu na manžela nese RESTRICT_SCAFFOLD.
+            'payroll_annual_settlement_deductions',
+            // Žádost o potvrzení zdanitelných příjmů (§ 38j odst. 3) je pracovní
+            // záznam lhůty, ne vydané potvrzení — bez osoby nemá co hlídat.
+            'payroll_taxable_income_confirmation_requests',
+            // Strop osvobozeného spropitného určený zaměstnavatelem (§ 6 odst. 9
+            // písm. g) ZDP). Schválené spropitné nese zmrazený rozpad ve vstupu,
+            // který mazání osoby blokuje sám; samotný strop bez osoby nic nedokládá.
+            'payroll_food_service_tip_allocations',
         ],
         'insurance' => [
+            // Výzvy a žádosti v důchodovém pojištění jsou pracovní záznam lhůty;
+            // vyhotovený evidenční list mazání osoby blokuje sám.
+            'payroll_pension_requests',
             'payroll_person_health_coverage_history',
             'payroll_person_health_minimum_reductions',
             'payroll_person_health_month_evidence',
             'payroll_person_health_other_employer_bases',
             'payroll_person_social_jurisdictions',
             'payroll_person_social_discount_claims',
+            'payroll_person_pension_age',
+            'payroll_person_pensions',
             'payroll_person_foreign_permits',
         ],
         'payout_rules' => ['payroll_payout_rules'],
+        // Úhrny mezd převzaté z předchozího programu. Jsou to mzdové údaje osoby, takže
+        // s ní odcházejí; cizí klíč na ni tabulka schválně nemá (musí unést i mzdu vztahu,
+        // který se nepřevedl), takže by na ni jinak nikdo neupozornil.
+        'migration_reference' => ['payroll_migration_reference_totals'],
+        // Doložení plateb za převzatá období. Není to vydaný doklad ani podání, jen
+        // interní stopa převodu nad týmiž čísly, takže s osobou odchází stejně jako
+        // úhrny výše. Cizí klíč je RESTRICT, takže bez tohohle záznamu by výmaz spadl.
+        'takeover_payment_evidence' => ['payroll_takeover_payment_evidence'],
     ];
 
     /**
@@ -204,7 +230,15 @@ final class PayrollEmployeeDeletionRepository
      *
      * @var list<string>
      */
-    private const RESTRICT_SCAFFOLD = ['payroll_payout_rules'];
+    private const RESTRICT_SCAFFOLD = [
+        'payroll_payout_rules',
+        // Sleva na manžela v ročním zúčtování ukazuje na osoby v evidenci s FK RESTRICT
+        // (smazání osoby nesmí slevu tiše odstranit); se smazáním celého zaměstnance
+        // ale mizí i ona, je to podklad neprovedeného zúčtování.
+        'payroll_annual_settlement_spouse_claims',
+        // Totéž sleva za umístění dítěte (§ 35bd).
+        'payroll_annual_settlement_preschool_claims',
+    ];
 
     /**
      * Tabulky STARŠÍ agendy (Účetnictví → Mzdová rekapitulace) sdílené přes
@@ -224,11 +258,16 @@ final class PayrollEmployeeDeletionRepository
      * Mzdy i starší agenda) jdou přes {@see self::detachReferences()}, takže nový
      * takový odkaz stačí zapsat sem.
      *
+     * Totéž platí pro formuláře podání předchozím programem (převod PAMICA): je to
+     * kopie historie podání FIRMY, ne data osoby. Formulář zůstává a jen přestane
+     * ukazovat na smazanou osobu (cizí klíč je ON DELETE SET NULL ze stejného důvodu).
+     *
      * @var array<string,string> tabulka => sloupec s id zaměstnance
      */
     private const DETACH = [
         'cars' => 'driver_employee_id',
         'payment_cards' => 'employee_id',
+        'payroll_external_jmhz_submission_forms' => 'employee_id',
     ];
 
     /**
@@ -247,11 +286,19 @@ final class PayrollEmployeeDeletionRepository
         'payroll_jmhz_ordinary_evidence_snapshots',
         'payroll_jmhz_ordinary_evidence_idempotency_claims',
         'payroll_employment_exit_revisions',
+        'payroll_wage_statement_revisions',
         'payroll_employment_external_ids',
         'payroll_identity_resolution_tasks',
         'payroll_registration_a1_profiles',
         'payroll_registration_identity_snapshots',
         'payroll_registration_event_snapshots',
+        // Odložení vztahu z řádného hlášení je rozhodnutí nad revizí běhu; běh
+        // mazání blokuje dřív, tady jde jen o atomickou podmínku.
+        'payroll_jmhz_deferrals',
+        // Případ dávky nemocenského pojištění patří ke vztahu: podaný případ
+        // blokuje rekurzí přes vztah (hláška jmenuje vztah i podání ČSSZ),
+        // rozpracovaný bez podání zmizí se vztahem. Po rekurzi tu nesmí zbýt nic.
+        'payroll_sickness_cases',
     ];
 
     public function __construct(
@@ -266,39 +313,70 @@ final class PayrollEmployeeDeletionRepository
      */
     public function canDelete(int $supplierId, int $employeeId): ?PayrollDeletionDecision
     {
-        $stmt = $this->db->pdo()->prepare(self::decisionSql());
-        $stmt->execute([$supplierId, $employeeId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!is_array($row)) {
-            return null;
-        }
+        return $this->canDeleteMany($supplierId, [$employeeId])[$employeeId] ?? null;
+    }
 
-        foreach (self::BLOCKERS as $alias => $blocker) {
-            if ((int) $row["blocker_{$alias}"] > 0) {
-                return PayrollDeletionDecision::blocked($blocker['code'], $blocker['message']);
+    /**
+     * Rozhodnutí o smazatelnosti pro víc osob najednou. Seznam zaměstnanců ho
+     * potřebuje pro každý řádek stránky; dotaz na osobu z něj dělal N+1
+     * (25 osob na stránce = 25 až 75 dotazů). Teď je to jeden dotaz na
+     * blokátory osob, jeden na blokátory jejich vztahů a nejvýš po jednom na
+     * druh blokátoru kvůli hlášce, bez ohledu na velikost stránky.
+     *
+     * Osoba, která v tenantu není, ve výsledku chybí.
+     *
+     * @param list<int> $employeeIds
+     * @return array<int,PayrollDeletionDecision>
+     */
+    public function canDeleteMany(int $supplierId, array $employeeIds): array
+    {
+        $employeeIds = array_values(array_unique($employeeIds));
+        if ($employeeIds === []) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            self::decisionSql(implode(', ', array_fill(0, count($employeeIds), '?'))),
+        );
+        $stmt->execute([$supplierId, ...$employeeIds]);
+
+        $decisions = [];
+        $unblocked = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $employeeId = (int) $row['employee_id'];
+            foreach (self::BLOCKERS as $alias => $blocker) {
+                if ((int) $row["blocker_{$alias}"] > 0) {
+                    $decisions[$employeeId] = PayrollDeletionDecision::blocked(
+                        $blocker['code'],
+                        $blocker['message'],
+                    );
+                    continue 2;
+                }
             }
+            $unblocked[$employeeId] = $row;
         }
 
         // Osoba jde smazat právě tehdy, když jdou smazat všechny její vztahy.
-        // Blokující vztah hledáme jedním dotazem — seznam zaměstnanců počítá
-        // `can_delete` pro každý řádek a dotaz na vztah by z něj udělal N+1.
-        $blocking = $this->employments->firstBlockingEmployment($supplierId, $employeeId);
-        if ($blocking !== null) {
-            return PayrollDeletionDecision::blockedByEmployment(
-                $blocking['code_key'],
-                "Pracovní vztah {$blocking['code']} nejde smazat, a proto nejde smazat "
-                . 'ani zaměstnanec. ' . $blocking['message'],
-                $blocking['id'],
-                $blocking['code'],
-            );
+        $blocking = $this->employments->firstBlockingEmployments($supplierId, array_keys($unblocked));
+        foreach ($unblocked as $employeeId => $row) {
+            if (isset($blocking[$employeeId])) {
+                $employment = $blocking[$employeeId];
+                $decisions[$employeeId] = PayrollDeletionDecision::blockedByEmployment(
+                    $employment['code_key'],
+                    "Pracovní vztah {$employment['code']} nejde smazat, a proto nejde smazat "
+                    . 'ani zaměstnanec. ' . $employment['message'],
+                    $employment['id'],
+                    $employment['code'],
+                );
+                continue;
+            }
+            $cascade = [];
+            foreach (array_keys(self::CASCADE) as $alias) {
+                $cascade[$alias] = (int) $row["cascade_{$alias}"];
+            }
+            $decisions[$employeeId] = PayrollDeletionDecision::allowed($cascade);
         }
 
-        $cascade = [];
-        foreach (array_keys(self::CASCADE) as $alias) {
-            $cascade[$alias] = (int) $row["cascade_{$alias}"];
-        }
-
-        return PayrollDeletionDecision::allowed($cascade);
+        return $decisions;
     }
 
     /**
@@ -444,6 +522,9 @@ final class PayrollEmployeeDeletionRepository
 
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($owns) {
                 $pdo->rollBack();
             } elseif ($pdo->inTransaction()) {
@@ -577,9 +658,9 @@ final class PayrollEmployeeDeletionRepository
         return $result;
     }
 
-    private static function decisionSql(): string
+    private static function decisionSql(string $placeholders): string
     {
-        $columns = [];
+        $columns = ['employee.id AS employee_id'];
         foreach (self::BLOCKERS as $alias => $blocker) {
             $columns[] = self::countExpression($blocker['tables']) . " AS blocker_{$alias}";
         }
@@ -589,7 +670,7 @@ final class PayrollEmployeeDeletionRepository
 
         return 'SELECT ' . implode(",\n       ", $columns)
             . "\n  FROM payroll_employees employee"
-            . "\n WHERE employee.supplier_id = ? AND employee.id = ?";
+            . "\n WHERE employee.supplier_id = ? AND employee.id IN ({$placeholders})";
     }
 
     /**

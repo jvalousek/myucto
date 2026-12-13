@@ -4,26 +4,39 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Invoice;
 
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
+use MyInvoice\Service\NumberSeries\NumberSeriesKinds;
+use MyInvoice\Service\NumberSeries\NumberSeriesSelection;
+use MyInvoice\Service\Stock\InvoiceItemTracking;
+use MyInvoice\Service\Stock\StockException;
+use MyInvoice\Service\Stock\StockPriceLevelService;
 use MyInvoice\Http\GuardsDocumentLock;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Http\TenantReferenceGuard;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\ClientRepository;
+use MyInvoice\Http\EntityTagInput;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Service\Accounting\DocumentLockService;
+use MyInvoice\Service\Codebook\UnitPrecision;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Currency\CnbRateDeviationChecker;
 use MyInvoice\Service\Currency\ExchangeRateApplier;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
 use MyInvoice\Service\Invoice\InvoiceDefaults;
 use MyInvoice\Service\Invoice\InvoiceNoteAlias;
+use MyInvoice\Service\Invoice\NewInvoiceVatClassification;
+use MyInvoice\Service\Invoice\RecyclingFeeLines;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Oss\OssDocumentCoherence;
 use MyInvoice\Service\Oss\OssItemDeriver;
 use MyInvoice\Service\Oss\OssItemPlanner;
-use MyInvoice\Service\Report\VatClassificationDefaulter;
 use MyInvoice\Service\Validation\InvoiceValidation;
+use MyInvoice\Support\ExchangeRateDate;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -40,7 +53,7 @@ final class CreateInvoiceAction
         private readonly ClientRepository $clients,
         private readonly InvoiceDefaults $defaults,
         private readonly InvoiceCalculator $calc,
-        private readonly VatClassificationDefaulter $vatDefaulter,
+        private readonly NewInvoiceVatClassification $vatClassification,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly ExchangeRateApplier $rateApplier,
@@ -50,15 +63,40 @@ final class CreateInvoiceAction
         private readonly TenantReferenceGuard $tenantRefs,
         private readonly OssItemDeriver $ossDeriver,
         private readonly OssItemPlanner $ossPlanner,
+        private readonly StockPriceLevelService $priceLevels,
+        private readonly InvoiceItemTracking $itemTracking,
+        private readonly UnitPrecision $unitPrecision,
+        private readonly NumberSeriesSelection $numberSeries,
+        private readonly RecyclingFeeLines $recyclingFees,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
     {
         $body = (array) ($request->getParsedBody() ?? []);
+        if ($error = EntityTagInput::rejectInvalid($request, $response, $body)) {
+            return $error;
+        }
 
         // Generický `note` → `note_below_items` (issue #38). Musí být nad vším ostatním:
         // pod klíčem `note` není sloupec, takže by ho repository jinak tiše zahodila.
         $body = InvoiceNoteAlias::normalize($body);
+        $dateErrors = InvoiceValidation::headerDates($body, forNewInvoice: true);
+        if ($dateErrors !== []) {
+            return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $dateErrors]);
+        }
+
+        // Textový řádek (InvoiceItemKind::TEXT) hned v kanonickém tvaru: jen popis a sazba.
+        // Derivace OSS, klasifikace DPH, sklad ani kontrola soudržnosti ho pak neuvidí jako
+        // plnění (OSS klíč je vyplněný, karta prázdná).
+        if (isset($body['items']) && is_array($body['items'])) {
+            $body['items'] = InvoiceItemKind::normalizeItems($body['items']);
+        }
+
+        // Zjednodušený daňový doklad (§ 30 ZDPH) nemusí nést odběratele: bez klienta se
+        // naváže na systémového koncového zákazníka firmy.
+        if (empty($body['client_id']) && filter_var($body['is_simplified'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            $body['client_id'] = $this->clients->findOrCreateWalkInCustomer(SupplierGuard::currentId($request));
+        }
 
         // BOLA guard (security report 2026-08, R2 #4 / sweep F4) — client_id se váže níž
         // na :59, ale revenue_category_id/project_id/currency_id se dosud forwardovaly
@@ -73,11 +111,54 @@ final class CreateInvoiceAction
             return Json::error($response, 'invalid_reference', TenantReferenceGuard::message($badRefs), 400);
         }
 
-        try {
-            $body = $this->defaults->resolve($body);
-        } catch (\InvalidArgumentException $e) {
-            return Json::error($response, 'integrity_violation', $e->getMessage(), 400);
+        // Cenová hladina dokladu (1880): stejné pravidlo jako hladina na kartě odběratele,
+        // musí patřit firmě a být aktivní; null / 0 / '' = hladina odběratele.
+        if (array_key_exists('price_level_id', $body)) {
+            try {
+                $body['price_level_id'] = $this->priceLevels->assignableLevelId(
+                    SupplierGuard::currentId($request),
+                    $body['price_level_id'],
+                    null,
+                );
+            } catch (StockException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+            }
         }
+
+        // Vybraná sériová čísla / šarže řádků (2016): `tracking_allocations` → ověřený
+        // `tracking_json`. Úplnost a dostupnost kusů se kontroluje až při vystavení.
+        if (isset($body['items']) && is_array($body['items'])) {
+            try {
+                $body['items'] = $this->itemTracking->normalizeItems(SupplierGuard::currentId($request), $body['items']);
+            } catch (StockException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+            }
+        }
+
+        // Desetinná místa množství podle měrné jednotky (2036). Bez nastavení u jednotky
+        // se nic nekontroluje; přesnější vstup se odmítne, nic se potichu nezaokrouhlí.
+        if (isset($body['items']) && is_array($body['items'])) {
+            $tooPrecise = $this->unitPrecision->check($body['items']);
+            if ($tooPrecise !== []) {
+                return Json::error($response, 'validation_failed', UnitPrecision::ERROR_MESSAGE, 400, ['items' => $tooPrecise]);
+            }
+        }
+
+        try {
+            $body = $this->defaults->resolve($body, forNewInvoice: true);
+        } catch (\InvalidArgumentException $e) {
+            $code = $e instanceof \MyInvoice\Service\Invoice\UnknownCurrencyException ? $e::ERROR_CODE : 'integrity_violation';
+            return Json::error($response, $code, $e->getMessage(), 400);
+        }
+
+        // Recyklační příspěvek ze skladové karty (§ 73 z. 542/2020 Sb.): API dostane řádky
+        // příspěvků doplněné pod zboží. Před derivací OSS a klasifikací DPH, ať nový řádek
+        // projde stejnými kroky jako ostatní. Editor je posílá sám (`recycling_fees_auto: false`).
+        [$body, $feeWarnings] = $this->recyclingFees->completeBody(
+            SupplierGuard::currentId($request),
+            $body,
+            $this->repo->currencyCode($body['currency_id'] ?? null),
+        );
 
         // Derivace OSS pro API klienty. Běží PŘED validací schválně: kontrola „zahraniční
         // sazbu jen na OSS řádku" čte `oss_applicable`, takže po derivaci posuzuje řádek
@@ -89,11 +170,14 @@ final class CreateInvoiceAction
         // se kterou pracuje derivace OSS ({@see OssItemDeriver::domesticCountry()}).
         // Dvě různá tuzemska by u dodavatele identifikovaného mimo ČR znamenala, že
         // validace zakáže sazbu, kterou import a výkazy považují za domácí.
+        $allowRefund = $this->repo->refundInvoicesEnabled(SupplierGuard::currentId($request));
         $errors = InvoiceValidation::invoice(
             $body,
             $this->repo->vatRateMap(),
             $this->repo->vatRateCountryMap(),
             $this->ossDeriver->domesticCountry(SupplierGuard::currentId($request)),
+            $allowRefund,
+            $allowRefund ? $this->repo->currencyCode($body['currency_id'] ?? null) : null,
         );
         if (!empty($errors)) {
             return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $errors]);
@@ -129,8 +213,19 @@ final class CreateInvoiceAction
         $contradiction = OssDocumentCoherence::flagItems($items, $this->repo->vatRateMap());
         $body['items'] = $items;
 
+        $seriesKind = NumberSeriesKinds::issuedKind((string) ($body['invoice_type'] ?? 'invoice'));
         try {
-            $id = $this->repo->createDraft($body, $userId);
+            $this->numberSeries->fromBody(SupplierGuard::currentId($request), $body, $seriesKind);
+        } catch (NumberSeriesException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+        try {
+            // Číslo zadané volajícím (API, MCP) může už existovat — to je očekávaný stav
+            // s odpovědí 409 níž, ne chyba do logu.
+            $id = \MyInvoice\Infrastructure\Database\DbErrorLogger::expectingDuplicates(
+                ['uq_inv_supplier_varsymbol'],
+                fn () => $this->repo->createDraft($body, $userId),
+            );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'integrity_violation', $e->getMessage(), 400);
         } catch (\PDOException $e) {
@@ -160,9 +255,30 @@ final class CreateInvoiceAction
                 ($body['cash_register_id'] ?? null) !== null ? (int) $body['cash_register_id'] : null,
             );
         }
+        // Řada z číselníku (volba v hlavičce, jinak výchozí řada uživatele).
+        $this->numberSeries->apply('invoices', SupplierGuard::currentId($request), $id, $body, $seriesKind, 0, $userId, isNew: true);
         $this->paymentSchedule->saveFromPayload(SupplierGuard::currentId($request), $id, $body);
+        $hasRetention = InvoiceRetention::inputPresent($body);
+        if ($hasRetention) {
+            $this->repo->saveRetention($id, InvoiceRetention::input($body));
+        }
         $this->calc->recompute($id);
-        $rateMeta = $this->rateApplier->applyToInvoice($id);
+        // Pozastávka proti spočtené částce k úhradě. Koncept bez částky (položky přijdou
+        // později) projde, vystavení ji zkontroluje znovu.
+        if ($hasRetention && ($violation = $this->retentionViolation($id)) !== null) {
+            $this->repo->delete($id);
+            return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => ['retention_amount' => [$violation]]]);
+        }
+        // Ruční kurz z těla má přednost před ČNB stejně jako u PUT ({@see UpdateInvoiceAction}),
+        // rozhodný den je DUZP s fallbackem na vystavení. Koruna kurz nemá, tu srovná applier.
+        $userRate = $body['exchange_rate'] ?? null;
+        $currencyCode = strtoupper((string) $this->repo->currencyCode($body['currency_id'] ?? null));
+        if (is_numeric($userRate) && (float) $userRate > 0 && $currencyCode !== '' && $currencyCode !== 'CZK') {
+            $this->repo->setExchangeRate($id, (float) $userRate, ExchangeRateDate::forInvoice($body) ?? (string) ($body['issue_date'] ?? ''));
+            $rateMeta = null;
+        } else {
+            $rateMeta = $this->rateApplier->applyToInvoice($id);
+        }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('invoice.created', $userId, 'invoice', $id, [
@@ -212,55 +328,34 @@ final class CreateInvoiceAction
                 $warnings[] = 'oss_derived_notes';
                 $invoice['_warning_meta']['oss_derived_notes'] = ['items' => $ossNotes];
             }
+            array_push($warnings, ...$feeWarnings);
             if ($warnings !== []) {
                 $invoice['_warnings'] = $warnings;
             }
         }
+        if (!RequestAuthorization::isClientType($request)) {
+            $invoice['tags'] = $this->repo->tagsForInvoices(SupplierGuard::currentId($request), [$id])[$id] ?? [];
+        }
         return Json::ok($response, $invoice, 201);
+    }
+
+    private function retentionViolation(int $id): ?string
+    {
+        $stored = $this->repo->find($id) ?? [];
+        if (!InvoiceRetention::has($stored) || (float) ($stored['amount_to_pay'] ?? 0) <= 0) {
+            return null;
+        }
+
+        return InvoiceRetention::amountViolation(InvoiceRetention::amount($stored), (float) $stored['amount_to_pay']);
     }
 
     /**
      * Auto-default vat_classification_code podle vat_rate na řádcích a header.
-     * Aplikuje se jen pokud user nezadal (NULL nebo prázdný).
+     * Aplikuje se jen pokud user nezadal (NULL nebo prázdný). Pravidlo drží
+     * {@see NewInvoiceVatClassification}, sdílené s rychlou účtenkou.
      */
     private function applyVatClassificationDefaults(array &$body, int $supplierId): void
     {
-        $vatRates = $this->repo->vatRateMap();
-        $reverseCharge = !empty($body['reverse_charge']);
-        // Country-aware RC: tuzemský odběratel → §92a (ř.25), zahraniční EU → dodání do JČS (ř.20).
-        $customerEuForeign = $reverseCharge
-            && (int) ($body['client_id'] ?? 0) > 0
-            && $this->repo->clientIsEuForeign((int) $body['client_id']);
-
-        if (!empty($body['items']) && is_array($body['items'])) {
-            foreach ($body['items'] as &$item) {
-                if (!empty($item['vat_classification_code'])) continue;
-                $rateId = (int) ($item['vat_rate_id'] ?? 0);
-                $rate = (float) ($vatRates[$rateId] ?? 0);
-                $taxDate = $body['tax_date'] ?? $body['issue_date'] ?? null;
-                // Měrná jednotka řádku je signál zboží/služba pro RC prodej do EU (ř.20 vs ř.21).
-                $units = ((string) ($item['unit'] ?? '') !== '') ? [(string) $item['unit']] : [];
-                $item['vat_classification_code'] = $this->vatDefaulter->defaultForSale($rate, $reverseCharge, $taxDate, $supplierId, $customerEuForeign, $units);
-            }
-            unset($item);
-        }
-
-        if (empty($body['vat_classification_code']) && !empty($body['items'])) {
-            $itemsWithTotals = array_map(function ($it) use ($vatRates) {
-                $rateId = (int) ($it['vat_rate_id'] ?? 0);
-                $rate = (float) ($vatRates[$rateId] ?? 0);
-                $qty = (float) ($it['quantity'] ?? 1);
-                $price = (float) ($it['unit_price_without_vat'] ?? 0);
-                return ['vat_rate' => $rate, 'total_with_vat' => $qty * $price * (1 + $rate / 100), 'unit' => (string) ($it['unit'] ?? '')];
-            }, (array) $body['items']);
-            $body['vat_classification_code'] = $this->vatDefaulter->suggestHeaderForInvoice(
-                $itemsWithTotals,
-                (bool) ($body['reverse_charge'] ?? false),
-                'sale',
-                $body['tax_date'] ?? $body['issue_date'] ?? null,
-                $supplierId,
-                $customerEuForeign,
-            );
-        }
+        $this->vatClassification->apply($body, $supplierId);
     }
 }

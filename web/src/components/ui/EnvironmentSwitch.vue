@@ -2,6 +2,7 @@
 import { computed, ref, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ICONS } from '@/components/ui/buttonStyles'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 
 export type EnvironmentValue = 'production' | 'test'
 
@@ -22,6 +23,10 @@ const props = withDefaults(defineProps<{
 const model = defineModel<EnvironmentValue>({ default: 'production' })
 
 const { t } = useI18n()
+
+// Mimo vývojovou instalaci se nevykreslí nic: jediné prostředí není volba,
+// takže ani štítek „Ostrý provoz" nemá co sdělit. Model přitom drží produkci.
+const { testAllowed } = useSubmissionEnvironment(model)
 
 // Zámek = ostrá data, výstražný trojúhelník = testovací prostředí. Obě cesty
 // musí jít poznat i bez čtení popisku, protože záměna prostředí stála
@@ -108,6 +113,7 @@ async function onKeydown(event: KeyboardEvent): Promise<void> {
 
 <template>
   <div
+    v-if="testAllowed"
     role="radiogroup"
     :aria-label="ariaLabel ?? t('common.environmentSwitch.legend')"
     :aria-disabled="disabled || undefined"

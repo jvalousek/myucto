@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Tax;
 
 use MyInvoice\Service\Tax\Return\CsszPrehledXmlBuilder;
+use MyInvoice\Service\Tax\Return\TaxReturnException;
 use MyInvoice\Service\Validation\XmlSchemaValidator;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -67,6 +68,13 @@ final class CsszPrehledXmlBuilderXsdTest extends TestCase
         );
     }
 
+    public function testCannotBuildReturnFor2026Using2025Schema(): void
+    {
+        $this->expectException(TaxReturnException::class);
+        $this->expectExceptionMessage('za rok 2026');
+        (new CsszPrehledXmlBuilder())->build($this->sampleSupplier(), 2026, $this->sampleSummary());
+    }
+
     public function testStructure(): void
     {
         $xml = $this->buildXml()['xml'];
@@ -94,6 +102,19 @@ final class CsszPrehledXmlBuilderXsdTest extends TestCase
         self::assertStringContainsString('tit="MUDr."', $xml);
     }
 
+    public function testPersonTitleFromSettingsTakesPrecedence(): void
+    {
+        $supplier = $this->sampleSupplier();
+        $supplier['person_title'] = 'Ing.';
+        $xml = (new CsszPrehledXmlBuilder())->build($supplier, 2025, $this->sampleSummary(), [])['xml'];
+        self::assertStringContainsString('tit="Ing."', $xml);
+
+        $supplier['company_name'] = 'MUDr. Josef Novák';
+        $xml = (new CsszPrehledXmlBuilder())->build($supplier, 2025, $this->sampleSummary(), [])['xml'];
+        self::assertStringContainsString('tit="Ing."', $xml);
+        self::assertStringContainsString('sur="Novák"', $xml);
+    }
+
     public function testMaximumAssessmentBaseIsReflectedInCsszXml(): void
     {
         $summary = $this->sampleSummary();
@@ -102,6 +123,16 @@ final class CsszPrehledXmlBuilderXsdTest extends TestCase
         $xml = (new CsszPrehledXmlBuilder())->build($this->sampleSupplier(), 2025, $summary, [])['xml'];
         self::assertStringContainsString('<uvz>2234736</uvz>', $xml);
         self::assertStringContainsString('<poj>652543</poj>', $xml);
+    }
+
+    /** 400 000 × 0,55 je ve float 220000.00000000003; VZ ani pojistné nesmí vyskočit o korunu. */
+    public function testAssessmentBaseRoundingIgnoresFloatNoise(): void
+    {
+        $summary = $this->sampleSummary();
+        $summary['tax_base_7'] = 400000.0;
+        $xml = (new CsszPrehledXmlBuilder())->build($this->sampleSupplier(), 2025, $summary, [])['xml'];
+        self::assertStringContainsString('<uvz>220000</uvz>', $xml);
+        self::assertStringContainsString('<poj>64240</poj>', $xml);
     }
 
     public function testSecondaryActivityUsesVColumn(): void

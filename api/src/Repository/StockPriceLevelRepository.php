@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use PDO;
 
 /**
@@ -93,6 +94,8 @@ final class StockPriceLevelRepository
     /**
      * Smaže hladinu i s pravidly (kaskáda). Odběratele odpojí v téže transakci —
      * `clients.price_level_id` nemá cizí klíč a nesmí zůstat viset.
+     * `invoices.price_level_id` se záměrně nemaže: je to záznam, jakou hladinou byl
+     * doklad naceněný (detail ukáže `#id`, editor konceptu ji při načtení zruší).
      */
     public function delete(int $supplierId, int $id): void
     {
@@ -133,7 +136,34 @@ final class StockPriceLevelRepository
               WHERE c.supplier_id = ? AND c.id = ?'
         );
         $stmt->execute([$supplierId, $clientId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return self::pricingLevel($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Aktivní hladina firmy podle id (hladina zvolená na dokladu). Null, když hladina
+     * neexistuje, je neaktivní, patří jiné firmě, anebo firma nemá zapnutý sklad;
+     * stejné podmínky jako {@see activeLevelForClient()}.
+     *
+     * @return array{id:int, code:string, name:string, default_discount_pct:string}|null
+     */
+    public function activeLevel(int $supplierId, int $levelId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT l.id, l.code, l.name, l.default_discount_pct
+               FROM stock_price_levels l
+               JOIN supplier s ON s.id = l.supplier_id AND s.stock_enabled = 1
+              WHERE l.supplier_id = ? AND l.id = ? AND l.is_active = 1'
+        );
+        $stmt->execute([$supplierId, $levelId]);
+        return self::pricingLevel($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * @param array<string,mixed>|false $row
+     * @return array{id:int, code:string, name:string, default_discount_pct:string}|null
+     */
+    private static function pricingLevel(array|false $row): ?array
+    {
         if ($row === false) {
             return null;
         }
@@ -294,7 +324,7 @@ final class StockPriceLevelRepository
             'rule_type'      => (string) $r['rule_type'],
             // discount_pct, fixed_price zůstávají string (money-safe).
             'discount_pct'   => $r['discount_pct'],
-            'fixed_price'    => $r['fixed_price'],
+            'fixed_price'    => UnitPricePrecision::toDecimalString($r['fixed_price']),
             'currency_code'  => $r['currency_code'] !== null ? strtoupper((string) $r['currency_code']) : null,
             'priority'       => (int) $r['priority'],
         ];

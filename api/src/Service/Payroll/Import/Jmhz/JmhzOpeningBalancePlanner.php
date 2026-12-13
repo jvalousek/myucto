@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Import\Jmhz;
 
-use MyInvoice\Repository\Payroll\PayrollStatutoryAccumulatorRepository;
+use MyInvoice\Service\Payroll\Import\OpeningBalance\OpeningBalanceMonthValidator;
 use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportLookup;
 use MyInvoice\Service\Payroll\PayrollOpeningBalanceService;
 
@@ -60,7 +60,6 @@ final class JmhzOpeningBalancePlanner
 {
     public function __construct(
         private readonly PayrollOpeningBalanceService $openings,
-        private readonly PayrollStatutoryAccumulatorRepository $accumulators,
         private readonly RegistrationImportLookup $lookup,
         private readonly JmhzReportLookup $jmhzLookup,
     ) {}
@@ -147,7 +146,22 @@ final class JmhzOpeningBalancePlanner
                 return ['row' => null, 'reason' => "Hlášení za {$period} neuvádí základ daně po vztazích (10535), "
                     . 'ze kterého se kumuluje základ zálohy; počáteční stav nejde doložit.'];
             }
+            // 10535 nese u vztahu se srážkovou daní základ srážky (DS 1.4.1.6,
+            // Pokyny MH 1.4.14 kap. 3.4), do základu zálohy ale nepatří. Osoba
+            // se zálohou i srážkou v témže měsíci proto základ zálohy dostane
+            // z 10297; Σ 10535 ho musí doložit buď bez srážky (hlášení, které
+            // srážku v 10535 nevykazovalo), nebo i se základem srážky 10307.
             $advanceBase = $taxable;
+            $withholdingBase = $summary->withholding['base'] ?? 0;
+            $declared = $summary->advance['base'] ?? null;
+            if ($withholdingBase > 0 && is_int($declared) && $taxable !== $declared) {
+                if ($taxable - $withholdingBase !== $declared) {
+                    return ['row' => null, 'reason' => "Hlášení za {$period} nese zálohu i srážkovou daň a součet základů "
+                        . 'po vztazích (10535) neodpovídá základu zálohy (10297) ani se základem srážky (10307); '
+                        . 'počáteční stav nejde doložit.'];
+                }
+                $advanceBase = $declared;
+            }
         }
         $appliedChild = $summary->childCredit['applied'] ?? 0;
         $appliedCredits = $computed - $afterCredits - $appliedChild;
@@ -161,7 +175,7 @@ final class JmhzOpeningBalancePlanner
                 . "(10298 − 10305 − 10304 = {$appliedCredits} Kč) vyšší než slevy v prohlášení ({$claimedCredits} Kč)."];
         }
 
-        return ['row' => [
+        $row = [
             'month' => $month,
             'social_assessment_base_minor_units' => $social * 100,
             'advance_base_minor_units' => $advanceBase * 100,
@@ -172,7 +186,19 @@ final class JmhzOpeningBalancePlanner
             'applied_child_credit_minor_units' => $appliedChild * 100,
             'tax_bonus_minor_units' => $bonus * 100,
             'bonus_qualifying_income_minor_units' => $advanceBase * 100,
-        ], 'reason' => null];
+        ];
+        /*
+         * Společná věcná kontrola měsíce — táž, kterou projde ruční mřížka
+         * i tabulkový import. Bez ní tudy prošlo hlášení s daní bez základu:
+         * zápis by ho odmítl až v `save()`, takže by náhled sliboval převzetí,
+         * které apply zahodí.
+         */
+        $reason = OpeningBalanceMonthValidator::reject($row);
+        if ($reason !== null) {
+            return ['row' => null, 'reason' => "Hlášení za {$period}: " . $reason];
+        }
+
+        return ['row' => $row, 'reason' => null];
     }
 
     /**
@@ -295,10 +321,12 @@ final class JmhzOpeningBalancePlanner
             $rows[] = $computed['row'];
         }
         $public['months'] = $rows;
-        if ($this->accumulators->hasApprovedResult($supplierId, $employeeId, $year)) {
-            return ['public' => ['reason' => "Za rok {$year} už má zaměstnanec schválenou mzdu v MyÚčtu. Počáteční "
-                . 'stavy by změnily základ, ze kterého se počítala, a proto se nepřebírají.'] + $public,
-                'source_reference' => ''];
+        // Zámek počátečních stavů má jediný zdroj pravdy; kdyby si ho planner
+        // držel vlastní („schválená mzda"), rozešel by se se zápisem a náhled
+        // by blokoval i to, co `save()` pustí.
+        $lockReason = $this->openings->lockReason($supplierId, $employeeId, $year);
+        if ($lockReason !== null) {
+            return ['public' => ['reason' => $lockReason] + $public, 'source_reference' => ''];
         }
         $current = $this->openings->current($supplierId, $employeeId, $year);
         if ($current['months'] == $rows) {

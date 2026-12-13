@@ -43,9 +43,29 @@ final class PayrollEmploymentSurchargePolicyService
         'difficult_environment_rate_bp' => PayrollSurchargeKind::DifficultEnvironment,
     ];
 
+    /**
+     * Pevná částka za hodinu v haléřích (migrace 1845).
+     *
+     * Vedle sazby, ne místo ní: u každého druhu se sjednává buď jedno, nebo
+     * druhé, a rozhodnutí je per druh — § 114 procentem a § 118 pevnou částkou
+     * je zcela běžná kombinace.
+     */
+    private const FIXED_FIELDS = [
+        'overtime_fixed_hourly_minor' => PayrollSurchargeKind::Overtime,
+        'holiday_fixed_hourly_minor' => PayrollSurchargeKind::Holiday,
+        'night_fixed_hourly_minor' => PayrollSurchargeKind::Night,
+        'weekend_fixed_hourly_minor' => PayrollSurchargeKind::Weekend,
+        'difficult_environment_fixed_hourly_minor' =>
+            PayrollSurchargeKind::DifficultEnvironment,
+    ];
+
+    /** Táž mez jako CHECK v migraci 1845 — 1 000 Kč za hodinu. */
+    private const FIXED_HOURLY_MAXIMUM_MINOR = 100_000;
+
     public function __construct(
         private readonly PayrollSurchargeRepository $repository,
         private readonly PayrollRulesetProvider $rulesets,
+        private readonly \MyInvoice\Repository\Payroll\PayrollEmploymentRepository $employments,
     ) {}
 
     /**
@@ -96,6 +116,12 @@ final class PayrollEmploymentSurchargePolicyService
                 'difficult_environment_factors' => null,
             ],
             'kinds' => $kinds,
+            'standby' => [
+                'section' => '§ 140',
+                'component_code' => PayrollStandbyInputMaterializer::COMPONENT_CODE,
+                'statutory_rate_basis_points' =>
+                    PayrollSurchargePolicy::basisPointsOf($ruleset->standbyRate()),
+            ],
             'ruleset_id' => $ruleset->version->id,
         ];
     }
@@ -113,13 +139,15 @@ final class PayrollEmploymentSurchargePolicyService
         ?int $userId,
     ): array {
         $validFrom = self::date($input['valid_from'] ?? null, 'valid_from');
+        $data = $this->agreedFields($input, $validFrom);
 
         $id = $this->repository->savePolicy(
             $supplierId,
             $employmentId,
             $validFrom,
-            $this->agreedFields($input, $validFrom),
+            $data,
             $userId,
+            fn() => $this->assertHourlyPolicyWritable($supplierId, $employmentId, $validFrom, $data['hourly_terms']),
         );
 
         $policies = $this->repository->policiesForEmployment($supplierId, $employmentId);
@@ -153,13 +181,50 @@ final class PayrollEmploymentSurchargePolicyService
         $existing = $this->repository->findPolicy($supplierId, $employmentId, $policyId)
             ?? throw new PayrollSurchargePolicyNotFoundException();
         $validFrom = self::date($existing['valid_from'] ?? null, 'valid_from');
+        if (!array_key_exists('hourly_terms', $input)) {
+            $input['hourly_terms'] = $existing['hourly_terms'] ?? null;
+        }
+        $data = $this->agreedFields($input, $validFrom);
 
         return $this->repository->updatePolicy(
             $supplierId,
             $employmentId,
             $policyId,
-            $this->agreedFields($input, $validFrom),
+            $data,
             self::rowVersion($input),
+            fn() => $this->assertHourlyPolicyWritable($supplierId, $employmentId, $validFrom, $data['hourly_terms']),
+        );
+    }
+
+    /**
+     * Posun začátku platnosti verze, podle které se ještě nepočítalo
+     * ({@see PayrollSurchargeRepository::movePolicyStart()}).
+     *
+     * Sjednání se znovu ověří proti sadě pravidel k novému dni: posun přes
+     * přelom roku nesmí propašovat sazbu pod zákonnou podlahu nového roku.
+     *
+     * @param array<string,mixed> $input
+     * @return array<string,mixed>
+     */
+    public function moveStart(
+        int $supplierId,
+        int $employmentId,
+        int $policyId,
+        array $input,
+    ): array {
+        $existing = $this->repository->findPolicy($supplierId, $employmentId, $policyId)
+            ?? throw new PayrollSurchargePolicyNotFoundException();
+        $validFrom = self::date($input['valid_from'] ?? null, 'valid_from');
+        $currentFrom = self::date($existing['valid_from'] ?? null, 'valid_from');
+        $data = $this->agreedFields($existing, $validFrom);
+
+        return $this->repository->movePolicyStart(
+            $supplierId,
+            $employmentId,
+            $policyId,
+            $validFrom,
+            self::rowVersion($input),
+            fn() => $this->assertHourlyPolicyWritable($supplierId, $employmentId, min($validFrom, $currentFrom), $data['hourly_terms']),
         );
     }
 
@@ -175,12 +240,14 @@ final class PayrollEmploymentSurchargePolicyService
         int $policyId,
         array $input,
     ): array {
+        $validTo = self::date($input['valid_to'] ?? null, 'valid_to');
         return $this->repository->closePolicy(
             $supplierId,
             $employmentId,
             $policyId,
-            self::date($input['valid_to'] ?? null, 'valid_to'),
+            $validTo,
             self::rowVersion($input),
+            fn() => $this->assertHourlyPolicyWritable($supplierId, $employmentId, (new \DateTimeImmutable($validTo))->modify('+1 day')->format('Y-m-d'), null),
         );
     }
 
@@ -217,25 +284,73 @@ final class PayrollEmploymentSurchargePolicyService
         foreach (self::RATE_FIELDS as $field => $kind) {
             $rates[$kind->value] = self::nullableInt($input, $field);
         }
+        $fixed = [];
+        foreach (self::FIXED_FIELDS as $field => $kind) {
+            $fixed[$kind->value] = self::nullableInt(
+                $input,
+                $field,
+                self::FIXED_HOURLY_MAXIMUM_MINOR,
+            );
+        }
 
         // Postaví se doménový objekt, a teprve když projde, uloží se. Tohle je
         // JEDINÉ místo, kde se kogentní podlaha kontroluje — kdyby se dala
         // obejít z API, byla by celá kontrola jen dekorace.
-        PayrollSurchargePolicy::agreed($overtime, $holiday, $factors, $rates, $ruleset);
+        PayrollSurchargePolicy::agreed(
+            $overtime,
+            $holiday,
+            $factors,
+            $rates,
+            $ruleset,
+            $fixed,
+        );
 
-        return [
+        // § 140 ZP — odměna za pohotovost NEJMÉNĚ 10 % průměrného výdělku.
+        // Nižší sazbu nelze sjednat, takže se odmítá už při uložení.
+        $standby = self::nullableInt($input, 'standby_rate_bp');
+        $standbyFloor = PayrollSurchargePolicy::basisPointsOf($ruleset->standbyRate());
+        if ($standby !== null && $standby < $standbyFloor) {
+            throw new \InvalidArgumentException(sprintf(
+                'Odměna za pracovní pohotovost musí podle § 140 ZP činit nejméně %s %% '
+                . 'průměrného výdělku.',
+                rtrim(rtrim(number_format($standbyFloor / 100, 2, ',', ''), '0'), ','),
+            ));
+        }
+
+        $agreed = [
+            'standby_rate_bp' => $standby,
             'overtime_mode' => $overtime->value,
             'holiday_mode' => $holiday->value,
             'difficult_environment_factors' => $factors,
-            'overtime_rate_bp' => $rates[PayrollSurchargeKind::Overtime->value],
-            'holiday_rate_bp' => $rates[PayrollSurchargeKind::Holiday->value],
-            'night_rate_bp' => $rates[PayrollSurchargeKind::Night->value],
-            'weekend_rate_bp' => $rates[PayrollSurchargeKind::Weekend->value],
-            'difficult_environment_rate_bp' =>
-                $rates[PayrollSurchargeKind::DifficultEnvironment->value],
             'agreement_reference' => self::nullableString($input, 'agreement_reference', 191),
             'note' => self::nullableString($input, 'note', 500),
+            'hourly_terms' => \MyInvoice\Service\Payroll\PayrollHourlyAgreementTerms::normalize($input['hourly_terms'] ?? null, $validFrom, $overtime->value),
         ];
+        foreach (self::RATE_FIELDS as $field => $kind) {
+            $agreed[$field] = $rates[$kind->value];
+        }
+        foreach (self::FIXED_FIELDS as $field => $kind) {
+            $agreed[$field] = $fixed[$kind->value];
+        }
+
+        return $agreed;
+    }
+
+    /** @param ?array<string,mixed> $terms */
+    private function assertHourlyPolicyWritable(int $supplierId, int $employmentId, string $from, ?array $terms): void
+    {
+        $relation = $this->repository->hourlyPolicyRelation($supplierId, $employmentId, $from);
+        if ($relation === null) {
+            if ($terms !== null) throw new \InvalidArgumentException('Rozsahy zahrnutých plnění se zadávají u hodinově odměňovaného vztahu.');
+            return;
+        }
+        $this->employments->assertTermsOpenFrom($supplierId, $employmentId, $from, null);
+        if (($terms['included_overtime'] ?? null) !== null && !in_array($relation, ['employment', 'small_scale_employment'], true)) {
+            throw new \InvalidArgumentException('DPP a DPČ nemají přesčasový nárok podle § 114 zákoníku práce.');
+        }
+        if (($terms['included_agreement_premiums'] ?? []) !== [] && !in_array($relation, ['dpp', 'dpc'], true)) {
+            throw new \InvalidArgumentException('Zahrnuté příplatky podle § 138 se sjednávají jen v odměně DPP nebo DPČ.');
+        }
     }
 
     /** @param array<string,mixed> $input */
@@ -281,7 +396,7 @@ final class PayrollEmploymentSurchargePolicyService
     }
 
     /** @param array<string,mixed> $input */
-    private static function nullableInt(array $input, string $field): ?int
+    private static function nullableInt(array $input, string $field, int $maximum = 50_000): ?int
     {
         $value = $input[$field] ?? null;
         if ($value === null || $value === '') {
@@ -291,8 +406,8 @@ final class PayrollEmploymentSurchargePolicyService
         if (!is_int($number)) {
             throw new \InvalidArgumentException("{$field} musí být nezáporné celé číslo.");
         }
-        if ($number > 50_000) {
-            // Táž mez jako CHECK v migraci 1624 — proti překlepu o řád.
+        if ($number > $maximum) {
+            // Táž mez jako CHECK v migraci 1624, resp. 1845 — proti překlepu o řád.
             throw new \InvalidArgumentException("{$field} překračuje podporovaný rozsah.");
         }
 

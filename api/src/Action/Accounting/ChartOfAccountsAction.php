@@ -8,6 +8,7 @@ use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ChartOfAccountsRepository;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\ChartAccountUsage;
 use MyInvoice\Service\Accounting\Reports\AccountDetailService;
 use MyInvoice\Service\Accounting\Reports\ReportException;
@@ -24,12 +25,18 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   POST  /api/accounting/accounts        — nová analytika (dítě syntetiky) — účetní|admin
  *   PATCH /api/accounting/accounts/{id}   — přejmenování / deaktivace — účetní|admin
  *
+ * Založení analytiky a úprava analytiky jsou dostupné i přes API token
+ * (ApiScopeMiddleware::BEARER_WRITE_EXCEPTIONS); syntetiku token jen čte.
+ *
  * Účty se NEmažou (auditní stopa) — jen deaktivují (is_active=0).
  */
 final class ChartOfAccountsAction
 {
     use AccountingActionSupport;
     use GuardsAccountingMode;
+
+    /** Délka sloupce `chart_of_accounts.name`. */
+    private const NAME_MAX = 190;
 
     public function __construct(
         private readonly ChartOfAccountsRepository $accounts,
@@ -46,11 +53,15 @@ final class ChartOfAccountsAction
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
         $q = $request->getQueryParams();
         $includeInactive = !empty($q['include_inactive']);
+        $date = $q['as_of'] ?? null;
+        if ($date !== null && (!is_string($date) || !$this->isDate($date))) {
+            return Json::error($response, 'validation_failed', 'as_of musí být datum (YYYY-MM-DD).', 422);
+        }
 
         if (!empty($q['tree'])) {
-            return Json::ok($response, $this->accounts->tree($supplierId, $includeInactive));
+            return Json::ok($response, $this->accounts->tree($supplierId, $includeInactive, $date));
         }
-        return Json::ok($response, $this->accounts->listForTenant($supplierId, $includeInactive));
+        return Json::ok($response, $this->accounts->listForTenant($supplierId, $includeInactive, $date));
     }
 
     /**
@@ -100,6 +111,7 @@ final class ChartOfAccountsAction
 
     private function isDate(string $v): bool
     {
+        if (!preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/', $v)) return false;
         $d = \DateTimeImmutable::createFromFormat('Y-m-d', $v);
         return $d !== false && $d->format('Y-m-d') === $v;
     }
@@ -112,11 +124,13 @@ final class ChartOfAccountsAction
         $body = (array) ($request->getParsedBody() ?? []);
 
         $parentId = (int) ($body['parent_id'] ?? 0);
+        // Integrace a AI asistent znají rodiče podle čísla (378), ne podle interního ID.
+        $parentCode = trim((string) ($body['parent_code'] ?? ''));
         $code = trim((string) ($body['account_code'] ?? ''));
         $name = trim((string) ($body['name'] ?? ''));
 
-        if ($parentId <= 0) {
-            return Json::error($response, 'validation_failed', 'parent_id je povinné (analytika je dítě syntetického účtu).', 422);
+        if ($parentId <= 0 && $parentCode === '') {
+            return Json::error($response, 'validation_failed', 'parent_id nebo parent_code je povinné (analytika je dítě syntetického účtu).', 422);
         }
         if ($code === '' || $name === '') {
             return Json::error($response, 'validation_failed', 'account_code a name jsou povinné.', 422);
@@ -124,11 +138,17 @@ final class ChartOfAccountsAction
         if (!preg_match('/^[0-9A-Za-z.]{3,10}$/', $code)) {
             return Json::error($response, 'validation_failed', 'account_code musí mít 3–10 znaků (číslice/písmena/tečka).', 422);
         }
+        if (mb_strlen($name) > self::NAME_MAX) {
+            return Json::error($response, 'validation_failed', 'name může mít nejvýše ' . self::NAME_MAX . ' znaků.', 422);
+        }
 
-        $parent = $this->accounts->findById($supplierId, $parentId);
-        if ($parent === null) {
+        $parent = $parentId > 0
+            ? $this->accounts->findById($supplierId, $parentId)
+            : $this->accounts->findByCode($supplierId, $parentCode);
+        if ($parent === null || ($parentId > 0 && $parentCode !== '' && (string) $parent['account_code'] !== $parentCode)) {
             return Json::error($response, 'not_found', 'Rodičovský účet nenalezen.', 404);
         }
+        $parentId = (int) $parent['id'];
 
         // Tečkovaný tvar je od migrace 1322 jediný správný zápis analytiky (211.100),
         // ale ruční založení ho dosud nevynucovalo — vznikla tak 211200 vedle 211.200,
@@ -144,11 +164,12 @@ final class ChartOfAccountsAction
                 'account_code je po doplnění tečky delší než 10 znaků (' . $code . ') — zkraťte analytiku.', 422);
         }
 
-        if ($this->accounts->findByCode($supplierId, $code) !== null) {
+        if ($this->accounts->codeExists($supplierId, $code)) {
             return Json::error($response, 'duplicate_account', 'Účet s tímto kódem už v osnově existuje.', 409);
         }
 
         // Analytika dědí typ i normální stranu po syntetickém rodiči.
+        try {
         $id = $this->accounts->insert($supplierId, [
             'account_code' => $code,
             'name'         => $name,
@@ -157,7 +178,8 @@ final class ChartOfAccountsAction
             'is_synthetic' => false,
             'parent_id'    => $parentId,
             'is_active'    => true,
-        ]);
+        ],date('Y-m-d'),$this->userId($request));
+        } catch (\MyInvoice\Service\Accounting\AccountDefinitionException $e) { return Json::error($response,$e->errorCode,$e->getMessage(),$e->httpStatus); }
 
         $this->log($request, 'accounting.account_created', $id, ['account_code' => $code, 'parent_id' => $parentId]);
         return Json::ok($response, $this->accounts->findById($supplierId, $id), 201);
@@ -174,6 +196,12 @@ final class ChartOfAccountsAction
         if ($existing === null) {
             return Json::error($response, 'not_found', 'Účet nenalezen.', 404);
         }
+        // Syntetika je z šablony osnovy a míří na ni automatické kontace; její
+        // vypnutí přes token by zastavilo účtování dokladů celé firmy.
+        if (!empty($existing['is_synthetic']) && RequestAuthorization::isRestrictedBearer($request)) {
+            return Json::error($response, 'token_write_forbidden',
+                'Syntetický účet lze přes API token jen číst; přes token se upravují jen analytické účty.', 403);
+        }
 
         $body = (array) ($request->getParsedBody() ?? []);
         $data = [];
@@ -181,6 +209,9 @@ final class ChartOfAccountsAction
             $name = trim((string) $body['name']);
             if ($name === '') {
                 return Json::error($response, 'validation_failed', 'name nesmí být prázdné.', 422);
+            }
+            if (mb_strlen($name) > self::NAME_MAX) {
+                return Json::error($response, 'validation_failed', 'name může mít nejvýše ' . self::NAME_MAX . ' znaků.', 422);
             }
             $data['name'] = $name;
         }
@@ -191,7 +222,8 @@ final class ChartOfAccountsAction
             return Json::ok($response, $existing);
         }
 
-        $this->accounts->update($supplierId, $id, $data);
+        try { $this->accounts->update($supplierId, $id, $data, date('Y-m-d'), null, $this->userId($request)); }
+        catch (\MyInvoice\Service\Accounting\AccountDefinitionException $e) { return Json::error($response,$e->errorCode,$e->getMessage(),$e->httpStatus); }
         $this->log($request, 'accounting.account_updated', $id, ['fields' => array_keys($data)]);
         return Json::ok($response, $this->accounts->findById($supplierId, $id));
     }
@@ -226,7 +258,8 @@ final class ChartOfAccountsAction
                 'Účet už se používá (' . implode(', ', $usages) . ') — smazat lze jen analytiku bez pohybů. Místo mazání ji deaktivujte.', 409);
         }
 
-        $this->accounts->delete($supplierId, $id);
+        try { $this->accounts->delete($supplierId, $id); }
+        catch (\MyInvoice\Service\Accounting\AccountDefinitionException $e) { return Json::error($response,$e->errorCode,$e->getMessage(),$e->httpStatus); }
         $this->log($request, 'accounting.account_deleted', $id, ['account_code' => $account['account_code']]);
         return Json::ok($response, ['deleted' => true]);
     }

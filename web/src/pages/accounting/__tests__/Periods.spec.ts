@@ -1,0 +1,245 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+
+const m = vi.hoisted(() => ({
+  listPeriods: vi.fn(),
+  updatePeriodStart: vi.fn(),
+  setPeriodStatus: vi.fn(),
+  deletePeriod: vi.fn(),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  query: {} as Record<string, string>,
+  settingsGet: vi.fn().mockResolvedValue({}),
+  employeesGet: vi.fn().mockResolvedValue({ period_id: 2, starts_on: '2022-01-01', ends_on: '2022-12-31', value: null, source: 'none', period_value: null, supplier_value: null, suggestion: null, mismatch: false, warning: null }),
+}))
+
+vi.mock('@/api/accounting', () => ({
+  accountingApi: { listPeriods: m.listPeriods, createPeriod: vi.fn(), updatePeriodStart: m.updatePeriodStart, deletePeriod: m.deletePeriod },
+}))
+
+vi.mock('@/api/closing', () => ({
+  closingApi: { setPeriodStatus: m.setPeriodStatus },
+  closingSettingsApi: { get: m.settingsGet, update: vi.fn() },
+  averageEmployeesApi: { get: m.employeesGet, update: vi.fn() },
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({ canWrite: () => true, can: () => true }),
+}))
+
+vi.mock('@/stores/supplier', () => ({
+  useSupplierStore: () => ({ currentSupplier: { fiscal_year_start_month: 1 } }),
+}))
+
+vi.mock('@/composables/useToast', () => ({
+  useToast: () => ({ error: m.toastError, warning: vi.fn(), success: m.toastSuccess }),
+}))
+
+vi.mock('@/composables/useFormat', () => ({ formatDate: (d: string) => d }))
+
+vi.mock('@/composables/useHotkey', () => ({ useHotkey: vi.fn() }))
+
+vi.mock('vue-router', () => ({
+  RouterLink: { props: ['to'], template: '<a><slot /></a>' },
+  useRoute: () => ({ query: m.query }),
+}))
+
+vi.mock('vue-i18n', () => ({
+  useI18n: () => ({
+    locale: { value: 'cs' },
+    t: (key: string) => key,
+    te: (key: string) => key.startsWith('accounting.periods.start_errors.') || key.startsWith('accounting.periods.delete_errors.'),
+  }),
+}))
+
+import Periods from '@/pages/accounting/Periods.vue'
+
+function period(id: number, status: string) {
+  return {
+    id,
+    fiscal_year: 2020 + id,
+    starts_on: `${2020 + id}-01-01`,
+    ends_on: `${2020 + id}-12-31`,
+    status,
+    row_version: 1,
+  }
+}
+
+describe('Periods: schválení závěrky je konečné', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('u schváleného období nenabízí zrušení schválení, jen zámek s vysvětlením', async () => {
+    m.listPeriods.mockResolvedValue([period(1, 'approved')])
+    const wrapper = await mountPage()
+    expect(wrapper.text()).not.toContain('accounting.closing.approve.revoke_button')
+    expect(wrapper.text()).not.toContain('accounting.closing.approve.button')
+    expect(wrapper.text()).not.toContain('accounting.closing.reopen.button')
+    expect(wrapper.find('[title="accounting.closing.approve.locked_hint"]').exists()).toBe(true)
+  })
+
+  it('u uzavřeného období nabízí schválení a znovuotevření', async () => {
+    m.listPeriods.mockResolvedValue([period(2, 'closed')])
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('accounting.closing.approve.button')
+    expect(wrapper.text()).toContain('accounting.closing.reopen.button')
+    expect(wrapper.text()).not.toContain('accounting.closing.approve.revoke_button')
+  })
+
+  it('po uplynutí lhůty nabízí schválení a vysvětlí nedostupné znovuotevření', async () => {
+    m.listPeriods.mockResolvedValue([{ ...period(2, 'closed'), expired_reopen_deadline: '2023-12-31' }])
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('accounting.closing.approve.button')
+    expect(wrapper.text()).toContain('accounting.closing.reopen.expired')
+    expect(wrapper.text()).not.toContain('accounting.closing.reopen.button')
+  })
+})
+
+describe('Periods: schválení blokované podklady kategorizace', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('nechá dialog otevřený s hláškou a odkazy na opravu', async () => {
+    m.listPeriods.mockResolvedValue([period(2, 'closed')])
+    m.setPeriodStatus.mockRejectedValueOnce({
+      response: { status: 422, data: { error: { code: 'statement_notes_not_frozen', message: 'Kategorii nelze určit. Účty s rozdílem: 641.' } } },
+    })
+    const wrapper = await mountPage()
+    await wrapper.findAll('button').find(b => b.text().includes('accounting.closing.approve.button'))!.trigger('click')
+    await wrapper.findAll('button').find(b => b.text().includes('common.confirm'))!.trigger('click')
+    await flushPromises()
+
+    const panel = wrapper.get('[data-test="approve-blocked"]')
+    expect(panel.text()).toContain('Účty s rozdílem: 641.')
+    expect(panel.text()).toContain('accounting.closing.approve.fix_net_turnover')
+    expect(panel.text()).toContain('accounting.closing.approve.fix_employees')
+  })
+})
+
+describe('Periods: začátek prvního období (#227)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('změnu začátku nabízí jen u prvního otevřeného období', async () => {
+    m.listPeriods.mockResolvedValue([period(7, 'open'), period(6, 'open')])
+    const wrapper = await mountPage()
+    expect(wrapper.findAll('[data-test="period-change-start"]')).toHaveLength(1)
+
+    await wrapper.get('[data-test="period-change-start"]').trigger('click')
+    expect(wrapper.get('[data-test="period-start-dialog"]').text()).toContain('2026-12-31')
+  })
+
+  it('u uzavřeného prvního období změnu nenabízí', async () => {
+    m.listPeriods.mockResolvedValue([period(6, 'closed'), period(7, 'open')])
+    const wrapper = await mountPage()
+    expect(wrapper.find('[data-test="period-change-start"]').exists()).toBe(false)
+  })
+
+  it('pošle nový začátek s row_version a chybu serveru ukáže v dialogu', async () => {
+    m.listPeriods.mockResolvedValue([period(6, 'open')])
+    m.updatePeriodStart.mockRejectedValueOnce({
+      response: { data: { error: { code: 'entries_before_start', entries_count: 2, first_entry_date: '2026-03-01' } } },
+    })
+    const wrapper = await mountPage()
+    await wrapper.get('[data-test="period-change-start"]').trigger('click')
+    await wrapper.get('[data-test="period-start-save"]').trigger('click')
+    await flushPromises()
+
+    expect(m.updatePeriodStart).toHaveBeenCalledWith(6, '2026-01-01', 1)
+    expect(wrapper.get('[data-test="period-start-dialog"]').text()).toContain('accounting.periods.start_errors.entries_before_start')
+
+    m.updatePeriodStart.mockResolvedValueOnce({})
+    await wrapper.get('[data-test="period-start-save"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="period-start-dialog"]').exists()).toBe(false)
+  })
+})
+
+describe('Periods: smazání omylem vzniklého období', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    m.query = {}
+  })
+
+  it('akci Smazat nabízí jen u období, které server označil jako smazatelné', async () => {
+    m.listPeriods.mockResolvedValue([{ ...period(6, 'open'), created_reason: 'setup' }, { ...period(-4, 'open'), created_reason: 'posting', deletable: true }])
+    const wrapper = await mountPage()
+    const buttons = wrapper.findAll('[data-test="period-delete"]')
+    expect(buttons).toHaveLength(1)
+    expect(buttons[0].element.closest('tr')!.textContent).toContain('2016')
+  })
+
+  it('po potvrzení smaže období s row_version a načte seznam znovu', async () => {
+    m.listPeriods.mockResolvedValue([{ ...period(-4, 'open'), row_version: 3, deletable: true }])
+    m.deletePeriod.mockResolvedValueOnce({ deleted: true, id: -4 })
+    const wrapper = await mountPage()
+    await wrapper.get('[data-test="period-delete"]').trigger('click')
+    expect(m.deletePeriod).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="confirm-message"]').text()).toBe('accounting.periods.delete_text')
+
+    await wrapper.get('[data-test="confirm-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(m.deletePeriod).toHaveBeenCalledWith(-4, 3)
+    expect(m.toastSuccess).toHaveBeenCalledWith('accounting.periods.deleted')
+    expect(m.listPeriods).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="confirm-message"]').exists()).toBe(false)
+  })
+
+  it('odmítnutí serverem ukáže přeloženou hlášku', async () => {
+    m.listPeriods.mockResolvedValue([{ ...period(-4, 'open'), deletable: true }])
+    m.deletePeriod.mockRejectedValueOnce({ response: { status: 409, data: { error: { code: 'period_has_entries', entries_count: 1 } } } })
+    const wrapper = await mountPage()
+    await wrapper.get('[data-test="period-delete"]').trigger('click')
+    await wrapper.get('[data-test="confirm-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(m.toastError).toHaveBeenCalledWith('accounting.periods.delete_errors.period_has_entries')
+  })
+
+  it('zrušení dialogu nic nemaže', async () => {
+    m.listPeriods.mockResolvedValue([{ ...period(-4, 'open'), deletable: true }])
+    const wrapper = await mountPage()
+    await wrapper.get('[data-test="period-delete"]').trigger('click')
+    await wrapper.get('[data-test="confirm-cancel"]').trigger('click')
+    await flushPromises()
+    expect(m.deletePeriod).not.toHaveBeenCalled()
+  })
+
+  it('zvýrazní rok z prokliku nálezu uzávěrky', async () => {
+    m.query = { fiscal_year: '2016' }
+    m.listPeriods.mockResolvedValue([period(6, 'open'), { ...period(-4, 'open'), deletable: true }])
+    const wrapper = await mountPage()
+    const highlighted = wrapper.findAll('tr.bg-warning-50')
+    expect(highlighted).toHaveLength(1)
+    expect(highlighted[0].text()).toContain('2016')
+  })
+})
+
+describe('Periods: proklik k počtu zaměstnanců', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('otevře nastavení uzávěrky s obdobím z prokliku', async () => {
+    m.query = { settings: 'employees', period_id: '2' }
+    m.listPeriods.mockResolvedValue([period(1, 'closed'), period(2, 'open')])
+    const wrapper = await mountPage()
+    expect(m.settingsGet).toHaveBeenCalled()
+    expect(m.employeesGet).toHaveBeenCalledWith(2)
+    expect(wrapper.find('[data-test="average-employees-panel"]').exists()).toBe(true)
+    m.query = {}
+  })
+})
+
+async function mountPage() {
+  const wrapper = mount(Periods, {
+    props: { embedded: true },
+    global: { stubs: { Modal: { props: ['title'], template: '<div><slot /><slot name="footer" /></div>' } } },
+  })
+  await flushPromises()
+  return wrapper
+}

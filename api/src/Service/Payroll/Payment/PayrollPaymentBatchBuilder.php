@@ -61,7 +61,12 @@ final class PayrollPaymentBatchBuilder
         string $payerReference,
         array $requests,
         ?int $actorUserId = null,
+        ?string $paymentDate = null,
+        bool $acceptLatePayment = false,
     ): array {
+        if ($paymentDate !== null) {
+            PayrollPaymentDatePolicy::assertDate($paymentDate);
+        }
         if ($supplierId <= 0) {
             throw new \InvalidArgumentException(
                 'Firma platební dávky musí být kladné číslo.',
@@ -86,34 +91,60 @@ final class PayrollPaymentBatchBuilder
             );
         }
         $normalizedRequests = $this->normalizeRequests($requests);
-        $idempotencyMaterial = CanonicalJson::encode([
-            'schema_reference' => 'payroll-payment-batch-idempotency.v1',
-            'supplier_id' => $supplierId,
-            'export_format' => $exportFormat,
-            'payer_reference' => $payerReference,
-            'requests' => $normalizedRequests,
-        ]);
-        $idempotencyHash = hash(
-            'sha256',
-            $idempotencyMaterial,
-            true,
-        );
-        $idempotencyHex = bin2hex($idempotencyHash);
 
         return $this->batches->transaction(function () use (
             $supplierId,
             $exportFormat,
             $payerReference,
             $normalizedRequests,
-            $idempotencyHash,
-            $idempotencyHex,
             $actorUserId,
+            $paymentDate,
+            $acceptLatePayment,
         ): array {
             if (!$this->batches->lockSupplier($supplierId)) {
                 throw new \DomainException(
                     'Firma platební dávky nebyla nalezena.',
                 );
             }
+            $idempotencyMaterial = [
+                'schema_reference' => 'payroll-payment-batch-idempotency.v1',
+                'supplier_id' => $supplierId,
+                'export_format' => $exportFormat,
+                'payer_reference' => $payerReference,
+                'requests' => $normalizedRequests,
+            ];
+            /*
+             * Zvolené datum úhrady je součást požadavku: týž výběr k jinému
+             * datu je jiná dávka. Bez volby („podle splatnosti") klíč zůstává
+             * bajtově stejný jako dřív, takže se starší dávky dál přehrají.
+             */
+            if ($paymentDate !== null) {
+                $idempotencyMaterial['payment_date'] = $paymentDate;
+            }
+            /*
+             * Po zahození dávky se týž výběr musí dát sestavit znovu. Bez
+             * otisku zahozených dávek by se požadavek „přehrál" na tu
+             * zahozenou (unikátní klíč idempotence je na dávce napevno).
+             */
+            $discardedBatchIds = $this->batches
+                ->discardedBatchIdsForLiabilities(
+                    $supplierId,
+                    array_map(
+                        static fn (array $request): int =>
+                            $request['liability_id'],
+                        $normalizedRequests,
+                    ),
+                );
+            if ($discardedBatchIds !== []) {
+                $idempotencyMaterial['discarded_batch_ids'] =
+                    $discardedBatchIds;
+            }
+            $idempotencyHash = hash(
+                'sha256',
+                CanonicalJson::encode($idempotencyMaterial),
+                true,
+            );
+            $idempotencyHex = bin2hex($idempotencyHash);
             $existing = $this->batches->findByIdempotencyForUpdate(
                 $supplierId,
                 $idempotencyHash,
@@ -197,6 +228,20 @@ final class PayrollPaymentBatchBuilder
                 );
                 $recipient = $liability['recipient_reference'];
                 $source = $this->sourceSnapshot($liability);
+                // Stejný účet může přijmout více mezd s různými symboly.
+                // Rozvinutý symbol vstupuje do seskupení i do neměnné instrukce dávky.
+                if (str_starts_with($recipient, 'employee-account:')) {
+                    foreach (['variable_symbol', 'specific_symbol'] as $symbol) {
+                        $value = PayrollEmployeePaymentSymbol::render(
+                            $liability[$symbol . '_template'],
+                            $liability['period_start'],
+                            $liability['personal_number'],
+                        );
+                        if ($value !== null) {
+                            $source[$symbol] = $value;
+                        }
+                    }
+                }
                 /*
                  * Do jedné platby se slévají závazky se STEJNÝM zmrazeným
                  * cílem, ne jen se stejnou referencí příjemce. Sociální odvod
@@ -257,9 +302,15 @@ final class PayrollPaymentBatchBuilder
              * jen tehdy, když se datum splatnosti obou druhů shoduje).
              */
             $statutoryDueOn = $plannedDate;
-            if ($onlyLevies) {
-                $plannedDate = PayrollLevyPaymentDate::forDueOn($plannedDate);
-            }
+            $plannedDate = PayrollPaymentDatePolicy::resolve(
+                $paymentDate,
+                PayrollPaymentDatePolicy::defaultPlannedDate(
+                    $statutoryDueOn,
+                    $onlyLevies,
+                ),
+                PayrollPaymentDatePolicy::today($this->clock->now()),
+                $acceptLatePayment,
+            );
 
             $payerInstruction = $this->payerInstruction(
                 $supplierId,
@@ -298,8 +349,7 @@ final class PayrollPaymentBatchBuilder
                     'instruction_ciphertext' =>
                         $this->encryption->encryptFor(
                             $instructionJson,
-                            "payroll-payment-item:{$supplierId}:"
-                                . $itemReference,
+                            self::itemContext($supplierId, $itemReference),
                         ),
                     'instruction_hash' => $instructionHash,
                     'liabilities' => $group['liabilities'],
@@ -343,7 +393,7 @@ final class PayrollPaymentBatchBuilder
             $snapshotHash = hash('sha256', $snapshotJson);
             $snapshotCiphertext = $this->encryption->encryptFor(
                 $snapshotJson,
-                "payroll-payment-batch:{$supplierId}:{$batchReference}",
+                self::batchContext($supplierId, $batchReference),
             );
             $batchId = $this->batches->insertBatch(
                 $supplierId,
@@ -859,6 +909,11 @@ final class PayrollPaymentBatchBuilder
         }
         $accountId = (int) $match[1];
         $source = $group['source'];
+        foreach (['variable_symbol', 'specific_symbol'] as $symbol) {
+            if (isset($source[$symbol])) {
+                $base[$symbol] = $source[$symbol];
+            }
+        }
         $frozenAccountId = $source['payment_target_id'] ?? null;
         $frozenHash = $source['payment_target_hash'] ?? null;
         $frozenVersion = $source['payment_target_row_version'] ?? null;
@@ -1548,5 +1603,17 @@ final class PayrollPaymentBatchBuilder
         }
 
         return $left + $right;
+    }
+
+    /** Kontext (AAD) šifrovaného pokynu platební položky. */
+    public static function itemContext(int $supplierId, string $itemReference): string
+    {
+        return "payroll-payment-item:{$supplierId}:" . $itemReference;
+    }
+
+    /** Kontext (AAD) šifrovaného snapshotu platební dávky. */
+    public static function batchContext(int $supplierId, string $batchReference): string
+    {
+        return "payroll-payment-batch:{$supplierId}:{$batchReference}";
     }
 }

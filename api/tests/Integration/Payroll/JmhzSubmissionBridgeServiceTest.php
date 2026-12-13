@@ -5,18 +5,41 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use DOMDocument;
-use MyInvoice\Bootstrap;
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
+use MyInvoice\Repository\Payroll\PayrollSigningProfileRepository;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchOutcome;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolSignatureVerifier;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzSoftwareIdentification;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzTransportException;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzVrepClient;
+use MyInvoice\Service\Signing\PersonalCertificateVaultService;
+use MyInvoice\Tests\Support\JmhzSignedProtocolFactory;
+use MyInvoice\Tests\Unit\Payroll\Submission\JmhzTransportSample;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\JmhzDeferralRepository;
 use MyInvoice\Repository\Payroll\JmhzPreparationSnapshotRepository;
 use MyInvoice\Repository\Payroll\PayrollPeopleRepository;
+use MyInvoice\Repository\Payroll\PayrollRegistrationSubmissionRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets2026;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeadlinePolicy;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlContext;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlSourceCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1XmlDryRunService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzContentCorrectionSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzEffectiveFormLedgerResolver;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFormExclusion;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPackageSplitter;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshot;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshotBuilder;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPvpojPreview;
@@ -30,12 +53,23 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1XmlValidator;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1XmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenPayloadReader;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenSubmissionIdentity;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecPackageCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
+use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzGovTalkRequestShape;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionGuidFactory;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionEnvelope;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzVerifiedPreparationSnapshot;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationChangeSettlement;
+use MyInvoice\Repository\Payroll\PayrollImportedJmhzProtocolRepository;
+use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionRetryConfirmationService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzRejectedSubmissionRefreezeService;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionAbandonService;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 use MyInvoice\Service\Payroll\Submission\PayrollReceiptVerifierInterface;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionStateMachine;
@@ -77,7 +111,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         $config = $container->get(Config::class);
         if (!$db instanceof Connection || !$config instanceof Config) {
@@ -134,9 +168,118 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->protocolFactory?->cleanUp();
+        $this->protocolFactory = null;
         if (isset($this->db) && $this->db->pdo()->inTransaction()) {
             $this->db->pdo()->rollBack();
         }
+    }
+
+    /**
+     * REGZEC25-DEADLINE.A3.wait48-01: JMHZ odeslané dřív než 48 hodin po přijaté
+     * změně údajů zaměstnance (A3) ČSSZ může zamítnout (chyba 243), takže se
+     * hlášení nezmrazí a hláška řekne, od kdy to jde.
+     */
+    public function testRegistrationChangeAcceptedWithinFortyEightHoursBlocksFreezing(): void
+    {
+        $obligationId = $this->registerObligation();
+        $settlement = new class (new PayrollRegistrationSubmissionRepository($this->db)) extends PayrollRegistrationChangeSettlement {
+            public function pendingUntil(
+                int $supplierId,
+                string $environment,
+                array $employmentIds,
+                \DateTimeImmutable $now,
+            ): ?array {
+                return [
+                    'until' => new \DateTimeImmutable('2026-08-06 12:00:00 UTC'),
+                    'employment_ids' => [1, 2],
+                ];
+            }
+        };
+
+        try {
+            $this->bridge(registrationSettlement: $settlement)->bridge(
+                $this->supplierId,
+                self::PREPARATION_ID,
+                $obligationId,
+                self::ENVIRONMENT,
+                $this->userId,
+            );
+            self::fail('Hlášení nemělo jít zmrazit.');
+        } catch (JmhzXmlException $exception) {
+            self::assertSame('jmhz_registration_change_settling', $exception->validationCode);
+            self::assertStringContainsString('6. 8. 2026 14:00', $exception->getMessage());
+            self::assertSame('jmhz_registration_change_settling', JmhzSubmissionBridgeService::clientErrorCode($exception));
+            $details = $exception->clientDetails()['details'];
+            self::assertSame([1, 2], $details['deferral']['employment_ids']);
+            self::assertSame(self::PREPARATION_ID, $details['deferral']['preparation_id']);
+        }
+        $count = $this->row(
+            'SELECT COUNT(*) AS c FROM payroll_submissions WHERE supplier_id = ?',
+            [$this->supplierId],
+        );
+        self::assertSame(0, (int) $count['c']);
+
+        $result = $this->bridge(registrationSettlement: $settlement)->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $obligationId,
+            self::ENVIRONMENT,
+            $this->userId,
+            registrationSettlingConfirmed: true,
+        );
+        self::assertSame('ready', $result['status'], 'Účetní hlášení vědomě odešle i tak.');
+    }
+
+    public function testFreezesWhenNoRegistrationChangeIsSettling(): void
+    {
+        $obligationId = $this->registerObligation();
+        $settlement = new class (new PayrollRegistrationSubmissionRepository($this->db)) extends PayrollRegistrationChangeSettlement {
+            public function pendingUntil(
+                int $supplierId,
+                string $environment,
+                array $employmentIds,
+                \DateTimeImmutable $now,
+            ): ?array {
+                return null;
+            }
+        };
+
+        $result = $this->bridge(registrationSettlement: $settlement)->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $obligationId,
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+
+        self::assertSame('ready', $result['status']);
+    }
+
+    /**
+     * Čas vyplnění nese český den: půl hodiny po půlnoci (letní čas) je v UTC
+     * ještě předchozí den, ale `datumVyplneni` musí začínat dnem českým.
+     */
+    public function testFilledAtCarriesCzechDayShortlyAfterMidnight(): void
+    {
+        $obligationId = $this->registerObligation();
+        $result = $this->bridge(now: '2026-08-06 00:30:00 Europe/Prague')->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $obligationId,
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+
+        $xml = $this->submissions->artifactBytes(
+            $this->supplierId,
+            $result['artifact_id'],
+        );
+
+        self::assertStringContainsString(
+            '<datumVyplneni>2026-08-06T00:30:00+02:00</datumVyplneni>',
+            $xml,
+        );
     }
 
     public function testFreezesReadySubmissionOnVrepChannel(): void
@@ -157,7 +300,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             self::SNAPSHOT_HASH,
             $result['source_snapshot_hash'],
         );
-        self::assertSame('1234567890', $result['variable_symbol']);
+        self::assertSame('1101234563', $result['variable_symbol']);
         self::assertMatchesRegularExpression(
             '/^[0-9A-F]{8}-[0-9A-F]{4}-7[0-9A-F]{3}-[0-9A-F]{4}-[0-9A-F]{12}$/D',
             $result['submission_guid'],
@@ -721,6 +864,156 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
         self::assertStringNotContainsString('<form:idPpv>2000000000000000000001</form:idPpv>', $xml);
     }
 
+    /**
+     * Pravidla podání JMHZ 1.4.5, kap. 3: obsahová oprava víc součástí, než
+     * pojme balík, se zmrazí jako dílčí balíky jednoho podání se souhrnem
+     * a pojistnou částí jen v prvním. Limit je snížený na 1, aby šly dva
+     * balíky postavit ze dvou vztahů.
+     */
+    public function testContentCorrectionAboveThePackageLimitIsFrozenAsPackages(): void
+    {
+        $original = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $originalGuid = $this->firstFormGuid($this->submissions->artifactBytes(
+            $this->supplierId,
+            $original['artifact_id'],
+        ));
+        $this->acceptWithFormOutcome($original, $originalGuid, 'accepted');
+
+        $service = $this->contentCorrections($this->resolutionWithSecondPerson(), 1);
+        $candidates = $service->candidates(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+        );
+        self::assertCount(2, $candidates['forms']);
+
+        $correction = $service->freeze(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+            array_map(
+                static fn (array $form): string => (string) $form['employment_external_identifier'],
+                $candidates['forms'],
+            ),
+            $this->userId,
+        );
+
+        $packages = $this->submissionRepository->listPackageOutboundXmlArtifacts(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $correction['submission_id'],
+        );
+        self::assertSame([1, 2], array_column($packages, 'ordinal'));
+        self::assertSame($packages[0]['artifact_id'], $correction['artifact_id']);
+        $first = $this->submissions->artifactBytes($this->supplierId, $packages[0]['artifact_id']);
+        $second = $this->submissions->artifactBytes($this->supplierId, $packages[1]['artifact_id']);
+        foreach ([$first, $second] as $xml) {
+            self::assertStringContainsString('<typPodani>O</typPodani>', $xml);
+            self::assertStringContainsString('<balikyPocet>2</balikyPocet>', $xml);
+            self::assertStringContainsString('<formularePocetCelkem>4</formularePocetCelkem>', $xml);
+        }
+        self::assertStringContainsString('<formularePocetVBaliku>3</formularePocetVBaliku>', $first);
+        self::assertStringContainsString('<pvpoj:PVPOJ>', $first);
+        self::assertStringContainsString('<formularePocetVBaliku>1</formularePocetVBaliku>', $second);
+        self::assertStringNotContainsString('<pvpoj:PVPOJ>', $second);
+    }
+
+    /**
+     * Hlášení za 01/2027 se řídí specifikací 2027. Dokud její balík není
+     * připnutý, nezmrazí se nic a nevznikne ani povinnost; účetní dostane
+     * kód blokace, ne chybu serveru.
+     */
+    public function testJanuary2027ReportIsBlockedUntilSpecification2027IsPinned(): void
+    {
+        $resolution = $this->resolutionFor(
+            $this->pvpoj(period: '2027-01'),
+            $this->payloadForPeriod('2027-01-01', '2027-01-31'),
+            periodStart: '2027-01-01',
+            periodEnd: '2027-01-31',
+        );
+
+        try {
+            $this->bridge($resolution, '2027-02-05 10:00:00 Europe/Prague')->bridge(
+                $this->supplierId,
+                self::PREPARATION_ID,
+                null,
+                self::ENVIRONMENT,
+                $this->userId,
+            );
+            self::fail('Hlášení za 01/2027 se nesmí sestavit verzí 2026.');
+        } catch (JmhzXmlException $exception) {
+            self::assertSame(JmhzSpecPackageCatalog::UNAVAILABLE_CODE, $exception->validationCode);
+            self::assertSame('conflict', JmhzSubmissionBridgeService::clientErrorCode($exception));
+        }
+        self::assertSame(0, $this->countRows('payroll_obligations'));
+        self::assertSame(0, $this->countRows('payroll_submissions'));
+    }
+
+    /**
+     * Opravné hlášení za 11/2026 podané v březnu 2027 jde dál verzí 2026:
+     * rozhoduje vykazované období, ne den odeslání.
+     */
+    public function testNovember2026CorrectionFrozenInMarch2027StaysOnVersion2026(): void
+    {
+        $resolution = $this->resolutionFor(
+            $this->pvpoj(period: '2026-11'),
+            $this->payloadForPeriod('2026-11-01', '2026-11-30'),
+            periodStart: '2026-11-01',
+            periodEnd: '2026-11-30',
+        );
+        // Platforma podání běží v březnu 2027; řádné hlášení vzniklo v prosinci.
+        $this->submissions = new PayrollSubmissionService(
+            $this->submissionRepository,
+            new PayrollSubmissionStateMachine(),
+            new SecretEncryption($this->config),
+            new MockClock('2027-03-10 10:00:00 Europe/Prague'),
+        );
+        $original = $this->bridge($resolution, '2026-12-05 10:00:00 Europe/Prague')->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            null,
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $originalXml = $this->submissions->artifactBytes($this->supplierId, $original['artifact_id']);
+        $this->acceptWithFormOutcome($original, $this->firstFormGuid($originalXml), 'accepted');
+
+        $service = $this->contentCorrections($resolution, now: '2027-03-10 10:00:00 Europe/Prague');
+        $candidates = $service->candidates(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+        );
+        $correction = $service->freeze(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+            [(string) $candidates['forms'][0]['employment_external_identifier']],
+            $this->userId,
+        );
+
+        $xml = $this->submissions->artifactBytes($this->supplierId, $correction['artifact_id']);
+        $identity = JmhzFrozenSubmissionIdentity::read($xml);
+        self::assertSame('O', $identity->submissionType);
+        self::assertSame([2026, 11], [$identity->year, $identity->month]);
+        self::assertSame(JmhzSpecVersion::V2026, $identity->specVersion);
+        self::assertStringContainsString(JmhzSchemaCatalog::NS_PODANI, $xml);
+        self::assertSame(
+            'JMHZ25',
+            JmhzGovTalkRequestShape::forPayload('CSSZ_JMHZ', $xml)->bodyEnvelopeType,
+        );
+    }
+
     public function testDecemberCorrectionObligationUsesFollowingJanuaryDueYear(): void
     {
         $documents = $this->createStub(JmhzScenario1DocumentService::class);
@@ -742,6 +1035,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             $this->obligations,
             new MockClock('2037-12-31 11:30:00 Europe/Prague'),
             new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzDeferralRepository($this->db),
         );
         $method = new \ReflectionMethod($service, 'correctionObligation');
         $method->invoke(
@@ -879,6 +1173,259 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
         self::assertSame(1, $this->countRows('payroll_submission_artifacts'));
     }
 
+    /**
+     * NÁLEZ: zahození odeslání po zamítnutí zpracováním vracelo podání na
+     * `ready` se stejným GUID podání. Řádné podání přitom dostává nový GUID
+     * i po zamítnutí; stejné R se stejným GUID odmítne kontrola 22 (20022).
+     *
+     * Celý tok: zmrazení → odeslání → protokol „zamítnuto" → zahození → nové
+     * zmrazení s novým GUID podání i součástí, stejným VS a obdobím. Návazné
+     * čtení (odeslání, opravné i stornovací podání) bere NOVÝ dokument.
+     */
+    public function testAbandonAfterRejectionRefreezesTheRegularSubmissionWithNewGuids(): void
+    {
+        $created = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $reader = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
+        $originalForms = $reader->formGuids($this->supplierId, self::ENVIRONMENT, $created['submission_id']);
+        $rejected = $this->rejectAfterSending($created['submission_id'], $created['row_version']);
+
+        $result = $this->abandonService()->abandon(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $created['submission_id'],
+            $rejected,
+            'ČSSZ podání zamítla, příčina je vyřízená.',
+            $this->userId,
+        );
+
+        self::assertSame('ready', $result['submission']['status']);
+        self::assertIsArray($result['refreeze']);
+        self::assertTrue($result['refreeze']['refrozen']);
+        self::assertSame($created['submission_guid'], $result['refreeze']['previous_submission_guid']);
+        self::assertNotSame($created['submission_guid'], $result['refreeze']['submission_guid']);
+
+        $identity = $reader->identity($this->supplierId, self::ENVIRONMENT, $created['submission_id']);
+        self::assertSame($result['refreeze']['submission_guid'], $identity->submissionGuid);
+        self::assertSame($created['variable_symbol'], $identity->variableSymbol);
+        self::assertSame(7, $identity->month);
+        self::assertSame(2026, $identity->year);
+        $renewedForms = $reader->formGuids($this->supplierId, self::ENVIRONMENT, $created['submission_id']);
+        self::assertCount(count($originalForms), $renewedForms);
+        self::assertSame([], array_intersect($originalForms, $renewedForms));
+
+        // Původní dokument zůstává v archivu jako doklad prvního odeslání.
+        self::assertStringContainsString(
+            "<idPodani>{$created['submission_guid']}</idPodani>",
+            $this->submissions->artifactBytes($this->supplierId, $created['artifact_id']),
+        );
+        self::assertSame('2', (string) $this->row(
+            'SELECT COUNT(*) AS c FROM payroll_submission_artifacts
+              WHERE supplier_id = ? AND submission_id = ? AND artifact_kind = "outbound_xml"',
+            [$this->supplierId, $created['submission_id']],
+        )['c']);
+    }
+
+    /**
+     * Zahození BEZ výsledku zpracování (odesláno, protokol nepřišel) GUID
+     * nemění: kdyby originál u ČSSZ přece jen byl, opakování se stejným GUID
+     * ohlásí kontrola 22, místo aby s novým GUID vznikla duplicita.
+     */
+    public function testAbandonWithoutProcessingResultKeepsTheGuid(): void
+    {
+        $created = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $submitted = $this->submissions->transition(
+            $this->supplierId,
+            $created['submission_id'],
+            $created['row_version'],
+            'submitted',
+            'synthetic-correlation-kept',
+        );
+
+        $result = $this->abandonService()->abandon(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $created['submission_id'],
+            $submitted['row_version'],
+            'Protokol nepřišel, posíláme znovu.',
+            $this->userId,
+        );
+
+        self::assertNull($result['refreeze']);
+        $reader = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
+        self::assertSame(
+            $created['submission_guid'],
+            $reader->identity($this->supplierId, self::ENVIRONMENT, $created['submission_id'])->submissionGuid,
+        );
+        self::assertSame(1, $this->countRows('payroll_submission_artifacts'));
+    }
+
+    /**
+     * NÁLEZ: vypršený čas po odeslání požadavku se zapisoval jako `failed`
+     * bez `sent_at`, a brána tak pustila opakování, jako by nic neodešlo.
+     *
+     * Tok nad skutečnou databází: pokus „možná doručeno" podání z nabídky
+     * k odeslání vyřadí; potvrzení opakování je odmítnuté, dokud je načtený
+     * protokol se stejným GUID (originál je u ČSSZ); bez něj se opakování
+     * potvrdí a podání se vrátí do nabídky se STEJNÝM zmrazeným dokumentem.
+     */
+    public function testPossiblyDeliveredAttemptBlocksRetryUntilExplicitlyConfirmed(): void
+    {
+        $created = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $attempts = new PayrollSubmissionTransportAttemptRepository($this->db);
+        $attempt = $attempts->open(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $created['submission_id'],
+            'vrep_apep',
+            1,
+            'synthetic-possibly-delivered-' . $created['submission_id'],
+            $created['artifact_sha256'],
+            $this->userId,
+        );
+        $attempts->markPossiblyDelivered(
+            (int) $attempt['id'],
+            'jmhz_vrep_response_lost',
+            'Požadavek odešel, odpověď nedorazila.',
+            null,
+            null,
+            (int) $attempt['row_version'],
+        );
+        $ready = fn (): array => array_column(
+            $attempts->listReadySubmissions(
+                $this->supplierId,
+                self::ENVIRONMENT,
+                [JmhzSubmissionBridgeService::AGENDA_CODE],
+            ),
+            'submission_id',
+        );
+        self::assertNotContains($created['submission_id'], $ready(), 'Možná doručené podání nesmí jít odeslat.');
+
+        $protocols = new PayrollImportedJmhzProtocolRepository($this->db);
+        $confirmation = new PayrollSubmissionRetryConfirmationService(
+            $attempts,
+            $protocols,
+            new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions),
+        );
+        $savepoint = 'possibly_delivered_protocol';
+        $this->db->pdo()->exec('SAVEPOINT ' . $savepoint);
+        $protocols->store($this->supplierId, self::ENVIRONMENT, [
+            'protocol_kind' => 'processing',
+            'variable_symbol' => $created['variable_symbol'],
+            'period_month' => 7,
+            'period_year' => 2026,
+            'submission_guid' => $created['submission_guid'],
+            'correlation_reference' => null,
+            'status_code' => 1,
+            'status_name' => 'ProcessedAndComplete',
+            'error_count' => 0,
+            'protocol_dated_at' => null,
+            'submitted_at' => null,
+            'source_filename' => 'synthetic-protocol.xml',
+            'payload_sha256' => str_repeat('e', 64),
+            'payload_xml' => '<protokol/>',
+            'dedupe_key' => str_repeat('e', 64),
+        ], $this->userId);
+        try {
+            $confirmation->confirm($this->supplierId, self::ENVIRONMENT, $created['submission_id'], 'Protokol nenalezen.');
+            self::fail('Načtený protokol se stejným GUID dokládá originál u ČSSZ; opakování se musí odmítnout.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('originál je tedy u ČSSZ', $exception->getMessage());
+        }
+        $this->db->pdo()->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
+        self::assertNotContains($created['submission_id'], $ready());
+
+        $confirmed = $confirmation->confirm(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $created['submission_id'],
+            'V datové schránce ani na portálu ČSSZ protokol není.',
+        );
+
+        self::assertSame([(int) $attempt['id']], $confirmed['confirmed_attempts']);
+        self::assertSame($created['submission_guid'], $confirmed['submission_guid']);
+        self::assertContains($created['submission_id'], $ready());
+        $reader = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
+        self::assertSame(
+            $created['submission_guid'],
+            $reader->identity($this->supplierId, self::ENVIRONMENT, $created['submission_id'])->submissionGuid,
+            'Opakuje se tentýž dokument se stejným GUID.',
+        );
+    }
+
+    private function rejectAfterSending(int $submissionId, int $rowVersion): int
+    {
+        $submitted = $this->submissions->transition(
+            $this->supplierId,
+            $submissionId,
+            $rowVersion,
+            'submitted',
+            'synthetic-correlation-rejected',
+        );
+        $verifier = new class implements PayrollReceiptVerifierInterface {
+            public function verify(
+                string $bytes,
+                string $channel,
+                string $environment,
+                ?string $expectedCorrelationReference,
+            ): PayrollVerifiedReceipt {
+                return new PayrollVerifiedReceipt('rejected', $expectedCorrelationReference);
+            }
+        };
+        $rejected = $this->submissions->importReceipt(
+            $this->supplierId,
+            $submissionId,
+            $submitted['row_version'],
+            null,
+            '<receipt status="rejected"/>',
+            'synthetic-receipt-rejected',
+            'synthetic-correlation-rejected',
+            'CSSZ_JMHZ',
+            'rejected',
+            'vrep_apep',
+            'synthetic-idempotency-rejected',
+            null,
+            $verifier,
+        );
+        self::assertSame('rejected', $rejected['submission_status']);
+
+        return (int) $rejected['submission_row_version'];
+    }
+
+    private function abandonService(): PayrollSubmissionAbandonService
+    {
+        return new PayrollSubmissionAbandonService(
+            $this->submissions,
+            new PayrollSubmissionTransportAttemptRepository($this->db),
+            $this->submissionRepository,
+            new JmhzRejectedSubmissionRefreezeService(
+                new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions),
+                $this->submissionRepository,
+                $this->submissions,
+                new JmhzSubmissionGuidFactory(),
+                new JmhzScenario1XmlValidator(),
+                new MockClock('2026-08-25 09:00:00 Europe/Prague'),
+            ),
+        );
+    }
+
     public function testStoredXmlValidatesAgainstPinnedSchema(): void
     {
         $result = $this->bridge()->bridge(
@@ -956,6 +1503,36 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
 
         self::assertSame(0, $this->countRows('payroll_submissions'));
         self::assertSame(0, $this->countRows('payroll_submission_artifacts'));
+    }
+
+    public function testBlockedPreparationCarriesStructuredBlockersWithPath(): void
+    {
+        $bridge = $this->bridge(new JmhzScenario1Resolution(null, [
+            new JmhzScenario1Blocker('jmhz_annual_request_source_missing', 'person', 11, ['10319']),
+            new JmhzScenario1Blocker('jmhz_average_hourly_earning_missing', 'employment', 22),
+        ]));
+
+        try {
+            $bridge->bridge(
+                $this->supplierId,
+                self::PREPARATION_ID,
+                $this->registerObligation(),
+                self::ENVIRONMENT,
+                $this->userId,
+            );
+            self::fail('Blokovaná příprava nesmí založit podání.');
+        } catch (JmhzXmlException $exception) {
+            self::assertCount(2, $exception->blockers);
+            [$annual, $average] = $exception->blockers;
+            self::assertSame('jmhz_annual_request_source_missing', $annual['code']);
+            self::assertSame('/payroll/annual-settlement?state=request_undecided&person=11', $annual['remediation_path']);
+            self::assertArrayHasKey('label', $annual);
+            self::assertSame(
+                '/payroll/absences?employment=22&tab=averages',
+                $average['remediation_path'],
+            );
+            self::assertSame('Chybí ověřený průměrný hodinový výdělek.', $average['reason']);
+        }
     }
 
     /**
@@ -1066,8 +1643,8 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
         self::assertTrue($second['created']);
         self::assertNotSame($first['submission_id'], $second['submission_id']);
         self::assertNotSame($first['submission_guid'], $second['submission_guid']);
-        self::assertSame('1234567890', $first['variable_symbol']);
-        self::assertSame('9990001234', $second['variable_symbol']);
+        self::assertSame('1101234563', $first['variable_symbol']);
+        self::assertSame('1100001237', $second['variable_symbol']);
 
         // Opakování TÉŽE registrace naopak musí vrátit původní podání i GUID.
         $replay = $this->officeBridge()->bridge(
@@ -1095,8 +1672,8 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
      */
     public function testMultiOfficeRunWithPerEmploymentEvidenceReachesFrozenSubmission(): void
     {
-        $first = $this->resolutionForOffice(4, '1234567890');
-        $second = $this->resolutionForOffice(5, '9990001234');
+        $first = $this->resolutionForOffice(4, '1101234563');
+        $second = $this->resolutionForOffice(5, '1100001237');
 
         self::assertSame([], $first->blockers);
         self::assertSame([], $second->blockers);
@@ -1129,7 +1706,654 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             5,
         );
         self::assertTrue($frozen['created']);
-        self::assertSame('9990001234', $frozen['variable_symbol']);
+        self::assertSame('1100001237', $frozen['variable_symbol']);
+    }
+
+    /**
+     * Jeden blokovaný zaměstnanec nesmí zastavit hlášení za ostatní.
+     *
+     * Odložený vztah nemá v řádném hlášení formulář, ale pojistná část je
+     * dál za všechny tři zaměstnance: pojistné i sleva se musí uplatnit do
+     * splatnosti. Nesoulad pojistné části se součtem podaných formulářů hlásí
+     * jen propustné kontroly (12, 7), takže podání vznikne.
+     */
+    public function testDeferredEmploymentLeavesRegularSubmissionWithRemainingFormsAndWholePvpoj(): void
+    {
+        $payload = $this->payloadWithPeople(3);
+        unset($payload['people'][2]['employments'][0]['earnings_by_attribute_minor']['10330']);
+        $pvpoj = $this->pvpoj(employerTotal: 744, people: 3);
+
+        $full = $this->resolutionFor($pvpoj, $payload);
+        self::assertSame('blocked', $full->status());
+        self::assertSame(
+            [['jmhz_scenario1_earnings_vector_incomplete', 'employment', 103]],
+            array_map(
+                static fn (JmhzScenario1Blocker $blocker): array
+                    => [$blocker->code, $blocker->entityType, $blocker->entityId],
+                $full->blockers,
+            ),
+        );
+        self::assertTrue($full->blockers[0]->deferrable());
+
+        $partial = $this->resolutionFor(
+            $pvpoj,
+            $payload,
+            exclusion: JmhzFormExclusion::deferral([103], []),
+        );
+        self::assertSame('resolved', $partial->status());
+        $document = $partial->requireResolvedDocument();
+        self::assertSame([11, 12], array_column($document->payload['people'], 'employee_id'));
+        self::assertSame(2, $document->payload['header']['individual_form_count']);
+        self::assertSame(
+            ['jmhz_scenario1_earnings_vector_incomplete'],
+            array_map(
+                static fn (JmhzScenario1Blocker $blocker): string => $blocker->code,
+                $partial->excludedBlockers,
+            ),
+        );
+        // Souhrn daní zahrne i odloženou osobu - její záloha je spočtená.
+        self::assertSame(
+            ['advance_tax_after_credits' => 450, 'tax_bonus' => 0],
+            $document->payload['employer']['summary_totals'],
+        );
+        self::assertSame(
+            [
+                'purpose' => 'deferral',
+                'employment_ids' => [103],
+                'employee_ids' => [13],
+                'deferral_ids' => [],
+                'summary_excluded_employee_ids' => [],
+            ],
+            $document->payload['provenance']['form_exclusion'],
+        );
+
+        $frozen = $this->bridge($partial)->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        self::assertTrue($frozen['created']);
+        $xml = $this->submissions->artifactBytes($this->supplierId, $frozen['artifact_id']);
+        self::assertSame(2, substr_count($xml, '</formularOsoby>'));
+        self::assertStringNotContainsString('2000000000000000000003', $xml);
+        self::assertStringContainsString('<pvpoj:pojistneZamestnance>213</pvpoj:pojistneZamestnance>', $xml);
+        self::assertStringContainsString('<pvpoj:zakladZamestnavateleA>3000</pvpoj:zakladZamestnavateleA>', $xml);
+        self::assertStringContainsString('<so:danZalohaPoSleve>450</so:danZalohaPoSleve>', $xml);
+
+        $report = JmhzScenario1ControlValidator::create(CzechPayrollRulesets2026::provider())
+            ->validate($xml, new JmhzControlContext('2026-08-05', schemaValidated: true));
+        self::assertTrue($report->submittable());
+        $warnings = array_map(
+            static fn ($finding): int => $finding->controlId,
+            $report->warnings(),
+        );
+        self::assertContains(12, $warnings);
+        self::assertSame(
+            [],
+            array_diff($warnings, JmhzScenario1XmlDryRunService::DEFERRAL_EXPECTED_CONTROL_IDS),
+            'Odložení smí vyvolat jen propustné kontroly součtu formulářů.',
+        );
+    }
+
+    /**
+     * Orchestrace rozděleného hlášení běží nad dvěma skutečnými balíky. Ostrou
+     * hranici 1500/1501 ověřuje JmhzPackageSplitterTest bez výroby 1501 plných
+     * mezd; tady malý limit zachová celý databázový, transportní a protokolový
+     * tok včetně retry a agregace stavů.
+     */
+    public function testSplitSubmissionFreezesRetriesAndAggregatesProtocols(): void
+    {
+        $people = 2;
+        $resolution = $this->resolutionFor(
+            $this->pvpoj(employerTotal: 248 * $people, people: $people),
+            $this->payloadWithPeople($people),
+        );
+        self::assertSame('resolved', $resolution->status(), CanonicalJson::encode($resolution->blockers));
+        $obligationId = $this->registerObligation();
+
+        $frozen = $this->bridge($resolution, packageFormLimit: 1)->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $obligationId,
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+
+        self::assertTrue($frozen['created']);
+        self::assertSame('ready', $frozen['status']);
+        self::assertCount(2, $frozen['packages']);
+        self::assertSame([1, 2], array_column($frozen['packages'], 'ordinal'));
+        $first = $this->submissions->artifactBytes($this->supplierId, $frozen['packages'][0]['artifact_id']);
+        $second = $this->submissions->artifactBytes($this->supplierId, $frozen['packages'][1]['artifact_id']);
+        $guid = '<idPodani>' . strtoupper($frozen['submission_guid']) . '</idPodani>';
+        self::assertStringContainsString($guid, $first);
+        self::assertStringContainsString($guid, $second);
+        self::assertStringContainsString('<balikPoradi>1</balikPoradi>', $first);
+        self::assertStringContainsString('<balikPoradi>2</balikPoradi>', $second);
+        foreach ([$first, $second] as $xml) {
+            self::assertStringContainsString('<balikyPocet>2</balikyPocet>', $xml);
+            self::assertStringContainsString('<formularePocetCelkem>4</formularePocetCelkem>', $xml);
+        }
+        self::assertStringContainsString('<formularePocetVBaliku>3</formularePocetVBaliku>', $first);
+        self::assertStringContainsString('<formularePocetVBaliku>1</formularePocetVBaliku>', $second);
+        self::assertSame(1, substr_count($first, '</formularOsoby>'));
+        self::assertSame(1, substr_count($second, '</formularOsoby>'));
+        self::assertStringContainsString('<so:souhrn>', $first);
+        self::assertStringNotContainsString('<so:souhrn>', $second);
+        self::assertStringContainsString('<pvpoj:PVPOJ>', $first);
+        self::assertStringNotContainsString('<pvpoj:PVPOJ>', $second);
+        self::assertSame(1, preg_match('/<datumVyplneni>([^<]+)<\/datumVyplneni>/', $first, $firstDate));
+        self::assertStringContainsString('<datumVyplneni>' . $firstDate[1] . '</datumVyplneni>', $second);
+
+        $reader = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
+        self::assertCount(2, $reader->formGuids($this->supplierId, self::ENVIRONMENT, $frozen['submission_id']));
+        self::assertSame(
+            $frozen['submission_guid'],
+            $reader->identity($this->supplierId, self::ENVIRONMENT, $frozen['submission_id'])->submissionGuid,
+        );
+        try {
+            $reader->bytes($this->supplierId, self::ENVIRONMENT, $frozen['submission_id']);
+            self::fail('Rozdělené hlášení nesmí vydat jen jednu datovou větu.');
+        } catch (JmhzXmlException $exception) {
+            self::assertSame('jmhz_submission_split_payload', $exception->validationCode);
+        }
+
+        $replayed = $this->bridge($resolution, packageFormLimit: 1)->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $obligationId,
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        self::assertFalse($replayed['created']);
+        self::assertSame($frozen['packages'], $replayed['packages']);
+        self::assertSame(1, $this->countRows('payroll_submissions'));
+        self::assertSame(1, preg_match('/<VENDOR productName="([^"]+)" productVersion="([^"]+)"/', $first, $vendor));
+        $this->splitSoftware = new JmhzSoftwareIdentification($vendor[1], $vendor[2]);
+
+        $submissionId = $frozen['submission_id'];
+        $ready = $this->readyEntry($submissionId);
+        self::assertNotNull($ready);
+        self::assertSame(2, $ready['package_count']);
+        self::assertSame(0, $ready['packages_sent']);
+
+        $history = [];
+        $dispatch = $this->splitDispatch([
+            new Response(200, ['Content-Type' => 'text/xml'], self::splitAcknowledgement(self::SPLIT_CORRELATION_1)),
+            new ConnectException(
+                'cURL error 7: Failed to connect',
+                new Request('POST', 'https://t-epodani.cssz.cz/VREP/submission'),
+            ),
+        ], $history);
+        try {
+            $this->sendSplit($dispatch, $submissionId, 'split-send-1');
+            self::fail('Neodeslaný druhý balík musí odeslání shodit.');
+        } catch (JmhzTransportException $exception) {
+            self::assertSame('jmhz_vrep_unavailable', $exception->errorCode);
+            self::assertFalse($exception->possiblyDelivered);
+        }
+        self::assertCount(2, $history);
+        self::assertSame('submitted', $this->submissions->get($this->supplierId, $submissionId)['status']);
+        $ready = $this->readyEntry($submissionId);
+        self::assertNotNull($ready, 'Hlášení s neodeslaným balíkem musí zůstat v nabídce k odeslání.');
+        self::assertSame(2, $ready['package_count']);
+        self::assertSame(1, $ready['packages_sent']);
+
+        $history = [];
+        $dispatch = $this->splitDispatch([
+            new Response(500, ['Content-Type' => 'text/html'], 'chyba brány'),
+        ], $history);
+        try {
+            $this->sendSplit($dispatch, $submissionId, 'split-send-2');
+            self::fail('Odpověď 5xx musí odeslání shodit.');
+        } catch (JmhzTransportException $exception) {
+            self::assertTrue($exception->possiblyDelivered);
+        }
+        self::assertCount(1, $history, 'Odeslaný první balík se nesmí poslat znovu.');
+        self::assertNull($this->readyEntry($submissionId), 'Možná doručený balík nesmí jít odeslat znovu.');
+
+        $history = [];
+        $dispatch = $this->splitDispatch([], $history);
+        try {
+            $this->sendSplit($dispatch, $submissionId, 'split-send-3');
+            self::fail('Možná doručený balík musí další odeslání zastavit.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('Dílčí balík 2 z 2', $exception->getMessage());
+        }
+        self::assertCount(0, $history);
+
+        $attempts = new PayrollSubmissionTransportAttemptRepository($this->db);
+        $confirmation = new PayrollSubmissionRetryConfirmationService(
+            $attempts,
+            new PayrollImportedJmhzProtocolRepository($this->db),
+            new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions),
+        );
+        $confirmation->confirm(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $submissionId,
+            'V datové schránce ani na portálu ČSSZ protokol k balíku není.',
+        );
+        $ready = $this->readyEntry($submissionId);
+        self::assertNotNull($ready);
+        self::assertSame(1, $ready['packages_sent']);
+
+        $history = [];
+        $dispatch = $this->splitDispatch([
+            new Response(200, ['Content-Type' => 'text/xml'], self::splitAcknowledgement(self::SPLIT_CORRELATION_2)),
+        ], $history);
+        $outcome = $this->sendSplit($dispatch, $submissionId, 'split-send-4');
+        self::assertCount(1, $history);
+        self::assertSame(self::SPLIT_CORRELATION_2, $outcome->attempt['correlation_reference']);
+        self::assertSame($frozen['packages'][1]['artifact_sha256'], $outcome->attempt['request_sha256']);
+        self::assertNull($this->readyEntry($submissionId));
+        $byPackage = $this->attemptsByPackage($submissionId, $frozen['packages']);
+        self::assertSame(['awaiting_protocol'], $byPackage[1]);
+        self::assertSame(['failed', 'expired', 'awaiting_protocol'], $byPackage[2]);
+
+        try {
+            $this->sendSplit($dispatch, $submissionId, 'split-send-5');
+            self::fail('Po odeslání všech balíků se nesmí odesílat nic dalšího.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('Všechny dílčí balíky', $exception->getMessage());
+        }
+        self::assertCount(1, $history);
+
+        $sent = array_values(array_filter(
+            $attempts->listForSubmission($this->supplierId, self::ENVIRONMENT, $submissionId),
+            static fn (array $attempt): bool => $attempt['status'] === 'awaiting_protocol',
+        ));
+        self::assertCount(2, $sent);
+        $protocols = $this->protocolFactory();
+        $history = [];
+        $dispatch = $this->splitDispatch([
+            new Response(200, ['Content-Type' => 'text/xml'], $protocols->sign(
+                JmhzTransportSample::partialProtocol(correlationId: self::SPLIT_CORRELATION_1),
+            )),
+            new Response(200, ['Content-Type' => 'text/xml'], $protocols->sign(
+                JmhzTransportSample::partialProtocol(correlationId: self::SPLIT_CORRELATION_2),
+            )),
+        ], $history, $protocols);
+        $first = $dispatch->poll($this->supplierId, self::ENVIRONMENT, (int) $sent[0]['id'], '1101234563');
+        self::assertTrue($first->isSettled());
+        self::assertSame(
+            'processing',
+            $this->submissions->get($this->supplierId, $submissionId)['status'],
+            'Po protokolu prvního balíku čeká hlášení na zbytek.',
+        );
+        $dispatch->poll($this->supplierId, self::ENVIRONMENT, (int) $sent[1]['id'], '1101234563');
+        self::assertSame(
+            'accepted',
+            $this->submissions->get($this->supplierId, $submissionId)['status'],
+            'Přijaté oba balíky = přijaté hlášení.',
+        );
+        self::assertNull($this->readyEntry($submissionId));
+        $timeline = [];
+        foreach ($attempts->listRecentPage($this->supplierId, self::ENVIRONMENT)['items'] as $item) {
+            $timeline[] = [$item['package_ordinal'], $item['package_count'], $item['status']];
+        }
+        self::assertSame(
+            [[2, 2, 'completed'], [2, 2, 'expired'], [2, 2, 'failed'], [1, 2, 'completed']],
+            $timeline,
+            'Přehled odeslání ukazuje u každého pokusu jeho balík.',
+        );
+    }
+
+    private const SPLIT_CORRELATION_1 = 'CCCC9999DDDD0000EEEE1111FFFF0001';
+    private const SPLIT_CORRELATION_2 = 'CCCC9999DDDD0000EEEE1111FFFF0002';
+
+    private ?JmhzSignedProtocolFactory $protocolFactory = null;
+    private ?JmhzSoftwareIdentification $splitSoftware = null;
+
+    /** @return array<string,mixed>|null */
+    private function readyEntry(int $submissionId): ?array
+    {
+        $ready = (new PayrollSubmissionTransportAttemptRepository($this->db))->listReadySubmissions(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            [JmhzSubmissionBridgeService::AGENDA_CODE],
+        );
+        foreach ($ready as $row) {
+            if ($row['submission_id'] === $submissionId) {
+                return $row;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Stavy pokusů po balících, v pořadí vzniku.
+     *
+     * @param list<array{ordinal:int,artifact_sha256:string}> $packages
+     * @return array<int,list<string>>
+     */
+    private function attemptsByPackage(int $submissionId, array $packages): array
+    {
+        $ordinals = array_column($packages, 'ordinal', 'artifact_sha256');
+        $result = [];
+        foreach ((new PayrollSubmissionTransportAttemptRepository($this->db))
+            ->listForSubmission($this->supplierId, self::ENVIRONMENT, $submissionId) as $attempt) {
+            $result[$ordinals[$attempt['request_sha256']]][] = (string) $attempt['status'];
+        }
+        ksort($result);
+
+        return $result;
+    }
+
+    private function sendSplit(
+        JmhzDispatchService $dispatch,
+        int $submissionId,
+        string $idempotencyKey,
+    ): JmhzDispatchOutcome {
+        return $dispatch->send(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $submissionId,
+            null,
+            '1101234563',
+            $idempotencyKey,
+            $this->userId,
+        );
+    }
+
+    /**
+     * Odesílání nad skutečnou databází a zmrazeným archivem; falešný je jen
+     * VREP (Guzzle MockHandler) a podpisový certifikát vyrobený v testu.
+     *
+     * @param list<mixed> $queue
+     * @param list<array<string,mixed>> $history
+     */
+    private function splitDispatch(
+        array $queue,
+        array &$history,
+        ?JmhzSignedProtocolFactory $protocols = null,
+    ): JmhzDispatchService {
+        $material = self::dispatchCertificate();
+        $profiles = $this->createStub(PayrollSigningProfileRepository::class);
+        $profiles->method('find')->willReturn([
+            'supplier_id' => $this->supplierId,
+            'environment' => self::ENVIRONMENT,
+            'credential_id' => 5,
+            'owner_user_id' => $this->userId,
+            'cssz_registered_serial' => null,
+            'row_version' => 1,
+        ]);
+        $vault = $this->createStub(PersonalCertificateVaultService::class);
+        $vault->method('resolve')->willReturn([
+            'pfx' => $material['pfx'],
+            'password_enc' => 'enc:jmhz',
+            'certificate_valid_from' => null,
+            'certificate_valid_to' => null,
+            'credential' => ['id' => 5, 'serial_hex' => '01'],
+        ]);
+        $secrets = $this->createStub(SecretEncryption::class);
+        $secrets->method('decrypt')->willReturn($material['password']);
+        $stack = HandlerStack::create(new MockHandler($queue));
+        $stack->push(Middleware::history($history));
+
+        return new JmhzDispatchService(
+            new PayrollSubmissionTransportAttemptRepository($this->db),
+            $profiles,
+            $vault,
+            $secrets,
+            $this->splitSoftware ?? throw new \LogicException('Nejdřív zmrazte rozdělené hlášení.'),
+            new JmhzVrepClient(new Client(['handler' => $stack, 'http_errors' => false]), self::ENVIRONMENT),
+            frozen: new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions),
+            submissions: $this->submissions,
+            signatures: $protocols === null
+                ? null
+                : new JmhzProtocolSignatureVerifier(trustAnchorPem: $protocols->anchorPem()),
+        );
+    }
+
+    private function protocolFactory(): JmhzSignedProtocolFactory
+    {
+        return $this->protocolFactory ??= new JmhzSignedProtocolFactory();
+    }
+
+    private static function splitAcknowledgement(string $correlation): string
+    {
+        return '<?xml version="1.0" encoding="utf-8"?>'
+            . '<GovTalkMessage xmlns="http://www.govtalk.gov.uk/CM/envelope">'
+            . '<EnvelopeVersion>2.0</EnvelopeVersion>'
+            . '<Header><MessageDetails>'
+            . '<Class>CSSZ_JMHZ</Class>'
+            . '<Qualifier>acknowledgement</Qualifier>'
+            . '<Function>submit</Function>'
+            . '<TransactionID />'
+            . '<CorrelationID>' . $correlation . '</CorrelationID>'
+            . '<ResponseEndPoint PollInterval="60">https://t-epodani.cssz.cz/VREP/poll</ResponseEndPoint>'
+            . '<GatewayTimestamp>2026-08-15T02:24:15.182</GatewayTimestamp>'
+            . '</MessageDetails><SenderDetails /></Header>'
+            . '<GovTalkDetails><Keys /></GovTalkDetails>'
+            . '<Body />'
+            . '</GovTalkMessage>';
+    }
+
+    /** @return array{pfx:string,password:string} */
+    private static function dispatchCertificate(): array
+    {
+        static $material = null;
+        if (is_array($material)) {
+            return $material;
+        }
+        if (!function_exists('openssl_cms_sign') || !function_exists('openssl_cms_encrypt')) {
+            self::markTestSkipped('Server nepodporuje CMS.');
+        }
+        $config = tempnam(sys_get_temp_dir(), 'jmhz-openssl-');
+        self::assertIsString($config);
+        file_put_contents($config, "[req]\ndistinguished_name = dn\n[dn]\n[v3_ca]\n");
+        $options = ['config' => $config];
+        try {
+            $key = openssl_pkey_new($options + [
+                'private_key_bits' => 2048,
+                'private_key_type' => OPENSSL_KEYTYPE_RSA,
+            ]);
+            self::assertNotFalse($key);
+            $csr = openssl_csr_new(
+                ['commonName' => 'JMHZ Split Dispatch Test', 'countryName' => 'CZ'],
+                $key,
+                $options + ['digest_alg' => 'sha256'],
+            );
+            self::assertNotFalse($csr);
+            $certificate = openssl_csr_sign($csr, null, $key, 1, $options + ['digest_alg' => 'sha256']);
+            self::assertNotFalse($certificate);
+            $password = 'jmhz-test';
+            self::assertTrue(openssl_pkcs12_export($certificate, $pfx, $key, $password));
+        } finally {
+            @unlink($config);
+        }
+
+        return $material = ['pfx' => (string) $pfx, 'password' => $password];
+    }
+
+    /**
+     * Souběh: pojistné osoby a souhrnná data nese jediný formulář, takže
+     * odložit jen jeden ze souběžných vztahů by změnilo, co vykazuje druhý.
+     */
+    public function testDeferringOnlyOneOfConcurrentEmploymentsIsRefused(): void
+    {
+        $payload = $this->payloadWithPeople(2);
+        $secondary = $payload['people'][0]['employments'][0];
+        $secondary['employment_id'] = 104;
+        $secondary['employment']['is_primary'] = false;
+        $secondary['identity']['jmhz_employment_external_identifier']['value'] = '2000000000000000000004';
+        $secondary['insurance']['relationship_id'] = 'employment:104';
+        $payload['people'][0]['employments'][] = $secondary;
+
+        $partial = $this->resolutionFor(
+            $this->pvpoj(employerTotal: 496, people: 2),
+            $payload,
+            exclusion: JmhzFormExclusion::deferral([104], []),
+        );
+
+        self::assertContains(
+            ['jmhz_deferral_concurrent_incomplete', 'person', 11],
+            array_map(
+                static fn (JmhzScenario1Blocker $blocker): array
+                    => [$blocker->code, $blocker->entityType, $blocker->entityId],
+                $partial->blockers,
+            ),
+        );
+    }
+
+    public function testDeferringEveryFormOfTheRegistrationIsRefused(): void
+    {
+        $partial = $this->resolutionFor(
+            $this->pvpoj(),
+            $this->payload(),
+            exclusion: JmhzFormExclusion::deferral([101], []),
+        );
+
+        self::assertContains(
+            'jmhz_deferral_no_form_left',
+            array_map(
+                static fn (JmhzScenario1Blocker $blocker): string => $blocker->code,
+                $partial->blockers,
+            ),
+        );
+    }
+
+    /**
+     * Po změně variabilního symbolu účtárny se oprava musí dál spárovat
+     * s řádným hlášením - hlavička opravy nese VS ze ZMRAZENÉHO řádného
+     * hlášení (kontrola 22 ČSSZ). Dřív oprava spadla na „jiná registrace".
+     */
+    public function testContentCorrectionKeepsFrozenVariableSymbolAfterOfficeSymbolChange(): void
+    {
+        $original = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $originalXml = $this->submissions->artifactBytes($this->supplierId, $original['artifact_id']);
+        $this->acceptWithFormOutcome($original, $this->firstFormGuid($originalXml), 'accepted');
+
+        $payload = $this->payload();
+        $payload['employer_summary']['office']['social_security_variable_symbol'] = '1100001237';
+        $changed = $this->resolutionFor($this->pvpoj(variableSymbol: '1100001237'), $payload);
+        self::assertSame('1100001237', $changed->requireResolvedDocument()->payload['header']['variable_symbol']);
+
+        $service = $this->contentCorrections($changed);
+        $candidates = $service->candidates(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+        );
+        self::assertSame(['2000000000000000000001'], array_column($candidates['forms'], 'employment_external_identifier'));
+        $correction = $service->freeze(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $original['submission_id'],
+            self::PREPARATION_ID,
+            ['2000000000000000000001'],
+            $this->userId,
+        );
+
+        $xml = $this->submissions->artifactBytes($this->supplierId, $correction['artifact_id']);
+        self::assertStringContainsString('<variabilniSymbol>1101234563</variabilniSymbol>', $xml);
+        self::assertSame('1101234563', $correction['variable_symbol']);
+    }
+
+    public function testContentCorrectionForAnotherPeriodNamesBothPeriods(): void
+    {
+        $original = $this->bridge()->bridge(
+            $this->supplierId,
+            self::PREPARATION_ID,
+            $this->registerObligation(),
+            self::ENVIRONMENT,
+            $this->userId,
+        );
+        $originalXml = $this->submissions->artifactBytes($this->supplierId, $original['artifact_id']);
+        $this->acceptWithFormOutcome($original, $this->firstFormGuid($originalXml), 'accepted');
+        $august = $this->resolutionFor(
+            $this->pvpoj(period: '2026-08'),
+            $this->payloadForPeriod('2026-08-01', '2026-08-31'),
+            periodStart: '2026-08-01',
+            periodEnd: '2026-08-31',
+        );
+        $documents = $this->createStub(JmhzScenario1DocumentService::class);
+        $documents->method('resolveForCorrection')->willReturn($august);
+        $frozen = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
+        $service = new JmhzContentCorrectionSubmissionService(
+            $documents,
+            new JmhzScenario1XmlValidator(),
+            JmhzScenario1ControlValidator::create(CzechPayrollRulesets2026::provider()),
+            new JmhzSubmissionGuidFactory(),
+            new JmhzEffectiveFormLedgerResolver($this->submissionRepository, $frozen),
+            $frozen,
+            $this->preparations,
+            $this->people,
+            $this->submissionRepository,
+            $this->submissions,
+            $this->obligations,
+            new MockClock('2026-09-05 11:30:00 Europe/Prague'),
+            new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzDeferralRepository($this->db),
+        );
+
+        try {
+            $service->candidates(
+                $this->supplierId,
+                self::ENVIRONMENT,
+                $original['submission_id'],
+                self::PREPARATION_ID,
+            );
+            self::fail('Příprava za jiné období nesmí vést k opravě.');
+        } catch (JmhzXmlException $exception) {
+            self::assertSame('jmhz_content_correction_scope_mismatch', $exception->validationCode);
+            self::assertStringContainsString('08/2026', $exception->getMessage());
+            self::assertStringContainsString('07/2026', $exception->getMessage());
+        }
+    }
+
+    /**
+     * Příprava s `$count` osobami, každá s jedním vztahem (101, 102, …) a
+     * vlastní ordinary evidencí.
+     *
+     * @return array<string,mixed>
+     */
+    private function payloadWithPeople(int $count): array
+    {
+        $payload = $this->payload();
+        $template = $payload['people'][0];
+        for ($index = 1; $index < $count; $index++) {
+            $employeeId = 11 + $index;
+            $employmentId = 101 + $index;
+            $person = $template;
+            $person['employee_id'] = $employeeId;
+            $person['employments'][0]['employment_id'] = $employmentId;
+            $oic = 1000000001 + 20 * $index;
+            while (!PayrollRegistrationIdentityService::oicChecksumValid((string) $oic)) {
+                ++$oic;
+            }
+            $person['employments'][0]['identity']['person_external_identifier']['value']
+                = (string) $oic;
+            $person['employments'][0]['identity']['jmhz_employment_external_identifier']['value']
+                = sprintf('2%021d', 1 + $index);
+            $person['employments'][0]['insurance']['relationship_id'] = "employment:{$employmentId}";
+            $person['person_summary']['statutory']['net_pay']['relationships']
+                = [['relationship_id' => "employment:{$employmentId}"]];
+            $payload['people'][] = $person;
+            $payload['ordinary_evidence'][] = [
+                'scope' => ['employee_id' => $employeeId, 'employment_id' => $employmentId],
+                'attribute_values' => ['10116' => false, '10546' => false],
+            ];
+            $payload['source_versions']['ordinary_evidence'][] = [
+                'employment_id' => $employmentId,
+                'id' => 600 + $employmentId,
+                'source_manifest_sha256' => str_repeat('6', 64),
+                'snapshot_fingerprint' => str_repeat('7', 64),
+            ];
+        }
+
+        return $payload;
     }
 
     /**
@@ -1146,8 +2370,8 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
                 int $preparationId,
                 ?int $officeId = null,
             ): JmhzScenario1Resolution => $officeId === 5
-                ? $this->resolutionForOffice(5, '9990001234')
-                : $this->resolutionForOffice(4, '1234567890'),
+                ? $this->resolutionForOffice(5, '1100001237')
+                : $this->resolutionForOffice(4, '1101234563'),
         );
 
         return new JmhzSubmissionBridgeService(
@@ -1162,6 +2386,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             new MockClock('2026-08-05 11:30:00 Europe/Prague'),
             $this->obligations,
             new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzDeferralRepository($this->db),
         );
     }
 
@@ -1222,16 +2447,25 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
         self::assertSame($status, $result['submission_status']);
     }
 
-    private function contentCorrections(JmhzScenario1Resolution $resolution): JmhzContentCorrectionSubmissionService
-    {
+    private function contentCorrections(
+        JmhzScenario1Resolution $resolution,
+        ?int $packageFormLimit = null,
+        string $now = '2026-08-05 11:30:00 Europe/Prague',
+    ): JmhzContentCorrectionSubmissionService {
         $documents = $this->createMock(JmhzScenario1DocumentService::class);
-        $documents->expects(self::exactly(2))->method('resolve')->willReturn($resolution);
+        $documents->expects(self::exactly(2))->method('resolveForCorrection')->willReturn($resolution);
         $frozen = new JmhzFrozenPayloadReader($this->submissionRepository, $this->submissions);
-        $clock = new MockClock('2026-08-05 11:30:00 Europe/Prague');
+        $clock = new MockClock($now);
 
         return new JmhzContentCorrectionSubmissionService(
             $documents,
-            new JmhzScenario1XmlValidator(),
+            new JmhzScenario1XmlValidator(
+                serializer: new JmhzScenario1XmlSerializer(
+                    $packageFormLimit === null
+                        ? new JmhzPackageSplitter()
+                        : new JmhzPackageSplitter($packageFormLimit),
+                ),
+            ),
             JmhzScenario1ControlValidator::create(
                 CzechPayrollRulesets2026::provider(),
             ),
@@ -1245,6 +2479,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             $this->obligations,
             $clock,
             new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzDeferralRepository($this->db),
         );
     }
 
@@ -1263,6 +2498,8 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
     private function bridge(
         ?JmhzScenario1Resolution $resolution = null,
         string $now = '2026-08-05 11:30:00 Europe/Prague',
+        ?int $packageFormLimit = null,
+        ?PayrollRegistrationChangeSettlement $registrationSettlement = null,
     ): JmhzSubmissionBridgeService {
         $documents = $this->createStub(JmhzScenario1DocumentService::class);
         $documents->method('resolve')->willReturn(
@@ -1271,7 +2508,13 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
 
         return new JmhzSubmissionBridgeService(
             $documents,
-            new JmhzScenario1XmlValidator(),
+            new JmhzScenario1XmlValidator(
+                serializer: new JmhzScenario1XmlSerializer(
+                    $packageFormLimit === null
+                        ? new JmhzPackageSplitter()
+                        : new JmhzPackageSplitter($packageFormLimit),
+                ),
+            ),
             JmhzScenario1ControlValidator::create(
                 CzechPayrollRulesets2026::provider(),
             ),
@@ -1281,6 +2524,8 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             new MockClock($now),
             $this->obligations,
             new JmhzDeadlinePolicy(CzechPayrollRulesets2026::provider()),
+            new JmhzDeferralRepository($this->db),
+            registrationSettlement: $registrationSettlement,
         );
     }
 
@@ -1391,13 +2636,13 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
                 'id' => 4,
                 'code' => 'UC4',
                 'name' => 'Mzdová účtárna 4',
-                'social_security_variable_symbol' => '1234567890',
+                'social_security_variable_symbol' => '1101234563',
             ],
             [
                 'id' => 5,
                 'code' => 'UC5',
                 'name' => 'Mzdová účtárna 5',
-                'social_security_variable_symbol' => '9990001234',
+                'social_security_variable_symbol' => '1100001237',
             ],
         ];
         // Revize přes DVĚ účtárny: každá osoba má vlastní vztah, vlastní
@@ -1437,6 +2682,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
         ?int $officeId = null,
         string $periodStart = self::PERIOD_START,
         string $periodEnd = self::PERIOD_END,
+        ?JmhzFormExclusion $exclusion = null,
     ): JmhzScenario1Resolution {
         $preparation = new JmhzVerifiedPreparationSnapshot(
             self::PREPARATION_ID,
@@ -1462,8 +2708,12 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             ],
             $payload ?? $this->payload(),
         );
+        $resolver = new JmhzScenario1DocumentResolver();
+        if ($exclusion !== null) {
+            return $resolver->resolveExcluding($preparation, $pvpoj, null, $officeId, [], $exclusion);
+        }
 
-        return (new JmhzScenario1DocumentResolver())->resolve(
+        return $resolver->resolve(
             $preparation,
             $pvpoj,
             null,
@@ -1474,7 +2724,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
     private function pvpoj(
         int $employerTotal = 248,
         int $officeId = 4,
-        string $variableSymbol = '1234567890',
+        string $variableSymbol = '1101234563',
         int $people = 1,
         ?string $period = null,
     ): JmhzPvpojPreview {
@@ -1550,7 +2800,7 @@ final class JmhzSubmissionBridgeServiceTest extends TestCase
             ],
             'employer_summary' => [
                 'employer' => ['identification_number' => '00000019'],
-                'office' => ['social_security_variable_symbol' => '1234567890'],
+                'office' => ['social_security_variable_symbol' => '1101234563'],
             ],
             'ordinary_evidence' => [[
                 'scope' => ['employee_id' => 11, 'employment_id' => 101],

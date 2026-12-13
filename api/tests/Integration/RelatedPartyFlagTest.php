@@ -39,7 +39,7 @@ final class RelatedPartyFlagTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             $this->clients = $c->get(ClientRepository::class);
         } catch (\Throwable $e) {
@@ -135,6 +135,23 @@ final class RelatedPartyFlagTest extends TestCase
         $row = $this->row($id);
         self::assertSame(1, (int) $row['related_party'], 'Příznak musí přežít update bez těchhle polí.');
         self::assertSame('otherwise', $row['related_party_type']);
+    }
+
+    /**
+     * API vrací příznak jako bool. Formulář ho čte `=== true`, takže s `1` z DB checkbox
+     * zůstal prázdný a první uložení karty spojenou osobu tiše odznačilo.
+     */
+    public function testFindReturnsFlagAsBool(): void
+    {
+        $id = $this->client();
+        self::assertFalse($this->clients->find($id)['related_party']);
+
+        $this->clients->update($id, $this->payload([
+            'related_party' => true,
+            'related_party_type' => 'capital',
+        ]));
+
+        self::assertTrue($this->clients->find($id)['related_party']);
     }
 
     /** Výchozí stav je „není spojená osoba" — dosavadní klienti se nemění. */

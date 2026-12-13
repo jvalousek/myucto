@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\License;
 
+use MyInvoice\Action\License\AnnualSwitchAction;
+use MyInvoice\Action\License\AnnualSwitchQuoteAction;
+use MyInvoice\Action\License\ChangeStatusAction;
 use MyInvoice\Action\License\StorageQuoteAction;
 use MyInvoice\Action\License\StorageUpgradeAction;
 use MyInvoice\Action\License\TierChangeAction;
@@ -44,6 +47,8 @@ final class LicenseUpgradeActionTest extends TestCase
     private UpgradeLicenseAction $upgrade;
     private TierQuoteAction $tierQuote;
     private TierChangeAction $tierChange;
+    private AnnualSwitchQuoteAction $annualQuote;
+    private AnnualSwitchAction $annualSwitch;
     private StorageQuoteAction $storageQuote;
     private StorageUpgradeAction $storageUpgrade;
     private string $instanceId;
@@ -55,7 +60,7 @@ final class LicenseUpgradeActionTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $this->db = Bootstrap::buildApp()->getContainer()->get(Connection::class);
+            $this->db = Bootstrap::buildContainer()->get(Connection::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI nedostupné: ' . $e->getMessage());
         }
@@ -78,6 +83,8 @@ final class LicenseUpgradeActionTest extends TestCase
         $this->upgrade = new UpgradeLicenseAction($this->service);
         $this->tierQuote = new TierQuoteAction($this->service);
         $this->tierChange = new TierChangeAction($this->service);
+        $this->annualQuote = new AnnualSwitchQuoteAction($this->service);
+        $this->annualSwitch = new AnnualSwitchAction($this->service);
         $managed = new ManagedModeGuard($config);
         $this->storageQuote = new StorageQuoteAction($this->service, $managed);
         $this->storageUpgrade = new StorageUpgradeAction($this->service, $managed);
@@ -273,6 +280,86 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertSame(10, $this->body($change)['state']['max_companies']);
     }
 
+    // ── přechod na roční předplatné ────────────────────────────────────────────
+
+    public function testAnnualSwitchQuoteReturnsWholeYearPriceAndNewValidity(): void
+    {
+        $this->seedActivated();
+        $periodEnd = time() + 86400 * 15;
+        $newEnd = $periodEnd + 86400 * 365;
+        $this->client->expects($this->once())
+            ->method('annualSwitchQuote')
+            ->with($this->anything(), $this->instanceId)
+            ->willReturn([
+                'ok' => true, 'current_period' => 'month', 'new_period' => 'year',
+                'amount' => 6900.0, 'monthly_amount' => 690.0, 'months_charged' => 10,
+                'saving' => 1380.0, 'currency' => 'CZK',
+                'period_end' => $periodEnd, 'new_period_end' => $newEnd,
+                'quote_token' => 'period-quote',
+            ]);
+
+        $response = $this->annualQuote->__invoke($this->adminRequest([]), new Psr7Response());
+
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertEquals(6900.0, $body['amount']);
+        self::assertEquals(1380.0, $body['saving']);
+        self::assertSame($newEnd, $body['new_period_end']);
+        self::assertSame('period-quote', $body['quote_token']);
+    }
+
+    public function testAnnualSwitchChargesAndPullsFreshToken(): void
+    {
+        $this->seedActivated();
+        $validUntil = time() + 86400 * 380;
+        $this->client->expects($this->once())
+            ->method('annualSwitch')
+            ->with($this->anything(), $this->instanceId, 'period-quote')
+            ->willReturn(['ok' => true, 'new_period' => 'year', 'amount_charged' => 6900.0, 'valid_until' => $validUntil]);
+        // Bez obnovy tokenu by aplikace dál ukazovala starou platnost licence.
+        $this->client->expects($this->once())
+            ->method('renew')
+            ->willReturn(['ok' => true, 'token' => $this->token(['valid_until' => $validUntil])]);
+
+        $response = $this->annualSwitch->__invoke(
+            $this->adminRequest(['quote_token' => 'period-quote']),
+            new Psr7Response(),
+        );
+
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertSame('year', $body['new_period']);
+        self::assertEquals(6900.0, $body['amount_charged']);
+    }
+
+    public function testAnnualSwitchWithoutQuoteTokenNeverReachesServer(): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->never())->method('annualSwitch');
+
+        $response = $this->annualSwitch->__invoke($this->adminRequest([]), new Psr7Response());
+
+        self::assertSame(400, $response->getStatusCode());
+        self::assertSame('quote_required', $this->body($response)['error']['code']);
+    }
+
+    public function testPaidAnnualSubscriptionRefusalIsPassedThroughAndNothingIsRenewed(): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->once())
+            ->method('annualSwitch')
+            ->willReturn(['ok' => false, 'error' => 'already_annual']);
+        $this->client->expects($this->never())->method('renew');
+
+        $response = $this->annualSwitch->__invoke(
+            $this->adminRequest(['quote_token' => 'period-quote']),
+            new Psr7Response(),
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame('already_annual', $this->body($response)['error']['code']);
+    }
+
     public function testSelfHostedStoragePurchaseEndpointsAreRejectedBeforeServerCall(): void
     {
         $this->seedActivated();
@@ -333,6 +420,23 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertTrue($result['ok']);
         self::assertTrue($result['applied']);
         self::assertSame(6, $result['state_local']->usersLicensed);
+    }
+
+    public function testPayrollRetryKeepsOriginalCheckoutUrl(): void
+    {
+        $this->seedActivated();
+        $retry = ['order_id' => '88', 'pay_url' => 'https://shop.example.test/platba-navrat?t=abcdef'];
+        $this->client->expects($this->once())
+            ->method('changeStatus')
+            ->with($this->anything(), $this->anything(), null)
+            ->willReturn(['ok' => true, 'payroll_retry' => $retry]);
+        $this->client->expects($this->never())->method('renew');
+
+        $response = (new ChangeStatusAction($this->service))($this->adminRequest(['payroll_retry' => true]), new Psr7Response());
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('no-store', $response->getHeaderLine('Cache-Control'));
+        self::assertSame(['payroll_retry' => $retry], $this->body($response));
     }
 
     public function testSeatDecreaseScheduledResponseDoesNotRenewCurrentPaidPeriod(): void
@@ -471,6 +575,64 @@ final class LicenseUpgradeActionTest extends TestCase
 
         self::assertSame(422, $resp->getStatusCode());
         self::assertSame('https://myucto.cz/platba?t=tier', $this->body($resp)['error']['pay_url']);
+    }
+
+    // ── předplatné placené fakturou (bez uložené karty) ──────────────────────
+    //
+    // Server změnu nestrhne, ale založí jednorázovou platbu kartou. Odkaz musí
+    // dorazit na obrazovku spolu s hláškou, která neradí „zkuste to znovu".
+
+    public function testCardPaymentRequiredForwardsPayUrlWithExplanation(): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->once())
+            ->method('upgrade')
+            ->willReturn(['ok' => false, 'error' => 'card_payment_required', 'order_id' => 91, 'pay_url' => 'https://myucto.cz/platba-navrat?t=seat']);
+        $this->client->expects($this->never())->method('renew');
+
+        $resp = $this->upgrade->__invoke($this->adminRequest(['users' => 5, 'quote_token' => 'quote-1']), new Psr7Response());
+
+        self::assertSame(422, $resp->getStatusCode());
+        $error = $this->body($resp)['error'];
+        self::assertSame('card_payment_required', $error['code']);
+        self::assertSame('https://myucto.cz/platba-navrat?t=seat', $error['pay_url']);
+        self::assertSame(UpgradeLicenseAction::CARD_PAYMENT_REQUIRED_MESSAGE, $error['message']);
+    }
+
+    public function testRecurrenceDailyLimitForwardsCheckoutWithoutRenewing(): void
+    {
+        $payUrl = 'https://myucto.cz/platba-navrat?t=seat';
+        $this->seedActivated();
+        $this->client->expects($this->once())
+            ->method('upgrade')
+            ->willReturn(['ok' => false, 'error' => 'recurrence_daily_limit', 'order_id' => 42, 'pay_url' => $payUrl]);
+        $this->client->expects($this->never())->method('renew');
+
+        $resp = $this->upgrade->__invoke($this->adminRequest(['users' => 5, 'quote_token' => 'quote-1']), new Psr7Response());
+
+        self::assertSame(422, $resp->getStatusCode());
+        $error = $this->body($resp)['error'];
+        self::assertSame('recurrence_daily_limit', $error['code']);
+        self::assertSame('42', $error['order_id']);
+        self::assertSame($payUrl, $error['pay_url']);
+        self::assertStringContainsString('denního limitu', $error['message']);
+    }
+
+    public function testTierCardPaymentRequiredForwardsPayUrlWithExplanation(): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->once())
+            ->method('tierChange')
+            ->willReturn(['ok' => false, 'error' => 'card_payment_required', 'pay_url' => 'https://myucto.cz/platba-navrat?t=tier']);
+
+        $resp = $this->tierChange->__invoke(
+            $this->adminRequest(['tier' => 'multi10', 'quote_token' => 'tier-quote']),
+            new Psr7Response(),
+        );
+
+        $error = $this->body($resp)['error'];
+        self::assertSame('https://myucto.cz/platba-navrat?t=tier', $error['pay_url']);
+        self::assertSame(UpgradeLicenseAction::CARD_PAYMENT_REQUIRED_MESSAGE, $error['message']);
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

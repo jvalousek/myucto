@@ -13,6 +13,8 @@ export interface SavedFilter {
 export interface SortPref { key: string; dir: 'asc' | 'desc' }
 
 export interface TablePrefs {
+  column_colors?: Record<string, string> | null
+  column_order?: string[] | null
   hidden?: string[] | null               // SKRYTÉ sloupce (R9); absence/null = default stránky
   shown?: string[] | null                // explicitně ODKRYTÉ doplňkové (defaultHidden) sloupce
   sort?: SortPref | null
@@ -21,12 +23,37 @@ export interface TablePrefs {
   // (dnes `analytics` = rozpad po analytikách v hlavní knize a předvaze). Ukládají
   // se sem, ne mezi filtry: účetní si je nastaví jednou a čeká je i příště.
   flags?: Record<string, boolean> | null
+  // Uložená nastavení stránky, která nejsou jen ano/ne (např. hranice členění PDF saldokonta).
+  options?: Record<string, unknown> | null
 }
 
 export interface NavOrderPrefs {
   sections?: string[]                     // pořadí bloků (klíče sekcí)
   items?: Record<string, string[]>        // pořadí položek uvnitř bloku (sectionKey → item.to[])
   hidden?: string[]                       // položky skryté uživatelem
+}
+
+/**
+ * Předvolby zobrazení (`display.defaults`) — výchozí podoba sekcí a přepínačů napříč
+ * stránkami. Ruční změna na stránce je dál věcí té stránky; tohle je jen výchozí stav.
+ */
+export interface DisplayPrefs {
+  /** Sekce Zaúčtování v detailu dokladů rozbalená. */
+  posting_open?: boolean
+  /** Sekce Dimenze v detailu dokladů rozbalená. */
+  dimensions_open?: boolean
+  /** Náhled originálu (PDF) v detailu a editoru dokladu otevírat automaticky. */
+  preview_open?: boolean
+  preview_placement?: 'side' | 'below'
+  /** Výkazy po účtech: skrýt nulové účty / zobrazit analytiky. */
+  statement_hide_zero?: boolean
+  statement_analytics?: boolean
+  /** Jednotky rozvahy a výsledovky. */
+  statement_unit?: 'czk' | 'thousands'
+  /** Odhad do konce roku: rozpad rozbalený. */
+  estimate_open?: boolean
+  /** Výkazy: průběžné časové rozlišení a odpisy zapnuté, dokud ho uživatel na výkazu sám nepřepne. */
+  statement_accrual_spread?: boolean
 }
 
 export const preferencesApi = {
@@ -42,6 +69,7 @@ export const preferencesApi = {
   getPreferences: () => api.get<Record<string, TablePrefs>>('/user/preferences').then(r => r.data),
   getPreferenceKey: <T>(key: string) =>
                     api.get<Record<string, T>>('/user/preferences', { params: { keys: key } }).then(r => r.data[key]),
+  getCompanyMessageEmail: () => api.get<{ enabled: boolean }>('/user/preferences/notifications.company_messages_email').then(r => r.data),
   putPreference:  (pageKey: string, prefs: TablePrefs) =>
                     api.put<TablePrefs>(`/user/preferences/table.${pageKey}`, prefs).then(r => r.data),
   deletePreference: (pageKey: string) =>

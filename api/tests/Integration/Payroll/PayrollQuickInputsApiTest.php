@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollQuickInputsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\Payroll\PayrollTimeValue;
+use MyInvoice\Repository\Payroll\PayrollInputRepository;
+use MyInvoice\Repository\Payroll\PayrollTimeLockedException;
+use MyInvoice\Service\Payroll\Component\PayrollRecurringMaterializer;
+use MyInvoice\Service\Payroll\Time\PayrollTimeService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseInterface;
 use Slim\Psr7\Factory\ServerRequestFactory;
 use Slim\Psr7\Response;
@@ -23,6 +27,7 @@ final class PayrollQuickInputsApiTest extends TestCase
     use IsolatedSupplierTrait;
 
     private Connection $db;
+    private ContainerInterface $container;
     private PayrollQuickInputsAction $action;
     private int $supplierId;
     private int $otherSupplierId;
@@ -32,10 +37,11 @@ final class PayrollQuickInputsApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('DI kontejner není dostupný.');
         }
+        $this->container = $container;
         $this->db = $container->get(Connection::class);
         $this->action = $container->get(PayrollQuickInputsAction::class);
         $pdo = $this->db->pdo();
@@ -66,6 +72,201 @@ final class PayrollQuickInputsApiTest extends TestCase
         if (isset($this->db)) {
             $this->db->close();
         }
+    }
+
+    public function testWorkedTimeIsBatchedAndKeepsExactManualSegments(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, effective_to, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-06-15", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr"), (?, ?, "2026-06-16", NULL, "2026-01-01", "hourly", 21000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId, $this->supplierId, $this->employmentId]);
+        $time = $this->container->get(PayrollTimeService::class);
+        $saved = $time->saveManualSummary($this->supplierId, '2026-06', [
+            'employment_id' => $this->employmentId, 'row_version' => 0,
+            'reason' => 'Syntetický podklad', 'replace_source' => false,
+            'segments' => [
+                ['date_from' => '2026-06-01', 'date_to' => '2026-06-15', 'worked_duration_units' => 150, 'overtime_duration_units' => null, 'worked_days' => null],
+                ['date_from' => '2026-06-16', 'date_to' => '2026-06-30', 'worked_duration_units' => 3, 'overtime_duration_units' => 0, 'worked_days' => 1],
+            ],
+        ], $this->userId);
+        $time->approve($this->supplierId, '2026-06', [
+            'employment_id' => $this->employmentId, 'row_version' => (int) $saved['month']['row_version'],
+        ], $this->userId);
+        $response = $this->action->list($this->request('GET')->withQueryParams(['period' => '2026-06']), new Response());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $worked = $this->json($response)['month']['items'][0]['worked_time'];
+        self::assertSame('approved', $worked['month']['status']);
+        self::assertSame('manual_summary', $worked['month']['work_source']);
+        self::assertSame(153, $worked['worked_duration_units']);
+        self::assertNull($worked['overtime_duration_units']);
+        self::assertNull($worked['worked_days']);
+        self::assertFalse($worked['jmhz_confirmed']);
+        self::assertSame([
+            ['date_from' => '2026-06-01', 'date_to' => '2026-06-15'],
+            ['date_from' => '2026-06-16', 'date_to' => '2026-06-30'],
+        ], $worked['suggested_segments']);
+        self::assertSame(3, $worked['manual_summary']['segments'][1]['worked_duration_units']);
+        self::assertSame(['entries'], $worked['available_sources']);
+    }
+
+    public function testMonthlyRowsDoNotLoadWorkedHours(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $item = $this->firstRow('2026-06');
+        self::assertNull($item['worked_time']);
+        self::assertNull($item['hourly_wage_preview']);
+        self::assertFalse($item['hourly_remuneration_in_period']);
+    }
+
+    public function testFailedHourlyPreviewBlocksOnlyItsRow(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $hourlyId = $this->employment($this->supplierId, 'Syntetická hodinová osoba', 'SYN-HODINOVA');
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $hourlyId]);
+        // Dočasná tabulka v session zastíní evidenci nároků; dotaz náhledu
+        // hodinové mzdy tak selže stejně jako při vadných podkladech.
+        $this->db->pdo()->exec('CREATE TEMPORARY TABLE payroll_hourly_wage_claims (id INT)');
+        try {
+            $response = $this->action->list($this->request('GET')->withQueryParams(['period' => '2026-06']), new Response());
+        } finally {
+            $this->db->pdo()->exec('DROP TEMPORARY TABLE IF EXISTS payroll_hourly_wage_claims');
+        }
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $items = array_column($this->json($response)['month']['items'], null, 'employment_id');
+        self::assertContains('hourly_preview_unavailable', $items[$hourlyId]['blockers']);
+        self::assertNotContains('hourly_preview_unavailable', $items[$this->employmentId]['blockers']);
+        self::assertNull($items[$this->employmentId]['worked_time']);
+        self::assertNotNull($items[$hourlyId]['worked_time']);
+    }
+
+    public function testFailedSettlementPreviewIsBlockedAndLogged(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $settlementId = $this->employment($this->supplierId, 'Syntetické vypořádání', 'SYN-VYPORADANI');
+        $pdo->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $settlementId]);
+        // Měsíční vztah se starším hodinovým nárokem téhož období.
+        $pdo->prepare("INSERT INTO payroll_hourly_wage_claims (supplier_id, employment_id, work_period_start, purpose, claim_source) VALUES (?, ?, '2026-06-01', 'ordinary_base', 'hourly_calculation')")
+            ->execute([$this->supplierId, $settlementId]);
+        $handler = new \Monolog\Handler\TestHandler();
+        $this->container->get(\Psr\Log\LoggerInterface::class)->pushHandler($handler);
+        // Zastíněná evidence podkladů shodí jen náhled vztahů, kterých se hodinový výpočet týká.
+        $pdo->exec('CREATE TEMPORARY TABLE payroll_hourly_evidence_revisions (id INT)');
+        try {
+            $response = $this->action->list($this->request('GET')->withQueryParams(['period' => '2026-06']), new Response());
+        } finally {
+            $pdo->exec('DROP TEMPORARY TABLE IF EXISTS payroll_hourly_evidence_revisions');
+        }
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $items = array_column($this->json($response)['month']['items'], null, 'employment_id');
+        self::assertContains('hourly_preview_unavailable', $items[$settlementId]['blockers']);
+        self::assertNotContains('hourly_preview_unavailable', $items[$this->employmentId]['blockers']);
+        $logged = array_values(array_filter($handler->getRecords(), static fn($record): bool => ($record->context['employment_id'] ?? null) === $settlementId));
+        self::assertCount(1, $logged);
+        self::assertSame('Náhled hodinové mzdy vztahu nelze sestavit.', $logged[0]->message);
+    }
+
+    public function testMonthlyBaseRemainsEditableWithRetiredHourlyClaim(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $this->db->pdo()->prepare('INSERT INTO payroll_hourly_wage_claims (supplier_id, employment_id, work_period_start, purpose, claim_source) VALUES (?, ?, "2026-06-01", "premium_overtime", "hourly_calculation")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $item = $this->firstRow('2026-06');
+        $saved = $this->action->save($this->request('PUT')->withParsedBody(['period' => '2026-06', 'rows' => [[
+            'employment_id' => $this->employmentId, 'employment_row_version' => $item['employment_row_version'],
+            'base_amount_minor' => 4300000, 'overtime_mode' => 'amount', 'overtime_hours_milli' => null,
+            'overtime_amount_minor' => 0, 'bonus_amount_minor' => 0,
+            'versions' => ['base' => null, 'overtime' => null, 'bonus' => null],
+        ]]]), new Response());
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        self::assertSame(4300000, (int) $this->quickInput('MZDA_MESICNI')['amount_minor']);
+    }
+
+    public function testManualHoursCannotSilentlyKeepMaterializedSurcharge(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $this->firstRow('2026-06');
+        $stmt = $this->db->pdo()->prepare('SELECT id FROM payroll_component_definitions WHERE supplier_id = ? AND code = "PRIPLATEK_NOCNI"');
+        $stmt->execute([$this->supplierId]);
+        $component = (int) $stmt->fetchColumn();
+        self::assertGreaterThan(0, $component);
+        $stmt = $this->db->pdo()->prepare('SELECT employee_id FROM payroll_employments WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+        $this->container->get(PayrollInputRepository::class)->createApproved($this->supplierId, [
+            'employee_id' => (int) $stmt->fetchColumn(), 'employment_id' => $this->employmentId,
+            'component_id' => $component, 'period_start' => '2026-06-01', 'source_period_start' => null,
+            'amount_minor' => 5000, 'quantity_milliunits' => null, 'source_kind' => 'time',
+            'external_id' => 'surcharge:night:2026-06-01:1',
+        ], $this->userId);
+        $this->expectException(PayrollTimeLockedException::class);
+        $this->container->get(PayrollTimeService::class)->saveManualSummary($this->supplierId, '2026-06', [
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Oprava', 'replace_source' => true,
+            'segments' => [['date_from' => '2026-06-01', 'date_to' => '2026-06-30', 'worked_duration_units' => 3000, 'overtime_duration_units' => null, 'worked_days' => null]],
+        ], $this->userId);
+    }
+
+    public function testHourlyMonthHasNoMonthlyProposalAndCannotMaterializeMonthlyRecurringBase(): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employment_terms
+                (supplier_id, employment_id, effective_from, planned_start_on, effective_to,
+                 remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis)
+             VALUES (?, ?, "2026-01-01", "2026-01-01", "2026-06-15", "hourly", 20000, "wage_statement", "Syntetický výměr")'
+        )->execute([$this->supplierId, $this->employmentId]);
+        // Na konci měsíce platí měsíční mzda; první polovinu nelze přehlédnout.
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employment_terms
+                (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor)
+             VALUES (?, ?, "2026-06-16", "2026-01-01", 4200000)'
+        )->execute([$this->supplierId, $this->employmentId]);
+        $response = $this->action->list($this->request('GET')->withQueryParams(['period' => '2026-06']), new Response());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $item = $this->json($response)['month']['items'][0];
+        self::assertTrue($item['hourly_remuneration_in_period']);
+        self::assertSame(0, $item['base_amount_minor']);
+        self::assertNotEmpty(array_intersect(['hourly_time_missing', 'hourly_time_not_approved'], $item['blockers']));
+        // Zakázaný měsíční základ nesmí znemožnit uložení jiné ruční složky.
+        $payload = [
+            'period' => '2026-06',
+            'rows' => [[
+                'employment_id' => $this->employmentId,
+                'employment_row_version' => $item['employment_row_version'],
+                'base_amount_minor' => 0,
+                'overtime_mode' => 'amount',
+                'overtime_hours_milli' => null,
+                'overtime_amount_minor' => 0,
+                'bonus_amount_minor' => 10000,
+                'versions' => ['base' => null, 'overtime' => null, 'bonus' => null],
+            ]],
+        ];
+        $saved = $this->action->save($this->request('PUT')->withParsedBody($payload), new Response());
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        self::assertNull($this->quickInput('MZDA_MESICNI'));
+        self::assertSame(10000, (int) $this->quickInput('ODMENA')['amount_minor']);
+        $payload['rows'][0]['base_amount_minor'] = 4200000;
+        $payload['rows'][0]['versions']['bonus'] = (int) $this->quickInput('ODMENA')['row_version'];
+        $rejected = $this->action->save($this->request('PUT')->withParsedBody($payload), new Response());
+        self::assertSame(409, $rejected->getStatusCode(), (string) $rejected->getBody());
+        self::assertNull($this->quickInput('MZDA_MESICNI'));
+        $component = $this->db->pdo()->prepare('SELECT id FROM payroll_component_definitions WHERE supplier_id = ? AND code = "MZDA_MESICNI"');
+        $component->execute([$this->supplierId]);
+        $componentId = (int) $component->fetchColumn();
+        self::assertGreaterThan(0, $componentId);
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_recurring_components
+                (supplier_id, employment_id, component_id, calculation_kind, amount_minor, valid_from, allocation_rule)
+             VALUES (?, ?, ?, "fixed_amount", 4200000, "2026-01-01", "full_month")'
+        )->execute([$this->supplierId, $this->employmentId, $componentId]);
+        $materialized = $this->container->get(PayrollRecurringMaterializer::class)->materialize($this->supplierId, '2026-06', $this->userId);
+        self::assertSame(0, $materialized['created_count']);
+        self::assertSame(1, $materialized['manual_review_count']);
+        $response = $this->action->list($this->request('GET')->withQueryParams(['period' => '2026-06']), new Response());
+        self::assertSame(0, $this->json($response)['month']['items'][0]['base_amount_minor']);
     }
 
     public function testListsMaskedMonthlyRowsAndAtomicallyUpsertsDrafts(): void
@@ -266,11 +467,12 @@ final class PayrollQuickInputsApiTest extends TestCase
         self::assertTrue($items[0]['overtime_hours_available']);
         self::assertSame(2_000, $items[0]['overtime_hours_milli']);
         // Červen 2026: 22 pracovních dnů × 8 hodin = 10 560 minut fondu.
-        // Dosažená mzda 42 000 Kč / 176 h × 2 h = 477,27 Kč.
-        self::assertSame(47_727, $items[0]['overtime_wage_minor']);
+        // Dosažená mzda 42 000 Kč / 176 h × 2 h = 477,27 Kč, na celé koruny
+        // nahoru (§ 142 odst. 2 ZP) 478 Kč.
+        self::assertSame(47_800, $items[0]['overtime_wage_minor']);
         // Příplatek 25 % z průměrného výdělku 200 Kč/h × 2 h = 100 Kč.
         self::assertSame(10_000, $items[0]['overtime_premium_minor']);
-        self::assertSame(57_727, $items[0]['overtime_amount_minor']);
+        self::assertSame(57_800, $items[0]['overtime_amount_minor']);
         self::assertSame($averageSnapshotId, $items[0]['overtime_average_snapshot_id']);
         self::assertSame(1, $items[0]['overtime_average_snapshot_version']);
 
@@ -295,7 +497,7 @@ final class PayrollQuickInputsApiTest extends TestCase
 
         $wage = $this->quickInput('MZDA_HODINOVA');
         self::assertIsArray($wage);
-        self::assertSame(47_727, (int) $wage['amount_minor']);
+        self::assertSame(47_800, (int) $wage['amount_minor']);
         $wageSnapshot = json_decode(
             (string) $wage['source_snapshot_json'],
             true,
@@ -303,6 +505,55 @@ final class PayrollQuickInputsApiTest extends TestCase
         );
         self::assertSame(10_560, $wageSnapshot['fund_minutes']);
         self::assertSame(4_200_000, $wageSnapshot['monthly_base_minor']);
+    }
+
+    /**
+     * Měsíční mzda pokrývá i svátek (§ 115 odst. 3 ZP), takže její hodinová
+     * hodnota se dělí fondem VČETNĚ svátku — týmž, ze kterého se krátí za
+     * nepřítomnost. Červenec 2026: 23 pracovních dnů (6. 7. svátek) = 184 h.
+     * Dosažená mzda 42 000 Kč / 184 h × 2 h = 456,52 → 457 Kč (z 176 h by to bylo 478).
+     */
+    public function testAchievedOvertimeWageUsesFundIncludingHoliday(): void
+    {
+        $this->workCalendar('2026-06-01');
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_average_earning_snapshots
+                (supplier_id, employment_id, applicable_year, applicable_quarter,
+                 revision_no, source_kind, decisive_from, decisive_to,
+                 gross_earnings_minor, longer_period_allocated_minor,
+                 worked_minutes, worked_days, average_hourly_minor,
+                 support_status, status, ruleset_id, ruleset_hash,
+                 input_hash, input_trace)
+             VALUES (?, ?, 2026, 3, 1, "actual", "2026-04-01", "2026-06-30",
+                     1000000, 0, 6000, 21, 20000,
+                     "supported", "approved", "synthetic-2026",
+                     REPEAT("a", 64), UNHEX(SHA2("synthetic", 256)), "{}")'
+        )->execute([$this->supplierId, $this->employmentId]);
+        $averageSnapshotId = (int) $this->db->pdo()->lastInsertId();
+
+        $saved = $this->action->save(
+            $this->request('PUT')->withParsedBody([
+                'period' => '2026-07',
+                'rows' => [[
+                    'employment_id' => $this->employmentId,
+                    'employment_row_version' => 1,
+                    'base_amount_minor' => 4_200_000,
+                    'overtime_mode' => 'hours',
+                    'overtime_hours_milli' => 2_000,
+                    'overtime_amount_minor' => null,
+                    'overtime_average_snapshot_id' => $averageSnapshotId,
+                    'overtime_average_snapshot_version' => 1,
+                    'bonus_amount_minor' => 0,
+                    'versions' => ['base' => null, 'overtime' => null, 'bonus' => null],
+                ]],
+            ]),
+            new Response(),
+        );
+
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $items = PayrollTimeValue::row($this->json($saved)['month'] ?? null, 'month')['items'];
+        self::assertIsArray($items);
+        self::assertSame(45_700, $items[0]['overtime_wage_minor']);
     }
 
     /** Sjednaná vyšší sazba se musí propsat i do rychlého zadání. */
@@ -322,7 +573,7 @@ final class PayrollQuickInputsApiTest extends TestCase
         $items = PayrollTimeValue::row($this->json($saved)['month'] ?? null, 'month')['items'];
         // 40 % z 200 Kč/h × 2 h = 160 Kč.
         self::assertSame(16_000, $items[0]['overtime_premium_minor']);
-        self::assertSame(47_727, $items[0]['overtime_wage_minor']);
+        self::assertSame(47_800, $items[0]['overtime_wage_minor']);
     }
 
     /**
@@ -343,7 +594,7 @@ final class PayrollQuickInputsApiTest extends TestCase
         self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
         $items = PayrollTimeValue::row($this->json($saved)['month'] ?? null, 'month')['items'];
         self::assertSame(0, $items[0]['overtime_premium_minor']);
-        self::assertSame(47_727, $items[0]['overtime_wage_minor']);
+        self::assertSame(47_800, $items[0]['overtime_wage_minor']);
     }
 
     /**
@@ -549,6 +800,53 @@ final class PayrollQuickInputsApiTest extends TestCase
         self::assertSame(409, $saved->getStatusCode());
     }
 
+    /**
+     * Převzatá měsíční mzda jako pravidelná složka: dokud z ní za měsíc nevznikl
+     * vstup, hlásí ji měsíc jako čekající (běh ji nevidí). Po vytvoření vstupu se
+     * částka NESMÍ sečíst podruhé — řádek dřív ukazoval dvojnásobnou mzdu.
+     */
+    public function testMaterializedRecurringBaseIsNotCountedTwiceAndPendingIsReported(): void
+    {
+        $component = $this->db->pdo()->prepare(
+            'SELECT id FROM payroll_component_definitions
+              WHERE supplier_id = ? AND code = "MZDA_MESICNI"'
+        );
+        $this->action->list(
+            $this->request('GET')->withQueryParams(['period' => '2026-06']),
+            new Response(),
+        );
+        $component->execute([$this->supplierId]);
+        $componentId = (int) $component->fetchColumn();
+        self::assertGreaterThan(0, $componentId);
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_recurring_components
+                (supplier_id, employment_id, component_id, calculation_kind,
+                 amount_minor, valid_from, allocation_rule, is_active)
+             VALUES (?, ?, ?, "fixed_amount", 4100000, "2026-01-01", "full_month", 1)'
+        )->execute([$this->supplierId, $this->employmentId, $componentId]);
+
+        $before = PayrollTimeValue::row($this->json($this->action->list(
+            $this->request('GET')->withQueryParams(['period' => '2026-06']),
+            new Response(),
+        ))['month'] ?? null, 'month');
+        self::assertSame(['employments' => 1, 'assignments' => 1], $before['recurring_pending']);
+        self::assertSame(1, $before['items'][0]['recurring_pending_count']);
+
+        $materialized = $this->container->get(PayrollRecurringMaterializer::class)
+            ->materialize($this->supplierId, '2026-06', $this->userId);
+        self::assertSame(1, $materialized['created_count'], json_encode($materialized['manual_review'], JSON_UNESCAPED_UNICODE) ?: '');
+
+        $after = PayrollTimeValue::row($this->json($this->action->list(
+            $this->request('GET')->withQueryParams(['period' => '2026-06']),
+            new Response(),
+        ))['month'] ?? null, 'month');
+        $item = PayrollTimeValue::row($after['items'][0] ?? null, 'item');
+        self::assertSame(['employments' => 0, 'assignments' => 0], $after['recurring_pending']);
+        self::assertSame(0, $item['recurring_pending_count']);
+        self::assertSame(4_100_000, $item['base_amount_minor']);
+        self::assertSame(4_100_000, $item['gross_preview_minor']);
+    }
+
     public function testPartialMonthRequiresExplicitBaseInsteadOfPrefillingFullMonthlyWage(): void
     {
         $this->db->pdo()->prepare(
@@ -734,6 +1032,61 @@ final class PayrollQuickInputsApiTest extends TestCase
         self::assertCount(1, $items);
         self::assertSame('ended', $items[0]['effective_status']);
         self::assertSame(5, $items[0]['employment_row_version']);
+    }
+
+    /**
+     * Plánovaný vztah s nástupem v měsíci zahrne snímek mzdového běhu a bez
+     * mzdy ho zablokuje. Rychlý vstup ho proto musí ukázat a dovolit zadat
+     * a schválit základ; vztah s nástupem až v dalším měsíci do něj nepatří.
+     * Obojí čte jedno pravidlo PayrollEmploymentLifecycleSql::payrollPeriodMembershipSql().
+     */
+    public function testPlannedEmploymentStartingInMonthIsListedLikeInPayrollRun(): void
+    {
+        $this->employmentEvent($this->employmentId, 'created', null, 'planned', '2026-06-05');
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments
+                SET status = "planned", start_date = "2026-06-05", actual_start_date = NULL
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $this->employmentId]);
+        $later = $this->employment($this->supplierId, 'Pozdější nástup', 'SYN-POZDEJI');
+        $this->employmentEvent($later, 'created', null, 'planned', '2026-07-03');
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments
+                SET status = "planned", start_date = "2026-07-03", actual_start_date = NULL
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $later]);
+
+        $row = $this->firstRow('2026-06');
+        self::assertSame($this->employmentId, $row['employment_id']);
+        self::assertSame('planned', $row['effective_status']);
+        $listed = PayrollTimeValue::row($this->json($this->action->list(
+            $this->request('GET')->withQueryParams(['period' => '2026-06']),
+            new Response(),
+        ))['month'] ?? null, 'month');
+        self::assertSame([$this->employmentId], array_column($listed['items'], 'employment_id'));
+        self::assertSame(1, $listed['total'] ?? null);
+
+        $saved = $this->action->save(
+            $this->request('PUT')->withParsedBody([
+                'period' => '2026-06',
+                'rows' => [[
+                    'employment_id' => $this->employmentId,
+                    'employment_row_version' => $row['employment_row_version'],
+                    'base_amount_minor' => 3_500_000,
+                    'overtime_mode' => 'amount',
+                    'overtime_hours_milli' => null,
+                    'overtime_amount_minor' => 0,
+                    'bonus_amount_minor' => 0,
+                    'versions' => ['base' => null, 'overtime' => null, 'bonus' => null],
+                ]],
+            ]),
+            new Response(),
+        );
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        // Správce smí schvalovat, rychlý vstup proto základ rovnou schválí.
+        $base = PayrollTimeValue::row($this->json($saved)['month'] ?? null, 'month')['items'][0]['inputs']['base'];
+        self::assertSame(3_500_000, $base['amount_minor']);
+        self::assertSame('approved', $base['status']);
     }
 
     public function testSuspensionInMonthRequiresExplicitBase(): void
@@ -992,6 +1345,58 @@ final class PayrollQuickInputsApiTest extends TestCase
         self::assertTrue($row['base_requires_entry']);
         self::assertContains('absence_month_base_required', $row['blockers']);
         self::assertSame('absence_pending_decision', $row['base_proration_unsupported_reason']);
+    }
+
+    /**
+     * Nástup v průběhu měsíce: dny před nástupem jsou neodpracovaná doba bez
+     * náhrady. Červen 2026 má 22 pracovních dnů, před nástupem 15. 6. jich je 10,
+     * takže 42 000 × 12/22 = 22 909,09 Kč, nahoru na 22 910 Kč.
+     */
+    public function testPartialMonthWithWorkCalendarProratesBaseByScheduledDays(): void
+    {
+        $this->workCalendar('2026-01-01');
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments
+                SET start_date = "2026-06-15", actual_start_date = "2026-06-15"
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $this->employmentId]);
+
+        $row = $this->firstRow('2026-06');
+
+        self::assertTrue($row['partial_month']);
+        self::assertFalse($row['base_requires_entry']);
+        self::assertNotContains('partial_month_base_required', $row['blockers']);
+        self::assertSame(2_291_000, $row['base_amount_minor']);
+        $proration = PayrollTimeValue::row($row['base_proration'] ?? null, 'base_proration');
+        self::assertSame(4_800, $proration['replaced_minutes']);
+        self::assertSame(['unpaid' => 4_800], $proration['replaced_minutes_by_title']);
+    }
+
+    /**
+     * Hodinová mzda vzniká výpočtem z docházky, pole základní mzdy je u ní
+     * zakázané. Nástup v průběhu měsíce proto nesmí radit „zadejte základní
+     * mzdu ručně" (slepá ulička z průchodu agentury: rada a zakázané pole).
+     */
+    public function testPartialMonthOfHourlyEmploymentDoesNotAskForManualBase(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments
+                SET start_date = "2026-06-15", actual_start_date = "2026-06-15"
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $this->employmentId]);
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employment_terms
+                (supplier_id, employment_id, effective_from, planned_start_on,
+                 remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis)
+             VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "agreement", "Syntetická dohoda")'
+        )->execute([$this->supplierId, $this->employmentId]);
+
+        $row = $this->firstRow('2026-06');
+
+        self::assertTrue($row['partial_month']);
+        self::assertTrue($row['hourly_remuneration_in_period']);
+        self::assertNotContains('partial_month_base_required', $row['blockers']);
+        self::assertFalse($row['base_requires_entry']);
     }
 
     /** Měsíc bez absence se nezměnil a nestojí ani dotaz navíc. */

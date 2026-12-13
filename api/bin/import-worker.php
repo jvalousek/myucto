@@ -77,6 +77,51 @@ fwrite($stdout, "Starting import worker for job #{$jobId} (source: {$source})\n"
 set_time_limit(0);
 ignore_user_abort(true);
 
+// Fatální chyba (typicky vyčerpaná paměť) obejde try/catch níže i v service a job by
+// zůstal ve stavu running, dokud ho po čtvrthodině neuklidí reapStale() — do té doby
+// UI hlásí „Převod už běží". Otevřenou transakci (zkouška nanečisto) je nutné vrátit,
+// jinak by se s ní vrátil i zápis chyby do jobu.
+// Protokoly převodů (běhy) téhož jobu by jinak zůstaly „running" a průvodce by místo
+// chyby ukazoval rozpracovaný běh, dokud je nezavře další převod.
+$runRepositories = match ($source) {
+    'pohoda_import' => [\MyInvoice\Repository\PohodaImportRepository::class],
+    'premier_import' => [\MyInvoice\Repository\PremierImportRepository::class],
+    'abra_flexi_import' => [\MyInvoice\Repository\AbraImportRepository::class],
+    'money_s3_import', 'money_s3_batch' => [\MyInvoice\Repository\MoneyS3ImportRepository::class],
+    default => [],
+};
+register_shutdown_function(static function () use ($pdo, $jobs, $jobId, $stderr, $container, $runRepositories, $source, $row): void {
+    $error = error_get_last();
+    if ($error === null || !in_array($error['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
+        return;
+    }
+    $limit = (string) ini_get('memory_limit');
+    ini_set('memory_limit', '-1');
+    $message = str_contains($error['message'], 'Allowed memory size')
+        ? "Převod spadl na nedostatek paměti serveru (PHP memory_limit {$limit}). Zvyšte memory_limit v konfiguraci PHP, nebo kontaktujte podporu."
+        : 'Převod spadl na neočekávané chybě serveru. Kontaktujte podporu.';
+    fwrite($stderr, "Fatal error in job #{$jobId}: {$error['message']} in {$error['file']}:{$error['line']}\n");
+    try {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $stmt = $pdo->prepare('SELECT status FROM import_jobs WHERE id = ?');
+        $stmt->execute([$jobId]);
+        if (in_array($stmt->fetchColumn(), ['queued', 'running'], true)) {
+            foreach ($runRepositories as $class) {
+                $container->get($class)->failJobRuns($jobId, $message);
+            }
+            if ($source === 'money_s3_batch') {
+                $container->get(\MyInvoice\Repository\MigrationBatchRepository::class)->closeInterrupted($jobId, (int) $row['supplier_id'], $message);
+            }
+            $jobs->appendLog($jobId, $message);
+            $jobs->markFailed($jobId, $message);
+        }
+    } catch (\Throwable $e) {
+        fwrite($stderr, "Job #{$jobId}: zápis pádu do jobu selhal: {$e->getMessage()}\n");
+    }
+});
+
 try {
     if ($source === 'idoklad') {
         $container->get(IdokladImportService::class)->run($jobId);
@@ -86,8 +131,16 @@ try {
         $container->get(MonthlyExportService::class)->run($jobId);
     } elseif ($source === 'closing_package') {
         $container->get(ClosingPackageService::class)->run($jobId);
+    } elseif ($source === \MyInvoice\Service\Accounting\Reports\JournalDocumentPackageService::SOURCE) {
+        $container->get(\MyInvoice\Service\Accounting\Reports\JournalDocumentPackageService::class)->run($jobId);
     } elseif ($source === 'document_backfill') {
         $container->get(PostingBackfillJobService::class)->run($jobId);
+    } elseif ($source === 'journal_rebook') {
+        $container->get(\MyInvoice\Service\Accounting\JournalRebookService::class)->run($jobId);
+    } elseif ($source === 'bank_bulk') {
+        $container->get(\MyInvoice\Service\Accounting\Bank\BankBulkService::class)->run($jobId);
+    } elseif ($source === 'bulk_action') {
+        $container->get(\MyInvoice\Service\Accounting\Bulk\BulkActionService::class)->run($jobId);
     } elseif ($source === 'file_import') {
         $container->get(FileImportJobService::class)->run($jobId);
     } elseif ($source === 'document_zip_import' || $source === 'document_zip_export' || $source === 'document_folder_import') {
@@ -100,6 +153,18 @@ try {
         $container->get(AccountingHistoryReclassificationService::class)->run($jobId);
     } elseif ($source === 'money_s3_import') {
         $container->get(\MyInvoice\Service\Migration\MoneyS3\MoneyS3ImportJobService::class)->run($jobId);
+    } elseif ($source === 'money_s3_batch') {
+        $container->get(\MyInvoice\Service\Migration\MoneyS3\MoneyS3BatchJobService::class)->run($jobId);
+    } elseif ($source === 'pohoda_import') {
+        $container->get(\MyInvoice\Service\Migration\Pohoda\PohodaImportJobService::class)->run($jobId);
+    } elseif ($source === 'abra_flexi_import') {
+        $container->get(\MyInvoice\Service\Migration\Abra\AbraImportJobService::class)->run($jobId);
+    } elseif ($source === 'premier_import') {
+        $container->get(\MyInvoice\Service\Migration\Premier\PremierImportJobService::class)->run($jobId);
+    } elseif ($source === 'myucto_import') {
+        $container->get(\MyInvoice\Service\Migration\Myucto\MyuctoImportJobService::class)->run($jobId);
+    } elseif ($source === 'stereo_nx_import') {
+        $container->get(\MyInvoice\Service\Migration\StereoNx\StereoNxImportJobService::class)->run($jobId);
     } elseif ($source === 'scan_attach') {
         $container->get(\MyInvoice\Service\Document\ScanAttach\ScanAttachJobService::class)->run($jobId);
     } else {

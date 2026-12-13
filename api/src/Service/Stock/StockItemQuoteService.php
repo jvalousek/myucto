@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Stock;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockItemCustomerPriceRepository;
 use MyInvoice\Service\Eshop\Pricing\EffectivePriceResolver;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use PDO;
 
 /**
@@ -28,10 +29,11 @@ final class StockItemQuoteService
         private readonly StockUnitConverter $units,
         private readonly EffectivePriceResolver $resolver,
         private readonly StockItemCustomerPriceRepository $customerPrices,
+        private readonly StockPriceLevelService $priceLevels,
     ) {}
 
     /**
-     * @param array<string,mixed> $body {client_id, currency, date, lines: list<{key, stock_item_id, unit, quantity}>}
+     * @param array<string,mixed> $body {client_id, price_level_id?, currency, date, lines: list<{key, stock_item_id, unit, quantity}>}
      * @return array{lines: list<array<string,mixed>>}
      */
     public function quote(int $supplierId, array $body): array
@@ -41,6 +43,9 @@ final class StockItemQuoteService
         if ($clientId !== null && ($clientId <= 0 || $this->customerPrices->clientsOfSupplier($supplierId, [$clientId]) === [])) {
             throw new StockException('invalid_client', 'Odběratel nepatří této firmě.', 422, ['client_id' => $body['client_id']]);
         }
+        // Hladina zvolená na dokladu přepíše hladinu odběratele. Stejné pravidlo jako při
+        // uložení dokladu: musí patřit firmě a být aktivní (nacenit se neaktivní nedá).
+        $priceLevelId = $this->priceLevels->assignableLevelId($supplierId, $body['price_level_id'] ?? null, null);
         $currency = strtoupper(trim((string) ($body['currency'] ?? 'CZK')));
         if ($currency === '') {
             $currency = 'CZK';
@@ -109,7 +114,7 @@ final class StockItemQuoteService
             foreach ($bucket as $index => $itemId) {
                 $qtyMap[$itemId] = ltrim($baseQty[$index], '-');
             }
-            $resolved = $this->resolver->resolveMany($supplierId, array_values($bucket), $currency, $qtyMap, $date, $clientId);
+            $resolved = $this->resolver->resolveMany($supplierId, array_values($bucket), $currency, $qtyMap, $date, $clientId, $priceLevelId);
             foreach ($bucket as $index => $itemId) {
                 $prices[$index] = $resolved[$itemId] ?? null;
             }
@@ -122,6 +127,10 @@ final class StockItemQuoteService
             // Karta bez ceny v požadované měně → unit_price i base_unit_price jsou
             // null, NIKDY 0: editor dokladu pak ponechá řádku dosavadní cenu.
             $basePrice = $p['unit_price'] ?? null;
+            // Ceníková cena = standardní cena karty před zákaznickou cenou, hladinou
+            // i akcí. Resolver ji vrací jako `standard_price` jen tehdy, když cenu
+            // určil odběratel nebo hladina, jinak je standardní cena v `base_price`.
+            $listBase = $p === null ? null : (array_key_exists('standard_price', $p) ? $p['standard_price'] : ($p['base_price'] ?? null));
             $isBase = $ratio['numerator'] === $ratio['denominator'];
             $out[] = [
                 'key'                 => $line['key'],
@@ -135,8 +144,13 @@ final class StockItemQuoteService
                 // `effective_price` našeptávače (bez klienta a balení beze změny).
                 'unit_price'          => $basePrice === null ? null : ($isBase
                     ? (string) $basePrice
-                    : StockUnitConverter::applyRatio((string) $basePrice, $ratio['numerator'], $ratio['denominator'], 2)),
+                    : self::unitPrice(StockUnitConverter::applyRatio((string) $basePrice, $ratio['numerator'], $ratio['denominator'], UnitPricePrecision::DECIMALS))),
                 'base_unit_price'     => $basePrice !== null ? (string) $basePrice : null,
+                // Cena za zvolenou jednotku před slevou (migrace 2035), přepočtená stejně
+                // jako unit_price. Editor ji uloží k řádku jako `list_unit_price`.
+                'list_unit_price'     => $listBase === null ? null : ($isBase
+                    ? (string) $listBase
+                    : self::unitPrice(StockUnitConverter::applyRatio((string) $listBase, $ratio['numerator'], $ratio['denominator'], UnitPricePrecision::DECIMALS))),
                 'price_source'        => $p['price_source'] ?? (($p['promo_applied'] ?? false) ? 'promo' : 'standard'),
                 // Cenová hladina odběratele (1833), jen když cenu určila.
                 'price_level'         => $p['price_level'] ?? null,
@@ -154,6 +168,11 @@ final class StockItemQuoteService
             ];
         }
         return ['lines' => $out];
+    }
+
+    private static function unitPrice(string $price): string
+    {
+        return (string) UnitPricePrecision::toDecimalString($price);
     }
 
     /**

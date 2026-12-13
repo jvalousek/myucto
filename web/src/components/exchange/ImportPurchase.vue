@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRouter, RouterLink } from 'vue-router'
+import { useRouter } from 'vue-router'
 import ImportReportPanel from '@/components/exchange/ImportReportPanel.vue'
 import ImportJobProgress from '@/components/exchange/ImportJobProgress.vue'
+import ExtractionReviewModal from '@/components/purchase/ExtractionReviewModal.vue'
+import AiNotConfiguredNotice from '@/components/purchase/AiNotConfiguredNotice.vue'
+import PayrollPostingImport from '@/components/migration/PayrollPostingImport.vue'
 import { useFileImportJob } from '@/composables/useFileImportJob'
 import { purchaseInvoicesApi, type InboxScanResult } from '@/api/purchaseInvoices'
-import { integrationsApi, type AnthropicCredentialsStatus } from '@/api/integrations'
+import { integrationsApi, type AiProviderInfo } from '@/api/integrations'
 import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
@@ -30,7 +33,7 @@ const isManaged = computed(() => auth.isManagedInstallation)
 // ── Upload (multipart, kind=purchase) ───────────────────────────────────────
 // Import běží na pozadí, stejným composablem jako vydaná strana: dávka z Pohody má
 // běžně stovky až tisíce dokladů a synchronní request ji nepřežije.
-const { files, running, cancelling, error, report, job, percent, purchaseStatus, pick, start, cancel, reset } =
+const { files, running, cancelling, error, report, job, percent, purchaseStatus, uploaded, pick, start, cancel, reset } =
   useFileImportJob('purchase')
 
 // Koncept se nezapočítává do nákladů, závazků ani výkazů. Doklad ze strukturovaného
@@ -53,7 +56,18 @@ function onDrop(e: DragEvent) {
   pick(e.dataTransfer?.files ?? null)
 }
 const submit = () => start(failed)
-const clear = reset
+
+// Zaúčtování mezd z PAMICY: server ho z dávky vyčlení (žádná přijatá faktura) a tady se
+// nabídne týž náhled a načtení jako v průvodci PAMICA. Soubor z balíčku ZIP se tu znovu
+// odeslat nedá, ten jde nahrát přímo do průvodce.
+const postingRows = computed(() => (report.value?.results ?? [])
+  .filter(row => row.code === 'payroll_posting')
+  .map(row => ({ name: row.file, file: files.value.find(f => f.name === row.file) ?? null })))
+const postingFile = ref<File | null>(null)
+const clear = () => {
+  postingFile.value = null
+  reset()
+}
 const statusBadge = (s: string) => {
   if (s === 'created') return 'bg-success-50 text-success-600 border-success-500/40'
   if (s === 'skipped') return 'bg-warning-50 text-warning-600 border-warning-500/40'
@@ -75,15 +89,23 @@ const notImportedItems = computed(() => {
 
 // AI integration status — load při mount aby uživatel věděl, zda PDF bez ISDOC
 // bude zpracováno (AI fallback) nebo skipnuté (no AI config)
-const aiStatus = ref<AnthropicCredentialsStatus | null>(null)
+const aiStatus = ref<Pick<AiProviderInfo, 'configured' | 'default_model'> | null>(null)
 async function loadAiStatus() {
   try {
-    aiStatus.value = await integrationsApi.getAnthropicCreds()
+    const s = await integrationsApi.getAiExtractionStatus('purchase')
+    aiStatus.value = s.providers[s.ai_provider] ?? { configured: false, default_model: null }
   } catch {
-    aiStatus.value = { configured: false } as AnthropicCredentialsStatus
+    aiStatus.value = { configured: false, default_model: null }
   }
 }
 onMounted(loadAiStatus)
+
+// Kontrola vytěžených dokladů po skenu — okno přeskočí doklady bez hlášení.
+const reviewIds = ref<number[] | null>(null)
+const createdIds = computed(() => (scanResult.value?.details ?? [])
+  .filter(d => d.status === 'created' && d.purchase_invoice_id)
+  .map(d => d.purchase_invoice_id as number))
+
 async function runScan() {
   scanRunning.value = true
   scanResult.value = null
@@ -94,6 +116,7 @@ async function runScan() {
       skipped: scanResult.value.skipped,
       failed:  scanResult.value.failed,
     }))
+    if (createdIds.value.length) reviewIds.value = createdIds.value
   } catch (e) {
     toast.error(apiErrorMessage(e))
   } finally {
@@ -160,7 +183,7 @@ async function runScan() {
             class="flex-1 justify-center whitespace-nowrap"
           >
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload"/></svg>
-            {{ running ? t('imports.uploading') : t('imports.upload') }}
+            {{ running ? (uploaded ? t('imports.uploading_files', uploaded) : t('imports.uploading')) : t('imports.upload') }}
           </button>
           <button
             v-if="files.length > 0 || report"
@@ -191,14 +214,9 @@ async function runScan() {
             <span class="ml-2 font-mono text-xs text-success-600/80">{{ aiStatus.default_model }}</span>
             <span class="ml-3 text-xs">{{ t('imports.ai_active_hint') }}</span>
           </div>
-          <div v-else
-               class="rounded-md bg-warning-50 border border-warning-500/40 px-3 py-2 text-sm text-warning-700">
-            <strong>⚠ {{ t('imports.ai_not_configured_title') }}</strong>
-            <span class="ml-2 text-xs">{{ t('imports.ai_not_configured_hint') }}</span>
-            <RouterLink to="/admin/integrations?tab=ai" class="ml-1 text-xs text-primary-700 hover:underline whitespace-nowrap">
-              → {{ t('nav.ai_settings') }}
-            </RouterLink>
-          </div>
+          <AiNotConfiguredNotice v-else>
+            <p class="text-xs leading-relaxed">{{ t('imports.ai_not_configured_skip') }}</p>
+          </AiNotConfiguredNotice>
         </div>
 
         <div class="border border-neutral-200 rounded-lg p-5 bg-neutral-50/50">
@@ -266,6 +284,11 @@ async function runScan() {
             <div><span class="font-semibold text-danger-500">{{ scanResult.failed }}</span> {{ t('imports.summary_failed') }}</div>
           </div>
           <p v-if="scanResult.inbox_dir" class="text-xs text-neutral-500 mb-2 font-mono">{{ scanResult.inbox_dir }}</p>
+          <button v-if="createdIds.length" type="button" :class="btnOutline('warning')" class="whitespace-nowrap mb-2" @click="reviewIds = createdIds">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+            {{ t('purchase_invoice.extraction_review.open_count', { count: createdIds.length }) }}
+          </button>
+          <ExtractionReviewModal v-if="reviewIds" :invoice-ids="reviewIds" @close="reviewIds = null" />
 
           <!-- Prominent box: faktury které NEBYLY importovány (failed + skipped, ale ne 'imported') -->
           <div v-if="notImportedItems.length > 0" class="mt-3 rounded-md bg-warning-50 border border-warning-500/40 p-3">
@@ -300,6 +323,26 @@ async function runScan() {
         </div>
         </div><!-- /border-t scan inbox wrap -->
       </div>
+    </div>
+
+    <!-- Zaúčtování mezd z PAMICY vyčleněné z dávky: vlastní náhled a načtení. -->
+    <div v-if="postingRows.length" class="mt-4 max-w-3xl rounded-lg border border-primary-500/30 bg-primary-50 px-4 py-3 text-sm text-primary-700" data-testid="import-payroll-posting">
+      <p class="font-medium">{{ t('payroll_posting_import.detected_title') }}</p>
+      <p class="mt-1">{{ t('payroll_posting_import.detected_hint') }}</p>
+      <ul class="mt-2 space-y-2">
+        <li v-for="row in postingRows" :key="row.name" class="flex flex-wrap items-center gap-2">
+          <span class="font-mono text-xs break-all">{{ row.name }}</span>
+          <button v-if="row.file" type="button" :class="btnOutline('primary')" class="whitespace-nowrap"
+            :data-testid="`import-payroll-posting-open-${row.name}`" @click="postingFile = row.file">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye"/></svg>
+            {{ t('payroll_posting_import.open_preview') }}
+          </button>
+          <RouterLink v-else :to="{ name: 'imports-pamica' }" class="font-medium underline hover:no-underline">{{ t('payroll_posting_import.open_wizard') }}</RouterLink>
+        </li>
+      </ul>
+    </div>
+    <div v-if="postingFile" class="mt-4 max-w-6xl rounded-lg border border-neutral-200 bg-surface p-5 shadow-sm">
+      <PayrollPostingImport :file="postingFile" @close="postingFile = null" @not-posting="postingFile = null" />
     </div>
 
     <!-- Report. Po zahození dávky se zavře — jinak by dál ukazoval doklady, které

@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
 import { formatDateTime } from '@/composables/useFormat'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
@@ -14,6 +15,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import { btnFilled, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import PayrollEldpPanel from './PayrollEldpPanel.vue'
@@ -26,19 +28,36 @@ import PayrollMonthlyChecklistPanel from './PayrollMonthlyChecklistPanel.vue'
 import PayrollStatutoryObligationsPanel from './PayrollStatutoryObligationsPanel.vue'
 import PayrollSigningCertificatePanel from './PayrollSigningCertificatePanel.vue'
 import PayrollTransportHistoryPanel from './PayrollTransportHistoryPanel.vue'
+import PayrollExternalJmhzSubmissionsPanel from './PayrollExternalJmhzSubmissionsPanel.vue'
+import PayrollJmhzExternalCorrectionRoot from './PayrollJmhzExternalCorrectionRoot.vue'
 import PayrollSubmissionQueuePanel from './PayrollSubmissionQueuePanel.vue'
+import PayrollRegistrationCompletionPanel from './PayrollRegistrationCompletionPanel.vue'
+import PayrollRegistrationA1BatchPanel from './PayrollRegistrationA1BatchPanel.vue'
+import TaxSubmissions from '@/pages/reports/TaxSubmissions.vue'
+import { payrollQueryPeriod, payrollWorkingPeriod } from './payrollComponentsUi'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
+import { PAYROLL_SUBMISSION_TABS, type PayrollSubmissionTab } from './payrollSubmissionTabs'
+import { sicknessAbsenceContext, withoutSicknessAbsenceContext } from './payrollSicknessCaseLinks'
 
-type SubmissionTab =
-  'monthly' | 'queue' | 'transport' | 'regzel' | 'jmhz' | 'discount_intents' | 'sickness' | 'eldp'
-  | 'health' | 'statutory' | 'other' | 'inbox' | 'certificate'
+type SubmissionTab = PayrollSubmissionTab
 
 const { t } = useI18n()
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
+/*
+ * JEDNO období pro celou stránku Podání — všechny záložky i sekce (Měsíc,
+ * JMHZ, zdravotní pojišťovny včetně HOZ, nemocenské, ELDP). Drží se v adrese
+ * (`?period=RRRR-MM`), takže odkaz z karty osoby i obnovení stránky ho zachová.
+ * Bez období v adrese se otevře nejstarší měsíc s nesplněným měsíčním hlášením
+ * (`suggested_period` Měsíčního přehledu), jinak předchozí měsíc — mzdy se
+ * podávají zpětně. Oznámení HOZ s lhůtou mimo zvolené období ukáže akční
+ * karta jako samostatné řádky, ne druhým výběrem období.
+ */
+const routedPeriod = route.params.tab === 'registration_a1' ? null : payrollQueryPeriod(route.query, '') || null
+const overviewPeriod = ref(routedPeriod ?? payrollWorkingPeriod())
 /*
  * „Co mám tenhle měsíc udělat" je ta úplně první otázka, se kterou účetní na
  * stránku přichází — proto je Měsíční přehled výchozí záložka. Dřív tu byl
@@ -66,17 +85,14 @@ const activeTab = ref<SubmissionTab>('monthly')
 // tenhle měsíc udělat, fronta odpovídá na navazující „a co z toho mám
 // připravené a ještě to neodešlo" — napříč agendami i zaměstnanci. Bez ní
 // se ta odpověď skládala z pěti různých obrazovek.
-const tabs: SubmissionTab[] = [
-  'monthly', 'queue', 'transport', 'regzel', 'jmhz', 'discount_intents', 'sickness', 'eldp',
-  'health', 'statutory', 'other', 'inbox', 'certificate',
-]
+const tabs: readonly SubmissionTab[] = PAYROLL_SUBMISSION_TABS
 /*
  * `null` = počet neznáme (načtení odznaku selhalo), ne „nula nevyřízených".
  * Číslo 0 tu dřív zastupovalo obojí, takže po výpadku odznak tiše zmizel
  * a záložka Inbox vypadala vyřízeně. Typ to teď nedovolí splést.
  */
 const inboxOpenCount = ref<number | null>(null)
-const loading = ref(true)
+const loading = ref(false)
 const preparing = ref(false)
 const downloadingId = ref<number | null>(null)
 const settings = ref<PayrollEmployerSettings | null>(null)
@@ -90,7 +106,35 @@ const snapshotsPage = computed(() =>
 // Prostředí je jedna volba pro celou stránku. Kdyby si je držely jednotlivé
 // záložky samy, přepnutí z TESTU na jinou agendu by uživatele bez upozornění
 // vrátilo do produkce.
-const environment = ref<PayrollRegzelEnvironment>('production')
+//
+// Volba přežije načtení stránky (Q8-49): na vývojové instalaci se přepínač
+// po každém obnovení vracel na ostrý provoz. Pamatuje si ji jen tahle
+// záložka prohlížeče; výchozí zůstává produkce. Mimo vývoj se uložený `test`
+// vůbec nepoužije a z úložiště se smaže: kdyby se jím otevřela první záložka,
+// odešel by dotaz na test, server ho odmítne a seznam podání zůstane prázdný.
+const ENVIRONMENT_STORAGE_KEY = 'myinvoice.payroll.submissionEnvironment'
+function storedEnvironment(): PayrollRegzelEnvironment {
+  try {
+    if (!auth.submissionTestEnvironmentAllowed) {
+      sessionStorage.removeItem(ENVIRONMENT_STORAGE_KEY)
+      return 'production'
+    }
+    if (route.query.environment === 'test' || route.query.environment === 'production') return route.query.environment
+    return sessionStorage.getItem(ENVIRONMENT_STORAGE_KEY) === 'test' ? 'test' : 'production'
+  } catch {
+    return 'production'
+  }
+}
+const environment = ref<PayrollRegzelEnvironment>(storedEnvironment())
+const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
+watch(environment, value => {
+  try {
+    if (submissionTestAllowed.value) sessionStorage.setItem(ENVIRONMENT_STORAGE_KEY, value)
+    else sessionStorage.removeItem(ENVIRONMENT_STORAGE_KEY)
+  } catch {
+    // Bez úložiště (soukromé okno) platí volba jen do obnovení stránky.
+  }
+})
 const officeId = ref<number | null>(null)
 const error = ref('')
 const success = ref('')
@@ -110,7 +154,7 @@ const officeOptions = computed(() =>
     .filter(office => office.is_active)
     .map(office => ({
       value: office.id,
-      label: `${office.code} — ${office.name}`,
+      label: `${office.code} - ${office.name}`,
       secondary: office.social_security_variable_symbol
         ? t('payroll.regzel.office_vs', { vs: office.social_security_variable_symbol })
         : t('payroll.regzel.office_vs_missing'),
@@ -122,7 +166,7 @@ const selectedOffice = computed(() =>
 
 function officeLabel(id: number): string {
   const office = settings.value?.offices.find(item => item.id === id)
-  return office ? `${office.code} — ${office.name}` : `#${id}`
+  return office ? `${office.code} - ${office.name}` : `#${id}`
 }
 
 function apiMessage(exception: unknown, fallback: string): string {
@@ -242,7 +286,7 @@ watch(environment, async () => {
   // Jiné prostředí = jiný seznam, takže stránka musí zpět na začátek.
   snapshotsOffset.value = 0
   void loadInboxBadge()
-  if (!loading.value) {
+  if (activeTab.value === 'regzel' && !loading.value) {
     await loadSnapshots()
   }
 })
@@ -278,15 +322,55 @@ function tabFromRoute(value: unknown): SubmissionTab | null {
 }
 
 const routedTab = tabFromRoute(route.params.tab)
+  ?? (route.hash === '#jmhz-ordinary-evidence' ? 'jmhz' : null)
 if (routedTab !== null) activeTab.value = routedTab
 
+const absenceContext = computed(() => activeTab.value === 'sickness' ? sicknessAbsenceContext(route.query) : null)
+
+function clearAbsenceContext() {
+  void router.replace({ query: withoutSicknessAbsenceContext(route.query) })
+}
+
 watch(activeTab, (tab) => {
-  if (tabFromRoute(route.params.tab) === tab) return
-  void router.replace({ name: 'payroll-submissions-tab', params: { tab } })
+  if (tab === 'regzel') void load()
+  const previous = tabFromRoute(route.params.tab)
+  if (previous === tab) return
+  const query = previous === 'sickness' && sicknessAbsenceContext(route.query)
+    ? withoutSicknessAbsenceContext(route.query)
+    : route.query
+  void router.replace({
+    name: 'payroll-submissions-tab',
+    params: { tab },
+    query: tab === 'registration_a1'
+      ? { ...query, period: undefined, from: undefined, to: undefined }
+      : previous === 'registration_a1' ? { ...query, period: overviewPeriod.value } : query,
+    ...(tab === 'jmhz' && route.hash === '#jmhz-ordinary-evidence' ? { hash: route.hash } : {}),
+  })
 })
 
-watch(() => route.params.tab, (value) => {
-  const tab = tabFromRoute(value)
+watch(overviewPeriod, (period) => {
+  if (route.query.period === period) return
+  void router.replace({ query: { ...route.query, period, submission: undefined } })
+})
+
+async function applySuggestedPeriod() {
+  if (routedPeriod !== null || activeTab.value === 'transport' || activeTab.value === 'registration_a1') return
+  const initialPeriod = overviewPeriod.value
+  const initialEnvironment = environment.value
+  const initialLocation = route.fullPath
+  try {
+    const checklist = await payrollApi.monthlyChecklist(initialEnvironment, initialPeriod)
+    if (route.fullPath !== initialLocation || overviewPeriod.value !== initialPeriod || environment.value !== initialEnvironment) return
+    const suggested = payrollQueryPeriod({ period: checklist.suggested_period }, '')
+    if (suggested && suggested <= payrollWorkingPeriod()) overviewPeriod.value = suggested
+  } catch {
+    // Bez návrhu zůstává předchozí měsíc.
+  }
+}
+onMounted(applySuggestedPeriod)
+
+watch([() => route.params.tab, () => route.hash], ([value, hash]) => {
+  const tab = tabFromRoute(value) ?? (hash === '#jmhz-ordinary-evidence' ? 'jmhz' : null)
   if (tab !== null && tab !== activeTab.value) activeTab.value = tab
 })
 
@@ -297,8 +381,100 @@ onMounted(() => {
     void router.replace({ name: 'payroll-submissions-tab', params: { tab: activeTab.value } })
   }
 })
-onMounted(load)
+onMounted(() => { if (activeTab.value === 'regzel') void load() })
 onMounted(loadInboxBadge)
+
+const tabIcons = {
+  monthly: 'calendar', jmhz: 'doc', health: 'checkCircle', tax_statements: 'coin',
+  queue: 'paperPlane', transport: 'swap', statutory: 'book', regzel: 'user',
+  registration_a1: 'plus', registration_completion: 'clipboardCheck', discount_intents: 'tag',
+  sickness: 'calendar', eldp: 'archive', other: 'folderOpen', inbox: 'inbox', certificate: 'key',
+} as const
+const primaryTabs: SubmissionTab[] = [
+  'monthly', 'jmhz', 'health', 'registration_a1', 'queue', 'transport',
+]
+const moreTabs = computed<SubmissionTab[]>(() => [
+  'sickness', 'registration_completion', 'regzel', 'discount_intents', 'eldp',
+  ...(auth.canRead('reports') ? ['tax_statements' as const] : []),
+  'other', 'inbox', 'certificate',
+])
+const moreOpen = ref(false)
+const moreButton = ref<HTMLButtonElement | null>(null)
+
+function closeMore(event: FocusEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) moreOpen.value = false
+}
+
+function dismissMore() {
+  moreOpen.value = false
+  moreButton.value?.focus()
+}
+
+function selectTab(tab: SubmissionTab) {
+  activeTab.value = tab
+  if (moreOpen.value) dismissMore()
+}
+
+/*
+ * „Co odesílám, mám vidět hned": záložky agend začínají akční kartou za
+ * období (co, komu, stav, lhůta, jedno tlačítko) a zbytek — podání
+ * předchozím programem, náhledy, ruční sestavení, výpisy — je pod
+ * „Podrobnosti". Sbalení si pamatuje prohlížeč uživatele.
+ */
+const DETAILS_STORAGE_KEY = 'myucto.payroll.submissions.details.v1'
+
+function readDetailsState(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(DETAILS_STORAGE_KEY) ?? '{}')
+    return parsed !== null && typeof parsed === 'object' ? parsed as Record<string, boolean> : {}
+  } catch {
+    return {}
+  }
+}
+
+const detailsOpen = ref<Record<string, boolean>>(readDetailsState())
+const requestedSubmissionId = computed(() => {
+  const value = Number(route.query.submission)
+  return Number.isSafeInteger(value) && value > 0 ? value : null
+})
+
+function clearRequestedSubmission() {
+  if (requestedSubmissionId.value !== null) void router.replace({ query: { ...route.query, submission: undefined } })
+}
+
+async function openExternalRoot(payload: { submissionId: number; period: string }) {
+  overviewPeriod.value = payload.period
+  await nextTick()
+  void router.replace({ query: { ...route.query, period: payload.period, submission: String(payload.submissionId) } })
+}
+
+const focusOrdinaryEvidence = computed(() => route.hash === '#jmhz-ordinary-evidence')
+
+watch([requestedSubmissionId, activeTab, () => route.hash], ([id, tab, hash]) => {
+  if (id !== null || (tab === 'jmhz' && (focusOrdinaryEvidence.value || hash === '#external-submissions'))) {
+    detailsOpen.value = { ...detailsOpen.value, [tab]: true }
+  }
+}, { immediate: true })
+
+watch(() => route.query.period, () => {
+  if (tabFromRoute(route.params.tab) === 'registration_a1') return
+  const period = payrollQueryPeriod(route.query, '')
+  if (period) overviewPeriod.value = period
+})
+watch(() => route.query.environment, value => {
+  if (value === 'production' || (value === 'test' && submissionTestAllowed.value)) environment.value = value
+})
+
+function rememberDetails(tab: string, event: Event) {
+  const open = (event.target as HTMLDetailsElement).open
+  if (detailsOpen.value[tab] === open) return
+  detailsOpen.value = { ...detailsOpen.value, [tab]: open }
+  try {
+    window.localStorage.setItem(DETAILS_STORAGE_KEY, JSON.stringify(detailsOpen.value))
+  } catch {
+    // Bez úložiště (soukromé okno) se sbalení jen nezapamatuje.
+  }
+}
 </script>
 
 <template>
@@ -309,10 +485,12 @@ onMounted(loadInboxBadge)
           {{ t('payroll.submissions.title') }}
         </h1>
         <p class="mt-1 max-w-3xl text-sm text-neutral-500">
-          {{ t('payroll.submissions.subtitle') }}
+          {{ submissionTestAllowed
+            ? t('payroll.submissions.subtitle')
+            : t('payroll.submissions.subtitle_production_only') }}
         </p>
       </div>
-      <button type="button" :class="btnOutline('neutral')" :disabled="loading" @click="load">
+      <button v-if="activeTab === 'regzel'" type="button" :class="btnOutline('neutral')" :disabled="loading" data-test="submissions-refresh-regzel" @click="load">
         <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <path :d="ICONS.cycle" />
         </svg>
@@ -320,32 +498,127 @@ onMounted(loadInboxBadge)
       </button>
     </header>
 
+    <div
+      v-if="!['transport', 'registration_a1', 'tax_statements'].includes(activeTab) && !absenceContext"
+      class="flex flex-wrap items-end gap-4"
+      data-test="submissions-period-bar"
+    >
+      <label class="block text-sm font-medium text-neutral-700">
+        {{ t('payroll.submissions.overview.period') }}
+        <input
+          v-model="overviewPeriod"
+          type="month"
+          class="mt-1 block h-10 rounded-md border border-neutral-300 bg-surface px-3 text-sm focus:border-payroll-500 focus:outline-none focus:ring-2 focus:ring-payroll-500/20"
+          data-test="submissions-period"
+        >
+      </label>
+      <div v-if="submissionTestAllowed" class="block text-sm font-medium text-neutral-700">
+        {{ t('payroll.submissions.overview.environment') }}
+        <div class="mt-1">
+          <EnvironmentSwitch
+            v-model="environment"
+            :aria-label="t('payroll.submissions.overview.environment')"
+            data-test="submissions-environment"
+          />
+        </div>
+      </div>
+      <button
+        v-if="activeTab === 'monthly'"
+        type="button"
+        :class="btnOutline('neutral')"
+        data-test="submissions-open-statutory"
+        @click="selectTab('statutory')"
+      >
+        <TabIcon name="book" />
+        {{ t('payroll.submissions.tabs.statutory') }}
+      </button>
+      <RouterLink
+        v-if="activeTab === 'monthly' && auth.canRead('payroll.payments')"
+        :to="{ name: 'payroll-payments', query: { period: overviewPeriod, remember: '0' } }"
+        :class="btnOutline('neutral')"
+      >
+        <TabIcon name="coin" />
+        {{ t('payroll.submissions.period_levies') }}
+      </RouterLink>
+    </div>
+
     <nav
-      class="flex flex-wrap gap-1 border-b border-neutral-200"
+      class="@container relative flex flex-wrap gap-1 border-b border-neutral-200"
       role="tablist"
       :aria-label="t('payroll.submissions.tabs_label')"
     >
       <button
-        v-for="tab in tabs"
+        v-for="tab in primaryTabs"
         :key="tab"
         type="button"
         role="tab"
         :aria-selected="activeTab === tab"
-        class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+        class="-mb-px inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border-b-2 px-2.5 py-2 text-sm font-medium transition-colors sm:px-3"
         :class="activeTab === tab
           ? 'border-payroll-600 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
-        @click="activeTab = tab"
+        @click="selectTab(tab)"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.submissions.tabs.${tab}`) }}
-        <span
-          v-if="tab === 'inbox' && inboxOpenCount !== null && inboxOpenCount > 0"
-          class="ml-1.5 inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger-600 px-1.5 py-0.5 text-xs font-semibold text-white"
-          data-test="submissions-inbox-badge"
-        >
-          {{ inboxOpenCount }}
-        </span>
       </button>
+      <div class="@min-[54rem]:relative" @focusout="closeMore" @keydown.escape.stop="dismissMore">
+        <button
+          ref="moreButton"
+          type="button"
+          class="-mb-px inline-flex cursor-pointer items-center gap-1 whitespace-nowrap border-b-2 px-2.5 py-2 text-sm font-medium transition-colors sm:px-3"
+          :class="moreTabs.includes(activeTab)
+            ? 'border-payroll-600 text-payroll-600'
+            : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
+          :aria-expanded="moreOpen"
+          aria-haspopup="true"
+          data-test="submissions-more-tabs"
+          @click="moreOpen = !moreOpen"
+        >
+          <TabIcon :name="moreTabs.includes(activeTab) ? tabIcons[activeTab] : 'folderOpen'" />
+          {{ moreTabs.includes(activeTab)
+            ? t(`payroll.submissions.tabs.${activeTab}`)
+            : t('payroll.submissions.tabs_more') }}
+          <span
+            v-if="inboxOpenCount !== null && inboxOpenCount > 0"
+            class="ml-0.5 inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger-600 px-1.5 py-0.5 text-xs font-semibold text-white"
+          >
+            {{ inboxOpenCount }}
+          </span>
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.chevron" />
+          </svg>
+        </button>
+        <div
+          v-show="moreOpen"
+          class="absolute end-0 z-20 mt-1 max-h-[50dvh] w-64 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-neutral-200 bg-surface py-1 shadow-lg"
+          data-test="submissions-more-menu"
+        >
+          <button
+            v-for="tab in moreTabs"
+            :key="tab"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === tab"
+            class="flex w-full cursor-pointer items-center gap-1.5 px-3 py-2 text-left text-sm"
+            :class="activeTab === tab
+              ? 'bg-payroll-50 font-medium text-payroll-700'
+              : 'text-neutral-700 hover:bg-neutral-50'"
+            :data-test="`submissions-more-${tab}`"
+            @click="selectTab(tab)"
+          >
+            <TabIcon :name="tabIcons[tab]" />
+            <span class="min-w-0 flex-1">{{ t(`payroll.submissions.tabs.${tab}`) }}</span>
+            <span
+              v-if="tab === 'inbox' && inboxOpenCount !== null && inboxOpenCount > 0"
+              class="ml-1.5 inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger-600 px-1.5 py-0.5 text-xs font-semibold text-white"
+              data-test="submissions-inbox-badge"
+            >
+              {{ inboxOpenCount }}
+            </span>
+          </button>
+        </div>
+      </div>
     </nav>
 
     <!--
@@ -357,6 +630,7 @@ onMounted(loadInboxBadge)
     <PayrollMonthlyChecklistPanel
       v-if="activeTab === 'monthly'"
       v-model:environment="environment"
+      :period="overviewPeriod"
     />
 
     <!--
@@ -370,6 +644,19 @@ onMounted(loadInboxBadge)
 
     <PayrollTransportHistoryPanel
       v-else-if="activeTab === 'transport'"
+      v-model:environment="environment"
+      :target-period="typeof route.query.period === 'string' ? route.query.period : null"
+      :target-submission="requestedSubmissionId"
+    />
+
+    <PayrollRegistrationA1BatchPanel
+      v-else-if="activeTab === 'registration_a1'"
+      v-model:environment="environment"
+      :use-route-range="tabFromRoute(route.params.tab) === 'registration_a1'"
+    />
+
+    <PayrollRegistrationCompletionPanel
+      v-else-if="activeTab === 'registration_completion'"
       v-model:environment="environment"
     />
 
@@ -391,26 +678,96 @@ onMounted(loadInboxBadge)
       záměrem slevy: obojí je podání mimo měsíční hlášení, které si data
       obstarává samo a na REGZEL profilu nezávisí.
     -->
-    <PayrollSicknessCasesPanel
-      v-else-if="activeTab === 'sickness'"
-      v-model:environment="environment"
-    />
+    <template v-else-if="activeTab === 'sickness'">
+      <PayrollMonthlyChecklistPanel
+        v-if="!absenceContext"
+        v-model:environment="environment"
+        :period="overviewPeriod"
+        :agendas="['NEMPRI', 'HZUPN']"
+        compact
+      />
+      <details
+        class="rounded-xl border border-neutral-200 bg-surface shadow-sm"
+        :open="!!absenceContext || detailsOpen.sickness !== false"
+        data-test="submissions-details-sickness"
+        @toggle="rememberDetails('sickness', $event)"
+      >
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-neutral-800 sm:px-6">
+          {{ t('payroll.submissions.details_sickness') }}
+        </summary>
+        <div class="border-t border-neutral-200 p-4 sm:p-6">
+          <PayrollSicknessCasesPanel
+            v-model:environment="environment"
+            :absence-context="absenceContext"
+            @clear-absence-context="clearAbsenceContext"
+          />
+        </div>
+      </details>
+    </template>
 
-    <PayrollEldpPanel
-      v-else-if="activeTab === 'eldp'"
-      v-model:environment="environment"
-    />
+    <template v-else-if="activeTab === 'eldp'">
+      <PayrollMonthlyChecklistPanel
+        v-model:environment="environment"
+        :period="overviewPeriod"
+        :agendas="['ELDP']"
+        compact
+      />
+      <details
+        class="rounded-xl border border-neutral-200 bg-surface shadow-sm"
+        :open="detailsOpen.eldp !== false"
+        data-test="submissions-details-eldp"
+        @toggle="rememberDetails('eldp', $event)"
+      >
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-neutral-800 sm:px-6">
+          {{ t('payroll.submissions.details_eldp') }}
+        </summary>
+        <div class="border-t border-neutral-200 p-4 sm:p-6">
+          <PayrollEldpPanel v-model:environment="environment" />
+        </div>
+      </details>
+    </template>
 
     <!--
       Zdravotní agenda si data obstarává sama a na REGZEL profilu
       nezávisí, proto stojí mimo společný skeleton.
     -->
     <template v-else-if="activeTab === 'health'">
-      <PayrollHealthNotificationPanel />
-      <PayrollSubmissionOverviewPanel v-model:environment="environment" mode="health" />
+      <section class="space-y-3" data-test="submissions-action-card">
+        <PayrollMonthlyChecklistPanel
+          v-model:environment="environment"
+          :period="overviewPeriod"
+          :agendas="['PPZ_2026', 'HOZ_2026']"
+          compact
+        />
+      </section>
+      <PayrollSubmissionOverviewPanel
+        embedded
+        v-model:environment="environment"
+        v-model:period="overviewPeriod"
+        mode="health"
+        :submission-id="requestedSubmissionId"
+        @close-submission="clearRequestedSubmission"
+      />
+      <details
+        class="rounded-xl border border-neutral-200 bg-surface shadow-sm"
+        :open="detailsOpen.health === true"
+        data-test="submissions-details-health"
+        @toggle="rememberDetails('health', $event)"
+      >
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-neutral-800 sm:px-6">
+          {{ t('payroll.submissions.details_health') }}
+        </summary>
+        <div class="border-t border-neutral-200 p-4 sm:p-6">
+          <PayrollHealthNotificationPanel
+            embedded
+            v-model:period="overviewPeriod"
+            v-model:environment="environment"
+          />
+        </div>
+      </details>
     </template>
 
-    <div v-else-if="loading" class="space-y-4">
+    <div v-else-if="activeTab === 'regzel' && loading" class="space-y-4">
       <div class="h-28 animate-pulse rounded-xl bg-neutral-100" />
       <div class="h-64 animate-pulse rounded-xl bg-neutral-100" />
     </div>
@@ -448,6 +805,7 @@ onMounted(loadInboxBadge)
             </p>
           </div>
           <span
+            v-if="submissionTestAllowed"
             class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase tracking-wide"
             :class="environment === 'production'
               ? 'bg-warning-100 text-warning-800'
@@ -504,7 +862,7 @@ onMounted(loadInboxBadge)
         </div>
 
         <div class="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <div class="block">
+          <div v-if="submissionTestAllowed" class="block">
             <span class="mb-1 block text-sm font-medium text-neutral-700">
               {{ t('payroll.regzel.environment.label') }}
             </span>
@@ -572,7 +930,7 @@ onMounted(loadInboxBadge)
             <DensityToggle :ctrl="snapshotsTbl" />
           </div>
           <div class="hidden overflow-x-auto md:block">
-            <table class="min-w-full divide-y divide-neutral-200 text-sm" :class="snapshotsTbl.densityClass.value">
+            <table v-column-labels="snapshotsTbl" class="min-w-full divide-y divide-neutral-200 text-sm" :class="snapshotsTbl.densityClass.value">
               <thead>
                 <tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
                   <th v-if="snapshotsTbl.isVisible('created_at')" class="px-4 py-3">{{ t('payroll.regzel.history.created_at') }}</th>
@@ -665,7 +1023,8 @@ onMounted(loadInboxBadge)
 
     <PayrollStatutoryObligationsPanel
       v-else-if="activeTab === 'statutory'"
-      v-model:environment="environment"
+      :environment="environment"
+      :period="overviewPeriod"
     />
 
     <PayrollSigningCertificatePanel
@@ -673,10 +1032,60 @@ onMounted(loadInboxBadge)
       v-model:environment="environment"
     />
 
-    <PayrollSubmissionOverviewPanel
-      v-else
-      v-model:environment="environment"
-      :mode="activeTab === 'other' ? activeTab : 'jmhz'"
+    <TaxSubmissions
+      v-else-if="activeTab === 'tax_statements'"
+      embedded
+      scope="payroll"
     />
+
+    <template v-else-if="activeTab === 'jmhz'">
+      <section class="space-y-3" data-test="submissions-action-card">
+        <PayrollMonthlyChecklistPanel
+          v-model:environment="environment"
+          :period="overviewPeriod"
+          :agendas="['JMHZ']"
+          compact
+        />
+      </section>
+      <details
+        class="rounded-xl border border-neutral-200 bg-surface shadow-sm"
+        :open="detailsOpen.jmhz === true"
+        data-test="submissions-details-jmhz"
+        @toggle="rememberDetails('jmhz', $event)"
+      >
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-neutral-800 sm:px-6">
+          {{ t('payroll.submissions.details_jmhz') }}
+        </summary>
+        <div class="space-y-4 border-t border-neutral-200 p-4 sm:p-6">
+          <!--
+            Podání předchozím programem: měsíc, za který řádné hlášení podal
+            předchozí program, se tu vysvětluje a opravuje. Firma bez převodu
+            z jiného programu panel neuvidí.
+          -->
+          <PayrollExternalJmhzSubmissionsPanel :environment="environment" />
+          <PayrollJmhzExternalCorrectionRoot :environment="environment" @open-submission="openExternalRoot" />
+          <PayrollSubmissionOverviewPanel
+            embedded
+            v-model:environment="environment"
+            v-model:period="overviewPeriod"
+            mode="jmhz"
+            :submission-id="requestedSubmissionId"
+            :focus-ordinary-evidence="focusOrdinaryEvidence"
+            @close-submission="clearRequestedSubmission"
+          />
+        </div>
+      </details>
+    </template>
+
+    <template v-else>
+      <PayrollSubmissionOverviewPanel
+        embedded
+        v-model:environment="environment"
+        v-model:period="overviewPeriod"
+        :mode="activeTab === 'other' ? activeTab : 'jmhz'"
+        :submission-id="requestedSubmissionId"
+        @close-submission="clearRequestedSubmission"
+      />
+    </template>
   </div>
 </template>

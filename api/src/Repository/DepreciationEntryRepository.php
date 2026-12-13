@@ -14,7 +14,45 @@ use PDO;
  */
 final class DepreciationEntryRepository
 {
+    /**
+     * `detail.journal` účetního řádku, který zaúčtoval deník převzatý z jiného programu
+     * (převod z PREMIER) - v deníku je už jako zápisy toho programu, MyÚčto ho znovu neúčtuje.
+     */
+    public const MIGRATED_JOURNAL = 'migration';
+
+    /** Klíč původu daňového řádku v `detail`; hodnota {@see MIGRATED_JOURNAL} = potvrdil ho převod. */
+    public const MIGRATED_TAX_SOURCE = 'source';
+
     public function __construct(private readonly Connection $db) {}
+
+    /** Daňový odpis roku ručně přepsaný na kartě (důvod v `override_reason`). */
+    public static function isOverridden(?array $entry): bool
+    {
+        return $entry !== null && ($entry['override_reason'] ?? null) !== null && (string) $entry['override_reason'] !== '';
+    }
+
+    /**
+     * Daňový řádek potvrdil převod z jiného programu (původ v `detail`). Ručně přepsaný
+     * řádek už převodu nepatří: opakovaný převod ho nemění.
+     */
+    public static function isConfirmedByMigration(?array $entry): bool
+    {
+        if ($entry === null || self::isOverridden($entry)) {
+            return false;
+        }
+        $detail = is_string($entry['detail'] ?? null) ? json_decode((string) $entry['detail'], true) : ($entry['detail'] ?? null);
+        return is_array($detail) && ($detail[self::MIGRATED_TAX_SOURCE] ?? null) === self::MIGRATED_JOURNAL;
+    }
+
+    /** @param array<string,mixed>|null $entry řádek z {@see findYear()} */
+    public static function isBookedByMigratedJournal(?array $entry): bool
+    {
+        if ($entry === null || ($entry['status'] ?? '') !== 'posted') {
+            return false;
+        }
+        $detail = is_string($entry['detail'] ?? null) ? json_decode((string) $entry['detail'], true) : ($entry['detail'] ?? null);
+        return is_array($detail) && ($detail['journal'] ?? null) === self::MIGRATED_JOURNAL;
+    }
 
     /**
      * Všechny řádky karty (tvar pro DepreciationContext::confirmedEntries).
@@ -26,9 +64,10 @@ final class DepreciationEntryRepository
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, supplier_id, asset_id, kind, fiscal_year, amount, full_amount,
                     residual_value_end, is_paused, is_half, months_count, detail, status,
+                    override_reason, override_original_amount, override_by, override_at,
                     created_at, updated_at
                FROM depreciation_entries
-              WHERE asset_id = ?
+              WHERE asset_id = ? AND voided_at IS NULL
               ORDER BY kind, fiscal_year'
         );
         $stmt->execute([$assetId]);
@@ -40,6 +79,7 @@ final class DepreciationEntryRepository
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, supplier_id, asset_id, kind, fiscal_year, amount, full_amount,
                     residual_value_end, is_paused, is_half, months_count, detail, status,
+                    override_reason, override_original_amount, override_by, override_at,
                     created_at, updated_at
                FROM depreciation_entries
               WHERE supplier_id = ? AND id = ?'
@@ -54,9 +94,10 @@ final class DepreciationEntryRepository
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, supplier_id, asset_id, kind, fiscal_year, amount, full_amount,
                     residual_value_end, is_paused, is_half, months_count, detail, status,
+                    override_reason, override_original_amount, override_by, override_at,
                     created_at, updated_at
                FROM depreciation_entries
-              WHERE asset_id = ? AND kind = ? AND fiscal_year = ?'
+              WHERE asset_id = ? AND kind = ? AND fiscal_year = ? AND voided_at IS NULL'
         );
         $stmt->execute([$assetId, $kind, $fiscalYear]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -91,6 +132,7 @@ final class DepreciationEntryRepository
                 months_count = VALUES(months_count),
                 detail = VALUES(detail),
                 status = VALUES(status),
+                voided_at = NULL,
                 id = LAST_INSERT_ID(id)'
         )->execute([
             (int) $row['supplier_id'],
@@ -107,6 +149,92 @@ final class DepreciationEntryRepository
             (string) ($row['status'] ?? 'confirmed'),
         ]);
         return (int) $pdo->lastInsertId();
+    }
+
+    /**
+     * Ruční přepis daňového odpisu roku: nová částka a zůstatková cena, původní hodnoty
+     * se uloží jen při prvním přepisu (další přepis vrací pořád k odpisu kalkulačky/převodu).
+     */
+    public function applyOverride(int $supplierId, int $id, float $amount, float $residualEnd, string $reason, ?int $userId): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE depreciation_entries
+                SET override_original_amount = COALESCE(override_original_amount, amount),
+                    override_original_full_amount = COALESCE(override_original_full_amount, full_amount),
+                    override_original_residual = COALESCE(override_original_residual, residual_value_end),
+                    amount = ?, full_amount = ?, residual_value_end = ?,
+                    override_reason = ?, override_by = ?, override_at = NOW()
+              WHERE id = ? AND supplier_id = ?'
+        )->execute([round($amount, 2), round($amount, 2), round($residualEnd, 2), $reason, $userId, $id, $supplierId]);
+    }
+
+    /**
+     * Zruší ruční přepis: vrátí původní odpis a zůstatkovou cenu.
+     *
+     * @return array{amount:float, full_amount:float, residual:float}|null původní hodnoty; null = řádek přepsaný nebyl
+     */
+    public function clearOverride(int $supplierId, int $id): ?array
+    {
+        $pdo = $this->db->pdo();
+        $stmt = $pdo->prepare(
+            'SELECT override_original_amount, override_original_full_amount, override_original_residual
+               FROM depreciation_entries WHERE id = ? AND supplier_id = ? AND override_reason IS NOT NULL'
+        );
+        $stmt->execute([$id, $supplierId]);
+        $original = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($original === false) {
+            return null;
+        }
+        $pdo->prepare(
+            'UPDATE depreciation_entries
+                SET amount = override_original_amount, full_amount = override_original_full_amount,
+                    residual_value_end = override_original_residual,
+                    override_reason = NULL, override_original_amount = NULL, override_original_full_amount = NULL,
+                    override_original_residual = NULL, override_by = NULL, override_at = NULL
+              WHERE id = ? AND supplier_id = ?'
+        )->execute([$id, $supplierId]);
+        return [
+            'amount' => (float) $original['override_original_amount'],
+            'full_amount' => (float) $original['override_original_full_amount'],
+            'residual' => (float) $original['override_original_residual'],
+        ];
+    }
+
+    /**
+     * Posune daňovou zůstatkovou cenu potvrzených řádků po roce `$year` o `-$delta`
+     * (změna stanoveného odpisu dřívějšího roku). Částky odpisů pozdějších let zůstávají.
+     */
+    public function shiftLaterTaxResiduals(int $supplierId, int $assetId, int $year, float $delta): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE depreciation_entries SET residual_value_end = residual_value_end - ?
+              WHERE supplier_id = ? AND asset_id = ? AND kind = 'tax' AND fiscal_year > ?"
+        )->execute([round($delta, 2), $supplierId, $assetId, $year]);
+    }
+
+    /** Nejnižší daňová zůstatková cena potvrzených řádků po roce `$year`, null = žádné nejsou. */
+    public function minLaterTaxResidual(int $assetId, int $year): ?float
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT MIN(residual_value_end) FROM depreciation_entries WHERE asset_id = ? AND kind = 'tax' AND fiscal_year > ?"
+        );
+        $stmt->execute([$assetId, $year]);
+        $min = $stmt->fetchColumn();
+        return $min === null || $min === false ? null : (float) $min;
+    }
+
+    /**
+     * Zruší účetní řádek, který nelze smazat, protože na něj odkazuje neměnná historie
+     * investičního zdroje. Plán ho přestane vidět a rok se dopočítá znovu; nové
+     * zaúčtování roku řádek přepíše přes {@see upsert()}.
+     */
+    public function void(int $supplierId, int $id): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE depreciation_entries
+                SET amount = 0, full_amount = 0, months_count = NULL, detail = NULL, voided_at = NOW()
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$supplierId, $id]);
     }
 
     /** Smaže oba druhy řádku daného roku (revert vyřazení R24). */
@@ -128,7 +256,7 @@ final class DepreciationEntryRepository
     public function lastConfirmedYear(int $assetId, string $kind): ?int
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT MAX(fiscal_year) FROM depreciation_entries WHERE asset_id = ? AND kind = ?'
+            'SELECT MAX(fiscal_year) FROM depreciation_entries WHERE asset_id = ? AND kind = ? AND voided_at IS NULL'
         );
         $stmt->execute([$assetId, $kind]);
         $max = $stmt->fetchColumn();
@@ -155,7 +283,7 @@ final class DepreciationEntryRepository
         $stmt = $this->db->pdo()->prepare(
             'SELECT kind, COUNT(*) AS cnt, SUM(amount) AS amount_sum, SUM(full_amount) AS full_sum
                FROM depreciation_entries
-              WHERE supplier_id = ? AND fiscal_year = ?
+              WHERE supplier_id = ? AND fiscal_year = ? AND voided_at IS NULL
               GROUP BY kind'
         );
         $stmt->execute([$supplierId, $fiscalYear]);
@@ -182,6 +310,10 @@ final class DepreciationEntryRepository
         $r['is_paused'] = (bool) $r['is_paused'];
         $r['is_half'] = (bool) $r['is_half'];
         $r['months_count'] = $r['months_count'] === null ? null : (int) $r['months_count'];
+        if (array_key_exists('override_original_amount', $r)) {
+            $r['override_original_amount'] = $r['override_original_amount'] === null ? null : (float) $r['override_original_amount'];
+            $r['override_by'] = $r['override_by'] === null ? null : (int) $r['override_by'];
+        }
         return $r;
     }
 }

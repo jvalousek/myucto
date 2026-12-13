@@ -35,6 +35,17 @@ final class DocumentItemsPayloadTest extends TestCase
             'Doklad bez položek nemá co ztratit — prázdné pole je no-op.');
     }
 
+    public function testEmptyUpdateIsAllowedOnlyForAnExistingDraft(): void
+    {
+        $stored = [['description' => 'Pracovní souhrn', 'quantity' => 1]];
+        self::assertFalse(DocumentItemsPayload::emptiesExisting(['items' => []], $stored, 'draft'));
+        foreach (['issued', 'sent', 'received', 'booked', 'paid', 'cancelled', ''] as $status) {
+            self::assertTrue(DocumentItemsPayload::emptiesExisting(['items' => []], $stored, $status), $status);
+        }
+        self::assertFalse(DocumentItemsPayload::emptiesExisting([], $stored, 'draft'));
+        self::assertFalse(DocumentItemsPayload::emptiesExisting(['items' => null], $stored, 'draft'));
+    }
+
     public function testChangedComparesContentNotFormatting(): void
     {
         // Uložený řádek přichází z DB jako float, tělo requestu jako string z formuláře.
@@ -175,6 +186,34 @@ final class DocumentItemsPayloadTest extends TestCase
     }
 
     /**
+     * Poslaný kód členění přesouvá řádek v přiznání a KH, takže v podaném období nesmí
+     * projít jako poznámková úprava. Vynechaný klíč dál změnou není.
+     */
+    public function testSentVatClassificationIsContentMissingKeyIsNot(): void
+    {
+        $stored = [[
+            'description' => 'Zboží', 'quantity' => 1.0, 'unit' => 'ks',
+            'unit_price_without_vat' => 1000.0, 'vat_rate_id' => 3, 'vat_classification_code' => '22',
+        ]];
+        $form = [[
+            'description' => 'Zboží', 'quantity' => '1', 'unit' => 'ks',
+            'unit_price_without_vat' => '1000.00', 'vat_rate_id' => '3',
+        ]];
+
+        self::assertFalse(DocumentItemsPayload::changed($stored, $form), 'Vynechaný kód se dopočítá.');
+        self::assertFalse(DocumentItemsPayload::changed($stored, [[...$form[0], 'vat_classification_code' => '22']]),
+            'Stejný kód poslaný zpět není změna.');
+        self::assertTrue(DocumentItemsPayload::changed($stored, [[...$form[0], 'vat_classification_code' => '20']]),
+            'Jiný kód je jiný řádek přiznání.');
+        self::assertTrue(DocumentItemsPayload::changed($stored, [[...$form[0], 'vat_classification_code' => null]]),
+            'Výslovný návrat na automatiku může kód změnit.');
+
+        $noCode = [[...$stored[0], 'vat_classification_code' => null]];
+        self::assertFalse(DocumentItemsPayload::changed($noCode, [[...$form[0], 'vat_classification_code' => null]]));
+        self::assertFalse(DocumentItemsPayload::changed($noCode, [[...$form[0], 'vat_classification_code' => '']]));
+    }
+
+    /**
      * Zhasnutý přepínač zapíše repozitář jako samé NULL, takže osiřelá země v těle
      * nesmí vypadat jako změna — uložení ji stejně zahodí.
      */
@@ -215,5 +254,50 @@ final class DocumentItemsPayloadTest extends TestCase
         $reviewed[0]['oss_document_contradiction'] = 1;
 
         self::assertFalse(DocumentItemsPayload::changed($stored, $reviewed));
+    }
+
+    /**
+     * Výběr sériových čísel / šarží (2016) je změna položek: u vystaveného dokladu ho
+     * notes_only nesmí pustit a audit ho má zaznamenat. Uložený řádek nese dekódovaný
+     * `tracking_allocations`, požadavek po normalizaci `tracking_json`.
+     */
+    public function testChangedDetectsTrackingSelection(): void
+    {
+        $stored = [['description' => 'Motocykl', 'quantity' => 1, 'unit' => 'ks', 'unit_price_without_vat' => 100, 'vat_rate_id' => 1,
+            'stock_item_id' => 7, 'tracking_allocations' => [['quantity' => '1.000', 'serial_number' => 'VIN-A', 'lot_code' => null, 'expires_on' => null]]]];
+        $same = $stored;
+        unset($same[0]['tracking_allocations']);
+        $same[0]['tracking_json'] = '[{"quantity":"1.000","serial_number":"VIN-A","lot_code":null,"expires_on":null}]';
+        self::assertFalse(DocumentItemsPayload::changed($stored, $same));
+
+        $other = $same;
+        $other[0]['tracking_json'] = '[{"quantity":"1.000","serial_number":"VIN-B","lot_code":null,"expires_on":null}]';
+        self::assertTrue(DocumentItemsPayload::changed($stored, $other), 'Jiné sériové číslo je změna položky.');
+    }
+    /**
+     * Textový řádek se ukládá vynulovaný (jen popis a sazba). Otisk ho proto porovnává
+     * jen podle druhu a textu: editor smí poslat cokoli jiného (jednotku, sazbu, množství)
+     * a „jen poznámková" úprava vystaveného dokladu nesmí spadnout na změně položek.
+     * Změna textu, druhu nebo pořadí řádků změnou je.
+     */
+    public function testTextRowFingerprintIsKindAndDescription(): void
+    {
+        $stored = [
+            ['description' => 'Licence', 'quantity' => 1.0, 'unit' => 'ks', 'unit_price_without_vat' => 100.0, 'vat_rate_id' => 1],
+            ['description' => 'Oddíl B', 'item_kind' => 'text', 'quantity' => 0.0, 'unit' => '', 'unit_price_without_vat' => 0.0, 'vat_rate_id' => 1],
+        ];
+        $sameText = $stored;
+        $sameText[1] = ['description' => ' Oddíl B ', 'item_kind' => 'text', 'quantity' => 1, 'unit' => 'ks', 'unit_price_without_vat' => 0, 'vat_rate_id' => 2];
+        self::assertFalse(DocumentItemsPayload::changed($stored, $sameText));
+
+        $otherText = $sameText;
+        $otherText[1]['description'] = 'Oddíl C';
+        self::assertTrue(DocumentItemsPayload::changed($stored, $otherText));
+
+        $asStandard = $stored;
+        $asStandard[1]['item_kind'] = 'standard';
+        self::assertTrue(DocumentItemsPayload::changed($stored, $asStandard));
+
+        self::assertTrue(DocumentItemsPayload::changed($stored, [$stored[0]]));
     }
 }

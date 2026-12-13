@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Import\Jmhz;
 
 use MyInvoice\Service\Payroll\CzechBirthNumber;
+use MyInvoice\Service\Payroll\IncomeTax\ChildCreditClaimWindow;
 use MyInvoice\Service\Payroll\PayrollDependantValidator;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
@@ -73,6 +74,15 @@ final class JmhzChildClaims
                 continue;
             }
             $dependantInput = null;
+            $claims = $dependant === null ? [] : $this->liveClaims($dependant);
+            $covering = JmhzEvidenceTimeline::covering($claims, $monthStart);
+            // Důvod nároku: uložený u pokrývajícího nároku má přednost, jinak ho
+            // dá vztah k dítěti v evidenci (osvojení, převzetí do péče). Dřív
+            // import posílal vždy `null`, osvojené dítě od poloviny měsíce proto
+            // skončilo jen varováním a uložený důvod přepsal.
+            $claimReason = is_string($covering['claim_reason'] ?? null)
+                ? $covering['claim_reason']
+                : ($dependant === null ? null : ChildCreditClaimWindow::reasonForRelation((string) $dependant['relation']));
             if ($dependant === null) {
                 try {
                     $dependantInput = $this->validator->validateDependant([
@@ -93,12 +103,9 @@ final class JmhzChildClaims
                     $warnings[] = "Dítě {$label} nejde založit: {$e->getMessage()}";
                     continue;
                 }
-                if ($birthDate > $monthStart) {
-                    $warnings[] = "Dítě {$label} se narodilo v průběhu měsíce {$this->month($monthStart)}; "
-                        . 'nárok za měsíc narození evidence nevede, převezme se z hlášení za další měsíc.';
-                    $actions[] = $this->action($label, null, $dependantInput, null, 'create_dependant', null, null);
-                    continue;
-                }
+                // Dítě narozené v průběhu měsíce hlášení se zakládá i s nárokem
+                // za tento měsíc: měsíc narození do nároku patří (§ 35c odst. 10,
+                // {@see ChildCreditClaimWindow}).
             } else {
                 $matchedDependantIds[(int) $dependant['id']] = true;
                 if ($child['ztp_p'] && !(bool) $dependant['ztp_p']) {
@@ -106,19 +113,31 @@ final class JmhzChildClaims
                         . 'Opravte kartu dítěte a import zopakujte; nárok se zatím nepřebírá.';
                     continue;
                 }
-                if ((string) $dependant['existence_from'] > $monthStart) {
+                $grantedOn = $dependant['ztp_p_granted_on'] ?? null;
+                if ($child['ztp_p'] && is_string($grantedOn)
+                    && $monthStart < ChildCreditClaimWindow::ztpPEarliestFrom($grantedOn)
+                ) {
+                    $warnings[] = "Dítě {$label} má v hlášení za {$this->month($monthStart)} dvojnásobek ZTP/P, "
+                        . "průkaz je ale v evidenci přiznán až {$grantedOn} a dvojnásobek náleží od "
+                        . ChildCreditClaimWindow::ztpPEarliestFrom($grantedOn) . '. Ověřte den přiznání na kartě '
+                        . 'dítěte; nárok se zatím nepřebírá.';
+                    continue;
+                }
+                if (ChildCreditClaimWindow::earliestFrom(
+                    (string) $dependant['birth_date'],
+                    (string) $dependant['existence_from'],
+                    $claimReason,
+                ) > $monthStart) {
                     $warnings[] = "Dítě {$label} je vedené jako vyživované až od {$dependant['existence_from']}; "
                         . 'nárok za dřívější měsíc zapište ručně.';
                     continue;
                 }
             }
 
-            $claims = $dependant === null ? [] : $this->liveClaims($dependant);
-            $covering = JmhzEvidenceTimeline::covering($claims, $monthStart);
             $desired = [
                 'child_order' => $order,
                 'credit_status' => $child['order'] === 'N' ? 'claimed_by_other' : 'claimed',
-                'claim_reason' => null,
+                'claim_reason' => $claimReason,
                 'evidence_status' => 'verified',
                 'evidence_reference' => $reference,
                 'shared_household_confirmed' => true,
@@ -225,6 +244,7 @@ final class JmhzChildClaims
             'other_caregiver_given_name' => $claim['other_caregiver_given_name'] ?? null,
             'other_caregiver_family_name' => $claim['other_caregiver_family_name'] ?? null,
             'other_caregiver_birth_date' => $claim['other_caregiver_birth_date'] ?? null,
+            'other_caregiver_birth_number' => $claim['other_caregiver_birth_number'] ?? null,
         ]);
     }
 
@@ -299,6 +319,7 @@ final class JmhzChildClaims
             'other_caregiver_given_name' => null,
             'other_caregiver_family_name' => null,
             'other_caregiver_birth_date' => null,
+            'other_caregiver_birth_number' => null,
         ];
         $flag = $childCredit['other_caregiver'] ?? null;
         if ($flag === false) {
@@ -318,12 +339,18 @@ final class JmhzChildClaims
             $warnings[] = 'Hlášení uvádí víc jiných vyživujících osob; evidence drží jednu, převezme se první z nich.';
         }
         $birthDate = $first['birth_date'] ?? null;
-        if ($birthDate === null && is_string($first['birth_number'] ?? null)) {
+        $birthNumber = null;
+        if (is_string($first['birth_number'] ?? null)) {
             try {
-                $birthDate = CzechBirthNumber::birthDate(CzechBirthNumber::normalize($first['birth_number']));
+                $birthNumber = CzechBirthNumber::normalize($first['birth_number']);
+                $birthDate ??= CzechBirthNumber::birthDate($birthNumber);
             } catch (\InvalidArgumentException) {
-                $birthDate = null;
+                $birthNumber = null;
             }
+        }
+        // Rodné číslo (10434), které nesedí na datum narození z hlášení, se nepřebírá.
+        if ($birthNumber !== null && $birthDate !== CzechBirthNumber::birthDate($birthNumber)) {
+            $birthNumber = null;
         }
         if ($birthDate === null) {
             $warnings[] = 'Jiná vyživující osoba nemá v hlášení datum narození ani platné rodné číslo; '
@@ -337,6 +364,7 @@ final class JmhzChildClaims
             'other_caregiver_given_name' => (string) $first['given_name'],
             'other_caregiver_family_name' => (string) $first['family_name'],
             'other_caregiver_birth_date' => $birthDate,
+            'other_caregiver_birth_number' => $birthNumber,
         ];
     }
 

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Registration;
 
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
+
 /**
  * Skládá a ověřuje autoritativní snímek REGZEC A1.
  *
@@ -18,10 +20,16 @@ namespace MyInvoice\Service\Payroll\Submission\Registration;
  */
 final class PayrollRegistrationA1SnapshotBuilder
 {
+    /** Kód „povolení k zaměstnání" v číselníku CIS Druh pracovního oprávnění. */
+    private const PERMIT_TYPE_EMPLOYMENT_PERMIT = '1';
+
+    /** Druhy činnosti dohody o provedení práce (T až ZC), kde `sme` být nesmí. */
+    private const DPP_ACTIVITY_CODES = ['T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'ZA', 'ZB', 'ZC'];
+
     /**
      * Sbírané vady; `null` znamená přísný režim, kde se místo sbírání hází.
      *
-     * @var list<array{field:?string,code:string,message:string}>|null
+     * @var list<array{field:?string,code:string,message:string,message_key:?string,params:array<string,int|string>}>|null
      */
     private ?array $problems = null;
 
@@ -29,17 +37,45 @@ final class PayrollRegistrationA1SnapshotBuilder
     private string $prefix = '';
 
     /**
+     * Zaměstnavatel uznaný na chráněném trhu práce (ID 10211). Jen u něj se
+     * vyplňuje „práce probíhá převážně" (10258), a to u zaměstnance se
+     * zdravotním omezením; jinde je údaj podle EDV zakázaný.
+     */
+    private bool $protectedLaborMarket = false;
+
+    /**
+     * Osobní údaje, které sestavovaný snímek povinně nese. U A1 jsou to
+     * všechny z EDV 10053–10066; dohlášení A3 jich nese jen část.
+     *
+     * @var list<string>
+     */
+    private array $identityKeys = PayrollRegistrationIdentityRequirements::A1_IDENTITY_FIELDS;
+
+    /**
+     * Ročník přihlášky podle dne nástupu (`scope.effective_on`): REGZEC27
+     * od 1. 1. 2027 přidává platnost pobytu (10568/10569), nové důvody
+     * volného přístupu (10105) a příslušnost k cizím předpisům u A1-SPEC.
+     */
+    private JmhzSpecVersion $specVersion = JmhzSpecVersion::V2026;
+
+    /**
      * @param array<string,mixed> $input
      * @param array<string,mixed> $identity
      * @param array<string,mixed> $scope
+     * @param list<string>|null $identityKeys povinné osobní údaje; `null` = přihláška A1
      */
     public function build(
         array $input,
         array $identity,
         array $scope,
+        bool $protectedLaborMarket = false,
+        ?array $identityKeys = null,
     ): PayrollRegistrationA1Snapshot {
         $this->problems = null;
         $this->prefix = '';
+        $this->protectedLaborMarket = $protectedLaborMarket;
+        $this->identityKeys = $identityKeys
+            ?? PayrollRegistrationIdentityRequirements::A1_IDENTITY_FIELDS;
         $snapshot = $this->assemble($input, $identity, $scope);
         if ($snapshot === null) {
             throw new \LogicException(
@@ -56,15 +92,18 @@ final class PayrollRegistrationA1SnapshotBuilder
      * @param array<string,mixed> $input
      * @param array<string,mixed> $identity
      * @param array<string,mixed> $scope
-     * @return list<array{field:?string,code:string,message:string}>
+     * @return list<array{field:?string,code:string,message:string,message_key:?string,params:array<string,int|string>}>
      */
     public function problems(
         array $input,
         array $identity,
         array $scope,
+        bool $protectedLaborMarket = false,
     ): array {
         $this->problems = [];
         $this->prefix = '';
+        $this->protectedLaborMarket = $protectedLaborMarket;
+        $this->identityKeys = PayrollRegistrationIdentityRequirements::A1_IDENTITY_FIELDS;
         $this->assemble($input, $identity, $scope);
         $problems = $this->problems;
         $this->problems = null;
@@ -82,6 +121,7 @@ final class PayrollRegistrationA1SnapshotBuilder
         array $identity,
         array $scope,
     ): ?PayrollRegistrationA1Snapshot {
+        $this->specVersion = self::versionFor($scope['effective_on'] ?? null);
         // Chybí-li celý podklad, nemá smysl rozepisovat jeho devět vnitřních
         // polí — účetní by dostala devět technických řádků o `source.*`, které
         // stejně nikde nevyplňuje. Jedna věta stačí.
@@ -129,6 +169,22 @@ final class PayrollRegistrationA1SnapshotBuilder
             // znamenalo označit červeně pole, která tahle A1 vůbec nemá.
             return null;
         }
+        // U dohod evidence bližší určení nevede, REGZEC ho ale chce jako „1".
+        $employment['relationship_detail_code'] =
+            PayrollRegistrationRelationshipDetailPolicy::requireForActivity(
+                $employment['activity_code'],
+                $employment['relationship_detail_code'],
+            );
+        // EDV 1.4.0.6, ID 10223: u druhu činnosti 10 až 16 a u výkonu trestu
+        // (10502 = 2) nesmí být nástup dřív než 1. 1. 2026. Skutečné datum
+        // zůstává v evidenci i ve snímku, fiktivní 1. 1. 2026 (zásady REGZEC,
+        // specifický postup č. 3) se dosazuje až do věty, viz
+        // {@see PayrollRegistrationSpecialStartDate}.
+        $this->underageCheck($identity, $employment);
+
+        // Státní občanství rozhoduje o tom, které údaje jsou povinné (cizinec)
+        // a které zakázané (občan ČR) — EDV 1.4.0.6, ID 10071, 10248, 10526.
+        $citizenship = $this->country($identity, 'citizenship_country_code');
 
         $permanentInput = $this->object($input, 'permanent_address');
         $permanentAddress = $this->within(
@@ -145,10 +201,17 @@ final class PayrollRegistrationA1SnapshotBuilder
         }
         $healthInsuranceCode = $variant === PayrollRegistrationBusinessMatrix::VARIANT_10
             ? null
-            : $this->code($input, 'health_insurance_code', 3);
+            : $this->coded(
+                'health_insurance_code',
+                $this->code($input, 'health_insurance_code', 3),
+                PayrollRegistrationCodebooks::HEALTH_INSURER,
+                'C_ZPOJ',
+            );
         $facts = null;
         if ($variant !== PayrollRegistrationBusinessMatrix::VARIANT_10) {
             $factsInput = $this->object($input, 'facts');
+            // Vzdělání „Z" u občana ČR s dohodou sestavení neblokuje, jen se
+            // na ně upozorní, viz PayrollRegistrationEducationRule::warning().
             $facts = $this->within(
                 'facts',
                 fn (): array => $this->facts($factsInput, $variant),
@@ -167,15 +230,46 @@ final class PayrollRegistrationA1SnapshotBuilder
                 'foreign_legislation',
                 fn (): array => $this->foreignLegislation($legislationInput),
             );
+        } elseif ($variant === PayrollRegistrationBusinessMatrix::VARIANT_SPEC
+            && $this->specVersion === JmhzSpecVersion::V2027
+        ) {
+            // EDV 1.5.0.1 (JMHZ-2997): u A1-SPEC je 10427 povinné a 10428
+            // podmíněně povinné. REGZEC25 je u SPEC zakazuje, proto jen 2027.
+            $legislationInput = $this->object($input, 'foreign_legislation');
+            $foreignLegislation = $this->within(
+                'foreign_legislation',
+                fn (): array => $this->foreignLegislation($legislationInput),
+            );
         }
         $employment = $this->validateEmploymentVariant($employment, $variant);
+        $employment = $this->workplaceProgress($employment, $variant, $facts);
+        $employment = $this->citizenshipDependentEmployment(
+            $employment,
+            $variant,
+            $citizenship,
+        );
+        $foreignInsurance = $variant === PayrollRegistrationBusinessMatrix::VARIANT_OST
+            ? $this->foreignInsurance(
+                $input['foreign_insurance'] ?? null,
+                (string) $employment['activity_code'],
+            )
+            : null;
 
-        $citizenship = $this->country($identity, 'citizenship_country_code');
-        $proofIdentity = $this->optionalObject($input, 'proof_identity');
-        $foreignWorker = $this->optionalObject($input, 'foreign_worker');
+        $this->identityPresent($identity);
+        // EDV 1.4.0.6: u A1-10 jsou elementy proofid a nocitizen zakázané, takže
+        // je varianta 10 nevyžaduje a nenese (hodnota ze zdroje se zahodí).
+        $foreignGroups = $variant !== PayrollRegistrationBusinessMatrix::VARIANT_10;
+        $proofIdentity = $foreignGroups
+            ? $this->optionalObject($input, 'proof_identity')
+            : null;
+        $foreignWorker = $foreignGroups
+            ? $this->optionalObject($input, 'foreign_worker')
+            : null;
         // Prázdné občanství je už nahlášené výš; brát ho jako cizinu by k tomu
         // přisypalo dvě vymyšlené vady o dokladech, které se nikoho netýkají.
-        if ($citizenship !== '' && $citizenship !== 'CZ') {
+        if (!$foreignGroups) {
+            // Zakázané skupiny varianty 10, není co kontrolovat.
+        } elseif ($citizenship !== '' && $citizenship !== 'CZ') {
             if ($proofIdentity === null || $foreignWorker === null) {
                 $this->invalid(
                     'registration_regzec_a1_foreign_data_missing',
@@ -188,7 +282,10 @@ final class PayrollRegistrationA1SnapshotBuilder
             $proofIdentity = $proofIdentity === null
                 ? null
                 : $this->within('proof_identity', fn (): array
-                    => $this->proofIdentity($proofIdentity));
+                    => $this->proofIdentity(
+                        $proofIdentity,
+                        $variant !== PayrollRegistrationBusinessMatrix::VARIANT_10,
+                    ));
             $foreignWorker = $foreignWorker === null
                 ? null
                 : $this->within('foreign_worker', fn (): array
@@ -206,10 +303,13 @@ final class PayrollRegistrationA1SnapshotBuilder
             );
         }
 
-        $czechResidence = $this->optionalAddress(
-            $input,
-            'czech_residence_address',
-        );
+        // EDV 1.4.0.6, ID 10514 a další: pobyt v ČR (`fdr`) je zakázaný při
+        // trvalém pobytu v ČR i u varianty 10, hodnota se zahodí (a protože
+        // se nepošle, ani se nekontroluje).
+        $czechResidence = $permanentAddress['country_code'] === 'CZ'
+            || $variant === PayrollRegistrationBusinessMatrix::VARIANT_10
+                ? null
+                : $this->optionalAddress($input, 'czech_residence_address', true);
         if ($permanentAddress['country_code'] !== ''
             && $permanentAddress['country_code'] !== 'CZ'
             && !in_array($permanentAddress['country_code'], ['AT', 'DE', 'PL', 'SK'], true)
@@ -227,8 +327,9 @@ final class PayrollRegistrationA1SnapshotBuilder
         }
 
         if ($taxResidency !== null
-            && $taxResidency['country_code'] !== ''
-            && $taxResidency['country_code'] !== 'CZ'
+            && PayrollRegistrationTaxResidencyRule::requiresResidenceAddress(
+                $taxResidency['country_code'],
+            )
             && $taxResidency['residence_address'] === null
         ) {
             $this->invalid(
@@ -262,6 +363,7 @@ final class PayrollRegistrationA1SnapshotBuilder
                 ? $this->optionalAddress($input, 'contact_address')
                 : null,
             $attachments,
+            $foreignInsurance,
         );
     }
 
@@ -332,7 +434,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             );
         }
 
-        return [
+        $employment = [
             'activity_code' => $this->text($input, 'activity_code', 3),
             'relationship_detail_code' => $this->optionalText(
                 $input,
@@ -342,19 +444,66 @@ final class PayrollRegistrationA1SnapshotBuilder
             'actual_start_on' => $actualStart,
             'contract_start_on' => $this->optionalDate($input, 'contract_start_on'),
             'small_scale' => $this->optionalBool($input, 'small_scale'),
-            'employment_status_code' => $this->optionalText($input, 'employment_status_code', 2),
-            'work_mode_code' => $this->optionalText($input, 'work_mode_code', 2),
+            'employment_status_code' => $this->employmentStatus($input),
+            'work_mode_code' => $this->coded('work_mode_code', $this->optionalText($input, 'work_mode_code', 2), PayrollRegistrationCodebooks::WORK_MODE, 'Pracovní režim'),
             'continuous_operation' => $this->optionalBool($input, 'continuous_operation'),
-            'prevailing_workplace_code' => $this->optionalText($input, 'prevailing_workplace_code', 2),
-            'expected_workplaces' => $this->optionalText($input, 'expected_workplaces', 255),
+            'prevailing_workplace_code' => $this->coded('prevailing_workplace_code', $this->optionalText($input, 'prevailing_workplace_code', 2), PayrollRegistrationCodebooks::WORK_PLACE, 'Průběh práce'),
+            'expected_workplaces' => $this->optionalText($input, 'expected_workplaces', 500),
             'contract_workplace' => $this->optionalText($input, 'contract_workplace', 255),
             'workplace_city' => $this->optionalText($input, 'workplace_city', 255),
             'workplace_municipality_code' => $this->optionalText($input, 'workplace_municipality_code', 12),
             'profession_code' => $this->optionalText($input, 'profession_code', 12),
-            'required_education_code' => $this->optionalText($input, 'required_education_code', 4),
+            'required_education_code' => $this->coded('required_education_code', $this->optionalText($input, 'required_education_code', 4), PayrollRegistrationCodebooks::EDUCATION, 'KKOV'),
             'position_name' => $this->optionalText($input, 'position_name', 255),
             'leadership' => $this->optionalBool($input, 'leadership'),
         ];
+        $this->assertCodebookValues($employment, $effectiveOn);
+
+        return $employment;
+    }
+
+    /**
+     * Obec pracoviště a CZ-ISCO proti číselníkům, ze kterých je EDV přebírá
+     * ({@see PayrollRegistrationA1CodebookValues}).
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function assertCodebookValues(array $employment, string $effectiveOn): void
+    {
+        $municipality = $employment['workplace_municipality_code'];
+        if (is_string($municipality) && preg_match('/^\d{6}$/D', $municipality) === 1) {
+            $problem = PayrollRegistrationA1CodebookValues::municipalityProblem($municipality, $effectiveOn);
+            if ($problem !== null) {
+                $this->malformed(
+                    'workplace_municipality_code',
+                    $problem['fallback']
+                        ? 'není v číselníku obcí CISOB, teď je „' . $municipality . '". Číselník obcí pro rok '
+                            . substr($effectiveOn, 0, 4) . ' ještě není vyhlášený a kód neplatil ani k '
+                            . $problem['checked_on'] . '. Vyberte kód obce z nabídky.'
+                        : 'není v číselníku obcí CISOB k ' . $problem['checked_on'] . ', teď je „'
+                            . $municipality . '". Vyberte kód obce z nabídky.',
+                    'codebook',
+                    ['value' => $municipality, 'codebook' => 'CISOB'],
+                );
+            }
+        }
+        $profession = $employment['profession_code'];
+        if (is_string($profession)
+            && PayrollRegistrationProfessionCode::isRegistrable($profession)
+        ) {
+            $status = PayrollRegistrationA1CodebookValues::professionProblem($profession, $effectiveOn);
+            if ($status !== null) {
+                $this->malformed(
+                    'profession_code',
+                    ($status === 'retired'
+                        ? 'je v klasifikaci CZ-ISCO vyřazený'
+                        : 'není v klasifikaci CZ-ISCO')
+                        . ', teď je „' . $profession . '". Vyberte platnou kategorii CZ-ISCO z nabídky na kartě vztahu.',
+                    'codebook',
+                    ['value' => $profession, 'codebook' => 'CZ-ISCO'],
+                );
+            }
+        }
     }
 
     /** @param array<string,mixed> $employment @return array<string,mixed> */
@@ -364,7 +513,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             PayrollRegistrationBusinessMatrix::VARIANT_OST => [
                 'contract_start_on', 'small_scale', 'employment_status_code',
                 'work_mode_code', 'continuous_operation',
-                'prevailing_workplace_code', 'contract_workplace',
+                'contract_workplace',
                 'workplace_city', 'workplace_municipality_code',
                 'profession_code', 'position_name', 'leadership',
             ],
@@ -379,41 +528,505 @@ final class PayrollRegistrationA1SnapshotBuilder
                 $this->missing("employment.{$field}");
             }
         }
+        // EDV 1.4.0.6, ID 10243: zaměstnání malého rozsahu (sme = A) se u dohod
+        // o provedení práce (T až ZC) nepoužívá.
+        if ($employment['small_scale'] === true
+            && in_array($employment['activity_code'], self::DPP_ACTIVITY_CODES, true)
+        ) {
+            $this->malformed(
+                'employment.small_scale',
+                'nesmí být u druhu činnosti „' . $employment['activity_code']
+                    . '" (dohoda o provedení práce) zapnuté — zaměstnání malého '
+                    . 'rozsahu se u dohod nepoužívá.',
+                'small_scale_dpp',
+                ['activity' => (string) $employment['activity_code']],
+            );
+        }
+        if ($employment['profession_code'] !== null
+            && !PayrollRegistrationProfessionCode::isRegistrable((string) $employment['profession_code'])
+        ) {
+            $this->malformed(
+                'employment.profession_code',
+                'musí být pětimístný kód CZ-ISCO (kategorie); čtyřmístnou podskupinu ČSSZ'
+                    . ' v registraci nepřijme, teď je „' . $employment['profession_code'] . '".',
+                'profession_five_digits',
+                ['value' => (string) $employment['profession_code']],
+            );
+        }
+        $allowed = PayrollRegistrationEmploymentStatusCodebook::restrictedFor(
+            $employment['activity_code'],
+        );
+        if ($allowed !== null
+            && $employment['employment_status_code'] !== null
+            && !in_array($employment['employment_status_code'], $allowed, true)
+        ) {
+            $this->malformed(
+                'employment.employment_status_code',
+                'u druhu činnosti „' . $employment['activity_code'] . '" smí být '
+                    . 'jen ' . implode(' nebo ', $allowed) . ', teď je „'
+                    . $employment['employment_status_code'] . '".',
+                'status_for_activity',
+                [
+                    'activity' => (string) $employment['activity_code'],
+                    'allowed' => implode(', ', $allowed),
+                    'value' => (string) $employment['employment_status_code'],
+                ],
+            );
+        }
 
         return $employment;
     }
 
-    /** @param array<string,mixed> $input @return array<string,mixed> */
-    private function address(array $input): array
+    /**
+     * Kontrola „Datum narození x Datum nástupu" (EDV 1.4.0.6, ID 10056
+     * a 10223): zaměstnanci mladšímu 14 let k nástupu ČSSZ podání zamítne
+     * na vstupu, bez výjimky pro dohody.
+     *
+     * @param array<string,mixed> $identity
+     * @param array<string,mixed> $employment
+     */
+    private function underageCheck(array $identity, array $employment): void
     {
+        $birthDate = $identity['birth_date'] ?? null;
+        $start = $employment['actual_start_on'];
+        if (!is_string($birthDate) || $birthDate === '' || $start === '') {
+            return;
+        }
+        if (PayrollRegistrationMinimumAge::isUnderage($birthDate, $start)) {
+            $this->invalid(
+                'registration_regzec_a1_underage',
+                'Zaměstnanci je k datu nástupu ' . $start . ' méně než '
+                    . PayrollRegistrationMinimumAge::YEARS . ' let (narozen '
+                    . $birthDate . ') a ČSSZ takové podání zamítne na vstupu. '
+                    . 'Zkontrolujte datum narození na kartě osoby a datum '
+                    . 'nástupu na kartě pracovního vztahu.',
+                'employment.actual_start_on',
+                'underage',
+                ['min_age' => PayrollRegistrationMinimumAge::YEARS],
+            );
+        }
+    }
+
+    /**
+     * Osobní údaje, které přihláška A1 povinně nese (EDV 10053–10066, 10059).
+     *
+     * Dřív je hlídal až serializér při přípravě podání, takže „Kontrola"
+     * profilu prošla a účetní se o chybějícím místě narození dozvěděla až
+     * výjimkou. Stejnou chybu vracela ČSSZ cizímu programu u ONZ. Cesta
+     * `identity.*` vede formulář na kartu osoby, kde se údaj zadává.
+     *
+     * @param array<string,mixed> $identity
+     */
+    private function identityPresent(array $identity): void
+    {
+        foreach ($this->identityKeys as $key) {
+            $value = $identity[$key] ?? null;
+            if (is_string($value) && trim($value) !== '') {
+                continue;
+            }
+            $this->fail(
+                'registration_regzec_a1_required_field_missing',
+                PayrollRegistrationFieldVocabulary::label($key)
+                    . ' chybí — registraci na ČSSZ (REGZEC A1) bez toho podat '
+                    . 'nejde. ' . PayrollRegistrationFieldVocabulary::describe($key),
+                'identity.' . $key,
+                'missing',
+            );
+        }
+        // EDV 1.4.0.6, ID 10051 (client/birth/@stat): stát narození je kód
+        // z číselníku C_STAT stejně jako ostatní státy věty.
+        $birthCountry = $identity['birth_country_code'] ?? null;
+        if (is_string($birthCountry) && trim($birthCountry) !== '') {
+            $this->within('identity', fn () => $this->coded(
+                'birth_country_code',
+                strtoupper(trim($birthCountry)),
+                PayrollRegistrationCodebooks::COUNTRY,
+                'C_STAT',
+            ));
+        }
+    }
+
+    /**
+     * „Práce probíhá převážně" (10258) je podle EDV 1.4.0.6 povinná jen
+     * u zaměstnavatele uznaného na chráněném trhu práce (10211) a zároveň
+     * u zaměstnance s vyplněným typem zdravotního omezení (10085). Jinde je
+     * vyplnění ZAKÁZANÉ a podání by ČSSZ odmítla — proto se hodnota ze
+     * snímku zahodí, ne jen přestane vyžadovat. Cizí programy ji u běžných
+     * zaměstnanců neposílají vůbec.
+     *
+     * @param array<string,mixed> $employment
+     * @param array<string,mixed>|null $facts
+     * @return array<string,mixed>
+     */
+    private function workplaceProgress(
+        array $employment,
+        string $variant,
+        ?array $facts,
+    ): array {
+        $applies = $variant === PayrollRegistrationBusinessMatrix::VARIANT_OST
+            && $this->protectedLaborMarket
+            && $facts !== null
+            && ($facts['health_restrictions'] ?? []) !== [];
+        if (!$applies) {
+            $employment['prevailing_workplace_code'] = null;
+
+            return $employment;
+        }
+        if ($employment['prevailing_workplace_code'] === null) {
+            $this->missing('employment.prevailing_workplace_code');
+        }
+
+        return $employment;
+    }
+
+    /**
+     * Pracovní údaje, jejichž povinnost se mění podle státního občanství
+     * (EDV 1.4.0.6): „předpokládaná místa výkonu práce" (ID 10526, OST i SPEC)
+     * a „vzdělání požadované pro výkon profese" (ID 10248, jen OST) jsou
+     * povinné u cizince a u občana ČR ZAKÁZANÉ. Zakázaná hodnota se ze snímku
+     * zahodí, ne pošle — ČSSZ by podání odmítla.
+     *
+     * @param array<string,mixed> $employment
+     * @return array<string,mixed>
+     */
+    private function citizenshipDependentEmployment(
+        array $employment,
+        string $variant,
+        string $citizenship,
+    ): array {
+        $expectedApplies = $variant !== PayrollRegistrationBusinessMatrix::VARIANT_10;
+        $educationApplies = $variant === PayrollRegistrationBusinessMatrix::VARIANT_OST;
+        $foreigner = $citizenship !== '' && $citizenship !== 'CZ';
+        if ($citizenship === '') {
+            // Chybějící občanství je už nahlášené; dohadovat se o povinnosti
+            // by přisypalo vady, které se mohou ukázat jako vymyšlené.
+            return $employment;
+        }
+        if (!$expectedApplies || !$foreigner) {
+            $employment['expected_workplaces'] = null;
+        } elseif ($employment['expected_workplaces'] === null) {
+            $this->missing('employment.expected_workplaces');
+        }
+        if (!$educationApplies || !$foreigner) {
+            $employment['required_education_code'] = null;
+        } elseif ($employment['required_education_code'] === null) {
+            $this->missing('employment.required_education_code');
+        }
+
+        return $employment;
+    }
+
+    /**
+     * Cizozemský nositel pojištění (`forin`, ID 10092–10101) v přihlášce A1-OST.
+     *
+     * Povinný je u druhu činnosti „N" (smluvní zaměstnanec) a jen se
+     * specifikací P (poslední) nebo S (současný); jinde je nepovinný. Kdykoli
+     * je vyplněný kterýkoli údaj, je povinný stát (10099), a kdykoli je
+     * vyplněná kterákoli část adresy, jsou povinné číslo popisné, PSČ i obec
+     * (10095, 10098, 10097). Hodnotu „N" (není) EDV vylučuje.
+     *
+     * @return array<string,string>|null `null` = oddíl není vyplněný
+     */
+    private function foreignInsurance(mixed $value, string $activityCode): ?array
+    {
+        $required = $activityCode === 'N';
+        $input = null;
+        if (is_array($value) && !array_is_list($value)) {
+            $input = $value;
+        } elseif ($value !== null && $value !== []) {
+            $this->missing('foreign_insurance');
+
+            return null;
+        }
+        $filled = [];
+        foreach ($input ?? [] as $key => $item) {
+            if (is_string($item) ? trim($item) !== '' : $item !== null) {
+                $filled[] = $key;
+            }
+        }
+        if ($filled === []) {
+            if ($required) {
+                $this->within('foreign_insurance', function (): void {
+                    $this->missing('current');
+                    $this->missing('country_code');
+                });
+            }
+
+            return null;
+        }
+
+        return $this->within('foreign_insurance', function () use ($input, $required): array {
+            $input ??= [];
+            $current = $this->optionalText($input, 'current', 16);
+            if ($current !== null && !in_array($current, ['P', 'S'], true)) {
+                $this->malformed(
+                    'current',
+                    'musí být P (poslední nositel), nebo S (současný nositel), '
+                        . 'teď je „' . $current . '".',
+                    'foreign_insurance_current',
+                    ['value' => $current],
+                );
+                $current = null;
+            } elseif ($current === null && $required) {
+                $this->missing('current');
+            }
+            $result = [
+                'current' => $current,
+                'name' => $this->optionalText($input, 'name', 100),
+                'street' => $this->optionalText($input, 'street', 50),
+                'house_number' => $this->optionalText($input, 'house_number', 12),
+                'orientation_number' => $this->optionalText($input, 'orientation_number', 12),
+                'postal_code' => $this->optionalText($input, 'postal_code', 11),
+                'city' => $this->optionalText($input, 'city', 50),
+                'country_code' => $this->optionalCountry($input, 'country_code'),
+                'identifier' => $this->optionalText($input, 'identifier', 25),
+                'sector' => $this->optionalText($input, 'sector', 2),
+            ];
+            if ($result['country_code'] === null) {
+                $this->missing('country_code');
+            }
+            foreach (PayrollRegistrationForeignInsurerAddress::missing($result) as $key) {
+                $this->missing($key);
+            }
+            if ($result['sector'] !== null
+                && !PayrollRegistrationForeignInsurerSector::isKnown($result['sector'])
+            ) {
+                $this->malformed(
+                    'sector',
+                    'musí být kód z číselníku Sektor (01 až 08), teď je „'
+                        . $result['sector'] . '".',
+                    'foreign_insurance_sector',
+                    ['value' => $result['sector']],
+                );
+                $result['sector'] = null;
+            }
+
+            return $result;
+        });
+    }
+
+    /** @param array<string,mixed> $input */
+    private function optionalCountry(array $input, string $key): ?string
+    {
+        if (($input[$key] ?? null) === null) {
+            return null;
+        }
+        $value = $this->country($input, $key);
+
+        return $value === '' ? null : $value;
+    }
+
+    /**
+     * Postavení v zaměstnání: čtyřmístný kód NKPZ. Kratší kód (dřív se sem
+     * vešly jen dva znaky) ČSSZ odmítá, takže se hlásí jako vadná hodnota.
+     *
+     * @param array<string,mixed> $input
+     */
+    private function employmentStatus(array $input): ?string
+    {
+        $value = PayrollRegistrationEmploymentStatusCodebook::normalize(
+            $this->optionalText($input, 'employment_status_code', 16),
+        );
+        if ($value === null) {
+            return null;
+        }
+        if (preg_match('/^\d{4}$/D', $value) !== 1) {
+            $this->malformed(
+                'employment_status_code',
+                'musí být čtyřmístný kód z číselníku Klasifikace postavení '
+                    . 'v zaměstnání (NKPZ), například 1111 pro pracovní poměr '
+                    . 'na dobu neurčitou; kratší kód ČSSZ nepřijme. Teď je „'
+                    . $value . '".',
+                'status_format',
+                ['value' => $value],
+            );
+
+            return null;
+        }
+        if (!PayrollRegistrationEmploymentStatusCodebook::isKnown($value, $this->specVersion)) {
+            $this->malformed(
+                'employment_status_code',
+                'není v číselníku Klasifikace postavení v zaměstnání (NKPZ), '
+                    . 'teď je „' . $value . '". Vyberte kód z nabídky.',
+                'status_unknown',
+                ['value' => $value],
+            );
+
+            return null;
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param bool $czech adresa pobytu v ČR (`fdr`): schéma chce přesně pět číslic
+     * @param array<string,mixed> $input
+     * @return array<string,mixed>
+     */
+    private function address(array $input, bool $czech = false): array
+    {
+        // `fdr` (czAdrType) stát nemá a serializér ho nepíše; adresa pobytu
+        // v ČR je z definice česká, takže chybějící stát není vada.
+        $country = $czech && (
+            !is_string($input['country_code'] ?? null)
+            || trim($input['country_code']) === ''
+        )
+            ? 'CZ'
+            : $this->country($input, 'country_code');
+        // EDV 1.4.0.6: česká adresa (stát CZ a vždy pobyt v ČR) má číslo
+        // popisné jen číselné a PSČ s první číslicí 1 až 7.
+        $isCzech = $czech || $country === 'CZ';
+
         return [
             'street' => $this->optionalText($input, 'street', 255),
-            'house_number' => $this->text($input, 'house_number', 12),
-            'orientation_number' => $this->optionalText($input, 'orientation_number', 12),
+            'house_number' => $this->houseNumber($input, $isCzech, $czech),
+            'orientation_number' => $this->orientationNumber($input, $isCzech, $czech),
             'city' => $this->text($input, 'city', 255),
-            'postal_code' => $this->text($input, 'postal_code', 12),
-            'country_code' => $this->country($input, 'country_code'),
+            'postal_code' => $this->postalCode($input, 'postal_code', $isCzech),
+            'country_code' => $country,
             'ruian_point' => $this->optionalText($input, 'ruian_point', 20),
         ];
+    }
+
+    /** @param array<string,mixed> $input */
+    private function houseNumber(array $input, bool $isCzech, bool $czechResidence): string
+    {
+        $value = $this->text($input, 'house_number', 12);
+        if ($value !== '' && $isCzech
+            && !PayrollRegistrationHouseNumber::validDescriptive($value, $czechResidence)
+        ) {
+            $this->malformed(
+                'house_number',
+                'musí být u české adresy jen číslo o nejvýš čtyřech číslicích '
+                    . '(bez písmene a lomítka), teď je „' . $value . '". '
+                    . 'Orientační číslo patří do vlastního pole.',
+                'house_number_cz',
+                ['value' => $value],
+            );
+
+            return '';
+        }
+
+        return $value;
+    }
+
+    /**
+     * EDV 1.4.0.6, ID 10079, 10508 a 10515: u české adresy (stát CZ i pobyt
+     * v ČR) má orientační číslo nejvýš 4 znaky, jinak 12.
+     *
+     * @param array<string,mixed> $input
+     */
+    private function orientationNumber(array $input, bool $isCzech, bool $czechResidence): ?string
+    {
+        $value = $this->optionalText($input, 'orientation_number', 12);
+        // EDV 1.5 (JMHZ-4797), ID 10079, 10508, 10515, 10521: od REGZEC27
+        // platí délka 1 až 4 u všech adres, bez rozlišení CZ / jiný stát.
+        $limited = $isCzech || $this->specVersion === JmhzSpecVersion::V2027;
+        if ($value !== null && $limited
+            && !PayrollRegistrationHouseNumber::validOrientation($value, true)
+        ) {
+            $this->malformed(
+                'orientation_number',
+                'smí mít u ' . ($czechResidence
+                    ? 'adresy pobytu v ČR'
+                    : ($isCzech ? 'české adresy' : 'adresy (od 1. 1. 2027 u všech adres)'))
+                    . ' nejvýš ' . PayrollRegistrationHouseNumber::CZECH_ORIENTATION_MAX
+                    . ' znaky, teď je „' . $value . '".',
+                $czechResidence ? 'orientation_number_cz_residence' : 'orientation_number_cz',
+                [
+                    'max' => PayrollRegistrationHouseNumber::CZECH_ORIENTATION_MAX,
+                    'value' => $value,
+                ],
+            );
+
+            return null;
+        }
+
+        return $value;
+    }
+
+    /**
+     * PSČ ve tvaru, který schéma ČSSZ přijme.
+     *
+     * Atribut `pnu` je ve všech adresách REGZEC25 na typu bez mezer
+     * (`simpleA_NN_ZZType`, u `fdr` dokonce `\d{5}`), kdežto česká PSČ se píší
+     * „602 00". Mezery se proto při sestavení snímku odstraní — za účetní, ne
+     * hláškou — a profil se uloží už ve tvaru, který půjde na ČSSZ. Tvar PSČ
+     * české adresy (pět číslic, první 1 až 7) se hlídá zvlášť.
+     *
+     * @param array<string,mixed> $input
+     */
+    private function postalCode(array $input, string $key, bool $czech): string
+    {
+        $value = $input[$key] ?? null;
+        if (is_string($value)) {
+            $input[$key] = preg_replace('/\s+/u', '', $value) ?? $value;
+        }
+        $postalCode = $this->text($input, $key, 11);
+        if ($postalCode !== '' && $czech
+            && PayrollRegistrationPostalCode::valid($postalCode, 'CZ') === null
+        ) {
+            $this->malformed(
+                $key,
+                'musí mít u adresy v ČR pět číslic a nesmí začínat 0, 8 ani 9 '
+                    . '(například 60200), teď je „' . $postalCode . '".',
+                'postal_code_cz',
+                ['value' => $postalCode],
+            );
+
+            return '';
+        }
+
+        return $postalCode;
     }
 
     /** @param array<string,mixed> $input @return array<string,mixed> */
     private function taxResidency(array $input): array
     {
         $country = $this->country($input, 'country_code');
-        $identifierType = $this->optionalText($input, 'identifier_type', 3);
-        $identifier = $this->optionalText($input, 'identifier', 64);
-        if (($identifierType === null) !== ($identifier === null)) {
+        $identifierType = $this->coded('identifier_type', $this->optionalText($input, 'identifier_type', 1), PayrollRegistrationCodebooks::TAX_IDENTIFIER_TYPE, 'Typ daňové identifikace');
+        $identifier = $this->optionalText($input, 'identifier', 20);
+        if ($country === 'CZ') {
+            // EDV 1.4.0.6, ID 10061 a 10062: u rezidence v ČR je daňová
+            // identifikace ZAKÁZANÁ. Hodnota ze zdroje se zahodí, ne pošle.
+            $identifierType = null;
+            $identifier = null;
+        } elseif ($country !== '') {
+            // U rezidence mimo ČR je typ i identifikátor POVINNÝ — obojí
+            // zároveň, ne jedno z dvojice.
+            if ($identifierType === null) {
+                $this->missing('identifier_type');
+            }
+            if ($identifier === null) {
+                $this->missing('identifier');
+            }
+        } elseif (($identifierType === null) !== ($identifier === null)) {
             $this->missing('identifier_pair');
         }
         $residence = $input['residence_address'] ?? null;
         $residenceAddress = null;
-        if ($residence !== null) {
+        // EDV 1.4.0.6, ID 10520 a další: u rezidence v ČR je adresa bydliště
+        // ve státě rezidence ZAKÁZANÁ, hodnota ze zdroje se zahodí.
+        if ($residence !== null && $country !== 'CZ') {
             $residenceInput = $this->object($input, 'residence_address');
             $residenceAddress = $this->within(
                 'residence_address',
                 fn (): array => $this->address($residenceInput),
             );
+            // Stát bydliště (rdr/@cnt, 10524) je shodný se státem rezidence
+            // (taxidrezid/@stat, 10068) a různý od CZ.
+            if ($country !== ''
+                && $residenceAddress['country_code'] !== ''
+                && $residenceAddress['country_code'] !== $country
+            ) {
+                $this->malformed(
+                    'residence_address.country_code',
+                    'musí být shodný se státem daňové rezidence („' . $country
+                        . '"), teď je „' . $residenceAddress['country_code'] . '".',
+                    'residence_country_mismatch',
+                    ['value' => $residenceAddress['country_code'], 'tax' => $country],
+                );
+            }
         }
 
         return [
@@ -427,7 +1040,7 @@ final class PayrollRegistrationA1SnapshotBuilder
     /** @param array<string,mixed> $input @return array<string,mixed> */
     private function pension(array $input): array
     {
-        $type = $this->optionalText($input, 'type_code', 3);
+        $type = $this->coded('type_code', $this->optionalText($input, 'type_code', 3), PayrollRegistrationCodebooks::PENSION_TYPE, 'C_DUCH');
         $from = $this->optionalDate($input, 'received_from');
         if (($type === null) !== ($from === null)) {
             $this->missing('type_and_received_from');
@@ -455,16 +1068,33 @@ final class PayrollRegistrationA1SnapshotBuilder
                 $this->missing('health_restrictions[]');
                 continue;
             }
-            $normalized[] = [
-                'type_code' => $this->text($restriction, 'type_code', 3),
+            $item = [
+                'type_code' => (string) $this->coded('type_code', $this->text($restriction, 'type_code', 3), PayrollRegistrationCodebooks::HEALTH_RESTRICTION, 'Zdravotní omezení'),
                 'from' => $this->date($restriction, 'from'),
                 'to' => $this->optionalDate($restriction, 'to'),
             ];
+            // EDV 1.4.0.6, ID 10086 a 10087: „přiznané do" musí být pozdější
+            // než „přiznané od".
+            $this->periodOrder('health_restrictions', $item['from'], $item['to']);
+            $normalized[] = $item;
+        }
+        // REGZEC25.xsd (`fact/healtrest`) nemá `maxOccurs`, takže schéma
+        // připouští jediné zdravotní omezení. Víc řádků by prošlo formulářem
+        // a padlo by až na kontrole proti XSD technickou hláškou.
+        if (count($normalized) > 1) {
+            $this->malformed(
+                'health_restrictions',
+                'smí obsahovat jediné omezení — ČSSZ jich v jedné přihlášce '
+                    . 'nepřijme víc, teď jich je ' . count($normalized)
+                    . '. Ponechte omezení platné ke dni nástupu.',
+                'health_restrictions_max',
+                ['max' => 1, 'count' => count($normalized)],
+            );
         }
 
         return [
             'highest_education_code' => $variant === PayrollRegistrationBusinessMatrix::VARIANT_OST
-                ? $this->text($input, 'highest_education_code', 4)
+                ? (string) $this->coded('highest_education_code', $this->text($input, 'highest_education_code', 4), PayrollRegistrationCodebooks::EDUCATION, 'KKOV')
                 : null,
             'disability_card' => $this->bool($input, 'disability_card'),
             'health_restrictions' => $normalized,
@@ -475,59 +1105,135 @@ final class PayrollRegistrationA1SnapshotBuilder
     private function foreignLegislation(array $input): array
     {
         $applies = $this->bool($input, 'applies');
-        $country = $this->optionalText($input, 'country_code', 2);
+        $country = $this->coded('country_code', $this->optionalText($input, 'country_code', 2), PayrollRegistrationCodebooks::COUNTRY, 'C_STAT');
         if ($applies && $country === null) {
             $this->missing('country_code');
+        }
+        // EDV 1.4.0.6, ID 10428: bez příslušnosti k cizím předpisům je kód
+        // státu ZAKÁZANÝ; hodnota ze zdroje se zahodí.
+        if (!$applies) {
+            $country = null;
         }
 
         return ['applies' => $applies, 'country_code' => $country];
     }
 
-    /** @param array<string,mixed> $input @return array<string,mixed> */
-    private function proofIdentity(array $input): array
+    /**
+     * @param bool $issuerRequired orgán, který doklad vydal (ID 10071), je
+     *                             u cizince povinný v A1-OST i A1-SPEC
+     * @param array<string,mixed> $input
+     * @return array<string,mixed>
+     */
+    private function proofIdentity(array $input, bool $issuerRequired = true): array
     {
         return [
-            'type_code' => $this->text($input, 'type_code', 3),
+            'type_code' => (string) $this->coded('type_code', $this->text($input, 'type_code', 3), PayrollRegistrationCodebooks::PROOF_TYPE, 'Typ dokladu'),
             'number' => $this->text($input, 'number', 64),
-            'foreign_issuer' => $this->optionalText($input, 'foreign_issuer', 255),
+            'foreign_issuer' => $issuerRequired
+                ? $this->text($input, 'foreign_issuer', 100)
+                : $this->optionalText($input, 'foreign_issuer', 100),
             'country_code' => $this->country($input, 'country_code'),
         ];
+    }
+
+    /**
+     * Den nástupu z rozsahu snímku → ročník. Neplatné datum hlásí kontrola
+     * zdroje, tady se jen nezvolí verze 2027.
+     */
+    private static function versionFor(mixed $effectiveOn): JmhzSpecVersion
+    {
+        if (!is_string($effectiveOn)
+            || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $effectiveOn) !== 1
+        ) {
+            return JmhzSpecVersion::V2026;
+        }
+
+        return $effectiveOn >= JmhzSpecVersion::FIRST_2027_EVENT_DATE
+            ? JmhzSpecVersion::V2027
+            : JmhzSpecVersion::V2026;
     }
 
     /** @param array<string,mixed> $input @return array<string,mixed> */
     private function foreignWorker(array $input): array
     {
         $freeAccess = $this->bool($input, 'free_access');
-        $reason = $this->optionalText($input, 'free_access_reason_code', 4);
-        $permitType = $this->optionalText($input, 'permit_type_code', 4);
+        $reason = $this->coded(
+            'free_access_reason_code',
+            $this->optionalText($input, 'free_access_reason_code', 4),
+            $this->specVersion === JmhzSpecVersion::V2027
+                ? [...PayrollRegistrationCodebooks::FREE_ACCESS_REASON, ...PayrollRegistrationSpecVersionRules::FREE_ACCESS_REASONS_2027]
+                : PayrollRegistrationCodebooks::FREE_ACCESS_REASON,
+            'Důvod pro volný přístup na trh práce',
+        );
+        $permitType = $this->coded('permit_type_code', $this->optionalText($input, 'permit_type_code', 4), PayrollRegistrationCodebooks::PERMIT_TYPE, 'Druh pracovního oprávnění');
         $permitId = $this->optionalText($input, 'permit_identifier', 64);
         $permitFrom = $this->optionalDate($input, 'permit_from');
         $permitTo = $this->optionalDate($input, 'permit_to');
+        $issuingOffice = $this->coded('issuing_labour_office_code', $this->optionalText($input, 'issuing_labour_office_code', 8), PayrollRegistrationCodebooks::LABOUR_OFFICE, 'Krajské pobočky ÚP ČR');
         if ($freeAccess && $reason === null) {
             $this->missing('free_access_reason_code');
         }
+        // EDV 1.4.0.6, ID 10106 až 10110 a 10415: při volném přístupu jsou
+        // údaje o pracovním oprávnění ZAKÁZANÉ, bez něj důvod volného
+        // přístupu. Hodnota ze zdroje se zahodí, ne pošle.
+        if ($freeAccess) {
+            $permitType = null;
+            $permitId = null;
+            $permitFrom = null;
+            $permitTo = null;
+            $issuingOffice = null;
+        } else {
+            $reason = null;
+        }
+        $this->periodOrder('permit_to', $permitFrom, $permitTo);
         if (!$freeAccess
             && ($permitType === null || $permitId === null
                 || $permitFrom === null || $permitTo === null)
         ) {
             $this->missing('permit');
         }
+        // EDV 1.4.0.6, ID 10107: krajská pobočka ÚP ČR je povinná, je-li druh
+        // oprávnění „povolení k zaměstnání", jinak ZAKÁZANÁ.
+        if ($permitType === self::PERMIT_TYPE_EMPLOYMENT_PERMIT) {
+            if (!$freeAccess && $issuingOffice === null) {
+                $this->missing('issuing_labour_office_code');
+            }
+        } else {
+            $issuingOffice = null;
+        }
 
-        return [
+        $worker = [
             'free_access' => $freeAccess,
             'free_access_reason_code' => $reason,
             'permit_type_code' => $permitType,
-            'issuing_labour_office_code' => $this->optionalText($input, 'issuing_labour_office_code', 8),
+            'issuing_labour_office_code' => $issuingOffice,
             'permit_identifier' => $permitId,
             'permit_from' => $permitFrom,
             'permit_to' => $permitTo,
+        ];
+        if ($this->specVersion === JmhzSpecVersion::V2026) {
+            return $worker;
+        }
+        // REGZEC27 (EDV 1.5, JMHZ-3428), ID 10568 a 10569: platnost pobytu.
+        // Povinnost podle občanství hlídá PayrollRegistrationSpecVersionRules;
+        // tady se jen ověří tvar a pořadí. Klíče se do snímku 2026 nepíšou,
+        // aby snímky přihlášek do 31. 12. 2026 zůstaly bajtově stejné.
+        $stayFrom = $this->optionalDate($input, 'stay_valid_from');
+        $stayTo = $this->optionalDate($input, 'stay_valid_to');
+        $this->periodOrder('stay_valid_to', $stayFrom, $stayTo);
+
+        return $worker + [
+            'stay_valid_from' => $stayFrom,
+            'stay_valid_to' => $stayTo,
         ];
     }
 
     /** @return list<array<string,mixed>> */
     private function attachments(mixed $value): array
     {
-        if (!is_array($value) || !array_is_list($value) || count($value) > 9) {
+        if (!is_array($value) || !array_is_list($value)
+            || count($value) > PayrollRegistrationAttachmentRules::MAX_COUNT
+        ) {
             $this->invalid(
                 'registration_regzec_a1_attachments_invalid',
                 'Přílohy registrace nejdou přijmout. Připojit jich lze nejvýše '
@@ -559,6 +1265,15 @@ final class PayrollRegistrationA1SnapshotBuilder
                 'data_base64' => $data,
             ];
         }
+        foreach (PayrollRegistrationAttachmentRules::violations($result) as $violation) {
+            $this->invalid(
+                'registration_regzec_a1_attachments_invalid',
+                PayrollRegistrationAttachmentRules::message($violation),
+                'attachments',
+                'attachment_' . $violation['kind'],
+                ['name' => $violation['name']],
+            );
+        }
 
         return $result;
     }
@@ -567,8 +1282,11 @@ final class PayrollRegistrationA1SnapshotBuilder
      * @param array<string,mixed> $input
      * @return array<string,mixed>|null
      */
-    private function optionalAddress(array $input, string $key): ?array
-    {
+    private function optionalAddress(
+        array $input,
+        string $key,
+        bool $czech = false,
+    ): ?array {
         $value = $input[$key] ?? null;
         if ($value === null) {
             return null;
@@ -579,7 +1297,10 @@ final class PayrollRegistrationA1SnapshotBuilder
             return null;
         }
 
-        return $this->within($key, fn (): array => $this->address($value));
+        return $this->within(
+            $key,
+            fn (): array => $this->address($value, $czech),
+        );
     }
 
     /** @param array<string,mixed> $input @return array<string,mixed> */
@@ -627,6 +1348,8 @@ final class PayrollRegistrationA1SnapshotBuilder
                 $key,
                 'je delší, než ČSSZ přijme: vejde se do ' . self::chars($max)
                     . ', teď jich má ' . $length . '. Zkraťte hodnotu.',
+                'too_long',
+                ['max' => $max, 'length' => $length],
             );
 
             return '';
@@ -667,6 +1390,8 @@ final class PayrollRegistrationA1SnapshotBuilder
             $this->malformed(
                 $key,
                 "musí být číselný kód o přesně {$length} číslicích.",
+                'digits',
+                ['length' => $length],
             );
 
             return '';
@@ -681,16 +1406,56 @@ final class PayrollRegistrationA1SnapshotBuilder
         // Stejný důvod jako u `code()`: „CZE" má dostat hlášku o dvoupísmenné
         // zkratce, ne o překročené délce.
         $value = strtoupper($this->text($input, $key, 16));
+        if ($key === 'citizenship_country_code' && $value === PayrollRegistrationCodebooks::STATELESS_CITIZENSHIP) {
+            return $value;
+        }
         if ($value !== '' && preg_match('/^[A-Z]{2}$/D', $value) !== 1) {
             $this->malformed(
                 $key,
                 'musí být dvoupísmenná zkratka státu, například CZ nebo SK.',
+                'country',
             );
 
             return '';
         }
 
-        return $value;
+        return (string) $this->coded($key, $value, PayrollRegistrationCodebooks::COUNTRY, 'C_STAT');
+    }
+
+    /**
+     * Kód z číselníku EDV 1.4.0.6; prázdná hodnota projde (povinnost hlídá
+     * volající), kód mimo číselník je vada pole a vrátí se `null`.
+     *
+     * @param list<string> $codebook
+     */
+    private function coded(string $field, ?string $value, array $codebook, string $name): ?string
+    {
+        if ($value === null || $value === '' || PayrollRegistrationCodebooks::contains($codebook, $value)) {
+            return $value;
+        }
+        $this->malformed(
+            $field,
+            'není v číselníku ' . $name . ' (EDV REGZEC), teď je „' . $value . '". Vyberte kód z nabídky.',
+            'codebook',
+            ['value' => $value, 'codebook' => $name],
+        );
+
+        return null;
+    }
+
+    /** Konec období (`$to`) musí být pozdější než jeho začátek. */
+    private function periodOrder(string $field, ?string $from, ?string $to): void
+    {
+        if ($from === null || $from === '' || $to === null || $to === '' || $to > $from) {
+            return;
+        }
+        $this->malformed(
+            $field,
+            'musí končit později, než začíná: datum do (' . $to
+                . ') není pozdější než datum od (' . $from . ').',
+            'date_period',
+            ['from' => $from, 'to' => $to],
+        );
     }
 
     /** @param array<string,mixed> $input */
@@ -730,6 +1495,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             $this->malformed(
                 $key,
                 'musí být datum ve tvaru RRRR-MM-DD, například 2026-08-05.',
+                'date',
             );
 
             return '';
@@ -779,6 +1545,7 @@ final class PayrollRegistrationA1SnapshotBuilder
                 . ' chybí — registraci na ČSSZ (REGZEC A1) bez toho podat nejde. '
                 . PayrollRegistrationFieldVocabulary::describe($path),
             $path,
+            'missing',
         );
     }
 
@@ -788,27 +1555,49 @@ final class PayrollRegistrationA1SnapshotBuilder
      * „Chybí" by tady lhalo — účetní by koukala na vyplněné pole a hledala
      * prázdné. `$expectation` proto musí říct, JAK má hodnota vypadat.
      */
-    private function malformed(string $field, string $expectation): void
-    {
+    /** @param array<string,int|string> $params */
+    private function malformed(
+        string $field,
+        string $expectation,
+        string $messageKey,
+        array $params = [],
+    ): void {
         $path = $this->prefix . $field;
         $this->fail(
             'registration_regzec_a1_field_value_invalid',
             PayrollRegistrationFieldVocabulary::label($path) . ' ' . $expectation
                 . ' ' . PayrollRegistrationFieldVocabulary::describe($path),
             $path,
+            $messageKey,
+            $params,
         );
     }
 
+    /** @param array<string,int|string> $params */
     private function invalid(
         string $code,
         string $message,
         ?string $field = null,
+        ?string $messageKey = null,
+        array $params = [],
     ): void {
-        $this->fail($code, $message, $field);
+        $this->fail($code, $message, $field, $messageKey, $params);
     }
 
-    private function fail(string $code, string $message, ?string $field): void
-    {
+    /**
+     * `message_key` + `params` nesou jazykově nezávislý tvar hlášky: frontend
+     * ji podle nich přeloží (v anglickém UI se dřív ukazovala česká věta
+     * serveru). Bez klíče se ukáže `message`.
+     *
+     * @param array<string,int|string> $params
+     */
+    private function fail(
+        string $code,
+        string $message,
+        ?string $field,
+        ?string $messageKey = null,
+        array $params = [],
+    ): void {
         if ($this->problems === null) {
             // Přísný režim nemá kam dát `field`, takže technická cesta jde do
             // závorky na konec věty. Bez ní by podpora nedohledala pole.
@@ -830,6 +1619,8 @@ final class PayrollRegistrationA1SnapshotBuilder
             'field' => $field,
             'code' => $code,
             'message' => $message,
+            'message_key' => $messageKey,
+            'params' => $params,
         ];
     }
 

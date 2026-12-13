@@ -1,3 +1,4 @@
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 import type { StockItemPayload, StockTrackingMode } from './stock'
 
@@ -81,6 +82,12 @@ export interface FeeType {
   code: string
   name: string
   vat_rate_id: number | null
+  /** Recyklační příspěvek (§ 73 z. 542/2020 Sb.): propisuje se na fakturu samostatným řádkem. */
+  is_recycling_fee: boolean
+  /** Sazba na kartě je za kus, nebo za kg hmotnosti karty. */
+  rate_basis: 'piece' | 'kg'
+  /** Skupina podle kolektivního systému (podklad k hlášení). */
+  collective_category: string | null
   archived: boolean
 }
 
@@ -88,6 +95,9 @@ export interface FeeTypePayload {
   code: string
   name: string
   vat_rate_id?: number | null
+  is_recycling_fee?: boolean
+  rate_basis?: 'piece' | 'kg'
+  collective_category?: string | null
   archived: boolean
 }
 
@@ -203,6 +213,9 @@ export interface Category {
   display_order: number
   export_eshop: boolean
   archived: boolean
+  /** Výchozí účet výnosů / nákladů produktů kategorie (F1); dědí se do podkategorií. */
+  revenue_account_code?: string | null
+  expense_account_code?: string | null
 }
 
 export interface CategoryPayload {
@@ -212,6 +225,8 @@ export interface CategoryPayload {
   display_order: number
   export_eshop: boolean
   archived: boolean
+  revenue_account_code?: string | null
+  expense_account_code?: string | null
 }
 
 export interface CategoryI18nRow {
@@ -290,6 +305,7 @@ export interface Product {
   sku: string
   name: string
   item_type: 'material' | 'goods' | 'product'
+  eet_item_kind?: 'standard' | 'specific_voucher' | 'stored_value'
   unit: string
   tracking_mode: StockTrackingMode
   ean: string | null
@@ -741,7 +757,7 @@ export const eshopApi = {
     api.delete<{ deleted: true }>(`/eshop/media/${mediaId}`).then(r => r.data),
   /** URL binárky média pro <img>/odkaz (supplier_id v query pro auth kontext). */
   mediaFileUrl: (mediaId: number) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const qs = sid && /^\d+$/.test(sid) ? `?supplier_id=${sid}` : ''
     return `/api/eshop/media/${mediaId}/file${qs}`
   },

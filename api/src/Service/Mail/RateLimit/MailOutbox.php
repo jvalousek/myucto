@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Mail\RateLimit;
 
 use DateTimeImmutable;
+use MyInvoice\Service\Mail\PaymentThanksOutbox;
 use PDO;
 use Psr\Log\LoggerInterface;
 use Throwable;
@@ -19,7 +20,7 @@ use Throwable;
  *   - přerenderování při odeslání použije aktuální šablonu a aktuální
  *     podpisový profil, což je u zprávy odložené o hodiny to, co chceme.
  *
- * Cena: příloha se do fronty ukládá jako CESTA. Když soubor mezitím zmizí,
+ * Soubory se do fronty ukládají jako CESTA; generované ISDOC jako UTF-8 obsah. Když soubor mezitím zmizí,
  * odeslání selže a řádek skončí ve `failed` s chybou — což je vidět, na
  * rozdíl od tiché ztráty.
  *
@@ -124,13 +125,14 @@ final class MailOutbox
             $stmt = $this->pdo->prepare(
                 'SELECT id, template, locale, attempts, payload
                    FROM mail_outbox
-                  WHERE status = :status AND not_before <= :now
+                  WHERE status = :status AND not_before <= :now AND template <> :intent_template
                   ORDER BY not_before, id
                   LIMIT ' . $limit
             );
             $stmt->execute([
                 'status' => self::STATUS_PENDING,
                 'now'    => $now->format(MailSendCounter::SQL_FORMAT),
+                'intent_template' => PaymentThanksOutbox::TEMPLATE,
             ]);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
         } catch (Throwable) {
@@ -206,6 +208,22 @@ final class MailOutbox
         $this->update(
             'UPDATE mail_outbox SET status = :status, attempts = attempts + 1, last_error = :error WHERE id = :id',
             ['status' => self::STATUS_FAILED, 'error' => mb_substr($error, 0, 2000), 'id' => $id],
+        );
+    }
+
+    public function postpone(int $id, DateTimeImmutable $notBefore): void
+    {
+        $this->update(
+            'UPDATE mail_outbox SET not_before = :not_before WHERE id = :id AND status = :status',
+            ['not_before' => $notBefore->format(MailSendCounter::SQL_FORMAT), 'id' => $id, 'status' => self::STATUS_PENDING],
+        );
+    }
+
+    public function cancelPending(int $id): void
+    {
+        $this->update(
+            'DELETE FROM mail_outbox WHERE id = :id AND status = :status',
+            ['id' => $id, 'status' => self::STATUS_PENDING],
         );
     }
 

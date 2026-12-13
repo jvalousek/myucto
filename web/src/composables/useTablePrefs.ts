@@ -8,11 +8,33 @@ export interface ColumnDef {
   required?: boolean        // nelze skrýt (číslo dokladu, částka, akce)
   sortable?: boolean        // jen stránky se zapnutým sortem (§5.6)
   defaultHidden?: boolean   // doplňkový sloupec — dokud uživatel nesáhne na výběr, je skrytý
+  available?: () => boolean // podmíněný sloupec, např. dimenze zapnuté pro firmu
 }
 
 export function useTablePrefs(pageKey: string, columns: ColumnDef[]) {
   const prefs = getPagePrefs(pageKey)
   const ready = ref(false)
+  const columnLabelsDefault = ref(false)
+  const showColumnLabels = computed(() => prefs.value.flags?.column_labels ?? columnLabelsDefault.value)
+  const orderedColumns = computed(() => {
+    const byKey = new Map(columns.map(column => [column.key, column]))
+    const keys = Array.isArray(prefs.value.column_order) ? prefs.value.column_order : []
+    const result: ColumnDef[] = []
+    for (const key of keys) {
+      const column = byKey.get(key)
+      if (column) { result.push(column); byKey.delete(key) }
+    }
+    return [...result, ...byKey.values()]
+  })
+  function moveColumn(source: string, target: string, after = false): void {
+    if (source === target || !columns.some(c => c.key === source) || !columns.some(c => c.key === target)) return
+    const keys = orderedColumns.value.map(c => c.key).filter(key => key !== source)
+    keys.splice(keys.indexOf(target) + (after ? 1 : 0), 0, source)
+    patchPagePrefs(pageKey, { column_order: keys })
+  }
+  function resetColumnOrder(): void {
+    patchPagePrefs(pageKey, { column_order: null })
+  }
 
   onMounted(async () => { await ensurePrefsLoaded(); ready.value = true })
 
@@ -34,6 +56,7 @@ export function useTablePrefs(pageKey: string, columns: ColumnDef[]) {
   // pokud není defaultHidden.
   function isVisible(key: string): boolean {
     const col = columns.find(c => c.key === key)
+    if (col?.available && !col.available()) return false
     if (col?.required) return true
     return !hidden.value.includes(key)
   }
@@ -60,6 +83,13 @@ export function useTablePrefs(pageKey: string, columns: ColumnDef[]) {
 
   function resetColumns(): void {
     patchPagePrefs(pageKey, { hidden: null, shown: null })
+  }
+
+  function setVisibleColumns(keys: string[]): void {
+    const visible = new Set(keys)
+    const hidden = columns.filter(c => !c.required && !visible.has(c.key)).map(c => c.key)
+    const shown = columns.filter(c => c.defaultHidden && visible.has(c.key)).map(c => c.key)
+    patchPagePrefs(pageKey, { hidden, shown })
   }
 
   /*
@@ -94,7 +124,7 @@ export function useTablePrefs(pageKey: string, columns: ColumnDef[]) {
   function setDensity(d: 'comfortable' | 'compact'): void {
     patchPagePrefs(pageKey, { density: d })
   }
-  const densityClass = computed(() => (density.value === 'compact' ? 'tbl-compact' : ''))
+  const densityClass = computed(() => (density.value === 'compact' ? 'tbl-compact' : 'tbl-comfortable'))
 
   // Lepkavé přepínače pohledu (např. „rozpad po analytikách"). Čtou se až po
   // ensurePrefsLoaded() — stránka si je proto bere v onMounted PŘED prvním load().
@@ -104,25 +134,40 @@ export function useTablePrefs(pageKey: string, columns: ColumnDef[]) {
   function setFlag(key: string, value: boolean): void {
     patchPagePrefs(pageKey, { flags: { ...(prefs.value.flags ?? {}), [key]: value } })
   }
+  function setColumnLabels(value: boolean): void {
+    setFlag('column_labels', value)
+  }
+  function option<T>(key: string, fallback: T): T {
+    return (prefs.value.options?.[key] as T | undefined) ?? fallback
+  }
+  function setOption(key: string, value: unknown): void {
+    patchPagePrefs(pageKey, { options: { ...(prefs.value.options ?? {}), [key]: value } })
+  }
 
   const sort = computed<SortPref | null>(() => prefs.value.sort ?? null)
-  // Cyklus asc → desc → výchozí; persistuje do prefs.
+  // Cyklus desc → asc → výchozí; persistuje do prefs.
   function toggleSort(key: string): void {
     const cur = sort.value
     let next: SortPref | null
-    if (!cur || cur.key !== key) next = { key, dir: 'asc' }
-    else if (cur.dir === 'asc') next = { key, dir: 'desc' }
+    if (!cur || cur.key !== key) next = { key, dir: 'desc' }
+    else if (cur.dir === 'desc') next = { key, dir: 'asc' }
     else next = null
     patchPagePrefs(pageKey, { sort: next })
+  }
+  function clearSort(): void {
+    patchPagePrefs(pageKey, { sort: null })
   }
 
   return {
     columns,
-    isVisible, toggleColumn, resetColumns,
+    orderedColumns, moveColumn, resetColumnOrder,
+    isVisible, toggleColumn, resetColumns, setVisibleColumns,
     isDynamicShown, setDynamicShown,
     density, setDensity, densityClass,
-    sort, toggleSort,
+    sort, toggleSort, clearSort,
     flag, setFlag,
+    option, setOption,
+    columnLabelsDefault, showColumnLabels, setColumnLabels,
     ready,
   }
 }

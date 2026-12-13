@@ -24,10 +24,27 @@ final class AutomationFeedService
         private readonly BankPostingRuleRepository $rules,
         private readonly LearningStatsProvider $learningStats,
         private readonly BankPostingPreview $previews,
+        private readonly \MyInvoice\Service\Tenant\SupplierAccessResolver $supplierAccess,
+        private readonly UnevaluatedBankMovements $unevaluated,
     ) {}
 
+    /**
+     * Firmy, jejichž automatizaci smí uživatel vidět. Vázaný požadavek (token pro
+     * jednu firmu, vlastní doména) dostane nejvýš tuhle jednu firmu, a to i
+     * u globálního admina; jinak by token vydaný pro firmu A četl i ostatní firmy
+     * svého vlastníka.
+     *
+     * @return list<int>
+     */
+    public function allowedSupplierIds(int $userId, bool $isSuperadmin, ?int $boundSupplierId = null, ?\Psr\Http\Message\ServerRequestInterface $request = null): array
+    {
+        $ids = $this->memberAllowedSupplierIds($userId, $isSuperadmin);
+        if ($boundSupplierId !== null) $ids = in_array($boundSupplierId, $ids, true) ? [$boundSupplierId] : [];
+        return $request !== null ? $this->supplierAccess->filterAllowedSupplierIds($request, $ids) : $ids;
+    }
+
     /** @return list<int> */
-    public function allowedSupplierIds(int $userId, bool $isSuperadmin): array
+    private function memberAllowedSupplierIds(int $userId, bool $isSuperadmin): array
     {
         if ($isSuperadmin) {
             return array_map('intval', $this->db->pdo()->query(
@@ -54,9 +71,9 @@ final class AutomationFeedService
     }
 
     /** @return array{items:list<array<string,mixed>>,total:int,page:int,per_page:int} */
-    public function feed(int $userId, bool $isSuperadmin, FeedQuery $query): array
+    public function feed(int $userId, bool $isSuperadmin, FeedQuery $query, ?int $boundSupplierId = null, ?\Psr\Http\Message\ServerRequestInterface $request = null): array
     {
-        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin);
+        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin, $boundSupplierId, $request);
         $suppliers = $query->suppliers === []
             ? $allowed
             : array_values(array_intersect($allowed, array_map('intval', $query->suppliers)));
@@ -89,6 +106,20 @@ final class AutomationFeedService
             return true;
         }));
 
+        // Seskupení „Vyžaduje zásah" podle důvodu: stovky karet „Období je uzavřené"
+        // se v kokpitu ukážou jako jedna skupina s jednou akcí.
+        $reasonCounts = [];
+        if ($query->tab === 'needs_input') {
+            foreach ($items as $item) {
+                $reason = self::reasonOf($item);
+                $reasonCounts[$reason] = ($reasonCounts[$reason] ?? 0) + 1;
+            }
+            arsort($reasonCounts);
+            if ($query->reason !== null) {
+                $items = array_values(array_filter($items, static fn (array $item): bool => self::reasonOf($item) === $query->reason));
+            }
+        }
+
         usort($items, function (array $a, array $b) use ($query): int {
             $aSnoozed = isset($a['snoozed_until']) && $a['snoozed_until'] !== null && (string) $a['snoozed_until'] >= date('Y-m-d H:i:s');
             $bSnoozed = isset($b['snoozed_until']) && $b['snoozed_until'] !== null && (string) $b['snoozed_until'] >= date('Y-m-d H:i:s');
@@ -96,6 +127,10 @@ final class AutomationFeedService
             $aAnomaly = str_starts_with((string) ($a['note'] ?? ''), 'anomaly');
             $bAnomaly = str_starts_with((string) ($b['note'] ?? ''), 'anomaly');
             if ($query->tab !== 'auto' && $aAnomaly !== $bAnomaly) return $aAnomaly ? -1 : 1;
+            // AI návrhy s nižší jistotou (pásmo „ke kontrole") až za návrhy ke schválení.
+            $aReview = ($a['ai_confidence_band'] ?? null) === 'review';
+            $bReview = ($b['ai_confidence_band'] ?? null) === 'review';
+            if ($query->tab === 'pending' && $aReview !== $bReview) return $aReview ? 1 : -1;
             if ($query->sort !== 'default') {
                 $field = $query->sort;
                 $av = match ($field) {
@@ -136,18 +171,30 @@ final class AutomationFeedService
             'total' => $total,
             'page' => $query->page,
             'per_page' => $query->perPage,
-        ];
+        ] + ($query->tab === 'needs_input' ? ['reason_counts' => $reasonCounts] : []);
+    }
+
+    /** Důvod položky „Vyžaduje zásah", stejně jako ho čte karta v kokpitu. */
+    private static function reasonOf(array $item): string
+    {
+        if (!empty($item['period_closed'])) {
+            return 'period_closed';
+        }
+        $note = (string) ($item['note'] ?? '');
+        return $note === '' ? 'document_not_posted' : explode(':', $note, 2)[0];
     }
 
     /** @param list<int> $supplierFilter */
-    public function counts(int $userId, bool $isSuperadmin, ?string $from, ?string $to, array $supplierFilter): array
+    public function counts(int $userId, bool $isSuperadmin, ?string $from, ?string $to, array $supplierFilter, ?int $boundSupplierId = null, ?\Psr\Http\Message\ServerRequestInterface $request = null): array
     {
-        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin);
+        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin, $boundSupplierId, $request);
         $ids = $supplierFilter === [] ? $allowed : array_values(array_intersect($allowed, array_map('intval', $supplierFilter)));
-        if ($ids === []) return ['auto_today' => 0, 'pending' => 0, 'needs_input' => 0, 'per_supplier' => []];
+        if ($ids === []) return ['auto_today' => 0, 'pending' => 0, 'needs_input' => 0, 'unevaluated' => 0, 'recommendations' => 0, 'per_supplier' => []];
 
         $from ??= (new \DateTimeImmutable('today'))->format('Y-m-d');
         $to ??= $from;
+        $unevaluated = $this->unevaluated->countBySupplier($ids);
+        $recommendations = $this->recommendationCounts($ids);
         $rows = [];
         foreach ($ids as $id) {
             $supplier = $this->supplierName($id);
@@ -162,14 +209,46 @@ final class AutomationFeedService
                 'auto_today' => $auto,
                 'pending' => $pending,
                 'needs_input' => $needs,
+                'unevaluated' => $unevaluated[$id]['count'] ?? 0,
+                'unevaluated_oldest' => $unevaluated[$id]['oldest'] ?? null,
+                'recommendations' => $recommendations[$id]['total'] ?? 0,
+                'recommendations_good' => $recommendations[$id]['good'] ?? 0,
             ];
         }
         return [
             'auto_today' => array_sum(array_column($rows, 'auto_today')),
             'pending' => array_sum(array_column($rows, 'pending')),
             'needs_input' => array_sum(array_column($rows, 'needs_input')),
+            'unevaluated' => array_sum(array_column($rows, 'unevaluated')),
+            'recommendations' => array_sum(array_column($rows, 'recommendations')),
             'per_supplier' => $rows,
         ];
+    }
+
+    /**
+     * Aktivní (nezamítnutá, neodložená) doporučení z cache po firmách, jedním dotazem.
+     *
+     * @param list<int> $ids
+     * @return array<int,array{total:int,good:int}>
+     */
+    private function recommendationCounts(array $ids): array
+    {
+        [$in, $params] = $this->inClause($ids);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT i.supplier_id, COUNT(*) total, COALESCE(SUM(i.is_good),0) good
+               FROM automation_recommendation_items i
+               LEFT JOIN automation_recommendation_dismissals d
+                      ON d.supplier_id=i.supplier_id AND d.recommendation_id=i.recommendation_id
+                     AND (d.status='dismissed' OR d.snoozed_until IS NULL OR d.snoozed_until > CURDATE())
+              WHERE i.supplier_id IN ({$in}) AND d.recommendation_id IS NULL
+              GROUP BY i.supplier_id"
+        );
+        $stmt->execute($params);
+        $result = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $result[(int) $row['supplier_id']] = ['total' => (int) $row['total'], 'good' => (int) $row['good']];
+        }
+        return $result;
     }
 
     /** @return array<string,mixed> */
@@ -280,24 +359,28 @@ final class AutomationFeedService
     }
 
     /** @return array{scope:string,items:list<array<string,mixed>>} */
-    public function checklist(int $userId, bool $isSuperadmin, int $supplierId, string $scope, ?string $from, ?string $to): array
+    public function checklist(int $userId, bool $isSuperadmin, int $supplierId, string $scope, ?string $from, ?string $to, ?int $boundSupplierId = null, ?\Psr\Http\Message\ServerRequestInterface $request = null): array
     {
-        $counts = $this->counts($userId, $isSuperadmin, $from, $to, [$supplierId]);
+        $counts = $this->counts($userId, $isSuperadmin, $from, $to, [$supplierId], $boundSupplierId, $request);
         $items = [
             ['key' => 'auto_posted_since', 'ok' => true, 'count' => $counts['auto_today'], 'link' => ['route' => '/automation', 'query' => ['tab' => 'auto']]],
             ['key' => 'pending_count', 'ok' => $counts['pending'] === 0, 'count' => $counts['pending'], 'link' => ['route' => '/automation', 'query' => ['tab' => 'pending']]],
             ['key' => 'needs_input_count', 'ok' => $counts['needs_input'] === 0, 'count' => $counts['needs_input'], 'link' => ['route' => '/automation', 'query' => ['tab' => 'needs_input']]],
         ];
+        // Pohyby bez jakéhokoli návrhu fronta neukazuje; bez této položky by checklist
+        // hlásil prázdnou frontu i s nevyhodnocenými pohyby v otevřeném období.
+        $items[] = ['key' => 'unevaluated_bank', 'ok' => $counts['unevaluated'] === 0, 'count' => $counts['unevaluated'], 'link' => ['route' => '/automation', 'query' => ['tab' => 'pending', 'evaluate' => '1']]];
         if ($scope === 'month_end') {
-            $items[] = ['key' => 'queue_empty_for_month', 'ok' => $counts['pending'] + $counts['needs_input'] === 0, 'count' => $counts['pending'] + $counts['needs_input'], 'link' => ['route' => '/automation', 'query' => ['tab' => 'pending']]];
+            $open = $counts['pending'] + $counts['needs_input'] + $counts['unevaluated'];
+            $items[] = ['key' => 'queue_empty_for_month', 'ok' => $open === 0, 'count' => $open, 'link' => ['route' => '/automation', 'query' => ['tab' => 'pending']]];
         }
         return ['scope' => $scope, 'items' => $items];
     }
 
     /** @return array{items:list<array<string,mixed>>,total:int,page:int,per_page:int} */
-    public function history(int $userId, bool $isSuperadmin, FeedQuery $query): array
+    public function history(int $userId, bool $isSuperadmin, FeedQuery $query, ?int $boundSupplierId = null, ?\Psr\Http\Message\ServerRequestInterface $request = null): array
     {
-        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin);
+        $allowed = $this->allowedSupplierIds($userId, $isSuperadmin, $boundSupplierId, $request);
         $ids = $query->suppliers === [] ? $allowed : array_values(array_intersect($allowed, $query->suppliers));
         if ($ids === []) return ['items' => [], 'total' => 0, 'page' => $query->page, 'per_page' => $query->perPage];
         [$in, $params] = $this->inClause($ids);
@@ -367,7 +450,7 @@ final class AutomationFeedService
         $stmt = $this->db->pdo()->prepare(
             "SELECT bps.*, bt.posted_at tx_date, DATE(bps.created_at) decision_date,
                     bt.currency tx_currency, bt.description tx_description,
-                    bt.statement_id, bt.amount signed_amount, bt.counterparty_name, bt.counterparty_account, bt.counterparty_bank, bt.variable_symbol,
+                    bt.statement_id, bt.amount signed_amount, bt.counterparty_name, bt.counterparty_account, bt.counterparty_bank, bt.variable_symbol, bt.card_last4,
                     bs.account_number recipient_account, bs.bank_code recipient_bank,
                     COALESCE(NULLIF(s.display_name,''),s.company_name) supplier_name,
                     r.name rule_name, r.hit_count rule_hit_count, r.approved_streak rule_approved_streak, je.document_no,
@@ -388,6 +471,7 @@ final class AutomationFeedService
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         $duplicates = $this->duplicateEntries($rows, $supplierIds);
         $out = [];
+        $ownAccounts = new \MyInvoice\Service\Accounting\Bank\StatementOwnAccount($this->db);
         foreach ($rows as $r) {
             $sid = (int) $r['supplier_id'];
             $note = $r['note'] === null ? null : (string) $r['note'];
@@ -396,7 +480,7 @@ final class AutomationFeedService
                 $direction = (float) $r['signed_amount'] >= 0 ? 'incoming' : 'outgoing';
                 $conflicts = [];
                 foreach ($this->rules->findActive($sid, $direction) as $rule) {
-                    if ($this->ruleMatcher->matching($rule, $r)) {
+                    if ($this->ruleMatcher->matching($rule, $ownAccounts->withOwnAccount($sid, $r, $r))) {
                         $conflicts[] = [
                             'id' => $rule['id'], 'name' => $rule['name'],
                             'debit_account_code' => $rule['debit_account_code'],
@@ -425,6 +509,12 @@ final class AutomationFeedService
                 'accounts_resolved' => $codes['resolved'], 'source' => (string) $r['source'],
                 'confidence' => $r['confidence_value'] === null ? null : (float) $r['confidence_value'],
                 'detector' => $r['detector_value'], 'operation_type' => $r['operation_value'],
+                // AI návrh: zdůvodnění modelu a pásmo jistoty (návrh / ke kontrole) podle raw jistoty.
+                'ai_reasoning' => isset($r['ai_reasoning']) && $r['ai_reasoning'] !== '' ? (string) $r['ai_reasoning'] : null,
+                'ai_raw_confidence' => isset($r['ai_raw_confidence']) ? (float) $r['ai_raw_confidence'] : null,
+                'ai_confidence_band' => in_array((string) $r['source'], ['knn', 'llm'], true)
+                    ? \MyInvoice\Service\Ai\AiConfidence::band(isset($r['ai_raw_confidence']) ? (float) $r['ai_raw_confidence'] : null)
+                    : null,
                 'rule_id' => $r['rule_id'] === null ? null : (int) $r['rule_id'], 'rule_name' => $r['rule_name'],
                 'rule_hit_count' => $r['rule_hit_count'] === null ? null : (int) $r['rule_hit_count'],
                 'rule_approved_streak' => $r['rule_approved_streak'] === null ? null : (int) $r['rule_approved_streak'],
@@ -594,8 +684,8 @@ final class AutomationFeedService
     private function generalLedgerShare(int $supplierId, string $from, string $to): float
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(CASE WHEN bps.id IS NOT NULL THEN ABS(jel.amount) ELSE 0 END),0) automated,
-                    COALESCE(SUM(ABS(jel.amount)),0) total
+            "SELECT COALESCE(SUM(CASE WHEN bps.id IS NOT NULL THEN ABS(jel.signed_amount) ELSE 0 END),0) automated,
+                    COALESCE(SUM(ABS(jel.signed_amount)),0) total
                FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id=je.id AND jel.side='debit'
           LEFT JOIN bank_posting_suggestions bps ON bps.journal_entry_id=je.id AND bps.status IN ('auto_posted','approved')
               WHERE je.supplier_id=? AND je.entry_date BETWEEN ? AND ? AND je.posted_at IS NOT NULL"
@@ -621,7 +711,7 @@ final class AutomationFeedService
             "SELECT je.id,je.document_no,je.entry_date,
                     MAX(CASE WHEN jel.side='debit' THEN coa.account_code END) debit_account_code,
                     MAX(CASE WHEN jel.side='credit' THEN coa.account_code END) credit_account_code,
-                    MAX(jel.amount) amount
+                    MAX(jel.signed_amount) amount
                FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id=je.id JOIN chart_of_accounts coa ON coa.id=jel.account_id
               WHERE je.id IN ($entryIn) AND je.supplier_id IN ($supplierIn) GROUP BY je.id,je.document_no,je.entry_date"
         );

@@ -7,6 +7,9 @@ namespace MyInvoice\Tests\Unit\Payroll\Submission;
 use MyInvoice\Service\Payroll\Cssz\CsszSchemaCatalog;
 use MyInvoice\Service\Payroll\Submission\Sickness\HzupnXmlPayload;
 use MyInvoice\Service\Payroll\Submission\Sickness\HzupnXmlSerializer;
+use MyInvoice\Service\Payroll\Submission\Sickness\NempriDecisiveMonth;
+use MyInvoice\Service\Payroll\Submission\Sickness\NempriDecisivePeriod;
+use MyInvoice\Service\Payroll\Submission\Sickness\NempriPaymentConnection;
 use MyInvoice\Service\Payroll\Submission\Sickness\NempriXmlPayload;
 use MyInvoice\Service\Payroll\Submission\Sickness\NempriXmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Sickness\SicknessBenefitKind;
@@ -56,15 +59,30 @@ final class SicknessXmlBuilderTest extends TestCase
             strpos($xml, '<pobiraDuchod>'),
             strpos($xml, '<pracoval>'),
         );
-        // Rozhodné období se od 1. 4. 2026 vykazuje výhradně měsíčním
-        // hlášením (§ 97 odst. 4), takže do datové věty nesmí.
-        self::assertStringNotContainsString('rozhodneObdobi', $xml);
+        // Rozhodné období je u nemocenského povinné vždy a nese součty.
+        self::assertStringContainsString('<zapocitatelnyPrijemCelkem>360000</zapocitatelnyPrijemCelkem>', $xml);
+    }
+
+    /**
+     * Příjem z malého rozsahu je v XSD v celých Kč. Případ ho drží v haléřích
+     * a dřív se do věty psal bez převodu — XSD ho pustilo (je to jen celé
+     * číslo), ale ČSSZ by přečetla stonásobek.
+     */
+    public function testSmallScopeIncomeIsSentInWholeCrowns(): void
+    {
+        $payload = $this->nempriPayload(['smallScopeIncomeMinor' => 350_050]);
+        $xml = $this->nempri->serialize($payload);
+
+        $this->validator->validateNempri($payload, $xml);
+
+        self::assertStringContainsString('<prijemMalyRozsah>3501</prijemMalyRozsah>', $xml);
     }
 
     public function testNempriForCompensatoryAllowanceOmitsUnpaidLeaveSection(): void
     {
         $payload = $this->nempriPayload([
             'benefitKind' => SicknessBenefitKind::Vpm,
+            'decisionNumber' => null,
             'unpaidLeave' => false,
             'unpaidLeaveFrom' => null,
             'unpaidLeaveTo' => null,
@@ -79,24 +97,80 @@ final class SicknessXmlBuilderTest extends TestCase
     }
 
     /**
-     * Datová věta, kterou zaměstnavatel nemůže naplnit, se nesestaví. Otcovská
-     * povinně nese `zadostODavku` s údaji o dítěti — ty podává pojištěnec podle
-     * § 109 odst. 1 písm. b) bodu 1 zák. č. 187/2006 Sb.
+     * ČSSZ páruje oznámení o nemocenském s eNeschopenkou podle čísla
+     * rozhodnutí. Dřív bylo číslo povinné jen u opravného podání, takže šla
+     * připravit věta, kterou ČSSZ nezpracuje.
      */
-    public function testNempriRefusesBenefitKindsThatNeedEmployeeApplication(): void
+    public function testNempriRequiresDecisionNumberOutsideForeignCase(): void
     {
-        $payload = $this->nempriPayload([
-            'benefitKind' => SicknessBenefitKind::Opp,
+        $payload = $this->nempriPayload(['decisionNumber' => null]);
+
+        try {
+            $this->validator->validateNempri($payload, $this->nempri->serialize($payload));
+            self::fail('Nemocenské bez čísla rozhodnutí ČSSZ nespáruje.');
+        } catch (SicknessException $exception) {
+            self::assertSame('nempri_decision_number_missing', $exception->validationCode);
+        }
+
+        $foreign = $this->nempriPayload(['decisionNumber' => null, 'foreignCase' => true]);
+        $this->validator->validateNempri($foreign, $this->nempri->serialize($foreign));
+        self::assertTrue(true);
+    }
+
+    public function testHzupnRequiresConfirmationNumberOutsideForeignCase(): void
+    {
+        $payload = $this->hzupnPayload(['confirmationNumber' => null]);
+
+        try {
+            $this->validator->validateHzupn($payload, $this->hzupn->serialize($payload), '2026-08-03');
+            self::fail('Hlášení bez čísla rozhodnutí ČSSZ nespáruje s neschopenkou.');
+        } catch (SicknessException $exception) {
+            self::assertSame('hzupn_confirmation_number_missing', $exception->validationCode);
+        }
+
+        $foreign = $this->hzupnPayload(['confirmationNumber' => null, 'foreignCase' => true]);
+        $this->validator->validateHzupn($foreign, $this->hzupn->serialize($foreign), '2026-08-03');
+        self::assertTrue(true);
+    }
+
+    /**
+     * „Nevrátil se do práce“ nese důvod (nástup na PPM, skončení zaměstnání),
+     * ale ne datum návratu: DV HZUPN20 datum zakazuje při „N“.
+     */
+    public function testHzupnAcceptsNoReturnWithReasonAndDate(): void
+    {
+        $payload = $this->hzupnPayload([
+            'returnedToWork' => false,
+            'returnReason' => 'skončení zaměstnání',
+            'returnedOn' => null,
+            'hoursWorkedLastDay' => null,
+            'shiftHoursLastDay' => null,
+            'workIntervals' => [],
+        ]);
+        $xml = $this->hzupn->serialize($payload);
+
+        $this->validator->validateHzupn($payload, $xml, '2026-08-03');
+
+        self::assertStringContainsString('<navratDoPrace>N</navratDoPrace>', $xml);
+        self::assertStringNotContainsString('datumNavratDoPrace', $xml);
+        self::assertStringContainsString('<duvodNavratDoPrace>skončení zaměstnání</duvodNavratDoPrace>', $xml);
+    }
+
+    public function testHzupnNoReturnNeedsReason(): void
+    {
+        $payload = $this->hzupnPayload([
+            'returnedToWork' => false,
+            'returnReason' => null,
+            'returnedOn' => null,
+            'hoursWorkedLastDay' => null,
+            'shiftHoursLastDay' => null,
         ]);
 
         try {
-            $this->validator->validateNempri($payload, '<NEMPRI/>');
-            self::fail('Otcovská se nesmí sestavit z údajů zaměstnavatele.');
+            $this->validator->validateHzupn($payload, $this->hzupn->serialize($payload), '2026-08-03');
+            self::fail('Hlášení „nevrátil se“ bez důvodu nic neříká.');
         } catch (SicknessException $exception) {
-            self::assertSame(
-                'nempri_paternity_application_data_not_held',
-                $exception->validationCode,
-            );
+            self::assertSame('hzupn_return_reason_missing', $exception->validationCode);
         }
     }
 
@@ -184,6 +258,24 @@ final class SicknessXmlBuilderTest extends TestCase
         self::assertStringContainsString('<pracovalOd>2026-08-10</pracovalOd>', $xml);
     }
 
+    /**
+     * DV_HZUPN20_v12 vede `opravnePodani` jako povinný (XSD ho připouští
+     * vynechat); ČSSZ přijala řádná hlášení Premier s „N". Píše se proto vždy.
+     */
+    public function testHzupnAlwaysCarriesCorrectionFlag(): void
+    {
+        $regular = $this->hzupnPayload();
+        $regularXml = $this->hzupn->serialize($regular);
+        $this->validator->validateHzupn($regular, $regularXml, '2026-08-03');
+        self::assertStringContainsString('<opravnePodani>N</opravnePodani>', $regularXml);
+
+        $correction = $this->hzupnPayload(['correction' => true]);
+        self::assertStringContainsString(
+            '<opravnePodani>A</opravnePodani>',
+            $this->hzupn->serialize($correction),
+        );
+    }
+
     public function testHzupnRejectsWorkIntervalBeforeIncapacity(): void
     {
         $payload = $this->hzupnPayload([
@@ -267,7 +359,7 @@ final class SicknessXmlBuilderTest extends TestCase
             'foreignCase' => false,
             'insuredFirstName' => 'Jan',
             'insuredLastName' => 'Novák',
-            'insuredBirthNumber' => '8001011234',
+            'insuredBirthNumber' => '8001011227',
             'insuredPhone' => null,
             'insuredEmail' => null,
             'employerVariableSymbol' => '1234567890',
@@ -298,9 +390,34 @@ final class SicknessXmlBuilderTest extends TestCase
             'productName' => 'MyUcto',
             'productVersion' => '1.0',
             'payloadVersion' => '1.0',
+            'decisivePeriod' => self::fullPeriod(),
+            'paymentConnection' => new NempriPaymentConnection(
+                NempriPaymentConnection::KIND_ACCOUNT_CZ,
+                accountPrefix: '19',
+                accountNumber: '1000000005',
+                bankCode: '0100',
+            ),
         ];
 
         return new NempriXmlPayload(...[...$values, ...$overrides]);
+    }
+
+    /** Úplné rozhodné období 2025-09 až 2026-08, každý měsíc 30 000 Kč. */
+    private static function fullPeriod(): NempriDecisivePeriod
+    {
+        $months = [];
+        for ($i = 0; $i < 12; $i++) {
+            $date = (new \DateTimeImmutable('2025-09-01'))->modify('+' . $i . ' months');
+            $months[] = new NempriDecisiveMonth(
+                (int) $date->format('Y'),
+                (int) $date->format('n'),
+                3_000_000,
+                0,
+                NempriDecisiveMonth::SOURCE_TAKEOVER,
+            );
+        }
+
+        return new NempriDecisivePeriod('2025-09-01', '2026-08-31', $months, true);
     }
 
     /** @param array<string,mixed> $overrides */
@@ -310,7 +427,7 @@ final class SicknessXmlBuilderTest extends TestCase
             'employerReport' => true,
             'personReport' => false,
             'foreignCase' => false,
-            'confirmationNumber' => 'A1234567',
+            'confirmationNumber' => 'E1234567',
             'osszCode' => 115,
             'osszName' => null,
             'issuedOn' => '2026-08-24',
@@ -318,7 +435,7 @@ final class SicknessXmlBuilderTest extends TestCase
             'insuredFirstName' => 'Jan',
             'insuredLastName' => 'Novák',
             'insuredTitle' => null,
-            'insuredBirthNumber' => '8001011234',
+            'insuredBirthNumber' => '8001011227',
             'insuredBirthDate' => '1980-01-01',
             'employerName' => 'ACME s.r.o.',
             'employerIdentificationNumber' => '12345678',

@@ -18,8 +18,9 @@ import type { PayrollRegzelEnvironment } from './payroll'
 export type PayrollSicknessBenefitKind = 'NEM' | 'VPM' | 'OPP' | 'PPM' | 'OSE' | 'DLO'
 
 /**
- * Stav případu v evidenci. NENÍ to stav podání: `prepared` znamená
- * „XML je zmrazené", povinnost splní až předání ČSSZ.
+ * Společný stav případu, odvozený ze stavů obou podání. NENÍ to stav podání:
+ * `prepared` znamená „XML je zmrazené", povinnost splní až předání ČSSZ;
+ * `submitted` = část podání vyřízena, další čeká; `accepted` = vše vyřízeno.
  */
 export type PayrollSicknessCaseStatus =
   | 'draft'
@@ -29,12 +30,43 @@ export type PayrollSicknessCaseStatus =
   | 'rejected'
   | 'cancelled'
 
-/** Který ze dvou tiskopisů se z případu staví. */
-export type PayrollSicknessDocumentKind = 'nempri' | 'hzupn'
+/**
+ * Který tiskopis se z případu staví. `nempri_transfer` je druhé oznámení
+ * NEMPRI s rozhodným obdobím ke dni převedení na jinou práci (§ 19 odst. 6,
+ * Všeobecné zásady NEMPRI); podává se jen u převedené zaměstnankyně.
+ */
+export type PayrollSicknessDocumentKind = 'nempri' | 'nempri_transfer' | 'hzupn'
+
+/**
+ * Stav jednoho podání. NEMPRI a HZUPN mají vlastní lhůty (§ 97 odst. 1–3),
+ * takže přijaté NEMPRI neuzavře čekající HZUPN. `predecessor` = podal
+ * předchozí mzdový program.
+ */
+export type PayrollSicknessDocumentStatus = 'pending' | 'accepted' | 'rejected' | 'predecessor'
+
+/** Odkud případ je: z MyÚčta, nebo převzatý z předchozího mzdového programu. */
+export type PayrollSicknessCaseSource = 'myucto' | 'predecessor'
+
+/** Důvod převedení na jinou práci (§ 19 odst. 6 zák. č. 187/2006 Sb.). */
+export type PayrollSicknessTransferReason = 'pregnancy' | 'maternity' | 'breastfeeding'
 
 export interface PayrollSicknessWorkInterval {
   from: string
   to: string
+}
+
+/** Důvod péče u ošetřovného (`onemocnela` … `uzavrenaSkola`). */
+export type PayrollSicknessCareReason = 'ill' | 'quarantine' | 'cannot_care' | 'school_closed'
+
+/**
+ * Ručně doplněný měsíc rozhodného období. Posílá se jen za měsíce, které
+ * nepokrývá měsíční hlášení z MyÚčta a ke kterým chybí převzatá mzda.
+ */
+export interface PayrollSicknessDecisiveMonth {
+  /** `RRRR-MM` */
+  period: string
+  income_minor: number
+  excluded_days: number
 }
 
 export interface PayrollSicknessCase {
@@ -46,6 +78,8 @@ export interface PayrollSicknessCase {
   ossz_code: number
   decision_number: string | null
   foreign_case: number
+  /** Slovenská neschopenka: NEMPRI ji hlásí jako zahraniční, HZUPN jako českou (N). */
+  slovak_case: number
   correction: number
   incapacity_from: string
   incapacity_to: string | null
@@ -67,6 +101,7 @@ export interface PayrollSicknessCase {
   child_birth_date: string | null
   transferred_other_work: number
   transferred_on: string | null
+  transfer_reason?: PayrollSicknessTransferReason | null
   enforcement: number
   insolvency: number
   returned_to_work: number | null
@@ -76,13 +111,105 @@ export interface PayrollSicknessCase {
   shift_hours_last_day: string | null
   additional_note: string | null
   status: PayrollSicknessCaseStatus
-  /** Den DORUČENÍ podání ČSSZ z protokolu, ne den přípravy. */
-  accepted_on: string | null
-  rejection_reason: string | null
+  nempri_status: PayrollSicknessDocumentStatus
+  /** Den DORUČENÍ NEMPRI ČSSZ z protokolu, ne den přípravy. */
+  nempri_accepted_on: string | null
+  nempri_rejection_reason: string | null
+  hzupn_status: PayrollSicknessDocumentStatus
+  /** Den DORUČENÍ HZUPN ČSSZ z protokolu. */
+  hzupn_accepted_on: string | null
+  hzupn_rejection_reason: string | null
+  /** Druhé oznámení ke dni převedení; `null` = nepodává se. */
+  nempri_transfer_status: PayrollSicknessDocumentStatus | null
+  nempri_transfer_accepted_on: string | null
+  nempri_transfer_rejection_reason: string | null
+  cancelled: number
+  source: PayrollSicknessCaseSource
+  /** Odkaz na převzatý záznam předchozího programu. */
+  external_reference: string | null
   nempri_submission_id: number | null
   hzupn_submission_id: number | null
+  nempri_transfer_submission_id: number | null
   row_version: number
   work_days: PayrollSicknessWorkInterval[]
+  // ── žádost o dávku (OSE, DLO, OPP, PPM) ──
+  action_start: number
+  action_continuation: number
+  action_end: number
+  application_from: string | null
+  application_to: string | null
+  cared_dependant_id: number | null
+  cared_first_name: string | null
+  cared_last_name: string | null
+  cared_birth_date: string | null
+  care_reason: PayrollSicknessCareReason | null
+  school_name: string | null
+  school_business_id: string | null
+  shared_household: number | null
+  lone_caregiver: number | null
+  child_under_16: number | null
+  other_maternity_claim: number | null
+  other_parental_claim: number | null
+  other_person_s57: number | null
+  cared_personally: number | null
+  care_days: PayrollSicknessWorkInterval[]
+  relationship_code: string | null
+  alternation: number | null
+  paternity_reason: string | null
+  maternity_care_reason: string | null
+  child_order: number | null
+  worked_last_day: number | null
+  planned_shifts: number | null
+  planned_shifts_worked: number | null
+  // ── podklady pro výplatu DLO (trvání a ukončení) ──
+  /** `maVolno` — měl zaměstnanec v období dávky pracovní volno. */
+  dlo_has_leave?: number | null
+  /** `pracovniVolno` — období pracovního volna. */
+  dlo_leave_periods?: PayrollSicknessWorkInterval[] | null
+  /** `seznamRozvrhuSmen` — rozvrh plánovaných směn. */
+  dlo_shift_schedule?: PayrollSicknessWorkInterval[] | null
+  // ── rozhodné období a kontakt ──
+  probable_income_czk: number | null
+  /** Návrh pravděpodobného příjmu: sjednaná měsíční hrubá mzda v haléřích. */
+  probable_income_suggestion_minor?: number | null
+  decisive_months: PayrollSicknessDecisiveMonth[]
+  contact_worker_name: string | null
+  contact_worker_phone: string | null
+  contact_worker_email: string | null
+  // ── dlouhodobé ošetřovné: rozhodnutí zaměstnavatele (§ 191a ZP) ──
+  long_term_care_consent?: PayrollLongTermCareConsent | null
+  long_term_care_consent_on?: string | null
+  long_term_care_refusal_reason?: string | null
+  /** Absence, ze které případ vznikl; `null` = založený ručně. */
+  absence_id?: number | null
+  /** Vznik události vůči trvání vztahu a ochranné lhůtě § 15 (jen v seznamu). */
+  protection_period?: PayrollSicknessProtectionPeriod
+}
+
+/** Rozhodnutí zaměstnavatele o nepřítomnosti kvůli dlouhodobé péči. */
+export type PayrollLongTermCareConsent = 'granted' | 'refused'
+
+export interface PayrollSicknessProtectionPeriod {
+  status: 'during_employment' | 'protection_period' | 'outside' | 'unknown'
+  employment_end?: string | null
+  protection_until?: string | null
+  legal_reference?: string
+  reason_code?: string
+  message?: string
+}
+
+/**
+ * Co se schválením nebo zrušením nepřítomnosti stalo s případem dávky.
+ * `null` = z nepřítomnosti žádná dávka neplyne.
+ */
+export interface PayrollAbsenceSicknessCaseOutcome {
+  /** `shortened` = zrušená navazující nepřítomnost vrátila konec případu zpět. */
+  outcome: 'created' | 'extended' | 'linked' | 'cancelled' | 'kept' | 'skipped' | 'shortened'
+  case_id: number | null
+  benefit_kind: PayrollSicknessBenefitKind | null
+  nempri_due_on: string | null
+  reason_code: string | null
+  message: string | null
 }
 
 export interface PayrollSicknessCasePreview {
@@ -171,11 +298,25 @@ export type PayrollSicknessCaseInput = Partial<
     | 'employee_id'
     | 'full_name'
     | 'status'
-    | 'accepted_on'
-    | 'rejection_reason'
+    | 'nempri_status'
+    | 'nempri_accepted_on'
+    | 'nempri_rejection_reason'
+    | 'hzupn_status'
+    | 'hzupn_accepted_on'
+    | 'hzupn_rejection_reason'
+    | 'nempri_transfer_status'
+    | 'nempri_transfer_accepted_on'
+    | 'nempri_transfer_rejection_reason'
+    | 'cancelled'
+    | 'source'
+    | 'external_reference'
     | 'nempri_submission_id'
     | 'hzupn_submission_id'
+    | 'nempri_transfer_submission_id'
     | 'row_version'
+    | 'probable_income_suggestion_minor'
+    | 'absence_id'
+    | 'protection_period'
   >
 >
 
@@ -248,10 +389,20 @@ export const payrollSicknessCasesApi = {
       { environment, document },
     ).then(response => response.data),
 
+  /**
+   * Výsledek JEDNOHO podání z protokolu ČSSZ (`document`), nebo zrušení celého
+   * případu (`outcome: 'cancelled'`). `predecessor` jen u převzatého případu,
+   * `pending` vrací podání vedené jako podané předchozím programem zpět.
+   */
   recordReceipt: (
     environment: PayrollRegzelEnvironment,
     caseId: number,
-    payload: { outcome: 'accepted' | 'rejected' | 'cancelled'; accepted_on?: string | null; reason?: string | null },
+    payload: {
+      outcome: 'accepted' | 'rejected' | 'predecessor' | 'pending' | 'cancelled'
+      document?: PayrollSicknessDocumentKind
+      accepted_on?: string | null
+      reason?: string | null
+    },
   ) =>
     api.post<PayrollSicknessCase>(
       `/payroll/submissions/sickness-cases/${caseId}/receipt`,

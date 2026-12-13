@@ -41,6 +41,99 @@ final class PayrollMonthlyFundService
      */
     public function minutes(int $supplierId, int $employmentId, string $period): ?int
     {
+        return $this->compute($supplierId, $employmentId, $period)['fund'] ?? null;
+    }
+
+    /**
+     * Minuty, které by týdenní vzor kalendáře naplánoval na svátky v jinak pracovní
+     * dny. Fond {@see minutes()} je nemá (svátek se neodpracovává), fond pracovní doby
+     * v měsíčním hlášení (10259/10260) a v podkladech jiných programů ano.
+     * `null` = vztah nemá pro období pracovní kalendář.
+     */
+    public function holidayMinutes(int $supplierId, int $employmentId, string $period): ?int
+    {
+        return $this->compute($supplierId, $employmentId, $period)['holidays'] ?? null;
+    }
+
+    /**
+     * Fond, který pokrývá sjednaná MĚSÍČNÍ mzda: {@see minutes()} a k tomu svátky
+     * v jinak pracovní dny ({@see holidayMinutes()}). Měsíční mzda se za svátek
+     * nekrátí (§ 115 odst. 3 ZP), takže svátek je hodinami, které zaplatila — její
+     * hodinová hodnota je proto částka / tento fond. Jediný zdroj pro krácení
+     * měsíční mzdy za nepřítomnost i pro dosaženou mzdu za přesčas (§ 114 odst. 1);
+     * stejný fond hlásí 10259/10260 a počítají s ním jiné mzdové programy.
+     * `null` = vztah nemá pro období pracovní kalendář.
+     */
+    public function wageFundMinutes(int $supplierId, int $employmentId, string $period): ?int
+    {
+        $computed = $this->compute($supplierId, $employmentId, $period);
+
+        return $computed === null ? null : $computed['fund'] + $computed['holidays'];
+    }
+
+    /**
+     * Fond celého kalendářního měsíce podle týdenního vzoru vztahu, bez ohledu na to, od
+     * kdy kalendář platí: tak ho u nástupu nebo skončení v průběhu měsíce uvádějí jiné
+     * mzdové programy (PAMICA krátí mzdu na odpracované hodiny z fondu celého měsíce).
+     * Vzor je ten poslední účinný v měsíci; výjimky konkrétních dnů se nepočítají.
+     * `null` = vztah nemá pro období pracovní kalendář.
+     *
+     * @return array{fund:int,holidays:int}|null
+     */
+    public function fullMonthMinutes(int $supplierId, int $employmentId, string $period): ?array
+    {
+        $plan = $this->fullMonthPlan($supplierId, $employmentId, $period);
+        if ($plan === null) {
+            return null;
+        }
+        $fund = 0;
+        $holidays = 0;
+        foreach ($plan as $day) {
+            $fund += $day['planned'];
+            $holidays += $day['holiday'];
+        }
+
+        return ['fund' => $fund, 'holidays' => $holidays];
+    }
+
+    /**
+     * Plán celého kalendářního měsíce po dnech podle posledního účinného týdenního
+     * vzoru vztahu ({@see fullMonthMinutes()}): `planned` = plánované minuty dne
+     * (svátek nula), `holiday` = minuty, které by vzor naplánoval na svátek.
+     * `null` = vztah nemá pro období pracovní kalendář.
+     *
+     * @return array<string,array{planned:int,holiday:int}>|null
+     */
+    public function fullMonthPlan(int $supplierId, int $employmentId, string $period): ?array
+    {
+        $start = \DateTimeImmutable::createFromFormat('!Y-m-d', $period . '-01');
+        if ($start === false || $start->format('Y-m') !== $period) {
+            throw new \InvalidArgumentException('period musí být ve formátu YYYY-MM.');
+        }
+        $periodStart = $start->format('Y-m-d');
+        $periodEnd = $start->modify('first day of next month')->format('Y-m-d');
+        $versions = $this->calendars($supplierId, $employmentId, $periodStart, $periodEnd);
+        if ($versions === []) {
+            return null;
+        }
+        $version = $versions[array_key_last($versions)];
+        $month = $this->fund->month($period, $version['week_pattern'], []);
+        $plan = [];
+        foreach ($month['days'] as $day) {
+            $plan[PayrollTimeValue::string($day['date'] ?? null, 'date')] = [
+                'planned' => PayrollTimeValue::int($day['planned_minutes'] ?? null, 'planned_minutes'),
+                'holiday' => ($day['is_holiday'] ?? false) === true
+                    ? max(0, (int) ($version['week_pattern'][(int) $day['weekday']] ?? 0))
+                    : 0,
+            ];
+        }
+
+        return $plan;
+    }
+
+    /** @return array{fund:int,holidays:int}|null */
+    private function compute(int $supplierId, int $employmentId, string $period): ?array
+    {
         $start = \DateTimeImmutable::createFromFormat('!Y-m-d', $period . '-01');
         if ($start === false || $start->format('Y-m') !== $period) {
             throw new \InvalidArgumentException('period musí být ve formátu YYYY-MM.');
@@ -54,6 +147,7 @@ final class PayrollMonthlyFundService
         }
 
         $combined = [];
+        $holidays = [];
         foreach ($versions as $version) {
             $calendarId = PayrollTimeValue::int($version['id'] ?? null, 'calendar_id');
             $month = $this->fund->month(
@@ -74,10 +168,13 @@ final class PayrollMonthlyFundService
                     $day['planned_minutes'] ?? null,
                     'planned_minutes',
                 );
+                $holidays[$date] = ($day['is_holiday'] ?? false) === true
+                    ? max(0, (int) ($version['week_pattern'][(int) $day['weekday']] ?? 0))
+                    : 0;
             }
         }
 
-        return array_sum($combined);
+        return ['fund' => array_sum($combined), 'holidays' => array_sum($holidays)];
     }
 
     /** @return list<array{id:int,valid_from:string,valid_to:?string,week_pattern:array<int,int>}> */

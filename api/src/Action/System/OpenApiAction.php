@@ -181,7 +181,7 @@ final class OpenApiAction
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span class="lbl">openapi.yaml</span>
         </a>
-        <a class="nav-link" href="/manual/?ch=104_API" target="_blank" title="Manuál API">
+        <a class="nav-link" href="/manual/?ch=103_API" target="_blank" title="Manuál API">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span class="lbl">Manuál</span>
         </a>
@@ -194,7 +194,7 @@ final class OpenApiAction
   </header>
 
   <div id="redoc-container"></div>
-  <script src="https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/redoc@2.5.4/bundles/redoc.standalone.js"></script>
   <script>
     Redoc.init('/api/openapi.yaml', {
       scrollYOffset: '.site-header',
@@ -513,7 +513,7 @@ HTML;
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span class="lbl">openapi.yaml</span>
         </a>
-        <a class="nav-link" href="/manual/?ch=104_API" target="_blank" title="Manuál API">
+        <a class="nav-link" href="/manual/?ch=103_API" target="_blank" title="Manuál API">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span class="lbl">Manuál</span>
         </a>
@@ -689,7 +689,7 @@ HTML;
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span class="lbl">openapi.yaml</span>
         </a>
-        <a class="nav-link" href="/manual/?ch=104_API" target="_blank" title="Manuál API">
+        <a class="nav-link" href="/manual/?ch=103_API" target="_blank" title="Manuál API">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span class="lbl">Manuál</span>
         </a>
@@ -745,7 +745,7 @@ HTML;
       `
     };
   </script>
-  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.87.0/dist/browser/standalone.js"></script>
   <script>
     Scalar.createApiReference('#scalar-app', scalarConfig);
 

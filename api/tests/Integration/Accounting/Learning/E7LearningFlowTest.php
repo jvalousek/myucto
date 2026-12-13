@@ -30,6 +30,10 @@ final class E7LearningFlowTest extends BankPostingTestCase
         parent::setUp();
         $this->corrections = $this->container->get(AccountingCorrectionRepository::class);
         $this->promotion = $this->container->get(RulePromotionService::class);
+        // Embedding po rozhodnutí se zařazuje jen u firmy se zapnutou AI (EmbeddingWriter).
+        $this->db->pdo()->prepare(
+            "UPDATE supplier SET ai_assist_enabled=1, ai_assist_scope='bank_tx,purchase_invoices' WHERE id=?"
+        )->execute([$this->supplierId]);
     }
 
     public function testCorrectionRecorderCoversOverrideRejectManualAndUnpostWithTenantScope(): void
@@ -159,6 +163,82 @@ final class E7LearningFlowTest extends BankPostingTestCase
         self::assertSame(0, $demoted['approved_streak']);
     }
 
+    public function testManualForcedPromotionOfFreshRuleIsLoggedAndAutoPosts(): void
+    {
+        $ruleId = $this->rule([
+            'name' => 'Vynucené', 'direction' => 'outgoing', 'counterparty_account' => '902101',
+            'debit_account_code' => '518', 'credit_account_code' => '221', 'mode' => 'suggest',
+        ]);
+        $this->db->pdo()->prepare(
+            "INSERT INTO auto_posting_policy (supplier_id, operation_type, level, updated_by)
+             VALUES (?, 'bank.rule.custom', 'auto', ?)
+             ON DUPLICATE KEY UPDATE level=VALUES(level), updated_by=VALUES(updated_by)"
+        )->execute([$this->supplierId, $this->userId]);
+        $fresh = $this->ruleRow($ruleId);
+        self::assertFalse(RulePromotionService::isCandidate($fresh));
+        self::assertNull($fresh['mode_set_manually_at']);
+
+        $promoted = $this->promotion->promote($this->supplierId, $ruleId, $this->userId);
+        self::assertSame('auto', $promoted['mode']);
+        self::assertNotNull($promoted['mode_set_manually_at']);
+        $events = array_values(array_filter(
+            $this->corrections->forRule($this->supplierId, $ruleId),
+            static fn (array $row): bool => $row['event_type'] === 'rule_promoted',
+        ));
+        self::assertCount(1, $events);
+        self::assertSame('manual_forced', $events[0]['reason']);
+        $log = $this->db->pdo()->prepare(
+            "SELECT payload FROM activity_log
+              WHERE supplier_id = ? AND action = 'bank_rule.promoted' AND entity_id = ?"
+        );
+        $log->execute([$this->supplierId, $ruleId]);
+        $payload = json_decode((string) $log->fetchColumn(), true);
+        self::assertTrue($payload['forced'] ?? null);
+        self::assertSame(0, $payload['hit_count'] ?? null);
+
+        $statement = $this->statement();
+        $tx = $this->transaction($statement, -1500, ['counterparty_account' => '902101']);
+        $res = $this->service->handleTransaction($tx, $this->userId);
+        self::assertSame('posted', $res['action'], 'Ručně povýšené pravidlo účtuje samo i bez historie.');
+
+        $demoted = $this->promotion->demote($this->supplierId, $ruleId, $this->userId, 'manual');
+        self::assertSame('suggest', $demoted['mode']);
+        self::assertNull($demoted['mode_set_manually_at']);
+    }
+
+    public function testCandidatePromotionHasNoForcedReasonAndAutoRuleWithoutManualFlagNeedsTrackRecord(): void
+    {
+        $this->db->pdo()->prepare(
+            "INSERT INTO auto_posting_policy (supplier_id, operation_type, level, updated_by)
+             VALUES (?, 'bank.rule.custom', 'auto', ?)
+             ON DUPLICATE KEY UPDATE level=VALUES(level), updated_by=VALUES(updated_by)"
+        )->execute([$this->supplierId, $this->userId]);
+        $templateRule = $this->rule([
+            'name' => 'Šablona', 'direction' => 'outgoing', 'counterparty_account' => '902201',
+            'debit_account_code' => '518', 'credit_account_code' => '221', 'mode' => 'auto',
+        ]);
+        $statement = $this->statement();
+        $tx = $this->transaction($statement, -1500, ['counterparty_account' => '902201']);
+        self::assertSame('suggested', $this->service->handleTransaction($tx, $this->userId)['action']);
+
+        $candidate = $this->rule([
+            'name' => 'Kandidát', 'direction' => 'outgoing', 'counterparty_account' => '902202',
+            'amount_min' => 100, 'amount_max' => 5000,
+            'debit_account_code' => '518', 'credit_account_code' => '221', 'mode' => 'suggest',
+        ]);
+        $this->db->pdo()->prepare('UPDATE bank_posting_rules SET hit_count=5, approved_streak=5 WHERE id=?')
+            ->execute([$candidate]);
+        $this->promotion->promote($this->supplierId, $candidate, $this->userId);
+        $events = array_values(array_filter(
+            $this->corrections->forRule($this->supplierId, $candidate),
+            static fn (array $row): bool => $row['event_type'] === 'rule_promoted',
+        ));
+        self::assertCount(1, $events);
+        self::assertNull($events[0]['reason']);
+        self::assertNotNull($this->ruleRow($candidate)['mode_set_manually_at']);
+        self::assertNull($this->ruleRow($templateRule)['mode_set_manually_at']);
+    }
+
     public function testUnpostDemotesAutoRuleWithoutChangingRejectMemory(): void
     {
         $ruleId = $this->rule([
@@ -206,6 +286,108 @@ final class E7LearningFlowTest extends BankPostingTestCase
         self::assertSame('suggest', $rule['mode']);
         self::assertSame('rule_mined', $this->corrections->forRule($this->supplierId, (int) $rule['id'])[0]['event_type']);
         self::assertSame(0, $miner->run($this->supplierId, 180, true)['created']);
+    }
+
+    public function testRuleMinerTreatsRuleLimitedToStatementAccountAsCovering(): void
+    {
+        $statement = $this->statement();
+        for ($i = 0; $i < 3; $i++) {
+            $tx = $this->transaction($statement, -1000 - $i, [
+                'counterparty_account' => '904011', 'counterparty_bank' => '0100',
+                'counterparty_name' => 'Testovací dodavatel', 'description' => 'Pravidelná služba',
+            ]);
+            $this->service->postManual($this->supplierId, $tx, [
+                'debit_account_code' => '518', 'credit_account_code' => '221',
+            ], $this->meta());
+        }
+        $ruleId = $this->rule([
+            'direction' => 'outgoing', 'message_contains' => 'pravidelna sluzba',
+            'debit_account_code' => '501', 'credit_account_code' => '221',
+        ]);
+        $other = $this->db->pdo();
+        $other->prepare(
+            "INSERT INTO supplier_bank_accounts (supplier_id, label, account_number, bank_code, bank_code_norm, currency, account_canonical, kind, source, is_active)
+             VALUES (?, '__TEST jiný účet', '3000000004', '0100', '0100', 'CZK', '3000000004', 'current', 'manual', 1)"
+        )->execute([$this->supplierId]);
+        $this->ruleRepo->update($this->supplierId, $ruleId, ['bank_account_id' => (int) $other->lastInsertId()]);
+        $miner = $this->container->get(RuleMiner::class);
+        self::assertSame(1, $miner->run($this->supplierId, 180, false)['proposed'], 'Pravidlo jiného vlastního účtu shluk nepokrývá.');
+
+        $own = $this->db->pdo()->prepare(
+            'SELECT a.id FROM supplier_bank_accounts a JOIN bank_statements s ON s.supplier_id = a.supplier_id
+              WHERE s.id = ? AND a.supplier_id = ? AND a.account_number = s.account_number'
+        );
+        $own->execute([$statement, $this->supplierId]);
+        $ownId = (int) $own->fetchColumn();
+        self::assertGreaterThan(0, $ownId);
+        $this->ruleRepo->update($this->supplierId, $ruleId, ['bank_account_id' => $ownId]);
+        $report = $miner->run($this->supplierId, 180, false);
+        self::assertSame(0, $report['proposed'], 'Pravidlo omezené na účet výpisu shluk pokrývá.');
+        self::assertSame(1, $report['skip_reasons']['covered_by_rule'] ?? 0);
+    }
+
+    public function testRuleMinerProposesWhenSameRuleIsLimitedToAnotherAccount(): void
+    {
+        $statement = $this->statement();
+        for ($i = 0; $i < 3; $i++) {
+            $tx = $this->transaction($statement, -1000 - $i, [
+                'counterparty_account' => '904012', 'counterparty_bank' => '0100',
+                'counterparty_name' => 'Testovací dodavatel', 'description' => 'Servis',
+            ]);
+            $this->service->postManual($this->supplierId, $tx, ['debit_account_code' => '518', 'credit_account_code' => '221'], $this->meta());
+        }
+        $ruleId = $this->rule([
+            'direction' => 'outgoing', 'counterparty_account' => '904012', 'counterparty_bank' => '0100',
+            'debit_account_code' => '518', 'credit_account_code' => '221',
+        ]);
+        $miner = $this->container->get(RuleMiner::class);
+        self::assertSame(1, $miner->run($this->supplierId, 180, false)['skip_reasons']['rule_exists'] ?? 0, 'Obecné pravidlo shluk už má.');
+
+        $this->ruleRepo->update($this->supplierId, $ruleId, ['bank_account_id' => $this->otherOwnAccount()]);
+        $report = $miner->run($this->supplierId, 180, false);
+        self::assertSame(1, $report['proposed'], 'Pravidlo jiného vlastního účtu není pravidlo pro tento shluk: ' . json_encode($report['skip_reasons']));
+    }
+
+    public function testRuleMinerClusterSpanningTwoAccountsIsNotCoveredByOneAccountRule(): void
+    {
+        $statement = $this->statement();
+        $other = $this->otherOwnAccount();
+        $otherStatement = $this->statement('3000000004', '0100');
+        foreach ([$statement, $statement, $otherStatement] as $i => $stmtId) {
+            $tx = $this->transaction($stmtId, -1000 - $i, [
+                'counterparty_account' => '904013', 'counterparty_bank' => '0100',
+                'counterparty_name' => 'Testovací dodavatel', 'description' => 'Pravidelná služba',
+            ]);
+            $this->service->postManual($this->supplierId, $tx, ['debit_account_code' => '518', 'credit_account_code' => '221'], $this->meta());
+        }
+        $ruleId = $this->rule([
+            'direction' => 'outgoing', 'message_contains' => 'pravidelna sluzba',
+            'debit_account_code' => '501', 'credit_account_code' => '221',
+        ]);
+        $miner = $this->container->get(RuleMiner::class);
+        self::assertSame(1, $miner->run($this->supplierId, 180, false)['skip_reasons']['covered_by_rule'] ?? 0, 'Obecné pravidlo pokryje pohyby obou účtů.');
+
+        $own = $this->db->pdo()->prepare(
+            'SELECT a.id FROM supplier_bank_accounts a JOIN bank_statements s ON s.supplier_id = a.supplier_id
+              WHERE s.id = ? AND a.supplier_id = ? AND a.account_number = s.account_number'
+        );
+        $own->execute([$statement, $this->supplierId]);
+        $ownId = (int) $own->fetchColumn();
+        self::assertGreaterThan(0, $ownId);
+        foreach ([$ownId => 'účtu prvních pohybů', $other => 'druhého účtu'] as $accountId => $label) {
+            $this->ruleRepo->update($this->supplierId, $ruleId, ['bank_account_id' => $accountId]);
+            self::assertSame(1, $miner->run($this->supplierId, 180, false)['proposed'], "Pravidlo {$label} shluk z obou účtů nepokryje.");
+        }
+    }
+
+    private function otherOwnAccount(): int
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO supplier_bank_accounts (supplier_id, label, account_number, bank_code, bank_code_norm, currency, account_canonical, kind, source, is_active)
+             VALUES (?, '__TEST jiný účet', '3000000004', '0100', '0100', 'CZK', '3000000004', 'current', 'manual', 1)"
+        )->execute([$this->supplierId]);
+        return (int) $pdo->lastInsertId();
     }
 
     public function testLearningStatsAreTenantScoped(): void

@@ -58,7 +58,7 @@ final class ClientResolverVatDicTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db      = $c->get(Connection::class);
             $this->clients = $c->get(ClientRepository::class);
         } catch (\Throwable $e) {
@@ -93,6 +93,7 @@ final class ClientResolverVatDicTest extends TestCase
         // ARES podle IČO: subjekt existuje, ale jako plátce NE (vlastní registrace zanikla
         // vstupem do skupiny) — přesně to, co ARES u člena skupiny vrací.
         $this->seedCache('ares_cache', 'ic', self::IC, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
             'found' => true,
             'data'  => [
                 'company_name' => 'Testovací odštěpný závod s.r.o.',
@@ -162,6 +163,31 @@ final class ClientResolverVatDicTest extends TestCase
     }
 
     /**
+     * Zahraniční firma registrovaná v ČR: karta má české DIČ, doklad vrátil v `dic`
+     * DIČ domovského státu a české jen mezi `vat_ids`. Karta se musí najít přes
+     * kterékoli DIČ z dokladu, jinak vznikne duplicitní karta s cizím DIČ.
+     */
+    public function testCardIsMatchedByAnyReturnedVatId(): void
+    {
+        $existingId = $this->clients->create([
+            'company_name' => 'Musterfirma GmbH',
+            'dic'          => 'CZ68400001',
+            'country_iso2' => 'DE',
+            'city'         => 'Berlin',
+        ], $this->supplierId);
+
+        $result = $this->resolver->resolveVendor([
+            'company_name' => 'Musterfirma GmbH, organizační složka',
+            'dic'          => 'DE999999999',
+            'vat_ids'      => ['DE999999999', 'CZ 684 00 001'],
+            'country_iso2' => 'DE',
+        ], $this->supplierId);
+
+        self::assertFalse($result['created']);
+        self::assertSame($existingId, $result['id']);
+    }
+
+    /**
      * Kontrolní protiklad k témuž dokladu: BEZ `vat_dic` (tak, jak extrakce vracela
      * dosud) zůstává výsledek dnešní — ARES negativum u shodného DIČ je konečné.
      * Tím je doložené, že rozdíl dělá právě „DIČ k DPH", ne jiná změna v okolí.
@@ -185,6 +211,91 @@ final class ClientResolverVatDicTest extends TestCase
 
         self::assertSame($existingId, $result['id']);
         self::assertFalse($result['is_vat_payer']);
+    }
+
+    public function testIcoOnlyGroupMemberUpgradesExistingNonPayer(): void
+    {
+        $ic = '00000000';
+        $this->seedActiveGroupMember($ic, 'Syntetický člen skupiny');
+        $existingId = $this->clients->create([
+            'company_name' => 'Syntetický člen skupiny',
+            'ic' => $ic,
+            'dic' => 'CZ00000000',
+            'street' => 'Testovací 1', 'city' => 'Vzorov', 'zip' => '00000',
+        ], $this->supplierId);
+        $this->clients->setVatPayer($existingId, false);
+
+        $result = $this->resolver->resolveVendor(['ic' => $ic], $this->supplierId);
+
+        self::assertFalse($result['created']);
+        self::assertSame($existingId, $result['id']);
+        self::assertTrue($result['is_vat_payer']);
+        self::assertSame(1, (int) $this->column('is_vat_payer', $existingId));
+        self::assertSame('CZ699000000', $this->column('dic', $existingId), 'Karta plátce nesmí do KH nést zaniklé vlastní DIČ člena skupiny.');
+    }
+
+    public function testGroupMemberKeepsManuallyEnteredForeignDic(): void
+    {
+        $ic = '00000000';
+        $this->seedActiveGroupMember($ic, 'Syntetický člen skupiny');
+        $existingId = $this->clients->create([
+            'company_name' => 'Syntetický člen skupiny',
+            'ic' => $ic,
+            'dic' => 'SK1234567890',
+            'street' => 'Testovací 1', 'city' => 'Vzorov', 'zip' => '00000',
+        ], $this->supplierId);
+
+        $result = $this->resolver->resolveVendor(['ic' => $ic], $this->supplierId);
+
+        self::assertSame($existingId, $result['id']);
+        self::assertTrue($result['is_vat_payer']);
+        self::assertSame('SK1234567890', $this->column('dic', $existingId), 'Jiné ručně zadané DIČ se nepřepisuje.');
+    }
+
+    public function testActiveGroupWithoutGroupDicTakesVatDicFromDocument(): void
+    {
+        $ic = '00000000';
+        $this->seedActiveGroupMember($ic, 'Syntetický člen skupiny', '');
+
+        $result = $this->resolver->resolveVendor(['ic' => $ic, 'dic' => 'CZ00000000', 'vat_dic' => 'CZ699000000'], $this->supplierId);
+
+        self::assertTrue($result['created']);
+        self::assertTrue($result['is_vat_payer']);
+        self::assertSame('CZ699000000', $this->column('dic', $result['id']), 'Karta plátce nesmí vzniknout bez DIČ, když ho doklad uvádí.');
+    }
+
+    public function testDifferentIcosSharingGroupDicRemainSeparateCards(): void
+    {
+        $ids = [];
+        foreach (['00000000', '00000001'] as $ic) {
+            $this->seedActiveGroupMember($ic, 'Syntetický člen ' . $ic);
+            $result = $this->resolver->resolveVendor(['ic' => $ic, 'dic' => 'CZ699000000'], $this->supplierId);
+            self::assertTrue($result['created']);
+            self::assertTrue($result['is_vat_payer']);
+            self::assertSame('CZ699000000', $this->column('dic', $result['id']));
+            $ids[$ic] = $result['id'];
+        }
+        self::assertNotSame($ids['00000000'], $ids['00000001']);
+
+        foreach ($ids as $ic => $id) {
+            $result = $this->resolver->resolveVendor(['ic' => $ic, 'dic' => 'CZ699000000'], $this->supplierId);
+            self::assertFalse($result['created']);
+            self::assertSame($id, $result['id']);
+        }
+    }
+
+    /** Cache vzniká stejnou normalizací jako čerstvá odpověď registru, bez HTTP. */
+    private function seedActiveGroupMember(string $ic, string $name, string $groupDic = 'CZ699000000'): void
+    {
+        $ares = new AresClient(new Config([]), $this->db, new NullLogger());
+        $data = (new \ReflectionMethod(AresClient::class, 'normalize'))->invoke($ares, [
+            'ico' => $ic, 'obchodniJmeno' => $name, 'dicSkDph' => $groupDic,
+            'seznamRegistraci' => ['stavZdrojeDph' => 'NEEXISTUJICI', 'stavZdrojeSkDph' => 'AKTIVNI'],
+        ]);
+        $this->seedCache('ares_cache', 'ic', $ic, [
+            'normalization_version' => AresClient::NORMALIZATION_VERSION,
+            'found' => true, 'data' => $data,
+        ]);
     }
 
     /** @param array<string,mixed> $payload */

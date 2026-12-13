@@ -40,6 +40,14 @@ final class CatalogImportReaderTest extends TestCase
         self::assertSame(['000013', '=1+1', '100'], $rows[3]);
     }
 
+    public function testRowLimitIsCallerParameter(): void
+    {
+        $path = $this->file("sku\n001\n002\n003\n");
+        self::assertCount(4, iterator_to_array((new CatalogImportReader())->rows($path, 'csv', [], 0, 3)));
+        $this->expectExceptionMessage('import_too_many_rows');
+        iterator_to_array((new CatalogImportReader())->rows($path, 'csv', [], 0, 2));
+    }
+
     public function testLegacyEncodingIsExplicitAndConverted(): void
     {
         $path = $this->file(iconv('UTF-8', 'Windows-1250', "sku;nazev\n001;Žluťoučký\n"));
@@ -66,6 +74,22 @@ final class CatalogImportReaderTest extends TestCase
             }
         }
         self::assertSame(10001, $count);
+    }
+
+    public function testXlsxFormulaCellReadsStoredResultNotFormulaText(): void
+    {
+        $book = new Spreadsheet();
+        $sheet = $book->getActiveSheet();
+        $sheet->setCellValue('A1', 'price');
+        $sheet->setCellValue('A2', 3);
+        $sheet->setCellValue('B2', '=A2*26');
+        $path = $this->file();
+        $writer = new Xlsx($book);
+        $writer->setPreCalculateFormulas(true);
+        $writer->save($path);
+        $book->disconnectWorksheets();
+        $rows = iterator_to_array((new CatalogImportReader())->rows($path, 'xlsx'));
+        self::assertSame(['3', '78'], $rows[2]);
     }
 
     public function testXlsxCrossesChunkBoundaryAndNeverEvaluatesFormula(): void

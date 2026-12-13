@@ -14,6 +14,7 @@ use MyInvoice\Service\Cron\CronDispatcher;
 use MyInvoice\Service\Cron\CronHealth;
 use MyInvoice\Service\Cron\CronJobGate;
 use MyInvoice\Service\Cron\CronScheduleMode;
+use MyInvoice\Service\ProcessSpawnSupport;
 use MyInvoice\Service\System\Schema\SchemaIntegrityService;
 use MyInvoice\Service\Update\VersionService;
 use PDO;
@@ -69,7 +70,7 @@ final class EnvironmentCheckService
      * @var list<string>
      */
     public const PREFLIGHT_CHECKS = [
-        'php_version', 'php_extensions', 'php_extensions_optional',
+        'php_version', 'php_extensions', 'php_extensions_optional', 'process_spawn',
         'memory_limit', 'upload_limits', 'date_timezone', 'timezone_alignment', 'opcache', 'app_url',
         'db_version', 'db_charset', 'db_max_allowed_packet', 'db_sql_mode',
         'redis', 'disk_space', 'writable_paths', 'migrations_pending',
@@ -121,26 +122,51 @@ final class EnvironmentCheckService
         $facts  = $this->facts();
         $checks = $this->evaluate($facts, $onlyIds, $isSetupPreflight);
 
+        return [
+            'generated_at' => date(\DateTimeInterface::ATOM),
+            'summary'      => self::summary($checks),
+            'checks'       => $checks,
+            'facts'        => $facts,
+        ];
+    }
+
+    /**
+     * Report pro spravovanou instalaci: disk hlídá provozovatel, zákazník ho neřeší,
+     * takže kontrola nesmí ani zhoršit verdikt.
+     *
+     * @param array<string,mixed> $report
+     * @return array<string,mixed>
+     */
+    public static function withoutDiskSpace(array $report): array
+    {
+        $report['checks'] = array_values(array_filter(
+            $report['checks'],
+            static fn (array $check): bool => $check['id'] !== 'disk_space',
+        ));
+        $report['summary'] = self::summary($report['checks']);
+        unset($report['facts']['storage']['free_bytes'], $report['facts']['storage']['total_bytes']);
+        return $report;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $checks
+     * @return array{status:string,ok:int,warn:int,fail:int,skip:int}
+     */
+    private static function summary(array $checks): array
+    {
         $counts = [self::STATUS_OK => 0, self::STATUS_WARN => 0, self::STATUS_FAIL => 0, self::STATUS_SKIP => 0];
         foreach ($checks as $check) {
             $counts[$check['status']] = ($counts[$check['status']] ?? 0) + 1;
         }
 
-        $overall = $counts[self::STATUS_FAIL] > 0
-            ? self::STATUS_FAIL
-            : ($counts[self::STATUS_WARN] > 0 ? self::STATUS_WARN : self::STATUS_OK);
-
         return [
-            'generated_at' => date(\DateTimeInterface::ATOM),
-            'summary'      => [
-                'status' => $overall,
-                'ok'     => $counts[self::STATUS_OK],
-                'warn'   => $counts[self::STATUS_WARN],
-                'fail'   => $counts[self::STATUS_FAIL],
-                'skip'   => $counts[self::STATUS_SKIP],
-            ],
-            'checks' => $checks,
-            'facts'  => $facts,
+            'status' => $counts[self::STATUS_FAIL] > 0
+                ? self::STATUS_FAIL
+                : ($counts[self::STATUS_WARN] > 0 ? self::STATUS_WARN : self::STATUS_OK),
+            'ok'     => $counts[self::STATUS_OK],
+            'warn'   => $counts[self::STATUS_WARN],
+            'fail'   => $counts[self::STATUS_FAIL],
+            'skip'   => $counts[self::STATUS_SKIP],
         ];
     }
 
@@ -252,6 +278,7 @@ final class EnvironmentCheckService
             'missing_required' => $missing,
             'missing_optional' => $missingOptional,
             'sodium_fallback'  => !extension_loaded('sodium') && class_exists(\ParagonIE_Sodium_Compat::class),
+            'process_spawn_disabled' => ProcessSpawnSupport::disabledFunctions(),
             'ini'              => [
                 'memory_limit'        => (string) ini_get('memory_limit'),
                 'max_execution_time'  => (string) ini_get('max_execution_time'),
@@ -438,6 +465,7 @@ final class EnvironmentCheckService
             'oldest_ok_age_sec' => null,
             'jobs'              => 0,
             'stale'             => [],
+            'failing'           => [],
             'inactive'          => [],
             'idle'              => [],
             'scheduler_down'    => null,
@@ -499,7 +527,7 @@ final class EnvironmentCheckService
      * @param array<string,string> $inactive skript => důvod nečinnosti
      * @param list<string> $gatedScripts skripty, které dispatcher spouští jen když mají práci
      * @param string $mode {@see CronScheduleMode}
-     * @return array{oldest_ok_age_sec:?int,stale:list<string>,idle:list<string>,scheduler_down:?string}
+     * @return array{oldest_ok_age_sec:?int,stale:list<string>,failing:list<string>,idle:list<string>,scheduler_down:?string}
      */
     public static function classifyCronHeartbeats(
         array $rows,
@@ -516,6 +544,7 @@ final class EnvironmentCheckService
 
         $oldest  = null;
         $stale   = [];
+        $failing = [];
         $idle    = [];
         $running = 0;
 
@@ -525,7 +554,8 @@ final class EnvironmentCheckService
                 continue;
             }
 
-            $lastOk = $row['last_ok_at'] ?? $row['last_tick_at'] ?? null;
+            $lastTick = $row['last_tick_at'] ?? null;
+            $lastOk = $row['last_ok_at'] ?? $lastTick;
             if ($lastOk === null) {
                 continue;
             }
@@ -550,6 +580,7 @@ final class EnvironmentCheckService
                 (int) $job['max_age_hours'] * 3600,
                 in_array($script, $gatedScripts, true),
                 $dispatcherAlive,
+                ageSecSinceTick: $lastTick !== null ? $now - (int) strtotime((string) $lastTick) : null,
             );
 
             if ($health === CronHealth::IDLE) {
@@ -557,6 +588,8 @@ final class EnvironmentCheckService
             } elseif ($health === CronHealth::OVERDUE || $health === CronHealth::OVERDUE_AND_FAILING) {
                 $stale[] = $script;
                 continue;
+            } elseif ($health === CronHealth::FAILING) {
+                $failing[] = $script;
             }
             $running++;
         }
@@ -564,6 +597,7 @@ final class EnvironmentCheckService
         return [
             'oldest_ok_age_sec' => $oldest,
             'stale'             => $stale,
+            'failing'           => $failing,
             'idle'              => $idle,
             'scheduler_down'    => CronHealth::schedulerDown($mode, $dispatcherAlive, count($stale), $running),
         ];
@@ -582,10 +616,12 @@ final class EnvironmentCheckService
     public static function cronHealthCheck(array $cron): array
     {
         $stale     = array_values((array) ($cron['stale'] ?? []));
+        $failing   = array_values((array) ($cron['failing'] ?? []));
         $inactive  = (array) ($cron['inactive'] ?? []);
         $scheduler = is_string($cron['scheduler_down'] ?? null) ? $cron['scheduler_down'] : null;
         $meta = [
             'stale'          => $stale,
+            'failing'        => $failing,
             'inactive'       => $inactive,
             'idle'           => array_values((array) ($cron['idle'] ?? [])),
             'scheduler_down' => $scheduler,
@@ -609,16 +645,18 @@ final class EnvironmentCheckService
             );
         }
 
+        $onlyFailing = $stale === [] && $failing !== [];
         return self::check(
             'cron_health',
-            $stale === [] ? self::STATUS_OK : self::STATUS_FAIL,
-            implode(', ', array_slice($stale, 0, 8)),
+            $stale === [] && $failing === [] ? self::STATUS_OK : self::STATUS_FAIL,
+            implode(', ', array_slice($onlyFailing ? $failing : $stale, 0, 8)),
             // Ne plochých 26 hodin: měsíční úloha se za dvanáct dní nezasekla.
             // Interval si nese každá úloha v katalogu sama.
-            'každá aktivní úloha proběhla ve svém intervalu',
+            $onlyFailing ? 'jobs_successful' : 'každá aktivní úloha proběhla ve svém intervalu',
             '999_Reseni_problemu',
             $meta,
             $info,
+            $onlyFailing ? 'failing' : '',
         );
     }
 
@@ -675,6 +713,19 @@ final class EnvironmentCheckService
                 'missing'          => array_values($missingOpt),
                 'sodium_fallback'  => (bool) ($php['sodium_fallback'] ?? false),
             ]
+        );
+
+        // Webové PHP musí smět spouštět procesy, jinak se nerozběhne žádná úloha
+        // na pozadí (importy, exporty, ruční spuštění cronu, aktualizace). CLI
+        // php.ini to často povoluje, takže crony z crontabu problém zakryjí.
+        $spawnDisabled = $php['process_spawn_disabled'] ?? null;
+        $checks[] = $this->check(
+            'process_spawn',
+            !is_array($spawnDisabled) ? self::STATUS_SKIP : ($spawnDisabled === [] ? self::STATUS_OK : self::STATUS_FAIL),
+            is_array($spawnDisabled) ? implode(', ', $spawnDisabled) : '?',
+            implode(', ', ProcessSpawnSupport::requiredFunctions((string) ($system['os'] ?? PHP_OS_FAMILY))),
+            '04_Instalace_Nativni',
+            ['disabled' => is_array($spawnDisabled) ? array_values($spawnDisabled) : []]
         );
 
         $memory = self::iniBytes((string) ($ini['memory_limit'] ?? ''));
@@ -737,11 +788,12 @@ final class EnvironmentCheckService
         );
 
         $validateTs = (string) ($ini['opcache.validate_timestamps'] ?? '1');
+        $dockerUpdate = ($system['environment'] ?? null) === 'docker';
         $checks[] = $this->check(
             'opcache_validate_timestamps',
-            !$opcacheOn || $validateTs === '1' ? self::STATUS_OK : self::STATUS_WARN,
-            $validateTs === '1' ? 'zapnuto' : 'vypnuto',
-            'zapnuto, nebo restart PHP po každé aktualizaci',
+            !$opcacheOn || $validateTs === '1' || $dockerUpdate ? self::STATUS_OK : self::STATUS_WARN,
+            $validateTs === '1' ? 'zapnuto' : ($dockerUpdate ? 'container_recreated' : 'vypnuto'),
+            $dockerUpdate ? 'container_recreated' : 'zapnuto, nebo restart PHP po každé aktualizaci',
             '102_Aktualizace'
         );
 
@@ -810,20 +862,7 @@ final class EnvironmentCheckService
         );
 
         // --- Úložiště ---
-        $free = $store['free_bytes'] ?? null;
-        $freeStatus = self::STATUS_SKIP;
-        if (is_int($free)) {
-            $freeStatus = $free < self::CRIT_FREE_BYTES
-                ? self::STATUS_FAIL
-                : ($free < self::MIN_FREE_BYTES ? self::STATUS_WARN : self::STATUS_OK);
-        }
-        $checks[] = $this->check(
-            'disk_space',
-            $freeStatus,
-            is_int($free) ? self::humanBytes($free) : '?',
-            '>= ' . self::humanBytes(self::MIN_FREE_BYTES),
-            '999_Reseni_problemu'
-        );
+        $checks[] = self::diskSpaceCheck($store['free_bytes'] ?? null, $store['total_bytes'] ?? null);
 
         $logBytes = $store['log_bytes'] ?? null;
         $checks[] = $this->check(
@@ -884,6 +923,21 @@ final class EnvironmentCheckService
             );
         }
 
+        // Globální číselníky ze seedů migrací. Prázdný migrate.php nevrátí (migrace
+        // jsou evidované jako proběhlé), vrátí ho restore-global-seeds.php.
+        $emptyCodebooks = $this->guard(
+            fn () => (new GlobalSeedRestorer($this->db->pdo(), Bootstrap::rootDir() . '/db/migrations'))->emptyCodebooks(),
+            null,
+        );
+        $checks[] = $this->check(
+            'global_codebooks',
+            $emptyCodebooks === null ? self::STATUS_SKIP : ($emptyCodebooks === [] ? self::STATUS_OK : self::STATUS_FAIL),
+            $emptyCodebooks === null ? '?' : implode(', ', $emptyCodebooks),
+            '',
+            '999_Reseni_problemu',
+            ['empty' => $emptyCodebooks ?? []]
+        );
+
         $checks[] = self::cronHealthCheck((array) ($runtime['cron'] ?? []));
 
         // --- Provozní hygiena ---
@@ -926,6 +980,26 @@ final class EnvironmentCheckService
             'info a výš v produkci',
             '101_Bezpecnost'
         );
+
+        // --- Přihlášení přes poskytovatele identity ---
+        // Neúplně nastavený poskytovatel se nezapne (OidcProviderRegistry), tady se
+        // ukáže proč. Bez prefixu __Host- může cookie s vazbou přihlášení podvrhnout
+        // sesterská subdoména a vnutit prohlížeči přihlášení do cizího účtu.
+        if ((bool) $this->config->get('auth.oidc.enabled', false)) {
+            $oidc = new \MyInvoice\Service\Auth\Oidc\OidcProviderRegistry($this->config);
+            $errors = $oidc->configurationErrors();
+            $enabled = array_keys($oidc->enabled());
+            $hostCookie = str_starts_with((string) $this->config->get('session.cookie_name', '__Host-myinvoice_session'), '__Host-');
+            $checks[] = $this->check(
+                'oidc_config',
+                $errors !== [] ? self::STATUS_FAIL : ($hostCookie ? self::STATUS_OK : self::STATUS_WARN),
+                $errors !== []
+                    ? implode('; ', array_map(static fn ($id, $msg) => $id . ': ' . $msg, array_keys($errors), $errors))
+                    : ($enabled === [] ? 'žádný poskytovatel' : implode(', ', $enabled) . ($hostCookie ? '' : ' (cookie bez __Host-)')),
+                'poskytovatelé nastavení, session cookie s prefixem __Host-',
+                '101_Bezpecnost',
+            );
+        }
 
         // --- Verze aplikace ---
         // Sahá na cache aktualizací (a přes ni potenciálně po síti), takže se
@@ -990,6 +1064,30 @@ final class EnvironmentCheckService
             $check['variant'] = $variant;
         }
         return $check;
+    }
+
+    /**
+     * Stav určuje jen volné místo, celková velikost svazku je informace.
+     *
+     * @return array<string,mixed>
+     */
+    public static function diskSpaceCheck(mixed $free, mixed $total): array
+    {
+        $status = self::STATUS_SKIP;
+        if (is_int($free)) {
+            $status = $free < self::CRIT_FREE_BYTES
+                ? self::STATUS_FAIL
+                : ($free < self::MIN_FREE_BYTES ? self::STATUS_WARN : self::STATUS_OK);
+        }
+        return self::check(
+            'disk_space',
+            $status,
+            is_int($free) ? self::humanBytes($free) : '?',
+            '>= ' . self::humanBytes(self::MIN_FREE_BYTES),
+            '999_Reseni_problemu',
+            [],
+            is_int($total) ? self::humanBytes($total) : '',
+        );
     }
 
     /**

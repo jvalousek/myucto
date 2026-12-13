@@ -9,6 +9,8 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\TaxSubmissionRepository;
+use MyInvoice\Security\ClientTaxSubmissionPolicy;
+use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Service\License\TaxSubmissionAccess;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -47,7 +49,7 @@ final class TaxSubmissionListFilterTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $this->container = Bootstrap::buildApp()->getContainer();
+            $this->container = Bootstrap::buildContainer();
             $this->db   = $this->container->get(Connection::class);
             $this->repo = $this->container->get(TaxSubmissionRepository::class);
         } catch (\Throwable $e) {
@@ -221,7 +223,7 @@ final class TaxSubmissionListFilterTest extends TestCase
     // ── Akce ───────────────────────────────────────────────────────────────────
 
     /** @return array{0:int,1:array<string,mixed>} */
-    private function callList(array $query): array
+    private function callList(array $query, bool $client = false): array
     {
         $action = $this->container->get(\MyInvoice\Action\Report\TaxSubmissionAction::class);
         $request = (new ServerRequestFactory())
@@ -229,6 +231,10 @@ final class TaxSubmissionListFilterTest extends TestCase
             ->withQueryParams($query)
             ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
             ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'admin']);
+        if ($client) {
+            $request = $request->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
+                ->withAttribute('auth.effective_role', new EffectiveRole(0, 'Klient podání', 'client', true, ['reports.submissions' => 1]));
+        }
         $response = $action->list($request, (new ResponseFactory())->createResponse());
         return [
             $response->getStatusCode(),
@@ -242,6 +248,35 @@ final class TaxSubmissionListFilterTest extends TestCase
         self::assertSame(422, $status);
         self::assertSame('validation_failed', $body['error']['code'] ?? null);
         self::assertArrayNotHasKey('data', $body, 'Neplatný filtr nesmí vrátit plný seznam.');
+    }
+
+    public function testClientScopeAppliesToSqlPagesCountsStatsAndHostileFilters(): void
+    {
+        [$status, $before] = $this->callList([], true);
+        self::assertSame(200, $status);
+        foreach (ClientTaxSubmissionPolicy::FORM_CODES as $form) {
+            $this->seed($form, 1, 'downloaded');
+        }
+        $this->seed(self::PAID_FORM, 1, 'downloaded');
+        $this->seed('dpzvd6', 1, 'downloaded');
+
+        [$status, $body] = $this->callList(['limit' => '2'], true);
+        self::assertSame(200, $status);
+        self::assertCount(2, $body['data'], 'Nepovolené výkazy nesmějí zkrátit stránku filtrováním až v PHP.');
+        self::assertSame($before['meta']['total'] + 3, $body['meta']['total']);
+        self::assertSame($before['meta']['stats']['total'] + 3, $body['meta']['stats']['total']);
+        foreach ($body['data'] as $row) {
+            self::assertContains($row['form_code'], ClientTaxSubmissionPolicy::FORM_CODES);
+        }
+        self::assertSame([], array_diff($body['meta']['form_codes'], ClientTaxSubmissionPolicy::FORM_CODES));
+
+        foreach ([['scope' => 'payroll'], ['form_code' => self::PAID_FORM]] as $query) {
+            [$status, $filtered] = $this->callList($query, true);
+            self::assertSame(200, $status);
+            self::assertSame([], $filtered['data']);
+            self::assertSame(0, $filtered['meta']['total']);
+            self::assertSame([], array_diff($filtered['meta']['form_codes'], ClientTaxSubmissionPolicy::FORM_CODES));
+        }
     }
 
     public function testListReturnsPageWithTotalAndStats(): void
@@ -272,6 +307,37 @@ final class TaxSubmissionListFilterTest extends TestCase
         );
     }
 
+    /**
+     * Mzdová vyúčtování mají vlastní záložku pod Mzdami a mezi daněmi se
+     * nepletou — včetně dlaždic a nabídky výkazů, které na rozsah obrazovky
+     * musí slyšet stejně jako na licenci.
+     */
+    public function testScopeSeparatesPayrollStatementsFromTaxReturns(): void
+    {
+        $this->seed('dpzvd6', 1, 'downloaded');
+        $this->seed('dphdp3', 1, 'downloaded');
+
+        [$status, $payroll] = $this->callList(['scope' => 'payroll', 'limit' => '200']);
+        self::assertSame(200, $status);
+        self::assertNotEmpty($payroll['data']);
+        foreach ($payroll['data'] as $row) {
+            self::assertContains($row['form_code'], ['dpzvd6', 'dpsvd2']);
+        }
+        self::assertNotContains('dphdp3', $payroll['meta']['form_codes']);
+        self::assertSame($payroll['meta']['total'], $payroll['meta']['stats']['total']);
+
+        [, $tax] = $this->callList(['scope' => 'tax', 'limit' => '200']);
+        self::assertNotContains('dpzvd6', array_column($tax['data'], 'form_code'));
+        self::assertNotContains('dpzvd6', $tax['meta']['form_codes']);
+        self::assertContains('dphdp3', $tax['meta']['form_codes']);
+
+        [, $all] = $this->callList(['limit' => '200']);
+        self::assertContains('dpzvd6', $all['meta']['form_codes'], 'Bez rozsahu zůstává archiv celý.');
+
+        [$invalid] = $this->callList(['scope' => 'mzdy']);
+        self::assertSame(422, $invalid);
+    }
+
     /** Obohacení o pokusy a artefakty běží jen nad stránkou, ne nad celým archivem. */
     public function testEnrichmentIsBoundToThePage(): void
     {
@@ -285,4 +351,38 @@ final class TaxSubmissionListFilterTest extends TestCase
             self::assertArrayHasKey('artifacts', $row);
         }
     }
+    public function testExactSubmissionFilterFindsOlderRowAndPreservesTenantLicenseAndPaging(): void
+    {
+        $target = $this->seed('dphdp3', 1, 'submitted');
+        $this->db->pdo()->prepare('UPDATE tax_submissions SET generated_at = ? WHERE id = ?')
+            ->execute(['2001-01-01 00:00:00', $target]);
+        $this->seed('dphdp3', 2, 'submitted');
+        $paid = $this->seed(self::PAID_FORM, 1, 'downloaded');
+        $filters = ['submission_id' => $target];
+        $rows = $this->repo->list($this->supplierId, $filters, 1, 0);
+        self::assertSame([$target], array_column($rows, 'id'));
+        self::assertSame(1, $this->repo->countList($this->supplierId, $filters));
+        self::assertSame([], $this->repo->list($this->supplierId, $filters, 1, 1));
+        self::assertSame([], $this->repo->list($this->supplierId + 1000, $filters));
+        self::assertSame(0, $this->repo->countList($this->supplierId + 1000, $filters));
+        $restricted = ['submission_id' => $paid, 'allowed_form_codes' => TaxSubmissionAccess::freeFormCodes()];
+        self::assertSame([], $this->repo->list($this->supplierId, $restricted));
+        self::assertSame(0, $this->repo->countList($this->supplierId, $restricted));
+        [$status, $body] = $this->callList(['submission_id' => (string) $target]);
+        self::assertSame(200, $status);
+        self::assertSame([$target], array_column($body['data'], 'id'));
+        self::assertSame(1, $body['meta']['total']);
+        self::assertSame($this->repo->listStats($this->supplierId)['total'], $this->repo->listStats($this->supplierId, $filters)['total']);
+    }
+
+    public function testInvalidSubmissionIdCannotSilentlyShowEntireArchive(): void
+    {
+        foreach (['0', '-1', '1abc', '1.5', '', '999999999999999999999999', ['1']] as $id) {
+            [$status, $body] = $this->callList(['submission_id' => $id]);
+            self::assertSame(422, $status);
+            self::assertSame('validation_failed', $body['error']['code'] ?? null);
+            self::assertArrayNotHasKey('data', $body);
+        }
+    }
+
 }

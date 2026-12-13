@@ -9,6 +9,9 @@ use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Service\Accounting\Assets\DisposalResiduals;
+use MyInvoice\Service\Tax\Return\BookedAccountingDepreciation;
+use MyInvoice\Service\Tax\Return\SecuritiesSaleCostLimit;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Log\LoggerInterface;
@@ -21,7 +24,8 @@ use Psr\Log\LoggerInterface;
  *
  * Vrací: (a) rozdíl daňových a účetních odpisů roku (úprava základu daně),
  * (b) vyřazený majetek roku s daňovou/účetní zůstatkovou cenou a klasifikací
- * daňové uznatelnosti ZC (§24/2/b, §25/1/o, §24/2/c+l ZDP), (c) informativní
+ * daňové uznatelnosti ZC (§24/2/b, §25/1/o, §24/2/c+l ZDP), (b2) prodané podíly
+ * a cenné papíry proti příjmům z prodeje (§24/2/w ZDP), (c) informativní
  * zůstatky dohadných účtů 388/389 a kurzové rozdíly 563/663 z přecenění.
  */
 final class TaxBaseReportAction
@@ -57,8 +61,11 @@ final class TaxBaseReportAction
                     'starts_on' => (string) $period['starts_on'],
                     'ends_on'   => (string) $period['ends_on'],
                 ],
-                'depreciation' => $this->depreciationDiff($supplierId, $fiscalYear),
+                'depreciation' => $this->depreciationDiff($supplierId, $fiscalYear, $period),
                 'disposals'    => $this->disposals($supplierId, $period),
+                // Stejná čísla, se kterými počítá ř. 40 přiznání DPPO (§ 24/2/w ZDP).
+                'securities'   => (new SecuritiesSaleCostLimit($this->db))
+                    ->forPeriod($supplierId, (string) $period['starts_on'], (string) $period['ends_on']),
                 'info'         => $this->infoBalances($supplierId, $period),
                 'note'         => 'Evidenční podklad pro přiznání DPPO — systém nic neúčtuje; splatná daň '
                     . '(MD 591 / D 341) se účtuje ručním zápisem.',
@@ -73,29 +80,30 @@ final class TaxBaseReportAction
 
     /**
      * (a) Σ daňových vs. účetních odpisů roku. Kladný rozdíl (daňové > účetní)
-     * = snížení základu daně, záporný = zvýšení (§24/2/a, §23/3 ZDP).
+     * = snížení základu daně, záporný = zvýšení (§24/2/a, §23/3 ZDP). Účetní odpisy
+     * jsou ty v knihách, stejně jako v přiznání DPPO ({@see BookedAccountingDepreciation}).
      *
-     * @return array{tax_total:float, accounting_total:float, difference:float, note:string}
+     * @param array<string,mixed> $period
+     * @return array{tax_total:float, accounting_total:float, difference:float, warnings:list<string>, note:string}
      */
-    private function depreciationDiff(int $supplierId, int $fiscalYear): array
+    private function depreciationDiff(int $supplierId, int $fiscalYear, array $period): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT kind, COALESCE(SUM(amount), 0) AS total
+            "SELECT COALESCE(SUM(amount), 0)
                FROM depreciation_entries
-              WHERE supplier_id = ? AND fiscal_year = ?
-              GROUP BY kind'
+              WHERE supplier_id = ? AND fiscal_year = ? AND kind = 'tax'"
         );
         $stmt->execute([$supplierId, $fiscalYear]);
-        $sums = ['tax' => 0.0, 'accounting' => 0.0];
-        foreach ($stmt->fetchAll() as $row) {
-            $sums[(string) $row['kind']] = (float) $row['total'];
-        }
-        $diff = round($sums['tax'] - $sums['accounting'], 2);
+        $booked = (new BookedAccountingDepreciation($this->db))
+            ->forPeriod($supplierId, $fiscalYear, (string) $period['starts_on'], (string) $period['ends_on']);
+        $tax = round((float) $stmt->fetchColumn() + $booked['tax_taken_over'], 2);
+        $diff = round($tax - $booked['total'], 2);
 
         return [
-            'tax_total'        => round($sums['tax'], 2),
-            'accounting_total' => round($sums['accounting'], 2),
+            'tax_total'        => $tax,
+            'accounting_total' => $booked['total'],
             'difference'       => $diff,
+            'warnings'         => BookedAccountingDepreciation::warnings($booked),
             'note'             => $diff >= 0
                 ? 'Daňové odpisy převyšují účetní o ' . number_format($diff, 2, ',', ' ') . ' Kč — základ daně se snižuje.'
                 : 'Účetní odpisy převyšují daňové o ' . number_format(-$diff, 2, ',', ' ') . ' Kč — základ daně se zvyšuje.',
@@ -103,75 +111,37 @@ final class TaxBaseReportAction
     }
 
     /**
-     * (b) Majetek vyřazený v období: daňová ZC (poslední daňový odpisový řádek,
-     * fallback vstupní cena + TZ − opening), účetní ZC z deníku (debetní 5xx řádky
-     * zápisu asset_disposal) a klasifikace daňové uznatelnosti ZC dle ZDP.
+     * (b) Majetek vyřazený v období: účetní a daňová ZC ze {@see DisposalResiduals}
+     * (stejné hodnoty, se kterými počítá přiznání DPPO; daňová ZC může být neznámá = null)
+     * a klasifikace daňové uznatelnosti ZC dle ZDP.
      *
      * @return list<array<string,mixed>>
      */
     private function disposals(int $supplierId, array $period): array
     {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT a.id, a.inventory_number, a.name, a.disposal_date, a.disposal_type, a.disposal_price,
-                    a.input_price, a.opening_tax_amount,
-                    (SELECT COALESCE(SUM(ai.amount), 0) FROM asset_improvements ai
-                      WHERE ai.supplier_id = a.supplier_id AND ai.asset_id = a.id) AS improvements_total,
-                    (SELECT de.residual_value_end FROM depreciation_entries de
-                      WHERE de.supplier_id = a.supplier_id AND de.asset_id = a.id AND de.kind = \'tax\'
-                      ORDER BY de.fiscal_year DESC LIMIT 1) AS tax_residual,
-                    (SELECT de.residual_value_end FROM depreciation_entries de
-                      WHERE de.supplier_id = a.supplier_id AND de.asset_id = a.id AND de.kind = \'accounting\'
-                      ORDER BY de.fiscal_year DESC LIMIT 1) AS acc_residual
-               FROM assets a
-              WHERE a.supplier_id = ? AND a.status = \'disposed\'
-                AND a.disposal_date BETWEEN ? AND ?
-              ORDER BY a.disposal_date, a.inventory_number'
-        );
-        $stmt->execute([$supplierId, (string) $period['starts_on'], (string) $period['ends_on']]);
+        $residuals = (new DisposalResiduals($this->db))
+            ->forPeriod($supplierId, (string) $period['starts_on'], (string) $period['ends_on']);
 
         $out = [];
-        foreach ($stmt->fetchAll() as $row) {
-            $taxResidual = $row['tax_residual'] !== null
-                ? (float) $row['tax_residual']
-                : max(0.0, (float) $row['input_price'] + (float) $row['improvements_total'] - (float) $row['opening_tax_amount']);
-            $accResidual = $this->accountingResidualFromJournal($supplierId, (int) $row['id']);
-            if ($accResidual === null) {
-                $accResidual = $row['acc_residual'] !== null ? (float) $row['acc_residual'] : null;
-            }
-            [$deductibility, $note] = $this->classifyDisposal((string) $row['disposal_type']);
+        foreach ($residuals['rows'] as $row) {
+            [$deductibility, $note] = $this->classifyDisposal($row['disposal_type']);
 
             $out[] = [
-                'asset_id'                  => (int) $row['id'],
-                'inventory_number'          => (string) $row['inventory_number'],
-                'name'                      => (string) $row['name'],
-                'disposal_date'             => (string) $row['disposal_date'],
-                'disposal_type'             => (string) $row['disposal_type'],
-                'disposal_price'            => $row['disposal_price'] !== null ? (float) $row['disposal_price'] : null,
-                'tax_residual_value'        => round($taxResidual, 2),
-                'accounting_residual_value' => $accResidual !== null ? round($accResidual, 2) : null,
+                'asset_id'                  => $row['asset_id'],
+                'inventory_number'          => $row['inventory_number'],
+                'name'                      => $row['name'],
+                'disposal_date'             => $row['disposal_date'],
+                'disposal_type'             => $row['disposal_type'],
+                'disposal_price'            => $row['disposal_price'],
+                'tax_residual_value'        => $row['tax_residual_value'],
+                'tax_residual_source'       => $row['tax_residual_source'],
+                'accounting_residual_value' => $row['book_residual_value'],
+                'accounting_residual_source' => $row['book_residual_source'],
                 'deductibility'             => $deductibility,
                 'note'                      => $note,
             ];
         }
         return $out;
-    }
-
-    /** Účetní ZC z deníku = Σ debetních řádků na 5xx v posted zápisu vyřazení. */
-    private function accountingResidualFromJournal(int $supplierId, int $assetId): ?float
-    {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT SUM(l.amount) AS zc
-               FROM journal_entry_lines l
-               JOIN journal_entries e ON e.id = l.entry_id
-               JOIN chart_of_accounts ca ON ca.id = l.account_id
-              WHERE l.supplier_id = ? AND e.supplier_id = ?
-                AND e.source_type = \'asset_disposal\' AND e.source_id = ?
-                AND e.posted_at IS NOT NULL AND e.reversed_by IS NULL
-                AND l.side = \'debit\' AND ca.account_code LIKE \'5%\''
-        );
-        $stmt->execute([$supplierId, $supplierId, $assetId]);
-        $zc = $stmt->fetchColumn();
-        return $zc === null || $zc === false ? null : (float) $zc;
     }
 
     /**
@@ -214,7 +184,7 @@ final class TaxBaseReportAction
     private function accountBalance(int $supplierId, string $codePrefix, string $asOf): float
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT COALESCE(SUM(CASE WHEN l.side = \'debit\' THEN l.amount ELSE -l.amount END), 0)
+            'SELECT COALESCE(SUM(CASE WHEN l.side = \'debit\' THEN l.signed_amount ELSE -l.signed_amount END), 0)
                FROM journal_entry_lines l
                JOIN journal_entries e ON e.id = l.entry_id
                JOIN chart_of_accounts ca ON ca.id = l.account_id
@@ -230,7 +200,7 @@ final class TaxBaseReportAction
     private function fxTotal(int $supplierId, int $periodId, string $codePrefix, string $side): float
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT COALESCE(SUM(l.amount), 0)
+            'SELECT COALESCE(SUM(l.signed_amount), 0)
                FROM journal_entry_lines l
                JOIN journal_entries e ON e.id = l.entry_id
                JOIN chart_of_accounts ca ON ca.id = l.account_id

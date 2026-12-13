@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollEldpAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -49,7 +48,7 @@ final class EldpStatementServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         if (!$this->db->hasTable('payroll_eldp_statements')) {
             $this->markTestSkipped('Migrace 1398 neproběhla.');
@@ -207,6 +206,7 @@ final class EldpStatementServiceTest extends TestCase
             [
                 'excluded_days_confirmed' => true,
                 'deducted_days_none' => true,
+                'pension_status' => ['pension_age_reached_on' => null, 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
                 'requested_by_authority' => true,
                 'note' => 'Jiné potvrzení pod stejným idempotency klíčem.',
             ],
@@ -382,6 +382,90 @@ final class EldpStatementServiceTest extends TestCase
         }
     }
 
+    /**
+     * Změněný podklad po zmrazení: řádná příprava ho odmítne a opravný list
+     * ho zapíše jako nový list s odkazem na opravovaný. Dřív služba uměla
+     * jen odmítnout („vyžaduje opravné podání") a opravný list postavit nešlo.
+     */
+    public function testChangedSourceIsFiledAsCorrectiveStatement(): void
+    {
+        $original = $this->prepare();
+        $this->postTerminationIncome();
+
+        try {
+            $this->prepare('synthetic-eldp-statement-again');
+            self::fail('Zmrazený list se nesmí přepsat řádnou přípravou.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_scope_already_frozen', $exception->validationCode);
+            self::assertStringContainsString('opravný evidenční list', $exception->getMessage());
+        }
+
+        $corrective = $this->prepare('synthetic-eldp-correction', true);
+
+        self::assertTrue($corrective['created']);
+        self::assertNotSame($original['statement_id'], $corrective['statement_id']);
+        self::assertSame('52', $corrective['eldp_type']);
+        self::assertSame($original['statement_id'], $corrective['corrects_statement_id']);
+        self::assertSame(2, $corrective['section_count']);
+
+        $replay = $this->prepare('synthetic-eldp-correction', true);
+        self::assertFalse($replay['created']);
+        self::assertSame($corrective['statement_id'], $replay['statement_id']);
+
+        $latest = $this->service->statement($this->supplierId, 'test', $this->employmentId, 2025);
+        self::assertIsArray($latest);
+        self::assertSame($corrective['statement_id'], $latest['id']);
+        self::assertSame(2, $latest['statement_sequence']);
+        self::assertSame($original['statement_id'], $latest['corrects_statement_id']);
+        self::assertSame('52', $latest['payload']['form']['eldp_type']);
+        self::assertSame('1P+', $latest['payload']['eldp_sections'][1]['code']);
+    }
+
+    public function testCorrectionWithoutChangedSourceIsRefused(): void
+    {
+        $this->prepare();
+
+        $this->expectException(EldpValidationException::class);
+        $this->expectExceptionMessage('nezměnil');
+        $this->prepare('synthetic-eldp-correction', true);
+    }
+
+    public function testCorrectionWithoutOriginalIsRefused(): void
+    {
+        $this->expectException(EldpValidationException::class);
+        $this->expectExceptionMessage('není co opravovat');
+        $this->prepare('synthetic-eldp-correction', true);
+    }
+
+    /**
+     * Logický test ELDP12 č. 54 musí platit i ve službě z kontejneru. PHP-DI
+     * volitelný parametr hodin autowiringem nevyplní, takže bez explicitní
+     * definice by builder datum vyhotovení proti dnešku vůbec neporovnal.
+     */
+    public function testContainerBuilderRefusesPreparedOnInTheFuture(): void
+    {
+        try {
+            $this->service->prepare(
+                $this->supplierId,
+                $this->employmentId,
+                2025,
+                'test',
+                [
+                    'excluded_days_confirmed' => true,
+                    'pension_status' => ['pension_age_reached_on' => null, 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
+                    'requested_by_authority' => false,
+                    'note' => 'Syntetický evidenční list s datem vyhotovení v budoucnosti.',
+                    'prepared_on' => '2099-12-31',
+                ],
+                'synthetic-eldp-future-prepared-on',
+                $this->createdBy,
+            );
+            self::fail('Datum vyhotovení v budoucnosti musí služba z kontejneru odmítnout.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_prepared_on_future', $exception->validationCode);
+        }
+    }
+
     public function testManualCompletionRequiresSessionAndBothPermissions(): void
     {
         $bearer = $this->action->complete(
@@ -407,8 +491,10 @@ final class EldpStatementServiceTest extends TestCase
     }
 
     /** @return array<string,mixed> */
-    private function prepare(): array
-    {
+    private function prepare(
+        string $idempotencyKey = 'synthetic-eldp-statement',
+        bool $correction = false,
+    ): array {
         return $this->service->prepare(
             $this->supplierId,
             $this->employmentId,
@@ -416,12 +502,32 @@ final class EldpStatementServiceTest extends TestCase
             'test',
             [
                 'excluded_days_confirmed' => true,
-                'deducted_days_none' => true,
+                'pension_status' => ['pension_age_reached_on' => null, 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
                 'requested_by_authority' => false,
                 'note' => 'Syntetický evidenční list pro integrační test.',
+                'correction' => $correction,
             ],
-            'synthetic-eldp-statement',
+            $idempotencyKey,
             $this->createdBy,
+        );
+    }
+
+    /** Doplatek zúčtovaný v prosinci, po skončení vztahu 20. 11. */
+    private function postTerminationIncome(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = (int) $pdo->query(
+            'SELECT employee_id FROM payroll_employments WHERE id = ' . $this->employmentId,
+        )->fetchColumn();
+        $this->revision(
+            $pdo,
+            $employeeId,
+            $this->employmentId,
+            '2025-12-01',
+            '2026-01-10',
+            [],
+            'regular',
+            250_000,
         );
     }
 
@@ -483,7 +589,109 @@ final class EldpStatementServiceTest extends TestCase
         return (string) ($payload['error']['code'] ?? '');
     }
 
-    private function source(PDO $pdo): int
+    /**
+     * § 38 odst. 4 písm. h) zákona č. 582/1991 Sb.: list s kódem D nese
+     * odečtené doby, které mohou převýšit dny pojištění (říjen bez příjmu kvůli
+     * neplacenému volnu je celý odečtený). Dřív CHECK tabulky „odečtené doby
+     * <= dny pojištění" takový list uložit nedovolil.
+     */
+    public function testPensionAgeStatementWithDeductedDaysIsStored(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->supplierId = $this->createIsolatedSupplier(
+            $pdo,
+            (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+        );
+        $pdo->prepare('UPDATE supplier SET payroll_enabled = 1 WHERE id = ?')
+            ->execute([$this->supplierId]);
+        $this->employmentId = $this->source($pdo, [
+            ['2025-10-01', '2025-11-10', [[
+                'id' => 9101, 'absence_type' => 'unpaid_leave',
+                'date_from' => '2025-10-01', 'date_to' => '2025-10-31',
+            ]], 0],
+            ['2025-11-01', '2025-12-10', [[
+                'id' => 9102, 'absence_type' => 'dpn',
+                'date_from' => '2025-11-03', 'date_to' => '2025-11-07',
+            ]], 1_000_000],
+        ]);
+
+        // Den dosažení důchodového věku je v zákonné evidenci osoby; potvrzení
+        // listu ho neopakuje (prázdné = podle evidence).
+        $this->insertPensionAge('2025-10-01');
+
+        $result = $this->service->prepare(
+            $this->supplierId,
+            $this->employmentId,
+            2025,
+            'test',
+            [
+                'excluded_days_confirmed' => true,
+                'pension_status' => ['pension_age_reached_on' => null, 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
+                'requested_by_authority' => false,
+                'note' => 'Syntetický evidenční list s kódem D pro integrační test.',
+            ],
+            'synthetic-eldp-pension-age',
+            $this->createdBy,
+        );
+
+        self::assertSame(15, $result['insurance_days']);
+        self::assertSame(5, $result['excluded_days_total']);
+        $stored = $pdo->prepare('SELECT deducted_days_total FROM payroll_eldp_statements WHERE supplier_id = ? AND id = ?');
+        $stored->execute([$this->supplierId, $result['statement_id']]);
+        self::assertSame(36, (int) $stored->fetchColumn());
+    }
+
+    /**
+     * Potvrzení účetní je kontrola, ne druhý zdroj: den dosažení důchodového
+     * věku, který se s evidencí osoby neshoduje (nebo v ní chybí), list
+     * nesestaví.
+     */
+    public function testPensionStatusConfirmationMustMatchStatutoryEvidence(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->supplierId = $this->createIsolatedSupplier(
+            $pdo,
+            (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+        );
+        $pdo->prepare('UPDATE supplier SET payroll_enabled = 1 WHERE id = ?')
+            ->execute([$this->supplierId]);
+        $this->employmentId = $this->source($pdo);
+        $this->insertPensionAge('2025-10-01');
+
+        try {
+            $this->service->prepare(
+                $this->supplierId,
+                $this->employmentId,
+                2025,
+                'test',
+                [
+                    'excluded_days_confirmed' => true,
+                    'pension_status' => ['pension_age_reached_on' => '2025-11-01', 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
+                    'requested_by_authority' => false,
+                    'note' => '',
+                ],
+                'synthetic-eldp-pension-mismatch',
+                $this->createdBy,
+            );
+            self::fail('Rozdílné potvrzení důchodových údajů musí list zastavit.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_pension_status_evidence_mismatch', $exception->validationCode);
+        }
+    }
+
+    private function insertPensionAge(string $reachedOn): void
+    {
+        $pdo = $this->db->pdo();
+        $employee = $pdo->prepare('SELECT employee_id FROM payroll_employments WHERE supplier_id = ? AND id = ?');
+        $employee->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare(
+            'INSERT INTO payroll_person_pension_age (supplier_id, employee_id, basis, effective_from)
+             VALUES (?, ?, "cssz_information", ?)',
+        )->execute([$this->supplierId, (int) $employee->fetchColumn(), $reachedOn]);
+    }
+
+    /** @param list<array{0:string,1:string,2:list<array<string,mixed>>,3:int}>|null $months */
+    private function source(PDO $pdo, ?array $months = null): int
     {
         $pdo->prepare(
             'INSERT INTO payroll_employees
@@ -503,15 +711,15 @@ final class EldpStatementServiceTest extends TestCase
         )->execute([$this->supplierId, $employeeId]);
         $employmentId = (int) $pdo->lastInsertId();
 
-        foreach ([
-            ['2025-10-01', '2025-11-10', []],
+        foreach ($months ?? [
+            ['2025-10-01', '2025-11-10', [], 1_000_000],
             ['2025-11-01', '2025-12-10', [[
                 'id' => 9001,
                 'absence_type' => 'dpn',
                 'date_from' => '2025-11-03',
                 'date_to' => '2025-11-07',
-            ]]],
-        ] as [$periodStart, $paymentDate, $absences]) {
+            ]], 1_000_000],
+        ] as [$periodStart, $paymentDate, $absences, $baseMinor]) {
             $this->revision(
                 $pdo,
                 $employeeId,
@@ -520,6 +728,7 @@ final class EldpStatementServiceTest extends TestCase
                 $paymentDate,
                 $absences,
                 $periodStart === '2025-11-01' ? 'correction' : 'regular',
+                $baseMinor,
             );
         }
 
@@ -535,6 +744,7 @@ final class EldpStatementServiceTest extends TestCase
         string $paymentDate,
         array $absences,
         string $revisionKind,
+        int $baseMinor = 1_000_000,
     ): void {
         $pdo->prepare(
             'INSERT INTO payroll_runs
@@ -588,8 +798,8 @@ final class EldpStatementServiceTest extends TestCase
                                 'relationship_id' => "employment:{$employmentId}",
                                 'status' => 'participates',
                             ],
-                            'assessment_base_minor_units' => 1_000_000,
-                            'capped_assessment_base_minor_units' => 1_000_000,
+                            'assessment_base_minor_units' => $baseMinor,
+                            'capped_assessment_base_minor_units' => $baseMinor,
                         ]],
                     ],
                 ],

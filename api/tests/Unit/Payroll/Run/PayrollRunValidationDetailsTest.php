@@ -43,7 +43,8 @@ final class PayrollRunValidationDetailsTest extends TestCase
         self::assertSame([7, 8], array_column($rows, 'entity_id'));
         self::assertSame(['employee', 'employee'], array_column($rows, 'entity_type'));
         self::assertStringContainsString('zdravotní pojišťovna', $rows[0]['message']);
-        self::assertSame('/payroll/people?person=7&employment=9&panel=statutory_evidence', $rows[0]['remediation_path']);
+        // Proklik doskočí na sekci zdravotního pojištění (audit 12. 11. 2026, ř. 29).
+        self::assertSame('/payroll/people?person=7&employment=9&panel=statutory_evidence&field=statutory.health_coverages', $rows[0]['remediation_path']);
         self::assertStringContainsString('pořadí dítěte', $rows[1]['message']);
         self::assertSame('/payroll/people?person=8&panel=dependants', $rows[1]['remediation_path']);
     }
@@ -64,8 +65,12 @@ final class PayrollRunValidationDetailsTest extends TestCase
         $rows = $this->rows();
         self::assertCount(2, $rows);
         self::assertStringContainsString('Sleva pracujícího důchodce', $rows[0]['message']);
-        self::assertSame('/payroll/people?person=7&employment=9&panel=employment_terms&field=other_withholding_eligibility', $rows[1]['remediation_path']);
-        self::assertStringContainsString('účast na nemocenském pojištění', $rows[1]['message']);
+        // Pole prohlášení plátce karta vztahu už nenabízí (srážku určuje výpočet
+        // sám), proklik na něj by vedl do prázdna — kontrola ze staré revize
+        // proto posílá jen na přepočet běhu.
+        self::assertSame('/payroll/runs', $rows[1]['remediation_path']);
+        self::assertStringNotContainsString('other_withholding_eligibility', $rows[1]['remediation_path']);
+        self::assertStringContainsString('starší revize', $rows[1]['message']);
     }
 
     public function testEnforcementKeepsTheClaimAndDoesNotReplaceInsolvencyWithGenericList(): void
@@ -136,6 +141,92 @@ final class PayrollRunValidationDetailsTest extends TestCase
         }
     }
 
+    public function testPostTerminationIncomeLeadsToDeferredIncomeOnEmploymentCard(): void
+    {
+        $detail = PayrollRunIssueGuidance::describe('post_termination_income_attribution_unverified', 7, 9);
+
+        self::assertSame('/payroll/people?person=7&employment=9&panel=deferred_income', $detail['remediation_path']);
+        self::assertStringContainsString('Odložený příjem', $detail['message']);
+    }
+
+    /**
+     * Lednový běh nového roku bez sady exekučních srážek (nařízení vlády
+     * o nezabavitelných částkách ještě nevyšlo) hlásil u každé osoby dva
+     * blokující řádky. Jeden tvrdil obecně „není sada pravidel", přestože
+     * Pravidla mezd ukazují rok jako pokrytý, druhý radil ověřit datum výplaty.
+     */
+    public function testMissingEnforcementRulesetIsOneClearRowPerPerson(): void
+    {
+        $this->repository->replaceEnforcementValidations(1, 2, ['people' => [[
+            'employee_id' => 7,
+            'enforcement' => ['result' => ['status' => 'manual_review', 'issues' => [
+                'enforcement_ruleset_not_effective_for_whole_year',
+                'payment_date_outside_ruleset_2026',
+            ]]],
+        ]]]);
+
+        $rows = $this->rows();
+        self::assertCount(1, $rows);
+        self::assertStringContainsString('exekučních srážek', $rows[0]['message']);
+        self::assertStringContainsString('Exekuční srážky', $rows[0]['message']);
+        self::assertStringNotContainsString('Ověřte období a datum výplaty', $rows[0]['message']);
+        self::assertSame('/payroll/rulesets', $rows[0]['remediation_path']);
+    }
+
+    /**
+     * Počáteční roční úhrny se zadávají na kartě hlavního pracovního vztahu
+     * (Počáteční stavy). Proklik do zákonné evidence vedl na sekci, kde nic
+     * takového není a která navíc hlásila „Evidence je úplná".
+     */
+    public function testMissingAnnualAccumulatorLeadsToOpeningBalancesOnEmploymentCard(): void
+    {
+        foreach (['income_tax:annual_accumulator_missing:employee:7', 'social_insurance:annual_accumulator_invalid:employee:7'] as $issue) {
+            $detail = PayrollRunIssueGuidance::describe($issue);
+
+            self::assertSame('/payroll/people?person=7&panel=opening_balances', $detail['remediation_path'], $issue);
+            self::assertStringContainsString('Počáteční stavy', $detail['message'], $issue);
+            self::assertStringNotContainsString('V zákonné evidenci', $detail['message'], $issue);
+        }
+    }
+
+    /**
+     * Karta běhu nabízí hromadné „Doplnit výchozí údaje" jen u nálezů, které
+     * doplnění opravdu vyřeší. Pozná je podle sekce v prokliku; nález, který
+     * výchozí údaje nedoplní (zdravotní pojištění), sekci pro doplnění nenese.
+     */
+    public function testStatutoryEvidenceLinkNamesTheSectionWhichDefaultsCanFill(): void
+    {
+        $expected = [
+            'social_insurance:social_jurisdiction_evidence_missing:employee:7' => 'statutory.social_jurisdictions',
+            'income_tax:tax_residence_evidence_missing:employee:7' => 'statutory.tax_residences',
+            'income_tax:tax_declaration_evidence_missing:employee:7' => 'statutory.tax_declarations',
+            'social_insurance:working_pensioner_discount_evidence_unverified:employee:7' => 'statutory.social_discount_claims',
+        ];
+        foreach ($expected as $issue => $field) {
+            self::assertSame(
+                '/payroll/people?' . http_build_query(['person' => 7, 'panel' => 'statutory_evidence', 'field' => $field]),
+                PayrollRunIssueGuidance::describe($issue)['remediation_path'],
+                $issue,
+            );
+        }
+
+        // Nálezy zdravotního pojištění doskočí na jeho sekci (audit ř. 29);
+        // hromadné zadání pojišťoven nabízí karta běhu u nálezu.
+        foreach ([
+            'health_insurance:health_insurer_evidence_unverified:employee:7',
+            'person:employee:7:health_insurer_snapshot_unverified',
+            'health_insurance:health_coverage_evidence_conflict:employee:7',
+            'health_insurance:health_coverage_evidence_missing:employee:7',
+            'person:employee:7:health_coverage_evidence_missing',
+        ] as $issue) {
+            self::assertSame(
+                '/payroll/people?' . http_build_query(['person' => 7, 'panel' => 'statutory_evidence', 'field' => 'statutory.health_coverages']),
+                PayrollRunIssueGuidance::describe($issue)['remediation_path'],
+                $issue,
+            );
+        }
+    }
+
     /**
      * Assembler hlásí tentýž problém vztahu v každé ze tří domén. Uložené
      * řádky se lišily jen neuloženým prefixem domény — účetní viděla tři
@@ -194,5 +285,16 @@ final class PayrollRunValidationDetailsTest extends TestCase
     private function rows(): array
     {
         return $this->pdo->query('SELECT * FROM payroll_run_validations')->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Chybějící sada exekučních srážek pro rok výplaty se týká jen osob se
+     * srážkou; osobě bez srážky výpočet vrátí „nic se nesráží" (audit ř. 19).
+     */
+    public function testMissingEnforcementRulesetTextConcernsOnlyPeopleWithDeductions(): void
+    {
+        $message = PayrollRunIssueGuidance::describe('enforcement_ruleset_not_effective_for_whole_year', 7)['message'];
+        self::assertStringContainsString('jen zaměstnance se srážkou', $message);
+        self::assertStringNotContainsString('i když zaměstnanec žádnou srážku nemá', $message);
     }
 }

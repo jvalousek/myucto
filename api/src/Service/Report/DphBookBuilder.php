@@ -6,7 +6,10 @@ namespace MyInvoice\Service\Report;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Accounting\Dimension\DimensionFilter;
+use MyInvoice\Service\Tax\BadDebt\Section46Service;
 use MyInvoice\Service\Tax\BadDebt\Section74bService;
+use MyInvoice\Service\Tax\Vat\Section43Service;
 
 /**
  * Builder pro **Knihu DPH** (interní VAT žurnál).
@@ -45,9 +48,27 @@ final class DphBookBuilder
         private readonly TaxConstantsRepository $taxConstants,
         // § 74b ZDPH — evidované korekce odpočtu dlužníka (ř. 40/41, KH B.2 zdph_44='P').
         private readonly Section74bService $section74b,
+        // Sloupec „KH" = zařazení dokladu v kontrolním hlášení, žádná vlastní kopie pravidla.
+        private readonly KontrolniHlaseniBuilder $kontrolniHlaseni,
+        // § 46 ZDPH — evidované věřitelské opravy u nedobytné pohledávky (ř. 1/2, KH A.4 zdph_44='P').
+        private readonly Section46Service $section46,
+        // § 43 ZDPH — oprava výše daně do období původního plnění (ř. 1/2), týž zdroj jako přiznání.
+        private readonly Section43Service $section43,
+        // § 79/§ 79a ZDPH — korekce odpočtu při registraci a zrušení registrace (ř. 45).
+        private readonly Section79Service $section79,
     ) {}
 
     /**
+     * `$documentIds` zúží řádky dokladů na vybrané vydané a přijaté doklady (sloupec KH
+     * a DPH na stránce seznamu); součty a opravy pak nepopisují celé období.
+     *
+     * `$dimension` zúží knihu na hodnotu dimenze (jeden typ): u dokladu rozděleného mezi
+     * hodnoty zůstane jen díl řádků připadající na filtr ({@see VatLedgerService::iterateRows()}).
+     * Opravy § 43, § 46, § 74b a § 79 se do filtrované knihy nepřidávají: vážou se
+     * k dokladu po sazbách, ne k položkám, a podíl na hodnotě dimenze nemají. Zařazení
+     * do oddílů KH (sloupec KH) zůstává podle celého dokladu.
+     *
+     * @param array{sale?: list<int>, purchase?: list<int>}|null $documentIds
      * @return array{
      *   period: array{year:int, month:int, period_type:string, quarter:int|null, start:string, end:string, label:string},
      *   supplier: array<string,mixed>,
@@ -59,7 +80,7 @@ final class DphBookBuilder
      *   }
      * }
      */
-    public function build(int $supplierId, int $year, int $month, ?string $period = null): array
+    public function build(int $supplierId, int $year, int $month, ?string $period = null, ?array $documentIds = null, ?DimensionFilter $dimension = null): array
     {
         $period = in_array($period, ['monthly', 'quarterly'], true) ? $period : 'monthly';
         // Kvartální období: $month nese (jako u DPH přiznání) libovolný měsíc kvartálu;
@@ -77,14 +98,17 @@ final class DphBookBuilder
         $supplier = $this->loadSupplier($supplierId, $end);
 
         // Konstanty pro rok období (číselník daňových konstant, admin override).
-        $khItemThreshold = $this->taxConstants->khItemThreshold($year);
         $vatBucket = $this->taxConstants->vatBucketThreshold($year);
+
+        // Zařazení dokladů do oddílů KH za totéž období, vč. konceptů (Kniha je pracovní žurnál).
+        $khSections = $this->kontrolniHlaseni->documentSections($supplierId, $year, $month, $period, true, $documentIds);
 
         // Kanonické řádky ze sdílené VatLedgerService (vč. draftů — Kniha je pracovní
         // žurnál). Seskupíme per (doklad, kód, sazba) do jednoho řádku přehledu a
         // zařadíme do sekcí dle dphdp3_line (+ mirror 43, + ř.47 majetek).
         $sections = [];
-        foreach ($this->groupLedgerRows($supplierId, $start, $end) as $g) {
+        $groups = $this->groupLedgerRows($supplierId, $start, $end, $documentIds, $dimension, $unassigned);
+        foreach ($groups as $g) {
             $scope = $g['source'] === 'sale' ? 'issued' : 'received';
             $line = $g['dphdp3_line'];
             if ($line === null) {
@@ -94,16 +118,18 @@ final class DphBookBuilder
                 if (($g['code'] ?? '') !== '') {
                     continue;
                 }
-                $line = $g['vat_rate'] >= $vatBucket
-                    ? ($g['source'] === 'sale' ? '1' : '40')
-                    : ($g['vat_rate'] > 0 ? ($g['source'] === 'sale' ? '2' : '41') : null);
+                $line = match (VatLedgerService::rateBucket((float) $g['vat_rate'], $vatBucket)) {
+                    VatLedgerService::RATE_BASIC   => $g['source'] === 'sale' ? '1' : '40',
+                    VatLedgerService::RATE_REDUCED => $g['source'] === 'sale' ? '2' : '41',
+                    default                        => null,
+                };
             }
             $cls = [
                 'code'                  => $g['code'] ?? '',
                 'label'                 => $g['label'] !== '' ? $g['label'] : '(bez klasifikace)',
                 'dphdp3_line'           => $line,
                 'dphdp3_line_secondary' => $g['dphdp3_line_secondary'],
-                'kh_section'            => $this->effectiveKhSection($g, $khItemThreshold),
+                'kh_section'            => $this->effectiveKhSection($g, $khSections),
                 'vat_rate'              => $g['vat_rate'],
             ];
             $row = $this->toBookRow($g);
@@ -112,12 +138,22 @@ final class DphBookBuilder
             // Secondary (ř.43/44 mirror odpočet u RC / dovozu služby). U plnění bez nároku
             // na odpočet ('none', § 72/4) se mirror POTLAČÍ — konzistentně s DPHDP3
             // (VatClassificationMapper) a KH: výstupní samovyměření zůstává, odpočet ne.
-            if (!empty($cls['dphdp3_line_secondary']) && empty($g['vat_deduction_none'])) {
+            // Zrcadlový odpočet ze samovyměření (ř. 43/44) počítá TÝŽ pravidlo jako přiznání
+            // ({@see DphLineProjection::secondaryAmounts()}): poměrný nárok § 75 ho krátí.
+            // Ostatní secondary řádky (ř. 51 u prodeje majetku) i ř. 47 Kniha ukazuje
+            // s částkami primárního řádku jako dosud.
+            $secondary = $cls['dphdp3_line_secondary'];
+            if (!empty($secondary) && empty($g['vat_deduction_none'])) {
+                $secondaryRow = $row;
+                if (DphLineProjection::isSelfAssessmentMirror($secondary)) {
+                    [$secondaryBase, $secondaryVat] = DphLineProjection::secondaryAmounts($g, $secondary);
+                    $secondaryRow = $this->toBookRow(['base_czk' => $secondaryBase, 'vat_czk' => $secondaryVat] + $g);
+                }
                 $this->addToSection($sections, $scope, array_merge($cls, [
-                    'dphdp3_line'           => $cls['dphdp3_line_secondary'],
+                    'dphdp3_line'           => $secondary,
                     'dphdp3_line_secondary' => null,
                     'is_secondary'          => true,
-                ]), $row);
+                ]), $secondaryRow);
             }
             // ř.47 — hodnota pořízeného majetku (primary nebo secondary v 40-45).
             if ($g['is_fixed_asset']) {
@@ -136,7 +172,20 @@ final class DphBookBuilder
         // EVIDOVANÉ korekce §74b (dlužník) — snížení/obnovení odpočtu za období vstupují do
         // sekcí přijatých ř.40/41 se znaménkem z periodCorrectionLines (snížení záporně,
         // obnova kladně), aby součet odpočtu Knihy DPH seděl s ř. 40/41 DPHDP3 po korekci.
-        $this->appendSection74bCorrections($sections, $supplierId, $year, $month, $period);
+        // EVIDOVANÉ opravy §46 (věřitel) jsou zrcadlo na straně výstupu: ř.1/2 (oprava
+        // záporně, obnova po úhradě kladně), aby daň na výstupu seděla s ř. 1/2 DPHDP3.
+        // Opravy §74b, §46 i §43 jen u plátce k poslednímu dni období, stejně jako DphPriznaniBuilder.
+        if (!empty($supplier['is_vat_payer']) && $dimension === null) {
+            $this->appendSection74bCorrections($sections, $supplierId, $year, $month, $period, $khSections);
+            $this->appendSection46Corrections($sections, $supplierId, $year, $month, $period, $khSections);
+            $this->appendSection43Corrections($sections, $supplierId, $year, $month, $period, $khSections);
+        }
+        // §79/§79a (ř. 45) přiznání započítává bez podmínky plátcovství: snížení při zrušení
+        // registrace patří do posledního období registrace, kdy stav k poslednímu dni
+        // období už může být „neplátce".
+        if ($dimension === null) {
+            $this->appendSection79Corrections($sections, $supplierId, $start, $end);
+        }
 
         // Convert sections asociativní mapy → indexované pole, seřazené.
         $sectionList = array_values($sections);
@@ -220,6 +269,11 @@ final class DphBookBuilder
                 'label'       => $label,
             ],
             'supplier' => $supplier,
+            'dimension' => $dimension?->toArray(),
+            // Doklady s hodnotou filtru, jejichž rozpis DPH nejde přiřadit k položkám
+            // s různými dimenzemi: v knize hodnoty nejsou, sestava DPH podle dimenze je
+            // vykazuje samostatným řádkem.
+            'dimension_unassigned' => $dimension !== null ? array_values($unassigned) : [],
             'sections' => $sectionList,
             'totals' => [
                 'issued'      => $issued,
@@ -234,12 +288,13 @@ final class DphBookBuilder
      * Přimíchá EVIDOVANÉ korekce §74b (dlužník) do sekcí přijatých plnění. Per doklad a sazba
      * (21 % → ř.40 sekce 15.040, 12 % → ř.41 sekce 15.041) přidá řádek se znaménkem z
      * {@see Section74bService::periodCorrectionLines()} (snížení záporně, obnova kladně).
-     * Doklad je označen jako oprava (KH B.2, zdph_44='P') analogicky KontrolniHlaseniBuilder.
-     * Když za období nic evidováno není, `invoices` je prázdné → sekce beze změny.
+     * Sloupec KH nese B.2 jen tehdy, když oprava v KH B.2 opravdu je (bez platného DIČ
+     * dodavatele ji KH neuvede). Když za období nic evidováno není, `invoices` je prázdné.
      *
      * @param array<string,array<string,mixed>> $sections by-ref
+     * @param array<string,array<string,true>> $khSections {@see KontrolniHlaseniBuilder::documentSections()}
      */
-    private function appendSection74bCorrections(array &$sections, int $supplierId, int $year, int $month, string $period): void
+    private function appendSection74bCorrections(array &$sections, int $supplierId, int $year, int $month, string $period, array $khSections): void
     {
         $s74b = $this->section74b->periodCorrectionLines($supplierId, $year, $month, $period);
         $c = $this->taxConstants->forYear($year);
@@ -257,12 +312,207 @@ final class DphBookBuilder
                     'label'                 => 'Oprava odpočtu §74b',
                     'dphdp3_line'           => $line,
                     'dphdp3_line_secondary' => null,
-                    'kh_section'            => 'B.2',
+                    'kh_section'            => isset($khSections[KontrolniHlaseniBuilder::documentSectionKey(
+                        ['s74b_purchase_invoice_id' => (int) $inv['purchase_invoice_id']],
+                    )]['B.2']) ? 'B.2' : null,
                     'vat_rate'              => $rate,
                 ];
                 $this->addToSection($sections, 'received', $cls, $this->section74bBookRow($inv, $rate, $base, $vat));
             }
         }
+    }
+
+    /**
+     * Přimíchá EVIDOVANÉ věřitelské opravy §46 (nedobytná pohledávka) do sekcí uskutečněných
+     * plnění. Per doklad a sazba (21 % → ř.1 sekce 36.001, 12 % → ř.2 sekce 36.002) přidá
+     * řádek se znaménkem z {@see Section46Service::periodCorrectionLines()} (oprava záporně,
+     * obnova po úhradě podle § 46e kladně). Informativní ř. 33 do Knihy nepatří, daňový
+     * efekt nese ř. 1/2. Odlišné od §74b záměrně: jiná strana, jiné řádky i oddíl KH (A.4).
+     *
+     * @param array<string,array<string,mixed>> $sections by-ref
+     * @param array<string,array<string,true>> $khSections {@see KontrolniHlaseniBuilder::documentSections()}
+     */
+    private function appendSection46Corrections(array &$sections, int $supplierId, int $year, int $month, string $period, array $khSections): void
+    {
+        $s46 = $this->section46->periodCorrectionLines($supplierId, $year, $month, $period);
+        $c = $this->taxConstants->forYear($year);
+        foreach ($s46['invoices'] as $inv) {
+            $buckets = [
+                ['1', (float) $c['vat_rate_standard'], (float) $inv['base21'], (float) $inv['vat21']],
+                ['2', (float) $c['vat_rate_reduced'], (float) $inv['base12'], (float) $inv['vat12']],
+            ];
+            foreach ($buckets as [$line, $rate, $base, $vat]) {
+                if (round($base, 2) == 0.0 && round($vat, 2) == 0.0) {
+                    continue;
+                }
+                $cls = [
+                    'code'                  => '',
+                    'label'                 => 'Oprava daně §46',
+                    'dphdp3_line'           => $line,
+                    'dphdp3_line_secondary' => null,
+                    'kh_section'            => isset($khSections[KontrolniHlaseniBuilder::documentSectionKey(
+                        ['s46_invoice_id' => (int) $inv['invoice_id']],
+                    )]['A.4']) ? 'A.4' : null,
+                    'vat_rate'              => $rate,
+                ];
+                $this->addToSection($sections, 'issued', $cls, $this->section46BookRow($inv, $rate, $base, $vat));
+            }
+        }
+    }
+
+    /**
+     * Přimíchá EVIDOVANÉ opravy výše daně §43. Opravy patří do období PŮVODNÍHO plnění
+     * (u přijatého dokladu do období odpočtu), takže je Kniha bere za období, které se
+     * staví, z {@see Section43Service::periodCorrections()}, tedy z týchž záznamů a se
+     * stejným řádkem, jaký sčítá přiznání: vydaný doklad ř.1/2, přijatý odpočet ř.40/41
+     * (krácený 40k/41k). Oprava bez řádku přiznání (bez nároku, přenesení daně) se
+     * nevykazuje. Sloupec KH nese oddíl, do kterého opravu zařadilo KH.
+     *
+     * @param array<string,array<string,mixed>> $sections by-ref
+     * @param array<string,array<string,true>> $khSections {@see KontrolniHlaseniBuilder::documentSections()}
+     */
+    private function appendSection43Corrections(array &$sections, int $supplierId, int $year, int $month, string $period, array $khSections): void
+    {
+        $c = $this->taxConstants->forYear($year);
+        foreach ($this->section43->periodCorrections($supplierId, $year, $month, $period) as $corr) {
+            $line = $corr['dphdp3_line'];
+            if ($line === null) {
+                continue;
+            }
+            $isSale = $corr['side'] === 'output';
+            $rate = $corr['rate_kind'] === 'basic' ? (float) $c['vat_rate_standard'] : (float) $c['vat_rate_reduced'];
+            $base = (float) $corr['base'];
+            $vat = (float) $corr['vat'];
+            $doc = (string) ($corr['corrective_doc_number'] ?? '');
+            $placed = array_keys($khSections[KontrolniHlaseniBuilder::documentSectionKey(['s43_id' => $corr['id']])] ?? []);
+            $cls = [
+                'code'                  => '',
+                'label'                 => 'Oprava výše daně §43',
+                'dphdp3_line'           => $line,
+                'dphdp3_line_secondary' => null,
+                'kh_section'            => $placed[0] ?? null,
+                'vat_rate'              => $rate,
+            ];
+            $this->addToSection($sections, $isSale ? 'issued' : 'received', $cls, [
+                'invoice_id'              => (int) $corr['source_id'],
+                'direction'               => $isSale ? 'issued' : 'received',
+                'doc_number'              => $doc !== '' ? $doc : $corr['source_doc_number'],
+                'original_doc_number'     => $corr['source_doc_number'] !== '' ? $corr['source_doc_number'] : null,
+                'tax_date'                => $corr['source_tax_date'] ?? $corr['delivered_on'],
+                'accounting_date'         => $corr['delivered_on'],
+                'claim_date'              => null,
+                'claim_basis'             => null,
+                'received_at'             => null,
+                'description'             => 'Oprava výše daně §43 - ' . $corr['reason'],
+                'counterparty_name'       => '',
+                'counterparty_dic'        => $corr['counterparty_dic'],
+                'vat_classification_code' => null,
+                'vat_rate'                => $rate,
+                'currency'                => 'CZK',
+                'exchange_rate'           => 1.0,
+                'base'                    => $base,
+                'vat'                     => $vat,
+                'total'                   => $base + $vat,
+                'status'                  => 'posted',
+                'is_draft'                => false,
+                'is_fixed_asset'          => false,
+                // Řádek opravy nese id PŮVODNÍHO dokladu; seznam dokladů (InvoiceKhSections)
+                // ho nesmí vzít za zařazení původního dokladu v KH.
+                'is_correction'           => true,
+            ]);
+        }
+    }
+
+    /**
+     * Přimíchá korekce odpočtu §79/§79a do sekce přijatých plnění ř.45 (15.045) z
+     * {@see Section79Service::preview()}, tedy z týchž položek, které přiznání sčítá přes
+     * totalForReturn(). Jen položky, které do ř.45 vstupují (`applies`). Přiznání součet
+     * zaokrouhluje na celé Kč, Kniha ukazuje položky v haléřích.
+     *
+     * @param array<string,array<string,mixed>> $sections by-ref
+     */
+    private function appendSection79Corrections(array &$sections, int $supplierId, string $start, string $end): void
+    {
+        foreach ($this->section79->preview($supplierId, $start, $end) as $item) {
+            if (!$item['applies'] || round((float) $item['amount'], 2) == 0.0) {
+                continue;
+            }
+            $vat = (float) $item['amount'];
+            $cls = [
+                'code'                  => '',
+                'label'                 => 'Korekce odpočtu §79',
+                'dphdp3_line'           => '45',
+                'dphdp3_line_secondary' => null,
+                'kh_section'            => null,
+                'vat_rate'              => 0.0,
+            ];
+            // invoice_id nese id položky evidence §79, ne doklad; směr „correction“ ji drží
+            // mimo párování na faktury (InvoiceKhSections porovnává směr).
+            $this->addToSection($sections, 'received', $cls, [
+                'invoice_id'              => (int) $item['id'],
+                'direction'               => 'correction',
+                'doc_number'              => '',
+                'original_doc_number'     => null,
+                'tax_date'                => $item['effective_on'],
+                'accounting_date'         => $item['effective_on'],
+                'claim_date'              => null,
+                'claim_basis'             => null,
+                'received_at'             => null,
+                'description'             => ($item['kind'] === 'registration'
+                    ? 'Odpočet při registraci §79 - '
+                    : 'Snížení odpočtu při zrušení registrace §79a - ') . $item['label'],
+                'counterparty_name'       => '',
+                'counterparty_dic'        => '',
+                'vat_classification_code' => null,
+                'vat_rate'                => 0.0,
+                'currency'                => 'CZK',
+                'exchange_rate'           => 1.0,
+                'base'                    => 0.0,
+                'vat'                     => $vat,
+                'total'                   => $vat,
+                'status'                  => 'posted',
+                'is_draft'                => false,
+                'is_fixed_asset'          => false,
+            ]);
+        }
+    }
+
+    /**
+     * Řádek Knihy DPH pro jednu sazbovou opravu §46 (base/vat už nesou znaménko pohybu).
+     *
+     * @param array<string,mixed> $inv položka periodCorrectionLines()['invoices']
+     * @return array<string,mixed>
+     */
+    private function section46BookRow(array $inv, float $rate, float $base, float $vat): array
+    {
+        $doc = (string) ($inv['varsymbol'] ?? '');
+        $desc = $inv['movement'] === 'correction'
+            ? 'Oprava daně §46 - nedobytná pohledávka'
+            : 'Oprava daně §46 - obnovení po úhradě';
+        return [
+            'invoice_id'              => (int) $inv['invoice_id'],
+            'direction'               => 'issued',
+            'doc_number'              => $doc,
+            'original_doc_number'     => null,
+            'tax_date'                => $inv['tax_date'],
+            'accounting_date'         => $inv['tax_date'],
+            'claim_date'              => null,
+            'claim_basis'             => null,
+            'received_at'             => null,
+            'description'             => $desc,
+            'counterparty_name'       => '',
+            'counterparty_dic'        => (string) ($inv['client_dic'] ?? ''),
+            'vat_classification_code' => null,
+            'vat_rate'                => $rate,
+            'currency'                => 'CZK',
+            'exchange_rate'           => 1.0,
+            'base'                    => $base,
+            'vat'                     => $vat,
+            'total'                   => $base + $vat,
+            'status'                  => 'posted',
+            'is_draft'                => false,
+            'is_fixed_asset'          => false,
+        ];
     }
 
     /**
@@ -311,23 +561,58 @@ final class DphBookBuilder
      * Kanonické řádky ze služby seskupené per (zdroj, doklad, kód, sazba) — jeden
      * řádek přehledu Knihy DPH. Vč. draftů.
      *
+     * @param array{sale?: list<int>, purchase?: list<int>}|null $documentIds
      * @return list<array<string,mixed>>
      */
-    private function groupLedgerRows(int $supplierId, string $start, string $end): array
+    private function groupLedgerRows(int $supplierId, string $start, string $end, ?array $documentIds = null, ?DimensionFilter $dimension = null, ?array &$unassigned = null): array
     {
+        $unassigned = [];
         $grouped = [];
-        foreach ($this->ledger->rows($supplierId, $start, $end, includeDrafts: true) as $r) {
-            $key = VatLedgerService::documentIdentity($r) . ':' . ($r['code'] ?? '') . ':' . $r['vat_rate'];
-            if (!isset($grouped[$key])) {
-                $grouped[$key] = $r;
-                $grouped[$key]['base_czk'] = 0.0;
-                $grouped[$key]['vat_czk'] = 0.0;
+        foreach ($this->ledger->iterateReturnRows($supplierId, $start, $end, true, $documentIds, $dimension) as $r) {
+            if (isset($r['dimension_unassigned'])) {
+                // Rozpis DPH dokladu s hodnotou filtru, který nejde přiřadit k položkám
+                // (VatLedgerDimensionAllocation): do knihy hodnoty nepatří, vypíše se zvlášť.
+                $u = VatLedgerService::documentIdentity($r);
+                $unassigned[$u] ??= ['source' => $r['source'], 'document_kind' => $r['document_kind'], 'invoice_id' => (int) $r['invoice_id'],
+                    'doc_number' => $r['doc_number'] ?? $r['vendor_invoice_number'], 'counterparty_name' => (string) $r['counterparty_name'],
+                    'base' => 0.0, 'vat' => 0.0];
+                $unassigned[$u]['base'] = round($unassigned[$u]['base'] + (float) $r['dimension_unassigned_amounts']['base_czk'], 2);
+                $unassigned[$u]['vat'] = round($unassigned[$u]['vat'] + (float) $r['dimension_unassigned_amounts']['vat_czk'], 2);
+                continue;
             }
-            $grouped[$key]['base_czk'] += (float) $r['base_czk'];
-            $grouped[$key]['vat_czk']  += (float) $r['vat_czk'];
+            // Řádek přiznání patří do klíče: rozpis DPH může mít pod týmž kódem a sazbou
+            // část s kráceným nárokem (ř. 40k) i část s plným (ř. 40) a přiznání je vykazuje zvlášť.
+            $key = VatLedgerService::documentIdentity($r) . ':' . ($r['code'] ?? '') . ':' . $r['vat_rate']
+                . ':' . ($r['dphdp3_line'] ?? '');
+            if (!isset($grouped[$key])) {
+                // Jen atributy, které build() a toBookRow() čtou: kniha firmy s desítkami
+                // tisíc dokladů by s celými řádky ledgeru nevešla do paměti PHP.
+                $grouped[$key] = array_intersect_key($r, self::GROUP_FIELDS);
+                foreach (self::GROUP_AMOUNTS as $amount) {
+                    $grouped[$key][$amount] = 0.0;
+                }
+            }
+            foreach (self::GROUP_AMOUNTS as $amount) {
+                $grouped[$key][$amount] += (float) ($r[$amount] ?? $r[str_replace('deduction_', '', $amount)]);
+            }
         }
         return array_values($grouped);
     }
+
+    /** Částky seskupeného řádku (odpočtové varianty pro zrcadlový ř. 43/44 a ř. 47). */
+    private const GROUP_AMOUNTS = ['base_czk', 'vat_czk', 'deduction_base_czk', 'deduction_vat_czk'];
+
+    /** Atributy seskupeného řádku, které čte {@see build()} a {@see toBookRow()}. */
+    private const GROUP_FIELDS = [
+        'source' => true, 'document_kind' => true, 'invoice_id' => true,
+        'doc_number' => true, 'vendor_invoice_number' => true,
+        'tax_date' => true, 'issue_date' => true, 'claim_date' => true, 'claim_basis' => true, 'received_at' => true,
+        'description' => true, 'counterparty_name' => true, 'counterparty_dic' => true,
+        'code' => true, 'label' => true, 'dphdp3_line' => true, 'dphdp3_line_secondary' => true,
+        'kh_section' => true, 'classification_reverse_charge' => true, 'vat_deduction_none' => true,
+        'vat_rate' => true, 'currency' => true, 'exchange_rate' => true,
+        'status' => true, 'is_draft' => true, 'is_fixed_asset' => true,
+    ];
 
     /**
      * Mapuje kanonický (seskupený) řádek na řádek přehledu Knihy DPH (PDF/UI shape).
@@ -342,6 +627,7 @@ final class DphBookBuilder
         return [
             'invoice_id'              => (int) $g['invoice_id'],
             'direction'               => $g['source'] === 'sale' ? 'issued' : 'received',
+            'document_kind'           => $g['document_kind'] ?? null,
             'doc_number'              => $g['doc_number'],
             'original_doc_number'     => $g['source'] === 'purchase' ? $g['vendor_invoice_number'] : null,
             'tax_date'                => $g['tax_date'],
@@ -451,6 +737,7 @@ final class DphBookBuilder
         // Speciální popisy pro 40/41 (tuzemsko), 12 (dovoz služby), 7 (dovoz zboží), atd.
         $what = match ($line) {
             '40', '41', '42' => 'Z tuzemska - sazba',
+            '45'             => 'Korekce odpočtu při registraci a zrušení registrace (§ 79)',
             '12'             => 'Z dovozu služby - sazba',
             '7'              => 'Dovoz zboží ze 3. země',
             '3', '4'         => 'Pořízení z EU',
@@ -460,35 +747,27 @@ final class DphBookBuilder
     }
 
     /**
-     * Efektivní KH sekce pro sloupec Knihy DPH. A.4/A.5 a B.2/B.3 NEJSOU
-     * vlastnost klasifikačního kódu, ale dokladu: rozhoduje celková hodnota
-     * dokladu vč. DPH (limit 10 000 Kč) a DIČ protistrany — stejná logika jako
-     * KontrolniHlaseniBuilder::collectSections. Číselník nese jen statický
-     * default (kód 40 → "B.2"), takže by Kniha ukazovala B.2 i u drobných
-     * dokladů, které v KH reálně jdou do sumace B.3 (POHODA tiskne efektivní
-     * sekci — reference DPH_LIST_KH 42026.pdf: 2026-0010 → B.2, zbytek B.3).
-     * A.2 se naopak NEPŘEPOČÍTÁVÁ podle dodavatele: plnění od osoby neusazené
-     * v tuzemsku tam patří i bez EU DIČ, jen s prázdnou identifikací (issue #53,
-     * {@see KontrolniHlaseniBuilder::a2Identification()}). Kniha proto u dokladu
-     * ze 3. země tiskne A.2 — stejně jako výkaz.
-     * Ostatní sekce (A.1, A.2, B.1, NULL) se nepřepočítávají.
+     * Sloupec „KH" Knihy DPH = oddíl, do kterého doklad reálně jde v kontrolním hlášení.
+     * Číselník nese jen statický default (kód 40 → B.2), A.4/A.5 a B.2/B.3 jsou ale
+     * vlastnost DOKLADU (limit 10 000 Kč, DIČ, příznak opravy nedobytné pohledávky)
+     * a doklad může z KH vypadnout úplně (rozdílné atributy položek, přenesená daň bez
+     * DIČ, nulová tuzemská částka). Proto se nic nepřepočítává tady: řádek najde svůj
+     * oddíl v {@see KontrolniHlaseniBuilder::documentSections()} mezi oddíly, do kterých
+     * podle {@see KontrolniHlaseniBuilder::rowSections()} smí přispět. Doklad v KH
+     * nezařazený = prázdný sloupec.
      *
      * @param array<string,mixed> $g kanonický (seskupený) řádek ledgeru
-     * @param float $itemThreshold limit KH pro rok období (číselník daňových konstant)
+     * @param array<string,array<string,true>> $khSections
      */
-    private function effectiveKhSection(array $g, float $itemThreshold): ?string
+    private function effectiveKhSection(array $g, array $khSections): ?string
     {
-        $kh = $g['kh_section'] ?? null;
-        if (!in_array($kh, ['A.4', 'A.5', 'B.2', 'B.3'], true)) {
-            return $kh;
+        $placed = $khSections[VatLedgerService::documentIdentity($g)] ?? [];
+        foreach (KontrolniHlaseniBuilder::rowSections($g) as $section) {
+            if (isset($placed[$section])) {
+                return $section;
+            }
         }
-        // § 101e: „nad 10 000 Kč" = OSTŘE více → přesně 10 000 jde do sumace (A.5/B.3),
-        // ne jednotlivě (A.4/B.2). Proto '>' (ne '>='), shodně s KontrolniHlaseniBuilder.
-        $itemized = KontrolniHlaseniBuilder::cleanDic($g['counterparty_dic'] ?? null) !== ''
-            && abs((float) $g['total_with_vat_czk']) > $itemThreshold;
-        return str_starts_with($kh, 'A.')
-            ? ($itemized ? 'A.4' : 'A.5')
-            : ($itemized ? 'B.2' : 'B.3');
+        return null;
     }
 
     private function sectionOrder(string $key): int

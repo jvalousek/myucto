@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission;
 
+use MyInvoice\Repository\Payroll\PayrollSigningProfileRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionQueueRepository;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceIsdsSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Isds\PayrollIsdsSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFrozenPayloadReader;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchService;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationTransportService;
+use MyInvoice\Service\Payroll\Submission\Vrep\CsszFormVrepTransportService;
 
 /**
  * Jedna společná fronta odchozích mzdových podání.
@@ -55,6 +57,9 @@ final class PayrollSubmissionQueueService
         private readonly PayrollRegistrationTransportService $registration,
         private readonly PayrollIsdsSubmissionService $isds,
         private readonly HealthInsuranceIsdsSubmissionService $healthIsds,
+        private readonly CsszFormVrepTransportService $csszForms,
+        private readonly PayrollSigningProfileRepository $signingProfiles,
+        private readonly PayrollObligationSubjectResolver $subjects,
     ) {}
 
     /**
@@ -90,19 +95,14 @@ final class PayrollSubmissionQueueService
             $environment,
             $submissionIds,
         );
-        $names = $this->repository->employmentNames(
-            $supplierId,
-            array_values(array_filter(array_map(
-                static fn (array $item): int => self::employmentIdIn(
-                    (string) $item['subject_reference'],
-                ) ?? 0,
-                $items,
-            ))),
-        );
+        // Stejný popis předmětu jako v přehledu, inboxu a detailu podání,
+        // včetně vztahu, který už v evidenci není.
+        $subjects = $this->subjects->resolve($supplierId, $items);
 
         $summary = ['total' => $page['total'], 'ready' => 0, 'blocked' => 0, 'overdue' => 0];
+        $signingReady = $this->signingProfileReady($supplierId, $environment);
         $decorated = [];
-        foreach ($items as $item) {
+        foreach ($items as $index => $item) {
             $submissionId = (int) $item['submission_id'];
             $capability = $this->capabilities->forAgenda(
                 (string) $item['agenda_code'],
@@ -129,13 +129,17 @@ final class PayrollSubmissionQueueService
             }
 
             $item['deadline'] = $deadline->toArray();
+            $channels = $this->gate->channels($capability, $environment, $signingReady);
             $item['dispatch'] = [
                 'mode' => $capability->mode,
                 'alternate_mode' => $capability->alternateMode,
+                'default_mode' => $channels['default'],
+                'modes' => $channels['modes'],
                 'dispatchable' => $blockedReason === null,
                 'blocked_reason' => $blockedReason,
             ];
-            $item['subject_label'] = $this->subjectLabel($item, $names);
+            $item['subject_label'] = $subjects[$index]['subject_label'];
+            $item['subject_employee_id'] = $subjects[$index]['subject_employee_id'];
             $item['blocking_issue_count'] = $issueCounts[$submissionId] ?? 0;
             $decorated[] = $item;
         }
@@ -185,7 +189,7 @@ final class PayrollSubmissionQueueService
      * dávka sdílela jeden klíč, druhá položka by se transportu jevila jako
      * opakování první a tiše by se neodeslala.
      *
-     * @param list<array{submission_id:int,idempotency_key:string}> $items
+     * @param list<array{submission_id:int,idempotency_key:string,mode?:?string}> $items
      * @return array{
      *   results:list<array<string,mixed>>,
      *   summary:array{requested:int,sent:int,failed:int}
@@ -225,6 +229,7 @@ final class PayrollSubmissionQueueService
                     $submissionId,
                     (string) $item['idempotency_key'],
                     $userId,
+                    $item['mode'] ?? null,
                 );
                 $results[] = ['ok' => true, ...$result];
                 ++$sent;
@@ -267,6 +272,10 @@ final class PayrollSubmissionQueueService
      * Odeslání jednoho podání z fronty. Vrací normalizovaný výsledek, aby UI
      * nemuselo rozlišovat čtyři různé tvary odpovědi podle kanálu.
      *
+     * `$mode` je volba účetní mezi primárním a alternativním kanálem agendy;
+     * `null` znamená výchozí podle {@see PayrollDispatchGate::channels()}.
+     * Jiný režim, než jaký agenda v katalogu má, se odmítne.
+     *
      * @return array<string,mixed>
      */
     public function dispatch(
@@ -275,6 +284,7 @@ final class PayrollSubmissionQueueService
         int $submissionId,
         string $idempotencyKey,
         ?int $userId,
+        ?string $mode = null,
     ): array {
         $row = $this->requireQueuedRow($supplierId, $environment, $submissionId);
         $capability = $this->capabilities->forAgenda(
@@ -296,8 +306,20 @@ final class PayrollSubmissionQueueService
             // odeslat by znamenalo obejít bránu, kterou UI respektuje.
             throw new \DomainException($blockedReason);
         }
+        if ($mode === null) {
+            $mode = $this->gate->channels(
+                $capability,
+                $environment,
+                $this->signingProfileReady($supplierId, $environment),
+            )['default'];
+        } elseif ($mode !== $capability->mode && $mode !== $capability->alternateMode) {
+            throw new \InvalidArgumentException(
+                'Tuhle agendu nejde odeslat zvoleným způsobem. Vyberte kanál,'
+                    . ' který fronta u podání nabízí.',
+            );
+        }
 
-        return match ($capability->mode) {
+        return match ($mode) {
             PayrollDispatchCapabilityCatalog::MODE_VREP_JMHZ
                 => $this->dispatchJmhz(
                     $supplierId,
@@ -308,6 +330,14 @@ final class PayrollSubmissionQueueService
                 ),
             PayrollDispatchCapabilityCatalog::MODE_VREP_REGISTRATION
                 => $this->dispatchRegistration(
+                    $supplierId,
+                    $environment,
+                    $submissionId,
+                    $idempotencyKey,
+                    $userId,
+                ),
+            PayrollDispatchCapabilityCatalog::MODE_VREP_CSSZ_FORM
+                => $this->dispatchCsszForm(
                     $supplierId,
                     $environment,
                     $submissionId,
@@ -329,9 +359,14 @@ final class PayrollSubmissionQueueService
                     $userId,
                 ),
             default => throw new \LogicException(
-                'Neznámý režim odeslání: ' . $capability->mode,
+                'Neznámý režim odeslání: ' . $mode,
             ),
         };
+    }
+
+    private function signingProfileReady(int $supplierId, string $environment): bool
+    {
+        return $this->signingProfiles->find($supplierId, $environment) !== null;
     }
 
     /** @return array<string,mixed> */
@@ -406,6 +441,38 @@ final class PayrollSubmissionQueueService
             'outbox' => null,
             'message' => 'Přihláška nebo odhláška zaměstnance byla předána'
                 . ' ČSSZ. Úřad potvrdil převzetí; výsledek se dotáhne sám.',
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function dispatchCsszForm(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        string $idempotencyKey,
+        ?int $userId,
+    ): array {
+        $result = $this->csszForms->send(
+            $supplierId,
+            $environment,
+            $submissionId,
+            $idempotencyKey,
+            $userId,
+        );
+
+        return [
+            'submission_id' => $submissionId,
+            'mode' => PayrollDispatchCapabilityCatalog::MODE_VREP_CSSZ_FORM,
+            'dispatched' => true,
+            'attempt' => $result['attempt'] ?? null,
+            'settled' => (bool) ($result['settled'] ?? false),
+            'correlation_reference' => is_array($result['attempt'] ?? null)
+                ? ($result['attempt']['correlation_reference'] ?? null)
+                : null,
+            'outbox' => null,
+            'message' => 'Podání bylo předáno ČSSZ přes VREP. Úřad potvrdil'
+                . ' převzetí; protokol se uloží k podání a výsledek podle něj'
+                . ' zapíšete u případu nebo záměru.',
         ];
     }
 
@@ -492,39 +559,6 @@ final class PayrollSubmissionQueueService
                 . ' Přílohu si stáhněte a odešlete ze své schránky; doručenku'
                 . ' pak nahrajte zpátky k podání.',
         };
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<int,string> $employmentNames
-     */
-    private function subjectLabel(array $row, array $employmentNames): ?string
-    {
-        $reference = (string) $row['subject_reference'];
-        $employmentId = self::employmentIdIn($reference);
-        if ($employmentId !== null && isset($employmentNames[$employmentId])) {
-            return $employmentNames[$employmentId];
-        }
-
-        // Zbytek (účtárna, pojišťovna) umí sdílený formátovač; kde nezná
-        // odpověď, vrací `null` a fronta radši neukáže nic než syrové ID.
-        return PayrollObligationSubjectFormatter::humanSubject(
-            (string) $row['agenda_code'],
-            $reference,
-        );
-    }
-
-    private static function employmentIdIn(string $subjectReference): ?int
-    {
-        if (preg_match(
-            '/^employment:([1-9][0-9]*)$/D',
-            $subjectReference,
-            $matches,
-        ) !== 1) {
-            return null;
-        }
-
-        return (int) $matches[1];
     }
 
     /**

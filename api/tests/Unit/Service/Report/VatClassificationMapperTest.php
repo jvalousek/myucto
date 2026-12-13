@@ -27,6 +27,7 @@ final class VatClassificationMapperTest extends TestCase
 {
     private PDO $pdo;
     private VatClassificationMapper $mapper;
+    private VatLedgerService $ledger;
 
     protected function setUp(): void
     {
@@ -44,7 +45,8 @@ final class VatClassificationMapperTest extends TestCase
         $prop = $ref->getProperty('pdo');
         $prop->setValue($conn, $this->pdo);
 
-        $this->mapper = new VatClassificationMapper($conn, new VatLedgerService($conn, new TaxConstantsRepository($conn)));
+        $this->ledger = new VatLedgerService($conn, new TaxConstantsRepository($conn));
+        $this->mapper = new VatClassificationMapper($conn, $this->ledger);
     }
 
     public function testEuAcquisitionInEurAppliesExchangeRate(): void
@@ -142,7 +144,7 @@ final class VatClassificationMapperTest extends TestCase
         $this->assertSame([], $lines, 'Drafty se do DPHDP3 nezapočítávají');
     }
 
-    public function testOssSaleIsExcludedFromDomesticVatLedger(): void
+    public function testOssSaleLandsOnlyOnLine24(): void
     {
         $this->pdo->exec(
             "INSERT INTO invoices
@@ -160,7 +162,38 @@ final class VatClassificationMapperTest extends TestCase
 
         $lines = $this->mapper->aggregateForDphPriznani(1, 2026, 5, 'monthly');
 
-        $this->assertSame([], $lines, 'OSS plneni nesmi vstoupit do tuzemskeho DPH priznani');
+        // Daň z OSS plnění do tuzemského přiznání nepatří (ř. 1 ani ř. 62), ale základ
+        // se uvádí na ř. 24 „Vybraná plnění (§ 110b odst. 2)" — pokyny k tiskopisu 5401.
+        $this->assertSame([24], array_keys($lines), 'OSS plnění patří jen na ř. 24');
+        $this->assertEqualsWithDelta(100.0, $lines['24']['base'], 0.001);
+        $this->assertEqualsWithDelta(0.0, $lines['24']['vat'], 0.001, 'zahraniční daň do přiznání nevstupuje');
+    }
+
+    public function testThirdCountryTaxStaysOnInvoiceButNotInCzechReturn(): void
+    {
+        $this->pdo->exec("INSERT INTO countries (id, iso2, is_eu) VALUES (9, 'GB', 0)");
+        $this->pdo->exec("INSERT INTO clients (id, company_name, country_id) VALUES (300, 'Synthetic GB buyer', 9)");
+        $this->pdo->exec("INSERT INTO vat_rates (id, country) VALUES (30, 'GB'), (31, 'CZ')");
+        $this->pdo->exec("INSERT INTO vat_classifications
+            (supplier_id, code, label, direction, dphdp3_line, vat_rate, is_reverse_charge, display_order, archived)
+            VALUES (NULL, '26', 'Third country supply', 'sale', '22', 0, 0, 0, 0)");
+        $this->pdo->exec("INSERT INTO invoices
+            (id, supplier_id, client_id, varsymbol, issue_date, tax_date, currency_id,
+             status, invoice_type, total_with_vat)
+            VALUES (11, 1, 300, 'GB-SYN', '2026-05-20', '2026-05-20', 1, 'issued', 'invoice', 120),
+                   (12, 1, 200, 'CZ-SYN', '2026-05-20', '2026-05-20', 1, 'issued', 'invoice', 121)");
+        $this->pdo->exec("INSERT INTO invoice_items
+            (id, invoice_id, vat_rate_id, vat_rate_snapshot, total_without_vat,
+             total_vat, vat_classification_code)
+            VALUES (11, 11, 30, 20, 100, 20, '26'),
+                   (12, 12, 31, 21, 100, 21, '1')");
+
+        $lines = $this->mapper->aggregateForDphPriznani(1, 2026, 5, 'monthly');
+
+        $this->assertSame(100.0, $lines['22']['base']);
+        $this->assertSame(0.0, $lines['22']['vat']);
+        $this->assertSame(100.0, $lines['1']['base']);
+        $this->assertSame(21.0, $lines['1']['vat']);
     }
 
     public function testPerTenantOverrideWinsOverGlobal(): void
@@ -243,6 +276,51 @@ final class VatClassificationMapperTest extends TestCase
         self::assertSame(2, $lines['1']['count']);
         self::assertSame(300.0, $lines['1']['base']);
         self::assertSame(63.0, $lines['1']['vat']);
+    }
+
+    public function testZeroRateRowOnRateCodeStaysOffReturnThroughLedger(): void
+    {
+        // Kód 40: 21% položka + vratné obaly 0 % bez daně. Ř. 40 nese jen 21% základ,
+        // stejně jako KH (VetaC pln23). Pravidlo žije v evidenci, ne v projekci.
+        $this->insertPurchaseInvoice(
+            id: 7, supplierId: 1, vendorId: 100,
+            issueDate: '2026-05-10', taxDate: '2026-05-10',
+            currencyCode: 'CZK', exchangeRate: 1.0, reverseCharge: 0,
+            classCode: '40', isFixedAsset: 0,
+        );
+        $this->insertPurchaseInvoiceItem(id: 71, invoiceId: 7, base: 1000.0, vat: 210.0, vatRate: 21.0, classCode: null, isFixedAsset: 0);
+        $this->insertPurchaseInvoiceItem(id: 72, invoiceId: 7, base: -640.0, vat: 0.0, vatRate: 0.0, classCode: null, isFixedAsset: 0);
+
+        $lines = $this->mapper->aggregateForDphPriznani(1, 2026, 5, 'monthly');
+
+        self::assertSame(1000.0, $lines['40']['base']);
+        self::assertSame(210.0, $lines['40']['vat']);
+        self::assertSame(1, $lines['40']['count']);
+
+        $zero = array_values(array_filter(
+            $this->ledgerRows('2026-05-01', '2026-05-31'),
+            static fn (array $r): bool => (float) $r['vat_rate'] === 0.0,
+        ));
+        self::assertCount(1, $zero);
+        self::assertSame('40', $zero[0]['code'], 'kód zůstává pro dohledání');
+        self::assertNull($zero[0]['dphdp3_line']);
+        self::assertNull($zero[0]['kh_section']);
+        self::assertTrue($zero[0]['zero_rate_outside_return']);
+        self::assertFalse(VatLedgerService::isSelfAssessedRow($zero[0] + ['is_reverse_charge' => true]));
+    }
+
+    public function testZeroRateRuleCoversOnlyDomesticRateLines(): void
+    {
+        foreach (['1', '2', '40', '41', '40k', '41k'] as $line) {
+            self::assertTrue(VatLedgerService::isZeroRateOnRateLine($line, 0.0, 0.0, false), "ř. {$line}");
+        }
+        // Osvobozené ř. 50, vývoz, samovyměření a řádky s daní zůstávají.
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine('50', 0.0, 0.0, false));
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine('22', 0.0, 0.0, false));
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine(null, 0.0, 0.0, false));
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine('40', 21.0, 0.0, false));
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine('40', 0.0, 1.0, false));
+        self::assertFalse(VatLedgerService::isZeroRateOnRateLine('40', 0.0, 0.0, true));
     }
 
     public function testMissingExchangeRatesKeepInvoiceAndCashDocumentWithSameNumericIdDistinct(): void
@@ -340,7 +418,10 @@ final class VatClassificationMapperTest extends TestCase
             total_without_vat REAL NOT NULL,
             total_vat REAL NOT NULL,
             vat_classification_code TEXT NULL,
-            is_fixed_asset INTEGER NOT NULL DEFAULT 0
+            is_fixed_asset INTEGER NOT NULL DEFAULT 0,
+            import_tax_base_czk REAL NULL,
+            import_tax_vat_czk REAL NULL,
+            import_tax_excluded INTEGER NOT NULL DEFAULT 0
         )");
         $this->pdo->exec("CREATE TABLE purchase_invoice_vat_allocations (
             id INTEGER PRIMARY KEY,
@@ -374,6 +455,7 @@ final class VatClassificationMapperTest extends TestCase
         $this->pdo->exec("CREATE TABLE invoice_items (
             id INTEGER PRIMARY KEY,
             invoice_id INTEGER NOT NULL,
+            vat_rate_id INTEGER NULL,
             vat_rate_snapshot REAL NOT NULL,
             description TEXT NULL,
             total_without_vat REAL NOT NULL,
@@ -381,6 +463,7 @@ final class VatClassificationMapperTest extends TestCase
             vat_classification_code TEXT NULL,
             oss_applicable INTEGER NOT NULL DEFAULT 0
         )");
+        $this->pdo->exec("CREATE TABLE vat_rates (id INTEGER PRIMARY KEY, country TEXT NOT NULL)");
 
         // Pokladna (mini-epic #14) — VatLedgerService::fetchCash() JOINuje tyto
         // tabulky. Prázdné → žádné cash řádky (chování neutrální k faktury-only testům).
@@ -411,6 +494,12 @@ final class VatClassificationMapperTest extends TestCase
             vat_deduction_percent REAL NOT NULL DEFAULT 100,
             is_fixed_asset INTEGER NOT NULL DEFAULT 0
         )");
+    }
+
+    /** @return list<array<string,mixed>> */
+    private function ledgerRows(string $start, string $end): array
+    {
+        return iterator_to_array($this->ledger->iterateRows(1, $start, $end), false);
     }
 
     private function seedClassifications(): void

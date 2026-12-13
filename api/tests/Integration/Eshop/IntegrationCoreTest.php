@@ -124,10 +124,14 @@ final class IntegrationCoreTest extends StockTestCase
 
     public function testProductTriggersEmitOnlyAffectedRowsAndTotalPurgeKeepsExpirationFloor(): void
     {
+        $otherSupplier = $this->createSupplier();
+        $this->item($otherSupplier, 'FOREIGN-CHANGE');
         $sid = $this->createSupplier();
         $connection = $this->connection($sid);
         $this->db->pdo()->prepare('UPDATE integration_connections SET retention_days = 1 WHERE id = ?')->execute([$connection['id']]);
-        $start = (int) $this->db->pdo()->query('SELECT COALESCE(MAX(cursor_id), 0) FROM integration_change_log')->fetchColumn();
+        $cursor = $this->db->pdo()->prepare('SELECT COALESCE(MAX(cursor_id), 0) FROM integration_change_log WHERE supplier_id = ?');
+        $cursor->execute([$sid]);
+        $start = (int) $cursor->fetchColumn();
         for ($i = 1; $i <= 37; $i++) {
             $this->item($sid, sprintf('CHANGE-%02d', $i));
         }
@@ -164,7 +168,7 @@ require $root . '/api/vendor/autoload.php';
 $config = \MyInvoice\Infrastructure\Config\Config::load($root);
 $configuredDatabase = (string) $config->get('db.name');
 if ($configuredDatabase !== $expectedDatabase || preg_match('/_test(?:_worker[A-Za-z0-9_]*)?$/D', $configuredDatabase) !== 1) { exit(10); }
-$pdo = \MyInvoice\Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Infrastructure\Database\Connection::class)->pdo();
+$pdo = \MyInvoice\Bootstrap::buildContainer()->get(\MyInvoice\Infrastructure\Database\Connection::class)->pdo();
 if ((string) $pdo->query('SELECT DATABASE()')->fetchColumn() !== $expectedDatabase) { exit(11); }
 $pdo->beginTransaction();
 file_put_contents($controlFile, json_encode(['ready' => true, 'connection_id' => (int) $pdo->query('SELECT CONNECTION_ID()')->fetchColumn()], JSON_THROW_ON_ERROR));
@@ -183,7 +187,11 @@ PHP;
                 $this->db->pdo(),
                 $process,
                 (int) $control['connection_id'],
-                '/INSERT\s+INTO\s+integration_change_log\b/i',
+                // Zámek kurzoru bere až TRIGGER nad integration_change_log, takže
+                // PROCESSLIST.INFO ukazuje jeho tělo (integration_change_state), ne
+                // vnější INSERT. Vzor musí pokrýt obojí: vnější příkaz pro okamžik
+                // před spuštěním triggeru, tělo triggeru pro dobu čekání na zámek.
+                '/INSERT\s+INTO\s+integration_change_(?:log|state)\b|UPDATE\s+integration_change_state\b/i',
                 'Worker did not wait on the tenant cursor lock.',
             );
             $this->db->pdo()->commit();

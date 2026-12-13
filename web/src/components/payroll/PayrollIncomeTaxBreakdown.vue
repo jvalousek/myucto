@@ -7,6 +7,7 @@ import type {
   PayrollRunResultPerson,
 } from '@/api/payroll'
 import PayrollPersonPicker from '@/components/payroll/PayrollPersonPicker.vue'
+import { formatDate } from '@/composables/useFormat'
 
 const props = withDefaults(defineProps<{
   people: PayrollRunResultPerson[]
@@ -78,9 +79,13 @@ const knownIssues = new Set([
   'negative-relationship-tax-base',
   'nonresident-monthly-credit-not-supported',
   'nonresident-monthly-child-credit-not-supported',
+  'nonresident-student-credit-not-allowed',
   'other-withholding-eligibility-unverified',
   'prior-period-tax-correction-requires-revision',
   'relationship-tax-classification-conflict',
+  'student-credit-conflict',
+  'student-credit-interval-open',
+  'student-credit-not-in-ruleset',
   'tax-credit-evidence-unverified',
   'tax-credit-requires-signed-declaration',
   'tax-declaration-conflict',
@@ -135,10 +140,39 @@ function relationshipRegime(value: PayrollIncomeTaxRelationshipResult['regime'])
   return t(`payroll.runs.tax.regime.${value === 'manual-review' ? 'manual_review' : value}`)
 }
 
+/*
+ * Nálezy zákonného výpočtu chodí i jako složený klíč
+ * `health_insurance:payroll_component_missing:employee:1:employment:1`.
+ * Dřív se vypisoval tak, jak je — účetní v něm musela luštit doménu, druh
+ * problému i interní id. Klíč se proto rozloží a každá část přeloží.
+ */
+const STRUCTURED_ISSUES = new Set([
+  'payroll_component_missing',
+  'annual_accumulator_missing',
+  'tax_declaration_term_conflict',
+  'employment_term_missing',
+])
+const ISSUE_DOMAINS = new Set(['social_insurance', 'health_insurance', 'income_tax', 'income'])
+
 function issueLabel(code: string): string {
-  return knownIssues.has(code)
-    ? t(`payroll.runs.tax.issues.${code}`)
-    : t('payroll.runs.tax.issues.unknown', { code })
+  if (knownIssues.has(code)) return t(`payroll.runs.tax.issues.${code}`)
+  const parts = code.split(':')
+  if (parts.length >= 2) {
+    const domain = ISSUE_DOMAINS.has(parts[0])
+      ? t(`payroll.runs.tax.issue_domains.${parts[0]}`)
+      : t('payroll.runs.tax.issue_domains.other')
+    const kind = parts[1]
+    if (knownIssues.has(kind)) return `${domain}: ${t(`payroll.runs.tax.issues.${kind}`)}`
+    if (STRUCTURED_ISSUES.has(kind)) return `${domain}: ${t(`payroll.runs.tax.structured_issues.${kind}`)}`
+    return t('payroll.runs.tax.structured_issues.other', { domain })
+  }
+  return t('payroll.runs.tax.issues.unknown', { code })
+}
+
+/** `employment:236` → „Pracovní vztah č. 236" místo interního odkazu. */
+function relationshipReferenceLabel(reference: string): string {
+  const match = /^employment:(\d+)$/.exec(reference)
+  return match ? t('payroll.runs.tax.relationship_number', { id: match[1] }) : reference
 }
 
 function unavailableAdvanceLabel(): string {
@@ -204,7 +238,7 @@ function unavailableAdvanceLabel(): string {
           <p class="text-xs font-medium uppercase tracking-wide text-neutral-500">
             {{ t('payroll.runs.tax.calculation_date') }}
           </p>
-          <p class="mt-1 text-sm font-medium text-neutral-900">{{ tax.calculation_date }}</p>
+          <p class="mt-1 text-sm font-medium text-neutral-900">{{ formatDate(tax.calculation_date) }}</p>
         </div>
         <span class="rounded-full bg-payroll-50 px-3 py-1 text-sm font-medium text-payroll-700">
           {{ t(`payroll.runs.tax.regime.${regime()}`) }}
@@ -377,7 +411,7 @@ function unavailableAdvanceLabel(): string {
           >
             <div>
               <p class="font-medium text-neutral-900">{{ relationshipKind(relationship.kind) }}</p>
-              <p class="mt-0.5 text-xs text-neutral-500">{{ relationship.relationship_reference }}</p>
+              <p class="mt-0.5 text-xs text-neutral-500">{{ relationshipReferenceLabel(relationship.relationship_reference) }}</p>
             </div>
             <p class="font-medium tabular-nums sm:self-center">
               {{ money(relationship.taxable_base_minor_units) }}

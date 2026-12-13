@@ -40,7 +40,7 @@ final class DppoReconciliationServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db = $container->get(Connection::class);
             $this->service = $container->get(DppoReconciliationService::class);
         } catch (\Throwable $e) {
@@ -137,5 +137,25 @@ final class DppoReconciliationServiceTest extends TestCase
             self::assertStringContainsString('rok 2025', $e->getMessage());
             self::assertStringContainsString('rok 2024', $e->getMessage());
         }
+    }
+
+    public function testDepreciationTableFromFilingIsComparedSeparately(): void
+    {
+        $calc = (new DppoReturnCalculator())->compute(
+            ['vh' => 500000, 'depreciation' => ['tax' => 12000, 'accounting' => 12000],
+                'depreciation_by_group' => ['tangible' => [2 => 12000.0], 'intangible' => 0.0, 'unclassified' => 0.0]],
+            [],
+            TaxConstants::forYear(2025)
+        );
+        $xml = (new DppoXmlBuilder())->build($this->sampleSupplier(), 2025, $calc)['xml'];
+
+        $result = $this->service->reconcile($this->supplierId, 2025, $xml);
+
+        $rows = array_column($result['table_b']['rows'], null, 'line');
+        self::assertSame(12000.0, $rows[3]['filed_value'], 'ř. 3 tabulky B = 2. odpisová skupina');
+        self::assertSame(0.0, $rows[3]['our_value'], 'firma bez karet majetku odpisy nemá');
+        self::assertFalse($rows[3]['match']);
+        self::assertSame(12000.0, $rows[11]['filed_value']);
+        self::assertSame(2, $result['table_b']['mismatched']);
     }
 }

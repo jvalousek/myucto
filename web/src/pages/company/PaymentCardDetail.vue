@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DateInput from '@/components/ui/DateInput.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -96,7 +97,7 @@ async function verify() {
 
 function accountLabel(a: CurrencyAccount): string {
   const num = a.account_number ? formatAccountNumber(a.account_number, a.bank_code) : (a.iban ?? '')
-  return `${num} — ${a.label || a.code}`
+  return `${num} - ${a.label || a.code}`
 }
 
 async function load() {
@@ -309,12 +310,12 @@ const INPUT = 'h-9 w-full px-3 border border-neutral-300 rounded-md text-sm bg-s
           <div class="grid gap-3 sm:grid-cols-2">
             <label class="block">
               <span class="text-xs font-medium text-neutral-600">{{ t('payment_cards.field_valid_from') }}</span>
-              <input v-model="form.valid_from" type="date" :class="INPUT" />
+              <DateInput v-model="form.valid_from" :class="INPUT" />
               <span v-if="errors.valid_from" class="block text-xs text-danger-600 mt-1">{{ errors.valid_from }}</span>
             </label>
             <label class="block">
               <span class="text-xs font-medium text-neutral-600">{{ t('payment_cards.field_valid_to') }}</span>
-              <input v-model="form.valid_to" type="date" :class="INPUT" />
+              <DateInput v-model="form.valid_to" :class="INPUT" />
               <span v-if="errors.valid_to" class="block text-xs text-danger-600 mt-1">{{ errors.valid_to }}</span>
             </label>
           </div>
@@ -356,7 +357,7 @@ const INPUT = 'h-9 w-full px-3 border border-neutral-300 rounded-md text-sm bg-s
           <span class="text-xs font-medium text-neutral-600">{{ t('payment_cards.clearing_change_label') }}</span>
           <select v-model="analyticChoice" :class="INPUT" class="min-w-[16rem]">
             <option :value="null">{{ t('payment_cards.clearing_auto') }}</option>
-            <option v-for="o in clearing.options" :key="o.id" :value="o.account_code">{{ o.account_code }} — {{ o.name }}</option>
+            <option v-for="o in clearing.options" :key="o.id" :value="o.account_code">{{ o.account_code }} - {{ o.name }}</option>
           </select>
         </label>
         <button type="button" :class="btnOutline('warning')" class="whitespace-nowrap"

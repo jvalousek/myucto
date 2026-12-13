@@ -37,7 +37,7 @@ final class UserPreferenceActionTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container    = Bootstrap::buildApp()->getContainer();
+            $container    = Bootstrap::buildContainer();
             $this->db     = $container->get(Connection::class);
             $this->action = $container->get(UserPreferenceAction::class);
         } catch (\Throwable $e) {
@@ -93,6 +93,60 @@ final class UserPreferenceActionTest extends TestCase
         $get = $this->call('list', 'GET', ['query' => ['keys' => 'table.invoices']]);
         self::assertArrayHasKey('table.invoices', $get['body']);
         self::assertArrayNotHasKey('table.journal', $get['body']);
+    }
+
+    public function testDocumentViewModesAndDensityRoundTripIndependently(): void
+    {
+        $prefs = [
+            'table.invoices' => ['density' => 'comfortable'],
+            'table.document-work.invoices' => ['options' => ['mode' => 'split'], 'hidden' => ['date']],
+            'table.document-work.bank-movements-unposted' => ['options' => ['mode' => 'form']],
+            'table.document-work.bank-statement' => ['options' => ['mode' => 'split']],
+            'table.document-work.journal' => ['options' => ['mode' => 'form']],
+            'table.document-density.sales-editor' => ['density' => 'compact'],
+            'table.document-density.sales-detail' => ['density' => 'comfortable'],
+            'table.document-density.bank-movement' => ['density' => 'compact'],
+            'table.document-density.journal-editor' => ['density' => 'compact'],
+            'table.document-density.journal-detail' => ['density' => 'comfortable'],
+            'table.document-density.stock-item' => ['density' => 'compact'],
+        ];
+        foreach ($prefs as $key => $payload) {
+            $put = $this->call('put', 'PUT', ['args' => ['key' => $key], 'body' => $payload]);
+            self::assertSame(200, $put['status'], $key);
+        }
+
+        $query = ['keys' => implode(',', array_keys($prefs))];
+        $saved = $this->call('list', 'GET', ['query' => $query]);
+        self::assertEquals($prefs, $saved['body']);
+        $other = $this->call('list', 'GET', ['query' => $query, 'user' => $this->userId + 999000]);
+        self::assertSame([], $other['body']);
+
+        $reset = $this->call('delete', 'DELETE', ['args' => ['key' => 'table.document-density.sales-editor']]);
+        self::assertSame(200, $reset['status']);
+        $remaining = $this->call('list', 'GET', ['query' => $query]);
+        unset($prefs['table.document-density.sales-editor']);
+        self::assertEquals($prefs, $remaining['body']);
+    }
+
+    public function testColumnColorsRoundTripAndReset(): void
+    {
+        foreach (['invoices', 'purchase_invoices', 'journal'] as $page) {
+            $key = 'table.' . $page;
+            $payload = ['density' => 'compact', 'hidden' => ['status'], 'column_order' => ['amount', 'date'], 'column_colors' => ['amount' => '#123456', 'date' => '#aabbcc']];
+            $put = $this->call('put', 'PUT', ['args' => ['key' => $key], 'body' => $payload]);
+            self::assertSame(200, $put['status']);
+            $get = $this->call('list', 'GET', ['query' => ['keys' => $key]]);
+            self::assertSame($payload, $get['body'][$key]);
+
+            $other = $this->call('list', 'GET', ['query' => ['keys' => $key], 'user' => $this->userId + 999000]);
+            self::assertArrayNotHasKey($key, $other['body']);
+
+            $payload['column_colors'] = null;
+            $reset = $this->call('put', 'PUT', ['args' => ['key' => $key], 'body' => $payload]);
+            self::assertSame(200, $reset['status']);
+            $get = $this->call('list', 'GET', ['query' => ['keys' => $key]]);
+            self::assertSame($payload, $get['body'][$key]);
+        }
     }
 
     public function testDeleteResetsKey(): void
@@ -244,6 +298,29 @@ final class UserPreferenceActionTest extends TestCase
 
         // Sousední klíč v namespace payroll.* whitelistovaný není.
         $bad = $this->call('put', 'PUT', ['args' => ['key' => 'payroll.other'], 'body' => ['a' => 'b']]);
+        self::assertSame(422, $bad['status']);
+        self::assertSame('invalid_pref_key', $bad['body']['error']['code']);
+    }
+
+    public function testDisplayDefaultsKeyAcceptedFilteredAndDeleted(): void
+    {
+        // Předvolby zobrazení — výchozí rozbalení sekcí detailu dokladu a přepínače výkazů.
+        $payload = ['posting_open' => true, 'dimensions_open' => false, 'statement_unit' => 'thousands'];
+
+        $put = $this->call('put', 'PUT', ['args' => ['key' => 'display.defaults'], 'body' => $payload]);
+        self::assertSame(200, $put['status']);
+        self::assertSame($payload, $put['body']);
+
+        $filtered = $this->call('list', 'GET', ['query' => ['keys' => 'display.defaults']]);
+        self::assertSame($payload, $filtered['body']['display.defaults']);
+        self::assertCount(1, $filtered['body']);
+
+        $del = $this->call('delete', 'DELETE', ['args' => ['key' => 'display.defaults']]);
+        self::assertSame(200, $del['status']);
+        self::assertTrue($del['body']['deleted']);
+
+        // Sousední klíč v namespace display.* whitelistovaný není.
+        $bad = $this->call('put', 'PUT', ['args' => ['key' => 'display.other'], 'body' => ['a' => 'b']]);
         self::assertSame(422, $bad['status']);
         self::assertSame('invalid_pref_key', $bad['body']['error']['code']);
     }

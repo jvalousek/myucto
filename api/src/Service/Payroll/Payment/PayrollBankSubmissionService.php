@@ -97,7 +97,8 @@ final class PayrollBankSubmissionService
             || $date < new \DateTimeImmutable('today', new \DateTimeZone('Europe/Prague'))) {
             throw new BankConnectorOperationException('payment_order_date_in_past');
         }
-        if ($this->sources->hasSettlement($supplierId, (int) $batch['id'])) {
+        if (!empty($batch['discarded'])
+            || $this->sources->hasSettlement($supplierId, (int) $batch['id'])) {
             throw new BankConnectorOperationException('payment_order_no_longer_payable');
         }
     }
@@ -106,7 +107,7 @@ final class PayrollBankSubmissionService
     {
         try {
             $json = $this->secrets->decryptFor($batch['snapshot_ciphertext'],
-                'payroll-payment-batch:' . $supplierId . ':' . $batch['batch_reference']);
+                PayrollPaymentBatchBuilder::batchContext($supplierId, (string) $batch['batch_reference']));
             $snapshot = json_decode($json, true, 64, JSON_THROW_ON_ERROR);
             if (!is_array($snapshot) || CanonicalJson::encode($snapshot) !== $json
                 || !hash_equals($batch['snapshot_hash'], hash('sha256', $json))

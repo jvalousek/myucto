@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Invoice;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ClientRepository;
 use MyInvoice\Repository\InvoiceRepository;
@@ -47,16 +48,22 @@ final class AutoIssueAndSendService
         private readonly StockIssueService $stockIssue,
         private readonly DocumentAutoPoster $autoPoster,
         private readonly ClientRepository $clients,
+        private readonly InvoicePaymentService $payments,
+        private readonly \MyInvoice\Service\WorkReport\WorkReportBillingService $billing,
+        private readonly InvoiceIssueTaxGate $taxGate,
+        private readonly CreditNoteLimit $creditNoteLimit,
     ) {}
 
     /**
      * @param int      $invoiceId
      * @param ?int     $userId   user, který akci spustil (může být null pro public approval)
+     * @param bool     $userIsIssuer false = $userId je jen auditní (pravidelná fakturace z cronu
+     *                 dosazuje autora šablony); doklad pak vystavitele nemá ({@see InvoiceIssuer})
      * @param string   $ip       IP pro audit log
      * @param string   $ua       User-Agent pro audit log
      * @return array{issued: bool, sent_to: list<string>, varsymbol: string|null}
      */
-    public function run(int $invoiceId, ?int $userId, string $ip, string $ua): array
+    public function run(int $invoiceId, ?int $userId, string $ip, string $ua, bool $userIsIssuer = true): array
     {
         $invoice = $this->repo->find($invoiceId);
         if ($invoice === null) {
@@ -66,14 +73,24 @@ final class AutoIssueAndSendService
         $issued = false;
         // 1. Vystavit pokud draft
         if ($invoice['status'] === 'draft') {
+            $this->billing->assertCurrent($invoiceId, (int) $invoice['supplier_id']);
+            if (InvoiceAmountPolicy::hasMissingManualPrice((array) ($invoice['items'] ?? []))) {
+                throw new \DomainException(InvoiceAmountPolicy::MANUAL_PRICE_MISSING_MESSAGE);
+            }
             if (
                 InvoiceAmountPolicy::requiresPositiveDraftAmountToPay(
                     (string) ($invoice['invoice_type'] ?? 'invoice'),
-                    $invoice['parent_invoice_id'] ?? null,
+                    InvoiceAmountPolicy::advanceLinkId($invoice),
                 )
                 && !InvoiceAmountPolicy::hasPositiveAmountToPay($invoice)
+                && !(InvoiceAmountPolicy::isAllowedRefundInvoice($invoice)
+                    && $this->repo->refundInvoicesEnabled((int) $invoice['supplier_id']))
             ) {
                 throw new \DomainException(InvoiceAmountPolicy::NON_POSITIVE_DRAFT_MESSAGE);
+            }
+            if (($rejected = $this->taxGate->simplifiedOnlyClientRejection($invoice)
+                ?? $this->taxGate->simplifiedRejection($invoice)) !== null) {
+                throw new \DomainException($rejected['message']);
             }
             // VS + snapshoty — pokud už nebyly alokované předem (request-approval flow),
             // alokuj teď.
@@ -85,6 +102,14 @@ final class AutoIssueAndSendService
             if ($stockEnabled && $ownTransaction) $pdo->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
             if ($ownTransaction) $pdo->beginTransaction();
             try {
+                $billingLock = $pdo->prepare('SELECT id FROM invoices WHERE supplier_id = ? AND id = ? FOR UPDATE');
+                $billingLock->execute([$supplierId, $invoiceId]);
+                // Stejně jako ruční vystavení (IssueInvoiceAction): hned po zámku dobropisu.
+                if (($invoice['invoice_type'] ?? '') === 'credit_note'
+                    && ($rejected = $this->creditNoteLimit->rejection($supplierId, $invoiceId)) !== null) {
+                    throw new \DomainException($rejected['message']);
+                }
+                $this->billing->assertCurrent($invoiceId, $supplierId);
                 $issue = $pdo->prepare(
                     'UPDATE invoices SET status = "issued" WHERE id = ? AND status = "draft"'
                 );
@@ -92,6 +117,10 @@ final class AutoIssueAndSendService
                 if ($issue->rowCount() === 0) {
                     throw new \RuntimeException('Faktura byla mezitím změněna.');
                 }
+                InvoiceWebhookEvents::publish($pdo, $invoiceId, InvoiceWebhookEvents::ISSUED);
+                // I dříve otevřený koncept může mít platby; PDF/statistiky obnoví stávající tok po commitu.
+                $this->payments->recompute($invoiceId, refreshOutputs: false);
+                InvoiceIssuer::record($pdo, $invoiceId, $userIsIssuer ? $userId : null);
                 if ($stockEnabled) $this->stockIssue->issueForInvoice($supplierId, $invoice, $userId);
                 $this->clients->markAsCustomer((int) $invoice['client_id'], $supplierId);
                 if ($ownTransaction) $pdo->commit();
@@ -109,7 +138,6 @@ final class AutoIssueAndSendService
                 'varsymbol'   => $invoice['varsymbol'],
                 'auto_reason' => 'work_report_approved',
             ], $ip, $ua);
-            $this->stats->recomputeForInvoiceId($invoiceId);
             // Re-invalidate i po flipu na 'issued' — kdyby si někdo mezi alokací VS
             // a tímto blokem vyrenderoval Faktura-VS.pdf jako draft (bez "issued"
             // metadat), nahradíme ho čerstvým renderem.
@@ -119,6 +147,8 @@ final class AutoIssueAndSendService
             // vystavená faktura musí být zaúčtovaná stejně jako ta z UI. Chyba se jen
             // zaloguje (DocumentAutoPoster ji spolkne), odeslání emailu tím neblokujeme.
             $this->autoPoster->maybeAutoPost($supplierId, 'invoice', $invoiceId, $userId, $ip, $ua);
+            // Cache statistik až za zaúčtováním; její chyba vystavení ani odeslání neshodí.
+            $this->stats->recomputeAfterCommit($invoiceId);
 
             $invoice = $this->repo->find($invoiceId);
         }
@@ -150,8 +180,9 @@ final class AutoIssueAndSendService
                 null,
                 $cc,
                 $bcc,
-                [['path' => $pdfPath, 'name' => basename($pdfPath), 'contentType' => 'application/pdf']],
+                [$this->varsBuilder->pdfAttachment($invoice, $pdfPath)],
                 $userId,
+                templateSupplierId: (int) $invoice['supplier_id'],
             );
         } catch (\Throwable $e) {
             // Auto-send po schválení výkazu — selhání zalogujeme do přehledu e-mailů
@@ -234,13 +265,7 @@ final class AutoIssueAndSendService
             $pdo->beginTransaction();
         }
         try {
-            $varsymbol = $this->varsymbol->next(
-                $supplierId,
-                $invoice['invoice_type'],
-                $issueDate,
-                (int) $invoice['client_id'],
-                (int) ($invoice['revenue_category_id'] ?? 0),
-            );
+            [$varsymbol, $usedSeriesId] = $this->varsymbol->nextForInvoice($supplierId, $invoice, $issueDate);
             $stmt = $pdo->prepare(
                 'UPDATE invoices SET
                     varsymbol         = ?,
@@ -262,15 +287,17 @@ final class AutoIssueAndSendService
                 } else {
                     $this->varsymbol->releaseIfLatest(
                         $supplierId,
-                        (string) $invoice['invoice_type'],
+                        VarsymbolGenerator::seriesTypeFor($invoice),
                         $varsymbol,
                         $issueDate,
                         (int) $invoice['client_id'],
                         (int) ($invoice['revenue_category_id'] ?? 0),
+                        $usedSeriesId,
                     );
                 }
                 return $this->repo->find($invoiceId) ?? $invoice;
             }
+            $this->varsymbol->recordSeries($invoiceId, $invoice, $usedSeriesId);
             if ($ownTransaction) $pdo->commit();
         } catch (\Throwable $e) {
             if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();

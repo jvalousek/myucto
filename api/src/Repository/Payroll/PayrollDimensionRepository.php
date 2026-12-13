@@ -11,7 +11,8 @@ final class PayrollDimensionRepository
 {
     private const COLUMNS = <<<'SQL'
         id, supplier_id, dimension_type, code, name, valid_from, valid_to,
-        is_active, default_account_code, created_by, updated_by, row_version,
+        is_active, default_account_code, dimension_value_id, created_by,
+        updated_by, row_version,
         created_at, updated_at
         SQL;
 
@@ -112,9 +113,9 @@ final class PayrollDimensionRepository
             $stmt = $pdo->prepare(
                 'INSERT INTO payroll_dimensions
                     (supplier_id, dimension_type, code, name, valid_from,
-                     valid_to, is_active, default_account_code, created_by,
-                     updated_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     valid_to, is_active, default_account_code,
+                     dimension_value_id, created_by, updated_by)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             );
             $stmt->execute($this->writeValues($supplierId, $data, $actorUserId, true));
             $id = (int) $pdo->lastInsertId();
@@ -184,6 +185,14 @@ final class PayrollDimensionRepository
             if ($historyChanged && $this->isUsedInApprovedRevision($supplierId, $id)) {
                 throw new PayrollDimensionHistoryLockedException();
             }
+            $this->assertSplitStaysComplete(
+                $supplierId,
+                $id,
+                $newType !== $current['dimension_type'],
+                self::requiredBool($data, 'is_active'),
+                $newValidFrom,
+                self::nullableString($data, 'valid_to'),
+            );
 
             $this->assertNoOverlap(
                 $supplierId,
@@ -203,6 +212,7 @@ final class PayrollDimensionRepository
                         valid_to = ?,
                         is_active = ?,
                         default_account_code = ?,
+                        dimension_value_id = ?,
                         updated_by = ?,
                         row_version = row_version + 1
                   WHERE supplier_id = ? AND id = ? AND row_version = ?',
@@ -310,6 +320,50 @@ final class PayrollDimensionRepository
         return $stmt->fetchColumn() !== false;
     }
 
+    /**
+     * Dimenze, která je částí procentního rozpadu pracovního vztahu (podíl
+     * pod 100 %), nesmí z rozpadu tiše vypadnout. Snapshot bere jen aktivní
+     * dimenze účinné k začátku období — deaktivace, zkrácení platnosti nebo
+     * změna typu by v něm nechaly třeba jen 70 % a zaúčtování by spadlo až
+     * po schválení běhu. Rozpad se musí nejdřív změnit na kartě vztahu.
+     */
+    private function assertSplitStaysComplete(
+        int $supplierId,
+        int $dimensionId,
+        bool $typeChanged,
+        bool $isActive,
+        string $validFrom,
+        ?string $validTo,
+    ): void {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM payroll_employment_dimensions
+              WHERE supplier_id = ?
+                AND dimension_id = ?
+                AND share_percent < 100
+                AND (? = 1
+                     OR ? = 0
+                     OR valid_from < ?
+                     OR COALESCE(valid_to, "9999-12-31") > COALESCE(?, "9999-12-31"))
+              LIMIT 1',
+        );
+        $stmt->execute([
+            $supplierId,
+            $dimensionId,
+            $typeChanged ? 1 : 0,
+            $isActive ? 1 : 0,
+            $validFrom,
+            $validTo,
+        ]);
+        if ($stmt->fetchColumn() !== false) {
+            throw new \InvalidArgumentException(
+                'Dimenze je částí procentního rozpadu pracovního vztahu. Deaktivace, '
+                . 'zkrácení platnosti ani změna typu by rozpad nechaly pod 100 %. '
+                . 'Nejdřív upravte rozpad na kartě pracovního vztahu.',
+            );
+        }
+    }
+
     private function lockTenant(int $supplierId): void
     {
         $stmt = $this->db->pdo()->prepare(
@@ -370,6 +424,7 @@ final class PayrollDimensionRepository
             self::nullableString($data, 'valid_to'),
             (int) self::requiredBool($data, 'is_active'),
             self::nullableString($data, 'default_account_code'),
+            self::nullableInt($data, 'dimension_value_id'),
         ];
         if ($includeCreatedBy) {
             $values[] = $actorUserId;
@@ -387,7 +442,7 @@ final class PayrollDimensionRepository
         $row['supplier_id'] = self::requiredInt($row, 'supplier_id');
         $row['is_active'] = self::requiredBool($row, 'is_active');
         $row['row_version'] = self::requiredInt($row, 'row_version');
-        foreach (['created_by', 'updated_by'] as $field) {
+        foreach (['created_by', 'updated_by', 'dimension_value_id'] as $field) {
             $row[$field] = self::nullableInt($row, $field);
         }
 

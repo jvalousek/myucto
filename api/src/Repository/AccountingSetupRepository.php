@@ -5,10 +5,20 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\Expense\ExpenseRuleText;
 use PDO;
 
 final class AccountingSetupRepository
 {
+    /**
+     * Běh může mít víc schválených balíků (schvaluje se postupně). Přeúčtování historie
+     * pracuje s posledním: nese nově schválená pravidla i ta, která už platí.
+     */
+    private const LATEST_BUNDLE_SQL = '(SELECT MAX(lb.id) FROM accounting_setup_rule_bundles lb
+                                         WHERE lb.run_id = r.id AND lb.supplier_id = r.supplier_id)';
+    private const BUNDLE_COUNT_SQL = '(SELECT COUNT(*) FROM accounting_setup_rule_bundles cb
+                                        WHERE cb.run_id = r.id AND cb.supplier_id = r.supplier_id)';
+
     public function __construct(private readonly Connection $db) {}
 
     public function createRun(int $supplierId, int $jobId, array $scope, int $catalogVersion, int $userId): int
@@ -31,10 +41,11 @@ final class AccountingSetupRepository
     public function findRun(int $supplierId, int $runId): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT r.*, b.id bundle_id, b.bundle_hash, j.status job_status, j.total_items, j.processed, j.created_count,
+            'SELECT r.*, b.id bundle_id, b.bundle_hash, ' . self::BUNDLE_COUNT_SQL . ' bundle_count,
+                    j.status job_status, j.total_items, j.processed, j.created_count,
                     j.skipped_count, j.failed_count, j.current_step, j.last_error, j.log_text
                FROM accounting_setup_runs r JOIN import_jobs j ON j.id = r.job_id AND j.supplier_id = r.supplier_id
-               LEFT JOIN accounting_setup_rule_bundles b ON b.run_id = r.id AND b.supplier_id = r.supplier_id
+               LEFT JOIN accounting_setup_rule_bundles b ON b.id = ' . self::LATEST_BUNDLE_SQL . '
               WHERE r.id = ? AND r.supplier_id = ?'
         );
         $stmt->execute([$runId, $supplierId]);
@@ -45,10 +56,11 @@ final class AccountingSetupRepository
     public function listRuns(int $supplierId, int $limit = 10): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT r.*, b.id bundle_id, b.bundle_hash, j.status job_status, j.total_items, j.processed, j.created_count,
+            'SELECT r.*, b.id bundle_id, b.bundle_hash, ' . self::BUNDLE_COUNT_SQL . ' bundle_count,
+                    j.status job_status, j.total_items, j.processed, j.created_count,
                     j.skipped_count, j.failed_count, j.current_step, j.last_error
                FROM accounting_setup_runs r JOIN import_jobs j ON j.id = r.job_id AND j.supplier_id = r.supplier_id
-               LEFT JOIN accounting_setup_rule_bundles b ON b.run_id = r.id AND b.supplier_id = r.supplier_id
+               LEFT JOIN accounting_setup_rule_bundles b ON b.id = ' . self::LATEST_BUNDLE_SQL . '
               WHERE r.supplier_id = ? ORDER BY r.id DESC LIMIT ?'
         );
         $stmt->bindValue(1, $supplierId, PDO::PARAM_INT);
@@ -77,19 +89,80 @@ final class AccountingSetupRepository
         float $amount,
         array $proposal,
         array $evidence,
+        bool $isSafe = false,
     ): void {
         $this->db->pdo()->prepare(
             'INSERT INTO accounting_setup_proposals
                 (run_id, supplier_id, proposal_type, signature, title, confidence, occurrence_count,
-                 affected_amount, proposal_json, evidence_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 affected_amount, is_safe, proposal_json, evidence_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE title = VALUES(title), confidence = VALUES(confidence),
                  occurrence_count = VALUES(occurrence_count), affected_amount = VALUES(affected_amount),
-                 proposal_json = VALUES(proposal_json), evidence_json = VALUES(evidence_json)'
+                 is_safe = VALUES(is_safe), proposal_json = VALUES(proposal_json), evidence_json = VALUES(evidence_json)'
         )->execute([
             $runId, $supplierId, $type, $signature, mb_substr($title, 0, 190), $confidence, $count,
-            round($amount, 2), self::json($proposal), self::json($evidence),
+            round($amount, 2), $isSafe ? 1 : 0, self::json($proposal), self::json($evidence),
         ]);
+    }
+
+    /**
+     * Otisky návrhů, které účetní u firmy zamítla (v kterémkoli běhu).
+     *
+     * @return array<string,true> klíč `typ|otisk`
+     */
+    public function rejectedSignatures(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT DISTINCT proposal_type, signature FROM accounting_setup_proposals
+              WHERE supplier_id = ? AND decision = 'rejected'"
+        );
+        $stmt->execute([$supplierId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $out[$row['proposal_type'] . '|' . $row['signature']] = true;
+        }
+        return $out;
+    }
+
+    /** @param list<int> $proposalIds @return int počet zamítnutých */
+    public function reject(int $supplierId, int $runId, array $proposalIds, int $userId): int
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $proposalIds), static fn (int $id): bool => $id > 0)));
+        if ($ids === []) {
+            return 0;
+        }
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE accounting_setup_proposals SET decision = 'rejected', decided_by = ?, decided_at = NOW()
+              WHERE supplier_id = ? AND run_id = ? AND decision = 'pending'
+                AND proposal_type <> 'data_quality' AND id IN ({$placeholders})"
+        );
+        $stmt->execute([$userId, $supplierId, $runId, ...$ids]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Nerozhodnuté bezpečné návrhy posledního dokončeného běhu (připomínka na nástěnce).
+     *
+     * @return array{run_id:int,count:int,completed_at:string}|null
+     */
+    public function pendingSafeSummary(int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT r.id, r.completed_at,
+                    (SELECT COUNT(*) FROM accounting_setup_proposals p
+                      WHERE p.supplier_id = r.supplier_id AND p.run_id = r.id
+                        AND p.decision = 'pending' AND p.is_safe = 1) safe_count
+               FROM accounting_setup_runs r
+              WHERE r.supplier_id = ? AND r.completed_at IS NOT NULL
+              ORDER BY r.id DESC LIMIT 1"
+        );
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false || (int) $row['safe_count'] === 0) {
+            return null;
+        }
+        return ['run_id' => (int) $row['id'], 'count' => (int) $row['safe_count'], 'completed_at' => (string) $row['completed_at']];
     }
 
     /** @return list<array<string,mixed>> */
@@ -126,11 +199,7 @@ final class AccountingSetupRepository
         $stmt = $this->db->pdo()->prepare(
             "UPDATE accounting_setup_proposals p
                 SET p.title = ?, p.proposal_json = ?
-              WHERE p.id = ? AND p.run_id = ? AND p.supplier_id = ? AND p.decision = 'pending'
-                AND NOT EXISTS (
-                    SELECT 1 FROM accounting_setup_rule_bundles b
-                     WHERE b.run_id = p.run_id AND b.supplier_id = p.supplier_id
-                )"
+              WHERE p.id = ? AND p.run_id = ? AND p.supplier_id = ? AND p.decision = 'pending'"
         );
         $stmt->execute([
             mb_substr($title, 0, 190),
@@ -144,11 +213,7 @@ final class AccountingSetupRepository
         }
         $check = $this->db->pdo()->prepare(
             "SELECT 1 FROM accounting_setup_proposals p
-              WHERE p.id = ? AND p.run_id = ? AND p.supplier_id = ? AND p.decision = 'pending'
-                AND NOT EXISTS (
-                    SELECT 1 FROM accounting_setup_rule_bundles b
-                     WHERE b.run_id = p.run_id AND b.supplier_id = p.supplier_id
-                )"
+              WHERE p.id = ? AND p.run_id = ? AND p.supplier_id = ? AND p.decision = 'pending'"
         );
         $check->execute([$proposalId, $runId, $supplierId]);
         return $check->fetchColumn() !== false;
@@ -171,10 +236,6 @@ final class AccountingSetupRepository
                 "SELECT p.* FROM accounting_setup_proposals p
                   WHERE p.id = ? AND p.run_id = ? AND p.supplier_id = ?
                     AND p.proposal_type = 'chart_account' AND p.decision = 'pending'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM accounting_setup_rule_bundles b
-                         WHERE b.run_id = p.run_id AND b.supplier_id = p.supplier_id
-                    )
                   FOR UPDATE"
             );
             $stmt->execute([$proposalId, $runId, $supplierId]);
@@ -309,11 +370,14 @@ final class AccountingSetupRepository
                 'source' => 'existing',
                 'proposal' => $rule,
             ], $existingExpenseRules);
-            $payload = array_merge($payload, array_map(fn (array $row): array => [
-                'proposal_id' => (int) $row['id'],
-                'type' => (string) $row['proposal_type'],
-                'proposal' => self::decodeJson($row['proposal_json']),
-            ], $rows));
+            foreach ($rows as $row) {
+                $proposal = self::decodeJson($row['proposal_json']);
+                $proposalId = (int) $row['id'];
+                if ($row['proposal_type'] === 'expense_rule' && isset($proposal['description_contains'])) {
+                    $proposal['description_contains'] = ExpenseRuleText::normalize('description_contains', $proposal['description_contains'], ['proposal_id' => $proposalId]);
+                }
+                $payload[] = ['proposal_id' => $proposalId, 'type' => (string) $row['proposal_type'], 'proposal' => $proposal];
+            }
             $json = self::json($payload);
             $hash = hash('sha256', $json);
             $pdo->prepare(
@@ -376,6 +440,36 @@ final class AccountingSetupRepository
         return array_map(fn (array $row): array => $this->decode($row) ?? [], $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
+    /**
+     * Záznamy přeúčtování mazání dokladu nebrání. Ostrý běh pak smazaný doklad nečeká a návrat
+     * změn ho přeskočí. Stopu o smazání nese auditní log dokladu.
+     */
+    public function deleteReclassificationItems(int $supplierId, int $invoiceId): void
+    {
+        $this->db->pdo()->prepare(
+            'DELETE FROM accounting_reclassification_items
+              WHERE supplier_id = ? AND purchase_invoice_id = ?'
+        )->execute([$supplierId, $invoiceId]);
+    }
+
+    /**
+     * Záznam přeúčtování si zápis jen pamatuje a jeho smazání nebrání. Ostrý běh doklad bez
+     * původního zápisu přeskočí podle otisku v before_json, návrat změn ho vykáže jako změněný.
+     *
+     * @param list<int> $entryIds
+     */
+    public function detachReclassificationItemsFromEntries(int $supplierId, array $entryIds): void
+    {
+        if ($entryIds === []) {
+            return;
+        }
+        $marks = implode(',', array_fill(0, count($entryIds), '?'));
+        $this->db->pdo()->prepare(
+            "UPDATE accounting_reclassification_items SET correction_entry_id = NULL
+              WHERE supplier_id = ? AND correction_entry_id IN ($marks)"
+        )->execute([$supplierId, ...$entryIds]);
+    }
+
     public function hasRollbackSnapshot(int $supplierId, int $jobId): bool
     {
         $stmt = $this->db->pdo()->prepare(
@@ -415,7 +509,10 @@ final class AccountingSetupRepository
                 $row[$key] = self::decodeJson($row[$key]);
             }
         }
-        foreach (['id', 'supplier_id', 'job_id', 'run_id', 'bundle_id', 'purchase_invoice_id', 'correction_entry_id'] as $key) {
+        if (array_key_exists('is_safe', $row)) {
+            $row['is_safe'] = (bool) $row['is_safe'];
+        }
+        foreach (['id', 'supplier_id', 'job_id', 'run_id', 'bundle_id', 'bundle_count', 'purchase_invoice_id', 'correction_entry_id'] as $key) {
             if (isset($row[$key])) {
                 $row[$key] = (int) $row[$key];
             }

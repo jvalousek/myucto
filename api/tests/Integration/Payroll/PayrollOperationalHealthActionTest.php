@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollOperationalHealthAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
@@ -35,7 +34,7 @@ final class PayrollOperationalHealthActionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         $this->appTimezone = (string) $container->get(Config::class)
             ->get('app.timezone', 'Europe/Prague');
@@ -144,6 +143,8 @@ final class PayrollOperationalHealthActionTest extends TestCase
         $this->outbox($this->supplierId, 'failed', 'unknown', 'failed');
         $this->outbox($this->supplierId, 'send_uncertain', 'unknown', 'uncertain');
         $this->outbox($this->supplierId, 'sent', 'rejected', 'rejected');
+        // Odesláno před víc než hodinou a bez doručenky: úkol na přehledu mezd.
+        $this->outbox($this->supplierId, 'sent', 'unknown', 'awaiting-receipt');
         $this->outbox($this->otherSupplierId, 'failed', 'unknown', 'other');
 
         $this->liability($this->supplierId, 'overdue');
@@ -195,6 +196,7 @@ final class PayrollOperationalHealthActionTest extends TestCase
                 'failed' => 1,
                 'send_uncertain' => 1,
                 'rejected' => 1,
+                'awaiting_receipt' => 1,
             ],
             'archive_capacity' => [
                 'measured' => true,

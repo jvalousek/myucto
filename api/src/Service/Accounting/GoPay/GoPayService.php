@@ -5,26 +5,36 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\GoPay;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Repository\MovementClassificationRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Accounting\Bank\BankPostingService;
 use MyInvoice\Service\Accounting\PostingException;
-use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\TaxEvidence\TaxEvidenceYearLock;
 use PDO;
 use PDOException;
 
 final class GoPayService
 {
+    use GoPayUnitOfWork;
+
     public function __construct(
         private readonly Connection $db,
         private readonly GoPayClearingXmlParser $parser,
-        private readonly PostingService $posting,
+        private readonly GoPayStatementXlsxParser $statementParser,
         private readonly BankPostingService $bankPosting,
         private readonly JournalEntryRepository $journal,
         private readonly InvoicePaymentService $invoicePayments,
         private readonly ActivityLogger $activity,
+        private readonly GoPayMovementPoster $poster,
+        private readonly GoPayPendingService $pending,
+        private readonly MovementClassificationRepository $classifications,
     ) {}
+
+    /** Poznámka zařazení výplaty v peněžním deníku; podle ní ho smazání vyúčtování pozná. */
+    private const PAYOUT_CLASSIFICATION_NOTE = 'GoPay: výplata vyúčtování ';
 
     /** @return array<string,mixed> */
     public function settings(int $supplierId, string $currency = 'CZK'): array
@@ -38,15 +48,28 @@ final class GoPayService
                     ca.account_code clearing_account_code, ca.name clearing_account_name,
                     ba.account_code destination_bank_account_code, ba.name destination_bank_account_name
                FROM gopay_settings gs
-               JOIN chart_of_accounts ga ON ga.id=gs.gopay_account_id AND ga.supplier_id=gs.supplier_id
-               JOIN chart_of_accounts ra ON ra.id=gs.receivable_account_id AND ra.supplier_id=gs.supplier_id
-               JOIN chart_of_accounts fa ON fa.id=gs.fee_account_id AND fa.supplier_id=gs.supplier_id
-               JOIN chart_of_accounts ca ON ca.id=gs.clearing_account_id AND ca.supplier_id=gs.supplier_id
-               JOIN chart_of_accounts ba ON ba.id=gs.destination_bank_account_id AND ba.supplier_id=gs.supplier_id
+          LEFT JOIN chart_of_accounts ga ON ga.id=gs.gopay_account_id AND ga.supplier_id=gs.supplier_id
+          LEFT JOIN chart_of_accounts ra ON ra.id=gs.receivable_account_id AND ra.supplier_id=gs.supplier_id
+          LEFT JOIN chart_of_accounts fa ON fa.id=gs.fee_account_id AND fa.supplier_id=gs.supplier_id
+          LEFT JOIN chart_of_accounts ca ON ca.id=gs.clearing_account_id AND ca.supplier_id=gs.supplier_id
+          LEFT JOIN chart_of_accounts ba ON ba.id=gs.destination_bank_account_id AND ba.supplier_id=gs.supplier_id
               WHERE gs.supplier_id=? AND gs.currency=?'
         );
         $stmt->execute([$supplierId, $currency]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+        $doubleEntry = $this->isDoubleEntry($supplierId);
+        // Podvojné účetnictví účtuje do všech pěti účtů; daňové evidenci stačí výplatní účet.
+        if ($row !== null && $doubleEntry && !$this->hasAllAccounts($row)) {
+            $row = null;
+        }
+        if (!$doubleEntry) {
+            return [
+                'configured' => $row !== null,
+                'mode' => 'tax_evidence',
+                'settings' => $row === null ? $this->defaultSettings($currency) : $this->normalizeSettings($row),
+                'account_options' => [],
+            ];
+        }
 
         $accounts = $this->db->pdo()->prepare(
             'SELECT id,account_code,name,account_type,is_synthetic,parent_id
@@ -66,26 +89,55 @@ final class GoPayService
 
         return [
             'configured' => $row !== null,
-            'settings' => $row === null ? [
-                'currency' => $currency,
-                'gopay_account_id' => null,
-                'receivable_account_id' => null,
-                'fee_account_id' => null,
-                'clearing_account_id' => null,
-                'destination_bank_account_id' => null,
-                'payout_account_number' => '115-1391640287',
-                'payout_bank_code' => '0100',
-                'payout_date_tolerance_days' => 3,
-            ] : $this->normalizeSettings($row),
+            'mode' => 'double_entry',
+            'settings' => $row === null ? $this->defaultSettings($currency) : $this->normalizeSettings($row),
             'account_options' => $options,
         ];
+    }
+
+    /** @return array<string,mixed> */
+    private function defaultSettings(string $currency): array
+    {
+        return [
+            'currency' => $currency,
+            'gopay_account_id' => null,
+            'receivable_account_id' => null,
+            'fee_account_id' => null,
+            'clearing_account_id' => null,
+            'destination_bank_account_id' => null,
+            'payout_account_number' => '115-1391640287',
+            'payout_bank_code' => '0100',
+            'payout_date_tolerance_days' => 3,
+        ];
+    }
+
+    /** @param array<string,mixed> $row */
+    private function hasAllAccounts(array $row): bool
+    {
+        foreach (['gopay_account_id', 'receivable_account_id', 'fee_account_id', 'clearing_account_id', 'destination_bank_account_id'] as $field) {
+            if (($row[$field] ?? null) === null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** @param array<string,mixed> $input @return array<string,mixed> */
     public function saveSettings(int $supplierId, array $input, ?int $userId): array
     {
-        $this->assertDoubleEntry($supplierId);
+        $this->assertSupportedMode($supplierId);
+        if (!$this->isDoubleEntry($supplierId)) {
+            return $this->saveTaxEvidenceSettings($supplierId, $input, $userId);
+        }
         $currency = $this->currency((string) ($input['currency'] ?? 'CZK'));
+        // Chybějící klíč = ponechat uloženou hodnotu (částečná aktualizace); validuje se sloučený stav.
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM gopay_settings WHERE supplier_id=? AND currency=?');
+        $stmt->execute([$supplierId, $currency]);
+        $stored = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $input += array_intersect_key($stored, array_flip([
+            'gopay_account_id', 'receivable_account_id', 'fee_account_id', 'clearing_account_id',
+            'destination_bank_account_id', 'payout_account_number', 'payout_bank_code', 'payout_date_tolerance_days',
+        ]));
         $ids = [
             'gopay_account_id' => (int) ($input['gopay_account_id'] ?? 0),
             'receivable_account_id' => (int) ($input['receivable_account_id'] ?? 0),
@@ -102,25 +154,14 @@ final class GoPayService
             throw new GoPayException('accounts_not_distinct', 'GoPay účet a cílový bankovní účet musí být různé analytiky.');
         }
 
-        $accounts = $this->accountsById($supplierId, array_values($ids));
+        $accounts = $this->poster->accountsById($supplierId, array_values($ids));
         $this->assertAccount($accounts, $ids['gopay_account_id'], '221', null, 'gopay_account_id');
         $this->assertAccount($accounts, $ids['destination_bank_account_id'], '221', null, 'destination_bank_account_id');
         $this->assertAccount($accounts, $ids['receivable_account_id'], '311', null, 'receivable_account_id');
         $this->assertAccount($accounts, $ids['clearing_account_id'], '261', null, 'clearing_account_id');
         $this->assertAccount($accounts, $ids['fee_account_id'], null, 'expense', 'fee_account_id');
 
-        $accountNumber = preg_replace('/\s+/', '', trim((string) ($input['payout_account_number'] ?? '')));
-        $bankCode = trim((string) ($input['payout_bank_code'] ?? ''));
-        if (!is_string($accountNumber) || preg_match('/^(?:[0-9]{1,6}-)?[0-9]{1,10}$/', $accountNumber) !== 1) {
-            throw new GoPayException('invalid_payout_account', 'Číslo výplatního účtu GoPay nemá platný český formát.');
-        }
-        if (preg_match('/^[0-9]{4}$/', $bankCode) !== 1) {
-            throw new GoPayException('invalid_payout_bank_code', 'Kód banky GoPay musí mít čtyři číslice.');
-        }
-        $tolerance = (int) ($input['payout_date_tolerance_days'] ?? 3);
-        if ($tolerance < 0 || $tolerance > 14) {
-            throw new GoPayException('invalid_tolerance', 'Tolerance data musí být 0 až 14 dní.');
-        }
+        [$accountNumber, $bankCode, $tolerance] = $this->payoutFields($input);
 
         $this->db->pdo()->prepare(
             'INSERT INTO gopay_settings
@@ -145,6 +186,55 @@ final class GoPayService
         ]);
 
         return $this->settings($supplierId, $currency);
+    }
+
+    /**
+     * Daňová evidence: GoPay se neúčtuje do účtů, nastavení nese jen výplatní účet a
+     * toleranci data. Účty uložené dřív (firma vedla podvojné účetnictví) zůstávají.
+     *
+     * @param array<string,mixed> $input @return array<string,mixed>
+     */
+    private function saveTaxEvidenceSettings(int $supplierId, array $input, ?int $userId): array
+    {
+        $currency = $this->currency((string) ($input['currency'] ?? 'CZK'));
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM gopay_settings WHERE supplier_id=? AND currency=?');
+        $stmt->execute([$supplierId, $currency]);
+        $stored = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $input += array_intersect_key($stored, array_flip([
+            'payout_account_number', 'payout_bank_code', 'payout_date_tolerance_days',
+        ]));
+        [$accountNumber, $bankCode, $tolerance] = $this->payoutFields($input);
+
+        $this->db->pdo()->prepare(
+            'INSERT INTO gopay_settings
+                (supplier_id,currency,payout_account_number,payout_bank_code,payout_date_tolerance_days,updated_by)
+             VALUES (?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                payout_account_number=VALUES(payout_account_number),
+                payout_bank_code=VALUES(payout_bank_code),
+                payout_date_tolerance_days=VALUES(payout_date_tolerance_days),
+                updated_by=VALUES(updated_by)'
+        )->execute([$supplierId, $currency, $accountNumber, $bankCode, $tolerance, $userId]);
+
+        return $this->settings($supplierId, $currency);
+    }
+
+    /** @param array<string,mixed> $input @return array{string,string,int} */
+    private function payoutFields(array $input): array
+    {
+        $accountNumber = preg_replace('/\s+/', '', trim((string) ($input['payout_account_number'] ?? '')));
+        $bankCode = trim((string) ($input['payout_bank_code'] ?? ''));
+        if (!is_string($accountNumber) || preg_match('/^(?:[0-9]{1,6}-)?[0-9]{1,10}$/', $accountNumber) !== 1) {
+            throw new GoPayException('invalid_payout_account', 'Číslo výplatního účtu GoPay nemá platný český formát.');
+        }
+        if (preg_match('/^[0-9]{4}$/', $bankCode) !== 1) {
+            throw new GoPayException('invalid_payout_bank_code', 'Kód banky GoPay musí mít čtyři číslice.');
+        }
+        $tolerance = (int) ($input['payout_date_tolerance_days'] ?? 3);
+        if ($tolerance < 0 || $tolerance > 14) {
+            throw new GoPayException('invalid_tolerance', 'Tolerance data musí být 0 až 14 dní.');
+        }
+        return [$accountNumber, $bankCode, $tolerance];
     }
 
     /** @return list<array<string,mixed>> */
@@ -204,7 +294,7 @@ final class GoPayService
         return $result;
     }
 
-    /** @return array{content:string,file_name:string} */
+    /** @return array{content:string,file_name:string,file_format:string,content_type:string} */
     public function download(int $supplierId, int $clearingId): array
     {
         $stmt = $this->db->pdo()->prepare('SELECT file_content,file_name FROM gopay_clearings WHERE id=? AND supplier_id=?');
@@ -213,7 +303,24 @@ final class GoPayService
         if (!is_array($row)) {
             throw new GoPayException('not_found', 'GoPay vyúčtování nebylo nalezeno.', 404);
         }
-        return ['content' => (string) $row['file_content'], 'file_name' => (string) $row['file_name']];
+        $format = self::fileFormat((string) $row['file_name']);
+        return [
+            'content' => (string) $row['file_content'],
+            'file_name' => (string) $row['file_name'],
+            'file_format' => $format,
+            'content_type' => match ($format) {
+                'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'xls' => 'application/vnd.ms-excel',
+                default => 'application/xml; charset=UTF-8',
+            },
+        ];
+    }
+
+    /** Formát původního souboru podle přípony uloženého názvu: xml (Clearing), xlsx/xls (výpis). */
+    public static function fileFormat(string $fileName): string
+    {
+        $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+        return in_array($extension, ['xlsx', 'xls'], true) ? $extension : 'xml';
     }
 
     /** @return array{content:string,file_name:string} */
@@ -273,9 +380,12 @@ final class GoPayService
     /** @return array{deleted:bool,deleted_entry_ids:list<int>,preserved_bank_entry_id:int|null} */
     public function delete(int $supplierId, int $clearingId, ?int $userId): array
     {
+        $this->assertClearingYearsOpen($supplierId, $clearingId);
         $pdo = $this->db->pdo();
         $ownTx = $this->beginUnit($pdo, 'gopay_delete');
         try {
+            (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->lockPeriods($supplierId);
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->lockClaims($supplierId);
             $stmt = $pdo->prepare(
                 'SELECT id,clearing_id,payout_match_transaction_id,bank_transaction_id,bank_journal_entry_id,
                         bank_journal_entry_owned
@@ -289,16 +399,12 @@ final class GoPayService
             }
 
             $entries = $pdo->prepare(
-                'SELECT DISTINCT je.id,je.entry_date,je.source_type,je.source_id,je.reversed_by,
-                        ap.status period_status,
-                        EXISTS(SELECT 1 FROM journal_entries original
-                                WHERE original.supplier_id=je.supplier_id
-                                  AND original.reversed_by=je.id) is_reversal
+                'SELECT DISTINCT je.id,je.source_type,je.source_id
                    FROM journal_entries je
-                   JOIN accounting_periods ap ON ap.id=je.period_id AND ap.supplier_id=je.supplier_id
                   WHERE je.supplier_id=?
                     AND ((je.source_type="gopay" AND je.source_id IN
-                          (SELECT id FROM gopay_movements WHERE clearing_id=? AND supplier_id=?))
+                          (SELECT id FROM gopay_movements
+                            WHERE clearing_id=? AND supplier_id=? AND origin="clearing"))
                          OR je.id=?)
                   FOR UPDATE'
             );
@@ -324,36 +430,13 @@ final class GoPayService
                     ? (int) $clearing['bank_journal_entry_id'] : 0;
             $entries->execute([$supplierId, $clearingId, $supplierId, $bankEntryId]);
             $entryRows = $entries->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
-            $locked = $pdo->prepare(
-                'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id=? FOR UPDATE'
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->assertPostingEntriesMutable($supplierId, array_map('intval', array_column($entryRows, 'id')));
+            (new \MyInvoice\Service\Accounting\Allocation\JointAllocationUseGuard($this->db))->assertEntriesMutable($supplierId, array_map('intval', array_column($entryRows, 'id')));
+            $this->poster->assertEntriesRemovable(
+                $supplierId,
+                array_map(static fn (array $entry): int => (int) $entry['id'], $entryRows),
+                'Vyúčtování',
             );
-            $locked->execute([$supplierId]);
-            $lockedUntil = $locked->fetchColumn();
-            foreach ($entryRows as $entry) {
-                if ((string) $entry['period_status'] !== 'open') {
-                    throw new GoPayException(
-                        'period_not_open',
-                        'Vyúčtování obsahuje účetní zápis v uzavřeném období.',
-                        409,
-                    );
-                }
-                if ($lockedUntil !== false && $lockedUntil !== null
-                    && (string) $entry['entry_date'] <= (string) $lockedUntil) {
-                    throw new GoPayException(
-                        'date_locked',
-                        'Vyúčtování obsahuje účetní zápis v uzamčené části účetnictví.',
-                        409,
-                    );
-                }
-                if ($entry['reversed_by'] !== null || (bool) $entry['is_reversal']) {
-                    throw new GoPayException(
-                        'entry_has_reversal',
-                        'Vyúčtování obsahuje stornovaný účetní zápis. Nejprve vyřeš jeho storno v deníku.',
-                        409,
-                    );
-                }
-            }
 
             $deletedEntryIds = [];
             foreach ($entryRows as $entry) {
@@ -379,6 +462,11 @@ final class GoPayService
                 $clearing['bank_transaction_id'] !== null ? (int) $clearing['bank_transaction_id'] : 0,
             ])));
             foreach ($transactionIds as $transactionId) {
+                $classification = $this->classifications->find($supplierId, 'bank', $transactionId);
+                if ($classification !== null
+                    && str_starts_with((string) ($classification['note'] ?? ''), self::PAYOUT_CLASSIFICATION_NOTE)) {
+                    $this->classifications->delete($supplierId, 'bank', $transactionId, $userId);
+                }
                 $pdo->prepare(
                     'UPDATE bank_transactions bt
                         SET bt.match_status="unmatched",bt.matched_at=NULL,bt.matched_by=NULL
@@ -393,6 +481,9 @@ final class GoPayService
 
             // Smazání importu neruší obchodní fakt platby ani vratky. Stejně jako u úhrady
             // faktury se odstraňuje účetní import a vazby, nikoli platební stav dokladu.
+            // Pohyb založený úhradou faktury patří úhradě: vrací se mezi čekající i se
+            // zápisem ke dni platby a příští import vyúčtování ho převezme znovu.
+            $this->pending->releaseFromClearing($supplierId, $clearingId);
             $deleteClearing = $pdo->prepare('DELETE FROM gopay_clearings WHERE id=? AND supplier_id=?');
             $deleteClearing->execute([$clearingId, $supplierId]);
             if ($deleteClearing->rowCount() !== 1) {
@@ -408,7 +499,10 @@ final class GoPayService
                         ? (int) $clearing['bank_journal_entry_id'] : null,
             ];
         } catch (\Throwable $e) {
-            $this->rollbackUnit($pdo, $ownTx, 'gopay_delete');
+            $this->rollbackUnit($pdo, $ownTx, 'gopay_delete', $e);
+            if ($e instanceof \MyInvoice\Service\Property\PropertyException && $e->errorCode === 'property_not_found') {
+                throw new GoPayException('not_found', 'GoPay vyúčtování nebylo nalezeno.', 404);
+            }
             throw $e;
         }
     }
@@ -419,11 +513,19 @@ final class GoPayService
      */
     public function import(int $supplierId, ?int $userId, string $fileName, string $xml, ?array $pdf = null): array
     {
-        $this->assertDoubleEntry($supplierId);
-        $parsed = $this->parser->parse($xml);
+        $this->assertSupportedMode($supplierId);
+        $statement = GoPayStatementXlsxParser::isSpreadsheet($xml);
+        $parsed = $statement ? $this->statementParser->parse($xml) : $this->parser->parse($xml);
         $this->requireSettings($supplierId, $parsed['currency']);
-        $hash = hash('sha256', $xml);
-        $fileName = $this->safeFileName($fileName);
+        $this->assertTaxEvidenceYearsOpen($supplierId, array_merge(
+            [(string) $parsed['performed_on']],
+            array_map(static fn (array $m): string => (string) $m['performed_on'], $parsed['movements']),
+        ));
+        // Výpis stažený znovu má jiné bajty (datum vytvoření, zip), ale stejný obsah.
+        $hash = $statement
+            ? hash('sha256', json_encode($parsed, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR))
+            : hash('sha256', $xml);
+        $fileName = $this->safeFileName($fileName, $parsed['file_format'] ?? 'xml');
 
         $existing = $this->findExistingClearing($supplierId, $parsed['clearing_id'], $hash);
         if ($existing !== null) {
@@ -437,6 +539,20 @@ final class GoPayService
             }
             $this->process($supplierId, $id, $userId);
             return ['duplicate' => true, 'clearing' => $this->detail($supplierId, $id)];
+        }
+
+        $movements = $this->withoutRecordedMovements($supplierId, $parsed['movements']);
+        if ($parsed['movements'] !== [] && $movements === []) {
+            throw new GoPayException(
+                'already_recorded',
+                'Všechny pohyby souboru už jsou evidované v dříve načteném vyúčtování nebo výpisu GoPay.',
+                409,
+            );
+        }
+        if ($statement) {
+            $parsed = GoPayStatementXlsxParser::summarize(
+                $parsed['clearing_id'], $parsed['cleared_from'], $parsed['cleared_to'], $movements,
+            ) + $parsed;
         }
 
         $pdo = $this->db->pdo();
@@ -461,7 +577,7 @@ final class GoPayService
                 $pdf !== null ? hash('sha256', $pdf['content']) : null,
                 $pdf !== null ? strlen($pdf['content']) : null,
                 $pdf['content'] ?? null,
-                count($parsed['movements']), $userId,
+                count($movements), $userId,
             ]);
             $clearingPk = (int) $pdo->lastInsertId();
             $insertMovement = $pdo->prepare(
@@ -470,7 +586,7 @@ final class GoPayService
                      payment_session_id,account_movement_id,payment_channel,counterparty_name)
                  VALUES (?,?,?,?,?,?,?,?,?,?,?)'
             );
-            foreach ($parsed['movements'] as $movement) {
+            foreach ($movements as $movement) {
                 $insertMovement->execute([
                     $supplierId, $clearingPk, $movement['external_id'], $movement['movement_type'],
                     $movement['performed_on'], $movement['amount'], $movement['order_id'],
@@ -480,7 +596,7 @@ final class GoPayService
             }
             $this->commitUnit($pdo, $ownTx, 'gopay_import');
         } catch (\Throwable $e) {
-            $this->rollbackUnit($pdo, $ownTx, 'gopay_import');
+            $this->rollbackUnit($pdo, $ownTx, 'gopay_import', $e);
             if ($e instanceof PDOException && ($e->errorInfo[0] ?? null) === '23000') {
                 $existing = $this->findExistingClearing($supplierId, $parsed['clearing_id'], $hash);
                 if ($existing !== null && hash_equals((string) $existing['file_hash'], $hash)) {
@@ -502,16 +618,18 @@ final class GoPayService
     /** @return array<string,mixed> */
     public function process(int $supplierId, int $clearingId, ?int $userId): array
     {
-        $this->assertDoubleEntry($supplierId);
+        $this->assertSupportedMode($supplierId);
         $clearing = $this->clearingRow($supplierId, $clearingId);
         $this->requireSettings($supplierId, (string) $clearing['currency']);
+        $this->assertClearingYearsOpen($supplierId, $clearingId);
         $this->db->pdo()->prepare('UPDATE gopay_clearings SET status="processing" WHERE id=? AND supplier_id=?')
             ->execute([$clearingId, $supplierId]);
 
+        $this->pending->adoptIntoClearing($supplierId, $clearingId);
         $ids = $this->db->pdo()->prepare('SELECT id FROM gopay_movements WHERE clearing_id=? AND supplier_id=? ORDER BY id');
         $ids->execute([$clearingId, $supplierId]);
         foreach ($ids->fetchAll(PDO::FETCH_COLUMN) as $movementId) {
-            $this->processMovement($supplierId, (int) $movementId, $userId);
+            $this->poster->post($supplierId, (int) $movementId, $userId);
         }
         $this->reconcileCreditNoteStatuses($supplierId, $clearingId, $userId);
         $this->matchPayout($supplierId, $clearingId, $userId);
@@ -543,8 +661,10 @@ final class GoPayService
         int $transactionId,
         ?int $userId,
     ): array {
-        $this->assertDoubleEntry($supplierId);
+        $this->assertSupportedMode($supplierId);
+        $this->assertClearingYearsOpen($supplierId, $clearingId);
         $transaction = $this->payoutTransaction($supplierId, $transactionId);
+        $this->assertTaxEvidenceYearsOpen($supplierId, [(string) $transaction['posted_at']]);
         $candidates = $this->payoutCandidates($supplierId, $transaction);
         $candidateIds = array_map(static fn (array $row): int => (int) $row['id'], $candidates);
         if (!in_array($clearingId, $candidateIds, true)) {
@@ -593,7 +713,7 @@ final class GoPayService
             $this->refreshClearingStatus($supplierId, $clearingId);
             $this->commitUnit($pdo, $ownTx, 'gopay_payout_associate');
         } catch (\Throwable $e) {
-            $this->rollbackUnit($pdo, $ownTx, 'gopay_payout_associate');
+            $this->rollbackUnit($pdo, $ownTx, 'gopay_payout_associate', $e);
             throw $e;
         }
 
@@ -617,109 +737,10 @@ final class GoPayService
         $this->refreshClearingStatus($supplierId, $clearingId);
         $row = $this->clearingRow($supplierId, $clearingId);
         return (int) ($row['bank_transaction_id'] ?? 0) === $transactionId
-            && $row['bank_journal_entry_id'] !== null;
+            && ($row['bank_journal_entry_id'] !== null || !$this->isDoubleEntry($supplierId));
     }
 
-    private function processMovement(int $supplierId, int $movementId, ?int $userId): void
-    {
-        $pdo = $this->db->pdo();
-        $ownTx = $this->beginUnit($pdo, 'gopay_movement');
-        try {
-            $stmt = $pdo->prepare(
-                'SELECT gm.*,gc.clearing_id provider_clearing_id,gc.currency,
-                        gs.gopay_account_id,gs.receivable_account_id,gs.fee_account_id,gs.clearing_account_id
-                   FROM gopay_movements gm
-                   JOIN gopay_clearings gc ON gc.id=gm.clearing_id AND gc.supplier_id=gm.supplier_id
-                   JOIN gopay_settings gs ON gs.supplier_id=gm.supplier_id AND gs.currency=gc.currency
-                  WHERE gm.id=? AND gm.supplier_id=? FOR UPDATE'
-            );
-            $stmt->execute([$movementId, $supplierId]);
-            $movement = $stmt->fetch(PDO::FETCH_ASSOC);
-            if (!is_array($movement)) {
-                throw new GoPayException('movement_not_found', 'GoPay pohyb nebyl nalezen.', 404);
-            }
-            if ($movement['status'] === 'posted' && $movement['journal_entry_id'] !== null) {
-                $existing = $this->journal->find((int) $movement['journal_entry_id'], $supplierId);
-                if (is_array($existing) && ($existing['reversed_by'] ?? null) === null) {
-                    $this->commitUnit($pdo, $ownTx, 'gopay_movement');
-                    return;
-                }
-            }
-
-            $accounts = $this->accountsById($supplierId, [
-                (int) $movement['gopay_account_id'], (int) $movement['receivable_account_id'],
-                (int) $movement['fee_account_id'], (int) $movement['clearing_account_id'],
-            ]);
-            $gopay = $accounts[(int) $movement['gopay_account_id']]['account_code'];
-            $receivable = $accounts[(int) $movement['receivable_account_id']]['account_code'];
-            $fee = $accounts[(int) $movement['fee_account_id']]['account_code'];
-            $clearing = $accounts[(int) $movement['clearing_account_id']]['account_code'];
-            $amount = number_format(abs((float) $movement['amount']), 2, '.', '');
-
-            $links = ['invoice_id' => null, 'invoice_payment_id' => null, 'credit_note_id' => null];
-            [$debit, $credit, $description] = match ((string) $movement['movement_type']) {
-                'credit' => $this->creditPosting($supplierId, $movement, $gopay, $receivable, $links),
-                'storno' => $this->stornoPosting($supplierId, $movement, $receivable, $gopay, $links),
-                'storno_fee' => [$fee, $gopay, 'Poplatek GoPay za vratku'],
-                'clearing_fee' => [$fee, $gopay, 'Poplatek GoPay za vyúčtování a zpracování plateb'],
-                'fee_credit' => [$gopay, $fee, 'Dobropis poplatků GoPay'],
-                'payout' => [$clearing, $gopay, 'Převod vyúčtování GoPay na běžný účet'],
-                default => throw new GoPayException('unsupported_movement', 'Nepodporovaný typ GoPay pohybu.'),
-            };
-
-            $entryId = $this->posting->postDocument($supplierId, 'gopay', $movementId, [
-                ['account_code' => $debit, 'side' => 'debit', 'amount' => $amount],
-                ['account_code' => $credit, 'side' => 'credit', 'amount' => $amount],
-            ], [
-                'entry_date' => (string) $movement['performed_on'],
-                'document_date' => (string) $movement['performed_on'],
-                'document_no' => 'GP-' . $movement['provider_clearing_id'] . '-' . $movementId,
-                'description' => $description,
-                'posted' => true,
-                'posted_by' => $userId,
-                'user_id' => $userId,
-            ]);
-
-            $pdo->prepare(
-                'UPDATE gopay_movements
-                    SET invoice_id=?,invoice_payment_id=?,credit_note_id=?,journal_entry_id=?,
-                        status="posted",issue_code=NULL,issue_message=NULL,processed_at=NOW()
-                  WHERE id=? AND supplier_id=?'
-            )->execute([
-                $links['invoice_id'], $links['invoice_payment_id'], $links['credit_note_id'],
-                $entryId, $movementId, $supplierId,
-            ]);
-            $this->commitUnit($pdo, $ownTx, 'gopay_movement');
-        } catch (\Throwable $e) {
-            $this->rollbackUnit($pdo, $ownTx, 'gopay_movement');
-            $status = $e instanceof GoPayException ? 'unmatched' : 'error';
-            $code = $e instanceof GoPayException ? $e->errorCode
-                : ($e instanceof PostingException ? $e->errorCode : 'processing_failed');
-            $message = mb_substr($e->getMessage(), 0, 500);
-            $pdo->prepare(
-                'UPDATE gopay_movements SET status=?,issue_code=?,issue_message=?,processed_at=NOW()
-                  WHERE id=? AND supplier_id=? AND status<>"posted"'
-            )->execute([$status, $code, $message, $movementId, $supplierId]);
-        }
-    }
-
-    /** @param array<string,mixed> $movement @param array<string,?int> $links @return array{string,string,string} */
-    private function creditPosting(int $supplierId, array $movement, string $gopay, string $receivable, array &$links): array
-    {
-        $match = $this->matchInvoicePayment($supplierId, $movement);
-        $links['invoice_id'] = (int) $match['invoice_id'];
-        $links['invoice_payment_id'] = (int) $match['payment_id'];
-        return [$gopay, $receivable, 'GoPay úhrada faktury ' . (string) $match['varsymbol'] . ' (' . (string) $movement['order_id'] . ')'];
-    }
-
-    /** @param array<string,mixed> $movement @param array<string,?int> $links @return array{string,string,string} */
-    private function stornoPosting(int $supplierId, array $movement, string $receivable, string $gopay, array &$links): array
-    {
-        $match = $this->matchCreditNote($supplierId, $movement);
-        $links['credit_note_id'] = (int) $match['id'];
-        return [$receivable, $gopay, 'GoPay vratka k dobropisu ' . (string) $match['varsymbol'] . ' (' . (string) $movement['order_id'] . ')'];
-    }
-
+    /** Jen dobropisy, stejně jako GoPayMovementPoster::matchCreditNote (tam je důvod). */
     private function reconcileCreditNoteStatuses(int $supplierId, int $clearingId, ?int $userId): void
     {
         $stmt = $this->db->pdo()->prepare(
@@ -751,99 +772,32 @@ final class GoPayService
         }
     }
 
-    /** @param array<string,mixed> $movement @return array<string,mixed> */
-    private function matchInvoicePayment(int $supplierId, array $movement): array
-    {
-        $paymentSessionId = trim((string) ($movement['payment_session_id'] ?? ''));
-        $amount = number_format(abs((float) $movement['amount']), 2, '.', '');
-        $currency = (string) $movement['currency'];
-        if ($paymentSessionId !== '') {
-            $stmt = $this->db->pdo()->prepare(
-                'SELECT p.id payment_id,p.invoice_id,p.amount,p.currency,i.varsymbol,
-                        i.supplier_order_number,i.note_below_items
-                   FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id AND i.supplier_id=p.supplier_id
-                  WHERE p.supplier_id=? AND p.bank_reference=?
-                    AND i.invoice_type IN ("invoice","proforma")'
-            );
-            $stmt->execute([$supplierId, 'GOPAY:' . $paymentSessionId]);
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            if (count($rows) > 1) {
-                throw new GoPayException('payment_reference_ambiguous', 'GoPay ID je uložené u více úhrad.');
-            }
-            if (count($rows) === 1) {
-                if (number_format((float) $rows[0]['amount'], 2, '.', '') !== $amount || (string) $rows[0]['currency'] !== $currency) {
-                    throw new GoPayException('payment_amount_mismatch', 'GoPay platba se liší částkou nebo měnou od úhrady faktury.');
-                }
-                $this->assertInvoicePosted($supplierId, (int) $rows[0]['invoice_id']);
-                return $rows[0];
-            }
-        }
-
-        $orderId = trim((string) ($movement['order_id'] ?? ''));
-        if ($orderId === '') {
-            throw new GoPayException('invoice_reference_missing', 'Platba nemá GoPay ID ani číslo objednávky.');
-        }
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT p.id payment_id,p.invoice_id,p.amount,p.currency,i.varsymbol,
-                    i.supplier_order_number,i.note_below_items
-               FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id AND i.supplier_id=p.supplier_id
-              WHERE p.supplier_id=? AND p.amount=? AND p.currency=?
-                AND i.invoice_type IN ("invoice","proforma")
-                AND (i.supplier_order_number=?
-                     OR (i.supplier_order_number IS NULL AND i.note_below_items LIKE ?))'
-        );
-        $stmt->execute([$supplierId, $amount, $currency, $orderId, '%' . $orderId . '%']);
-        $rows = array_values(array_filter($stmt->fetchAll(PDO::FETCH_ASSOC),
-            fn (array $row): bool => $this->documentHasOrder($row, $orderId)));
-        if (count($rows) !== 1) {
-            throw new GoPayException(count($rows) === 0 ? 'invoice_not_found' : 'invoice_ambiguous',
-                count($rows) === 0 ? 'K GoPay platbě nebyla nalezena faktura a její úhrada.' : 'K GoPay platbě bylo nalezeno více faktur.');
-        }
-        $this->assertInvoicePosted($supplierId, (int) $rows[0]['invoice_id']);
-        return $rows[0];
-    }
-
-    /** @param array<string,mixed> $movement @return array<string,mixed> */
-    private function matchCreditNote(int $supplierId, array $movement): array
-    {
-        $orderId = trim((string) ($movement['order_id'] ?? ''));
-        if ($orderId === '') {
-            throw new GoPayException('credit_note_reference_missing', 'Vratka nemá číslo objednávky.');
-        }
-        $amount = number_format(abs((float) $movement['amount']), 2, '.', '');
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT i.id,i.varsymbol,i.supplier_order_number,i.note_below_items,i.parent_invoice_id
-               FROM invoices i JOIN currencies c ON c.id=i.currency_id
-              WHERE i.supplier_id=? AND i.invoice_type="credit_note" AND ABS(i.amount_to_pay)=?
-                AND c.code=?
-                AND (i.supplier_order_number=?
-                     OR (i.supplier_order_number IS NULL AND i.note_below_items LIKE ?))'
-        );
-        $stmt->execute([$supplierId, $amount, (string) $movement['currency'], $orderId, '%' . $orderId . '%']);
-        $rows = array_values(array_filter($stmt->fetchAll(PDO::FETCH_ASSOC),
-            fn (array $row): bool => $this->documentHasOrder($row, $orderId)));
-        if (count($rows) !== 1) {
-            throw new GoPayException(count($rows) === 0 ? 'credit_note_not_found' : 'credit_note_ambiguous',
-                count($rows) === 0 ? 'K GoPay vratce nebyl nalezen dobropis.' : 'K GoPay vratce bylo nalezeno více dobropisů.');
-        }
-        $this->assertInvoicePosted($supplierId, (int) $rows[0]['id']);
-        return $rows[0];
-    }
-
-    private function assertInvoicePosted(int $supplierId, int $invoiceId): void
-    {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT 1 FROM journal_entries
-              WHERE supplier_id=? AND source_type="invoice" AND source_id=?
-                AND posted_at IS NOT NULL AND reversed_by IS NULL LIMIT 1'
-        );
-        $stmt->execute([$supplierId, $invoiceId]);
-        if ($stmt->fetchColumn() === false) {
-            throw new GoPayException('invoice_not_posted', 'Faktura nebo dobropis ještě není zaúčtovaný v deníku.');
-        }
-    }
-
     private function matchPayout(int $supplierId, int $clearingId, ?int $userId): void
+    {
+        $pdo = $this->db->pdo();
+        $foreign = $pdo->inTransaction();
+        try {
+            TransactionFailure::retrying($pdo, function () use ($supplierId, $clearingId, $userId): void {
+                $this->matchPayoutOnce($supplierId, $clearingId, $userId);
+            });
+        } catch (\Throwable $e) {
+            if ($foreign || !TransactionFailure::aborted($e)) {
+                throw $e;
+            }
+            $this->markPayoutFailed($supplierId, $clearingId, $e);
+        }
+    }
+
+    private function markPayoutFailed(int $supplierId, int $clearingId, \Throwable $e): void
+    {
+        $code = $e instanceof GoPayException ? $e->errorCode
+            : ($e instanceof PostingException ? $e->errorCode : 'payout_processing_failed');
+        $this->db->pdo()->prepare(
+            'UPDATE gopay_clearings SET payout_issue_code=?,payout_issue_message=? WHERE id=? AND supplier_id=?'
+        )->execute([$code, mb_substr($e->getMessage(), 0, 500), $clearingId, $supplierId]);
+    }
+
+    private function matchPayoutOnce(int $supplierId, int $clearingId, ?int $userId): void
     {
         $pdo = $this->db->pdo();
         $ownTx = $this->beginUnit($pdo, 'gopay_payout');
@@ -853,8 +807,8 @@ final class GoPayService
                         ba.account_code destination_bank_account_code,ca.account_code clearing_account_code
                    FROM gopay_clearings gc
                    JOIN gopay_settings gs ON gs.supplier_id=gc.supplier_id AND gs.currency=gc.currency
-                   JOIN chart_of_accounts ba ON ba.id=gs.destination_bank_account_id AND ba.supplier_id=gs.supplier_id
-                   JOIN chart_of_accounts ca ON ca.id=gs.clearing_account_id AND ca.supplier_id=gs.supplier_id
+              LEFT JOIN chart_of_accounts ba ON ba.id=gs.destination_bank_account_id AND ba.supplier_id=gs.supplier_id
+              LEFT JOIN chart_of_accounts ca ON ca.id=gs.clearing_account_id AND ca.supplier_id=gs.supplier_id
                   WHERE gc.id=? AND gc.supplier_id=? FOR UPDATE'
             );
             $stmt->execute([$clearingId, $supplierId]);
@@ -862,7 +816,7 @@ final class GoPayService
             if (!is_array($clearing)) {
                 throw new GoPayException('not_found', 'GoPay vyúčtování nebylo nalezeno.', 404);
             }
-            if ((float) $clearing['amount_sent'] <= 0.0) {
+            if ((float) $clearing['amount_sent'] <= 0.0 || !$this->ownsPayout($supplierId, $clearingId)) {
                 $pdo->prepare('UPDATE gopay_clearings SET payout_issue_code=NULL,payout_issue_message=NULL WHERE id=? AND supplier_id=?')
                     ->execute([$clearingId, $supplierId]);
                 $this->commitUnit($pdo, $ownTx, 'gopay_payout');
@@ -921,7 +875,16 @@ final class GoPayService
 
             $txId = (int) $rows[0]['id'];
             $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
-            if ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
+            if (!$this->isDoubleEntry($supplierId)) {
+                // Daňová evidence nemá zápis: vazba výplaty na bankovní pohyb stačí, peněžní
+                // deník podle ní pohyb zařadí jako převod mezi vlastními prostředky.
+                $entryId = null;
+                $entryOwned = false;
+                $this->classifications->upsert(
+                    $supplierId, 'bank', $txId, 'transfer',
+                    self::PAYOUT_CLASSIFICATION_NOTE . (string) $clearing['clearing_id'], $userId,
+                );
+            } elseif ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
                 $entryId = (int) $existing['id'];
                 $entryOwned = (int) ($clearing['bank_journal_entry_id'] ?? 0) === $entryId
                     && (bool) ($clearing['bank_journal_entry_owned'] ?? false);
@@ -951,12 +914,11 @@ final class GoPayService
             )->execute([$userId, $txId]);
             $this->commitUnit($pdo, $ownTx, 'gopay_payout');
         } catch (\Throwable $e) {
-            $this->rollbackUnit($pdo, $ownTx, 'gopay_payout');
-            $code = $e instanceof GoPayException ? $e->errorCode
-                : ($e instanceof PostingException ? $e->errorCode : 'payout_processing_failed');
-            $pdo->prepare(
-                'UPDATE gopay_clearings SET payout_issue_code=?,payout_issue_message=? WHERE id=? AND supplier_id=?'
-            )->execute([$code, mb_substr($e->getMessage(), 0, 500), $clearingId, $supplierId]);
+            $this->rollbackUnit($pdo, $ownTx, 'gopay_payout', $e);
+            if (TransactionFailure::aborted($e)) {
+                throw $e;
+            }
+            $this->markPayoutFailed($supplierId, $clearingId, $e);
         }
     }
 
@@ -1019,6 +981,9 @@ final class GoPayService
                FROM gopay_clearings gc
                JOIN gopay_settings gs ON gs.supplier_id=gc.supplier_id AND gs.currency=gc.currency
               WHERE gc.supplier_id=? AND gc.amount_sent>0
+                AND EXISTS(SELECT 1 FROM gopay_movements gm
+                            WHERE gm.clearing_id=gc.id AND gm.supplier_id=gc.supplier_id
+                              AND gm.movement_type="payout")
                 AND ABS(gc.amount_sent-?)<=0.005 AND gc.currency=?
                 AND gc.performed_on BETWEEN DATE_SUB(?,INTERVAL 14 DAY) AND DATE_ADD(?,INTERVAL 14 DAY)
                 AND (gc.bank_transaction_id IS NULL OR gc.bank_transaction_id=?)
@@ -1064,42 +1029,76 @@ final class GoPayService
         $stmt = $this->db->pdo()->prepare('SELECT * FROM gopay_settings WHERE supplier_id=? AND currency=?');
         $stmt->execute([$supplierId, $currency]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!is_array($row)) {
+        if (!is_array($row) || ($this->isDoubleEntry($supplierId) && !$this->hasAllAccounts($row))) {
             throw new GoPayException('settings_missing', 'Před importem nastav účty modulu GoPay.', 409);
         }
         return $row;
     }
 
-    private function assertDoubleEntry(int $supplierId): void
+    /** GoPay vede podvojné účetnictví (zápisy) i daňová evidence (peněžní deník). */
+    private function assertSupportedMode(int $supplierId): void
     {
-        $stmt = $this->db->pdo()->prepare('SELECT accounting_mode FROM supplier WHERE id=?');
-        $stmt->execute([$supplierId]);
-        if ($stmt->fetchColumn() !== 'double_entry') {
-            throw new GoPayException('not_double_entry', 'GoPay automatické účtování vyžaduje podvojné účetnictví.', 409);
+        $mode = $this->accountingMode($supplierId);
+        if ($mode !== 'double_entry' && $mode !== 'tax_evidence') {
+            throw new GoPayException('not_double_entry', 'GoPay vyžaduje podvojné účetnictví nebo daňovou evidenci.', 409);
         }
     }
 
-    /** @param list<int> $ids @return array<int,array<string,mixed>> */
-    private function accountsById(int $supplierId, array $ids): array
+    private function isDoubleEntry(int $supplierId): bool
     {
-        $ids = array_values(array_unique(array_filter($ids, static fn (int $id): bool => $id > 0)));
-        if ($ids === []) {
-            return [];
+        return $this->accountingMode($supplierId) === 'double_entry';
+    }
+
+    private function accountingMode(int $supplierId): ?string
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT accounting_mode FROM supplier WHERE id=?');
+        $stmt->execute([$supplierId]);
+        $mode = $stmt->fetchColumn();
+        return is_string($mode) ? $mode : null;
+    }
+
+    /**
+     * Daňová evidence: pohyby vyúčtování vstupují do peněžního deníku (poplatky, vratky,
+     * výplata), takže je v roce s dokončenou roční uzávěrkou nejde načíst, přepracovat
+     * ani smazat. Podvojné účetnictví hlídá období přes PostingService.
+     *
+     * @param list<string> $dates
+     */
+    private function assertTaxEvidenceYearsOpen(int $supplierId, array $dates): void
+    {
+        if ($this->isDoubleEntry($supplierId)) {
+            return;
         }
-        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $years = [];
+        foreach ($dates as $date) {
+            if (preg_match('/^(\d{4})-\d{2}-\d{2}/', $date, $m) === 1) {
+                $years[(int) $m[1]] = true;
+            }
+        }
+        ksort($years);
+        foreach (array_keys($years) as $year) {
+            if (TaxEvidenceYearLock::isFinal($this->db, $supplierId, $year)) {
+                throw new GoPayException(TaxEvidenceYearLock::ERROR_CODE, TaxEvidenceYearLock::message($year), 409);
+            }
+        }
+    }
+
+    private function assertClearingYearsOpen(int $supplierId, int $clearingId): void
+    {
+        if ($this->isDoubleEntry($supplierId)) {
+            return;
+        }
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id,account_code,name,account_type,is_active,is_synthetic FROM chart_of_accounts
-              WHERE supplier_id=? AND id IN (' . $placeholders . ')'
+            'SELECT gc.performed_on FROM gopay_clearings gc WHERE gc.id=? AND gc.supplier_id=?
+             UNION ALL
+             SELECT gm.performed_on FROM gopay_movements gm WHERE gm.clearing_id=? AND gm.supplier_id=?
+             UNION ALL
+             SELECT bt.posted_at FROM gopay_clearings gc
+               JOIN bank_transactions bt ON bt.id=gc.bank_transaction_id
+              WHERE gc.id=? AND gc.supplier_id=?'
         );
-        $stmt->execute(array_merge([$supplierId], $ids));
-        $out = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $out[(int) $row['id']] = $row;
-        }
-        if (count($out) !== count($ids)) {
-            throw new GoPayException('account_not_found', 'Některý zvolený účet nepatří této firmě.');
-        }
-        return $out;
+        $stmt->execute([$clearingId, $supplierId, $clearingId, $supplierId, $clearingId, $supplierId]);
+        $this->assertTaxEvidenceYearsOpen($supplierId, array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
     }
 
     /** @param array<int,array<string,mixed>> $accounts */
@@ -1111,6 +1110,90 @@ final class GoPayService
             || ($type !== null && (string) $account['account_type'] !== $type)) {
             throw new GoPayException('invalid_account', 'Zvolený účet neodpovídá požadované účetní skupině.', 422, ['field' => $field]);
         }
+    }
+
+    /**
+     * Výplatu clearingu páruje s bankou jen záznam, který drží její pohyb. Výplatu,
+     * kterou už dříve přinesl jiný soubor (XML clearingu i výpis ji nesou pod stejným
+     * identifikátorem), import do nového záznamu nezaloží.
+     */
+    private function ownsPayout(int $supplierId, int $clearingId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM gopay_movements WHERE clearing_id=? AND supplier_id=? AND movement_type="payout" LIMIT 1'
+        );
+        $stmt->execute([$clearingId, $supplierId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Pohyby, které už eviduje dříve načtené vyúčtování nebo výpis, se znovu nezakládají.
+     * XML clearingu a výpis účtu se překrývají: výpis nemá ID pohybu ani GoPay ID
+     * platby, proto se kromě identifikátoru a GoPay ID porovnává typ, číslo objednávky,
+     * částka a datum (±3 dny). Každý evidovaný pohyb vyřadí nejvýše jeden nový.
+     *
+     * @param list<array<string,?string>> $movements
+     * @return list<array<string,?string>>
+     */
+    private function withoutRecordedMovements(int $supplierId, array $movements): array
+    {
+        if ($movements === []) {
+            return [];
+        }
+        $pdo = $this->db->pdo();
+        $externalIds = array_values(array_unique(array_map(static fn (array $m): string => (string) $m['external_id'], $movements)));
+        $known = $pdo->prepare(
+            'SELECT external_id FROM gopay_movements
+              WHERE supplier_id=? AND external_id IN (' . implode(',', array_fill(0, count($externalIds), '?')) . ')'
+        );
+        $known->execute(array_merge([$supplierId], $externalIds));
+        $knownIds = array_fill_keys($known->fetchAll(PDO::FETCH_COLUMN), true);
+
+        $dates = array_map(static fn (array $m): string => (string) $m['performed_on'], $movements);
+        $recorded = $pdo->prepare(
+            'SELECT id,movement_type,performed_on,amount,order_id,payment_session_id
+               FROM gopay_movements
+              WHERE supplier_id=? AND clearing_id IS NOT NULL
+                AND movement_type IN ("credit","storno","storno_fee")
+                AND performed_on BETWEEN DATE_SUB(?,INTERVAL 3 DAY) AND DATE_ADD(?,INTERVAL 3 DAY)
+              ORDER BY id'
+        );
+        $recorded->execute([$supplierId, min($dates), max($dates)]);
+        $candidates = $recorded->fetchAll(PDO::FETCH_ASSOC);
+        $used = [];
+
+        $out = [];
+        foreach ($movements as $movement) {
+            if (isset($knownIds[(string) $movement['external_id']])) {
+                continue;
+            }
+            $match = null;
+            foreach ($candidates as $index => $candidate) {
+                if (isset($used[$index]) || $candidate['movement_type'] !== $movement['movement_type']) {
+                    continue;
+                }
+                $session = (string) ($movement['payment_session_id'] ?? '');
+                if ($session !== '' && $session === (string) ($candidate['payment_session_id'] ?? '')) {
+                    $match = $index;
+                    break;
+                }
+                $order = trim((string) ($movement['order_id'] ?? ''));
+                $days = abs((int) (new \DateTimeImmutable((string) $candidate['performed_on']))
+                    ->diff(new \DateTimeImmutable((string) $movement['performed_on']))->format('%r%a'));
+                if ($order !== '' && strcasecmp($order, trim((string) ($candidate['order_id'] ?? ''))) === 0
+                    && number_format((float) $candidate['amount'], 2, '.', '') === number_format((float) $movement['amount'], 2, '.', '')
+                    && $days <= 3) {
+                    $match = $index;
+                    break;
+                }
+            }
+            if ($match !== null) {
+                $used[$match] = true;
+                continue;
+            }
+            $out[] = $movement;
+        }
+        return $out;
     }
 
     /** @return array<string,mixed>|null */
@@ -1158,6 +1241,9 @@ final class GoPayService
                 $row[$field] = $row[$field] !== null ? (float) $row[$field] : null;
             }
         }
+        if (array_key_exists('file_name', $row)) {
+            $row['file_format'] = self::fileFormat((string) $row['file_name']);
+        }
         $row['has_pdf'] = array_key_exists('has_pdf', $row)
             ? (bool) $row['has_pdf']
             : $this->hasContent($row['pdf_content'] ?? null);
@@ -1174,12 +1260,12 @@ final class GoPayService
         return $currency;
     }
 
-    private function safeFileName(string $fileName): string
+    private function safeFileName(string $fileName, string $format): string
     {
         $parts = preg_split('~[\\\\/]~', $fileName) ?: [];
         $name = trim((string) end($parts));
-        if ($name === '' || !str_ends_with(strtolower($name), '.xml')) {
-            $name = 'GoPay-clearing.xml';
+        if ($name === '' || !str_ends_with(strtolower($name), '.' . $format)) {
+            $name = $format === 'xml' ? 'GoPay-clearing.xml' : 'GoPay-vypis.' . $format;
         }
         return mb_substr($name, 0, 255);
     }
@@ -1197,21 +1283,6 @@ final class GoPayService
     private function hasContent(mixed $content): bool
     {
         return is_string($content) && $content !== '';
-    }
-
-    private function noteHasOrder(string $note, string $orderId): bool
-    {
-        return preg_match('/(?:^|\R)\s*Objednávka:\s*' . preg_quote($orderId, '/') . '\s*(?:\R|$)/iu', $note) === 1;
-    }
-
-    /** @param array<string,mixed> $document */
-    private function documentHasOrder(array $document, string $orderId): bool
-    {
-        $stored = trim((string) ($document['supplier_order_number'] ?? ''));
-        if ($stored !== '') {
-            return mb_strtoupper($stored) === mb_strtoupper(trim($orderId));
-        }
-        return $this->noteHasOrder((string) ($document['note_below_items'] ?? ''), $orderId);
     }
 
     private function accountKey(string $account): string
@@ -1247,38 +1318,5 @@ final class GoPayService
             $foundCredit = $foundCredit || ($row['side'] === 'credit' && $row['account_code'] === $creditCode);
         }
         return $foundDebit && $foundCredit;
-    }
-
-    private function beginUnit(PDO $pdo, string $savepoint): bool
-    {
-        if ($pdo->inTransaction()) {
-            $pdo->exec('SAVEPOINT ' . $savepoint);
-            return false;
-        }
-        $pdo->beginTransaction();
-        return true;
-    }
-
-    private function commitUnit(PDO $pdo, bool $ownTx, string $savepoint): void
-    {
-        if ($ownTx) {
-            $pdo->commit();
-            return;
-        }
-        $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
-    }
-
-    private function rollbackUnit(PDO $pdo, bool $ownTx, string $savepoint): void
-    {
-        if ($ownTx) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            return;
-        }
-        if ($pdo->inTransaction()) {
-            $pdo->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
-            $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
-        }
     }
 }

@@ -52,7 +52,7 @@ final class PaymentCalendarTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db       = $c->get(Connection::class);
             $this->action   = $c->get(IssueInvoiceAction::class);
             $this->schedule = $c->get(PaymentScheduleRepository::class);
@@ -104,7 +104,7 @@ final class PaymentCalendarTest extends TestCase
      */
     public function testCalendarWithoutScheduleIsRejected(): void
     {
-        $id = $this->calendar(12_000.0);
+        $id = $this->calendar(12_000.0, 'advance_calendar');
 
         $res = $this->issue($id);
 
@@ -118,7 +118,7 @@ final class PaymentCalendarTest extends TestCase
      */
     public function testScheduleTotalMustMatchInvoiceTotal(): void
     {
-        $id = $this->calendar(12_000.0);
+        $id = $this->calendar(12_000.0, 'advance_calendar');
         $this->schedule->replaceForInvoice($this->supplierId, $id, [
             ['due_on' => '2099-01-15', 'total_amount' => 1_000.0],
             ['due_on' => '2099-02-15', 'total_amount' => 1_000.0],
@@ -133,7 +133,7 @@ final class PaymentCalendarTest extends TestCase
     /** S úplným a sedícím rozpisem se kalendář vystaví. */
     public function testCalendarWithMatchingScheduleIsIssued(): void
     {
-        $id = $this->calendar(12_000.0);
+        $id = $this->calendar(12_000.0, 'advance_calendar');
         $rows = [];
         for ($m = 1; $m <= 12; $m++) {
             $rows[] = ['due_on' => sprintf('2099-%02d-15', $m), 'total_amount' => 1_000.0];
@@ -207,7 +207,7 @@ final class PaymentCalendarTest extends TestCase
      */
     public function testSimplifiedFlagSurvivesSaveRoundTrip(): void
     {
-        $repo = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $repo = Bootstrap::buildContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
 
         $data = [
             'invoice_type' => 'invoice',
@@ -243,8 +243,8 @@ final class PaymentCalendarTest extends TestCase
      */
     public function testPdfShowsPaymentScheduleAndCalendarTitle(): void
     {
-        $renderer = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
-        $repo = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $renderer = Bootstrap::buildContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
+        $repo = Bootstrap::buildContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
 
         $id = $this->calendar(12_000.0);
         $this->schedule->replaceForInvoice($this->supplierId, $id, [
@@ -277,8 +277,8 @@ final class PaymentCalendarTest extends TestCase
      */
     public function testPaymentCalendarHasNoSinglePaymentQrCode(): void
     {
-        $renderer = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
-        $repo = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $renderer = Bootstrap::buildContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
+        $repo = Bootstrap::buildContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
 
         $id = $this->calendar(12_000.0);
         $pdo = $this->db->pdo();
@@ -301,8 +301,8 @@ final class PaymentCalendarTest extends TestCase
     /** Běžná faktura rozpis plateb nedostane — nemá ho z čeho vzít a nepatří tam. */
     public function testOrdinaryInvoicePdfHasNoScheduleBlock(): void
     {
-        $renderer = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
-        $repo = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $renderer = Bootstrap::buildContainer()->get(\MyInvoice\Service\Pdf\InvoicePdfRenderer::class);
+        $repo = Bootstrap::buildContainer()->get(\MyInvoice\Repository\InvoiceRepository::class);
 
         $id = $this->calendar(5_000.0);
         $this->db->pdo()->prepare("UPDATE invoices SET invoice_type = 'invoice' WHERE id = ?")->execute([$id]);
@@ -315,7 +315,7 @@ final class PaymentCalendarTest extends TestCase
 
     // ── fixtures ─────────────────────────────────────────────────────────────
 
-    private function calendar(float $total): int
+    private function calendar(float $total, string $type = 'payment_calendar'): int
     {
         $pdo = $this->db->pdo();
         $pdo->prepare(
@@ -323,9 +323,9 @@ final class PaymentCalendarTest extends TestCase
                 (supplier_id, client_id, invoice_type, issue_date, tax_date, due_date,
                  currency_id, reverse_charge, client_snapshot, supplier_snapshot,
                  total_without_vat, total_vat, total_with_vat, status, vat_classification_code, created_by)
-             VALUES (?, ?, "payment_calendar", "2099-01-01", "2099-01-01", "2099-01-15", ?, 0, "{}", "{}",
+             VALUES (?, ?, ?, "2099-01-01", "2099-01-01", "2099-01-15", ?, 0, "{}", "{}",
                      ?, 0, ?, "draft", "1", ?)'
-        )->execute([$this->supplierId, $this->clientId, $this->currencyId, $total, $total, $this->userId]);
+        )->execute([$this->supplierId, $this->clientId, $type, $this->currencyId, $total, $total, $this->userId]);
         $id = (int) $pdo->lastInsertId();
 
         $pdo->prepare(
@@ -352,7 +352,7 @@ final class PaymentCalendarTest extends TestCase
             // Vystavení po validaci pokračuje prací s vlastní transakcí, kterou uvnitř
             // testovací transakce dokončit nelze. Validace už proběhla — a právě tu testy
             // ověřují.
-            if (str_contains($e->getMessage(), 'Transaction characteristics')
+            if ((int) ($e->errorInfo[1] ?? 0) === 1568
                 || str_contains($e->getMessage(), 'already an active transaction')) {
                 return ['status' => 200, 'code' => null];
             }

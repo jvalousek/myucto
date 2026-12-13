@@ -68,6 +68,7 @@ final class CashJournalService
 
         $opening = $this->repo->openingBalance($supplierId, $from, $isVatPayer);
         $raw = $this->repo->movements($supplierId, $from, $to, $isVatPayer); // vše v rozsahu (totály se počítají nad celkem)
+        $batch = $this->batch($supplierId, $raw);
 
         $totals = [
             'prijem_danovy'     => 0.0,
@@ -85,10 +86,13 @@ final class CashJournalService
             'partial_payment_income'      => 0.0, // inkaso z faktur, které ještě nejsou status='paid'
             'cash_sale_income'            => 0.0, // hotovostní prodej bez faktury (cash purpose='sale')
             'virtual_leg_income'          => 0.0, // noha C (manual/mark_paid/legacy) — timing vůči YEAR(paid_at)
+            'offset_correction_income'    => 0.0, // noha O — oprava dřívějších úhrad ke dni zápočtu dobropisu
         ];
 
         $rows = [];
+        $instrumentMoves = [];
         $warnings = $rateWarnings;
+        $missingFxWarnings = [];
         $bucketKeyMap = [
             'income_taxable'   => 'prijem_danovy',
             'income_exempt'    => 'prijem_osvobozeny',
@@ -101,7 +105,13 @@ final class CashJournalService
 
         foreach ($raw as $r) {
             $movementVatPayer = $this->isVatPayerAt($supplierId, (string) $r['movement_date']);
-            $c = $this->classify($r, $movementVatPayer, $taxConstants, $supplierId, $year);
+            $c = $this->classify($r, $movementVatPayer, $taxConstants, $supplierId, $year, $batch);
+            foreach ($c['fx_missing_movements'] ?? [] as $missing) {
+                $missingFxWarnings[$missing['source_type'] . ':' . $missing['source_id']] = $this->missingFxWarning($missing);
+            }
+            if ($r['source_type'] === 'credit_note_offset' && $c['alloc'] === []) {
+                continue; // zápočet nic nepřerozdělil
+            }
 
             foreach ($c['alloc'] as $bucket => $amt) {
                 if (isset($bucketKeyMap[$bucket])) {
@@ -117,9 +127,48 @@ final class CashJournalService
                     'direction'   => (string) $r['direction'],
                     'amount'      => (float) $r['amount'],
                     'blocking'    => $c['blocking'],
-                    'message'     => $c['blocking']
-                        ? 'Nezařazený příchozí bankovní pohyb — zařaďte jej (mimo daňový základ, riziko podhodnocení příjmu).'
-                        : 'Nezařazený bankovní pohyb — zařaďte jej pro správný daňový základ.',
+                    'message'     => $r['source_type'] === 'gopay'
+                        ? ($c['blocking']
+                            ? 'Platba GoPay bez spárované úhrady faktury — dořešte ji v modulu GoPay (chybí v daňovém příjmu).'
+                            : 'Vratka GoPay bez spárovaného dobropisu — dořešte ji v modulu GoPay.')
+                        : ($c['blocking']
+                            ? 'Nezařazený příchozí bankovní pohyb — zařaďte jej (mimo daňový základ, riziko podhodnocení příjmu).'
+                            : 'Nezařazený bankovní pohyb — zařaďte jej pro správný daňový základ.'),
+                ];
+            }
+
+            // #164: navázané úhrady nesedí na bankovní pohyb. Řádek nese skutečnou částku
+            // pohybu a daňové složky jsou přepočtené na ni, nesoulad ale musí účetní vidět:
+            // převis znamená duplicitní nebo chybné párování (blokuje, dokud se neopraví),
+            // nerozdělený zbytek je část pohybu bez dokladu a jde do „nezařazeno".
+            $unallocated = (float) ($c['unallocated'] ?? 0.0);
+            if ($unallocated != 0.0) {
+                $totals['nezarazeno'] = round($totals['nezarazeno'] + $unallocated, 2);
+            }
+            if (($c['allocation_issue'] ?? null) !== null) {
+                $over = $c['allocation_issue'] === 'over';
+                $warnings[] = [
+                    'type'        => $over ? 'bank_allocation_exceeds_movement' : 'bank_allocation_below_movement',
+                    'source_type' => 'bank',
+                    'source_id'   => (int) $r['source_id'],
+                    'date'        => (string) $r['movement_date'],
+                    'direction'   => (string) $r['direction'],
+                    'amount'      => $over ? (float) $r['amount'] : $unallocated,
+                    'blocking'    => $over,
+                    'message'     => $over
+                        ? sprintf(
+                            'Navázané úhrady bankovního pohybu ze dne %s převyšují jeho částku %s Kč. '
+                                . 'Pohyb je nejspíš spárovaný vícekrát. V deníku je jen skutečná částka, '
+                                . 'opravte párování.',
+                            (string) $r['movement_date'],
+                            number_format((float) $r['amount'], 2, ',', ' '),
+                        )
+                        : sprintf(
+                            'Bankovní pohyb ze dne %s je navázaný na doklady jen částečně, %s Kč '
+                                . 'zůstává nezařazeno. Dopárujte zbytek pohybu.',
+                            (string) $r['movement_date'],
+                            number_format($unallocated, 2, ',', ' '),
+                        ),
                 ];
             }
 
@@ -130,29 +179,14 @@ final class CashJournalService
             // Dřív kvůli takovému dokladu spadlo sestavení celého deníku na 500; teď
             // projde s nulou a účetní dostane adresné blokující varování.
             if (($r['fx_rate_missing'] ?? false) === true) {
-                $doc = trim((string) $r['doc_no']);
-                $partner = trim((string) $r['partner']);
-                $warnings[] = [
-                    'type'        => 'fx_rate_missing',
-                    'source_type' => (string) $r['source_type'],
-                    'source_id'   => (int) $r['source_id'],
-                    'date'        => (string) $r['movement_date'],
-                    'direction'   => (string) $r['direction'],
-                    'amount'      => 0.0,
-                    'blocking'    => true,
-                    'message'     => sprintf(
-                        'Cizoměnový pohyb %s ze dne %s%s se nepodařilo ocenit — pro jeho měnu '
-                            . 'není znám žádný kurz. Zadejte kurz přímo na dokladu, jinak pohyb '
-                            . 'nevstupuje do daňového základu.',
-                        $doc !== '' ? '„' . $doc . '"' : '#' . (int) $r['source_id'],
-                        (string) $r['movement_date'],
-                        $partner !== '' ? ' (' . $partner . ')' : '',
-                    ),
-                ];
+                $missingFxWarnings[$r['source_type'] . ':' . $r['source_id']] = $this->missingFxWarning($r);
             }
 
             // R5: sub-agregace pro vysvětlení variance (jen daňový příjem)
             $taxableIncome = $c['alloc']['income_taxable'] ?? 0.0;
+            if ($r['source_type'] === 'credit_note_offset') {
+                $variance['offset_correction_income'] = round($variance['offset_correction_income'] + $taxableIncome, 2);
+            }
             if ($taxableIncome > 0) {
                 if (($r['inv_status'] ?? null) !== null && $r['inv_status'] !== 'paid') {
                     $variance['partial_payment_income'] = round($variance['partial_payment_income'] + $taxableIncome, 2);
@@ -184,8 +218,13 @@ final class CashJournalService
                 'vat'                 => $c['vat'],
                 'unclassified'        => $c['unclassified'],
                 'blocking'            => $c['blocking'],
-                'fx_rate_missing'     => ($r['fx_rate_missing'] ?? false) === true,
+                'fx_rate_missing'     => ($r['fx_rate_missing'] ?? false) === true || ($c['fx_rate_missing'] ?? false) === true,
+                'instrument'          => (string) ($r['instrument'] ?? 'virtual'),
+                'gopay_clearing_id'   => $r['gopay_clearing_id'] ?? null,
             ];
+            $signed = $r['direction'] === 'in' ? (float) $r['amount'] : -(float) $r['amount'];
+            $instrument = (string) ($r['instrument'] ?? 'virtual');
+            $instrumentMoves[$instrument] = round(($instrumentMoves[$instrument] ?? 0.0) + $signed, 2);
         }
 
         // H2: bankovní úhrady mimo spárované výpisy (změna účtu / currencies.account_number)
@@ -216,10 +255,34 @@ final class CashJournalService
             'is_vat_payer'    => $isVatPayer,
             'opening_balance' => $opening,
             'closing_balance' => $closing,
+            'balances'        => $this->instrumentBalances($supplierId, $from, $isVatPayer, $instrumentMoves),
             'rows'            => $rows,
             'totals'          => $totals,
             'checks'          => $this->reconciliation($supplierId, $year, $isVatPayer, $totals, $variance),
-            'warnings'        => $warnings,
+            'warnings'        => array_merge($warnings, array_values($missingFxWarnings)),
+        ];
+    }
+
+    private function missingFxWarning(array $r): array
+    {
+        $doc = trim((string) $r['doc_no']);
+        $partner = trim((string) $r['partner']);
+        return [
+            'type'        => 'fx_rate_missing',
+            'source_type' => (string) $r['source_type'],
+            'source_id'   => (int) $r['source_id'],
+            'date'        => (string) $r['movement_date'],
+            'direction'   => (string) $r['direction'],
+            'amount'      => 0.0,
+            'blocking'    => true,
+            'message'     => sprintf(
+                'Cizoměnový pohyb %s ze dne %s%s se nepodařilo ocenit - pro jeho měnu '
+                    . 'není znám žádný kurz. Zadejte kurz přímo na dokladu, jinak pohyb '
+                    . 'nevstupuje do daňového základu.',
+                $doc !== '' ? '„' . $doc . '"' : '#' . (int) $r['source_id'],
+                (string) $r['movement_date'],
+                $partner !== '' ? ' (' . $partner . ')' : '',
+            ),
         ];
     }
 
@@ -343,13 +406,16 @@ final class CashJournalService
         $taxConstants = $this->constants->forYear($year);
         $monthly = array_fill(1, 12, 0.0);
 
-        foreach ($this->repo->movements($supplierId, $from, $to, $isVatPayer) as $row) {
+        $raw = $this->repo->movements($supplierId, $from, $to, $isVatPayer);
+        $batch = $this->batch($supplierId, $raw);
+        foreach ($raw as $row) {
             $classified = $this->classify(
                 $row,
                 $this->isVatPayerAt($supplierId, (string) $row['movement_date']),
                 $taxConstants,
                 $supplierId,
                 $year,
+                $batch,
             );
             $income = (float) ($classified['alloc']['income_taxable'] ?? 0);
             if ($income == 0.0) {
@@ -364,6 +430,84 @@ final class CashJournalService
         return $monthly;
     }
 
+    /**
+     * Pohyby deníku v rozsahu jednoho kalendářního roku s rozpadem do kbelíků, bez
+     * dotahování kurzů a bez totálů. Podklad pro analytiku po dimenzích v daňové
+     * evidenci ({@see CashJournalDimensionService}); kbelíky jsou tytéž jako v deníku.
+     *
+     * @return list<array{row:array<string,mixed>, alloc:array<string,float>}>
+     */
+    public function classifiedMovements(int $supplierId, string $from, string $to): array
+    {
+        $year = (int) substr($from, 0, 4);
+        $isVatPayer = $this->isVatPayerAt($supplierId, $to);
+        $taxConstants = $this->constants->forYear($year);
+        $out = [];
+        $raw = $this->repo->movements($supplierId, $from, $to, $isVatPayer);
+        $batch = $this->batch($supplierId, $raw);
+        foreach ($raw as $row) {
+            $classified = $this->classify(
+                $row,
+                $this->isVatPayerAt($supplierId, (string) $row['movement_date']),
+                $taxConstants,
+                $supplierId,
+                $year,
+                $batch,
+            );
+            if ($row['source_type'] === 'credit_note_offset' && $classified['alloc'] === []) {
+                continue;
+            }
+            if (($classified['fx_rate_missing'] ?? false) === true) $row['fx_rate_missing'] = true;
+            $out[] = ['row' => $row, 'alloc' => $classified['alloc']];
+        }
+        return $out;
+    }
+
+    /**
+     * Podklady sdílené řádky jednoho sestavení deníku, načtené dávkou místo dotazu pro každý
+     * řádek: zápočty přijatých faktur (kalkulačka je filtruje k datu úhrady) a podklady
+     * opravných řádků zápočtů. Platí jen pro tohle sestavení, nikde se nedrží.
+     *
+     * @param list<array<string,mixed>> $raw
+     * @return array{purchase_offsets: array<int, list<array<string,mixed>>>, corrections: array<int, array<string,mixed>>}
+     */
+    private function batch(int $supplierId, array $raw): array
+    {
+        $corrections = [];
+        $invoiceIds = [];
+        $bankIds = [];
+        $legacyCashIds = [];
+        $years = [];
+        foreach ($raw as $r) {
+            if ($r['source_type'] === 'credit_note_offset') {
+                $corrections[] = (int) $r['source_id'];
+            }
+            if (($r['purchase_invoice_id'] ?? null) !== null) $invoiceIds[(int) $r['purchase_invoice_id']] = true;
+            if ($r['source_type'] === 'bank' && ($r['bank_class'] ?? '') === 'expense') $bankIds[] = (int) $r['source_id'];
+            if ($r['source_type'] === 'cash' && ($r['cash_purpose'] ?? '') === 'invoice_payment'
+                && ($r['invoice_id'] ?? null) !== null && ($r['inv_overpaid'] ?? null) === null) $legacyCashIds[] = (int) $r['source_id'];
+            if (isset($r['movement_date'])) $years[(int) substr((string) $r['movement_date'], 0, 4)] = true;
+        }
+        $corrections = $this->repo->creditNoteOffsetCorrections($supplierId, $corrections);
+        foreach ($corrections as $correction) {
+            if ($correction['doc_type'] !== 'purchase_invoice') continue;
+            $invoiceIds[$correction['invoice_id']] = true;
+            foreach ($correction['payments'] as $payment) $years[(int) substr($payment['date'], 0, 4)] = true;
+        }
+        foreach ($this->taxExpenses->bankPurchaseInvoiceIds($supplierId, $bankIds) as $id) $invoiceIds[$id] = true;
+        $offsets = $this->taxExpenses->purchaseOffsets($supplierId, array_keys($invoiceIds));
+        foreach ($offsets as $notes) foreach ($notes as $note) $invoiceIds[(int) $note['id']] = true;
+        $limits = [];
+        foreach (array_keys($years) as $year) $limits[$year] = (float) ($this->constants->forYear($year)['fixed_asset_limit'] ?? 80000);
+        return [
+            'purchase_offsets' => $offsets,
+            'corrections' => $corrections,
+            'purchase_inputs' => $this->taxExpenses->purchaseInputs($supplierId, array_keys($invoiceIds), array_keys($years)),
+            'fixed_asset_limits' => $limits,
+            'legacy_cash_overpayments' => $this->repo->legacyCashOverpayments($supplierId, $legacyCashIds),
+        ];
+    }
+
     // ── klasifikátor §5 ──────────────────────────────────────────────────────
 
     /**
@@ -372,6 +516,8 @@ final class CashJournalService
      *  (pro zobrazení), unclassified/blocking: R10.
      *
      * @param array<string,mixed> $r
+     * @param array{purchase_offsets?: array<int, list<array<string,mixed>>>, corrections?: array<int, array<string,mixed>>} $batch
+     *        podklady načtené dávkou ({@see batch()}); bez nich se dotazuje pro každý řádek
      * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
      */
     private function classify(
@@ -380,11 +526,30 @@ final class CashJournalService
         array $taxConstants,
         int $supplierId,
         int $year,
+        array $batch = [],
     ): array
     {
+        if ($r['source_type'] === 'cash' && isset($batch['legacy_cash_overpayments'][(int) $r['source_id']])) {
+            $r['inv_overpaid'] = $batch['legacy_cash_overpayments'][(int) $r['source_id']];
+        }
         $amount    = (float) $r['amount'];
         $direction = (string) $r['direction'];
         $source    = (string) $r['source_type'];
+
+        // GoPay: výplata vyúčtování na bankovní účet je převod mezi vlastními prostředky.
+        // Příjem vznikl už inkasem platby přes GoPay (úhrada faktury), takže bankovní pohyb
+        // spárovaný s vyúčtováním nesmí tvořit příjem znovu — ani ručním zařazením.
+        // Párování výplaty ho zároveň zařadí jako převod stejnou cestou jako ruční zařazení
+        // a pravidla bankovních pohybů (GoPayService::matchPayout), tady jde o pojistku.
+        if ($source === 'bank' && ($r['gopay_clearing_id'] ?? null) !== null) {
+            return $this->wholeToBucket('transfer', $amount, $direction);
+        }
+        if ($source === 'gopay') {
+            return $this->goPayAlloc($amount, $direction, $r, $isVatPayer);
+        }
+        if ($source === 'credit_note_offset') {
+            return $this->offsetCorrectionAlloc($r, $supplierId, $batch);
+        }
 
         // 0) Ruční override (1027) — nejvyšší priorita; celý pohyb do daného kbelíku.
         $override = $r['override_bucket'] ?? null;
@@ -403,7 +568,7 @@ final class CashJournalService
                 case 'invoice_payment':
                     return $this->incomeAlloc($amount, $direction, $r, $isVatPayer);
                 case 'purchase_payment':
-                    return $this->expenseAlloc($amount, $direction, $r, $isVatPayer, $taxConstants, $supplierId, $year);
+                    return $this->expenseAlloc($amount, $direction, $r, $isVatPayer, $taxConstants, $supplierId, $year, $batch);
                 case 'transfer':
                     return $this->wholeToBucket('transfer', $amount, $direction);
                 default: // 'other' — uživatelem zvolený nestandardní účel → nedaňový
@@ -417,17 +582,20 @@ final class CashJournalService
         //     jeden pohyb = jeden řádek i u sloučené úhrady N faktur/PF, #89). base/vat/exempt
         //     hotové v CZK — klasifikátor jen rozdělí do kbelíků.
         if ($source === 'bank' && ($r['bank_class'] ?? null) === 'income') {
-            return $this->bankIncomeAlloc($amount, $direction, $r);
+            return self::bankIncomeAllocation($r);
         }
         if ($source === 'bank' && ($r['bank_class'] ?? null) === 'expense') {
+            $fit = self::bankAllocationFit($r);
             $base = $this->taxExpenses->forBankPayment(
                 $supplierId,
                 (int) $r['source_id'],
                 $isVatPayer,
                 $year,
                 (float) ($taxConstants['fixed_asset_limit'] ?? 80000),
+                $batch['purchase_offsets'] ?? null,
+                $batch['purchase_inputs'] ?? null,
             );
-            return $this->bankExpenseAlloc($amount, $base);
+            return $this->bankExpenseAlloc($fit['portion'], $direction, round($base * $fit['ratio'], 2)) + $fit;
         }
 
         // 2) Vazba na vydanou fakturu → příjem (i dobropis: out = záporný příjem, R11).
@@ -438,11 +606,16 @@ final class CashJournalService
 
         // 3) Vazba na přijatou fakturu → výdaj (R8 filtry).
         if ($r['purchase_invoice_id'] !== null) {
-            return $this->expenseAlloc($amount, $direction, $r, $isVatPayer, $taxConstants, $supplierId, $year);
+            return $this->expenseAlloc($amount, $direction, $r, $isVatPayer, $taxConstants, $supplierId, $year, $batch);
         }
 
         // 4) Banka bez vazby → bankovní poplatek (heuristika) nebo NEZAŘAZENO (R10).
         if ($source === 'bank') {
+            if ($this->isOtherItemPrincipal($r, $amount)) {
+                return $direction === 'in'
+                    ? $this->single('income_nontax', $amount, 'income_nontax')
+                    : $this->single('expense_nontax', $amount, 'expense_nontax');
+            }
             if ($direction === 'out' && $this->looksLikeOwnTaxOrInsurance((string) $r['description'])) {
                 return $this->single('expense_nontax', $amount, 'expense_nontax');
             }
@@ -467,6 +640,170 @@ final class CashJournalService
     }
 
     /**
+     * Pohyb vyúčtování GoPay (noha G). Poplatky jsou daňový výdaj ke dni srážky (finanční
+     * služba bez DPH, celé = základ), dobropis poplatků ho snižuje, vratka k dobropisu
+     * snižuje příjem stejně jako bankovní vratka (prorata DPH dobropisu) a výplata na
+     * bankovní účet je převod. Kreditní pohyb bez spárované úhrady faktury a vratka bez
+     * dobropisu zůstávají nezařazené (příchozí blokuje), dořeší se v modulu GoPay.
+     *
+     * @param array<string,mixed> $r
+     * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
+     */
+    private function goPayAlloc(float $amount, string $direction, array $r, bool $isVatPayer): array
+    {
+        switch ((string) ($r['gopay_type'] ?? '')) {
+            case 'clearing_fee':
+            case 'storno_fee':
+                return $this->single('expense_taxable', $amount, 'expense_taxable', $amount, 0.0);
+            case 'fee_credit':
+                return $this->single('expense_taxable', -$amount, 'expense_taxable', -$amount, 0.0);
+            case 'payout':
+                return $this->wholeToBucket('transfer', $amount, $direction);
+            case 'storno':
+                if ($r['invoice_id'] !== null) {
+                    return $this->incomeAlloc($amount, $direction, $r, $isVatPayer);
+                }
+                break;
+        }
+        return [
+            'alloc'        => [],
+            'bucket'       => 'nezarazeno',
+            'base'         => 0.0,
+            'vat'          => 0.0,
+            'unclassified' => true,
+            'blocking'     => $direction === 'in',
+        ];
+    }
+
+    /**
+     * Opravný řádek zápočtu dobropisu (noha O). Úhrada se dělí jen podle zápočtů známých
+     * v den úhrady, takže pozdější zápočet dřívější úhrady nepřerozdělí a uzavřený rok
+     * zůstane, jak byl. Rozdíl, který zápočet do těch úhrad vnáší, nese tenhle řádek ke dni
+     * zápočtu: každá dřívější úhrada se rozdělí týmiž funkcemi jako její vlastní řádek,
+     * jednou se zápočty do tohoto zápočtu včetně a jednou bez něj. Rozdíl jde do daňového
+     * (u osvobozené faktury osvobozeného) příjmu, resp. daňového výdaje, a s opačným
+     * znaménkem do DPH. Peníze netečou, částka řádku je 0. Bez rozdílu (neplátce, dobropis
+     * se stejným složením jako faktura) vrací prázdnou alokaci a řádek se v deníku vynechá.
+     *
+     * Součet řádků úhrad a oprav za všechny roky tak dá rozdělení podle faktury minus
+     * dobropis, stejně jako by se úhrady přerozdělily zpětně.
+     *
+     * @param array<string,mixed> $r
+     * @param array<string,mixed> $batch podklady načtené dávkou ({@see batch()})
+     * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
+     */
+    private function offsetCorrectionAlloc(array $r, int $supplierId, array $batch): array
+    {
+        $basis = isset($batch['corrections'])
+            ? ($batch['corrections'][(int) $r['source_id']] ?? null)
+            : $this->repo->creditNoteOffsetCorrection($supplierId, (int) $r['source_id']);
+        $offsets = isset($batch['purchase_offsets'], $basis['invoice_id'])
+            ? ($batch['purchase_offsets'][$basis['invoice_id']] ?? [])
+            : null;
+        $issued = ($basis['doc_type'] ?? '') === 'invoice';
+        $delta = 0.0;
+        $overrideAlloc = [];
+        $overrideBase = 0.0;
+        $overrideVat = 0.0;
+        $missingFx = [];
+        foreach ($basis['payments'] ?? [] as $p) {
+            $context = $p['override_context'] ?? null;
+            $missing = ($p['override_bucket'] ?? '') !== '' && $context !== null
+                ? (($context['before']['fx_rate_missing'] ?? false) ? $context['before'] : null)
+                : ($p['fx_missing_movement'] ?? null);
+            if ($missing !== null) {
+                $missingFx[] = $missing;
+                continue;
+            }
+            $isVatPayer = $p['is_vat_payer'];
+            $shares = [];
+            foreach (['before', 'after'] as $phase) {
+                $coverage = $p['coverage'];
+                if ($phase === 'before' && array_key_exists('raw', $coverage ?? [])
+                    && ($p['kind'] !== 'legacy_cash' || $basis['previous_offset_on'] === null)
+                    && ($basis['previous_offset_on'] === null || $p['date'] >= $basis['previous_offset_on'])) {
+                    $coverage = $coverage['raw'];
+                }
+                $shares[$phase] = ($coverage['comparable'] ?? false)
+                    ? PaymentCoverage::overpaidShare($coverage['prior'], $coverage['amount'], $basis['coverage_' . $phase]) : 0.0;
+            }
+            if (($p['override_bucket'] ?? '') !== '') {
+                if ($context === null && ($p['exchange_rate'] === null || $p['exchange_rate'] <= 0)) {
+                    throw new \RuntimeException('Pro cizoměnovou bankovní úhradu chybí kurz ke dni pohybu.');
+                }
+                $amount = $context !== null ? (float) $context['before']['amount'] : round($p['amount'] * $p['exchange_rate'], 2);
+                $allocations = [];
+                foreach (['before', 'after'] as $phase) {
+                    $payment = $context[$phase] ?? ($issued
+                        ? ['invoice_id' => $basis['invoice_id'], 'inv_vat' => $basis['vat_' . $phase],
+                           'inv_with_vat' => $basis['gross_' . $phase], 'inv_overpaid' => $amount * $shares[$phase]]
+                        : ['purchase_invoice_id' => $basis['invoice_id'], 'pi_vat' => $basis['vat_' . $phase],
+                           'pi_with_vat' => $basis['gross_' . $phase]]);
+                    if ($context !== null && $p['kind'] === 'legacy_bank') $payment['inv_overpaid'] = $amount * $shares[$phase];
+                    // Ruční klasifikace má vlastní prioritu i nad osvobozením, majetkem a odpočtem.
+                    $allocations[$phase] = $this->wholeToBucket($p['override_bucket'], $amount, $p['direction'], $payment,
+                        $context !== null ? (bool) $payment['override_is_vat_payer'] : $isVatPayer);
+                }
+                foreach ($allocations['after']['alloc'] as $bucket => $value) {
+                    $overrideAlloc[$bucket] = ($overrideAlloc[$bucket] ?? 0.0) + $value - ($allocations['before']['alloc'][$bucket] ?? 0.0);
+                }
+                $overrideBase += $allocations['after']['base'] - $allocations['before']['base'];
+                $overrideVat += $allocations['after']['vat'] - $allocations['before']['vat'];
+                continue;
+            }
+            if ($issued) {
+                $sign = $p['direction'] === 'in' ? 1.0 : -1.0;
+                $bases = [];
+                foreach (['before', 'after'] as $phase) {
+                    // C1 odečítá dvě zaokrouhlené korunové částky; legacy banka zaokrouhluje
+                    // podíl z celé korunové banky. Moderní agregace dělí platbu před převodem.
+                    if ($p['kind'] === 'manual' && $p['native_rate'] !== null) {
+                        $covered = round($p['coverage']['amount'] * (1 - $shares[$phase]), 2);
+                        $overpaid = round($p['amount'] - round($covered * $p['native_rate'], 2), 2);
+                    } elseif ($p['kind'] === 'legacy_bank') {
+                        $overpaid = round($p['amount'] * $shares[$phase], 2);
+                    } else {
+                        $bases[$phase] = $this->prorateBase($p['amount'], $basis['vat_' . $phase], $basis['gross_' . $phase], $isVatPayer, $p['amount'] * $shares[$phase]);
+                        continue;
+                    }
+                    $bases[$phase] = $this->invoiceIncomeBase($p['amount'], [
+                        'inv_vat' => $basis['vat_' . $phase], 'inv_with_vat' => $basis['gross_' . $phase], 'inv_overpaid' => $overpaid,
+                    ], $isVatPayer);
+                }
+                $delta += $sign * ($bases['after'] - $bases['before']);
+                continue;
+            }
+            $sign = $p['direction'] === 'out' ? 1.0 : -1.0;
+            $year = (int) substr($p['date'], 0, 4);
+            $limit = $batch['fixed_asset_limits'][$year] ?? (float) ($this->constants->forYear($year)['fixed_asset_limit'] ?? 80000);
+            if ($p['exchange_rate'] === null || $p['exchange_rate'] <= 0) {
+                throw new \RuntimeException('Pro cizoměnovou bankovní úhradu chybí kurz ke dni pohybu.');
+            }
+            $amount = round($p['amount'] * $p['exchange_rate'], 2);
+            $taxable = fn (int $throughOffsetId, string $phase): float => $this->taxExpenses->forPurchaseInvoice(
+                $supplierId, $basis['invoice_id'], $amount,
+                $isVatPayer, $year, $limit, ['overpaid_share' => $shares[$phase]], $basis['offset_on'], $throughOffsetId, $offsets,
+                $batch['purchase_inputs'] ?? null,
+            );
+            $delta += $sign * ($taxable($basis['offset_id'], 'after') - $taxable($basis['offset_id'] - 1, 'before'));
+        }
+
+        $delta = round($delta, 2);
+        $exempt = $issued && (int) ($r['inv_exempt'] ?? 0) === 1;
+        $bucket = $issued ? ($exempt ? 'income_exempt' : 'income_taxable') : 'expense_taxable';
+        $nontax = $issued ? 'income_nontax' : 'expense_nontax';
+        $alloc = $overrideAlloc;
+        $alloc[$bucket] = ($alloc[$bucket] ?? 0.0) + $delta;
+        $alloc[$nontax] = ($alloc[$nontax] ?? 0.0) - $delta;
+        $alloc = array_filter(array_map(static fn (float $value): float => round($value, 2), $alloc), static fn (float $value): bool => $value != 0.0);
+        if ($alloc !== []) $bucket = array_key_first($alloc);
+        return ['alloc' => $alloc, 'bucket' => $bucket,
+                'base' => round(($exempt ? 0.0 : $delta) + $overrideBase, 2), 'vat' => round(-$delta + $overrideVat, 2),
+                'unclassified' => false, 'blocking' => $missingFx !== [],
+                'fx_rate_missing' => $missingFx !== [], 'fx_missing_movements' => $missingFx];
+    }
+
+    /**
      * Příjem z vydané faktury: R9 (osvobozeno → income_exempt), jinak daňový základ s
      * R7 proratou; znaménko dle směru (out = dobropis/vratka snižuje příjem, R11).
      *
@@ -482,7 +819,7 @@ final class CashJournalService
             // níž — DPH z osvobozené faktury je průběžná položka státu, ne příjem poplatníka.
             // Bez toho by „z toho vyloučeno" bylo brutto, kdežto TaxProfileRepository
             // ::annualExemptIncome() vedle toho hlásí netto.
-            $exemptBase = $this->prorateBase($amount, $r['inv_without_vat'] ?? null, $r['inv_with_vat'] ?? null, $isVatPayer);
+            $exemptBase = $this->invoiceIncomeBase($amount, $r, $isVatPayer);
             $exemptVat  = round($amount - $exemptBase, 2);
             $alloc = ['income_exempt' => round($sign * $exemptBase, 2)];
             if ($exemptVat != 0.0) {
@@ -500,7 +837,7 @@ final class CashJournalService
             ];
         }
 
-        $base = $this->prorateBase($amount, $r['inv_without_vat'] ?? null, $r['inv_with_vat'] ?? null, $isVatPayer);
+        $base = $this->invoiceIncomeBase($amount, $r, $isVatPayer);
         $vat  = round($amount - $base, 2);
         $alloc = ['income_taxable' => round($sign * $base, 2)];
         if ($vat != 0.0) {
@@ -525,6 +862,7 @@ final class CashJournalService
      * výdaj ZVÝŠILA místo snížila — chyba 2× částka v základu DPFO § 7.
      *
      * @param array<string,mixed> $r
+     * @param array<string,mixed> $batch podklady načtené dávkou ({@see batch()})
      * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
      */
     private function expenseAlloc(
@@ -535,6 +873,7 @@ final class CashJournalService
         array $taxConstants,
         int $supplierId,
         int $year,
+        array $batch = [],
     ): array
     {
         // Výdaj je 'out'; opačný směr = vratka, tedy záporný výdaj.
@@ -546,6 +885,13 @@ final class CashJournalService
             $isVatPayer,
             $year,
             (float) ($taxConstants['fixed_asset_limit'] ?? 80000),
+            // #247: konkrétní úhrada, podle které kalkulátor pozná přeplatek faktury.
+            // Ručně zaplacená faktura (noha C2) platí amount_to_pay, které brutto nepřesáhne.
+            $r['source_type'] === 'cash' ? ['type' => 'cash', 'id' => (int) $r['source_id']] : null,
+            (string) $r['movement_date'],
+            null,
+            isset($batch['purchase_offsets']) ? ($batch['purchase_offsets'][(int) $r['purchase_invoice_id']] ?? []) : null,
+            $batch['purchase_inputs'] ?? null,
         );
         $vat  = round($sign * ($amount - $base), 2);
         $base = round($sign * $base, 2);
@@ -573,11 +919,18 @@ final class CashJournalService
      * @param array<string,mixed> $r
      * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
      */
-    private function bankIncomeAlloc(float $amount, string $direction, array $r): array
+    public static function bankIncomeAllocation(array $r): array
+    {
+        $fit = self::bankAllocationFit($r);
+        $classification = self::bankIncomeAlloc($fit['portion'], (string) $r['direction'], $r, $fit['ratio']);
+        return $classification + $fit;
+    }
+
+    private static function bankIncomeAlloc(float $amount, string $direction, array $r, float $ratio): array
     {
         $sign   = $direction === 'in' ? 1.0 : -1.0;
-        $base   = round((float) ($r['bank_income_base'] ?? 0.0), 2);
-        $exempt = round((float) ($r['bank_income_exempt'] ?? 0.0), 2);
+        $base   = round((float) ($r['bank_income_base'] ?? 0.0) * $ratio, 2);
+        $exempt = round((float) ($r['bank_income_exempt'] ?? 0.0) * $ratio, 2);
         $vat    = round($amount - $base - $exempt, 2);
 
         $alloc = [];
@@ -597,17 +950,64 @@ final class CashJournalService
     }
 
     /**
+     * #164: jak se navázané úhrady (alokace) vejdou do skutečného bankovního pohybu.
+     * Řádek deníku nese vždy částku pohybu; alokace jen určují, jakou jeho část a v jakém
+     * poměru rozdělit do daňových kbelíků.
+     *
+     *  - portion: část pohybu v CZK, kterou alokace vysvětlují,
+     *  - ratio: přepočet daňových složek spočtených z alokací (v CZK) na `portion`,
+     *  - unallocated: zbytek pohybu bez alokace (do „nezařazeno"),
+     *  - allocation_issue: 'over' = alokace převyšují pohyb (duplicitní nebo chybné
+     *    párování), 'under' = část pohybu není rozdělená, null = v pořádku.
+     *
+     * Nesoulad se posuzuje v měně pohybu, ne v CZK. Jinak by kurz dne úhrady proti
+     * kurzu dne pohybu vypadal jako chyba párování. Úhrada v jiné měně, než je účet
+     * (EUR faktura zaplacená z korunového účtu), se v měně pohybu porovnat nedá; tam
+     * rozhoduje skutečně zaúčtovaná koruna a kurzový rozdíl se rozpustí poměrem.
+     *
+     * @param array<string,mixed> $r
+     * @return array{portion:float, ratio:float, unallocated:float, allocation_issue:?string}
+     */
+    private static function bankAllocationFit(array $r): array
+    {
+        $movement = (float) $r['amount'];
+        $allocated = abs((float) ($r['bank_alloc_czk'] ?? 0.0));
+        $issue = null;
+        $portion = $movement;
+
+        if (($r['bank_alloc_cross_ccy'] ?? false) !== true) {
+            $allocatedNative = abs((float) ($r['bank_alloc_native'] ?? 0.0));
+            $movementNative = abs((float) ($r['bank_native_amount'] ?? 0.0));
+            if ($allocatedNative > $movementNative + 0.005) {
+                $issue = 'over';
+            } elseif ($allocatedNative < $movementNative - 0.005) {
+                $issue = 'under';
+                $portion = $movementNative > 0.0 ? round($movement * $allocatedNative / $movementNative, 2) : 0.0;
+            }
+        }
+
+        return [
+            'portion'          => $portion,
+            'ratio'            => $allocated > 0.0 ? $portion / $allocated : 0.0,
+            'unallocated'      => round($movement - $portion, 2),
+            'allocation_issue' => $issue,
+        ];
+    }
+
+    /**
      * Bankovní VÝDAJ z předpočítané agregace (repo, CZK): jeden odchozí pohyb může uhradit
      * N přijatých faktur (payment_matches, H3). Daňový základ = jen deductible ne-zálohové PF
      * (R8, per-PF proratou); zbytek (nedaňové PF, zálohy, DPH složka) → expense_nontax.
+     * Příchozí pohyb (vratka k přijatému dobropisu) výdaj snižuje, zrcadlo bankIncomeAlloc().
+     * Dřív se směr nebral v úvahu a vratka výdaj zvýšila.
      *
-     * @param array<string,mixed> $r
      * @return array{alloc:array<string,float>, bucket:string, base:float, vat:float, unclassified:bool, blocking:bool}
      */
-    private function bankExpenseAlloc(float $amount, float $taxableAmount): array
+    private function bankExpenseAlloc(float $amount, string $direction, float $taxableAmount): array
     {
-        $base   = round($taxableAmount, 2);
-        $nontax = round($amount - $base, 2);
+        $sign   = $direction === 'out' ? 1.0 : -1.0;
+        $base   = round($sign * $taxableAmount, 2);
+        $nontax = round($sign * ($amount - $taxableAmount), 2);
 
         $alloc = [];
         if ($base   != 0.0) $alloc['expense_taxable'] = $base;
@@ -681,31 +1081,47 @@ final class CashJournalService
         throw new \LogicException('Nedostupná větev pokladní klasifikace.');
     }
 
-    /** R7: základ = amount × (bez_dph / s_dph) u plátce; u neplátce / bez dat celé brutto. */
-    private function prorateBase(float $amount, mixed $without, mixed $with, bool $isVatPayer): float
+    /**
+     * #247: základ příjmu z úhrady vydané faktury. Poměrem DPH faktury se dělí jen část,
+     * která fakturu hradí; přeplatek nad dosud neuhrazené brutto (`inv_overpaid`, v CZK se
+     * znaménkem částky řádku, spočítá CashJournalRepository::ipCoverageSql) DPH nenese
+     * a celý zůstává v základu. Řádek, který konkrétní úhradu nezná (vratka k dobropisu
+     * bez vazby, GoPay vratka), nemá `inv_overpaid` a dělí se poměrem celý jako dosud.
+     *
+     * @param array<string,mixed> $r
+     */
+    private function invoiceIncomeBase(float $amount, array $r, bool $isVatPayer): float
     {
-        if (!$isVatPayer || $without === null || $with === null) {
+        $overpaid = $r['inv_overpaid'] ?? null;
+        if ($overpaid === null || (float) $overpaid == 0.0) {
+            return $this->prorateBase($amount, $r['inv_vat'] ?? null, $r['inv_with_vat'] ?? null, $isVatPayer);
+        }
+        $overpaid = (float) $overpaid;
+        $covered = round($amount - $overpaid, 2);
+        return round(
+            $this->prorateBase($covered, $r['inv_vat'] ?? null, $r['inv_with_vat'] ?? null, $isVatPayer) + $overpaid,
+            2,
+        );
+    }
+
+    /**
+     * R7: z uhrazeného brutto se vyloučí pouze evidovaná DPH; zaokrouhlení patří do základu.
+     *
+     * Poměr DPH platí i pro dobropis: ten má DPH i brutto záporné, poměr je tedy stejný
+     * jako u faktury. Dřív podmínka `with <= 0` poslala celé brutto dobropisu do základu,
+     * takže vratka plátce snížila daňový příjem i o DPH. Stejné pravidlo drží agregace
+     * bankovní nohy (CashJournalRepository, binc.czk_base a czk_exempt).
+     */
+    private function prorateBase(float $amount, mixed $vat, mixed $with, bool $isVatPayer, float $overpaid = 0.0): float
+    {
+        if (!$isVatPayer || $vat === null || $with === null) {
             return round($amount, 2);
         }
         $w = (float) $with;
-        if ($w <= 0.0) {
+        if ($w == 0.0) {
             return round($amount, 2);
         }
-        return round($amount * ((float) $without / $w), 2);
-    }
-
-    /** @param array<string,mixed> $row */
-    private function fixedAssetEntryPrice(array $row, bool $isVatPayer): float
-    {
-        $net = (float) ($row['pi_without_vat'] ?? 0);
-        $gross = (float) ($row['pi_with_vat'] ?? $net);
-        if (!$isVatPayer || ($row['pi_vat_deduction'] ?? 'full') === 'none') {
-            return $gross;
-        }
-        $deductionPercent = ($row['pi_vat_deduction'] ?? 'full') === 'full'
-            ? 100.0
-            : max(0.0, min(100.0, (float) ($row['pi_vat_deduction_percent'] ?? 0)));
-        return round($net + max(0.0, $gross - $net) * (1 - $deductionPercent / 100), 2);
+        return round(($amount - $overpaid) * (1 - min(1.0, max(0.0, (float) $vat / $w))) + $overpaid, 2);
     }
 
     /**
@@ -727,11 +1143,11 @@ final class CashJournalService
         // R7 proratu. Je to přijatelné pro pohyby BEZ faktury (nezná se DPH rozpad); u pohybu
         // s vazbou by měl uživatel spíš opravit klasifikaci dokladu než override.
         if ($bucket === 'income_taxable' && ($r['invoice_id'] ?? null) !== null) {
-            $base = $this->prorateBase($amount, $r['inv_without_vat'] ?? null, $r['inv_with_vat'] ?? null, $isVatPayer);
+            $base = $this->invoiceIncomeBase($amount, $r, $isVatPayer);
             return $this->single($bucket, $base, $bucket, $base, round($amount - $base, 2));
         }
         if ($bucket === 'expense_taxable' && ($r['purchase_invoice_id'] ?? null) !== null) {
-            $base = $this->prorateBase($amount, $r['pi_without_vat'] ?? null, $r['pi_with_vat'] ?? null, $isVatPayer);
+            $base = $this->prorateBase($amount, $r['pi_vat'] ?? null, $r['pi_with_vat'] ?? null, $isVatPayer);
             return $this->single($bucket, $base, $bucket, $base, round($amount - $base, 2));
         }
         $base = in_array($bucket, ['income_taxable', 'expense_taxable'], true) ? $amount : 0.0;
@@ -758,6 +1174,28 @@ final class CashJournalService
      * pohybu (description), NE protistranu — jinak by partner 'Coffee'/'Feeder s.r.o.'
      * planě spadl do daňového výdaje. Vzory s hranicí slova, ať 'fee' nematchne 'Feeder'.
      */
+    /**
+     * Bankovní pohyb CELÝ přiřazený k ostatním položkám, jejichž peníze nejsou příjmem ani
+     * výdajem: splátka přijaté půjčky, vrácení přijaté kauce a vrácení složené kauce.
+     * Jdou mimo základ bez dalšího rozhodování (k závazku se přiřazuje jen odchozí platba,
+     * k pohledávce jen příchozí).
+     *
+     * Příchozí platba k poskytnuté půjčce zůstává nezařazená: druh se v aplikaci jmenuje
+     * „Poskytnutá půjčka nebo splátka" a splátka prodeje je daňovým příjmem, takže by tiché
+     * zařazení mezi nedaňové mohlo podhodnotit základ. Stejně pohyb přiřazený jen zčásti (např.
+     * splátka i s úrokem) a ostatní druhy (nájem, pojištění, poplatek, náhrada): rozhoduje uživatel.
+     *
+     * @param array<string,mixed> $r
+     */
+    private function isOtherItemPrincipal(array $r, float $amount): bool
+    {
+        $allocated = $r['other_item_allocated'] ?? null;
+
+        return $allocated !== null
+            && abs((float) $allocated - $amount) < 0.005
+            && in_array($r['other_item_kind'] ?? null, ['payable:loan', 'payable:deposit', 'receivable:deposit'], true);
+    }
+
     private function looksLikeBankFee(string $description): bool
     {
         $hay = mb_strtolower($description);
@@ -813,7 +1251,8 @@ final class CashJournalService
         $explained = round(
             $variance['partial_payment_income']
             + $variance['cash_sale_income']
-            + $variance['virtual_leg_income'],
+            + $variance['virtual_leg_income']
+            + $variance['offset_correction_income'],
             2
         );
 
@@ -825,6 +1264,7 @@ final class CashJournalService
                 'partial_payments'          => $variance['partial_payment_income'],
                 'cash_sales_without_invoice' => $variance['cash_sale_income'],
                 'virtual_leg'               => $variance['virtual_leg_income'],
+                'credit_note_offsets'       => $variance['offset_correction_income'],
             ],
             'explained_total'     => $explained,
             'residual'            => round($diff - $explained, 2),
@@ -833,6 +1273,35 @@ final class CashJournalService
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
+
+    /**
+     * Zůstatky po peněžních prostředcích (pokladna, banka, GoPay, úhrady bez fyzického
+     * pohybu). Součet otevíracích i konečných zůstatků = opening_balance / closing_balance.
+     * Zůstatek GoPay je částka, kterou GoPay drží a ještě nevyplatil — sesouhlasí se
+     * se zůstatkem obchodního účtu GoPay.
+     *
+     * @param array<string,float> $moves
+     * @return list<array{instrument:string, opening:float, movement:float, closing:float}>
+     */
+    private function instrumentBalances(int $supplierId, string $from, bool $isVatPayer, array $moves): array
+    {
+        $opening = $this->repo->openingBalancesByInstrument($supplierId, $from, $isVatPayer);
+        $out = [];
+        foreach (['cash', 'bank', 'gopay', 'virtual'] as $instrument) {
+            $open = $opening[$instrument] ?? 0.0;
+            $move = $moves[$instrument] ?? 0.0;
+            if ($open == 0.0 && $move == 0.0 && !array_key_exists($instrument, $opening) && !array_key_exists($instrument, $moves)) {
+                continue;
+            }
+            $out[] = [
+                'instrument' => $instrument,
+                'opening'    => round($open, 2),
+                'movement'   => round($move, 2),
+                'closing'    => round($open + $move, 2),
+            ];
+        }
+        return $out;
+    }
 
     /** @param list<array<string,mixed>> $rows */
     private function sumSigned(array $rows): float

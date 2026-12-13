@@ -1,3 +1,4 @@
+import { parseLocaleNumber } from '@/utils/localeNumber'
 import type {
   AttendanceComponentCheck,
   AttendanceEmploymentOption,
@@ -11,14 +12,19 @@ import type {
   AttendanceProfileComponentKind,
   AttendanceProfileExport,
   AttendanceRule,
+  AttendanceSampleKey,
   AttendanceSheet,
+  AttendanceSourceChecks,
   AttendanceUnit,
   AttendanceUnrecognizedColumn,
   ImportFilePayload,
+  PayrollOpenAgreement,
   RegistrationEmploymentOption,
   RegistrationOpeningBalance,
   RegistrationPair,
+  RegistrationReceivedOn,
   RegistrationRecord,
+  RegistrationRelationChoice,
   RegistrationRelationType,
 } from '@/api/payrollImports'
 
@@ -27,6 +33,11 @@ import type {
 export const IMPORT_MAX_FILES = 20
 export const IMPORT_MAX_FILE_BYTES = 5_000_000
 export const IMPORT_MAX_TOTAL_BYTES = 15_000_000
+// XML registrací a měsíčních hlášení JMHZ: balík má až 1500 formulářů (desítky MB
+// u některých programů), proto vyšší limit než u ostatních importů. Celek se vejde
+// do těla požadavku (base64 = +33 %, výchozí strop IIS 30 MB).
+export const IMPORT_XML_MAX_FILE_BYTES = 20_000_000
+export const IMPORT_XML_MAX_TOTAL_BYTES = 20_000_000
 
 export type ImportFileRejectReason =
   | 'unsupported_file'
@@ -44,6 +55,12 @@ export interface ImportFileLimits {
   maxFiles: number
   maxFileBytes: number
   maxTotalBytes: number
+}
+
+export const IMPORT_XML_LIMITS: ImportFileLimits = {
+  maxFiles: IMPORT_MAX_FILES,
+  maxFileBytes: IMPORT_XML_MAX_FILE_BYTES,
+  maxTotalBytes: IMPORT_XML_MAX_TOTAL_BYTES,
 }
 
 const DEFAULT_LIMITS: ImportFileLimits = {
@@ -208,6 +225,93 @@ export function hasReadyItem(items: { status: string }[]): boolean {
   return items.some(item => item.status === 'ready')
 }
 
+/** Převzatý měsíc jde převzít i „částečně" — převezme se, co je spárované. */
+export function hasTakeoverItem(months: { status: string }[]): boolean {
+  return months.some(month => month.status === 'ready' || month.status === 'partial')
+}
+
+// ─── Registrace: volba druhu vztahu ───────────────────────────────────────────
+
+export type RegistrationRelationChoiceMap = Record<string, RegistrationRelationType>
+
+/** Věta nabízí volbu, jen když podklady druh vztahu nerozliší (DPP / DPČ malého rozsahu). */
+export function recordNeedsRelationChoice(record: RegistrationRecord): boolean {
+  return (record.employment.relation_type_options ?? []).length > 1
+}
+
+export function setRelationChoice(
+  choices: RegistrationRelationChoiceMap,
+  record: RegistrationRecord,
+  relationType: string,
+): RegistrationRelationChoiceMap {
+  const next = { ...choices }
+  const options = record.employment.relation_type_options ?? []
+  if (options.includes(relationType as RegistrationRelationType) && relationType !== options[0]) {
+    next[record.key] = relationType as RegistrationRelationType
+  } else {
+    delete next[record.key]
+  }
+  return next
+}
+
+export function buildRelationChoices(choices: RegistrationRelationChoiceMap): RegistrationRelationChoice[] {
+  return Object.entries(choices).map(([key, relationType]) => ({ key, relation_type: relationType }))
+}
+
+/** Po novém náhledu zůstanou jen volby u vět, které je pořád nabízejí. */
+export function pruneRelationChoices(
+  choices: RegistrationRelationChoiceMap,
+  records: RegistrationRecord[],
+): RegistrationRelationChoiceMap {
+  const byKey = new Map(records.map(record => [record.key, record]))
+  const next: RegistrationRelationChoiceMap = {}
+  for (const [key, relationType] of Object.entries(choices)) {
+    if ((byKey.get(key)?.employment.relation_type_options ?? []).includes(relationType)) next[key] = relationType
+  }
+  return next
+}
+
+// ─── Registrace: podání dávek a záměrů slevy předchozího programu ─────────────
+
+export type RegistrationReceivedOnMap = Record<string, string>
+
+/** Podání NEMPRI, HZUPN nebo OZUSPOJ předchozího programu (nese `benefit`). */
+export function isBenefitRecord(record: RegistrationRecord): boolean {
+  return record.benefit !== undefined && record.benefit !== null
+}
+
+/**
+ * Den doručení z protokolu ČSSZ se nabízí u podání předchozího programu, které jde
+ * zapsat; u OZUSPOJ je povinný, u NEMPRI a HZUPN jen volitelný.
+ */
+export function recordAcceptsReceivedOn(record: RegistrationRecord): boolean {
+  if (!record.benefit) return false
+  return record.benefit.needs_received_on
+    || record.operation === 'create_case'
+    || record.operation === 'update_case'
+    || record.operation === 'import_intent'
+}
+
+/** Nastaví nebo zruší (prázdná hodnota) den doručení věty. */
+export function setReceivedOn(map: RegistrationReceivedOnMap, key: string, value: string): RegistrationReceivedOnMap {
+  const next = { ...map }
+  if (value === '') delete next[key]
+  else next[key] = value
+  return next
+}
+
+export function buildReceivedOn(map: RegistrationReceivedOnMap): RegistrationReceivedOn[] {
+  return Object.entries(map)
+    .filter(([, value]) => /^\d{4}-\d{2}-\d{2}$/.test(value))
+    .map(([key, received_on]) => ({ key, received_on }))
+}
+
+/** Po novém náhledu zůstanou jen dny doručení u vět, které podání předchozího programu pořád jsou. */
+export function pruneReceivedOn(map: RegistrationReceivedOnMap, records: RegistrationRecord[]): RegistrationReceivedOnMap {
+  const keys = new Set(records.filter(isBenefitRecord).map(record => record.key))
+  return Object.fromEntries(Object.entries(map).filter(([key]) => keys.has(key)))
+}
+
 /**
  * Výchozí stav přepínače převzetí historie: dokud na něj uživatel nesáhl,
  * je zapnutý přesně tehdy, když je co převzít; vědomé vypnutí se drží.
@@ -257,19 +361,33 @@ export function minutesToHours(minutes: number): string {
 
 // ─── Docházka: číselníky mapování ─────────────────────────────────────────────
 
+/** Údaje pro registraci ČSSZ, viz AttendanceMeaning::REGISTRATION na serveru. */
+export const REGISTRATION_MEANINGS: readonly AttendanceMeaning[] = [
+  'address_street', 'address_house_number', 'address_city', 'address_postal_code', 'address_country',
+  'citizenship', 'cz_isco_code', 'activity_code', 'workplace', 'tax_residence', 'tax_declaration',
+  'tax_declaration_from', 'education_code', 'employment_status_code',
+  'birth_surname', 'birth_place', 'birth_country', 'work_mode_code', 'continuous_operation',
+  'workplace_city', 'position_name', 'leadership',
+]
+
 export const ATTENDANCE_MEANING_GROUPS: { key: string; meanings: AttendanceMeaning[] }[] = [
   { key: 'other', meanings: ['ignore'] },
   {
     key: 'identity',
     meanings: [
-      'person_name', 'personal_number', 'birth_number', 'relation_label', 'department',
-      'cost_center', 'position', 'weekly_hours', 'start_end_note', 'monthly_wage',
+      'person_name', 'personal_number', 'birth_number', 'birth_date', 'health_insurer_code',
+      'relation_label', 'department', 'cost_center', 'position', 'weekly_hours', 'start_end_note',
+      'start_date', 'monthly_wage', 'hourly_rate', 'end_date', 'bank_account',
     ],
+  },
+  {
+    key: 'registration',
+    meanings: [...REGISTRATION_MEANINGS],
   },
   {
     key: 'work',
     meanings: [
-      'worked_hours', 'overtime_hours', 'night_hours', 'weekend_hours', 'holiday_work_hours',
+      'worked_hours', 'worked_days', 'overtime_hours', 'night_hours', 'weekend_hours', 'holiday_work_hours',
       'afternoon_hours', 'fund_hours',
     ],
   },
@@ -298,8 +416,9 @@ export const PROFILE_COMPONENT_KINDS: AttendanceProfileComponentKind[] = [
 export const AUTO_COMPONENT_CODE = '*'
 
 const TEXT_MEANINGS = new Set<AttendanceMeaning>([
-  'person_name', 'personal_number', 'birth_number', 'relation_label', 'department',
-  'cost_center', 'position', 'start_end_note', 'monthly_wage',
+  'person_name', 'personal_number', 'birth_number', 'birth_date', 'health_insurer_code', 'relation_label',
+  'department', 'cost_center', 'position', 'start_end_note', 'start_date', 'monthly_wage',
+  'hourly_rate', 'end_date', 'bank_account', 'worked_days', ...REGISTRATION_MEANINGS,
 ])
 const MONEY_MEANINGS = new Set<AttendanceMeaning>([
   'component', 'net_meal_deduction', 'net_other_deduction', 'reference_gross', 'reference_net',
@@ -441,6 +560,27 @@ export function duplicateDraft(draft: ProfileDraft, name: string): ProfileDraft 
     rules: draft.rules.map(rule => ({ ...rule, uid: nextUid('rule') })),
     components: draft.components.map(component => ({ ...component, uid: nextUid('component') })),
   }
+}
+
+export const ATTENDANCE_SAMPLE_KEYS: AttendanceSampleKey[] = ['giriton', 'myucto', 'pamica']
+/** Název souboru šablony, pokud ho server v hlavičce nepošle. */
+export const ATTENDANCE_TEMPLATE_FILENAME = 'podklady-mzdy-myucto.xlsx'
+/** Ukázkový XML export pro Vzor PAMICA, pokud server název nepošle. */
+export const ATTENDANCE_PAMICA_TEMPLATE_FILENAME = 'pamica-dochazka-vzor.xml'
+/** Soubory importu docházky: XLSX a CSV z docházkových systémů, XML exportu pro PAMICA. */
+export const ATTENDANCE_FILE_EXTENSIONS = ['xlsx', 'csv', 'xml']
+export const ATTENDANCE_FILE_ACCEPT = '.xlsx,.csv,.xml'
+
+/** Klíč vzoru profilu; vzor ze serveru bez klíčů je GIRITON (jediný vzor té doby). */
+export function profileSampleKey(profile: AttendanceProfile | null | undefined): AttendanceSampleKey | null {
+  if (!profile?.is_sample) return null
+  return profile.sample_key ?? 'giriton'
+}
+
+/** Vestavěné vzory, které firma nemá (smazala je) — ty jde obnovit. */
+export function missingSampleKeys(profiles: AttendanceProfile[]): AttendanceSampleKey[] {
+  const present = new Set(profiles.map(profileSampleKey))
+  return ATTENDANCE_SAMPLE_KEYS.filter(key => !present.has(key))
 }
 
 /**
@@ -716,8 +856,15 @@ export function pruneManualLinks(
  * nová osoba by z ní udělala duplicitu, vybírá se proto vztah. Sdílí ji krok
  * Osoby (checkbox u řádku) i krok Souhrn (nabídka založit chybějící osoby).
  */
+/** Osoba z evidence nalezená jen podle jména a data narození — založení čeká na potvrzení. */
+export function existingPersonNeedsConfirmation(person: AttendancePerson): boolean {
+  return person.existing_person?.requires_confirmation === true
+}
+
 export function personCanBeCreated(person: AttendancePerson, manual: ManualLinks): boolean {
+  // Chyba řádku (neplatné rodné číslo) založení zastaví: server by osobu odmítl.
   return person.match.status === 'not_found' && effectiveEmploymentId(person, manual) === null
+    && (person.errors?.length ?? 0) === 0
 }
 
 export function personHasIdentifier(person: AttendancePerson): boolean {
@@ -731,7 +878,8 @@ export function personHasIdentifier(person: AttendancePerson): boolean {
  * karta by byla duplicitou. Takové osoby zůstanou k ruční volbě v kroku Osoby.
  */
 export function autoCreatablePersons(persons: AttendancePerson[], manual: ManualLinks): AttendancePerson[] {
-  const creatable = persons.filter(person => personCanBeCreated(person, manual))
+  // Shodu jména a data narození s osobou z evidence potvrzuje člověk v kroku Osoby.
+  const creatable = persons.filter(person => personCanBeCreated(person, manual) && !existingPersonNeedsConfirmation(person))
   return persons.some(personHasIdentifier) ? creatable.filter(personHasIdentifier) : creatable
 }
 
@@ -753,6 +901,22 @@ export function guessRelationType(label: string | null): RegistrationRelationTyp
   if (/maleho rozsahu/.test(normalized)) return 'small_scale_employment'
   if (/jednatel|funkc|statutar/.test(normalized)) return 'statutory_body'
   return 'employment'
+}
+
+/**
+ * Druh vztahu, který k osobě uvádějí podklady (sloupec druhu vztahu ve
+ * šabloně i ve vlastním mapování), u osoby z evidence bez údaje v podkladech
+ * druh jejího posledního vztahu. Null = podklady ani evidence nic neříkají;
+ * teprve pak platí společná volba pro celou dávku.
+ */
+export function sourceRelationType(person: AttendancePerson): RegistrationRelationType | null {
+  if ((person.relation_label ?? '').trim() !== '') return guessRelationType(person.relation_label)
+  return person.existing_person?.relation_type ?? null
+}
+
+/** Druh zakládaného vztahu: z podkladů, jinak společná volba dávky. */
+export function relationTypeForCreate(person: AttendancePerson, fallback: RegistrationRelationType): RegistrationRelationType {
+  return sourceRelationType(person) ?? fallback
 }
 
 /**
@@ -778,34 +942,88 @@ export interface PersonCreateDefaults {
   activate: boolean
 }
 
+export type PersonCreateDetailKey = 'start_on' | 'agreed_end_on' | 'hourly_rate' | 'probable_earning' | 'monthly_wage' | 'bank_account'
+
 /**
- * `relationTypeFor` volitelně určí druh vztahu za osobu (odhad z podkladů);
- * bez něj se použije jednotný `defaults.relation_type` jako dosud (ruční
- * založení v kroku Osoby, kde druh vybírá uživatel jednou pro celou dávku).
+ * Údaje z podkladů, které se nové osobě převezmou — pro náhled zakládání.
+ * `invalid` = hodnota v podkladech je, ale nejde přečíst; server ji nepoužije.
+ */
+export function personCreateDetails(
+  person: AttendancePerson,
+  plannedStartOn: string,
+): { key: PersonCreateDetailKey; value: string; invalid: boolean }[] {
+  const details: { key: PersonCreateDetailKey; value: string; invalid: boolean }[] = [
+    { key: 'start_on', value: person.start_on || plannedStartOn, invalid: false },
+  ]
+  const end = person.end_date?.trim() ?? ''
+  if (end !== '') details.push({ key: 'agreed_end_on', value: person.agreed_end_on ?? end, invalid: !person.agreed_end_on })
+  const rate = person.hourly_rate?.trim() ?? ''
+  if (rate !== '') {
+    const parsed = parseLocaleNumber(rate)
+    details.push({ key: 'hourly_rate', value: parsed !== null && parsed > 0 ? String(parsed) : rate, invalid: parsed === null || parsed <= 0 })
+  } else if (person.probable_earning?.source === 'amount') {
+    // Bez sazby navrhne server pravděpodobný výdělek z odměny za odpracované hodiny.
+    details.push({ key: 'probable_earning', value: String(person.probable_earning.hourly_minor / 100), invalid: false })
+  }
+  const wage = person.monthly_wage?.trim() ?? ''
+  if (wage !== '') {
+    const parsed = parseLocaleNumber(wage)
+    details.push({ key: 'monthly_wage', value: parsed !== null && parsed > 0 ? String(parsed) : wage, invalid: parsed === null || parsed <= 0 })
+  }
+  if (person.bank_account_masked) details.push({ key: 'bank_account', value: person.bank_account_masked, invalid: false })
+  return details
+}
+
+/**
+ * Otevřená DPP osoby, kterou jde použít místo nové dohody. Výchozí je ji
+ * použít; `newAgreementKeys` jsou osoby, u kterých uživatel zvolil novou.
+ */
+export function reusableOpenAgreement(person: AttendancePerson, relationType: RegistrationRelationType): PayrollOpenAgreement | null {
+  return relationType === 'dpp' && person.open_agreement?.reusable ? person.open_agreement : null
+}
+
+/**
+ * `relationTypeFor` volitelně určí druh vztahu za osobu; bez něj platí druh
+ * z podkladů ({@see relationTypeForCreate}) a společný `defaults.relation_type`
+ * jen u osob, u kterých podklady druh neuvádějí. Hromadná volba tak druh ze
+ * souboru nikdy nepřepíše.
  */
 export function buildPersonsPayload(
   persons: AttendancePerson[],
   drafts: Record<string, PersonDraft>,
   defaults: PersonCreateDefaults,
   relationTypeFor?: (person: AttendancePerson) => RegistrationRelationType,
+  newAgreementKeys: ReadonlySet<string> = new Set(),
+  existingChoices: Readonly<Record<string, 'existing' | 'new'>> = {},
 ): AttendancePersonCreate[] {
   return persons.map(person => {
     const draft = drafts[person.key] ?? splitDisplayName(person.display_name)
     const firstName = draft.first_name.trim()
     const lastName = draft.last_name.trim()
     const weekly = (person.weekly_hours ?? '').trim() || defaults.weekly_hours.trim()
-    const wage = Number((person.monthly_wage ?? '').replace(/\s/g, '').replace(',', '.'))
+    const wage = parseLocaleNumber(person.monthly_wage) ?? NaN
+    const relationType = relationTypeFor ? relationTypeFor(person) : relationTypeForCreate(person, defaults.relation_type)
+    const open = reusableOpenAgreement(person, relationType)
     return {
       person_key: person.key,
       full_name: [firstName, lastName].filter(Boolean).join(' ') || person.display_name,
       first_name: firstName,
       last_name: lastName,
       birth_number: null,
-      relation_type: relationTypeFor ? relationTypeFor(person) : defaults.relation_type,
+      relation_type: relationType,
+      ...(open === null ? {} : newAgreementKeys.has(person.key)
+        ? { create_new_agreement: true }
+        : { use_open_agreement: open.employment_id }),
+      ...(!existingPersonNeedsConfirmation(person) || !person.existing_person ? {} : existingChoices[person.key] === 'existing'
+        ? { confirm_existing_person: person.existing_person.employee_id }
+        : existingChoices[person.key] === 'new' ? { create_new_person: true } : {}),
       weekly_hours: weekly === '' ? null : weekly.replace(',', '.'),
       monthly_gross: Number.isFinite(wage) && wage > 0 ? Math.round(wage) : null,
       // Nástup z poznámky v podkladech je přesnější než jednotný den pro celou dávku.
       planned_start_on: person.start_on || defaults.planned_start_on,
+      // Surový text: nečitelnou hodnotu server nepoužije a řekne to ve výsledku.
+      hourly_rate: person.hourly_rate?.trim() || null,
+      fixed_term_end_on: person.end_date?.trim() || null,
       personal_number: person.personal_number,
       activate: defaults.activate,
     }
@@ -868,6 +1086,20 @@ export function autoPersonCreateDefaults(period: string): PersonCreateDefaults {
 
 export function isValidPeriod(period: string): boolean {
   return firstDayOfPeriod(period) !== ''
+}
+
+/**
+ * Použití dávky čeká na potvrzení kontrol období a dvojích vstupů. Starší
+ * server kontroly neposílá, pak se nic nepotvrzuje.
+ */
+export function sourceConfirmationMissing(checks: AttendanceSourceChecks | null | undefined, confirmed: boolean): boolean {
+  return checks?.requires_confirmation === true && !confirmed
+}
+
+/** Období podkladů podle názvů, která se liší od vybraného (pro upozornění). */
+export function mismatchedPeriods(checks: AttendanceSourceChecks | null | undefined): string[] {
+  if (!checks?.period.mismatch) return []
+  return checks.period.detected.map(item => item.period).filter(period => period !== checks.period.selected)
 }
 
 export function chunk<T>(items: readonly T[], size: number): T[][] {

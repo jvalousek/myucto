@@ -11,6 +11,8 @@ use MyInvoice\Repository\InvoiceAttachmentRepository;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Approval\ApprovalTokenValidator;
+use MyInvoice\Service\Invoice\InvoicePublicLinkFeature;
+use MyInvoice\Service\Invoice\InvoiceIsdocDeliverySettings;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Mail\InvoiceEmailVarsBuilder;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
@@ -44,10 +46,17 @@ final class PublicInvoiceGetAction
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly PublicTenantGuard $tenantGuard,
+        private readonly InvoicePublicLinkFeature $feature,
+        private readonly InvoiceIsdocDeliverySettings $isdocSettings,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
     {
+        // Vypnutá web faktura = odkaz neexistuje (stejná 404 jako neplatný token).
+        if (!$this->feature->isEnabled()) {
+            return Json::error($response, 'not_found', 'Tento odkaz není platný.', 404);
+        }
+
         $token = (string) ($args['token'] ?? '');
         if (!ApprovalTokenValidator::isValidFormat($token)) {
             return Json::error($response, 'invalid_token', 'Neplatný odkaz.', 404);
@@ -81,6 +90,7 @@ final class PublicInvoiceGetAction
             $this->emailVars->paymentQrDataUri($invoice),
             $this->attachments->listForInvoice((int) $invoice['id']),
             $this->renderer->ossClause($invoice),
+            $this->isdocSettings->publicEnabled($invoice),
         ));
     }
 
@@ -105,12 +115,13 @@ final class PublicInvoiceGetAction
         ?string $qrDataUri,
         array $attachments = [],
         ?array $ossClause = null,
+        bool $isdocAvailable = false,
     ): array {
         $pick = static fn (array $src, array $keys): array =>
             array_intersect_key($src, array_flip($keys));
 
         $publicInvoice = $pick($invoice, [
-            'varsymbol', 'invoice_type', 'status', 'payment_status', 'language',
+            'varsymbol', 'payment_varsymbol', 'invoice_type', 'status', 'payment_status', 'language',
             'currency', 'currency_decimals',
             'issue_date', 'tax_date', 'due_date', 'paid_at',
             'payment_method', 'reverse_charge', 'prices_include_vat',
@@ -118,6 +129,13 @@ final class PublicInvoiceGetAction
             'amount_to_pay', 'paid_total',
             'totals', 'vat_breakdown', 'czk_recap',
         ]);
+        // „Zaplaceno" stejně jako PDF a e-mail; holý status 'paid' by u faktury
+        // s dodatečně přidanými položkami zatajil doplatek.
+        $publicInvoice['is_paid'] = \MyInvoice\Service\Invoice\InvoicePaidState::isEffectivelyPaid($invoice);
+        // Pozastávka: stejné rozdělení úhrady jako v PDF (Celkem, pozastávka, K úhradě nyní).
+        $publicInvoice['retention'] = \MyInvoice\Service\Invoice\InvoiceRetention::has($invoice)
+            ? \MyInvoice\Service\Pdf\InvoicePdfRenderer::retentionView($invoice)
+            : null;
         $publicInvoice['items'] = array_map(
             static fn (array $it): array => $pick($it, [
                 'description', 'quantity', 'duration_minutes', 'unit', 'unit_price_without_vat',
@@ -128,13 +146,18 @@ final class PublicInvoiceGetAction
 
         return [
             'invoice'  => $publicInvoice,
+            'isdoc_available' => $isdocAvailable,
             // Podmnožina polí, která tiskne PDF šablona (api/templates/invoice/invoice.twig)
             'supplier' => $pick($supplier, [
                 'company_name', 'street', 'city', 'zip',
                 'country_name_cs', 'country_name_en', 'ic', 'dic',
                 'is_vat_payer', 'commercial_register', 'email', 'web',
             ]),
-            'client'   => $pick($client, [
+            // Koncový zákazník zjednodušeného dokladu (§ 30) se nezobrazuje, stejně jako v PDF.
+            // Totéž platí pro zjednodušený doklad s volbou „netisknout odběratele".
+            'client'   => !empty($client['is_walk_in'])
+                    || \MyInvoice\Service\Invoice\SimplifiedDocumentPolicy::hidesCustomer($invoice, $supplier)
+                ? null : $pick($client, [
                 'company_name', 'first_name', 'last_name', 'street', 'city', 'zip',
                 'country_name_cs', 'country_name_en', 'country_iso2',
                 'ic', 'dic', 'tax_number',

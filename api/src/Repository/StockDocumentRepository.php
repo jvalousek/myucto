@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Stock\StockLedgerReader;
 use PDO;
 
 /**
@@ -25,7 +26,7 @@ final class StockDocumentRepository
         'id, supplier_id, doc_type, origin, warehouse_id, warehouse_to_id, doc_number, doc_date,
          description, partner_name, invoice_id, purchase_invoice_id, purchase_order_id, stock_take_id,
          journal_entry_id, reversal_document_id, status, booked_at, booked_by,
-         created_by, created_at, updated_at, allow_over_delivery';
+         created_by, created_at, updated_at, allow_over_delivery, history_import_job_id';
 
     /** Stavy, jejichž pohyby jsou součástí skladové knihy (viz class docblock). */
     private const LEDGER_STATUSES = "('posted','reversed')";
@@ -62,9 +63,9 @@ final class StockDocumentRepository
         $stmt = $this->db->pdo()->prepare(
             'SELECT l.id, l.document_id, l.supplier_id, l.stock_item_id, l.doc_date, l.qty,
                     l.unit_cost, l.value_total, l.extra_cost, l.invoice_item_id,
-                    l.purchase_invoice_item_id, l.purchase_order_line_id,
+                    l.purchase_invoice_item_id, l.purchase_order_line_id, l.remember_seller_code, l.fill_intrastat,
                     l.source_description, l.source_qty,
-                    l.line_no, l.note, l.tracking_input_json,
+                    l.line_no, l.note, l.tracking_input_json, l.location_id, l.location_to_id,
                     si.sku, si.name, si.unit, si.tracking_mode
                FROM stock_document_lines l
                JOIN stock_items si ON si.id = l.stock_item_id AND si.supplier_id = l.supplier_id
@@ -219,9 +220,9 @@ final class StockDocumentRepository
         $pdo->prepare(
             'INSERT INTO stock_document_lines
                 (document_id, supplier_id, stock_item_id, doc_date, qty, unit_cost, value_total,
-                 extra_cost, invoice_item_id, purchase_invoice_item_id, purchase_order_line_id,
-                 source_description, source_qty, line_no, note, tracking_input_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                 extra_cost, invoice_item_id, purchase_invoice_item_id, purchase_order_line_id, remember_seller_code, fill_intrastat,
+                 source_description, source_qty, line_no, note, tracking_input_json, location_id, location_to_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             (int) $data['document_id'],
             $supplierId,
@@ -234,11 +235,15 @@ final class StockDocumentRepository
             isset($data['invoice_item_id']) && (int) $data['invoice_item_id'] > 0 ? (int) $data['invoice_item_id'] : null,
             isset($data['purchase_invoice_item_id']) && (int) $data['purchase_invoice_item_id'] > 0 ? (int) $data['purchase_invoice_item_id'] : null,
             isset($data['purchase_order_line_id']) && (int) $data['purchase_order_line_id'] > 0 ? (int) $data['purchase_order_line_id'] : null,
+            (int) (($data['remember_seller_code'] ?? false) === true),
+            (int) (($data['fill_intrastat'] ?? false) === true),
             $data['source_description'] ?? null,
             $data['source_qty'] ?? null,
             (int) ($data['line_no'] ?? 0),
             $data['note'] ?? null,
             $data['tracking_input_json'] ?? null,
+            $data['location_id'] ?? null,
+            $data['location_to_id'] ?? null,
         ]);
         return (int) $pdo->lastInsertId();
     }
@@ -386,6 +391,100 @@ final class StockDocumentRepository
         return array_map([self::class, 'cast'], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
 
+    /**
+     * Vydané faktury vzniklé z řádků příjemky (migrace 2274), novější první. Storno faktury
+     * tu zůstává: je to historie dokladu, rozhoduje až kontrola dvojího vytvoření.
+     *
+     * Skladník bez práva na faktury dostane jen čísla řádků nestornovaných faktur: stačí na
+     * upozornění, že faktura existuje. Číslo ani odběratele z dokladu, který nesmí číst, ne.
+     *
+     * @return list<array{line_nos:list<int>, invoice_id?:int, varsymbol?:?string, status?:string, client_name?:?string}>
+     */
+    public function salesInvoicesOfReceipt(int $supplierId, int $documentId, bool $canReadInvoices): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT i.id AS invoice_id, i.varsymbol, i.status, c.company_name AS client_name,
+                    GROUP_CONCAT(l.line_no ORDER BY l.line_no) AS line_nos
+               FROM stock_receipt_invoice_links l
+               JOIN invoices i ON i.id = l.invoice_id
+               JOIN clients c ON c.id = i.client_id
+              WHERE l.supplier_id = ? AND l.document_id = ?
+              GROUP BY i.id, i.varsymbol, i.status, c.company_name
+              ORDER BY i.id DESC'
+        );
+        $stmt->execute([$supplierId, $documentId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            $lineNos = array_map('intval', explode(',', (string) $r['line_nos']));
+            if ($canReadInvoices) {
+                $out[] = [
+                    'invoice_id' => (int) $r['invoice_id'],
+                    'varsymbol' => $r['varsymbol'],
+                    'status' => (string) $r['status'],
+                    'client_name' => $r['client_name'],
+                    'line_nos' => $lineNos,
+                ];
+            } elseif ($r['status'] !== 'cancelled') {
+                $out[] = ['line_nos' => $lineNos];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Výběr kusů na řádcích konceptů, které z příjemky vznikly.
+     *
+     * @return list<array{stock_item_id:int, tracking_json:string}>
+     */
+    public function trackingOfDraftInvoicesFromReceipt(int $supplierId, int $documentId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT ii.stock_item_id, ii.tracking_json
+               FROM invoice_items ii
+               JOIN invoices i ON i.id = ii.invoice_id AND i.supplier_id = ? AND i.status = 'draft'
+              WHERE ii.tracking_json IS NOT NULL AND ii.stock_item_id IS NOT NULL
+                AND ii.invoice_id IN (SELECT invoice_id FROM stock_receipt_invoice_links WHERE supplier_id = ? AND document_id = ?)"
+        );
+        $stmt->execute([$supplierId, $supplierId, $documentId]);
+        return array_map(static fn (array $row): array => [
+            'stock_item_id' => (int) $row['stock_item_id'],
+            'tracking_json' => (string) $row['tracking_json'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Příjemky, z jejichž řádků faktura vznikla (migrace 2274).
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function receiptsOfSalesInvoice(int $supplierId, int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT ' . self::COLUMNS . ' FROM stock_documents
+              WHERE supplier_id = ? AND id IN (
+                    SELECT document_id FROM stock_receipt_invoice_links WHERE supplier_id = ? AND invoice_id = ?
+              )
+              ORDER BY doc_date DESC, id DESC'
+        );
+        $stmt->execute([$supplierId, $supplierId, $invoiceId]);
+        return array_map([self::class, 'cast'], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Zapíše vazbu vybraných řádků příjemky na fakturu.
+     *
+     * @param list<int> $lineNos
+     */
+    public function linkSalesInvoice(int $supplierId, int $documentId, array $lineNos, int $invoiceId): void
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'INSERT INTO stock_receipt_invoice_links (supplier_id, document_id, line_no, invoice_id) VALUES (?, ?, ?, ?)'
+        );
+        foreach ($lineNos as $lineNo) {
+            $stmt->execute([$supplierId, $documentId, $lineNo, $invoiceId]);
+        }
+    }
+
     /** @return list<array<string,mixed>> */
     public function listByPurchaseInvoice(int $supplierId, int $purchaseInvoiceId): array
     {
@@ -434,6 +533,33 @@ final class StockDocumentRepository
         return $out;
     }
 
+    /**
+     * Karty, které se na skladu k datu někdy pohnuly (příjem, výdej, převod ze skladu
+     * i na něj; zaúčtované i stornované doklady). Inventura podle nich pozná karty
+     * skladu: karta, která na skladu nikdy nebyla, do ní nepatří.
+     *
+     * @return array<int,true> stock_item_id => true
+     */
+    public function itemIdsMovedInWarehouse(int $supplierId, int $warehouseId, ?string $date = null): array
+    {
+        $warehouseMovement = StockLedgerReader::WAREHOUSE_MOVEMENT_SQL;
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT DISTINCT l.stock_item_id
+               FROM stock_document_lines l
+               JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
+              WHERE l.supplier_id = ? AND d.status IN ('posted','reversed')
+                AND $warehouseMovement
+                AND (d.warehouse_id = ? OR (d.doc_type = 'transfer' AND d.warehouse_to_id = ?))"
+            . ($date !== null ? ' AND d.doc_date <= ?' : '')
+        );
+        $stmt->execute($date !== null ? [$supplierId, $warehouseId, $warehouseId, $date] : [$supplierId, $warehouseId, $warehouseId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $itemId) {
+            $out[(int) $itemId] = true;
+        }
+        return $out;
+    }
+
     public function lastKnownUnitCost(int $supplierId, int $warehouseId, int $stockItemId, string $date): ?string
     {
         $stmt = $this->db->pdo()->prepare("SELECT l.value_total / NULLIF(l.qty, 0)
@@ -475,17 +601,42 @@ final class StockDocumentRepository
     }
 
     /**
+     * Karty, na které se řádky přijaté faktury přijímají v konceptech i zaúčtovaných příjemkách.
+     *
+     * @return array<int,list<int>> klíč = purchase_invoice_item_id
+     */
+    public function receiptCardsByPurchaseInvoiceItem(int $supplierId, int $purchaseInvoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT DISTINCT l.purchase_invoice_item_id, l.stock_item_id
+               FROM stock_document_lines l
+               JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
+              WHERE l.supplier_id = ? AND d.purchase_invoice_id = ?
+                AND d.doc_type = 'receipt' AND d.status IN ('draft', 'posted')
+                AND l.purchase_invoice_item_id IS NOT NULL"
+        );
+        $stmt->execute([$supplierId, $purchaseInvoiceId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            $out[(int) $r['purchase_invoice_item_id']][] = (int) $r['stock_item_id'];
+        }
+        return $out;
+    }
+
+    /**
      * Datum posledního pohybu karty na skladu (detekce backdatingu, §3.2).
      * Stavy ('posted','reversed') — viz class docblock.
      */
     public function lastPostedDocDateForItem(int $supplierId, int $warehouseId, int $stockItemId): ?string
     {
+        $warehouseMovement = StockLedgerReader::WAREHOUSE_MOVEMENT_SQL;
         $stmt = $this->db->pdo()->prepare(
             "SELECT MAX(l.doc_date)
                FROM stock_document_lines l
                JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id
               WHERE l.supplier_id = ? AND l.stock_item_id = ?
                 AND d.status IN " . self::LEDGER_STATUSES . "
+                AND $warehouseMovement
                 AND ((d.doc_type IN ('receipt','issue') AND d.warehouse_id = ?)
                      OR (d.doc_type = 'transfer' AND (d.warehouse_id = ? OR d.warehouse_to_id = ?)))"
         );
@@ -521,6 +672,7 @@ final class StockDocumentRepository
      */
     public function postedLinesForItemFrom(int $supplierId, int $warehouseId, int $stockItemId, string $fromDate): array
     {
+        $warehouseMovement = StockLedgerReader::WAREHOUSE_MOVEMENT_SQL;
         $stmt = $this->db->pdo()->prepare(
             "SELECT l.id AS line_id, l.document_id, d.doc_type, d.origin, d.status,
                     l.doc_date, l.line_no, l.qty, l.unit_cost, l.value_total, l.extra_cost,
@@ -541,6 +693,7 @@ final class StockDocumentRepository
               WHERE l.supplier_id = ? AND l.stock_item_id = ?
                 AND d.status IN " . self::LEDGER_STATUSES . "
                 AND l.doc_date >= ?
+                AND $warehouseMovement
                 AND ((d.doc_type IN ('receipt','issue') AND d.warehouse_id = ?)
                      OR (d.doc_type = 'transfer' AND (d.warehouse_id = ? OR d.warehouse_to_id = ?)))
               ORDER BY l.doc_date ASC, d.booked_at ASC, l.document_id ASC, l.line_no ASC, l.id ASC"
@@ -590,6 +743,7 @@ final class StockDocumentRepository
         $r['reversal_document_id'] = $r['reversal_document_id'] !== null ? (int) $r['reversal_document_id'] : null;
         $r['booked_by'] = $r['booked_by'] !== null ? (int) $r['booked_by'] : null;
         $r['created_by'] = $r['created_by'] !== null ? (int) $r['created_by'] : null;
+        $r['history_import_job_id'] = $r['history_import_job_id'] !== null ? (int) $r['history_import_job_id'] : null;
         return $r;
     }
 
@@ -602,8 +756,12 @@ final class StockDocumentRepository
         $r['stock_item_id'] = (int) $r['stock_item_id'];
         $r['invoice_item_id'] = $r['invoice_item_id'] !== null ? (int) $r['invoice_item_id'] : null;
         $r['purchase_invoice_item_id'] = $r['purchase_invoice_item_id'] !== null ? (int) $r['purchase_invoice_item_id'] : null;
+        $r['remember_seller_code'] = (bool) ($r['remember_seller_code'] ?? false);
         $r['purchase_order_line_id'] = $r['purchase_order_line_id'] !== null ? (int) $r['purchase_order_line_id'] : null;
+        $r['fill_intrastat'] = (bool) ($r['fill_intrastat'] ?? false);
         $r['line_no'] = (int) $r['line_no'];
+        $r['location_id'] = $r['location_id'] !== null ? (int) $r['location_id'] : null;
+        $r['location_to_id'] = $r['location_to_id'] !== null ? (int) $r['location_to_id'] : null;
         $r['tracking_allocations'] = $r['tracking_input_json'] === null
             ? []
             : json_decode((string) $r['tracking_input_json'], true, 512, JSON_THROW_ON_ERROR);

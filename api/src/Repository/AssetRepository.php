@@ -21,13 +21,14 @@ final class AssetRepository
         'asset_account_code', 'accumulated_account_code', 'acquisition_account_code',
         'purchase_invoice_id', 'purchase_invoice_item_id',
         'input_price', 'acquisition_date', 'put_into_use_date',
-        'disposal_date', 'disposal_type', 'disposal_price', 'sale_invoice_id', 'status',
+        'disposal_date', 'disposal_type', 'disposal_price', 'sale_invoice_id', 'disposal_entry_id', 'status',
         'tax_method', 'tax_group', 'tax_first_year_increase',
-        'is_first_owner', 'is_m1_vehicle', 'm1_limit_exception', 'is_zero_emission',
+        'is_first_owner', 'is_m1_vehicle', 'm1_limit_exception', 'is_zero_emission', 'is_solar_30b',
         // § 28 ZDP — právní důvod odpisování (+ podíl a doložení, které z něj plynou).
         'depreciator_ground', 'co_ownership_share', 'depreciator_note',
         'opening_tax_years', 'opening_tax_amount', 'opening_acc_months', 'opening_acc_amount',
         'acc_useful_life_months', 'acc_method', 'acc_residual_value', 'created_by',
+        'summary_account_code', 'imported_depreciation_plan',
     ];
 
     /**
@@ -46,6 +47,9 @@ final class AssetRepository
             $where[] = 'a.status = ?';
             $params[] = (string) $filters['status'];
         }
+        if (!empty($filters['taken_over_draft'])) {
+            $where[] = \MyInvoice\Service\Accounting\Assets\TakenOverDraftActivation::historySql('a');
+        }
         if (!empty($filters['q'])) {
             $q = addcslashes((string) $filters['q'], '%_\\');
             $where[] = '(a.inventory_number LIKE ? OR a.name LIKE ?)';
@@ -59,7 +63,17 @@ final class AssetRepository
         $perPage = $perPage > 0 ? min($perPage, 200) : 50;
         $offset = ($page - 1) * $perPage;
 
-        $sql = "SELECT a.*,
+        $sql = "SELECT a.id, a.supplier_id, a.inventory_number, a.name, a.description, a.kind,
+                       a.asset_account_code, a.accumulated_account_code, a.acquisition_account_code,
+                       a.purchase_invoice_id, a.purchase_invoice_item_id, a.input_price,
+                       a.acquisition_date, a.put_into_use_date, a.disposal_date, a.disposal_type,
+                       a.disposal_price, a.sale_invoice_id, a.disposal_entry_id, a.status,
+                       a.tax_method, a.tax_group, a.tax_first_year_increase,
+                       a.is_first_owner, a.is_m1_vehicle, a.m1_limit_exception, a.is_zero_emission, a.is_solar_30b,
+                       a.depreciator_ground, a.co_ownership_share, a.depreciator_note,
+                       a.opening_tax_years, a.opening_tax_amount, a.opening_acc_months, a.opening_acc_amount,
+                       a.acc_useful_life_months, a.acc_method, a.acc_residual_value,
+                       a.created_by, a.created_at, a.updated_at, a.summary_account_code,
                        COALESCE(de.tax_amount_sum, 0)  AS tax_amount_sum,
                        COALESCE(de.tax_full_sum, 0)    AS tax_full_sum,
                        COALESCE(de.acc_amount_sum, 0)  AS acc_amount_sum,
@@ -82,7 +96,7 @@ final class AssetRepository
                          GROUP BY asset_id
                        ) ai ON ai.asset_id = a.id
                  WHERE {$whereSql}
-                 ORDER BY a.inventory_number ASC, a.id ASC
+                 ORDER BY COALESCE(a.put_into_use_date, a.acquisition_date) DESC, a.id DESC
                  LIMIT ? OFFSET ?";
 
         $stmt = $this->db->pdo()->prepare($sql);
@@ -109,6 +123,30 @@ final class AssetRepository
             $items[] = $r;
         }
         return ['items' => $items, 'total' => $total, 'page' => $page, 'per_page' => $perPage];
+    }
+
+    /**
+     * Hromadné odpisové sestavy potřebují úplný plán pro výpočet; běžný seznam
+     * jej kvůli objemu JSON vůbec nevybírá. Načítáme jen konkrétní karty po dávkách.
+     *
+     * @param list<int> $assetIds
+     * @return array<int,array<string,mixed>>
+     */
+    public function importedPlansForAssets(int $supplierId, array $assetIds): array
+    {
+        $plans = [];
+        foreach (array_chunk(array_values(array_unique(array_map('intval', $assetIds))), 200) as $chunk) {
+            $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+            $stmt = $this->db->pdo()->prepare(
+                "SELECT id, imported_depreciation_plan FROM assets
+                  WHERE supplier_id = ? AND id IN ($placeholders) AND imported_depreciation_plan IS NOT NULL"
+            );
+            $stmt->execute([$supplierId, ...$chunk]);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $plans[(int) $row['id']] = json_decode($row['imported_depreciation_plan'], true, 512, JSON_THROW_ON_ERROR);
+            }
+        }
+        return $plans;
     }
 
     public function find(int $supplierId, int $id): ?array
@@ -140,7 +178,8 @@ final class AssetRepository
         foreach (self::COLUMNS as $col) {
             if (array_key_exists($col, $data)) {
                 $cols[] = $col;
-                $params[] = $data[$col];
+                $params[] = $col === 'imported_depreciation_plan' && $data[$col] !== null
+                    ? json_encode($data[$col], JSON_THROW_ON_ERROR) : $data[$col];
             }
         }
         $place = implode(', ', array_fill(0, count($cols), '?'));
@@ -161,7 +200,8 @@ final class AssetRepository
         foreach (self::COLUMNS as $col) {
             if (array_key_exists($col, $data)) {
                 $set[] = $col . ' = ?';
-                $params[] = $data[$col];
+                $params[] = $col === 'imported_depreciation_plan' && $data[$col] !== null
+                    ? json_encode($data[$col], JSON_THROW_ON_ERROR) : $data[$col];
             }
         }
         if ($set === []) {
@@ -178,6 +218,8 @@ final class AssetRepository
     {
         $this->db->pdo()->prepare('DELETE FROM assets WHERE id = ? AND supplier_id = ?')
             ->execute([$id, $supplierId]);
+        // Dimenze karty jsou polymorfní vazba bez FK — úklid ručně (F4).
+        (new DimensionAssignmentRepository($this->db))->deleteDocument($supplierId, 'asset', $id);
     }
 
     /**
@@ -320,6 +362,10 @@ final class AssetRepository
 
     private function cast(array $r): array
     {
+        if (array_key_exists('imported_depreciation_plan', $r)) {
+            $r['imported_depreciation_plan'] = $r['imported_depreciation_plan'] === null
+                ? null : json_decode($r['imported_depreciation_plan'], true, 512, JSON_THROW_ON_ERROR);
+        }
         $r['id'] = (int) $r['id'];
         $r['supplier_id'] = (int) $r['supplier_id'];
         $r['purchase_invoice_id'] = $r['purchase_invoice_id'] === null ? null : (int) $r['purchase_invoice_id'];
@@ -327,11 +373,13 @@ final class AssetRepository
         $r['input_price'] = (float) $r['input_price'];
         $r['disposal_price'] = $r['disposal_price'] === null ? null : (float) $r['disposal_price'];
         $r['sale_invoice_id'] = ($r['sale_invoice_id'] ?? null) === null ? null : (int) $r['sale_invoice_id'];
+        $r['disposal_entry_id'] = ($r['disposal_entry_id'] ?? null) === null ? null : (int) $r['disposal_entry_id'];
         $r['tax_group'] = $r['tax_group'] === null ? null : (int) $r['tax_group'];
         $r['is_first_owner'] = (bool) $r['is_first_owner'];
         $r['is_m1_vehicle'] = (bool) $r['is_m1_vehicle'];
         $r['m1_limit_exception'] = (bool) $r['m1_limit_exception'];
         $r['is_zero_emission'] = (bool) $r['is_zero_emission'];
+        $r['is_solar_30b'] = (bool) ($r['is_solar_30b'] ?? false);
         $r['opening_tax_years'] = (int) $r['opening_tax_years'];
         $r['opening_tax_amount'] = (float) $r['opening_tax_amount'];
         $r['opening_acc_months'] = (int) $r['opening_acc_months'];

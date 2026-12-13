@@ -195,7 +195,7 @@ table.head td.paymethod-left {
     padding: 0 4mm 1.5mm 0.8mm;
     vertical-align: bottom;
 }
-.paymethod-label { padding-right: 5mm; }
+.paymethod-label { }
 .paymethod-value { font-weight: bold; }
 
 /* ═══ PLATEBNÍ PRUH ════════════════════════════════════════════════════════
@@ -240,7 +240,7 @@ td.payband-date   { border-right: 0.8pt solid #DCDCDC; }
 }
 /* Doklad bez bankovního spojení (hotovost, karta, uhrazeno) pruh pořád má —
    v prvním sloupci místo účtu stojí věta o způsobu úhrady. */
-.payband-note { font-size: 8pt; font-weight: normal; line-height: 1.5; }
+.payband-note { font-size: 8pt; font-weight: normal; line-height: 1.5; padding-right: 5mm; }
 
 /* Dvojice popisek/hodnota ve sloupcích Symbol a Datum. Popisek lehký, hodnota
    tučná — pruh se čte po hodnotách, popisky jsou jen navigace. */
@@ -477,3 +477,69 @@ td.footer-page        { text-align: right; white-space: nowrap; }
 
 /* Název dodavatele v patičce samostatného výkazu víceprací. */
 .footer-name { font-weight: bold; }
+
+/* ═══ PRVKY Z MyÚčto 7.0 ═══════════════════════════════════════════════════
+   Funkce, které upstream přidal do dokladu po 6.12 (textové řádky, kód položky,
+   sleva z ceníkové ceny, recyklační příspěvky, pozastávka, vratka, EET, cenová
+   rekapitulace výkazu). Upstream je sází fialově — tady ve stejném achromatickém
+   systému jako zbytek dokladu: černý text, linky a podklady #DCDCDC.        */
+
+/* Textový řádek mezi položkami: popis přes celou šířku, bez částek. */
+table.items tr.text-row td { font-weight: bold; }
+
+/* Kód položky (volba firmy invoice_pdf_show_item_code). */
+table.items td.item-code { font-size: 7.5pt; white-space: nowrap; }
+
+/* Sleva z ceníkové ceny (volba firmy): o dva sloupce víc, proto užší odsazení
+   a menší čísla, aby se částky v řádu milionů vešly bez zalomení. */
+table.items-ld th { padding-left: 1.5mm; padding-right: 1.5mm; }
+table.items-ld td { padding-left: 1.5mm; padding-right: 1.5mm; }
+table.items-ld td.num { font-size: 7.5pt; }
+
+/* Doplňkové údaje položky (sériová čísla, šarže) pod popisem. */
+.item-sub { font-size: 6.75pt; }
+
+/* Součtové řádky výkazu ze sdílené šablony work_report_items.twig / billing —
+   stejné jako `items-sum` (inline `background` upstreamu tu nepoužíváme). */
+table.items tr.wr-total td {
+    background: #DCDCDC;
+    font-weight: bold;
+    border-bottom: none;
+}
+.wr-report-title { font-weight: bold; }
+
+/* Recyklační příspěvky celkem (§ 73 z. 542/2020 Sb.) — pod položkami vpravo. */
+table.recycling-fees {
+    width: 60%;
+    margin-left: auto;
+    margin-top: 3mm;
+    border-collapse: collapse;
+    font-size: 8pt;
+}
+table.recycling-fees td { padding: 0.6mm 0 0.6mm 3mm; font-size: 8pt; }
+table.recycling-fees td.recycling-fees-title {
+    font-weight: bold;
+    border-bottom: 0.375pt solid #DCDCDC;
+    padding-left: 0;
+}
+table.recycling-fees td.rf-label { padding-left: 0; }
+table.recycling-fees td.rf-qty { text-align: right; width: 18mm; }
+table.recycling-fees td.rf-num { text-align: right; width: 28mm; }
+table.recycling-fees tr.rf-total td { border-top: 0.375pt solid #DCDCDC; font-weight: bold; }
+table.recycling-fees td.rf-note { font-size: 7pt; padding-left: 0; }
+
+/* Pozastávka: splatnost menším písmem pod popiskem. */
+table.vat-recap tr.retention td { padding-top: 1.2mm; }
+.retention-due { font-size: 7pt; font-weight: normal; }
+
+/* Evidence tržby EET — drobně na konci dokladu, údaje jako účtenka. */
+table.eet-table { width: 100%; border-collapse: collapse; margin: 4mm 0 0 0.8mm; }
+table.eet-table td { font-size: 7pt; padding: 0.5mm 4mm 0 0; line-height: 1.4; }
+td.eet-title {
+    font-size: 8pt;
+    font-weight: bold;
+    padding-bottom: 0.8mm;
+    border-bottom: 0.375pt solid #DCDCDC;
+}
+.eet-playground { font-weight: normal; padding-left: 3mm; }
+td.eet-label { white-space: nowrap; }

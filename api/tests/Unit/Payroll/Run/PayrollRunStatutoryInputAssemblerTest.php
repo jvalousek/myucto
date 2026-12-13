@@ -9,7 +9,6 @@ use MyInvoice\Service\Payroll\HealthInsurance\HealthMinimumTopUpEmployerSelectio
 use MyInvoice\Service\Payroll\HealthInsurance\HealthMinimumTopUpResponsibility;
 use MyInvoice\Service\Payroll\HealthInsurance\HealthMinimumTopUpResponsibilitySource;
 use MyInvoice\Service\Payroll\IncomeTax\MonthlyEmploymentIncomeTaxCalculator;
-use MyInvoice\Service\Payroll\IncomeTax\OtherWithholdingEligibility;
 use MyInvoice\Service\Payroll\IncomeTax\TaxCalculationStatus;
 use MyInvoice\Service\Payroll\IncomeTax\TaxRegime;
 use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets2026;
@@ -525,6 +524,142 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
     }
 
     /**
+     * OZUSPOJ-formularOzuspoj-6: důvod slevy s věkovou hranicí se proti datu
+     * narození nikde neověřoval. Snímek teď nese odvozený výrok a nesplněná
+     * nebo neověřitelná podmínka slevu zavře, i když je záměr přijatý.
+     *
+     * @return array<string,mixed>
+     */
+    private function acceptedIntentSnapshot(?string $ageCondition, bool $withKey = true): array
+    {
+        $snapshot = $this->completeSnapshot();
+        $term = &$snapshot['people'][0]['employments'][0]['term'];
+        $term['social_part_time_discount_reason'] = 'age_55_plus';
+        $term['social_part_time_discount_evidence'] = null;
+        $term['social_part_time_discount_notified_on'] = null;
+        $term['social_part_time_discount_intent'] = [
+            'status' => 'accepted',
+            'intent_from' => '2026-01-01',
+            'intent_to' => null,
+            'accepted_on' => '2025-12-15',
+        ];
+        if ($withKey) {
+            $term['social_part_time_discount_age_condition'] = $ageCondition;
+        }
+        $term['weekly_hours'] = '20.00';
+        unset($term);
+        $snapshot['people'][0]['employments'][0]['time_month'] =
+            $this->workMonth(90_000, 8_000);
+
+        return $snapshot;
+    }
+
+    public function testAgeConditionNotMetClosesTheDiscountEvenWithAnAcceptedIntent(): void
+    {
+        foreach (['not_met', 'unknown'] as $condition) {
+            $bundle = (new PayrollRunStatutoryInputAssembler())
+                ->assemble($this->acceptedIntentSnapshot($condition));
+
+            self::assertSame(
+                SocialDiscountEvidence::Unverified,
+                $bundle->socialInsurance?->people[0]->relationships[0]->partTimeEmployerDiscount,
+                $condition,
+            );
+        }
+    }
+
+    public function testProtectedLaborMarketFlagReachesTheRelationshipInput(): void
+    {
+        $snapshot = $this->acceptedIntentSnapshot('not_applicable');
+        $snapshot['people'][0]['employments'][0]['term']['social_part_time_discount_reason'] = 'disabled_person';
+        $snapshot['people'][0]['employments'][0]['term']['employer_protected_labor_market'] = true;
+
+        $relationship = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($snapshot)->socialInsurance?->people[0]->relationships[0];
+        self::assertTrue($relationship?->employerOnProtectedLaborMarket);
+
+        unset($snapshot['people'][0]['employments'][0]['term']['employer_protected_labor_market']);
+        $relationship = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($snapshot)->socialInsurance?->people[0]->relationships[0];
+        self::assertFalse($relationship?->employerOnProtectedLaborMarket);
+    }
+
+    /**
+     * Částečná práce s příspěvkem v měsíci (překážka `partial_work`) znamená,
+     * že je zaměstnanec v přehledu nákladů podle § 120e odst. 5 zákona
+     * o zaměstnanosti; jiná překážka zaměstnavatele ani částečná práce mimo
+     * měsíc takový příznak nedávají.
+     */
+    public function testPartialWorkAbsenceInTheMonthMarksTheRelationship(): void
+    {
+        $snapshot = $this->acceptedIntentSnapshot('not_applicable');
+        $absence = static fn (string $kind, string $from, string $to): array => [
+            'id' => 9100,
+            'absence_type' => 'employer_obstacle',
+            'obstacle_kind' => $kind,
+            'date_from' => $from,
+            'date_to' => $to,
+            'compensation_rate_basis_points' => 8_000,
+        ];
+        $assemble = static fn (array $snapshot) => (new PayrollRunStatutoryInputAssembler())
+            ->assemble($snapshot)->socialInsurance?->people[0]->relationships[0];
+        $period = substr((string) $snapshot['period_start'], 0, 7);
+
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            $absence('partial_work', $period . '-10', $period . '-12'),
+        ];
+        self::assertTrue($assemble($snapshot)?->listedInPartialWorkOverview);
+
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            $absence('downtime', $period . '-10', $period . '-12'),
+            $absence('partial_work', '2000-01-01', '2000-01-31'),
+        ];
+        self::assertFalse($assemble($snapshot)?->listedInPartialWorkOverview);
+    }
+
+    /**
+     * Příznak člena družstva nebo SVJ jde ze zmrazených podmínek vztahu do
+     * vstupu výpočtu ZP. Revize bez klíče se počítají jako dřív.
+     */
+    public function testAssociationMemberFlagReachesTheHealthRelationshipInput(): void
+    {
+        $snapshot = $this->acceptedIntentSnapshot('not_applicable');
+        $snapshot['people'][0]['employments'][0]['term']['health_association_member'] = true;
+
+        $relationship = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($snapshot)->healthInsurance?->people[0]->relationships[0];
+        self::assertTrue($relationship?->associationMember);
+
+        unset($snapshot['people'][0]['employments'][0]['term']['health_association_member']);
+        $relationship = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($snapshot)->healthInsurance?->people[0]->relationships[0];
+        self::assertFalse($relationship?->associationMember);
+    }
+
+    public function testAgeConditionMetKeepsTheDiscount(): void
+    {
+        $bundle = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($this->acceptedIntentSnapshot('met'));
+
+        self::assertSame(
+            SocialDiscountEvidence::Verified,
+            $bundle->socialInsurance?->people[0]->relationships[0]->partTimeEmployerDiscount,
+        );
+    }
+
+    /** Starší zmrazená revize klíč nemá a posuzuje se tak, jak se z ní počítalo. */
+    public function testSnapshotWithoutTheAgeKeyKeepsThePreviousAssessment(): void
+    {
+        $bundle = (new PayrollRunStatutoryInputAssembler())
+            ->assemble($this->acceptedIntentSnapshot(null, withKey: false));
+
+        self::assertSame(
+            SocialDiscountEvidence::Verified,
+            $bundle->socialInsurance?->people[0]->relationships[0]->partTimeEmployerDiscount,
+        );
+    }
+
+    /**
      * Záměr ukončený uprostřed vykazovaného měsíce ho už nepokrývá
      * (§ 7b odst. 4 a kontrola 291 bod 1).
      */
@@ -550,6 +685,33 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
             SocialDiscountEvidence::Unverified,
             $bundle->socialInsurance?->people[0]->relationships[0]->partTimeEmployerDiscount,
         );
+    }
+
+    /**
+     * Měsíc bez svátku a bez nepřítomnosti (únor) má IN07 nenastalou a hodiny
+     * s náhradou prázdné. Pro § 7a je to potvrzená nula, ne chybějící údaj; dřív
+     * běh slevu zastavil hláškou „chybí skutečně odpracované hodiny", přestože
+     * schválený pracovní měsíc existoval. Prázdno při IN07 nastalé nebo bez
+     * interakce v souhrnu zůstává chybějícím údajem.
+     */
+    public function testMonthWithoutUnworkedHoursCountsWorkedHoursOnly(): void
+    {
+        $assessable = function (?bool $in07): ?int {
+            $snapshot = $this->acceptedIntentSnapshot('not_applicable');
+            $month = $this->workMonth(150_000, 0);
+            $month['jmhz_work_summary']['values']['unworked_paid_millihours'] = null;
+            if ($in07 !== null) {
+                $month['jmhz_work_summary']['interactions'] = ['IN07' => $in07, 'IN08' => false];
+            }
+            $snapshot['people'][0]['employments'][0]['time_month'] = $month;
+
+            return (new PayrollRunStatutoryInputAssembler())->assemble($snapshot)
+                ->socialInsurance?->people[0]->relationships[0]->partTimeDiscountAssessableMillihours;
+        };
+
+        self::assertSame(150_000, $assessable(false));
+        self::assertNull($assessable(true));
+        self::assertNull($assessable(null));
     }
 
     /** @return array<string,mixed> */
@@ -675,6 +837,8 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
             'social_insurance|participation_override_unsupported|employee:42|employment:84',
             'social_insurance|prior_period_component_requires_revision|employee:42|employment:84',
             'social_insurance|social_a1_evidence_unverified|employee:42|',
+            // Podmínky vztahu tvrdí českou účast, evidence osoby cizí (DE).
+            'social_insurance|social_jurisdiction_term_conflict|employee:42|employment:84',
         ], array_map(
             static fn ($issue): string => implode('|', [
                 $issue->domain,
@@ -684,6 +848,98 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
             ]),
             $bundle->issues,
         ));
+    }
+
+    /**
+     * A1 končí 15. 6., cizí příslušnost pokračuje celý měsíc: pojistné za
+     * zbytek měsíce by se spočítalo bez dokladu. Zastaví se jen tahle osoba.
+     */
+    public function testA1ExpiringInsideTheMonthBlocksThePerson(): void
+    {
+        $snapshot = $this->foreignSnapshot('2026-06-15', null);
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertContains(
+            'social_insurance|social_a1_expired|employee:42|',
+            self::issueKeys($bundle->issues),
+        );
+    }
+
+    /**
+     * Věta cizí příslušnosti končí s A1 (15. 6.), od 16. 6. navazuje česká:
+     * A1 pokrývá celou svou větu, výpočet ho neblokuje.
+     */
+    public function testA1CoveringItsJurisdictionRowPasses(): void
+    {
+        $snapshot = $this->foreignSnapshot('2026-06-15', '2026-06-15');
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotContains(
+            'social_insurance|social_a1_expired|employee:42|',
+            self::issueKeys($bundle->issues),
+        );
+        self::assertSame([], array_filter(
+            self::issueKeys($bundle->issues),
+            static fn (string $key): bool => str_contains($key, 'social_jurisdiction_term_conflict'),
+        ));
+    }
+
+    /** Podmínky vztahu uvádějí jiný stát cizích předpisů než evidence osoby. */
+    public function testForeignLegislationCountryOnTermMustMatchPersonEvidence(): void
+    {
+        $snapshot = $this->foreignSnapshot('2026-12-31', null);
+        $snapshot['people'][0]['employments'][0]['term']['foreign_legislation_country_code'] = 'AT';
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertContains(
+            'social_insurance|social_jurisdiction_term_conflict|employee:42|employment:84',
+            self::issueKeys($bundle->issues),
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function foreignSnapshot(string $a1Until, ?string $rowEnd): array
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['statutory_evidence']['social']['jurisdiction'] = [
+            'id' => 5,
+            'effective_from' => '2026-01-01',
+            'effective_to' => $rowEnd,
+            'row_version' => 1,
+            'jurisdiction' => 'foreign_regime_verified',
+            'foreign_country_code' => 'DE',
+            'jurisdiction_evidence_reference' => 'document:foreign-regime',
+            'a1_status' => 'verified',
+            'a1_certificate_reference' => 'document:a1',
+            'a1_valid_until' => $a1Until,
+        ];
+        $term = &$snapshot['people'][0]['employments'][0]['term'];
+        $term['social_insurance_participation'] = 'foreign';
+        $term['foreign_legislation_country_code'] = 'DE';
+        $term['a1_certificate_until'] = $a1Until;
+        unset($term);
+
+        return $snapshot;
+    }
+
+    /**
+     * @param list<object> $issues
+     * @return list<string>
+     */
+    private static function issueKeys(array $issues): array
+    {
+        return array_map(
+            static fn ($issue): string => implode('|', [
+                $issue->domain,
+                $issue->code,
+                $issue->personReference,
+                $issue->relationshipReference,
+            ]),
+            $issues,
+        );
     }
 
     /**
@@ -810,6 +1066,104 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
         );
     }
 
+    /**
+     * § 3 odst. 10 věta třetí zákona č. 592/1992 Sb.: základ snížený
+     * překážkou na straně zaměstnavatele doplácí zaměstnavatel. Prostoj
+     * s náhradou 80 % se v měsíci bez prohlášení odvodí sám, dokladem je
+     * schválená nepřítomnost.
+     */
+    public function testReducedEmployerObstacleShiftsTheTopUpToTheEmployer(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['statutory_evidence']['health']['month_evidence'] = null;
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            self::obstacleAbsence(41, 'downtime', 8_000),
+        ];
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        $person = $bundle->healthInsurance->people[0];
+        self::assertSame(HealthMinimumTopUpResponsibility::EmployerObstacleVerified, $person->topUpResponsibility);
+        self::assertSame(
+            HealthMinimumTopUpResponsibilitySource::DerivedEmployerObstacle,
+            $person->topUpResponsibilitySource,
+        );
+        self::assertSame('absence:41', $person->topUpResponsibilityEvidenceReference);
+    }
+
+    /** § 208 ZP se platí průměrem a základ nesnižuje: výchozí stav zůstává. */
+    public function testFullyCompensatedEmployerObstacleKeepsTheStatutoryDefault(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['statutory_evidence']['health']['month_evidence'] = null;
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            self::obstacleAbsence(42, 'other_employer_obstacle', 10_000),
+        ];
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        self::assertSame(
+            HealthMinimumTopUpResponsibilitySource::StatutoryDefault,
+            $bundle->healthInsurance->people[0]->topUpResponsibilitySource,
+        );
+    }
+
+    /** Prostoj a neplacené volno v jednom měsíci: rozhodne účetní, ne odhad. */
+    public function testEmployerObstacleMixedWithUnpaidLeaveLeavesTheResponsibilityOpen(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['statutory_evidence']['health']['month_evidence'] = null;
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            self::obstacleAbsence(43, 'weather_interruption', 6_000),
+            [
+                'id' => 44,
+                'absence_type' => 'unpaid_leave',
+                'date_from' => '2026-06-22',
+                'date_to' => '2026-06-23',
+            ],
+        ];
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        $person = $bundle->healthInsurance->people[0];
+        self::assertSame(HealthMinimumTopUpResponsibility::Unverified, $person->topUpResponsibility);
+        self::assertSame(HealthMinimumTopUpResponsibilitySource::DerivedMixedCauses, $person->topUpResponsibilitySource);
+        self::assertSame([], $bundle->issues, 'Bez doplatku se na nic neptá.');
+    }
+
+    /** Prohlášení v měsíční evidenci má vždy přednost před odvozením. */
+    public function testDeclaredResponsibilityWinsOverTheObstacleDerivation(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['employments'][0]['absences'] = [
+            self::obstacleAbsence(45, 'downtime', 8_000),
+        ];
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        self::assertSame(
+            HealthMinimumTopUpResponsibilitySource::Declared,
+            $bundle->healthInsurance->people[0]->topUpResponsibilitySource,
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private static function obstacleAbsence(int $id, string $kind, int $rate): array
+    {
+        return [
+            'id' => $id,
+            'absence_type' => 'employer_obstacle',
+            'obstacle_kind' => $kind,
+            'compensation_rate_basis_points' => $rate,
+            'date_from' => '2026-06-15',
+            'date_to' => '2026-06-16',
+        ];
+    }
+
     public function testEmployerObstacleDoesNotRequireEvidenceReference(): void
     {
         $snapshot = $this->completeSnapshot();
@@ -832,97 +1186,56 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
     }
 
     /**
-     * Zařazení podle § 6 odst. 4 písm. b) ZDP se u pracovního poměru, zaměstnání
-     * malého rozsahu a DPP neptá — plyne ze zákona samo, takže výpočet dostane
-     * `automatic` a doklad o zařazení k němu nepatří.
+     * Sloupec `other_withholding_eligibility` („prohlášení plátce o účasti na
+     * nemocenském pojištění“, migrace 1403) do výpočtu daně nevstupuje.
+     * § 6 odst. 4 písm. b) ZDP se na účast neptá, jen na úhrn příjmů od
+     * plátce v měsíci pod rozhodnou částkou. Dřív sestavovač z tohoto sloupce
+     * posílal `IneligibleVerified` a jednatel s odměnou 4 400 Kč skončil na
+     * záloze, bez vyplnění pak v ručním posouzení.
+     *
+     * @param string|null $stored uložená hodnota sloupce, `null` = klíč chybí
      */
-    public function testRelationshipsClassifiedByLawKeepAutomaticEligibility(): void
+    #[DataProvider('storedPayerStatements')]
+    public function testStoredPayerStatementDoesNotChangeTheWithholding(?string $stored): void
     {
-        $snapshot = $this->completeSnapshot();
-        $snapshot['people'][0]['employments'][0]['term']
-            ['other_withholding_eligibility'] = 'eligible';
+        $snapshot = $this->directorSnapshot($stored ?? 'unverified', 440_000);
+        if ($stored === null) {
+            unset($snapshot['people'][0]['employments'][0]['term']
+                ['other_withholding_eligibility']);
+        }
 
         $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
-
-        $relationship = $bundle->incomeTax[0]->relationships[0];
-        self::assertSame(
-            OtherWithholdingEligibility::Automatic,
-            $relationship->otherWithholdingEligibility,
-        );
-        self::assertNull($relationship->classificationEvidenceReference);
-    }
-
-    /**
-     * Odměna jednatele naopak zařazení ze zákona nemá — nese ho prohlášení
-     * plátce ve smluvních podmínkách. Sestavovač ho posílal natvrdo jako
-     * `automatic`, takže výpočet každého jednatele bez podepsaného prohlášení
-     * odmítl s `other-withholding-eligibility-unverified`, ať uživatel nastavil
-     * cokoli. Doklad o zařazení míří na verzi podmínek, ve které prohlášení je.
-     *
-     * @param array{0:string,1:OtherWithholdingEligibility} $case
-     */
-    #[DataProvider('payerStatements')]
-    public function testStatutoryBodyTakesEligibilityFromEmploymentTerms(
-        string $stored,
-        OtherWithholdingEligibility $expected,
-    ): void {
-        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble(
-            $this->directorSnapshot($stored),
-        );
 
         self::assertSame([], $bundle->issues);
-        $relationship = $bundle->incomeTax[0]->relationships[0];
-        self::assertSame($expected, $relationship->otherWithholdingEligibility);
-        self::assertSame(
-            'employment-term:99',
-            $relationship->classificationEvidenceReference,
-        );
+        $result = (new MonthlyEmploymentIncomeTaxCalculator(
+            new PayrollRulesetProvider([
+                CzechPayrollRulesets2026::provider()
+                    ->forDate(PayrollRulesetDomain::IncomeTax, '2026-06-30'),
+            ]),
+        ))->calculate($bundle->incomeTax[0]);
+
+        self::assertSame(TaxCalculationStatus::Calculated, $result->status, implode(',', $result->issues));
+        self::assertSame(TaxRegime::Withholding, $result->relationships[0]->regime);
+        self::assertSame(66_000, $result->withholdingTaxMinorUnits);
     }
 
-    /** @return iterable<string,array{string,OtherWithholdingEligibility}> */
-    public static function payerStatements(): iterable
+    /** @return iterable<string,array{?string}> */
+    public static function storedPayerStatements(): iterable
     {
-        yield 'nezakládá účast' => [
-            'eligible',
-            OtherWithholdingEligibility::EligibleVerified,
-        ];
-        yield 'zakládá účast' => [
-            'ineligible',
-            OtherWithholdingEligibility::IneligibleVerified,
-        ];
+        yield 'nezakládá účast' => ['eligible'];
+        yield 'zakládá účast' => ['ineligible'];
+        yield 'nevyplněno' => ['unverified'];
+        yield 'snímek bez klíče' => [null];
     }
 
     /**
-     * Fail-closed: snapshot bez prohlášení (typicky běh uzamčený před migrací
-     * 1403) se nesmí dopočítat jinak, než jak by ho spočítal tehdejší kód.
-     */
-    public function testMissingPayerStatementFallsBackToUnverified(): void
-    {
-        $snapshot = $this->directorSnapshot('eligible');
-        unset($snapshot['people'][0]['employments'][0]['term']
-            ['other_withholding_eligibility']);
-
-        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
-
-        $relationship = $bundle->incomeTax[0]->relationships[0];
-        self::assertSame(
-            OtherWithholdingEligibility::Unverified,
-            $relationship->otherWithholdingEligibility,
-        );
-        self::assertNull($relationship->classificationEvidenceReference);
-    }
-
-    /**
-     * Celá cesta, kvůli které tahle větev vznikla: jednatel s odměnou 4 500 Kč
-     * bez podepsaného prohlášení. Sestavovač vezme prohlášení plátce ze
-     * smluvních podmínek a výpočet doběhne — dřív skončil ručním posouzením,
-     * které se nedalo přebít, protože to byl issue zákonného balíku, ne
-     * validace řádku.
+     * Jednatel s odměnou přesně 4 500 Kč bez podepsaného prohlášení: výpočet
+     * doběhne bez ručního posouzení a daní se zálohou.
      */
     public function testDirectorAtDecisiveAmountCompletesTheStatutoryCalculation(): void
     {
         $bundle = (new PayrollRunStatutoryInputAssembler())->assemble(
-            $this->directorSnapshot('eligible'),
+            $this->directorSnapshot('unverified'),
         );
 
         self::assertSame([], $bundle->issues);
@@ -935,19 +1248,18 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
 
         self::assertSame([], $result->issues);
         self::assertSame(TaxCalculationStatus::Calculated, $result->status);
-        // 4 500 Kč je sama rozhodná částka, test § 6 odst. 4 ZDP je ostrý —
-        // účast na nemocenském pojištění vzniká a daní se zálohou.
+        // 4 500 Kč je sama rozhodná částka, test § 6 odst. 4 ZDP je ostrý
+        // („nedosahující“) a daní se zálohou.
         self::assertSame(TaxRegime::Advance, $result->relationships[0]->regime);
         self::assertSame(450_000, $result->advanceTax?->taxableIncomeMinorUnits);
     }
 
     /**
-     * Snapshot jednatele s odměnou 4 500 Kč, který u plátce nepodepsal
-     * prohlášení k dani.
+     * Snapshot jednatele, který u plátce nepodepsal prohlášení k dani.
      *
      * @return array<string,mixed>
      */
-    private function directorSnapshot(string $eligibility): array
+    private function directorSnapshot(string $eligibility, int $amountMinor = 450_000): array
     {
         $snapshot = $this->completeSnapshot();
         $person = &$snapshot['people'][0];
@@ -955,10 +1267,10 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
             'not-signed';
         $employment = &$person['employments'][0];
         $employment['employment']['relation_type'] = 'statutory_body';
-        $employment['employment']['monthly_gross_minor'] = 450_000;
+        $employment['employment']['monthly_gross_minor'] = $amountMinor;
         $employment['term']['tax_declaration_signed'] = false;
         $employment['term']['other_withholding_eligibility'] = $eligibility;
-        $employment['inputs'][0]['amount_minor'] = 450_000;
+        $employment['inputs'][0]['amount_minor'] = $amountMinor;
         unset($person, $employment);
 
         // Sleva na poplatníka se bez podepsaného prohlášení uplatnit nedá;
@@ -1007,6 +1319,72 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
             $reductions,
         );
         self::assertCount(2, $reductions);
+    }
+
+    /**
+     * Ověřená sleva pracujícího důchodce (§ 7d z. 589/1992) dokládá pobírání
+     * starobního důchodu → za osobu platí i stát (§ 7 odst. 1 písm. b)
+     * z. 48/1997) → minimum ZP se nepoužije (§ 3 odst. 8 písm. d) z. 592/1992).
+     * Ověřená sleva na dani pro ZTP/P dokládá průkaz ZTP/P (§ 3 odst. 8 písm. a)).
+     * Bez odvození dorovnávala mzda důchodci pojistné do minima, které nedluží.
+     */
+    public function testVerifiedPensionerDiscountAndZtpPCreditExemptFromTheHealthMinimum(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $evidence = &$snapshot['people'][0]['statutory_evidence'];
+        $evidence['social']['working_pensioner_discount']['status'] = 'verified';
+        $evidence['social']['working_pensioner_discount']['evidence_reference'] = 'pension:award-decision';
+        $evidence['income_tax']['credit_claims'][] = [
+            'id' => 8,
+            'effective_from' => '2026-06-01',
+            'effective_to' => null,
+            'row_version' => 1,
+            'credit_kind' => 'ztp-p',
+            'evidence_status' => 'verified',
+            'evidence_reference' => 'credit:ztp-p-card',
+        ];
+        unset($evidence);
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        $reductions = array_map(
+            static fn ($reduction): array => [
+                $reduction->from,
+                $reduction->to,
+                $reduction->reason,
+                $reduction->evidenceReference,
+            ],
+            $bundle->healthInsurance->people[0]->minimumReductions,
+        );
+        self::assertSame([
+            ['2026-06-01', '2026-06-30', HealthMinimumReductionReason::StateInsured, 'social_discount_claim:7'],
+            ['2026-06-01', '2026-06-30', HealthMinimumReductionReason::ZtpOrZtpP, 'tax_credit_claim:8'],
+        ], $reductions);
+    }
+
+    /**
+     * Neuplatněná sleva důchodce nic neříká o tom, jestli osoba důchod pobírá,
+     * a sleva na invaliditu se přiznává i bez nároku na invalidní důchod
+     * (§ 35ba odst. 1 písm. c) a d) ZDP). Ani jedno státního pojištěnce nedokládá.
+     */
+    public function testUnclaimedPensionerDiscountAndDisabilityCreditDoNotExempt(): void
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['statutory_evidence']['income_tax']['credit_claims'][] = [
+            'id' => 9,
+            'effective_from' => '2026-06-01',
+            'effective_to' => null,
+            'row_version' => 1,
+            'credit_kind' => 'disability-extended',
+            'evidence_status' => 'verified',
+            'evidence_reference' => 'credit:disability-pension-decision',
+        ];
+
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble($snapshot);
+
+        self::assertNotNull($bundle->healthInsurance);
+        self::assertSame([], $bundle->healthInsurance->people[0]->minimumReductions);
     }
 
     /**
@@ -1300,5 +1678,61 @@ final class PayrollRunStatutoryInputAssemblerTest extends TestCase
         foreach (['social_insurance', 'health_insurance', 'income_tax'] as $domain) {
             self::assertContains($domain . '|negative_component_requires_revision', $keys);
         }
+    }
+
+    /**
+     * Vrácená náhrada za dovolenou (§ 147 odst. 1 písm. e) ZP) je záporná
+     * částka TOHOTO měsíce: snižuje hrubou mzdu, základ daně i pojistného.
+     * Vyrovnání dovolené při skončení ji zakládá na NAHRADA_MZDY_DOVOLENA,
+     * převod z PAMICA (J10) na NAHRADA_MZDY_DOVOLENA_VYROVNANI. Dřív shodila
+     * všechny tři domény a běh nešel spočítat.
+     */
+    public function testReturnedVacationCompensationIsACurrentMonthNegative(): void
+    {
+        foreach (['NAHRADA_MZDY_DOVOLENA', 'NAHRADA_MZDY_DOVOLENA_VYROVNANI'] as $code) {
+            $bundle = (new PayrollRunStatutoryInputAssembler())->assemble(
+                $this->snapshotWithSecondInput($code, -343_100),
+            );
+
+            $codes = array_map(static fn ($issue): string => $issue->code, $bundle->issues);
+            self::assertNotContains('negative_component_requires_revision', $codes, $code);
+        }
+    }
+
+    /** Vrácení větší než všechno ostatní by dalo záporný základ — to je věc opravy. */
+    public function testReturnedVacationCompensationBelowZeroTotalStillBlocks(): void
+    {
+        $bundle = (new PayrollRunStatutoryInputAssembler())->assemble(
+            $this->snapshotWithSecondInput('NAHRADA_MZDY_DOVOLENA_VYROVNANI', -4_600_000),
+        );
+
+        $keys = array_map(
+            static fn ($issue): string => $issue->domain . '|' . $issue->code,
+            $bundle->issues,
+        );
+        foreach (['social_insurance', 'health_insurance', 'income_tax'] as $domain) {
+            self::assertContains($domain . '|negative_component_requires_revision', $keys);
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function snapshotWithSecondInput(string $code, int $amountMinor): array
+    {
+        $snapshot = $this->completeSnapshot();
+        $snapshot['people'][0]['employments'][0]['inputs'][] = [
+            'id' => 421,
+            'amount_minor' => $amountMinor,
+            'source_period_start' => null,
+            'component' => [
+                'code' => $code,
+                'tax_treatment' => 'included',
+                'social_participation_treatment' => 'included',
+                'social_treatment' => 'included',
+                'health_participation_treatment' => 'included',
+                'health_treatment' => 'included',
+            ],
+        ];
+
+        return $snapshot;
     }
 }

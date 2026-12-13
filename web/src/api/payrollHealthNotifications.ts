@@ -28,6 +28,7 @@ export type HealthDispatchReasonCode =
 export type HealthDutyKind =
   | 'employment_start'
   | 'employment_end'
+  | 'single_day_employment'
   | 'employee_data_change'
   | 'insurer_change'
   | 'maternity_leave_start'
@@ -115,6 +116,13 @@ export interface HealthDutyItem {
   kind: HealthDutyKind
   label: string
   insurer_code: string
+  /**
+   * Jen u přestupu: `outgoing` = odhláška „O" u dosavadní pojišťovny,
+   * `incoming` = přihláška „P" u nové.
+   */
+  insurer_direction?: 'outgoing' | 'incoming' | null
+  /** Den změny, který jde do věty (u odhlášky poslední den u dosavadní pojišťovny). */
+  reported_change_on?: string
   occurred_on: string
   reported_by_employer: boolean
   rule: HealthDutyRule
@@ -123,6 +131,8 @@ export interface HealthDutyItem {
   change_code: HealthChangeCode
   channel: HealthInsurerChannel
   dispatch: HealthDispatchDescription
+  /** Událost před prvním mzdovým obdobím v MyÚčtu oznamoval předchozí program. */
+  handled_by_predecessor?: boolean
 }
 
 /**
@@ -145,6 +155,8 @@ export interface HealthDutySummary {
   code_documented: number
   code_undocumented: number
   overdue: number
+  /** Události před prvním mzdovým obdobím v MyÚčtu (oznamoval předchozí program). */
+  handled_by_predecessor?: number
 }
 
 export interface HealthDutyPage {
@@ -379,10 +391,11 @@ export const payrollHealthNotificationApi = {
     period: string,
     insurerCode: string,
     environment: 'production' | 'test' = 'production',
+    correction = false,
   ) =>
     api.post<HealthPreparedBulkNotification>(
       `/payroll/submissions/health-notifications/bulk/${period}/${insurerCode}/prepare`,
-      { environment },
+      correction ? { environment, correction: true } : { environment },
     ).then(response => response.data),
 
   /**

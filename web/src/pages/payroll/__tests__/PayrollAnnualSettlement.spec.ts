@@ -7,9 +7,15 @@ const m = vi.hoisted(() => ({
   listAnnualSettlements: vi.fn(),
   previewAnnualSettlement: vi.fn(),
   saveAnnualSettlementRequest: vi.fn(),
+  bulkSetAnnualSettlementRequestStatus: vi.fn(),
   settleAnnualSettlement: vi.fn(),
   saveAnnualSettlementCertificates: vi.fn(),
+  saveAnnualSettlementAnnualClaims: vi.fn(),
   downloadDocument: vi.fn(),
+  enqueueAnnualDocumentBatch: vi.fn(),
+  annualDocumentBatch: vi.fn(),
+  annualDocumentBatchItems: vi.fn(),
+  retryAnnualDocumentBatchItem: vi.fn(),
   warning: vi.fn(),
   error: vi.fn(),
   success: vi.fn(),
@@ -29,9 +35,15 @@ vi.mock('@/api/payroll', () => ({
     listAnnualSettlements: m.listAnnualSettlements,
     previewAnnualSettlement: m.previewAnnualSettlement,
     saveAnnualSettlementRequest: m.saveAnnualSettlementRequest,
+    bulkSetAnnualSettlementRequestStatus: m.bulkSetAnnualSettlementRequestStatus,
     settleAnnualSettlement: m.settleAnnualSettlement,
     saveAnnualSettlementCertificates: m.saveAnnualSettlementCertificates,
+    saveAnnualSettlementAnnualClaims: m.saveAnnualSettlementAnnualClaims,
     downloadDocument: m.downloadDocument,
+    enqueueAnnualDocumentBatch: m.enqueueAnnualDocumentBatch,
+    annualDocumentBatch: m.annualDocumentBatch,
+    annualDocumentBatchItems: m.annualDocumentBatchItems,
+    retryAnnualDocumentBatchItem: m.retryAnnualDocumentBatchItem,
   },
 }))
 
@@ -215,6 +227,7 @@ function mountPage() {
         ActionBar: actionBarStub,
         EmptyState: emptyStateStub,
         SavedFiltersMenu: true,
+        RouterLink: true,
       },
     },
   })
@@ -241,6 +254,40 @@ describe('Roční zúčtování', () => {
     expect(empty.exists()).toBe(true)
     expect(empty.attributes('data-variant')).toBe('empty')
     expect(m.error).not.toHaveBeenCalled()
+  })
+
+  /* Hlídač zákonných termínů odkazuje rovnou na zúčtování konkrétního roku. */
+  it('rok převezme z odkazu', async () => {
+    m.routeQuery = { year: '2024' }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(m.listAnnualSettlements.mock.calls[0]?.[0]).toBe(2024)
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  /* Q8-43: firma převedená z jiného programu viděla rok, který zúčtoval on. */
+  it('výchozí rok nepředchází začátku vedení mezd v MyÚčtu', async () => {
+    const startYear = new Date().getFullYear() + 1
+    m.listAnnualSettlements.mockResolvedValue(listResponse([person()], { payroll_start_period: `${startYear}-01` }))
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(m.listAnnualSettlements.mock.calls[0]?.[0]).toBe(new Date().getFullYear() - 1)
+    expect(m.listAnnualSettlements.mock.calls.at(-1)?.[0]).toBe(startYear)
+    wrapper.unmount()
+  })
+
+  it('rok z odkazu se začátkem vedení mezd nepřepíše', async () => {
+    m.routeQuery = { year: '2024' }
+    m.listAnnualSettlements.mockResolvedValue(listResponse([person()], { payroll_start_period: '2030-01' }))
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(m.listAnnualSettlements.mock.calls.at(-1)?.[0]).toBe(2024)
+    m.routeQuery = {}
+    wrapper.unmount()
   })
 
   it('při selhání načtení ukáže stav „nepovedlo se", ne prázdno', async () => {
@@ -288,6 +335,40 @@ describe('Roční zúčtování', () => {
    * na téhle obrazovce, je proto klikací a pole se otevře a vysvítí.
    * Překážka mířící jinam (karta zaměstnance) zůstává větou.
    */
+  /**
+   * Převzaté zvýhodnění na dítě bez nároku v evidenci se opravuje v kartě
+   * zaměstnance — překážka tam musí rovnou vést.
+   */
+  it('u převzatého zvýhodnění bez nároku na dítě nabídne proklik na kartu zaměstnance', async () => {
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      result: result({
+        performed: false,
+        outcome: null,
+        blockers: ['takeover_child_claim_missing'],
+        payable_minor_units: 0,
+      }),
+    }))
+    const wrapper = mount(PayrollAnnualSettlement, {
+      global: {
+        stubs: {
+          ActionBar: actionBarStub,
+          EmptyState: emptyStateStub,
+          SavedFiltersMenu: true,
+          RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    const link = wrapper.get('[data-test="annual-settlement-blocker-card-takeover_child_claim_missing"]')
+    expect(link.attributes('data-to')).toContain('"payroll-person"')
+    expect(link.attributes('data-to')).toContain('7')
+    expect(wrapper.get('[data-test="annual-settlement-blockers"]').text())
+      .toContain('payroll.annual_settlement.blocker.takeover_child_claim_missing')
+  })
+
   it('u překážky se zdejším polem nabídne proklik, u cizí ne', async () => {
     m.previewAnnualSettlement.mockResolvedValue(previewResponse({
       result: result({
@@ -625,6 +706,121 @@ describe('Roční zúčtování', () => {
     )
   })
 
+  it('hromadně nastaví stav žádosti vybraným lidem a seznam znovu načte', async () => {
+    m.listAnnualSettlements.mockResolvedValue(
+      listResponse([person(), person({ employee_id: 8, employee_name: 'Druhá osoba' })]),
+    )
+    m.bulkSetAnnualSettlementRequestStatus.mockResolvedValue({ created: 1, updated: 1 })
+    // Potvrzuje se dialogem aplikace, ne nativním confirm() prohlížeče.
+    const nativeConfirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('[data-test="annual-settlement-select-all"]').setValue(true)
+    await wrapper.get('[data-test="annual-settlement-bulk-not-requested"]').trigger('click')
+    await flushPromises()
+
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(m.bulkSetAnnualSettlementRequestStatus).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[data-test="annual-settlement-bulk-confirm"]')?.textContent)
+      .toContain('payroll.annual_settlement.bulk_request.confirm')
+    document.body.querySelector<HTMLButtonElement>('[data-test="annual-settlement-bulk-confirm-submit"]')!.click()
+    await flushPromises()
+
+    expect(m.bulkSetAnnualSettlementRequestStatus).toHaveBeenCalledWith(
+      defaultYear,
+      [7, 8],
+      'not_requested',
+    )
+    expect(m.success).toHaveBeenCalled()
+    expect(m.listAnnualSettlements).toHaveBeenCalledTimes(2)
+  })
+
+  /*
+   * Po vyřešení všech žádostí ukázal filtr „Žádost nerozhodnuta" text „Firma
+   * zatím nemá žádné zaměstnance". Prázdný výsledek filtru není prázdná firma.
+   */
+  it('prázdný výsledek zúžení neřekne, že firma nemá zaměstnance', async () => {
+    m.routeQuery = { state: 'request_undecided' }
+    m.listAnnualSettlements.mockResolvedValue(listResponse([], { state: 'request_undecided' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    m.routeQuery = {}
+
+    const empty = wrapper.get('[data-test="annual-settlement-empty-filtered"]')
+    expect(empty.attributes('data-variant')).toBe('filtered')
+    expect(empty.text()).toBe('payroll.annual_settlement.no_undecided_title')
+    expect(wrapper.text()).not.toContain('payroll.annual_settlement.no_employees_title')
+  })
+
+  /*
+   * Odkaz „Nastavit nepožádal (5)" z kontroly před během nikoho nepředvybral.
+   * S `select=all` se vyberou všichni, kdo zúžení odpovídají, i z dalších stránek.
+   */
+  it('odkaz z kontroly před během předvybere všechny nerozhodnuté včetně dalších stránek', async () => {
+    m.routeQuery = { year: '2026', state: 'request_undecided', select: 'all' }
+    const firstPage = [person({ employee_id: 7 }), person({ employee_id: 8, employee_name: 'Druhá osoba' })]
+    m.listAnnualSettlements.mockImplementation((_year: number, page?: { limit?: number, offset?: number }) =>
+      Promise.resolve(page?.limit === 200
+        ? listResponse(
+          page.offset === 0 ? [...firstPage, person({ employee_id: 9 })] : [],
+          { total: 3, state: 'request_undecided' },
+        )
+        : listResponse(firstPage, { total: 3, state: 'request_undecided' })))
+    m.bulkSetAnnualSettlementRequestStatus.mockResolvedValue({ created: 3, updated: 0 })
+    const wrapper = mountPage()
+    await flushPromises()
+    m.routeQuery = {}
+
+    expect(wrapper.get('[data-test="annual-settlement-bulk-request-count"]').text())
+      .toContain('payroll.annual_settlement.bulk_request.selected')
+    await wrapper.get('[data-test="annual-settlement-bulk-not-requested"]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-test="annual-settlement-bulk-confirm-submit"]')!.click()
+    await flushPromises()
+
+    expect(m.bulkSetAnnualSettlementRequestStatus).toHaveBeenCalledWith(2026, [7, 8, 9], 'not_requested')
+  })
+
+  /*
+   * Odkaz z testu JMHZ nebo z kontroly před během nese osoby hlášení. Seznam
+   * i předvýběr se na ně zúží; „Zobrazit všechny" zúžení zruší.
+   */
+  it('odkaz s osobami hlášení zúží seznam i předvýběr na ně', async () => {
+    m.routeQuery = { year: '2025', state: 'request_undecided', employees: '7,8', select: 'all' }
+    const linked = [person({ employee_id: 7 }), person({ employee_id: 8, employee_name: 'Druhá osoba' })]
+    m.listAnnualSettlements.mockResolvedValue(listResponse(linked, { total: 2, state: 'request_undecided' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    m.routeQuery = {}
+
+    expect(m.listAnnualSettlements).toHaveBeenCalledWith(
+      2025,
+      expect.anything(),
+      expect.objectContaining({ state: 'request_undecided', employees: [7, 8] }),
+    )
+    expect(wrapper.get('[data-test="annual-settlement-linked-employees"]').text())
+      .toContain('payroll.annual_settlement.linked_employees')
+    await wrapper.get('[data-test="annual-settlement-bulk-not-requested"]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-test="annual-settlement-bulk-confirm-submit"]')!.click()
+    await flushPromises()
+    expect(m.bulkSetAnnualSettlementRequestStatus).toHaveBeenCalledWith(2025, [7, 8], 'not_requested')
+
+    m.listAnnualSettlements.mockClear()
+    await wrapper.get('[data-test="annual-settlement-linked-employees-clear"]').trigger('click')
+    await flushPromises()
+    expect(m.listAnnualSettlements.mock.lastCall?.[2]).toEqual({ search: '', state: 'request_undecided' })
+    expect(wrapper.find('[data-test="annual-settlement-linked-employees"]').exists()).toBe(false)
+  })
+
+  it('bez odkazu s předvýběrem nikoho sama nevybere', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="annual-settlement-bulk-request-count"]').exists()).toBe(false)
+  })
+
   /**
    * Zašedlé „Provést" musí říct TÝŽ důvod, který ho vypnul. Chybějící
    * oprávnění hlásilo „zaměstnanec o zúčtování nepožádal" — podklad, který
@@ -806,5 +1002,297 @@ describe('Roční zúčtování', () => {
       { limit: 25, offset: 0 },
       { search: 'Novak', state: 'requested' },
     )
+  })
+
+  it('hromadné zúčtování jde serverovou frontou a vypíše přeskočené s důvody', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const batch = {
+      id: 91,
+      tax_year: defaultYear,
+      document_kind: 'annual_settlement_result',
+      scope: 'all',
+      status: 'completed',
+      item_count: 3,
+      succeeded_count: 1,
+      failed_count: 0,
+      skipped_count: 2,
+      created_at: '2027-03-01 08:00:00',
+      started_at: '2027-03-01 08:00:01',
+      completed_at: '2027-03-01 08:00:05',
+      updated_at: '2027-03-01 08:00:05',
+    }
+    const item = (id: number, status: string, code: string | null, message: string | null) => ({
+      id,
+      batch_id: 91,
+      employee_id: id,
+      employee_name: `Syntetická osoba ${id}`,
+      status,
+      attempt_count: 1,
+      available_at: '2027-03-01 08:00:00',
+      document_id: status === 'succeeded' ? 500 + id : null,
+      last_error_code: code,
+      last_error_message: message,
+      completed_at: '2027-03-01 08:00:05',
+      updated_at: '2027-03-01 08:00:05',
+    })
+    m.enqueueAnnualDocumentBatch.mockResolvedValue({ ...batch, status: 'queued', succeeded_count: 0, skipped_count: 0 })
+    m.annualDocumentBatch.mockResolvedValue(batch)
+    m.annualDocumentBatchItems.mockResolvedValue({
+      items: [
+        item(1, 'succeeded', null, null),
+        item(2, 'skipped', 'annual_settlement_blocked',
+          'Roční zúčtování nelze provést, překážky: declaration_not_signed, settlement_deadline_passed'),
+        item(3, 'skipped', 'annual_settlement_exists', 'Osoba už je za rok zúčtovaná.'),
+      ],
+      total: 3,
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('[data-action="settle-all"]').trigger('click')
+    await flushPromises()
+
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(m.enqueueAnnualDocumentBatch).toHaveBeenCalledWith(
+      'annual_settlement_result',
+      defaultYear,
+      'all',
+      null,
+    )
+    const blocked = wrapper.get('[data-test="annual-settlement-bulk-blocked"]').text()
+    expect(blocked).toContain('Syntetická osoba 2')
+    expect(blocked).toContain('payroll.annual_settlement.blocker.declaration_not_signed')
+    expect(blocked).toContain('payroll.annual_settlement.blocker.settlement_deadline_passed')
+    expect(wrapper.get('[data-test="annual-settlement-bulk-settled"]').text())
+      .toContain('Syntetická osoba 3')
+    expect(wrapper.find('[data-test="annual-settlement-bulk-failures"]').exists()).toBe(false)
+    confirm.mockRestore()
+  })
+
+  /**
+   * Ročně uplatňované položky: načtou se z náhledu, odběry se oceňují pevnou
+   * sazbou a PUT nenese id, částku odběrů ani měsíce mimo úroky.
+   */
+  it('ročně uplatňované položky vykreslí a uloží ve správném tvaru', async () => {
+    const claims = {
+      deductions: [
+        {
+          id: 12, kind: 'housing_interest', amount_minor_units: 15_000_000, quantity: null,
+          months_mask: 7, housing_acquired_before_2021: true, counterparty_name: 'Banka',
+          evidence_status: 'verified', evidence_reference: 'potvrzení', note: null,
+        },
+        {
+          id: 13, kind: 'blood_donation', amount_minor_units: null, quantity: 2,
+          months_mask: null, housing_acquired_before_2021: false, counterparty_name: null,
+          evidence_status: 'unverified', evidence_reference: null, note: null,
+        },
+      ],
+      spouse: {
+        spouse_dependant_id: 5, child_dependant_id: 6, months_mask: 4095, ztp_p_months_mask: 3,
+        spouse_income_minor_units: 4_000_000, evidence_status: 'verified',
+        evidence_reference: 'doklad', note: null,
+      },
+      dependants: [
+        { id: 5, relation: 'spouse', full_name: 'Manželka', birth_date: '1990-01-01', ztp_p: true },
+        { id: 6, relation: 'child_own', full_name: 'Dítě', birth_date: '2025-05-05', ztp_p: false },
+      ],
+      statute: {
+        counted_donation_values: { blood_donation: 300_000, organ_donation: 2_000_000, stem_cell_donation: 2_000_000 },
+      },
+    }
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({ annual_claims: claims }))
+    m.saveAnnualSettlementAnnualClaims.mockResolvedValue({
+      deductions: claims.deductions,
+      spouse: claims.spouse,
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('[data-test="annual-settlement-deduction"]')).toHaveLength(2)
+    expect(wrapper.find('[data-test="annual-settlement-deduction-evaluation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="annual-settlement-spouse-form"]').exists()).toBe(true)
+    // Manželka má ZTP/P, takže se nabízí druhá řada měsíců.
+    expect(wrapper.find('[data-test="annual-settlement-spouse-ztp-p"]').exists()).toBe(true)
+    const housingMonths = wrapper.findAll('[data-test="annual-settlement-deduction-month"]')
+    expect(housingMonths.filter(box => (box.element as HTMLInputElement).checked)).toHaveLength(3)
+
+    await wrapper.find('[data-test="annual-settlement-save-claims"]').trigger('click')
+    await flushPromises()
+
+    const [, , payload] = m.saveAnnualSettlementAnnualClaims.mock.calls[0]
+    expect(payload.deductions[0]).toEqual({
+      kind: 'housing_interest',
+      amount_minor_units: 15_000_000,
+      quantity: null,
+      months_mask: 7,
+      housing_acquired_before_2021: true,
+      counterparty_name: 'Banka',
+      evidence_status: 'verified',
+      evidence_reference: 'potvrzení',
+      note: null,
+    })
+    expect(payload.deductions[1].amount_minor_units).toBeNull()
+    expect(payload.deductions[1].quantity).toBe(2)
+    expect(payload.deductions[1].months_mask).toBeNull()
+    expect(payload.deductions[1]).not.toHaveProperty('id')
+    expect(payload.spouse).toMatchObject({
+      spouse_dependant_id: 5,
+      child_dependant_id: 6,
+      months_mask: 4095,
+      ztp_p_months_mask: 3,
+      spouse_income_minor_units: 4_000_000,
+    })
+  })
+
+  it('bez manžela v evidenci ukáže nápovědu s odkazem na kartu zaměstnance', async () => {
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      annual_claims: { deductions: [], spouse: null, dependants: [], statute: { counted_donation_values: {} } },
+    }))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="annual-settlement-spouse-missing"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="annual-settlement-spouse-form"]').exists()).toBe(false)
+  })
+
+  it('sleva za umístění dítěte: sekce jen od roku 2027 a uložení posílá řádek na dítě', async () => {
+    const dependants = [
+      { id: 6, relation: 'child_own', full_name: 'Dítě', birth_date: '2023-05-05', ztp_p: false },
+    ]
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      annual_claims: {
+        deductions: [], spouse: null, preschool: [], preschool_available: false, dependants,
+        statute: { counted_donation_values: {} },
+      },
+    }))
+    const before = mountPage()
+    await flushPromises()
+    await before.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+    expect(before.find('[data-test="annual-settlement-preschool"]').exists()).toBe(false)
+
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      annual_claims: {
+        deductions: [], spouse: null, preschool: [], preschool_available: true, dependants,
+        statute: { counted_donation_values: {} },
+      },
+    }))
+    m.saveAnnualSettlementAnnualClaims.mockResolvedValue({ deductions: [], spouse: null, preschool: [] })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-test="annual-settlement-preschool-add"]').trigger('click')
+    await wrapper.find('[data-test="annual-settlement-preschool-expenses"]').setValue('18000,50')
+    await wrapper.find('[data-test="annual-settlement-save-claims"]').trigger('click')
+    await flushPromises()
+
+    const [, , payload] = m.saveAnnualSettlementAnnualClaims.mock.calls[0]
+    expect(payload.preschool).toEqual([{
+      child_dependant_id: 6,
+      facility_kind: 'kindergarten',
+      facility_name: null,
+      expenses_minor_units: 1_800_050,
+      households_count: 1,
+      agreed_cap_minor_units: null,
+      claimed_by_other_taxpayer: false,
+      claimed_as_business_expense: false,
+      grandchild_care_replaces_parents: false,
+      other_supporting_taxpayer: false,
+      other_taxpayer_name: null,
+      other_taxpayer_claimed_minor_units: null,
+      other_taxpayer_confirmation_reference: null,
+      agreement_reference: null,
+      evidence_status: 'unverified',
+      evidence_reference: null,
+      note: null,
+    }])
+  })
+
+  it('u střídavé péče nabídne potvrzení druhého poplatníka a odešle ho', async () => {
+    const dependants = [
+      { id: 6, relation: 'child_own', full_name: 'Dítě', birth_date: '2023-05-05', ztp_p: false },
+    ]
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      annual_claims: {
+        deductions: [], spouse: null, preschool: [], preschool_available: true, dependants,
+        statute: { counted_donation_values: {} },
+      },
+    }))
+    m.saveAnnualSettlementAnnualClaims.mockResolvedValue({ deductions: [], spouse: null, preschool: [] })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-test="annual-settlement-preschool-add"]').trigger('click')
+    expect(wrapper.find('[data-test="annual-settlement-preschool-other-confirmation"]').exists()).toBe(false)
+    await wrapper.find('[data-test="annual-settlement-preschool-expenses"]').setValue('30000')
+    await wrapper.find('[data-test="annual-settlement-preschool-households"]').setValue(2)
+    const block = wrapper.find('[data-test="annual-settlement-preschool-other-confirmation"]')
+    expect(block.exists()).toBe(true)
+    const inputs = block.findAll('input')
+    await inputs[0].setValue('Druhý Rodič')
+    await inputs[1].setValue('12450')
+    await inputs[2].setValue('Potvrzení 2027')
+    await wrapper.find('[data-test="annual-settlement-save-claims"]').trigger('click')
+    await flushPromises()
+
+    const [, , payload] = m.saveAnnualSettlementAnnualClaims.mock.calls[0]
+    expect(payload.preschool[0]).toMatchObject({
+      households_count: 2,
+      other_taxpayer_name: 'Druhý Rodič',
+      other_taxpayer_claimed_minor_units: 1_245_000,
+      other_taxpayer_confirmation_reference: 'Potvrzení 2027',
+      agreement_reference: null,
+    })
+  })
+
+  it('rozpis nezdanitelných částí a důvody blokátoru slevy na manžela vypíše', async () => {
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      result: result({
+        tax_base_before_deductions_minor_units: 60_000_000,
+        non_taxable_deductions_minor_units: 1_000_000,
+        enforcement_credit_minor_units: 50_000,
+        trace: {
+          non_taxable: {
+            donation: {
+              claimed_minor_units: 500_000, threshold_met: true,
+              cap_minor_units: 9_000_000, deducted_minor_units: 500_000,
+            },
+          },
+          credits: { spouse: { months: 12, ztp_p_months: 2, amount_minor_units: 2_494_800 } },
+        },
+      }),
+    }))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="annual-settlement-base-before-deductions"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="annual-settlement-trace-donation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="annual-settlement-trace-enforcement"]').exists()).toBe(true)
+
+    m.previewAnnualSettlement.mockResolvedValue(previewResponse({
+      result: result({
+        performed: false,
+        blockers: ['spouse_credit_conditions_not_met'],
+        trace: { spouse_credit_failures: ['spouse_income_over_limit', 'neznamy_kod'] },
+      }),
+    }))
+    const blocked = mountPage()
+    await flushPromises()
+    await blocked.find('[data-test="annual-settlement-person"]').trigger('click')
+    await flushPromises()
+
+    const failures = blocked.find('[data-test="annual-settlement-spouse-failures"]')
+    expect(failures.text()).toContain('payroll.annual_settlement.spouse_failure.spouse_income_over_limit')
+    expect(failures.text()).not.toContain('neznamy_kod')
   })
 })

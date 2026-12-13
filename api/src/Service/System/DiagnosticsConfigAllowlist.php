@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\System;
 
 use MyInvoice\Infrastructure\Config\Config;
+use MyInvoice\Service\Auth\PepperPolicy;
 
 /**
  * Výřez konfigurace pro diagnostický balíček — striktně ALLOWLISTEM.
@@ -49,6 +50,22 @@ final class DiagnosticsConfigAllowlist
         'auth.allowed_mfa_methods',
         'auth.require_mfa',
         'auth.passwordless_login.enabled',
+        'auth.oidc.enabled',
+        'auth.oidc.session_lifetime_hours',
+        'auth.oidc.providers.entra.enabled',
+        'auth.oidc.providers.entra.tenant_id',
+        'auth.oidc.providers.entra.client_id',
+        'auth.oidc.providers.entra.allow_guests',
+        'auth.oidc.providers.entra.skip_mfa',
+        'auth.oidc.providers.google.enabled',
+        'auth.oidc.providers.google.client_id',
+        'auth.oidc.providers.google.allowed_hosted_domains',
+        'auth.oidc.providers.apple.enabled',
+        'auth.oidc.providers.apple.team_id',
+        'auth.oidc.providers.apple.key_id',
+        'auth.oidc.providers.apple.services_id',
+        'auth.oidc.providers.seznam.enabled',
+        'auth.oidc.providers.seznam.client_id',
         'smtp.transport',
         'smtp.host',
         'smtp.port',
@@ -63,6 +80,7 @@ final class DiagnosticsConfigAllowlist
         'ares.enabled',
         'vies.enabled',
         'epo_test',
+        'accounting_office',
         'epo.ca_bundle_path',
         'ip_allowlist.enabled',
         'rate_limits.login_per_minute',
@@ -101,6 +119,11 @@ final class DiagnosticsConfigAllowlist
         'smtp.password',
         'smtp.oauth.client_secret',
         'smtp.oauth.refresh_token',
+        'auth.oidc.providers.entra.client_secret',
+        'auth.oidc.providers.google.client_secret',
+        'auth.oidc.providers.apple.private_key',
+        'auth.oidc.providers.apple.private_key_file',
+        'auth.oidc.providers.seznam.client_secret',
         'captcha.site_key',
         'captcha.secret_key',
         'signing.passphrase',
@@ -188,7 +211,7 @@ final class DiagnosticsConfigAllowlist
         }
         // „CHANGE-ME" ze vzorové konfigurace je nález, ne tajemství — hlásit ho
         // je užitečnější než ho skrýt.
-        return $string === 'CHANGE-ME' ? '<default:CHANGE-ME>' : '<set>';
+        return PepperPolicy::isPlaceholder($string) ? '<default:CHANGE-ME>' : '<set>';
     }
 
     /**

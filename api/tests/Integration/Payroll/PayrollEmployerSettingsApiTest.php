@@ -6,12 +6,13 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollEmployerSettingsAction;
 use MyInvoice\Action\Payroll\PayrollOfficeRegistrationAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\Payroll\PayrollEmployerSettingsRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Payroll\Calculation\PayrollWageRounding;
+use MyInvoice\Service\Payroll\Calculation\PayrollWageRoundingPolicy;
 use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
@@ -41,7 +42,7 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollEmployerSettingsAction::class);
             $this->registrationAction = $container->get(PayrollOfficeRegistrationAction::class);
@@ -115,13 +116,125 @@ final class PayrollEmployerSettingsApiTest extends TestCase
             'withholding_tax_credit' => '342.200',
             'other_deductions_credit' => '379.100',
             'enforcement_deductions_credit' => '379.200',
+            // Výnos z paušálu plátce mzdy — osnova firmy 648 má.
+            'enforcement_fee_revenue_credit' => '648',
             'partner_settlement_credit' => '365',
             'risky_savings_debit' => '527',
             'risky_savings_credit' => '379.300',
             'employee_receivable_debit' => '335',
             'non_deductible_benefit_debit' => '528',
             'travel_expense_debit' => '512',
-        ], $settings['accounts']);
+            'accident_insurance_debit' => '548',
+            'accident_insurance_credit' => '379.400',
+            // Nově zakládané firmě se nabídne 523/331 u jednatele bez podílu.
+            'statutory_nonpartner_gross_credit' => '331',
+        ],$settings['accounts']);
+    }
+
+    public function testAccountantCanReadOnlyOnboardingDefaultsForCurrentFirm(): void
+    {
+        $saved = $this->put($this->supplierId, $this->payload('VZOR', 'Vzorová účtárna'));
+        self::assertSame(200, $saved->getStatusCode());
+        $office = $this->json($saved)['settings']['offices'][0];
+
+        $request = $this->request('GET', $this->supplierId, 'accountant');
+        self::assertSame(403, $this->action->get($request, new Response())->getStatusCode());
+        $defaults = $this->action->onboardingDefaults($request, new Response());
+        self::assertSame(200, $defaults->getStatusCode());
+        self::assertSame([
+            'default_office_id' => $office['id'],
+            'default_health_insurer_code' => '111',
+            'offices' => [['id' => $office['id'], 'code' => 'VZOR', 'name' => 'Vzorová účtárna']],
+        ], $this->json($defaults));
+
+        $otherFirm = $this->action->onboardingDefaults(
+            $this->request('GET', $this->otherSupplierId, 'accountant'), new Response(),
+        );
+        self::assertSame(200, $otherFirm->getStatusCode());
+        self::assertSame([
+            'default_office_id' => null,
+            'default_health_insurer_code' => null,
+            'offices' => [],
+        ], $this->json($otherFirm));
+    }
+
+    /**
+     * Odměna jednatele bez podílu (523/331) se zapíná jen výslovně: klient, který
+     * předkontaci neposlal (import, převod, starší klient), ji stávající firmě
+     * nezapne a zápis odměny jednatele zůstane 523/366.
+     */
+    public function testStatutoryNonPartnerAccountIsOnlySwitchedOnExplicitly(): void
+    {
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        unset($payload['accounts']['statutory_nonpartner_gross_credit']);
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('', $first['accounts']['statutory_nonpartner_gross_credit']);
+
+        $payload['row_version'] = 1;
+        $payload['accounts']['statutory_nonpartner_gross_credit'] = '331';
+        $second = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('331', $second['accounts']['statutory_nonpartner_gross_credit']);
+
+        $payload['row_version'] = 2;
+        unset($payload['accounts']['statutory_nonpartner_gross_credit']);
+        $third = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('', $third['accounts']['statutory_nonpartner_gross_credit'], 'Klient, který klíč nezná, ho vypne jako dřív nenastavený.');
+    }
+
+    /**
+     * Firma, která výnosový účet 648 v osnově nemá, nesmí kvůli nové
+     * předkontaci přijít o možnost uložit nastavení mezd: paušál plátce mzdy
+     * zůstane nenastavený a účtuje se jako dřív.
+     */
+    public function testFeeRevenueAccountStaysEmptyWithoutRevenueAccountInChart(): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE chart_of_accounts SET is_active = 0
+              WHERE supplier_id = ? AND account_code = '648'"
+        )->execute([$this->supplierId]);
+
+        $response = $this->action->get(
+            $this->request('GET', $this->supplierId),
+            new Response(),
+        );
+
+        self::assertSame('', $this->json($response)['settings']['accounts']['enforcement_fee_revenue_credit']);
+    }
+
+    public function testTaxEvidenceSavesEmployerWithoutChartAndSkipsPostingChanges(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'tax_evidence' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $pdo->prepare('DELETE FROM chart_of_accounts WHERE supplier_id = ?')->execute([$this->supplierId]);
+
+        $settings = $this->json($this->action->get($this->request('GET', $this->supplierId), new Response()))['settings'];
+        self::assertFalse($settings['posting_accounts_required']);
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        unset($payload['accounts']);
+        $saved = $this->put($this->supplierId, $payload);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $first = $this->json($saved)['settings'];
+        self::assertFalse($first['posting_accounts_required']);
+        self::assertSame('MAIN', $first['default_office_code']);
+        self::assertSame(1, $first['row_version']);
+
+        $payload['row_version'] = 1;
+        $payload['payroll_contact_name'] = 'Nový kontakt';
+        $payload['accounts'] = ['employment_gross_debit' => 'neplatný účet'];
+        $payload['posting_granularity'] = 'employee';
+        $saved = $this->put($this->supplierId, $payload);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $second = $this->json($saved)['settings'];
+        self::assertSame('Nový kontakt', $second['payroll_contact_name']);
+        self::assertSame($first['accounts'], $second['accounts']);
+        self::assertSame($first['posting_granularity'], $second['posting_granularity']);
+        self::assertSame(2, $second['row_version']);
+
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        unset($payload['accounts']);
+        $rejected = $this->put($this->otherSupplierId, $payload + ['posting_accounts_required' => false]);
+        self::assertSame(422, $rejected->getStatusCode());
     }
 
     public function testSettingsAreSavedAndTenantIsolated(): void
@@ -165,6 +278,61 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         self::assertSame(0, (int) $count->fetchColumn());
     }
 
+    public function testWageRoundingIsSavedKeptWhenOmittedAndValidated(): void
+    {
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('ceil', $first['wage_rounding']);
+        self::assertSame(
+            PayrollWageRounding::Ceil,
+            PayrollWageRoundingPolicy::forSupplier($this->db, $this->supplierId),
+        );
+
+        $payload['row_version'] = 1;
+        $payload['wage_rounding'] = 'half_up';
+        $second = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('half_up', $second['wage_rounding']);
+        self::assertSame(
+            PayrollWageRounding::HalfUp,
+            PayrollWageRoundingPolicy::forSupplier($this->db, $this->supplierId),
+        );
+
+        // Klient, který volbu nezná, ji uložením jiných údajů nepřepíše.
+        unset($payload['wage_rounding']);
+        $payload['row_version'] = 2;
+        self::assertSame('half_up', $this->json($this->put($this->supplierId, $payload))['settings']['wage_rounding']);
+
+        $payload['row_version'] = 3;
+        $payload['wage_rounding'] = 'down';
+        self::assertSame(422, $this->put($this->supplierId, $payload)->getStatusCode());
+    }
+
+    public function testPostingGranularityIsSavedKeptWhenOmittedAndValidated(): void
+    {
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('summary', $first['posting_granularity']);
+
+        $payload['row_version'] = 1;
+        $payload['posting_granularity'] = 'employee';
+        self::assertSame(
+            'employee',
+            $this->json($this->put($this->supplierId, $payload))['settings']['posting_granularity'],
+        );
+
+        // Klient, který volbu nezná, ji uložením jiných údajů nepřepíše.
+        unset($payload['posting_granularity']);
+        $payload['row_version'] = 2;
+        self::assertSame(
+            'employee',
+            $this->json($this->put($this->supplierId, $payload))['settings']['posting_granularity'],
+        );
+
+        $payload['row_version'] = 3;
+        $payload['posting_granularity'] = 'person';
+        self::assertSame(422, $this->put($this->supplierId, $payload)->getStatusCode());
+    }
+
     public function testLegacyOfficeVariableSymbolCannotBeOverwrittenByBulkSettings(): void
     {
         $created = $this->put($this->supplierId, $this->payload('MAIN', 'Mzdová účtárna'));
@@ -204,17 +372,17 @@ final class PayrollEmployerSettingsApiTest extends TestCase
 
         $withTestVs = $this->payload('MAIN', 'Mzdová účtárna');
         $withTestVs['row_version'] = 1;
-        $withTestVs['offices'][0]['test_social_security_variable_symbol'] = '9988776655';
+        $withTestVs['offices'][0]['test_social_security_variable_symbol'] = '1112223332';
         $updated = $this->put($this->supplierId, $withTestVs);
         self::assertSame(200, $updated->getStatusCode());
         $office = $this->json($updated)['settings']['offices'][0];
-        self::assertSame('9988776655', $office['test_social_security_variable_symbol']);
+        self::assertSame('1112223332', $office['test_social_security_variable_symbol']);
 
         $stored = $this->db->pdo()->prepare(
             'SELECT test_social_security_variable_symbol FROM payroll_offices WHERE supplier_id = ? AND code = ?'
         );
         $stored->execute([$this->supplierId, 'MAIN']);
-        self::assertSame('9988776655', $stored->fetchColumn());
+        self::assertSame('1112223332', $stored->fetchColumn());
     }
 
     public function testEffectiveOfficeRegistrationAcceptsEvidencedPastAndIsSessionTenantScoped(): void
@@ -227,7 +395,7 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         $officeId = (int) $this->json($created)['settings']['offices'][0]['id'];
         $body = [
             'effective_from' => '2026-01-01',
-            'social_security_variable_symbol' => '0012345678',
+            'social_security_variable_symbol' => '1101234563',
             'source_reference' => 'synthetic:cssz-confirmation',
         ];
 
@@ -274,14 +442,14 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         $withoutSource = $this->registrationAction->create(
             $this->request('POST', $this->supplierId)->withParsedBody([
                 'effective_from' => '2026-01-01',
-                'social_security_variable_symbol' => '0012345678',
+                'social_security_variable_symbol' => '1101234563',
             ]),
             new Response(),
             ['officeId' => (string) $officeId],
         );
         self::assertSame(201, $withoutSource->getStatusCode());
         self::assertSame(
-            '0012345678',
+            '1101234563',
             $this->json($withoutSource)['registration']['social_security_variable_symbol'],
         );
         self::assertSame('', $this->json($withoutSource)['registration']['source_reference']);
@@ -297,6 +465,83 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         );
         self::assertSame(422, $withoutSymbol->getStatusCode());
         self::assertSame('validation_failed', $this->json($withoutSymbol)['error']['code']);
+    }
+
+    /**
+     * Kontrolní číslici a kód okresu VS ČSSZ dřív hlídala až příprava podání.
+     * Uložení nového nebo změněného testovacího VS ji musí hlídat taky, ale
+     * zástupný symbol, který už v databázi je, nesmí zablokovat uložení jiného
+     * pole účtárny.
+     */
+    public function testChangedTestVariableSymbolMustPassCsszCheck(): void
+    {
+        $created = $this->put($this->supplierId, $this->payload('MAIN', 'Mzdová účtárna'));
+        self::assertSame(200, $created->getStatusCode());
+
+        $invalid = $this->payload('MAIN', 'Mzdová účtárna');
+        $invalid['row_version'] = 1;
+        $invalid['offices'][0]['test_social_security_variable_symbol'] = '1112223334';
+        $rejected = $this->put($this->supplierId, $invalid);
+        self::assertSame(422, $rejected->getStatusCode());
+        $error = $this->json($rejected)['error'];
+        self::assertSame('payroll_office_variable_symbol_invalid', $error['code']);
+        self::assertSame('MAIN', $error['office_code']);
+        self::assertSame('test_social_security_variable_symbol', $error['field']);
+        self::assertStringContainsString('kontrolní číslice', $error['message']);
+
+        $valid = $invalid;
+        $valid['offices'][0]['test_social_security_variable_symbol'] = '1112223332';
+        self::assertSame(200, $this->put($this->supplierId, $valid)->getStatusCode());
+
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_offices SET test_social_security_variable_symbol = ? WHERE supplier_id = ? AND code = ?'
+        )->execute(['1112223334', $this->supplierId, 'MAIN']);
+        $renamed = $this->payload('MAIN', 'Přejmenovaná účtárna');
+        $renamed['row_version'] = 2;
+        $renamed['offices'][0]['test_social_security_variable_symbol'] = '1112223334';
+        $kept = $this->put($this->supplierId, $renamed);
+        self::assertSame(200, $kept->getStatusCode());
+        self::assertSame('Přejmenovaná účtárna', $this->json($kept)['settings']['offices'][0]['name']);
+    }
+
+    public function testNewOfficeRegistrationVariableSymbolMustPassCsszCheck(): void
+    {
+        if (!$this->db->hasTable('payroll_office_registration_versions')) {
+            self::markTestSkipped('Migrace 1595 neproběhla.');
+        }
+        $created = $this->put($this->supplierId, $this->payload('MAIN', 'Mzdová účtárna'));
+        self::assertSame(200, $created->getStatusCode());
+        $officeId = (int) $this->json($created)['settings']['offices'][0]['id'];
+        $register = fn (string $date, string $symbol): Response => $this->registrationAction->create(
+            $this->request('POST', $this->supplierId)->withParsedBody([
+                'effective_from' => $date,
+                'social_security_variable_symbol' => $symbol,
+            ]),
+            new Response(),
+            ['officeId' => (string) $officeId],
+        );
+
+        // Zástupný symbol starší instalace, uložený dřív, než kontrola existovala.
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_office_registration_versions
+                (supplier_id, office_id, effective_from, social_security_variable_symbol, source_reference)
+             VALUES (?, ?, "2025-01-01", "1101234564", "synthetic:placeholder")'
+        )->execute([$this->supplierId, $officeId]);
+
+        $typo = $register('2026-01-01', '1101234560');
+        self::assertSame(422, $typo->getStatusCode());
+        $error = $this->json($typo)['error'];
+        self::assertSame('payroll_office_variable_symbol_invalid', $error['code']);
+        self::assertSame('social_security_variable_symbol', $error['field']);
+        self::assertStringContainsString('kontrolní číslice', $error['message']);
+
+        $foreignDistrict = $register('2026-01-01', '0012345674');
+        self::assertSame(422, $foreignDistrict->getStatusCode());
+        self::assertStringContainsString('okresní správy', $this->json($foreignDistrict)['error']['message']);
+
+        // Nová verze se stejným VS jako dosud nic nemění, kontrola ji nesmí blokovat.
+        self::assertSame(201, $register('2026-01-01', '1101234564')->getStatusCode());
+        self::assertSame(201, $register('2026-02-01', '1101234563')->getStatusCode());
     }
 
     public function testCompositeForeignKeyRejectsOfficeFromAnotherTenant(): void
@@ -447,6 +692,33 @@ final class PayrollEmployerSettingsApiTest extends TestCase
                 'is_active' => true,
             ]],
         ];
+    }
+
+    /**
+     * Firma, která Mzdy zapnula dřív, než měla nastavení zaměstnavatele, má VS ČSSZ
+     * a kód OSSZ dál v Nastavení firmy. První uložení nastavení zaměstnavatele je
+     * převezme do prázdných míst; co účetní vyplnila, zůstává.
+     */
+    public function testFirstSaveTakesOverIdentifiersFromCompanySettings(): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE supplier
+                SET taxpayer_type = 'po', cssz_vsdp = '0012345678', cssz_ossz_code = '332'
+              WHERE id = ?"
+        )->execute([$this->supplierId]);
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        $payload['social_security_office_code'] = null;
+
+        $response = $this->put($this->supplierId, $payload);
+
+        self::assertSame(200, $response->getStatusCode());
+        $settings = $this->json($response)['settings'];
+        self::assertSame('332', $settings['social_security_office_code']);
+        self::assertSame('0012345678', $settings['offices'][0]['social_security_variable_symbol']);
+        self::assertSame(2, $settings['row_version'], 'Odpověď nese verzi po převzetí, jinak by další uložení spadlo na konflikt.');
+        $legacy = $this->db->pdo()->prepare('SELECT cssz_vsdp, cssz_ossz_code FROM supplier WHERE id = ?');
+        $legacy->execute([$this->supplierId]);
+        self::assertSame(['cssz_vsdp' => null, 'cssz_ossz_code' => null], $legacy->fetch(\PDO::FETCH_ASSOC));
     }
 
     /** @param array<string,mixed> $payload */

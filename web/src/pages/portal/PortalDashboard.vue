@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { portalApi, type PortalSummary, type PortalKpiPeriod, type PortalKpiRow, type PortalAgingRow } from '@/api/portal'
+import { portalApi, type PortalSummary, type PortalKpiPeriod, type PortalKpiRow, type PortalAgingRow, type PortalVatStatus } from '@/api/portal'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
 import { formatMoney, formatDate, formatMonth } from '@/composables/useFormat'
 import PortalMonthlyChart from '@/components/charts/PortalMonthlyChart.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import ActionItemsWidget from '@/components/dashboard/ActionItemsWidget.vue'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -17,13 +19,14 @@ const loading = ref(true)
 const noCompany = ref(false)
 const error = ref('')
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   error.value = ''
   noCompany.value = false
   try {
     data.value = await portalApi.summary()
   } catch (e: any) {
+    if (quiet) throw e
     data.value = null
     // 403 = klient bez membershipu (fail-closed) → empty state bez retry spamu.
     if (e?.response?.status === 403) {
@@ -39,6 +42,7 @@ async function load() {
 onMounted(load)
 // Multi-firma: přepnutí ve switcheru přenačte portál.
 watch(() => supplierStore.currentSupplierId, () => { void load() })
+useWindowRefresh(() => load(true), () => !loading.value)
 
 const KPI_PERIODS: PortalKpiPeriod[] = ['current_month', 'last_month', 'ytd', 'prev_year_ytd', 'last_12m']
 
@@ -96,6 +100,13 @@ function agingRows(rows: PortalAgingRow[]) {
 
 // ── DPH + termíny ─────────────────────────────────────────────────────
 const vatDeadlines = computed(() => data.value?.vat.deadlines ?? [])
+
+function vatPeriodLabel(status: PortalVatStatus): string {
+  if (status.period_type === 'quarterly' && status.quarter !== null) {
+    return t('crm.tax_calendar.period_quarter', { quarter: status.quarter, year: status.period.slice(0, 4) })
+  }
+  return status.period
+}
 </script>
 
 <template>
@@ -119,21 +130,7 @@ const vatDeadlines = computed(() => data.value?.vat.deadlines ?? [])
         <p class="text-xs text-neutral-400 mt-1">{{ t('portal.disclaimer') }}</p>
       </div>
 
-      <RouterLink v-if="auth.canWrite('documents.submit')" to="/portal/purchase-invoice-submissions"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary-500/40 bg-primary-50 px-4 py-4 shadow-sm transition hover:border-primary-500 hover:shadow-md">
-        <span class="flex items-center gap-3">
-          <span class="w-10 h-10 rounded-lg bg-primary-600 text-white flex items-center justify-center shrink-0">
-            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0L7 9m5-5 5 5M5 14v5a1 1 0 001 1h12a1 1 0 001-1v-5" />
-            </svg>
-          </span>
-          <span>
-            <span class="block font-semibold text-primary-800">{{ t('purchase_submissions.submit_title') }}</span>
-            <span class="block text-sm text-neutral-600">{{ t('purchase_submissions.submit_hint') }}</span>
-          </span>
-        </span>
-        <span class="text-sm font-medium text-primary-700">{{ t('purchase_submissions.submit_action') }} →</span>
-      </RouterLink>
+      <ActionItemsWidget v-if="auth.canRead('documents.messages')" messages-only />
 
       <!-- ═══ Vyžádání chybějících dokladů (Fáze F, audit 2026-07) ═══ -->
       <RouterLink v-if="auth.canRead('documents.submit') && (data.document_requests_open?.open ?? 0) > 0" to="/portal/document-requests"
@@ -264,7 +261,7 @@ const vatDeadlines = computed(() => data.value?.vat.deadlines ?? [])
             <dl v-else class="space-y-1 text-sm">
               <div class="flex justify-between gap-2">
                 <dt class="text-neutral-500">{{ t('portal.vat_period') }}</dt>
-                <dd class="font-mono">{{ data.vat.status.period }}</dd>
+                <dd class="font-mono">{{ vatPeriodLabel(data.vat.status) }}</dd>
               </div>
               <div class="flex justify-between gap-2">
                 <dt class="text-neutral-500">{{ t('reports.dph.vat_output') }}</dt>

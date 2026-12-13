@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Accounting;
 
+use MyInvoice\Action\Accounting\AccountingSetupAssistantAction;
 use MyInvoice\Repository\AccountingSetupRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\ExpenseClassificationRuleRepository;
@@ -19,6 +20,47 @@ use PHPUnit\Framework\Attributes\Group;
 #[Group('integration')]
 final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
 {
+    public function testExpenseRuleDescriptionIsLimitedBeforeEditingAndApproving(): void
+    {
+        $setup = $this->container->get(AccountingSetupRepository::class);
+        $jobs = $this->container->get(ImportJobRepository::class);
+        $action = $this->container->get(AccountingSetupAssistantAction::class);
+        $jobId = $jobs->create($this->supplierId, 'accounting_setup_analysis', [], $this->userId);
+        $runId = $setup->createRun($this->supplierId, $jobId, [], 1, $this->userId);
+        $setup->completeRun($runId, str_repeat('a', 64), str_repeat('b', 64), str_repeat('c', 64), []);
+        $valid = str_repeat('příliš', 20);
+        $tooLong = $valid . 'ž';
+        $setup->addProposal($runId, $this->supplierId, 'expense_rule', hash('sha256', 'description-length'), 'Pravidlo testu', 0.9, 3, 3000, [
+            'name' => 'Pravidlo testu',
+            'description_contains' => $tooLong,
+            'expense_kind' => 'service',
+            'target_account_code' => '501.900',
+        ], []);
+        $proposalId = (int) $setup->proposals($this->supplierId, $runId)[0]['id'];
+        $runArgs = ['id' => (string) $runId];
+        $proposalArgs = $runArgs + ['proposalId' => (string) $proposalId];
+
+        $rejectedApproval = $this->callAction($action, 'approve', 'POST', 'accountant', ['proposal_ids' => [$proposalId]], $runArgs);
+        self::assertSame(422, $rejectedApproval['status'], json_encode($rejectedApproval['body'], JSON_UNESCAPED_UNICODE) ?: '');
+        self::assertSame('description_contains', $rejectedApproval['body']['error']['field']);
+        self::assertSame($proposalId, $rejectedApproval['body']['error']['proposal_id']);
+        self::assertSame('pending', $setup->findProposal($this->supplierId, $runId, $proposalId)['decision']);
+
+        $rejectedEdit = $this->callAction($action, 'updateProposal', 'PUT', 'accountant', ['description_contains' => $tooLong], $proposalArgs);
+        self::assertSame(422, $rejectedEdit['status']);
+        self::assertSame('value_too_long', $rejectedEdit['body']['error']['code']);
+        self::assertSame(120, $rejectedEdit['body']['error']['max_length']);
+        self::assertSame(121, $rejectedEdit['body']['error']['length']);
+
+        $acceptedEdit = $this->callAction($action, 'updateProposal', 'PUT', 'accountant', ['description_contains' => $valid], $proposalArgs);
+        self::assertSame(200, $acceptedEdit['status']);
+        self::assertSame($valid, $acceptedEdit['body']['proposal']['proposal_json']['description_contains']);
+
+        $acceptedApproval = $this->callAction($action, 'approve', 'POST', 'accountant', ['proposal_ids' => [$proposalId]], $runArgs);
+        self::assertSame(201, $acceptedApproval['status'], json_encode($acceptedApproval['body'], JSON_UNESCAPED_UNICODE) ?: '');
+        self::assertSame(1, $acceptedApproval['body']['bundle']['expense_rules_created']);
+    }
+
     public function testPendingProposalCanBeEditedOnlyBeforeApprovalAndWithinTenant(): void
     {
         $supplierId = $this->cloneSupplier('double_entry');
@@ -646,6 +688,50 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
     public function testReclassificationIncludesUnclassifiedDocumentWhenPostingRuleMovesDefaultToAnalytic(): void
     {
         $supplierId = $this->supplierId;
+        [, , $bundle] = $this->serviceDefaultAnalyticScenario('SYN-SERVICE-001');
+        $setup = $this->container->get(AccountingSetupRepository::class);
+        $jobs = $this->container->get(ImportJobRepository::class);
+
+        $matchedDryJobId = $jobs->create($supplierId, 'accounting_history_reclassification', [
+            'bundle_id' => (int) $bundle['id'],
+            'bundle_hash' => (string) $bundle['bundle_hash'],
+            'input_hash' => (string) $bundle['input_hash'],
+            'date_from' => self::YEAR . '-06-01',
+            'date_to' => self::YEAR . '-06-30',
+            'scope_mode' => 'matched',
+            'dry_run' => true,
+        ], $this->userId);
+        $runner = $this->container->get(AccountingHistoryReclassificationService::class);
+        $runner->run($matchedDryJobId);
+        self::assertCount(0, $setup->reclassificationItems($supplierId, $matchedDryJobId));
+
+        $allDryJobId = $jobs->create($supplierId, 'accounting_history_reclassification', [
+            'bundle_id' => (int) $bundle['id'],
+            'bundle_hash' => (string) $bundle['bundle_hash'],
+            'input_hash' => (string) $bundle['input_hash'],
+            'date_from' => self::YEAR . '-06-01',
+            'date_to' => self::YEAR . '-06-30',
+            'scope_mode' => 'all',
+            'dry_run' => true,
+        ], $this->userId);
+        $runner->run($allDryJobId);
+        $items = $setup->reclassificationItems($supplierId, $allDryJobId);
+        self::assertCount(1, $items);
+        self::assertSame('would_change', $items[0]['status']);
+        $afterCodes = array_column((array) $items[0]['after_json']['lines'], 'account_code');
+        self::assertContains('518.100', $afterCodes);
+        self::assertNotContains('518', $afterCodes);
+    }
+
+    /**
+     * Přijatá faktura zaúčtovaná na syntetický 518 a schválený balík, který výchozí
+     * předkontaci služeb přesune na analytiku 518.100.
+     *
+     * @return array{0:int, 1:int, 2:array<string,mixed>} [doklad, zápis, balík]
+     */
+    private function serviceDefaultAnalyticScenario(string $number): array
+    {
+        $supplierId = $this->supplierId;
         $chart = $this->container->get(ChartOfAccountsRepository::class);
         $parent = $chart->findByCode($supplierId, '518');
         self::assertNotNull($parent);
@@ -672,7 +758,7 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
         );
 
         $vendorId = $this->client('Syntetický dodavatel služby');
-        $invoiceId = $this->purchaseInvoice('SYN-SERVICE-001', $vendorId, 1_000.0);
+        $invoiceId = $this->purchaseInvoice($number, $vendorId, 1_000.0);
         $vatRateId = (int) $this->db->pdo()->query('SELECT id FROM vat_rates ORDER BY id LIMIT 1')->fetchColumn();
         self::assertGreaterThan(0, $vatRateId);
         $this->db->pdo()->prepare(
@@ -714,20 +800,39 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
         $bundle = $this->container->get(AccountingSetupApprovalService::class)
             ->approve($supplierId, $runId, [$proposalId], $this->userId);
 
-        $matchedDryJobId = $jobs->create($supplierId, 'accounting_history_reclassification', [
-            'bundle_id' => (int) $bundle['id'],
-            'bundle_hash' => (string) $bundle['bundle_hash'],
-            'input_hash' => (string) $bundle['input_hash'],
-            'date_from' => self::YEAR . '-06-01',
-            'date_to' => self::YEAR . '-06-30',
-            'scope_mode' => 'matched',
-            'dry_run' => true,
-        ], $this->userId);
-        $runner = $this->container->get(AccountingHistoryReclassificationService::class);
-        $runner->run($matchedDryJobId);
-        self::assertCount(0, $setup->reclassificationItems($supplierId, $matchedDryJobId));
+        return [$invoiceId, $entryId, $bundle];
+    }
 
-        $allDryJobId = $jobs->create($supplierId, 'accounting_history_reclassification', [
+    /**
+     * N7: přijatá faktura převzatá z jiného účetního programu má kontaci zdroje. Přeřazení
+     * historie ji vynechá a vypíše jako `taken_over`, nativní doklad se přeřadí dál.
+     */
+    public static function takenOverPostingVariants(): iterable
+    {
+        yield 'přímý zápis' => [false];
+        yield 'vlastněný zápis po stornu přímého členu' => [true];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('takenOverPostingVariants')]
+    public function testReclassificationSkipsDocumentTakenOverFromAnotherProgram(bool $reversedSource): void
+    {
+        $supplierId = $this->supplierId;
+        [$invoiceId, $entryId, $bundle] = $this->serviceDefaultAnalyticScenario('SYN-SERVICE-TAKEN');
+        if ($reversedSource) {
+            $owned = $this->posting->postDocument($supplierId, 'manual', null, [
+                ['account_code' => '518', 'side' => 'debit', 'amount' => 1000],
+                ['account_code' => '321', 'side' => 'credit', 'amount' => 1000],
+            ], ['entry_date' => self::YEAR . '-06-10']);
+            $this->attachPostingGroup($invoiceId, [$entryId, $owned]);
+            $this->posting->reverse($supplierId, $entryId);
+            $entryId = $owned;
+        }
+        $this->db->pdo()->prepare("INSERT INTO money_s3_import_map (supplier_id, kind, money_key, target_id) VALUES (?, 'journal_entry', 'synth|PF-TAKEN', ?)")
+            ->execute([$supplierId, $entryId]);
+        $setup = $this->container->get(AccountingSetupRepository::class);
+        $jobs = $this->container->get(ImportJobRepository::class);
+
+        $dryJobId = $jobs->create($supplierId, 'accounting_history_reclassification', [
             'bundle_id' => (int) $bundle['id'],
             'bundle_hash' => (string) $bundle['bundle_hash'],
             'input_hash' => (string) $bundle['input_hash'],
@@ -736,13 +841,96 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
             'scope_mode' => 'all',
             'dry_run' => true,
         ], $this->userId);
-        $runner->run($allDryJobId);
-        $items = $setup->reclassificationItems($supplierId, $allDryJobId);
+        $this->container->get(AccountingHistoryReclassificationService::class)->run($dryJobId);
+
+        $items = $setup->reclassificationItems($supplierId, $dryJobId);
         self::assertCount(1, $items);
-        self::assertSame('would_change', $items[0]['status']);
-        $afterCodes = array_column((array) $items[0]['after_json']['lines'], 'account_code');
-        self::assertContains('518.100', $afterCodes);
-        self::assertNotContains('518', $afterCodes);
+        self::assertSame($invoiceId, (int) $items[0]['purchase_invoice_id']);
+        self::assertSame('skipped', $items[0]['status']);
+        self::assertSame('taken_over', $items[0]['error_code']);
+        self::assertContains('518', $this->entryAccountCodes($entryId, $supplierId));
+    }
+
+    /**
+     * Doklad s vlastnickou vazbou a jediným přímým zápisem (např. obnova z MyÚčta) se
+     * přeřadí stejně jako nativní. Dřív postDocument vrátil starý zápis beze změny
+     * a přeřazení hlásilo `applied`, ačkoli deník zůstal na 518.
+     */
+    public function testReclassificationRewritesOwnedDocumentWithSingleEntry(): void
+    {
+        $supplierId = $this->supplierId;
+        [$invoiceId, $entryId, $bundle] = $this->serviceDefaultAnalyticScenario('SYN-SERVICE-OWNED');
+        $this->attachPostingGroup($invoiceId, [$entryId]);
+
+        $items = $this->applyReclassification($bundle);
+
+        self::assertCount(1, $items);
+        self::assertSame('applied', $items[0]['status'], json_encode($items[0]) ?: '');
+        $codes = $this->entryAccountCodes($entryId, $supplierId);
+        self::assertContains('518.100', $codes);
+        self::assertNotContains('518', $codes);
+    }
+
+    /** Rozdělený předpis (základ + DPH) přeřazení nesmí tiše vykázat jako hotový. */
+    public function testReclassificationSkipsSplitPostingGroupBeforeApply(): void
+    {
+        $supplierId = $this->supplierId;
+        [$invoiceId, $entryId, $bundle] = $this->serviceDefaultAnalyticScenario('SYN-SERVICE-SPLIT');
+        $vatEntryId = $this->posting->postDocument($supplierId, 'manual', null, [
+            ['account_code' => '343', 'side' => 'debit', 'amount' => 10.0],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 10.0],
+        ], ['entry_date' => self::YEAR . '-06-10']);
+        $this->attachPostingGroup($invoiceId, [$entryId, $vatEntryId]);
+
+        $items = $this->applyReclassification($bundle);
+
+        self::assertCount(1, $items);
+        self::assertSame('skipped', $items[0]['status'], json_encode($items[0]) ?: '');
+        self::assertSame('posting_group_requires_repost', $items[0]['error_code']);
+        self::assertStringContainsString('Přeúčtujte celou skupinu', (string) $items[0]['error_message']);
+        self::assertContains('518', $this->entryAccountCodes($entryId, $supplierId));
+    }
+
+    /** @param list<int> $entryIds */
+    private function attachPostingGroup(int $invoiceId, array $entryIds): void
+    {
+        (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(
+            fn () => (new \MyInvoice\Service\Accounting\DocumentPostingGroup($this->db))
+                ->attach($this->supplierId, 'purchase_invoice', $invoiceId, $entryIds),
+        );
+    }
+
+    /**
+     * Dry-run a ostrý běh přeřazení historie nad červnem testovacího roku.
+     *
+     * @param array<string,mixed> $bundle
+     * @return list<array<string,mixed>> položky ostrého běhu
+     */
+    private function applyReclassification(array $bundle): array
+    {
+        $setup = $this->container->get(AccountingSetupRepository::class);
+        $jobs = $this->container->get(ImportJobRepository::class);
+        $runner = $this->container->get(AccountingHistoryReclassificationService::class);
+        $params = [
+            'bundle_id' => (int) $bundle['id'],
+            'bundle_hash' => (string) $bundle['bundle_hash'],
+            'input_hash' => (string) $bundle['input_hash'],
+            'date_from' => self::YEAR . '-06-01',
+            'date_to' => self::YEAR . '-06-30',
+            'scope_mode' => 'all',
+        ];
+        $dryJobId = $jobs->create($this->supplierId, 'accounting_history_reclassification', $params + ['dry_run' => true], $this->userId);
+        $runner->run($dryJobId);
+        $dryItems = $setup->reclassificationItems($this->supplierId, $dryJobId);
+        self::assertCount(1, $dryItems);
+        if ($dryItems[0]['status'] === 'skipped') return $dryItems;
+        self::assertSame('would_change', $dryItems[0]['status']);
+        $applyJobId = $jobs->create($this->supplierId, 'accounting_history_reclassification', $params + [
+            'dry_run' => false,
+            'dry_run_job_id' => $dryJobId,
+        ], $this->userId);
+        $runner->run($applyJobId);
+        return $setup->reclassificationItems($this->supplierId, $applyJobId);
     }
 
     public function testFixedAssetCandidateUsesProposedAnalyticAndIsNamed(): void
@@ -806,10 +994,12 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
     {
         $supplierId = $this->cloneSupplier('double_entry');
         $this->container->get(ChartOfAccountsSeeder::class)->seedForSupplier($supplierId);
+        $this->periods->create($supplierId, self::YEAR, self::YEAR . '-01-01', self::YEAR . '-12-31');
         $issue = self::YEAR . '-07-02';
         $vatRateId = (int) $this->db->pdo()->query('SELECT id FROM vat_rates ORDER BY id LIMIT 1')->fetchColumn();
 
-        foreach ([1, 2] as $index) {
+        foreach ([1, 2, 3, 4] as $index) {
+            $history = $index === 4;
             $this->db->pdo()->prepare(
                 'INSERT INTO clients
                     (supplier_id, company_name, street, city, zip, country_id, main_email,
@@ -833,7 +1023,7 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
             )->execute([
                 $supplierId,
                 $vendorId,
-                "SYN-SMALL-00{$index}",
+                $history ? 'SYN-SMALL-HIST' : "SYN-SMALL-00{$index}",
                 $issue,
                 $issue,
                 $issue,
@@ -846,9 +1036,23 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
                 'INSERT INTO purchase_invoice_items
                     (purchase_invoice_id, description, quantity, unit, unit_price_without_vat, vat_rate_id,
                      vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index,
-                     vat_classification_code, is_fixed_asset, expense_kind)
-                 VALUES (?, ?, 1, "ks", 20000, ?, 0, 20000, 0, 20000, 0, "40", 0, NULL)'
-            )->execute([$invoiceId, "Syntetický notebook {$index}", $vatRateId]);
+                     vat_classification_code, is_fixed_asset, expense_kind, expense_account_code)
+                 VALUES (?, ?, 1, "ks", 20000, ?, 0, 20000, 0, 20000, 0, "40", 0, ?, ?)'
+            )->execute([
+                $invoiceId,
+                $history ? 'Syntetická tiskárna' : "Syntetický notebook {$index}",
+                $vatRateId,
+                $history ? 'small_asset' : null,
+                $history ? '501.900' : null,
+            ]);
+            if ($history) {
+                // Katalog míří jen na analytiku, kterou firma v historii skutečně používá.
+                $this->posting->postDocument($supplierId, 'purchase_invoice', $invoiceId,
+                    $this->posting->buildFromPurchaseInvoice($supplierId, $invoiceId), [
+                        'entry_date' => $issue, 'posted' => true,
+                        'posted_at' => date('Y-m-d H:i:s'), 'posted_by' => $this->userId,
+                    ]);
+            }
         }
 
         $jobs = $this->container->get(ImportJobRepository::class);
@@ -871,8 +1075,8 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
         self::assertCount(1, $rules);
         self::assertNull($rules[0]['proposal_json']['vendor_client_id']);
         self::assertSame('notebook', $rules[0]['proposal_json']['description_contains']);
-        self::assertSame('501.200', $rules[0]['proposal_json']['target_account_code']);
-        self::assertSame(2, $rules[0]['occurrence_count']);
+        self::assertSame('501.900', $rules[0]['proposal_json']['target_account_code']);
+        self::assertSame(3, $rules[0]['occurrence_count']);
     }
 
     /** @return list<string> */

@@ -38,6 +38,8 @@ import {
   PAYROLL_QUEUE_BATCH_SIZE,
   payrollApi,
   type PayrollRegzelEnvironment,
+  type PayrollSubmissionDispatchMode,
+  type PayrollSubmissionDetail,
   type PayrollSubmissionQueueBatchItemResult,
   type PayrollSubmissionQueueItem,
   type PayrollSubmissionQueueSort,
@@ -45,12 +47,35 @@ import {
 import { usePayrollLabels } from '@/composables/usePayrollLabels'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
 import { formatDate, formatDateTime, formatPeriod, formatUtcDateTime } from '@/composables/useFormat'
+import ProductionSendConfirmDialog from '@/components/payroll/ProductionSendConfirmDialog.vue'
+import PayrollPossiblyDeliveredNotice from '@/components/payroll/PayrollPossiblyDeliveredNotice.vue'
+import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
+import PayrollDispatchModeSelect from '@/components/payroll/PayrollDispatchModeSelect.vue'
+import IsdsBatchSendMethods from '@/components/submission/IsdsBatchSendMethods.vue'
+import { dataBoxApi, type MobileKeyBatchItemResult } from '@/api/dataBox'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
 
 const props = defineProps<{ environment: PayrollRegzelEnvironment }>()
 const emit = defineEmits<{ 'update:environment': [PayrollRegzelEnvironment] }>()
 
 const { t } = useI18n()
-const { submissionAgendaLabel, submissionStatusLabel, submissionKindLabel } = usePayrollLabels()
+/*
+ * Fronta nabízí odeslání i zahození bez dalšího rozlišení práv: záložka je
+ * přístupná jen s právem zápisu k podáním a server ho u každé akce ověřuje.
+ * Potvrzení opakování se chová stejně.
+ */
+const canWrite = true
+const {
+  artifactKindLabel,
+  submissionAgendaLabel,
+  submissionStatusLabel,
+  submissionKindLabel,
+} = usePayrollLabels()
+const {
+  request: sendConfirmRequest,
+  confirmProductionSend,
+  settle: settleSendConfirm,
+} = useProductionSendConfirm()
 
 /*
  * Stránka je velká schválně: při stovce zaměstnanců je „vybrat vše" nad
@@ -85,6 +110,51 @@ const batchResult = ref<{
 const sweepResult = ref<string | null>(null)
 const sweeping = ref(false)
 
+/*
+ * Volba kanálu u řádku, kde jsou připravené oba (JMHZ: VREP i datovka).
+ * Bez volby platí `default_mode` ze serveru.
+ */
+const modeChoice = ref<Record<number, PayrollSubmissionDispatchMode>>({})
+
+function modeOf(item: PayrollSubmissionQueueItem): PayrollSubmissionDispatchMode {
+  return modeChoice.value[item.submission_id] ?? item.dispatch.default_mode
+}
+
+function setMode(item: PayrollSubmissionQueueItem, mode: PayrollSubmissionDispatchMode | null): void {
+  if (mode === null) return
+  modeChoice.value = { ...modeChoice.value, [item.submission_id]: mode }
+}
+
+/*
+ * Zprávy zařazené do odchozí fronty datové schránky, které ještě čekají na
+ * přihlášení. Zařazení samo nic neodešle — bez tohohle panelu by účetní
+ * musela hledat zprávu v Datové schránce.
+ */
+const isdsPending = ref<{
+  ids: number[]
+  transport: { automatic: boolean; channel: string; reason: string | null } | null
+} | null>(null)
+const isdsSentSummary = ref('')
+
+function continueIsds(item: PayrollSubmissionQueueItem): void {
+  if (!item.outbox) return
+  isdsSentSummary.value = ''
+  isdsPending.value = { ids: [item.outbox.id], transport: null }
+}
+
+function canContinueIsds(item: PayrollSubmissionQueueItem): boolean {
+  return item.outbox !== null && item.outbox.dispatch_state === 'ready'
+}
+
+async function onIsdsSent(results: MobileKeyBatchItemResult[]): Promise<void> {
+  isdsPending.value = null
+  isdsSentSummary.value = t('databox.send.batch.sentSummary', {
+    dispatched: results.filter(result => result.dispatched).length,
+    total: results.length,
+  })
+  await load()
+}
+
 const page = computed(() => Math.floor(offset.value / PAGE_SIZE) + 1)
 const dispatchable = computed(() => items.value.filter(item => item.dispatch.dispatchable))
 const selectedCount = computed(() => selected.value.size)
@@ -97,9 +167,15 @@ const environmentModel = computed({
   set: (value: PayrollRegzelEnvironment) => emit('update:environment', value),
 })
 
-async function load(): Promise<void> {
-  loading.value = true
-  error.value = ''
+/**
+ * `silent` = obnova na pozadí po změně v jiném okně: seznam zůstane vidět
+ * a chyba se jen předá dál, ať se obnova zkusí při dalším návratu.
+ */
+async function load(silent = false): Promise<void> {
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
   try {
     const response = await payrollApi.submissionQueue(props.environment, {
       limit: PAGE_SIZE,
@@ -121,12 +197,68 @@ async function load(): Promise<void> {
       [...selected.value].filter(id => stillSelectable.has(id)),
     )
   } catch (exception) {
+    if (silent) throw exception
     error.value = apiErrorMessage(exception, t('payroll.submissions.queue.load_failed'))
     items.value = []
     total.value = 0
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
+}
+
+/*
+ * Co přesně odchází, musí jít ověřit přímo ve frontě: rozbalený řádek ukáže
+ * soubory podání (XML) ke stažení, jméno vede na kartu zaměstnance.
+ */
+const expandedId = ref<number | null>(null)
+const expandedDetail = ref<PayrollSubmissionDetail | null>(null)
+const expandedLoading = ref(false)
+const expandedError = ref('')
+const downloadingArtifactId = ref<number | null>(null)
+
+async function toggleDetail(item: PayrollSubmissionQueueItem): Promise<void> {
+  if (expandedId.value === item.submission_id) {
+    expandedId.value = null
+    return
+  }
+  expandedId.value = item.submission_id
+  expandedDetail.value = null
+  expandedError.value = ''
+  expandedLoading.value = true
+  try {
+    expandedDetail.value = await payrollApi.submissionDetail(item.submission_id)
+  } catch (exception) {
+    expandedError.value = apiErrorMessage(
+      exception,
+      t('payroll.submissions.overview.detail_load_failed'),
+    )
+  } finally {
+    expandedLoading.value = false
+  }
+}
+
+async function downloadArtifact(
+  artifact: PayrollSubmissionDetail['artifacts'][number],
+): Promise<void> {
+  if (!expandedDetail.value || downloadingArtifactId.value !== null) return
+  expandedError.value = ''
+  downloadingArtifactId.value = artifact.id
+  try {
+    await payrollApi.downloadSubmissionArtifact(expandedDetail.value.submission.id, artifact)
+  } catch (exception) {
+    expandedError.value = apiErrorMessage(
+      exception,
+      t('payroll.submissions.overview.artifact_download_failed'),
+    )
+  } finally {
+    downloadingArtifactId.value = null
+  }
+}
+
+function personLink(item: PayrollSubmissionQueueItem): { path: string; query: { person: string } } | null {
+  return item.subject_employee_id
+    ? { path: '/payroll/people', query: { person: String(item.subject_employee_id) } }
+    : null
 }
 
 function toggle(item: PayrollSubmissionQueueItem): void {
@@ -171,6 +303,7 @@ async function sendOne(item: PayrollSubmissionQueueItem): Promise<void> {
  * a rozhodne účetní — proto to potvrzení i předvyplněný důvod.
  */
 const abandoning = ref<number | null>(null)
+const refreezeNotice = ref('')
 
 /** Zahodit smí jen podání, které úřad nepřijal — přijaté se opravuje opravným podáním. */
 const ABANDONABLE_STATUSES = ['submitted', 'processing', 'waiting_for_identity', 'rejected']
@@ -196,8 +329,56 @@ async function abandon(item: PayrollSubmissionQueueItem): Promise<void> {
 
   abandoning.value = item.submission_id
   error.value = ''
+  refreezeNotice.value = ''
   try {
-    await payrollApi.abandonSubmissionInQueue(
+    const result = await payrollApi.abandonSubmissionInQueue(
+      props.environment,
+      item.submission_id,
+      item.submission_row_version,
+      reason.trim(),
+    )
+    // Řádné podání zamítnuté zpracováním dostalo nový GUID; účetní to musí
+    // vidět, jinak by protokol k novému odeslání nepárovala s původním.
+    if (result.refreeze?.refrozen) {
+      refreezeNotice.value = t('payroll.transport_delivery.refrozen', {
+        guid: result.refreeze.submission_guid,
+        previous: result.refreeze.previous_submission_guid,
+      })
+    }
+    await load()
+  } catch (e) {
+    error.value = apiErrorMessage(e, t('payroll.submissions.queue.abandon_failed'))
+  } finally {
+    abandoning.value = null
+  }
+}
+
+/**
+ * „Zrušit přípravu": řádné měsíční hlášení je zmrazené, ale ještě se
+ * neodesílalo. Po opravě mzdy ho účetní zruší a připraví znovu z opravené
+ * revize; bez toho by musela odeslat hlášení se starými částkami a hned po
+ * přijetí poslat opravné. Odeslané hlášení se tudy zrušit nedá (server to
+ * hlídá znovu).
+ */
+const withdrawing = ref<number | null>(null)
+
+function canWithdraw(item: PayrollSubmissionQueueItem): boolean {
+  return ['JMHZ', 'JMHZ25', 'JMHZ27', 'PPZ_2026'].includes(item.agenda_code)
+    && item.submission_kind === 'regular'
+    && item.submission_status === 'ready'
+    && item.attempt === null
+}
+
+async function withdraw(item: PayrollSubmissionQueueItem): Promise<void> {
+  if (withdrawing.value !== null || abandoning.value !== null || batch.value !== null) return
+  // Potvrzení i důvod v jednom kroku: věta říká, co účetní potvrzuje.
+  const reason = window.prompt(t('payroll.submissions.queue.withdraw_prompt'), '')
+  if (reason === null || reason.trim() === '') return
+
+  withdrawing.value = item.submission_id
+  error.value = ''
+  try {
+    await payrollApi.withdrawUnsentSubmissionInQueue(
       props.environment,
       item.submission_id,
       item.submission_row_version,
@@ -205,9 +386,9 @@ async function abandon(item: PayrollSubmissionQueueItem): Promise<void> {
     )
     await load()
   } catch (e) {
-    error.value = apiErrorMessage(e, t('payroll.submissions.queue.abandon_failed'))
+    error.value = apiErrorMessage(e, t('payroll.submissions.queue.withdraw_failed'))
   } finally {
-    abandoning.value = null
+    withdrawing.value = null
   }
 }
 
@@ -219,28 +400,48 @@ async function sendMany(ids: number[]): Promise<void> {
   if (ids.length === 0 || batch.value !== null) {
     return
   }
+  const confirmed = await confirmProductionSend(
+    props.environment,
+    t('payroll.production_send.queue', { count: ids.length }),
+  )
+  if (!confirmed || batch.value !== null) return
   batchResult.value = null
+  isdsPending.value = null
+  isdsSentSummary.value = ''
   batch.value = { done: 0, totalCount: ids.length }
   let sent = 0
   let failed = 0
   const failures: PayrollSubmissionQueueBatchItemResult[] = []
+  const outboxIds: number[] = []
+  let transport: { automatic: boolean; channel: string; reason: string | null } | null = null
+  const byId = new Map(items.value.map(item => [item.submission_id, item]))
 
   try {
     for (const part of chunk(ids, PAYROLL_QUEUE_BATCH_SIZE)) {
       try {
         const response = await payrollApi.dispatchSubmissionBatch(
           props.environment,
-          part.map(id => ({
-            submission_id: id,
-            // Klíč je vázaný na JEDNU položku a jedno kliknutí. Kdyby ho
-            // sdílela celá dávka, druhá položka by se transportu jevila jako
-            // opakování první a tiše by se neodeslala.
-            idempotency_key: crypto.randomUUID(),
-          })),
+          part.map(id => {
+            const item = byId.get(id)
+            return {
+              submission_id: id,
+              // Klíč je vázaný na JEDNU položku a jedno kliknutí. Kdyby ho
+              // sdílela celá dávka, druhá položka by se transportu jevila jako
+              // opakování první a tiše by se neodeslala.
+              idempotency_key: crypto.randomUUID(),
+              ...(item ? { mode: modeOf(item) } : {}),
+            }
+          }),
         )
         sent += response.summary.sent
         failed += response.summary.failed
         failures.push(...response.results.filter(result => !result.ok))
+        for (const result of response.results) {
+          if (result.ok && result.outbox) {
+            outboxIds.push(result.outbox.id)
+            transport = result.outbox.transport
+          }
+        }
       } catch (exception) {
         // Spadlá PORCE nesmí zastavit zbytek dávky. Její položky se počítají
         // jako neúspěšné a zůstanou ve frontě k dalšímu pokusu.
@@ -262,6 +463,8 @@ async function sendMany(ids: number[]): Promise<void> {
     batch.value = null
     batchResult.value = { sent, failed, failures }
     selected.value = new Set()
+    modeChoice.value = {}
+    if (outboxIds.length > 0) isdsPending.value = { ids: outboxIds, transport }
     // Fronta se načte znovu vždy, i po chybě: neúspěšný pokus se zapíše do
     // evidence a mění to, co u řádku stojí.
     await load()
@@ -326,6 +529,10 @@ watch([agendaFilter, sort], () => {
 })
 
 void load()
+// Podání připravené nebo odeslané v jiném okně (měsíční přehled, datová
+// schránka) mění frontu; dávka a zahazování se nepřepisují pod rukama.
+useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
+  && abandoning.value === null && !sweeping.value && isdsPending.value === null, { partial: true })
 </script>
 
 <template>
@@ -362,7 +569,7 @@ void load()
               : t('payroll.submissions.queue.sweep') }}
           </span>
         </button>
-        <button type="button" :class="btnOutlineSm('neutral')" :disabled="loading" @click="load">
+        <button type="button" :class="btnOutlineSm('neutral')" :disabled="loading" @click="load()">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path :d="ICONS.cycle" />
           </svg>
@@ -373,6 +580,14 @@ void load()
 
     <div v-if="error" class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
       {{ error }}
+    </div>
+    <div
+      v-if="refreezeNotice"
+      class="rounded-lg border border-success-500/30 bg-success-50 p-3 text-sm text-success-800"
+      data-test="queue-refreeze-notice"
+      role="status"
+    >
+      {{ refreezeNotice }}
     </div>
 
     <div
@@ -424,9 +639,34 @@ void load()
       <ul v-if="batchResult.failures.length > 0" class="mt-2 space-y-1">
         <li v-for="failure in batchResult.failures" :key="failure.submission_id" class="text-xs">
           <span class="font-medium">#{{ failure.submission_id }}</span>
-          — {{ failure.message }}
+          - {{ failure.message }}
         </li>
       </ul>
+    </div>
+
+    <div
+      v-if="isdsPending && !batch"
+      class="rounded-lg border border-primary-200 bg-primary-50/40 p-3"
+      data-test="queue-isds-pending"
+    >
+      <h3 class="mb-2 text-sm font-semibold text-neutral-900">
+        {{ t('payroll.submissions.queue.isds_pending_title') }}
+      </h3>
+      <IsdsBatchSendMethods
+        :key="isdsPending.ids.join(',')"
+        :outbox-ids="isdsPending.ids"
+        :environment="environment"
+        :transport="isdsPending.transport"
+        :gateway-start="dataBoxApi.gatewayStartPayroll"
+        @sent="onIsdsSent"
+      />
+    </div>
+    <div
+      v-if="isdsSentSummary"
+      class="rounded-lg border border-success-500/30 bg-success-50 p-3 text-sm text-success-800"
+      data-test="queue-isds-sent"
+    >
+      {{ isdsSentSummary }}
     </div>
 
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -530,9 +770,8 @@ void load()
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-100">
+            <template v-for="item in items" :key="item.submission_id">
             <tr
-              v-for="item in items"
-              :key="item.submission_id"
               :class="item.deadline.is_overdue ? 'bg-rose-50/50' : ''"
               data-test="queue-row"
             >
@@ -551,15 +790,35 @@ void load()
                 <div class="font-medium text-neutral-900">
                   {{ submissionAgendaLabel(item.agenda_code) }}
                 </div>
+                <div
+                  v-if="item.registration_action"
+                  class="text-xs font-medium text-neutral-700"
+                  data-test="queue-registration-action"
+                >
+                  {{ t(`payroll.submissions.queue.registration_action.${item.registration_action}`) }}
+                </div>
                 <div v-if="item.submission_kind !== 'regular'" class="text-xs text-neutral-500">
                   {{ submissionKindLabel(item.submission_kind) }}
                 </div>
               </td>
               <td class="px-3 py-2 align-top text-neutral-700">
-                {{ item.subject_label ?? '—' }}
+                <RouterLink
+                  v-if="personLink(item)"
+                  :to="personLink(item)!"
+                  class="text-primary-700 hover:underline"
+                  data-test="queue-subject-link"
+                >
+                  {{ item.subject_label ?? t('payroll.submissions.queue.open_person') }}
+                </RouterLink>
+                <template v-else>{{ item.subject_label ?? '—' }}</template>
               </td>
               <td class="px-3 py-2 align-top whitespace-nowrap text-neutral-700">
-                {{ formatPeriod(item.period_start.slice(0, 7)) }}
+                <!-- Registrace nemá mzdové období: `period_start` je první den,
+                     kdy jde podat (u nástupu 1. 9. to byl „srpen"). Rozhoduje
+                     den události. -->
+                {{ item.registration_action
+                  ? formatDate(item.period_end)
+                  : formatPeriod(item.period_start.slice(0, 7)) }}
               </td>
               <td class="px-3 py-2 align-top whitespace-nowrap">
                 <div>{{ formatDate(item.due_on) }}</div>
@@ -597,10 +856,43 @@ void load()
                     reason: item.attempt.error_message,
                   }) }}
                 </p>
+                <PayrollPossiblyDeliveredNotice
+                  v-if="item.attempt?.status === 'possibly_delivered'"
+                  class="mt-2 max-w-xl"
+                  :environment="environment"
+                  :submission-id="item.submission_id"
+                  :error-code="item.attempt.error_code"
+                  :correlation-reference="item.attempt.correlation_reference"
+                  :can-write="canWrite"
+                  import-mode="link"
+                  @confirmed="load()"
+                />
               </td>
               <td class="px-3 py-2 align-top text-right">
                 <div class="flex flex-wrap items-center justify-end gap-2">
+                  <PayrollDispatchModeSelect
+                    v-if="item.dispatch.dispatchable"
+                    :model-value="modeOf(item)"
+                    :modes="item.dispatch.modes"
+                    :primary-mode="item.dispatch.mode"
+                    :disabled="batch !== null"
+                    @update:model-value="mode => setMode(item, mode)"
+                  />
                   <button
+                    v-if="canContinueIsds(item)"
+                    type="button"
+                    :class="btnFilledSm('primary')"
+                    :disabled="batch !== null"
+                    data-test="queue-isds-continue"
+                    @click="continueIsds(item)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.send" />
+                    </svg>
+                    <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.isds_continue') }}</span>
+                  </button>
+                  <button
+                    v-else
                     type="button"
                     :class="btnFilledSm('primary')"
                     :disabled="!item.dispatch.dispatchable || batch !== null"
@@ -612,6 +904,18 @@ void load()
                       <path :d="ICONS.send" />
                     </svg>
                     <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.send') }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    :class="btnOutlineSm('neutral')"
+                    :aria-expanded="expandedId === item.submission_id"
+                    data-test="queue-detail-toggle"
+                    @click="toggleDetail(item)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.eye" />
+                    </svg>
+                    <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.show_detail') }}</span>
                   </button>
                   <!--
                     Cesta ven z podání, které úřad nepřijal. Bez ní zůstane
@@ -633,9 +937,67 @@ void load()
                         : t('payroll.submissions.queue.abandon') }}
                     </span>
                   </button>
+                  <button
+                    v-if="canWithdraw(item)"
+                    type="button"
+                    :class="btnOutlineSm('danger')"
+                    :disabled="withdrawing !== null || abandoning !== null || batch !== null"
+                    :title="t('payroll.submissions.queue.withdraw_hint')"
+                    data-test="queue-withdraw"
+                    @click="withdraw(item)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.x" />
+                    </svg>
+                    <span class="whitespace-nowrap">
+                      {{ withdrawing === item.submission_id
+                        ? t('payroll.submissions.queue.withdrawing')
+                        : t('payroll.submissions.queue.withdraw') }}
+                    </span>
+                  </button>
                 </div>
               </td>
             </tr>
+            <tr v-if="expandedId === item.submission_id" data-test="queue-detail-row">
+              <td colspan="7" class="bg-neutral-50 px-3 py-3">
+                <p v-if="expandedLoading" class="text-sm text-neutral-500">
+                  {{ t('common.loading') }}
+                </p>
+                <p
+                  v-if="expandedError"
+                  class="mb-2 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
+                  role="alert"
+                  data-test="queue-detail-error"
+                >
+                  {{ expandedError }}
+                </p>
+                <template v-if="expandedDetail">
+                  <h4 class="text-sm font-semibold text-neutral-900">
+                    {{ t('payroll.submissions.overview.detail_artifacts', { count: expandedDetail.artifacts.length }) }}
+                  </h4>
+                  <p v-if="expandedDetail.artifacts.length === 0" class="mt-2 text-sm text-neutral-500">
+                    {{ t('payroll.submissions.overview.detail_none') }}
+                  </p>
+                  <ul v-else class="mt-2 flex flex-wrap gap-2">
+                    <li v-for="artifact in expandedDetail.artifacts" :key="artifact.id">
+                      <button
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="downloadingArtifactId !== null"
+                        data-test="queue-artifact-download"
+                        @click="downloadArtifact(artifact)"
+                      >
+                        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                          <path :d="ICONS.download" />
+                        </svg>
+                        <span class="whitespace-nowrap">{{ artifactKindLabel(artifact.artifact_kind) }}</span>
+                      </button>
+                    </li>
+                  </ul>
+                </template>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -668,7 +1030,16 @@ void load()
               <dt class="inline text-neutral-500">
                 {{ t('payroll.submissions.queue.col_subject') }}:
               </dt>
-              <dd class="inline"> {{ item.subject_label }}</dd>
+              <dd class="inline">
+                <RouterLink
+                  v-if="personLink(item)"
+                  :to="personLink(item)!"
+                  class="text-primary-700 hover:underline"
+                >
+                  {{ item.subject_label }}
+                </RouterLink>
+                <template v-else>{{ item.subject_label }}</template>
+              </dd>
             </div>
             <div>
               <dt class="inline text-neutral-500">
@@ -686,7 +1057,40 @@ void load()
           <p v-if="item.dispatch.blocked_reason" class="mt-2 text-xs text-neutral-600">
             {{ item.dispatch.blocked_reason }}
           </p>
+          <PayrollPossiblyDeliveredNotice
+            v-if="item.attempt?.status === 'possibly_delivered'"
+            class="mt-2"
+            :environment="environment"
+            :submission-id="item.submission_id"
+            :error-code="item.attempt.error_code"
+            :correlation-reference="item.attempt.correlation_reference"
+            :can-write="canWrite"
+            import-mode="link"
+            @confirmed="load()"
+          />
+          <PayrollDispatchModeSelect
+            v-if="item.dispatch.dispatchable"
+            class="mt-2"
+            :model-value="modeOf(item)"
+            :modes="item.dispatch.modes"
+            :primary-mode="item.dispatch.mode"
+            :disabled="batch !== null"
+            @update:model-value="mode => setMode(item, mode)"
+          />
           <button
+            v-if="canContinueIsds(item)"
+            type="button"
+            :class="[btnFilledSm('primary'), 'mt-3 w-full justify-center']"
+            :disabled="batch !== null"
+            @click="continueIsds(item)"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.send" />
+            </svg>
+            <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.isds_continue') }}</span>
+          </button>
+          <button
+            v-else
             type="button"
             :class="[btnFilledSm('primary'), 'mt-3 w-full justify-center']"
             :disabled="!item.dispatch.dispatchable || batch !== null"
@@ -697,6 +1101,39 @@ void load()
             </svg>
             <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.send') }}</span>
           </button>
+          <button
+            type="button"
+            :class="[btnOutlineSm('neutral'), 'mt-2 w-full justify-center']"
+            :aria-expanded="expandedId === item.submission_id"
+            @click="toggleDetail(item)"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.eye" />
+            </svg>
+            <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.show_detail') }}</span>
+          </button>
+          <div v-if="expandedId === item.submission_id" class="mt-2 text-sm">
+            <p v-if="expandedLoading" class="text-neutral-500">{{ t('common.loading') }}</p>
+            <p v-if="expandedError" class="text-danger-700" role="alert">{{ expandedError }}</p>
+            <div v-if="expandedDetail" class="flex flex-wrap gap-2">
+              <button
+                v-for="artifact in expandedDetail.artifacts"
+                :key="artifact.id"
+                type="button"
+                :class="btnOutlineSm('neutral')"
+                :disabled="downloadingArtifactId !== null"
+                @click="downloadArtifact(artifact)"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.download" />
+                </svg>
+                <span class="whitespace-nowrap">{{ artifactKindLabel(artifact.artifact_kind) }}</span>
+              </button>
+              <span v-if="expandedDetail.artifacts.length === 0" class="text-neutral-500">
+                {{ t('payroll.submissions.overview.detail_none') }}
+              </span>
+            </div>
+          </div>
           <button
             v-if="canAbandon(item)"
             type="button"
@@ -710,6 +1147,23 @@ void load()
                 : t('payroll.submissions.queue.abandon') }}
             </span>
           </button>
+          <button
+            v-if="canWithdraw(item)"
+            type="button"
+            :class="[btnOutlineSm('danger'), 'mt-2 w-full justify-center']"
+            :disabled="withdrawing !== null || abandoning !== null || batch !== null"
+            :title="t('payroll.submissions.queue.withdraw_hint')"
+            @click="withdraw(item)"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.x" />
+            </svg>
+            <span class="whitespace-nowrap">
+              {{ withdrawing === item.submission_id
+                ? t('payroll.submissions.queue.withdrawing')
+                : t('payroll.submissions.queue.withdraw') }}
+            </span>
+          </button>
         </article>
       </div>
 
@@ -721,5 +1175,11 @@ void load()
         @update:page="(value: number) => { offset = (value - 1) * PAGE_SIZE; void load() }"
       />
     </template>
+    <ProductionSendConfirmDialog
+      v-if="sendConfirmRequest"
+      :message="sendConfirmRequest.message"
+      @confirm="settleSendConfirm(true)"
+      @cancel="settleSendConfirm(false)"
+    />
   </section>
 </template>

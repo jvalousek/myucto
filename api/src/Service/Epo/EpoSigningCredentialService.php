@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Epo;
 
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Repository\EpoSigningCredentialRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use PDOException;
 
 final class EpoSigningCredentialService
@@ -16,15 +18,22 @@ final class EpoSigningCredentialService
         private readonly EpoSigningCredentialRepository $credentials,
         private readonly SecretEncryption $crypto,
         private readonly EpoCertificateInspector $certificateInspector,
+        private readonly Config $config,
     ) {}
 
     /**
      * @return list<array<string,mixed>>
      */
-    public function listOwnedForSupplier(int $ownerUserId, int $supplierId): array
+    public function listOwnedForSupplier(int $ownerUserId, int $supplierId, bool $supplierScoped = false): array
     {
-        $items = $this->credentials->listOwnedForSupplier($ownerUserId, $supplierId);
-        if ($this->crypto->validateKey() !== null || !function_exists('openssl_pkcs12_read')) {
+        $isolated = !CrossSupplierCopyPolicy::allows($this->config);
+        $supplierScoped = $supplierScoped || $isolated;
+        $items = $this->credentials->listOwnedForSupplier($ownerUserId, $supplierId, $supplierScoped);
+        if ($isolated) {
+            return array_values(array_filter($items, static fn (array $item): bool => $item['enabled_for_supplier']));
+        }
+        // Klientské GET nesmí kvůli starším metadatům dešifrovat klíč ani zapisovat.
+        if ($supplierScoped || $this->crypto->validateKey() !== null || !function_exists('openssl_pkcs12_read')) {
             return $items;
         }
         foreach ($items as &$item) {
@@ -52,6 +61,7 @@ final class EpoSigningCredentialService
         string $label,
         string $pfxBytes,
         string $pfxPassword,
+        bool $supplierScoped = false,
     ): array {
         $configurationError = $this->crypto->validateKey();
         if ($configurationError !== null) {
@@ -96,6 +106,24 @@ final class EpoSigningCredentialService
         while (openssl_error_string() !== false) {
         }
         if (!@openssl_pkcs12_read($pfxBytes, $bundle, $pfxPassword)) {
+            $errors = '';
+            while (($error = openssl_error_string()) !== false) {
+                $errors .= $error . "\n";
+            }
+            // OpenSSL 3 má šifru RC2 jen v legacy provideru; starší exporty
+            // z Windows a některých autorit ji používají. Se špatným heslem
+            // to nesouvisí a hláška o hesle by účetní poslala hledat jinde.
+            if (str_contains($errors, 'unsupported')) {
+                throw new EpoSubmissionException(
+                    'certificate_legacy_encryption',
+                    'Soubor P12/PFX používá zastaralé šifrování (RC2), které server nepodporuje. '
+                    . 'Heslo za tím není. Vyexportujte certifikát znovu se šifrováním AES '
+                    . '(ve Windows při exportu volba AES256-SHA256), nebo soubor převeďte '
+                    . 'příkazy openssl pkcs12 -in stary.pfx -legacy -nodes -out docasny.pem '
+                    . 'a openssl pkcs12 -export -in docasny.pem -out novy.pfx (docasny.pem pak smažte).',
+                    400,
+                );
+            }
             throw new EpoSubmissionException(
                 'invalid_certificate',
                 'Soubor P12/PFX nelze otevřít. Zkontrolujte soubor a jeho heslo.',
@@ -173,7 +201,8 @@ final class EpoSigningCredentialService
             }
             throw $e;
         }
-        foreach ($this->credentials->listOwnedForSupplier($ownerUserId, $supplierId) as $item) {
+        $supplierScoped = $supplierScoped || !CrossSupplierCopyPolicy::allows($this->config);
+        foreach ($this->credentials->listOwnedForSupplier($ownerUserId, $supplierId, $supplierScoped) as $item) {
             if ((int) $item['id'] === $credentialId) {
                 return $item;
             }
@@ -183,6 +212,58 @@ final class EpoSigningCredentialService
             'Certifikát byl uložen, ale nelze jej znovu načíst.',
             500,
         );
+    }
+
+    /**
+     * Jediná cesta, kudy se certifikát z trezoru maže (EPO i Elektronické podpisy).
+     *
+     * Smí jen vlastník; cizí certifikát se hlásí jako nenalezený, aby odpověď
+     * neprozradila, že existuje. Podpisový profil, přístup k datové schránce
+     * a odesílací brána ISDS smazání blokují: certifikát tam skutečně podepisuje
+     * nebo přihlašuje a tiché odpojení by se projevilo až selháním podání.
+     * Volba certifikátu pro mzdová podání se zruší v téže transakci.
+     *
+     * @return array{payroll_selections_removed:list<array{supplier_id:int,environment:string}>}
+     * @throws EpoSubmissionException
+     */
+    public function deleteOwned(int $credentialId, int $ownerUserId, int $supplierId): array
+    {
+        $result = !CrossSupplierCopyPolicy::allows($this->config)
+            && !$this->credentials->isEnabledForSupplier($credentialId, $supplierId)
+            ? ['status' => 'not_found']
+            : $this->credentials->deleteOwnedUnlessInUse($credentialId, $ownerUserId);
+        if ($result['status'] === 'not_found') {
+            throw new EpoSubmissionException(
+                'credential_not_found',
+                'Certifikát nebyl nalezen.',
+                404,
+            );
+        }
+        $usage = $result['usage'] ?? [];
+        if ($result['status'] === 'in_use') {
+            $places = [];
+            if (($usage['signing_profiles'] ?? 0) > 0) {
+                $places[] = 'podpisový profil (Systém → E-maily a certifikáty → Elektronické podpisy → Podpisové profily)';
+            }
+            if (($usage['data_box_channels'] ?? 0) > 0) {
+                $places[] = 'přístup k datové schránce (Datová schránka nebo Systém → Přístupové údaje)';
+            }
+            if (($usage['isds_gateways'] ?? 0) > 0) {
+                $places[] = 'odesílací brána ISDS (Nastavení odesílací brány)';
+            }
+            throw new EpoSubmissionException(
+                'credential_in_use',
+                'Certifikát se ještě používá: ' . implode(', ', $places) . '. Nejdříve jej tam odpojte.',
+                409,
+                [
+                    'linked_profiles_count' => (int) ($usage['signing_profiles'] ?? 0),
+                    'linked_data_box_count' => (int) ($usage['data_box_channels'] ?? 0),
+                    'linked_isds_gateway_count' => (int) ($usage['isds_gateways'] ?? 0),
+                ],
+            );
+        }
+
+        return ['payroll_selections_removed' => $result['payroll_selections_removed'] ?? []];
     }
 
     /**

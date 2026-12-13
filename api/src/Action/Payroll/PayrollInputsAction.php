@@ -18,6 +18,9 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\Component\PayrollInputPreviewService;
 use MyInvoice\Service\Payroll\Component\PayrollInputValidator;
+use MyInvoice\Service\Payroll\PayrollClosedRunGuard;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
+use MyInvoice\Service\Payroll\PayrollRunClosedException;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -33,8 +36,16 @@ final class PayrollInputsAction
         private readonly PayrollModuleAccess $access,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly PayrollHistoricalPeriodService $historicalPeriods,
+        private readonly PayrollClosedRunGuard $closedRuns,
     ) {}
 
+    /**
+     * Výpis mzdových vstupů: jeden měsíc (`period`), nebo rozsah měsíců
+     * (`period` + `period_to`) — na kartě zaměstnance se seznam čte jako
+     * historie vztahu, ne jako jeden měsíc. Se `group_by=period` se rozsah
+     * svine na řádek na měsíc.
+     */
     public function list(Request $request, Response $response): Response
     {
         if (($error = $this->authorize($request, $response, AccessLevel::READ, null, true)) !== null) {
@@ -56,7 +67,9 @@ final class PayrollInputsAction
             if ($groupBy !== null && $groupBy !== ''
                 && !in_array($groupBy, PayrollInputFilter::GROUP_BY, true)
             ) {
-                throw new \InvalidArgumentException('group_by smí být employee nebo component.');
+                throw new \InvalidArgumentException(
+                    'group_by smí být employee, component nebo period.',
+                );
             }
             $grouped = is_string($groupBy) && $groupBy !== '';
             $summary = $this->inputs->summary($supplierId, $filter);
@@ -66,7 +79,12 @@ final class PayrollInputsAction
             $groups = $grouped
                 ? $this->inputs->groups($supplierId, $filter, $groupBy, $limit, $offset)
                 : null;
-            $facets = $this->inputs->facets($supplierId, $filter->periodStart, $filter->employmentId);
+            $facets = $this->inputs->facets(
+                $supplierId,
+                $filter->periodStart,
+                $filter->employmentId,
+                $filter->periodEnd,
+            );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
@@ -86,6 +104,22 @@ final class PayrollInputsAction
             'group_total' => $groups['total'] ?? null,
             'facets' => $facets,
             'filter' => $filter->toArray(),
+            /*
+             * Koncepty za období, které vedl předchozí program, se jen OZNAČÍ.
+             * Schválit je nejde k ničemu použít — mzdový běh za takový měsíc
+             * nejde založit — ale smazat ani schovat se nesmí: jsou podkladem
+             * pro srovnávací sestavu a pro počáteční stavy kumulací.
+             *
+             * U rozsahu měsíců se za historický považuje jen výpis, který
+             * NECELÝ leží před začátkem. Kdyby stačil první měsíc rozsahu,
+             * označil by se i výpis „leden až prosinec" u firmy, která vede
+             * mzdy od června — a ta polovina roku, kterou MyÚčto počítá, by
+             * v něm zmizela pod hlavičkou historie.
+             */
+            ...$this->historicalPeriods->describe(
+                $supplierId,
+                substr($filter->periodEnd ?? $filter->periodStart, 0, 7),
+            ),
         ]);
     }
 
@@ -125,11 +159,20 @@ final class PayrollInputsAction
         // schvaluje rovnou a umí i opravu, a na všechno ostatní je
         // {@see approveBatch()}.
         try {
+            $data = $this->validator->validate($this->input($request));
+            $this->assertMonthOpen($this->currentSupplierId($request), $data);
+            // Záporná částka u složky v základech by běh zastavila až po
+            // zamknutí vstupů; odmítne se rovnou s návodem na opravu.
+            $this->inputs->assertNegativeAmountAllowed($this->currentSupplierId($request), $data);
             $input = $this->inputs->create(
                 $this->currentSupplierId($request),
-                $this->validator->validate($this->input($request)),
+                $data,
                 $this->userId($request),
             );
+        } catch (PayrollRunClosedException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), 409);
+        } catch (\MyInvoice\Service\Payroll\PayrollHourlyWageConflictException $e) {
+            return Json::error($response, $e::ERROR_CODE, $e->getMessage(), 409, $e->responseExtra());
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
@@ -260,8 +303,70 @@ final class PayrollInputsAction
     }
 
     /**
+     * Hromadné zaokrouhlení haléřových vstupů období nahoru na celé koruny,
+     * aby je přijalo měsíční hlášení (viz kontrola běhu `inputs_not_whole_crowns`).
+     * Schválené vstupy zaokrouhlí jen uživatel s právem schvalovat; uzamčené
+     * a vypočtené vstupy se vrátí v `skipped` s důvodem. Do auditu jde každá
+     * změněná částka.
+     */
+    public function roundWholeCrowns(Request $request, Response $response): Response
+    {
+        if (($error = $this->authorize($request, $response, AccessLevel::WRITE)) !== null) {
+            return $error;
+        }
+        $body = $this->input($request);
+        $supplierId = $this->currentSupplierId($request);
+        $userId = $this->userId($request);
+        try {
+            $periodStart = $this->period($body['period'] ?? null);
+            $employmentId = self::narrowingId($body, 'employment_id');
+            $result = $this->inputs->roundUpToWholeCrowns(
+                $supplierId,
+                $periodStart,
+                $employmentId,
+                RequestAuthorization::allows($request, 'payroll.approve', AccessLevel::WRITE),
+                $userId,
+            );
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        $this->logger->log(
+            'payroll.inputs.rounded_whole_crowns',
+            $userId,
+            'payroll_input',
+            null,
+            [
+                'period_start' => $periodStart,
+                'employment_id' => $employmentId,
+                'rounded' => array_map(
+                    static fn (array $row): array => [
+                        'id' => $row['id'],
+                        'from_minor' => $row['from_minor'],
+                        'to_minor' => $row['to_minor'],
+                    ],
+                    $result['rounded'],
+                ),
+                'skipped_count' => count($result['skipped']),
+            ],
+            $this->ipMatcher->clientIpFromRequest($this->serverParams($request)),
+            $request->getHeaderLine('User-Agent'),
+            $supplierId,
+        );
+
+        return Json::ok($response, $result);
+    }
+
+    /**
      * Filtr hromadné akce: `period` + volitelné `filter` (tytéž klíče jako
      * výpis). Starší tvar `{period, employment_id}` platí dál.
+     *
+     * Rozsah období (`period_to`) se tudy VĚDOMĚ nepustí a odmítne se jako
+     * chyba vstupu. Hromadné schválení a zrušení jede přes `approveByFilter()` /
+     * `cancelByFilter()`, tedy přes všechny koncepty odpovídající filtru —
+     * s rozsahem by jedno kliknutí sáhlo i na uzavřené měsíce, které uživatel
+     * má na obrazovce jen jako historii. Tiché ignorování by bylo horší než
+     * odmítnutí: prohlížeč by poslal rozsah, dostal 200 a nikde by se
+     * nedozvěděl, že se zpracoval jediný měsíc.
      *
      * @param array<string,mixed> $body
      */
@@ -272,6 +377,14 @@ final class PayrollInputsAction
             throw new \InvalidArgumentException('filter musí být objekt.');
         }
         /** @var array<string,mixed> $filter */
+        foreach ([$body['period_to'] ?? null, $filter['period_to'] ?? null] as $periodTo) {
+            if ($periodTo !== null && $periodTo !== '') {
+                throw new \InvalidArgumentException(
+                    'Hromadná akce jede vždy nad jedním obdobím; period_to tu není '
+                    . 'podporované.',
+                );
+            }
+        }
         if (!array_key_exists('employment_id', $filter) && array_key_exists('employment_id', $body)) {
             $filter['employment_id'] = $body['employment_id'];
         }
@@ -337,13 +450,28 @@ final class PayrollInputsAction
             );
         }
         unset($body['row_version']);
+        $supplierId = $this->currentSupplierId($request);
+        $id = (int) ($args['id'] ?? 0);
+        $current = $this->inputs->find($supplierId, $id);
+        if ($current === null) {
+            return Json::error($response, 'not_found', 'Mzdový vstup nebyl nalezen.', 404);
+        }
         try {
+            $data = $this->validator->validate([...self::storedInputBody($current), ...$body]);
+            // Uzavřený nesmí být ani měsíc, odkud vstup odchází, ani ten, kam jde.
+            $this->assertMonthOpen($supplierId, $current);
+            $this->assertMonthOpen($supplierId, $data);
+            $this->inputs->assertNegativeAmountAllowed($supplierId, $data);
             $input = $this->inputs->update(
-                $this->currentSupplierId($request),
-                (int) ($args['id'] ?? 0),
-                $this->validator->validate($body),
+                $supplierId,
+                $id,
+                $data,
                 $version,
             );
+        } catch (PayrollRunClosedException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), 409);
+        } catch (\MyInvoice\Service\Payroll\PayrollHourlyWageConflictException $e) {
+            return Json::error($response, $e::ERROR_CODE, $e->getMessage(), 409, $e->responseExtra());
         } catch (\InvalidArgumentException|\DomainException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         } catch (PayrollInputConflictException $e) {
@@ -356,6 +484,32 @@ final class PayrollInputsAction
         }
         $this->audit($request, 'payroll.input.updated', $input);
         return Json::ok($response, ['input' => $input]);
+    }
+
+    /**
+     * Uložený vstup v tvaru těla požadavku — úprava přebírá, co klient
+     * neposlal. `source_kind` se neskládá: úprava ho stejně bere z uloženého
+     * původu ({@see PayrollInputRepository::update()}).
+     *
+     * @param array<string,mixed> $current
+     * @return array<string,mixed>
+     */
+    private static function storedInputBody(array $current): array
+    {
+        $month = static fn (mixed $date): ?string => is_string($date) && $date !== ''
+            ? substr($date, 0, 7)
+            : null;
+
+        return [
+            'employee_id' => $current['employee_id'] ?? null,
+            'employment_id' => $current['employment_id'] ?? null,
+            'component_id' => $current['component_id'] ?? null,
+            'period' => $month($current['period_start'] ?? null),
+            'source_period' => $month($current['source_period_start'] ?? null),
+            'amount_minor' => $current['amount_minor'] ?? null,
+            'quantity_milliunits' => $current['quantity_milliunits'] ?? null,
+            'external_id' => $current['external_id'] ?? null,
+        ];
     }
 
     /**
@@ -382,14 +536,28 @@ final class PayrollInputsAction
                 422,
             );
         }
-        try {
-            $input = $this->inputs->cancel(
-                $this->currentSupplierId($request),
-                (int) ($args['id'] ?? 0),
-                $version,
+        $supplierId = $this->currentSupplierId($request);
+        $id = (int) ($args['id'] ?? 0);
+        $current = $this->inputs->find($supplierId, $id);
+        // Schválený vstup (ještě mimo běh) smí zrušit ten, kdo smí schvalovat —
+        // stejné pravidlo jako u přepsání v rychlém zadávání.
+        $approved = ($current['status'] ?? null) === 'approved';
+        if ($approved && !RequestAuthorization::allows($request, 'payroll.approve', AccessLevel::WRITE)) {
+            return Json::error(
+                $response,
+                'input_state_conflict',
+                'Schválený mzdový vstup může zrušit jen uživatel s právem schvalovat mzdy.',
+                409,
             );
+        }
+        try {
+            $input = $approved
+                ? $this->inputs->cancelApproved($supplierId, $id, $version)
+                : $this->inputs->cancel($supplierId, $id, $version);
         } catch (PayrollInputCancellationException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), 409);
+        } catch (\DomainException $e) {
+            return Json::error($response, 'input_state_conflict', $e->getMessage(), 409);
         } catch (PayrollInputConflictException $e) {
             return Json::error($response, 'row_version_conflict', $e->getMessage(), 409, [
                 'current_row_version' => $e->currentVersion,
@@ -425,12 +593,18 @@ final class PayrollInputsAction
             );
         }
         try {
+            $current = $this->inputs->find($this->currentSupplierId($request), (int) ($args['id'] ?? 0));
+            if ($current !== null) {
+                $this->assertMonthOpen($this->currentSupplierId($request), $current);
+            }
             $input = $this->inputs->approve(
                 $this->currentSupplierId($request),
                 (int) ($args['id'] ?? 0),
                 $version,
                 $this->userId($request),
             );
+        } catch (PayrollRunClosedException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), 409);
         } catch (PayrollInputApprovalException $e) {
             return Json::error(
                 $response,
@@ -511,6 +685,23 @@ final class PayrollInputsAction
         return Json::ok($response, ['input' => $input]);
     }
 
+    /**
+     * Ruční vstup do měsíce, za který je mzda vztahu uzavřená, se odmítá.
+     * Automatické cesty (materializace absencí, ukončení vztahu, převzetí)
+     * jdou přímo přes repozitář a mají vlastní pravidla.
+     *
+     * @param array<string,mixed> $input
+     */
+    private function assertMonthOpen(int $supplierId, array $input): void
+    {
+        $period = $input['period_start'] ?? null;
+        $employmentId = $input['employment_id'] ?? null;
+        if (!is_string($period) || $period === '' || !is_numeric($employmentId)) {
+            return;
+        }
+        $this->closedRuns->assertOpen($supplierId, $period, (int) $employmentId);
+    }
+
     private function authorize(
         Request $request,
         Response $response,
@@ -518,7 +709,7 @@ final class PayrollInputsAction
         ?string $permissionOverride = null,
         bool $allowBearer = false,
     ): ?Response {
-        if (!$allowBearer && !RequestAuthorization::isSessionAuth($request)) {
+        if (!$allowBearer && !RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

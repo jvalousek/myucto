@@ -16,6 +16,10 @@ use MyInvoice\Service\Accounting\Cash\CashDocumentService;
 use MyInvoice\Service\Accounting\Cash\CashRegisterService;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Bank\EmailNoticeReconciler;
+use MyInvoice\Service\Bank\GpcParser;
+use MyInvoice\Service\Bank\StatementImporter;
+use MyInvoice\Service\Bank\StatementMatcher;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -55,6 +59,396 @@ final class ArchiveRestoreRoundTripTest extends TestCase
     /** @var list<int> */
     private array $cleanupSuppliers = [];
 
+    public function testOtherItemScheduleAndInstallmentsSurviveArchiveRoundTrip(): void
+    {
+        $this->db->pdo()->prepare("UPDATE supplier SET accounting_mode = 'double_entry' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $container = Bootstrap::buildContainer();
+        $items = $container->get(\MyInvoice\Service\Accounting\OtherItemService::class);
+        $plans = $container->get(\MyInvoice\Service\Accounting\OtherItemScheduleService::class);
+        $partnerId = $this->client();
+        $source = $items->create($this->supplierId, [
+            'side' => 'payable', 'kind' => 'rent', 'title' => 'Syntetický archivní nájem',
+            'issued_on' => '2097-01-01', 'due_on' => '2097-01-20',
+            'currency' => 'CZK', 'amount' => 1200, 'counter_account_code' => '518',
+            'partner_id' => $partnerId,
+        ], $this->userId);
+        $posted = $items->post($this->supplierId, (int) $source['id'], $this->userId);
+        $plans->setInstallments($this->supplierId, (int) $source['id'], [
+            ['due_on' => '2097-01-20', 'amount' => 500],
+            ['due_on' => '2097-02-20', 'amount' => 700],
+        ]);
+        $schedule = $plans->create($this->supplierId, (int) $source['id'], ['frequency' => 'monthly'], $this->userId);
+        self::assertCount(2, $plans->generate($this->supplierId, (int) $schedule['id'], '2097-03-01', $this->userId)['created_ids']);
+
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO bank_statements (supplier_id, file_name, file_hash, account_number, statement_date, currency)
+            VALUES (?, ?, ?, ?, ?, ?)')->execute([
+            $this->supplierId, 'synteticky-archivni-vypis', hash('sha256', uniqid('', true)),
+            '1000000005/0100', '2097-01-20', 'CZK',
+        ]);
+        $statementId = (int) $pdo->lastInsertId();
+        $pdo->prepare('INSERT INTO bank_transactions (statement_id, posted_at, amount, currency)
+            VALUES (?, ?, ?, ?)')->execute([$statementId, '2097-01-20', -500, 'CZK']);
+        $transactionId = (int) $pdo->lastInsertId();
+        $pdo->prepare('INSERT INTO other_item_allocations
+            (supplier_id, other_item_id, bank_transaction_id, amount, payment_on)
+            VALUES (?,?,?,?,?)')->execute([$this->supplierId, $source['id'], $transactionId, 500, '2097-01-20']);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $report = $this->restore->restore($path);
+        $newSid = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+        foreach (['other_items' => 3, 'other_item_schedules' => 1,
+                  'other_item_schedule_occurrences' => 3, 'other_item_installments' => 2,
+                  'other_item_allocations' => 1] as $table => $expected) {
+            $stmt = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE supplier_id = ?");
+            $stmt->execute([$newSid]);
+            self::assertSame($expected, (int) $stmt->fetchColumn(), $table);
+        }
+        $stmt = $pdo->prepare("SELECT oi.id, oi.journal_entry_id, je.source_id
+            FROM other_items oi JOIN journal_entries je ON je.id = oi.journal_entry_id
+            WHERE oi.supplier_id = ? AND oi.status = 'posted'");
+        $stmt->execute([$newSid]);
+        $restored = $stmt->fetch(PDO::FETCH_ASSOC);
+        self::assertIsArray($restored);
+        self::assertNotEquals($source['id'], $restored['id']);
+        self::assertNotEquals($posted['journal_entry_id'], $restored['journal_entry_id']);
+        self::assertSame((int) $restored['id'], (int) $restored['source_id']);
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM other_item_schedule_occurrences o
+            JOIN other_item_schedules s ON s.id = o.schedule_id AND s.supplier_id = o.supplier_id
+            JOIN other_items i ON i.id = o.item_id AND i.supplier_id = o.supplier_id
+            WHERE o.supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertSame(3, (int) $stmt->fetchColumn());
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM bank_statements WHERE supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertSame(1, (int) $stmt->fetchColumn(), 'bank_statements');
+        $stmt = $pdo->prepare('SELECT bank_transaction_id FROM other_item_allocations WHERE supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertGreaterThan(0, (int) $stmt->fetchColumn(), 'bank_transaction_id');
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM other_item_allocations a
+            JOIN other_items i ON i.id = a.other_item_id AND i.supplier_id = a.supplier_id
+            JOIN bank_transactions bt ON bt.id = a.bank_transaction_id
+            JOIN bank_statements bs ON bs.id = bt.statement_id AND bs.supplier_id = a.supplier_id
+            WHERE a.supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertSame(1, (int) $stmt->fetchColumn());
+        $restoredSchedule = (int) $pdo->query('SELECT id FROM other_item_schedules WHERE supplier_id = ' . $newSid)->fetchColumn();
+        $restoredPartner = (int) $pdo->query('SELECT id FROM clients WHERE supplier_id = ' . $newSid)->fetchColumn();
+        self::assertNotSame($partnerId, $restoredPartner);
+        $generated = $plans->generate($newSid, $restoredSchedule, '2097-04-01', $this->userId);
+        self::assertCount(1, $generated['created_ids']);
+        $item = $items->get($newSid, (int) $generated['created_ids'][0]);
+        self::assertSame($restoredPartner, (int) $item['partner_id']);
+    }
+
+    public function testOtherItemKindIsRemappedOnItemsAndScheduleTemplate(): void
+    {
+        $container = Bootstrap::buildContainer();
+        $kinds = $container->get(\MyInvoice\Service\Accounting\OtherItemKindService::class);
+        $items = $container->get(\MyInvoice\Service\Accounting\OtherItemService::class);
+        $plans = $container->get(\MyInvoice\Service\Accounting\OtherItemScheduleService::class);
+        $this->db->pdo()->prepare("UPDATE supplier SET accounting_mode = 'tax_evidence' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $kind = $kinds->create($this->supplierId, ['side' => 'payable', 'name' => 'Syntetické nájemné'], $this->userId);
+        $source = $items->create($this->supplierId, [
+            'side' => 'payable', 'kind_id' => $kind['id'], 'title' => 'Syntetický archivní nájem druhu',
+            'issued_on' => '2097-01-01', 'due_on' => '2097-01-20', 'currency' => 'CZK', 'amount' => 900,
+        ], $this->userId);
+        $items->post($this->supplierId, (int) $source['id'], $this->userId);
+        $plans->create($this->supplierId, (int) $source['id'], ['frequency' => 'monthly'], $this->userId);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $newSid = (int) $this->restore->restore($path)['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+
+        $restoredKind = array_values(array_filter($kinds->list($newSid), static fn (array $k): bool => !$k['builtin']));
+        self::assertCount(1, $restoredKind);
+        self::assertNotSame((int) $kind['id'], $restoredKind[0]['id']);
+        $pdo = $this->db->pdo();
+        $schedule = (int) $pdo->query('SELECT id FROM other_item_schedules WHERE supplier_id = ' . $newSid)->fetchColumn();
+        $generated = $plans->generate($newSid, $schedule, '2097-02-01', $this->userId);
+        self::assertCount(1, $generated['created_ids']);
+        foreach ($items->list($newSid, ['status' => 'all'], 1, 10)['items'] as $item) {
+            self::assertSame($restoredKind[0]['id'], (int) $item['kind_id'], (string) $item['title']);
+        }
+    }
+
+    public function testInternalDocumentsSurviveArchiveRoundTrip(): void
+    {
+        $this->db->pdo()->prepare("UPDATE supplier SET accounting_mode = 'double_entry' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $service = Bootstrap::buildContainer()->get(\MyInvoice\Service\Accounting\InternalDocumentService::class);
+        $lines = [
+            ['account_code' => '518', 'side' => 'debit', 'amount' => 700],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 700],
+        ];
+        $posted = $service->create($this->supplierId, ['kind' => 'correction', 'title' => 'Syntetická oprava',
+            'document_date' => '2097-02-01', 'lines' => $lines], $this->userId);
+        $posted = $service->post($this->supplierId, (int) $posted['id'], ['user_id' => $this->userId]);
+        $pdo = $this->db->pdo();
+        $invoiceId = $this->saleInvoice('97001', $this->client(), 700);
+        $service->create($this->supplierId, ['kind' => 'offset', 'title' => 'Syntetický koncept',
+            'document_date' => '2097-02-02', 'lines' => $lines,
+            'document_links' => [['doc_type' => 'invoice', 'doc_id' => $invoiceId]]], $this->userId);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $report = $this->restore->restore($path);
+        $newSid = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM internal_document_lines WHERE supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertSame(4, (int) $stmt->fetchColumn());
+        $stmt = $pdo->prepare("SELECT d.document_no, d.journal_entry_id, je.document_no AS entry_no
+            FROM internal_documents d JOIN journal_entries je ON je.id = d.journal_entry_id AND je.supplier_id = d.supplier_id
+            WHERE d.supplier_id = ? AND d.status = 'posted'");
+        $stmt->execute([$newSid]);
+        $restored = $stmt->fetch(PDO::FETCH_ASSOC);
+        self::assertIsArray($restored);
+        self::assertSame($posted['document_no'], $restored['document_no']);
+        self::assertSame($posted['document_no'], $restored['entry_no']);
+        self::assertNotEquals($posted['journal_entry_id'], (int) $restored['journal_entry_id']);
+        $stmt = $pdo->prepare("SELECT document_links_json FROM internal_documents WHERE supplier_id = ? AND status = 'draft'");
+        $stmt->execute([$newSid]);
+        $links = json_decode((string) $stmt->fetchColumn(), true);
+        self::assertSame('invoice', $links[0]['doc_type']);
+        self::assertNotSame($invoiceId, (int) $links[0]['doc_id']);
+        $stmt = $pdo->prepare('SELECT id FROM invoices WHERE supplier_id = ?');
+        $stmt->execute([$newSid]);
+        self::assertSame((int) $stmt->fetchColumn(), (int) $links[0]['doc_id']);
+    }
+
+    public function testDimensionCatalogAndFrameworkTimelineSurviveArchiveRoundTrip(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO supplier_accounting_frameworks (supplier_id, effective_from, accounting_framework) VALUES (?, '2096-01-01', 'cz_500'), (?, '2097-01-01', 'cz_504')")
+            ->execute([$this->supplierId, $this->supplierId]);
+        $pdo->prepare("INSERT INTO dimension_types (supplier_id, code, name, kind, sort_order) VALUES (?, 'ZAK', 'Zakázka', 'custom', 1), (?, 'STR', 'Středisko', 'custom', 2)")
+            ->execute([$this->supplierId, $this->supplierId]);
+        $typeId = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_id, code, name) VALUES (?, ?, 'P', 'Rodič')")->execute([$typeId, $this->supplierId]);
+        $parentId = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_id, parent_id, code, name) VALUES (?, ?, ?, 'C1', 'Dítě 1'), (?, ?, ?, 'C2', 'Dítě 2')")
+            ->execute([$typeId, $this->supplierId, $parentId, $typeId, $this->supplierId, $parentId]);
+        $snapshot = function (int $sid) use ($pdo): array {
+            $q = $pdo->prepare('SELECT effective_from, accounting_framework FROM supplier_accounting_frameworks WHERE supplier_id = ? ORDER BY effective_from');
+            $q->execute([$sid]); $frameworks = $q->fetchAll(PDO::FETCH_ASSOC);
+            $q = $pdo->prepare('SELECT code, name, kind, sort_order FROM dimension_types WHERE supplier_id = ? ORDER BY code');
+            $q->execute([$sid]); $types = $q->fetchAll(PDO::FETCH_ASSOC);
+            $q = $pdo->prepare('SELECT t.code type_code, v.code, v.name, p.code parent_code FROM dimension_values v
+                JOIN dimension_types t ON t.id = v.type_id AND t.supplier_id = v.supplier_id
+                LEFT JOIN dimension_values p ON p.id = v.parent_id AND p.supplier_id = v.supplier_id
+                WHERE v.supplier_id = ? ORDER BY t.code, v.code');
+            $q->execute([$sid]); $values = $q->fetchAll(PDO::FETCH_ASSOC);
+            return compact('frameworks', 'types', 'values');
+        };
+        $source = $snapshot($this->supplierId);
+        self::assertCount(2, $source['types']);
+        self::assertCount(3, $source['values']);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $report = $this->restore->restore($path);
+        $newSid = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+
+        self::assertSame($source, $snapshot($newSid));
+        self::assertSame($source, $snapshot($this->supplierId), 'Obnova nesmí měnit ani zdvojit číselník zdrojové firmy.');
+        $q = $pdo->prepare('SELECT COUNT(*) FROM dimension_values v LEFT JOIN dimension_types t ON t.id = v.type_id
+            LEFT JOIN dimension_values p ON p.id = v.parent_id
+            WHERE v.supplier_id = ? AND (t.supplier_id <> v.supplier_id OR (v.parent_id IS NOT NULL AND p.supplier_id <> v.supplier_id))');
+        $q->execute([$newSid]);
+        self::assertSame(0, (int) $q->fetchColumn(), 'Obnovené hodnoty nesmí odkazovat do zdrojové firmy.');
+    }
+
+    public function testDimensionAssignmentsSurviveArchiveRoundTrip(): void
+    {
+        $pdo = $this->db->pdo();
+        $fx = $this->seedDimensionAssignments();
+        $snapshot = function (int $sid) use ($pdo): array {
+            $out = [];
+            $q = $pdo->prepare("SELECT CONCAT(jel.side, ':', a.account_code) line, t.code type_code, v.code value_code, d.assignment_origin,
+                    REPLACE(d.assignment_origin_ref, CONCAT(':', (SELECT MIN(i.id) FROM invoices i WHERE i.supplier_id = d.supplier_id), ':'), ':#:') origin_ref
+                FROM journal_entry_line_dimensions d JOIN journal_entry_lines jel ON jel.id = d.line_id AND jel.supplier_id = d.supplier_id
+                JOIN chart_of_accounts a ON a.id = jel.account_id JOIN dimension_types t ON t.id = d.dimension_type_id
+                JOIN dimension_values v ON v.id = d.dimension_value_id AND v.type_id = d.dimension_type_id
+                WHERE d.supplier_id = ? ORDER BY line, type_code");
+            $q->execute([$sid]); $out['lines'] = $q->fetchAll(PDO::FETCH_ASSOC);
+            $q = $pdo->prepare("SELECT CONCAT(jel.side, ':', a.account_code) line, t.code type_code, v.code value_code, d.share
+                FROM journal_entry_line_dimension_splits d JOIN journal_entry_lines jel ON jel.id = d.line_id AND jel.supplier_id = d.supplier_id
+                JOIN chart_of_accounts a ON a.id = jel.account_id JOIN dimension_types t ON t.id = d.dimension_type_id
+                JOIN dimension_values v ON v.id = d.dimension_value_id WHERE d.supplier_id = ? ORDER BY line, type_code, value_code");
+            $q->execute([$sid]); $out['line_splits'] = $q->fetchAll(PDO::FETCH_ASSOC);
+            foreach (['document_dimensions' => 'documents', 'document_dimension_splits' => 'document_splits'] as $table => $key) {
+                $share = $table === 'document_dimension_splits' ? ', d.share' : '';
+                $q = $pdo->prepare("SELECT d.doc_type, i.varsymbol, d.item_no, t.code type_code, v.code value_code{$share},
+                        REPLACE(d.assignment_origin_ref, CONCAT(':', i.id, ':'), ':#:') origin_ref
+                    FROM {$table} d JOIN invoices i ON i.id = d.doc_id AND i.supplier_id = d.supplier_id AND d.doc_type = 'invoice'
+                    JOIN dimension_types t ON t.id = d.dimension_type_id JOIN dimension_values v ON v.id = d.dimension_value_id
+                    WHERE d.supplier_id = ? ORDER BY d.item_no, type_code, value_code");
+                $q->execute([$sid]); $out[$key] = $q->fetchAll(PDO::FETCH_ASSOC);
+            }
+            $q = $pdo->prepare('SELECT r.account_mask, t.code type_code, v.code value_code FROM dimension_account_rules r
+                JOIN dimension_types t ON t.id = r.dimension_type_id LEFT JOIN dimension_values v ON v.id = r.default_value_id WHERE r.supplier_id = ?');
+            $q->execute([$sid]); $out['rules'] = $q->fetchAll(PDO::FETCH_ASSOC);
+            $q = $pdo->prepare('SELECT c.company_name, t.code type_code, v.code value_code FROM dimension_defaults d
+                JOIN clients c ON c.id = d.client_id AND c.supplier_id = d.supplier_id
+                JOIN dimension_types t ON t.id = d.dimension_type_id JOIN dimension_values v ON v.id = d.dimension_value_id WHERE d.supplier_id = ?');
+            $q->execute([$sid]); $out['defaults'] = $q->fetchAll(PDO::FETCH_ASSOC);
+            return $out;
+        };
+        $source = $snapshot($this->supplierId);
+        self::assertCount(2, $source['lines']);
+        self::assertCount(2, $source['line_splits']);
+        self::assertCount(2, $source['documents']);
+        self::assertCount(2, $source['document_splits']);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $report = $this->restore->restore($path);
+        $newSid = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+
+        self::assertSame($source, $snapshot($newSid));
+        self::assertSame($source, $snapshot($this->supplierId), 'Obnova nesmí měnit přiřazení zdrojové firmy.');
+
+        // Sdílená hodnota skupiny se nesmí zdvojit ani přemapovat, firemní hodnoty ano.
+        $q = $pdo->prepare('SELECT COUNT(*) FROM dimension_values WHERE supplier_group_id = ?');
+        $q->execute([$fx['group']]);
+        self::assertSame(1, (int) $q->fetchColumn());
+        $q = $pdo->prepare('SELECT COUNT(*) FROM journal_entry_line_dimensions WHERE supplier_id = ? AND dimension_value_id = ?');
+        $q->execute([$newSid, $fx['shared_value']]);
+        self::assertSame(1, (int) $q->fetchColumn());
+        $q = $pdo->prepare('SELECT COUNT(*) FROM (
+                SELECT dimension_value_id FROM journal_entry_line_dimensions WHERE supplier_id = ?
+                UNION ALL SELECT dimension_value_id FROM document_dimensions WHERE supplier_id = ?
+                UNION ALL SELECT dimension_value_id FROM document_dimension_splits WHERE supplier_id = ?) a
+            JOIN dimension_values v ON v.id = a.dimension_value_id WHERE v.supplier_id = ?');
+        $q->execute([$newSid, $newSid, $newSid, $this->supplierId]);
+        self::assertSame(0, (int) $q->fetchColumn(), 'Obnovená přiřazení nesmí odkazovat na hodnoty zdrojové firmy.');
+
+        // Přiřazení k šabloně (archiv šablony nenese) se vynechá a vykáže, obnova nepadá.
+        $q = $pdo->prepare("SELECT COUNT(*) FROM document_dimensions WHERE supplier_id = ? AND doc_type = 'recurring_template'");
+        $q->execute([$newSid]);
+        self::assertSame(0, (int) $q->fetchColumn());
+        self::assertNotEmpty(array_filter($report['warnings'], static fn (string $w): bool =>
+            str_starts_with($w, 'document_dimensions: 1×') && str_contains($w, 'recurring_template')));
+        self::assertSame(2, $report['counts']['document_dimensions']);
+    }
+
+    public function testUnmatchedBankTransactionOfOwnStatementSurvivesWithDimensions(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO dimension_types (supplier_id, code, name, kind) VALUES (?, 'STR', 'Středisko', 'cost_center')")->execute([$this->supplierId]);
+        $type = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_id, code, name) VALUES (?, ?, 'S1', 'Jedna')")->execute([$type, $this->supplierId]);
+        $value = (int) $pdo->lastInsertId();
+        $statementId = $this->bankStatement(bin2hex(random_bytes(16)));
+        // Pohyb bez párování na fakturu (např. poplatek zaúčtovaný přímo do nákladů).
+        $pdo->prepare('INSERT INTO bank_transactions (statement_id, posted_at, amount, currency, variable_symbol) VALUES (?, ?, -250, "CZK", "97300")')
+            ->execute([$statementId, self::YEAR . '-06-18']);
+        $txId = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO document_dimensions (supplier_id, doc_type, doc_id, item_no, dimension_type_id, dimension_value_id) VALUES (?, 'bank_transaction', ?, 0, ?, ?)")
+            ->execute([$this->supplierId, $txId, $type, $value]);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+        $report = $this->restore->restore($path);
+        $newSid = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSid;
+
+        $q = $pdo->prepare("SELECT bt.variable_symbol, bt.amount, v.code FROM document_dimensions d
+            JOIN bank_transactions bt ON bt.id = d.doc_id JOIN bank_statements bs ON bs.id = bt.statement_id AND bs.supplier_id = d.supplier_id
+            JOIN dimension_values v ON v.id = d.dimension_value_id
+            WHERE d.supplier_id = ? AND d.doc_type = 'bank_transaction'");
+        $q->execute([$newSid]);
+        self::assertSame([['variable_symbol' => '97300', 'amount' => '-250.00', 'code' => 'S1']], $q->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    public function testRestoreFailsWhenSharedDimensionValueDiffersInTargetInstance(): void
+    {
+        $pdo = $this->db->pdo();
+        $fx = $this->seedDimensionAssignments();
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $path = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $path;
+
+        // Cílová instance má pod stejným id jinou hodnotu skupiny.
+        $pdo->prepare("UPDATE dimension_values SET code = 'JINA' WHERE id = ?")->execute([$fx['shared_value']]);
+        try {
+            $this->restore->restore($path);
+            self::fail('Obnova s odlišnými sdílenými dimenzemi musí skončit chybou.');
+        } catch (\MyInvoice\Service\Accounting\Archive\RestoreException $e) {
+            self::assertStringContainsString('sdílené dimenze skupiny firem', $e->getMessage());
+            self::assertStringContainsString('„G1"', $e->getMessage());
+        }
+    }
+
+    /**
+     * Firma ve skupině: vlastní typ STR (S1, S2), sdílený typ skupiny PRJ (G1). Ruční zápis
+     * 518/321 s dimenzemi řádků i rozpadem na podíly, faktura s dimenzemi hlavičky i položky,
+     * přiřazení k šabloně mimo archiv, pravidlo účtu a výchozí dimenze klienta.
+     *
+     * @return array{group:int, shared_value:int}
+     */
+    private function seedDimensionAssignments(): array
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'double_entry' WHERE id = ?")->execute([$this->supplierId]);
+        $pdo->exec("INSERT INTO supplier_groups (name) VALUES ('Syntetická skupina')");
+        $group = (int) $pdo->lastInsertId();
+        $pdo->prepare('UPDATE supplier SET supplier_group_id = ? WHERE id = ?')->execute([$group, $this->supplierId]);
+        $pdo->prepare("INSERT INTO dimension_types (supplier_group_id, code, name, kind) VALUES (?, 'PRJ', 'Projekt skupiny', 'project')")->execute([$group]);
+        $sharedType = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_group_id, code, name) VALUES (?, ?, 'G1', 'Sdílený projekt')")->execute([$sharedType, $group]);
+        $sharedValue = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_types (supplier_id, code, name, kind) VALUES (?, 'STR', 'Středisko', 'cost_center')")->execute([$this->supplierId]);
+        $type = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_id, code, name) VALUES (?, ?, 'S1', 'Jedna')")->execute([$type, $this->supplierId]);
+        $s1 = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO dimension_values (type_id, supplier_id, code, name) VALUES (?, ?, 'S2', 'Dvě')")->execute([$type, $this->supplierId]);
+        $s2 = (int) $pdo->lastInsertId();
+
+        $this->manual(1000, '518', '321');
+        $q = $pdo->prepare('SELECT jel.side, jel.id FROM journal_entry_lines jel WHERE jel.supplier_id = ?');
+        $q->execute([$this->supplierId]);
+        $lines = $q->fetchAll(PDO::FETCH_KEY_PAIR);
+        $clientId = $this->client();
+        $invoiceId = $this->saleInvoice('97101', $clientId, 1000);
+
+        $jeld = $pdo->prepare('INSERT INTO journal_entry_line_dimensions (line_id, dimension_type_id, supplier_id, dimension_value_id, assignment_origin, assignment_origin_ref) VALUES (?, ?, ?, ?, ?, ?)');
+        $jeld->execute([$lines['debit'], $type, $this->supplierId, $s1, 'explicit', 'document:invoice:' . $invoiceId . ':0']);
+        $jeld->execute([$lines['debit'], $sharedType, $this->supplierId, $sharedValue, 'unknown', null]);
+        $jelds = $pdo->prepare('INSERT INTO journal_entry_line_dimension_splits (line_id, dimension_type_id, dimension_value_id, supplier_id, share) VALUES (?, ?, ?, ?, ?)');
+        $jelds->execute([$lines['credit'], $type, $s1, $this->supplierId, '0.4000000000']);
+        $jelds->execute([$lines['credit'], $type, $s2, $this->supplierId, '0.6000000000']);
+
+        $dd = $pdo->prepare('INSERT INTO document_dimensions (supplier_id, doc_type, doc_id, item_no, dimension_type_id, dimension_value_id, assignment_origin, assignment_origin_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+        $dd->execute([$this->supplierId, 'invoice', $invoiceId, 0, $type, $s2, 'explicit', 'document:invoice:' . $invoiceId . ':0']);
+        $dd->execute([$this->supplierId, 'invoice', $invoiceId, 0, $sharedType, $sharedValue, 'unknown', null]);
+        $dd->execute([$this->supplierId, 'recurring_template', 987654321, 0, $type, $s1, 'unknown', null]);
+        $dds = $pdo->prepare('INSERT INTO document_dimension_splits (supplier_id, doc_type, doc_id, item_no, dimension_type_id, dimension_value_id, share) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        $dds->execute([$this->supplierId, 'invoice', $invoiceId, 1, $type, $s1, '0.5000000000']);
+        $dds->execute([$this->supplierId, 'invoice', $invoiceId, 1, $type, $s2, '0.5000000000']);
+
+        $pdo->prepare("INSERT INTO dimension_account_rules (supplier_id, dimension_type_id, account_mask, enforcement, default_value_id) VALUES (?, ?, '5', 'warning', ?)")
+            ->execute([$this->supplierId, $type, $s1]);
+        $pdo->prepare('INSERT INTO dimension_defaults (supplier_id, client_id, dimension_type_id, dimension_value_id) VALUES (?, ?, ?, ?)')
+            ->execute([$this->supplierId, $clientId, $type, $s2]);
+        return ['group' => $group, 'shared_value' => $sharedValue];
+    }
+
     protected function setUp(): void
     {
         $rootDir = dirname(__DIR__, 4);
@@ -62,7 +456,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db         = $c->get(Connection::class);
             $this->archive    = $c->get(ArchiveService::class);
             $this->restore    = $c->get(ArchiveRestoreService::class);
@@ -133,12 +527,34 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         }
     }
 
+    /** Rozdělení výsledku z počátečních stavů prvního roku nese klíč 6e12 + id období; obnova ho přemapuje. */
+    public function testOpeningProfitDistributionKeySurvivesArchiveRoundTrip(): void
+    {
+        $period = (int) $this->periods->findByYear($this->supplierId, self::YEAR)['id'];
+        $this->posting->postDocument($this->supplierId, 'profit_distribution', \MyInvoice\Service\Accounting\Closing\ClosingSourceId::openingProfitDistribution($period), [
+            ['account_code' => '431', 'side' => 'debit', 'amount' => 700],
+            ['account_code' => '428', 'side' => 'credit', 'amount' => 700],
+        ], ['entry_date' => self::YEAR . '-03-01', 'posted_by' => $this->userId]);
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $zip = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $zip;
+        $report = $this->restore->restore($zip);
+        $newSupplier = (int) $report['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSupplier;
+
+        $newPeriod = (int) $this->periods->findByYear($newSupplier, self::YEAR)['id'];
+        self::assertNotSame($period, $newPeriod);
+        $stmt = $this->db->pdo()->prepare("SELECT source_id FROM journal_entries WHERE supplier_id = ? AND source_type = 'profit_distribution'");
+        $stmt->execute([$newSupplier]);
+        self::assertSame(\MyInvoice\Service\Accounting\Closing\ClosingSourceId::openingProfitDistribution($newPeriod), (int) $stmt->fetchColumn());
+    }
+
     public function testProvisionSourceAndClosingStateSurviveArchiveRoundTrip(): void
     {
         $invoice = $this->saleInvoice('TEST-PROVISION', $this->client(), 50000);
         $period = (int) $this->periods->findByYear($this->supplierId, self::YEAR)['id'];
         $next = (int) $this->periods->findByYear($this->supplierId, self::YEAR + 1)['id'];
-        $repository = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\ClosingRepository::class);
+        $repository = Bootstrap::buildContainer()->get(\MyInvoice\Repository\ClosingRepository::class);
         $this->posting->postDocument($this->supplierId, 'provision', $invoice, [
             ['account_code' => '558', 'side' => 'debit', 'amount' => 10000],
             ['account_code' => '391', 'side' => 'credit', 'amount' => 10000],
@@ -181,7 +597,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $pdo = $this->db->pdo();
         $sid = $this->supplierId;
         $pdo->prepare('UPDATE supplier SET stock_enabled = 1 WHERE id = ?')->execute([$sid]);
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = Bootstrap::buildContainer();
         $warehouse = $container->get(\MyInvoice\Repository\WarehouseRepository::class)->insert($sid, ['code' => 'ARCHIVE', 'name' => 'Archiv', 'is_active' => true, 'is_default' => true]);
         $items = [];
         foreach (['COMPONENT', 'PRODUCT', 'SET', 'TRACKED'] as $sku) {
@@ -196,7 +612,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $documents->post($sid, $tracked['id'], $this->userId);
         $documents->reverse($sid, $tracked['id'], [], $this->userId);
         $receipt = $documents->create($sid, ['doc_type' => 'receipt', 'origin' => 'manual', 'description' => 'Syntetický archivní příjem', 'warehouse_id' => $warehouse, 'doc_date' => date('Y-m-d', strtotime('-2 days')),
-            'lines' => [['stock_item_id' => $items['COMPONENT'], 'qty' => '10', 'unit_cost' => '5']]], $this->userId);
+            'lines' => [['stock_item_id' => $items['COMPONENT'], 'qty' => '10', 'unit_cost' => '5', 'location_id' => $location]]], $this->userId);
         $documents->post($sid, $receipt['id'], $this->userId);
         $definition = ['components' => [['item_id' => $items['COMPONENT'], 'quantity' => '2']]];
         $container->get(\MyInvoice\Service\Eshop\Sets\ProductSetService::class)->save($sid, $items['SET'], 0, $definition);
@@ -211,8 +627,9 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $pdo->prepare('INSERT INTO invoice_items (invoice_id, description, quantity, unit_price_without_vat, total_without_vat, total_vat, total_with_vat, stock_item_id, warehouse_id, vat_rate_id, vat_rate_snapshot) VALUES (?, ?, 1, 10, 10, 0, 10, ?, ?, ?, 0)')
             ->execute([$invoiceId, 'Syntetická archivní položka', $items['COMPONENT'], $warehouse, $vatRateId]);
         $invoiceItemId = (int) $pdo->lastInsertId();
+        $pdo->prepare('INSERT INTO stock_receipt_invoice_links (supplier_id, document_id, line_no, invoice_id) VALUES (?, ?, 1, ?)')->execute([$sid, $receipt['id'], $invoiceId]);
         $source = $documents->create($sid, ['doc_type' => 'issue', 'origin' => 'manual', 'description' => 'Syntetický archivní výdej', 'warehouse_id' => $warehouse, 'doc_date' => date('Y-m-d'), 'invoice_id' => $invoiceId,
-            'lines' => [['stock_item_id' => $items['COMPONENT'], 'qty' => '1', 'invoice_item_id' => $invoiceItemId]]], $this->userId);
+            'lines' => [['stock_item_id' => $items['COMPONENT'], 'qty' => '1', 'invoice_item_id' => $invoiceItemId, 'location_id' => $location]]], $this->userId);
         $fulfillment = $container->get(\MyInvoice\Service\Stock\FulfillmentService::class);
         $task = $fulfillment->createTask($sid, 'stock_issue_draft', (string) $source['id'], $this->userId);
         $fulfillment->scan($sid, $task['id'], ['client_operation_id' => 'archive-scan-001', 'code' => 'COMPONENT', 'quantity' => '1'], $this->userId, false);
@@ -244,6 +661,14 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $newSid = (int) $report['new_supplier_id'];
         $this->cleanupSuppliers[] = $newSid;
         $restoredItems = $pdo->query('SELECT sku, id FROM stock_items WHERE supplier_id = ' . $newSid)->fetchAll(PDO::FETCH_KEY_PAIR);
+        $locationBalances = $container->get(\MyInvoice\Repository\StockLocationRepository::class);
+        $located = $locationBalances->balances($newSid, null, (int) $restoredItems['COMPONENT'], null, 5, 0)['rows'];
+        self::assertCount(1, $located);
+        self::assertNotSame($location, $located[0]['location_id']);
+        self::assertSame('5.000', $located[0]['quantity']);
+        self::assertSame([(int) $restoredItems['COMPONENT'] => '5.000'], $locationBalances->quantitiesAt(
+            $newSid, $located[0]['warehouse_id'], $located[0]['location_id'], date('Y-m-d'),
+        ));
         $restoredOrder = $container->get(\MyInvoice\Service\Stock\SalesOrderService::class)->detail($newSid, $orderUuid);
         self::assertNotNull($restoredOrder);
         self::assertSame('1.000', $restoredOrder['reservations'][0]['remaining_qty']);
@@ -268,6 +693,8 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $restoredTask = $fulfillment->find($newSid, (int) $newTask['id']);
         self::assertSame((int) $restoredItems['COMPONENT'], $restoredTask['lines'][0]['component_snapshot']['stock_item_id']);
         $restoredInvoiceItem = $pdo->query('SELECT ii.id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.supplier_id = ' . $newSid)->fetchColumn();
+        $link = $pdo->query('SELECT l.line_no, d.description, i.supplier_id AS invoice_supplier FROM stock_receipt_invoice_links l JOIN stock_documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id JOIN invoices i ON i.id = l.invoice_id WHERE l.supplier_id = ' . $newSid)->fetchAll(PDO::FETCH_ASSOC);
+        self::assertSame([['line_no' => 1, 'description' => 'Syntetický archivní příjem', 'invoice_supplier' => $newSid]], array_map(static fn (array $row): array => ['line_no' => (int) $row['line_no'], 'description' => $row['description'], 'invoice_supplier' => (int) $row['invoice_supplier']], $link));
         self::assertNotSame($invoiceItemId, (int) $restoredInvoiceItem);
         self::assertSame((int) $restoredInvoiceItem, (int) $restoredTask['lines'][0]['component_snapshot']['invoice_item_id']);
         $newAssembly = $pdo->query('SELECT * FROM product_assemblies WHERE supplier_id = ' . $newSid)->fetch(PDO::FETCH_ASSOC);
@@ -292,7 +719,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $attribute = (int) $pdo->lastInsertId();
         $pdo->prepare("INSERT INTO stock_attribute_options (supplier_id, attribute_id, code, label) VALUES (?, ?, 'S', 'S')")->execute([$sid, $attribute]);
         $option = (int) $pdo->lastInsertId();
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = Bootstrap::buildContainer();
         $masters = $container->get(\MyInvoice\Service\Eshop\ProductMasterService::class);
         $master = $masters->create($sid, ['name' => 'Archiv variant', 'axis_attribute_ids' => [$attribute], 'i18n' => [['locale' => 'cs', 'name' => 'Sdílený název']]]);
         $pdo->prepare("INSERT INTO stock_items (supplier_id, sku, name, unit) VALUES (?, 'ARCHIVE-VARIANT', 'Varianta', 'ks')")->execute([$sid]);
@@ -351,6 +778,10 @@ final class ArchiveRestoreRoundTripTest extends TestCase
             "INSERT INTO clients (supplier_id, company_name, street, city, zip, country_id, main_email, language, currency_default_id, price_level_id)
              VALUES (?, 'Odběratel Gold', 'Test 1', 'Praha', '11000', ?, 'gold@example.test', 'cs', ?, ?)"
         )->execute([$sid, $czId, $this->currencyId, $level]);
+        $clientId = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO invoices (supplier_id, client_id, invoice_type, issue_date, due_date, currency_id, created_by, status, note_above_items, price_level_id)
+                       VALUES (?, ?, 'invoice', '2099-06-01', '2099-06-15', ?, ?, 'draft', 'Doklad s hladinou', ?)")
+            ->execute([$sid, $clientId, $this->currencyId, $this->userId, $level]);
 
         $meta = $this->archive->export($sid, $this->userId);
         $path = $this->archive->filePath($sid, $meta);
@@ -367,6 +798,11 @@ final class ArchiveRestoreRoundTripTest extends TestCase
             $newLevel,
             $idOf("SELECT price_level_id FROM clients WHERE supplier_id = {$newSid} AND company_name = 'Odběratel Gold'"),
             'Odběratel míří na hladinu OBNOVENÉ firmy.',
+        );
+        self::assertSame(
+            $newLevel,
+            $idOf("SELECT price_level_id FROM invoices WHERE supplier_id = {$newSid} AND note_above_items = 'Doklad s hladinou'"),
+            'Hladina zvolená na dokladu míří na hladinu OBNOVENÉ firmy.',
         );
         $rules = $pdo->query("SELECT match_type, match_id, price_level_id FROM stock_price_level_rules WHERE supplier_id = {$newSid} ORDER BY id")
             ->fetchAll(PDO::FETCH_ASSOC);
@@ -386,6 +822,15 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         // Deník: 2 ruční zápisy (source_id NULL)
         $this->manual(1000.00, '311', '602');
         $this->manual(250.00, '518', '321');
+        $this->posting->postDocument($sid, 'manual', null, [
+            ['account_code' => '518', 'side' => 'debit', 'amount' => 25.00, 'is_red_storno' => true],
+            ['account_code' => '321', 'side' => 'credit', 'amount' => 25.00, 'is_red_storno' => true],
+        ], [
+            'entry_date' => self::YEAR . '-02-01',
+            'description' => 'Syntetické červené storno',
+            'posted' => true,
+            'posted_by' => $this->userId,
+        ]);
 
         // Pokladna: registr + prodej s DPH (source_type='cash') + převod
         $reg = $this->registers->create($sid, ['name' => 'Pokladna', 'account_code' => '211', 'is_default' => true]);
@@ -410,10 +855,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         // Majetek: zařazení do užívání (source_type='asset') + roční odpis (source_type='depreciation')
         $assetSeeded = $this->seedAsset();
 
-        // Banka: bank_statements/bank_transactions NEMAJÍ supplier_id (jsou tenant jen
-        // tranzitivně, přes payment_matches / matched_invoice_id) — přesně případ, který
-        // adversariální review (2026-07) označilo za kriticky nebezpečný (tichý cross-tenant
-        // odkaz při chybějícím remapu).
+        // Bankovní výpis má přímého vlastníka, transakce ho dědí přes statement_id.
         $bankHash = bin2hex(random_bytes(32));
         $bankInvoiceId = $this->saleInvoice('FV-2097-2', $clientId, 5000.00);
         $oldStatementId = $this->bankStatement($bankHash);
@@ -434,15 +876,6 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $this->tempFiles[] = $zipPath;
         self::assertFileExists($zipPath);
 
-        // Originální bank_statements řádek smaž PO exportu (cascade smaže i
-        // bank_transactions/payment_matches originálu) — jinak by find-or-create dedup
-        // (stejný file_hash, cíleně přidaný proti UNIQUE kolizi, viz importBankStatement)
-        // vždy „úspěšně" namapoval na PŮVODNÍ (dosud existující) řádek i BEZ opraveného
-        // remapu, a test by tak neodlišil opravený kód od chybného (oba by dali stejné
-        // číslo). Smazáním se vynutí, že restore MUSÍ vložit genuinně NOVÝ řádek — pokud
-        // by byl FK ponechán na starém (smazaném) id, INSERT by tvrdě spadl na FK constraint.
-        $this->db->pdo()->exec('DELETE FROM bank_statements WHERE id = ' . $oldStatementId);
-
         $report = $this->restore->restore($zipPath);
         $newSid = (int) $report['new_supplier_id'];
         $this->cleanupSuppliers[] = $newSid;
@@ -461,6 +894,9 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         foreach ($origCounts as $key => $val) {
             self::assertSame($val, $newCounts[$key], "Agregát '{$key}' se po obnově shoduje ({$val}).");
         }
+        self::assertSame(2, (int) $this->db->pdo()->query(
+            "SELECT COUNT(*) FROM journal_entry_lines WHERE supplier_id = {$newSid} AND is_red_storno = 1"
+        )->fetchColumn(), 'Příznak červeného storna přežil export i obnovu.');
 
         // 3) source_type='cash' zápisy míří na cash_documents NOVÉ firmy (deferred remap)
         $orphanCash = (int) $this->db->pdo()->query(
@@ -501,10 +937,8 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $newSup = $this->db->pdo()->query("SELECT company_name, ic FROM supplier WHERE id = {$newSid}")->fetch(PDO::FETCH_ASSOC);
         self::assertSame('12345678', (string) $newSup['ic']);
 
-        // 8) KRITICKÉ (adversariální review): bank_transactions/bank_statements nemají
-        // supplier_id — musí se přesto remapovat na NOVÁ id (jinak by po obnově do běžící
-        // instance tiše ukazovaly na bankovní data PŮVODNÍ firmy; ON DELETE CASCADE by pak
-        // smazání výpisu originálu smazalo i "obnovenou" transakci/párování).
+        // 8) Výpis i pohyb obnovené firmy musí dostat vlastní id a výpis nového vlastníka.
+        // Sdílení by při smazání originálu zrušilo i obnovené párování.
         $newMatch = $this->db->pdo()->query(
             "SELECT bank_transaction_id FROM payment_matches WHERE supplier_id = {$newSid}"
         )->fetch(PDO::FETCH_ASSOC);
@@ -518,6 +952,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         self::assertNotFalse($newBt, 'Nová bankovní transakce existuje.');
         $newStatementId = (int) $newBt['statement_id'];
         self::assertNotSame($oldStatementId, $newStatementId, 'bank_transactions.statement_id po obnově NEukazuje na starý (cizí) výpis.');
+        self::assertSame($newSid, (int) $this->db->pdo()->query('SELECT supplier_id FROM bank_statements WHERE id = ' . $newStatementId)->fetchColumn());
 
         $stStmt = $this->db->pdo()->prepare('SELECT file_hash FROM bank_statements WHERE id = ?');
         $stStmt->execute([$newStatementId]);
@@ -528,11 +963,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         )->fetchColumn();
         self::assertSame($newBankInvoiceId, (int) $newBt['matched_invoice_id'], 'bank_transactions.matched_invoice_id ukazuje na fakturu NOVÉ firmy.');
 
-        // 9) Dedup pojistka: bank_statements je celoinstanční content-addressed tabulka
-        // (UNIQUE file_hash) — restore STEJNÉHO archivu podruhé (simulace obnovy do běžící
-        // instance, kde stejný výpis díky prvnímu restoru z kroku 8 už existuje) nesmí
-        // spadnout na UNIQUE constraint a musí sdílet TENTÝŽ řádek (find-or-create), ne
-        // selhat celou transakcí.
+        // 9) Každá další obnova vytváří novou firmu a vlastní výpis se stejným obsahem.
         $hashStmt = $this->db->pdo()->prepare('SELECT COUNT(*) FROM bank_statements WHERE file_hash = ?');
         $hashStmt->execute([$bankHash]);
         $countBefore = (int) $hashStmt->fetchColumn();
@@ -544,7 +975,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
 
         $hashStmt->execute([$bankHash]);
         $countAfter = (int) $hashStmt->fetchColumn();
-        self::assertSame($countBefore, $countAfter, 'Druhá obnova sdílí existující bank_statements řádek (dedup dle file_hash), nevytváří duplicitu.');
+        self::assertSame($countBefore + 1, $countAfter, 'Další firma má vlastní výpis stejného souboru.');
 
         $match2 = $this->db->pdo()->query(
             "SELECT bank_transaction_id FROM payment_matches WHERE supplier_id = {$newSid2}"
@@ -553,7 +984,83 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         $bt2 = $this->db->pdo()->query(
             'SELECT statement_id FROM bank_transactions WHERE id = ' . (int) $match2['bank_transaction_id']
         )->fetch(PDO::FETCH_ASSOC);
-        self::assertSame($newStatementId, (int) $bt2['statement_id'], 'Třetí firma sdílí stejný dedupovaný bank_statements řádek jako druhá.');
+        self::assertNotSame($newStatementId, (int) $bt2['statement_id'], 'Třetí firma nemá sdílet výpis druhé firmy.');
+        self::assertSame($newSid2, (int) $this->db->pdo()->query('SELECT supplier_id FROM bank_statements WHERE id = ' . (int) $bt2['statement_id'])->fetchColumn());
+    }
+
+    public function testRestoredPdfMovementIsRecognizedInOverlappingImport(): void
+    {
+        $this->assertRestoredPdfMovementIsRecognized(false);
+    }
+
+    public function testLegacyArchiveWithoutPortableFingerprintRecognizesOverlappingImport(): void
+    {
+        $this->assertRestoredPdfMovementIsRecognized(true);
+    }
+
+    private function assertRestoredPdfMovementIsRecognized(bool $legacyArchive): void
+    {
+        $this->db->pdo()->prepare('UPDATE currencies SET account_number = ?, bank_code = ? WHERE id = ?')
+            ->execute(['1000000005', '0100', $this->currencyId]);
+        $matcher = $this->createStub(StatementMatcher::class);
+        $matcher->method('matchBatch')->willReturn([]);
+        $importer = new StatementImporter(
+            $this->db,
+            new GpcParser(),
+            $matcher,
+            $this->createStub(EmailNoticeReconciler::class),
+        );
+        $parsed = [
+            'header' => [
+                'account_number' => '1000000005', 'statement_number' => '001',
+                'statement_date' => self::YEAR . '-06-18', 'prev_balance' => 0,
+                'curr_balance' => 5000, 'credit_total' => 5000, 'debit_total' => 0,
+            ],
+            'transactions' => [[
+                'posted_at' => self::YEAR . '-06-18', 'amount' => 5000,
+                'currency' => 'CZK', 'variable_symbol' => '20970002',
+                'constant_symbol' => null, 'specific_symbol' => null,
+                'counterparty_account' => null, 'counterparty_bank' => null,
+                'counterparty_name' => 'Synthetic payer',
+                'description' => 'Synthetic receipt', 'bank_ref' => 'SYNTHETIC-ARCHIVE-1',
+            ]],
+        ];
+        $first = $importer->importParsedPdf($parsed, 'synthetic-pdf-first', 'first.pdf', $this->userId, $this->currencyId);
+        self::assertSame(1, $first['transactions']);
+        $tx = (int) $this->db->pdo()->query('SELECT id FROM bank_transactions WHERE statement_id = ' . (int) $first['statement_id'])->fetchColumn();
+        $invoice = $this->saleInvoice('FV-2097-PDF', $this->client(), 5000);
+        $this->db->pdo()->prepare('UPDATE bank_transactions SET matched_invoice_id = ? WHERE id = ?')->execute([$invoice, $tx]);
+        $this->paymentMatch($tx, $invoice, 5000);
+
+        $meta = $this->archive->export($this->supplierId, $this->userId);
+        $zip = $this->archive->filePath($this->supplierId, $meta);
+        $this->tempFiles[] = $zip;
+        if ($legacyArchive) {
+            $archive = new \ZipArchive();
+            self::assertTrue($archive->open($zip) === true);
+            $rows = array_filter(explode("\n", (string) $archive->getFromName('bank_transactions.jsonl')));
+            self::assertCount(1, $rows);
+            $row = json_decode((string) reset($rows), true, 512, JSON_THROW_ON_ERROR);
+            $row['import_fingerprint'] = $row['portable_fingerprint'];
+            unset($row['portable_fingerprint']);
+            $jsonl = json_encode($row, JSON_THROW_ON_ERROR) . "\n";
+            $manifest = json_decode((string) $archive->getFromName('manifest.json'), true, 512, JSON_THROW_ON_ERROR);
+            $manifest['schema_version'] = '1881_credit_card_accounts.sql';
+            $manifest['tables']['bank_transactions']['sha256'] = hash('sha256', $jsonl);
+            self::assertTrue($archive->addFromString('bank_transactions.jsonl', $jsonl));
+            self::assertTrue($archive->addFromString('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)));
+            self::assertTrue($archive->close());
+        }
+        $newSupplier = (int) $this->restore->restore($zip)['new_supplier_id'];
+        $this->cleanupSuppliers[] = $newSupplier;
+        $currency = (int) $this->db->pdo()->query('SELECT default_currency_id FROM supplier WHERE id = ' . $newSupplier)->fetchColumn();
+        $restored = (int) $this->db->pdo()->query('SELECT COUNT(*) FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id WHERE bs.supplier_id = ' . $newSupplier)->fetchColumn();
+        self::assertSame(1, $restored);
+
+        $overlap = $importer->importParsedPdf($parsed, 'synthetic-pdf-overlap', 'overlap.pdf', $this->userId, $currency);
+        self::assertSame(0, $overlap['transactions']);
+        self::assertSame(1, $overlap['skipped_duplicates']);
+        self::assertSame(1, (int) $this->db->pdo()->query('SELECT COUNT(*) FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id WHERE bs.supplier_id = ' . $newSupplier)->fetchColumn());
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
@@ -620,11 +1127,11 @@ final class ArchiveRestoreRoundTripTest extends TestCase
     {
         $stmt = $this->db->pdo()->prepare(
             'INSERT INTO bank_statements
-                (file_name, file_hash, account_number, bank_code, currency, statement_date,
+                (supplier_id, file_name, file_hash, account_number, bank_code, currency, statement_date,
                  prev_balance, curr_balance, credit_total, debit_total, transaction_count)
-             VALUES (?, ?, "1234567890/0100", "0100", "CZK", ?, 0, 5000, 5000, 0, 1)'
+             VALUES (?, ?, ?, "1234567890/0100", "0100", "CZK", ?, 0, 5000, 5000, 0, 1)'
         );
-        $stmt->execute(['vypis-' . $hash . '.gpc', $hash, self::YEAR . '-06-18']);
+        $stmt->execute([$this->supplierId, 'vypis-' . $hash . '.gpc', $hash, self::YEAR . '-06-18']);
         return (int) $this->db->pdo()->lastInsertId();
     }
 
@@ -665,7 +1172,7 @@ final class ArchiveRestoreRoundTripTest extends TestCase
         }
         // agregát částek pro shodu obsahu, ne jen počtu
         $out['jel_debit_halere'] = (int) round(100 * (float) $this->db->pdo()->query(
-            "SELECT COALESCE(SUM(amount),0) FROM journal_entry_lines WHERE supplier_id = {$sid} AND side = 'debit'"
+            "SELECT COALESCE(SUM(signed_amount),0) FROM journal_entry_lines WHERE supplier_id = {$sid} AND side = 'debit'"
         )->fetchColumn());
         return $out;
     }
@@ -675,8 +1182,8 @@ final class ArchiveRestoreRoundTripTest extends TestCase
     {
         $rows = $this->db->pdo()->query(
             "SELECT je.period_id,
-                    SUM(CASE WHEN jel.side='debit' THEN jel.amount ELSE 0 END)
-                  - SUM(CASE WHEN jel.side='credit' THEN jel.amount ELSE 0 END) AS diff
+                    SUM(CASE WHEN jel.side='debit' THEN jel.signed_amount ELSE 0 END)
+                  - SUM(CASE WHEN jel.side='credit' THEN jel.signed_amount ELSE 0 END) AS diff
                FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id
               WHERE je.supplier_id = {$sid} AND je.posted_at IS NOT NULL
               GROUP BY je.period_id"

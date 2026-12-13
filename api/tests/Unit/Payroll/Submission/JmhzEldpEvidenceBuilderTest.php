@@ -61,6 +61,173 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame('1++', $snapshot->payload['eldp_sections'][0]['code']);
     }
 
+    /**
+     * Kód D (činnost po dovršení důchodového věku) skládá měsíční hlášení
+     * stejným pravidlem jako roční evidenční list. Bez potvrzených důchodových
+     * údajů zůstává „++" a snapshot se nemění. Předčasný starobní důchod
+     * kód D nezakládá (Zadání ELDP12 v1.04, údaj 20; CIS Kód ELDP „1D+ …
+     * výdělečná čin. po dovršení důchodového věku").
+     */
+    public function testPensionAgeCodeDIsComposedByTheSharedRule(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $source = $this->source();
+
+        $plain = $builder->build(7, 101, $source, $this->confirmation());
+        self::assertSame('1++', $plain->payload['eldp_sections'][0]['code']);
+        self::assertArrayNotHasKey('pension_age_code_from', $plain->payload['source_evidence']);
+
+        $reached = [...$source, 'pension_status' => ['pension_age_reached_on' => '2026-03-15', 'early_pension_from' => null]];
+        $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $reached);
+        self::assertSame('1D+', $confirmation['code']);
+        $snapshot = $builder->build(7, 101, $reached, $confirmation);
+        self::assertSame('1D+', $snapshot->payload['eldp_sections'][0]['code']);
+        self::assertSame('2026-03-15', $snapshot->payload['source_evidence']['pension_age_code_from']);
+
+        // Předčasný důchodce před dovršením věku má běžný kód; D se u něj nepřijme.
+        $early = [...$source, 'pension_status' => ['pension_age_reached_on' => '2027-01-01', 'early_pension_from' => '2026-07-01']];
+        self::assertSame('1++', $builder->deriveOrdinaryConfirmation(7, 101, $early)['code']);
+        $earlySnapshot = $builder->build(7, 101, $early, $this->confirmation());
+        self::assertSame('1++', $earlySnapshot->payload['eldp_sections'][0]['code']);
+        try {
+            $builder->build(7, 101, $early, ['code' => '1D+'] + $this->confirmation());
+            self::fail('Kód D u předčasného důchodce před dovršením věku se nesmí přijmout.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_code_activity_mismatch', $exception->validationCode);
+        }
+
+        // Dovršení věku až po měsíci hlášení: kód se nemění.
+        $later = [...$source, 'pension_status' => ['pension_age_reached_on' => '2026-08-01', 'early_pension_from' => null]];
+        self::assertSame('1++', $builder->deriveOrdinaryConfirmation(7, 101, $later)['code']);
+
+        // Předčasný důchod uprostřed měsíce sekci nedělí, kód se nemění.
+        $earlyMid = [...$source, 'pension_status' => ['pension_age_reached_on' => '2027-01-01', 'early_pension_from' => '2026-07-16']];
+        self::assertSame('1++', $builder->deriveOrdinaryConfirmation(7, 101, $earlyMid)['code']);
+    }
+
+    /**
+     * Pravidla podání JMHZ 1.4.5, kap. 4: změní-li se kód ELDP v měsíci, má
+     * každý kód vlastní záznam. Dovršení důchodového věku 16. 7. dělí měsíc na
+     * 1++ (1.–15. 7., 15 dnů) a 1D+ (16.–31. 7., 16 dnů). Kontrola 59 (3. část)
+     * dává sekci před dovršením základ 0 a celý základ sekci D.
+     */
+    public function testPensionAgeReachedMidMonthSplitsTheMonthIntoTwoSections(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $mid = [...$this->source(), 'pension_status' => [
+            'pension_age_reached_on' => '2026-07-16',
+            'early_pension_from' => null,
+        ]];
+
+        $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $mid);
+        self::assertSame('1D+', $confirmation['code']);
+        self::assertSame(31, $confirmation['insurance_days']);
+        $sections = $builder->build(7, 101, $mid, $confirmation)->payload['eldp_sections'];
+
+        self::assertSame(
+            [
+                ['1++', '2026-07-01', '2026-07-15', 15, 0],
+                ['1D+', '2026-07-16', '2026-07-31', 16, 10_000],
+            ],
+            array_map(
+                static fn (array $section): array => [
+                    $section['code'],
+                    $section['valid_from'],
+                    $section['valid_to'],
+                    $section['insurance_days'],
+                    $section['assessment_base_czk'],
+                ],
+                $sections,
+            ),
+        );
+        self::assertSame([1, 2], array_column($sections, 'ordinal'));
+        self::assertSame([0, 0], array_column($sections, 'excluded_days_total'));
+    }
+
+    /**
+     * Poživatel předčasného starobního důchodu, který dovrší důchodový věk
+     * 16. 7.: kód D začíná dovršením věku (předčasný důchod ho nezakládá),
+     * takže se měsíc dělí stejně jako u kohokoli jiného.
+     */
+    public function testEarlyPensionerReachingPensionAgeMidMonthSplitsTheMonth(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $mid = [...$this->source(), 'pension_status' => [
+            'pension_age_reached_on' => '2026-07-16',
+            'early_pension_from' => '2024-03-01',
+        ]];
+
+        $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $mid);
+        self::assertSame('1D+', $confirmation['code']);
+        self::assertSame(31, $confirmation['insurance_days']);
+        self::assertFalse($confirmation['in04_active']);
+        $sections = $builder->build(7, 101, $mid, $confirmation)->payload['eldp_sections'];
+
+        self::assertSame(['1++', '1D+'], array_column($sections, 'code'));
+        self::assertSame(['2026-07-15', '2026-07-31'], array_column($sections, 'valid_to'));
+        self::assertSame([15, 16], array_column($sections, 'insurance_days'));
+        self::assertSame([0, 10_000], array_column($sections, 'assessment_base_czk'));
+    }
+
+    /**
+     * Po dovršení důchodového věku bez starobního důchodu tvoří omluvné
+     * důvody i volno bez náhrady odečítané doby a IN04 (10375, 10462–10469)
+     * je povinná (Pokyny MH 1.4.14, ID 10375 a 10466). Otcovská 13.–26. 7.
+     * je 14 dnů vyloučené doby (10362) i odečtené doby (10466); dny pojištění
+     * jsou interval minus odečtené doby, 31 − 14 = 17 (kontrola 309).
+     * Předčasný důchodce před dovršením věku kód D nemá a otcovská je u něj
+     * jen vyloučená doba.
+     */
+    public function testPensionAgeMonthWithPaternityReportsDeductedDays(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $paternity = $this->absenceSource('paternity', '2026-07-13', '2026-07-26', [
+            'paternity_millihours' => 80_000,
+        ]);
+
+        $reached = [...$paternity, 'pension_status' => [
+            'pension_age_reached_on' => '2026-03-15',
+            'early_pension_from' => null,
+        ]];
+        $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $reached);
+        self::assertSame('1D+', $confirmation['code']);
+        self::assertSame(17, $confirmation['insurance_days']);
+        self::assertTrue($confirmation['in04_active']);
+        $snapshot = $builder->build(7, 101, $reached, $confirmation);
+        $section = $snapshot->payload['eldp_sections'][0];
+        self::assertSame(17, $section['insurance_days']);
+        self::assertSame(14, $section['excluded_days_total']);
+        self::assertSame(14, $section['deducted_days_total']);
+        self::assertSame(['otcovska' => 14], $section['deducted_days']);
+        self::assertTrue($snapshot->payload['confirmation']['in04_active']);
+
+        // Dny i IN04 se odvozují; potvrzení se starým tvarem neprojde.
+        foreach ([
+            [31, true, 'jmhz_eldp_days_mismatch'],
+            [17, false, 'jmhz_eldp_interaction_unsupported'],
+        ] as [$days, $in04, $expected]) {
+            try {
+                $builder->build(7, 101, $reached, ['insurance_days' => $days, 'in04_active' => $in04] + $confirmation);
+                self::fail("Potvrzení s {$days} dny a IN04 = " . var_export($in04, true) . ' nesmí projít.');
+            } catch (JmhzEldpEvidenceException $exception) {
+                self::assertSame($expected, $exception->validationCode);
+            }
+        }
+
+        $early = [...$paternity, 'pension_status' => [
+            'pension_age_reached_on' => '2027-01-01',
+            'early_pension_from' => '2026-03-01',
+        ]];
+        $earlyConfirmation = $builder->deriveOrdinaryConfirmation(7, 101, $early);
+        self::assertSame(31, $earlyConfirmation['insurance_days']);
+        self::assertFalse($earlyConfirmation['in04_active']);
+        $snapshot = $builder->build(7, 101, $early, $earlyConfirmation);
+        self::assertSame('1++', $snapshot->payload['eldp_sections'][0]['code']);
+        self::assertSame(14, $snapshot->payload['eldp_sections'][0]['excluded_days_total']);
+        self::assertNull($snapshot->payload['eldp_sections'][0]['deducted_days_total']);
+        self::assertArrayNotHasKey('deducted_days', $snapshot->payload['eldp_sections'][0]);
+    }
+
     public function testRejectsOffByOneCalendarDay(): void
     {
         $confirmation = $this->confirmation();
@@ -455,9 +622,10 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame(25, $section['excluded_days']['penezitaPomocMaterstvi']);
         self::assertSame(25, $section['excluded_days_total']);
         self::assertSame('2026-07-31', $section['excluded_days_provenance'][0]['counted_to']);
-        // Předporodní PPM zakládá dny s vyplacenou dávkou, které zaměstnavatel
-        // nezná, takže rozpad § 18 odst. 7 zůstává neuvedený (10357 > 0).
-        self::assertNull($section['section18_days_total']);
+        // Dny peněžité pomoci v mateřství jsou vyloučené dny § 18 odst. 7
+        // s vyplacenou dávkou (10475), stejně je vykazují jiné mzdové systémy.
+        self::assertSame(25, $section['section18_days_total']);
+        self::assertSame(25, $section['section18_days']['vyplaceniDavek']);
     }
 
     /**
@@ -486,15 +654,34 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame(0, $section['excluded_days']['penezitaPomocMaterstvi']);
     }
 
-    public function testBirthMonthWithoutIncomeStops(): void
+    /**
+     * Měsíc porodu bez příjmu: tvar, který ČSSZ přijala v řádném i opravném
+     * hlášení jiného systému — celý měsíc je dobou pojištění (10356),
+     * vyloučenou dobou 10357 = 10359 jsou dny před porodem a celý měsíc je
+     * vyloučenými dny s vyplacenou dávkou (10475).
+     */
+    public function testBirthMonthWithoutIncomeIsReportedAsInsuredMonth(): void
     {
+        $builder = new JmhzEldpEvidenceBuilder();
         $source = $this->withZeroAssessmentBase(
             $this->maternitySource('2026-06-01', '2026-12-31', '2026-07-20', '2026-07-15', 176_000),
         );
 
-        $this->expectException(JmhzEldpEvidenceException::class);
-        $this->expectExceptionMessage('§ 11 odst. 2');
-        (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(7, 101, $source);
+        $section = $builder->build(
+            7,
+            101,
+            $source,
+            $builder->deriveOrdinaryConfirmation(7, 101, $source),
+        )->payload['eldp_sections'][0];
+
+        self::assertSame('1++', $section['code']);
+        self::assertSame(31, $section['insurance_days']);
+        self::assertSame(0, $section['assessment_base_czk']);
+        // 1.–14. 7. před porodem 15. 7.
+        self::assertSame(14, $section['excluded_days_total']);
+        self::assertSame(14, $section['excluded_days']['penezitaPomocMaterstvi']);
+        self::assertSame(31, $section['section18_days_total']);
+        self::assertSame(31, $section['section18_days']['vyplaceniDavek']);
     }
 
     /** Bez dne porodu nerozhodne měsíc, který sahá na očekávaný den porodu. */
@@ -503,7 +690,7 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         $source = $this->maternitySource('2026-06-01', '2026-12-31', '2026-07-20', null, 176_000);
 
         $this->expectException(JmhzEldpEvidenceException::class);
-        $this->expectExceptionMessage('vyloučené doby');
+        $this->expectExceptionMessage('den porodu');
         $builder = new JmhzEldpEvidenceBuilder();
         $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source));
     }
@@ -662,8 +849,9 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
 
     /**
      * Rodičovská ve formě celého měsíce bez příjmu je týž případ § 11
-     * odst. 2. Rozpad § 18 se pro ni z podkladů odvodit nedá, takže zůstává
-     * neuvedený (viz EldpExcludedPeriodDeriver::deriveSection18()).
+     * odst. 2. Její dny jsou vyloučenými dny § 18 odst. 7 v 10473 (Pokyny
+     * MPSV k vyplnění MH 1.4.13 ji tam jmenují výslovně), stejně jako celý
+     * měsíc neplaceného volna výš.
      */
     public function testWholeMonthOfParentalLeaveIsReportedAsZeroInsuranceDays(): void
     {
@@ -685,7 +873,39 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame(0, $section['insurance_days']);
         self::assertSame('1++', $section['code']);
         self::assertSame(0, $section['assessment_base_czk']);
-        self::assertNull($section['section18_days_total']);
+        self::assertSame(31, $section['section18_days_total']);
+        self::assertSame(31, $section['section18_days']['omluvenaNepritomnost']);
+    }
+
+    /**
+     * Na rodičovské není zaměstnanec v evidenčním stavu (10265), souhrn proto
+     * nese nulu. Souhrn potvrzený dřív s celým trváním vztahu (31) projde
+     * tak, jak byl potvrzen; jiný počet dní ne.
+     */
+    public function testEvidenceDaysOfParentalLeaveMonthExcludeTheLeave(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $build = function (int $evidenceDays) use ($builder): void {
+            $source = $this->withZeroAssessmentBase($this->absenceSource(
+                'parental',
+                '2026-07-01',
+                '2026-07-31',
+                ['parental_millihours' => 160_000],
+            ));
+            $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+            self::assertIsArray($input);
+            $input['people'][0]['employments'][0]['time_month']['jmhz_work_summary']
+                ['values']['evidence_days'] = $evidenceDays;
+            $source = $this->withInput($source, $input);
+            $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source));
+        };
+
+        $build(0);
+        $build(31);
+
+        $this->expectException(JmhzEldpEvidenceException::class);
+        $this->expectExceptionMessage('Pracovní souhrn');
+        $build(15);
     }
 
     /**
@@ -720,27 +940,350 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame(31, $section['excluded_days']['docasNeschopnost']);
     }
 
-    public function testMonthWithoutIncomeMixingExcusedAndIncomeLessAbsenceStops(): void
+    /**
+     * Příloha č. 3 Všeobecných zásad ELDP bod a) a kontrola 59 část 2: nemoc
+     * po celý měsíc a v měsíci zúčtovaný příjem — krytí, vyloučená doba se
+     * nevykáže. Hodiny nemoci v pracovním souhrnu přitom zůstávají doložené.
+     * Dřív měsíc odešel s 31 vyloučenými dny a nenulovým základem.
+     */
+    public function testWholeMonthOfSicknessWithIncomeIsCoveredByIncome(): void
     {
-        $source = $this->withZeroAssessmentBase($this->absenceSource(
-            'unpaid_leave',
+        $builder = new JmhzEldpEvidenceBuilder();
+        $source = $this->absenceSource(
+            'dpn',
             '2026-07-01',
-            '2026-07-15',
-            ['unpaid_leave_millihours' => 88_000],
-        ));
+            '2026-07-31',
+            [
+                'dpn_with_employer_compensation_millihours' => 80_000,
+                'dpn_without_employer_compensation_millihours' => 104_000,
+            ],
+            paidMillihours: 80_000,
+        );
+        $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($input);
+        $input['people'][0]['employments'][0]['absences'][0] += [
+            'compensation_window_from' => '2026-07-01',
+            'compensation_window_to' => '2026-07-14',
+            'insurance_eligibility_confirmed' => true,
+        ];
+        $source = $this->withInput($source, $input);
+
+        $section = $builder->build(
+            7,
+            101,
+            $source,
+            $builder->deriveOrdinaryConfirmation(7, 101, $source),
+        )->payload['eldp_sections'][0];
+
+        self::assertSame(31, $section['insurance_days']);
+        self::assertSame(10_000, $section['assessment_base_czk']);
+        self::assertSame(0, $section['excluded_days_total']);
+        self::assertSame(31, $section['section18_days_total']);
+    }
+
+    /**
+     * § 38 odst. 4 písm. h) zákona č. 582/1991 Sb. a logický test 39: měsíc
+     * s kódem D a nemocí má odečtené doby a vyloučené doby leží uvnitř nich.
+     * Dřív měsíc zastavil; teď nese stejný počet dnů jako vyloučená doba
+     * z téhož modulu, v rozpadu 10462, a dny pojištění jsou interval minus
+     * odečtené doby.
+     */
+    public function testPensionAgeMonthWithSicknessDeductsTheExcludedDays(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $source = [...$this->sicknessSource(), 'pension_status' => ['pension_age_reached_on' => '2026-01-01', 'early_pension_from' => null]];
+
+        $section = $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source))
+            ->payload['eldp_sections'][0];
+        $excluded = $section['excluded_days_total'];
+        self::assertSame($excluded, $section['excluded_days']['docasNeschopnost']);
+        self::assertSame($excluded, $section['deducted_days_total']);
+        self::assertSame(['pracovniNeschopnost' => $excluded], $section['deducted_days']);
+        self::assertSame(31 - $excluded, $section['insurance_days']);
+        self::assertGreaterThan(0, $excluded);
+    }
+
+    /**
+     * Neplacené volno 6.–10. 7. a neomluvená absence 20.–21. 7. u osoby po
+     * dovršení důchodového věku bez důchodu: vyloučená doba to není, odečtená
+     * ano (Pokyny MH, ID 10468 a 10469). 10375 = 5 + 2 = 7 a dny pojištění
+     * 31 − 7 = 24. Bez odečtených dob se IN04 nezapne a snapshot si zachová
+     * dřívější tvar (otisk zmrazených řezů se nemění).
+     */
+    public function testPensionAgeMonthWithUnpaidLeaveAndUnexcusedAbsence(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $source = $this->absenceSource('unpaid_leave', '2026-07-06', '2026-07-10', [
+            'unpaid_leave_millihours' => 40_000,
+            'unexcused_millihours' => 16_000,
+        ]);
         $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
         self::assertIsArray($input);
         $input['people'][0]['employments'][0]['absences'][] = [
             'id' => 911,
-            'absence_type' => 'dpn',
-            'date_from' => '2026-07-16',
-            'date_to' => '2026-07-31',
+            'absence_type' => 'unexcused',
+            'date_from' => '2026-07-20',
+            'date_to' => '2026-07-21',
         ];
-        $source = $this->withZeroAssessmentBase($this->withInput($source, $input));
+        $source = [...$this->withInput($source, $input), 'pension_status' => [
+            'pension_age_reached_on' => '2026-01-01',
+            'early_pension_from' => null,
+        ]];
 
-        $this->expectException(JmhzEldpEvidenceException::class);
-        $this->expectExceptionMessage('§ 11 odst. 2');
-        (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(7, 101, $source);
+        $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $source);
+        self::assertSame(24, $confirmation['insurance_days']);
+        self::assertTrue($confirmation['in04_active']);
+        $section = $builder->build(7, 101, $source, $confirmation)->payload['eldp_sections'][0];
+        self::assertSame(0, $section['excluded_days_total']);
+        self::assertSame(7, $section['deducted_days_total']);
+        self::assertSame(['neplaceneVolno' => 5, 'neomluveneAbsence' => 2], $section['deducted_days']);
+        self::assertSame(
+            (new EldpExcludedPeriodDeriver())->deriveDeducted(
+                $input['people'][0]['employments'][0]['absences'],
+                '2026-07-01',
+                '2026-07-31',
+                ['provenance' => []],
+                false,
+            )['total'],
+            $section['deducted_days_total'],
+        );
+
+        $plain = [...$this->source(), 'pension_status' => [
+            'pension_age_reached_on' => '2026-01-01',
+            'early_pension_from' => null,
+        ]];
+        $snapshot = $builder->build(7, 101, $plain, $builder->deriveOrdinaryConfirmation(7, 101, $plain));
+        self::assertSame('1D+', $snapshot->payload['eldp_sections'][0]['code']);
+        self::assertSame(31, $snapshot->payload['eldp_sections'][0]['insurance_days']);
+        self::assertNull($snapshot->payload['eldp_sections'][0]['deducted_days_total']);
+        self::assertArrayNotHasKey('deducted_days', $snapshot->payload['eldp_sections'][0]);
+        self::assertFalse($snapshot->payload['confirmation']['in04_active']);
+    }
+
+    /**
+     * Fail-closed případy odečtených dob, které hlášení podle pravidel zapsat
+     * nejde: doba § 16 odst. 4 písm. j) (žádná složka ji nenese, logické testy
+     * ELDP12 č. 39 a 48) a měsíc rozdělený dovršením věku, pro který katalog
+     * výpočet kontroly 309 nestanoví. Každý má vlastní úzký blokátor.
+     */
+    public function testPensionAgeDeductedDaysUnsupportedCasesStopWithNarrowCodes(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $invalid = [...$this->absenceSource('invalid_termination', '2026-07-01', '2026-07-31', []), 'pension_status' => [
+            'pension_age_reached_on' => '2026-01-01',
+            'early_pension_from' => null,
+        ]];
+        $input = json_decode($invalid['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($input);
+        $input['people'][0]['employments'][0]['time_month']['jmhz_work_summary']['interactions']['IN07'] = false;
+        $invalid = [...$this->withInput($invalid, $input), 'pension_status' => $invalid['pension_status']];
+        // Doba po neplatném skončení bez přiznané náhrady: měsíc bez příjmu.
+        $result = json_decode($invalid['revision']['result_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($result);
+        $result['people'][0]['statutory']['social_insurance']['relationships'][0]['assessment_base_minor_units'] = 0;
+        $result['people'][0]['statutory']['social_insurance']['relationships'][0]['capped_assessment_base_minor_units'] = 0;
+        $invalid['revision']['result_snapshot_json'] = CanonicalJson::encode($result);
+        $invalid['revision']['result_snapshot_hash'] = hash('sha256', $invalid['revision']['result_snapshot_json']);
+        try {
+            $builder->deriveOrdinaryConfirmation(7, 101, $invalid);
+            self::fail('Doba § 16 odst. 4 písm. j) v měsíci s kódem D se vykázat nesmí.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_deducted_days_invalid_termination_unsupported', $exception->validationCode);
+        }
+
+        // Měsíc bez účasti („X") celý na rodičovské: 10375 = 31, ale rodičovská
+        // složku 10462–10469 nemá a součet složek se 10375 rovnat musí.
+        $parental = $this->absenceSource('parental', '2026-07-01', '2026-07-31', [
+            'parental_millihours' => 184_000,
+        ]);
+        $parental['revision']['result_snapshot_json'] = $invalid['revision']['result_snapshot_json'];
+        $parental = [...$this->withInput(
+            $parental,
+            json_decode($parental['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR),
+        ), 'pension_status' => $invalid['pension_status']];
+        try {
+            $builder->deriveOrdinaryConfirmation(7, 101, $parental);
+            self::fail('Odečtené dny bez složky se vykázat nesmí.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_deducted_days_without_component_unsupported', $exception->validationCode);
+        }
+
+        $split = [...$this->absenceSource('unpaid_leave', '2026-07-20', '2026-07-22', [
+            'unpaid_leave_millihours' => 24_000,
+        ]), 'pension_status' => [
+            'pension_age_reached_on' => '2026-07-16',
+            'early_pension_from' => null,
+        ]];
+        try {
+            $builder->build(7, 101, $split, $builder->deriveOrdinaryConfirmation(7, 101, $split));
+            self::fail('Rozdělený měsíc s odečtenými dobami v sekci D se vykázat nesmí.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_deducted_days_split_month_unsupported', $exception->validationCode);
+        }
+
+        // Volno před dovršením věku do sekce D nepatří: měsíc projde jako dřív.
+        $before = [...$this->absenceSource('unpaid_leave', '2026-07-06', '2026-07-08', [
+            'unpaid_leave_millihours' => 24_000,
+        ]), 'pension_status' => $split['pension_status']];
+        $sections = $builder->build(7, 101, $before, $builder->deriveOrdinaryConfirmation(7, 101, $before))
+            ->payload['eldp_sections'];
+        self::assertSame([null, null], array_column($sections, 'deducted_days_total'));
+    }
+
+    /**
+     * Kontrola 133 část 3 a Pravidla podání JMHZ kap. 6 bod 1c: zaměstnání
+     * malého rozsahu nemá kód s druhou pozicí P; příjem po skončení patří do
+     * posledního měsíce výkonu (oprava hlášení), ne do odloženého příjmu.
+     */
+    public function testDeferredIncomeOfSmallScaleEmploymentIsRefused(): void
+    {
+        $source = $this->source();
+        $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($input);
+        $entry = &$input['people'][0]['employments'][0];
+        $entry['employment']['relation_type'] = 'small_scale_employment';
+        $entry['employment']['end_date'] = '2026-06-15';
+        $entry['deferred_income'] = ['deferred_type' => '1'];
+        unset($entry);
+        $source = $this->withInput($source, $input);
+
+        try {
+            (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(7, 101, $source);
+            self::fail('Odložený příjem ZMR s kódem P nesmí vzniknout.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_deferred_small_scale_unsupported', $exception->validationCode);
+        }
+    }
+
+    /**
+     * Roční zúčtování po skončení (odložený příjem typu 4). Pravidla podání
+     * JMHZ 1.4.5, kap. 6 bod 3 c): 10356 = 0, kód ELDP se neuvádí; období
+     * 10537/10538 je měsíc hlášení (vzorové hlášení MPSV
+     * `TEST_odložený příjem_1.1.2026.xlsx`, list SLOVNÍK, sloupec P). Typ 4
+     * se váže i na DPP: ELDP se nemění, takže výjimka kódu P se ho netýká.
+     */
+    public function testAnnualSettlementAfterTerminationHasCodelessZeroDaySection(): void
+    {
+        foreach (['employment', 'dpp'] as $relationType) {
+            $source = $this->deferredAnnualSource($relationType, 0);
+            $builder = new JmhzEldpEvidenceBuilder();
+            $confirmation = $builder->deriveOrdinaryConfirmation(7, 101, $source);
+            self::assertNull($confirmation['code']);
+            self::assertSame(0, $confirmation['insurance_days']);
+            self::assertNull($confirmation['assessment_base_czk']);
+
+            $payload = $builder->build(7, 101, $source, $confirmation)->payload;
+
+            self::assertSame('scenario_8', $payload['scope']['scenario_key']);
+            self::assertSame(['type' => '4', 'periods' => [['month' => 2, 'year' => 2026]]], $payload['deferred_income']);
+            self::assertCount(1, $payload['eldp_sections']);
+            self::assertNull($payload['eldp_sections'][0]['code']);
+            self::assertNull($payload['eldp_sections'][0]['valid_from']);
+            self::assertNull($payload['eldp_sections'][0]['assessment_base_czk']);
+            self::assertSame(0, $payload['eldp_sections'][0]['insurance_days']);
+        }
+    }
+
+    /**
+     * Typ 4 se hlásí bez zúčtovaného příjmu („zároveň se tímto podáním
+     * nehlásí zúčtovaný příjem", Pravidla podání JMHZ 1.4.5, kap. 6 bod 3).
+     * Příjem v témže měsíci patří do typu 5; řez ho nesmí tiše zahodit.
+     */
+    public function testAnnualSettlementAfterTerminationRefusesIncome(): void
+    {
+        $source = $this->deferredAnnualSource('employment', 1_500_000);
+        $builder = new JmhzEldpEvidenceBuilder();
+
+        try {
+            $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source));
+            self::fail('Roční zúčtování po skončení s příjmem se vykázat nesmí.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_deferred_annual_settlement_income_present', $exception->validationCode);
+        }
+    }
+
+    /**
+     * Typ 5 = typ 1 + typ 4 (číselník 10548): ELDP nese příjem po skončení
+     * jako typ 1 (kód s „P", 0 dnů, vyměřovací základ, kap. 6 bod 1 c),
+     * roční zúčtování se do ELDP nepromítá. Výjimka ZMR a DPP (kontrola 133
+     * část 3) platí stejně jako u typu 1.
+     */
+    public function testIncomeWithAnnualSettlementAfterTerminationKeepsTypeOneSection(): void
+    {
+        $source = $this->deferredAnnualSource('employment', 1_500_000, '5');
+        $builder = new JmhzEldpEvidenceBuilder();
+        $payload = $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source))->payload;
+
+        self::assertSame(['type' => '5', 'periods' => [['month' => 2, 'year' => 2026]]], $payload['deferred_income']);
+        self::assertSame('1P+', $payload['eldp_sections'][0]['code']);
+        self::assertSame(0, $payload['eldp_sections'][0]['insurance_days']);
+        self::assertSame(15_000, $payload['eldp_sections'][0]['assessment_base_czk']);
+
+        $smallScale = $this->deferredAnnualSource('small_scale_employment', 1_500_000, '5');
+        try {
+            $builder->deriveOrdinaryConfirmation(7, 101, $smallScale);
+            self::fail('Typ 5 u ZMR s kódem P nesmí vzniknout.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_deferred_small_scale_unsupported', $exception->validationCode);
+        }
+    }
+
+    /**
+     * Potvrzení náhrady mzdy při neplatném skončení (typy 2, 3 a 6), které
+     * vzniklo mimo kartu vztahu (import, starší data), řez ELDP nesestaví:
+     * ELDP po měsících s náhradou aplikace doložitelně nezná.
+     */
+    public function testInvalidTerminationCompensationTypesAreRefused(): void
+    {
+        foreach (['2', '3', '6'] as $type) {
+            $source = $this->deferredAnnualSource('employment', 1_500_000, $type);
+            $builder = new JmhzEldpEvidenceBuilder();
+            try {
+                $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source));
+                self::fail("Typ {$type} se sestavit nesmí.");
+            } catch (JmhzEldpEvidenceException $exception) {
+                self::assertSame('jmhz_deferred_income_type_unsupported', $exception->validationCode, "typ {$type}");
+            }
+        }
+    }
+
+    /**
+     * Skončený vztah s potvrzeným ročním zúčtováním po skončení za únor 2026.
+     *
+     * @return array<string,mixed>
+     */
+    private function deferredAnnualSource(string $relationType, int $baseMinor, string $type = '4'): array
+    {
+        $source = $this->source();
+        $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($input);
+        $input['period_start'] = '2026-02-01';
+        $entry = &$input['people'][0]['employments'][0];
+        $entry['employment']['relation_type'] = $relationType;
+        $entry['employment']['start_date'] = '2025-03-01';
+        $entry['employment']['actual_start_date'] = '2025-03-01';
+        $entry['employment']['end_date'] = '2025-09-30';
+        $entry['term']['activity_code'] = $relationType === 'dpp' ? 'T' : '1';
+        $entry['term']['jmhz_relationship_detail_code'] = $relationType === 'dpp' ? null : '1';
+        $entry['time_month'] = null;
+        $entry['deferred_income'] = ['deferred_type' => $type];
+        unset($entry);
+        $source['revision']['period_start'] = '2026-02-01';
+        $source = $this->withInput($source, $input);
+        $result = json_decode($source['revision']['result_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($result);
+        $relationship = &$result['people'][0]['statutory']['social_insurance']['relationships'][0];
+        $relationship['kind'] = $relationType === 'small_scale_employment' ? 'employment' : $relationType;
+        $relationship['participation']['status'] = $baseMinor > 0 ? 'participates' : 'does_not_participate';
+        $relationship['participation']['participation_income_minor_units'] = $baseMinor;
+        $relationship['participation']['group_income_minor_units'] = $baseMinor;
+        $relationship['assessment_base_minor_units'] = $baseMinor;
+        $relationship['capped_assessment_base_minor_units'] = $baseMinor;
+        unset($relationship);
+        $source['revision']['result_snapshot_json'] = CanonicalJson::encode($result);
+        $source['revision']['result_snapshot_hash'] = hash('sha256', $source['revision']['result_snapshot_json']);
+
+        return $source;
     }
 
     /**
@@ -764,6 +1307,35 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         self::assertSame(0, $section['excluded_days_total']);
         self::assertSame(2, $section['section18_days_total']);
         self::assertSame(2, $section['section18_days']['omluvenaNepritomnost']);
+    }
+
+    public function testPaidHolidayTimeOffIsPaidAndCreatesNoExcludedDays(): void
+    {
+        foreach (['jmhz-work-month.v11', 'jmhz-work-month.v12'] as $version) {
+            $source = $this->absenceSource('holiday_compensatory_time_off', '2026-07-13', '2026-07-14',
+                ['holiday_time_off_millihours' => 16000], paidMillihours: 16000);
+            $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+            $summary = &$input['people'][0]['employments'][0]['time_month']['jmhz_work_summary'];
+            $summary['derivation_version'] = $version;
+            $summary['values'] += ['holiday_millihours' => null, 'compensatory_time_off_millihours' => null];
+            if ($version === 'jmhz-work-month.v11') $summary['values']['holiday_unpaid_millihours'] = null;
+            unset($summary);
+            $source = $this->withInput($source, $input);
+            $builder = new JmhzEldpEvidenceBuilder();
+            $section = $builder->build(7, 101, $source, $builder->deriveOrdinaryConfirmation(7, 101, $source))->payload['eldp_sections'][0];
+            self::assertSame(31, $section['insurance_days']);
+            self::assertSame(0, $section['excluded_days_total']);
+            self::assertSame(0, $section['section18_days_total']);
+        }
+    }
+
+    public function testPaidHolidayTimeOffRequiresItsVersionedWorkSummary(): void
+    {
+        $source = $this->absenceSource('holiday_compensatory_time_off', '2026-07-13', '2026-07-14',
+            ['holiday_time_off_millihours' => 16000], paidMillihours: 16000);
+        $this->expectException(JmhzEldpEvidenceException::class);
+        $this->expectExceptionMessage('Ordinary ELDP automaticky podporuje');
+        (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(7, 101, $source);
     }
 
     /**
@@ -853,6 +1425,86 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         } catch (JmhzEldpEvidenceException $exception) {
             self::assertSame('jmhz_eldp_work_summary_mismatch', $exception->validationCode);
         }
+    }
+
+    /**
+     * Svátek v jinak pracovní den (souhrn v7) je neodpracovaná placená hodina
+     * i bez evidované nepřítomnosti: úhrny 10275/10276 ho nesou, interakce
+     * IN07 je aktivní a ELDP řez to přijme jako běžný měsíc.
+     */
+    public function testHolidayHoursPassWithoutAbsenceOnVersionSeven(): void
+    {
+        $builder = new JmhzEldpEvidenceBuilder();
+        $source = $this->holidaySource(8_000, 8_000, 8_000);
+
+        $section = $builder->build(
+            7,
+            101,
+            $source,
+            $builder->deriveOrdinaryConfirmation(7, 101, $source),
+        )->payload['eldp_sections'][0];
+
+        self::assertSame(31, $section['insurance_days']);
+        self::assertSame(0, $section['excluded_days_total']);
+    }
+
+    /** Úhrn, který svátek nenese, nebo ho nenese mezi placenými, neprojde. */
+    public function testHolidayHoursMustBeCarriedByBothTotals(): void
+    {
+        foreach ([[8_000, 0, 8_000], [8_000, 8_000, null], [16_000, 8_000, 8_000]] as [$holiday, $total, $paid]) {
+            try {
+                (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(
+                    7,
+                    101,
+                    $this->holidaySource($holiday, $total, $paid),
+                );
+                self::fail('Úhrny bez svátku musely řez zastavit.');
+            } catch (JmhzEldpEvidenceException $exception) {
+                self::assertSame('jmhz_eldp_work_summary_mismatch', $exception->validationCode);
+            }
+        }
+    }
+
+    /** Starší souhrn svátky nezná, klíč v něm tedy nesmí nic tvrdit. */
+    public function testHolidayHoursAreIgnoredOnOlderWorkSummary(): void
+    {
+        $source = $this->holidaySource(8_000, 8_000, 8_000, 'jmhz-work-month.v5');
+
+        try {
+            (new JmhzEldpEvidenceBuilder())->deriveOrdinaryConfirmation(7, 101, $source);
+            self::fail('Souhrn v5 nemá svátky a úhrny bez nepřítomnosti musí být prázdné.');
+        } catch (JmhzEldpEvidenceException $exception) {
+            self::assertSame('jmhz_eldp_work_summary_mismatch', $exception->validationCode);
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function holidaySource(
+        int $holiday,
+        int $total,
+        ?int $paid,
+        string $version = 'jmhz-work-month.v7',
+    ): array {
+        $source = $this->source();
+        $input = json_decode($source['revision']['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($input);
+        $summary = &$input['people'][0]['employments'][0]['time_month']['jmhz_work_summary'];
+        $summary['derivation_version'] = $version;
+        $summary['interactions'] = ['IN07' => true, 'IN08' => false];
+        $summary['values'] += [
+            'maternity_millihours' => null,
+            'paternity_millihours' => null,
+            'parental_millihours' => null,
+            'unpaid_leave_millihours' => null,
+            'unexcused_millihours' => null,
+            'compensatory_time_off_millihours' => null,
+            'holiday_millihours' => $holiday,
+        ];
+        $summary['values']['unworked_total_millihours'] = $total;
+        $summary['values']['unworked_paid_millihours'] = $paid;
+        unset($summary);
+
+        return $this->withInput($source, $input);
     }
 
     /**
@@ -1116,7 +1768,9 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
      * Dřív každé volání znovu ověřilo a dekódovalo oba snímky revize a znovu
      * načetlo resolver scénářů z disku, takže příprava rostla s kvadrátem
      * velikosti firmy (226 vztahů ≈ 5,5 min). Test srovnává cenu dalšího
-     * vztahu s prvním, takže nezávisí na rychlosti stroje.
+     * vztahu s prvním. Opakované dekódování celé revize dá poměr kolem 1,
+     * trojnásobný odstup proto chybu odhalí a snese kolísání sdíleného CI
+     * runneru (pětinásobný na něm padal při poměru 4,85).
      */
     public function testDerivingEveryEmploymentOfALargeRevisionDoesNotRedoTheWholeRevision(): void
     {
@@ -1136,7 +1790,7 @@ final class JmhzEldpEvidenceBuilderTest extends TestCase
         $averageNext = (hrtime(true) - $started) / ($count - 1);
 
         self::assertLessThan(
-            $first / 10,
+            $first / 3,
             $averageNext,
             sprintf(
                 'Další vztah téže revize stojí %.2f ms, první %.2f ms — builder zřejmě znovu zpracovává celou revizi.',

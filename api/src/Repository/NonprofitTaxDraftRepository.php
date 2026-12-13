@@ -1,0 +1,405 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MyInvoice\Repository;
+
+use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException;
+use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules;
+use PDO;
+
+final class NonprofitTaxDraftRepository
+{
+    public const int MAX_BATCH = 500;
+
+    public function __construct(private readonly Connection $db) {}
+
+    public function open(int $supplierId, int $periodId, string $sourceInputHash, array $header, int $actor, ?int $sourceManifestId = null): array
+    {
+        $this->transactionRequired();
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM nonprofit_tax_drafts WHERE supplier_id=? AND period_id=? AND created_by=? FOR UPDATE');
+        $stmt->execute([$supplierId, $periodId, $actor]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            $stmt = $this->db->pdo()->prepare('INSERT INTO nonprofit_tax_drafts(supplier_id,period_id,source_manifest_id,source_input_hash,header_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))');
+            $stmt->execute([$supplierId, $periodId, $sourceManifestId, $sourceInputHash, NonprofitTaxRules::canonicalJson($header), $actor]);
+            return $this->find($supplierId, (int) $this->db->pdo()->lastInsertId(), true);
+        }
+        return self::decode($row);
+    }
+
+    /** Rozpracovaný koncept daného uživatele pro období (nejvýše jeden, uq_ntd_owner). */
+    public function ownedByActor(int $supplierId, int $periodId, int $actor): ?array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM nonprofit_tax_drafts WHERE supplier_id=? AND period_id=? AND created_by=?');
+        $stmt->execute([$supplierId, $periodId, $actor]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : self::decode($row);
+    }
+
+    public function find(int $supplierId, int $draftId, bool $currentRead = false): array
+    {
+        if ($currentRead) $this->transactionRequired();
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM nonprofit_tax_drafts WHERE supplier_id=? AND id=?' . ($currentRead ? ' FOR UPDATE' : ''));
+        $stmt->execute([$supplierId, $draftId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_not_found', 'Koncept daňového posouzení nebyl nalezen.', 404);
+        return self::decode($row);
+    }
+
+    public function reset(int $supplierId, int $draftId, int $expectedRevision, string $sourceInputHash, array $header, ?int $sourceManifestId = null): array
+    {
+        $this->advance($supplierId, $draftId, $expectedRevision, ['source_manifest_id' => $sourceManifestId, 'source_input_hash' => $sourceInputHash, 'header_json' => NonprofitTaxRules::canonicalJson($header)]);
+        foreach (['nonprofit_tax_draft_funding_members', 'nonprofit_tax_draft_funding_links', 'nonprofit_tax_draft_funding_pools',
+            'nonprofit_tax_draft_decisions', 'nonprofit_tax_draft_activities', 'nonprofit_tax_draft_carry_proposals'] as $table) {
+            $this->db->pdo()->prepare("DELETE FROM {$table} WHERE supplier_id=? AND draft_id=?")->execute([$supplierId, $draftId]);
+        }
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    /**
+     * Hlava obnoveného konceptu: nový snímek podkladů a hlavička (revize +1). Záznamy konceptu
+     * a návrhy přenosu zapíše plán obnovy (J6DraftRestorePlan::apply) ve stejné transakci.
+     */
+    public function restoreHead(int $supplierId, int $draftId, int $expectedRevision, string $sourceInputHash, array $header, int $sourceManifestId): array
+    {
+        $this->advance($supplierId, $draftId, $expectedRevision, ['source_manifest_id' => $sourceManifestId,
+            'source_input_hash' => $sourceInputHash, 'header_json' => NonprofitTaxRules::canonicalJson($header)]);
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    public function pendingProposals(int $supplierId, int $draftId, bool $currentRead = false): int
+    {
+        if ($currentRead) $this->transactionRequired();
+        $stmt = $this->db->pdo()->prepare('SELECT COUNT(*) FROM nonprofit_tax_draft_carry_proposals WHERE supplier_id=? AND draft_id=?'
+            . ($currentRead ? ' LOCK IN SHARE MODE' : ''));
+        $stmt->execute([$supplierId, $draftId]);
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** Stránka nevyřízených návrhů přenosu; kurzor = [record_kind, record_key] posledního řádku. */
+    public function proposalPage(int $supplierId, int $draftId, ?array $after = null, int $limit = 100): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $params = [$supplierId, $draftId];
+        $cursor = '';
+        if ($after !== null) {
+            $kind = $this->proposalKind($after['record_kind'] ?? null);
+            $cursor = ' AND (record_kind>? OR (record_kind=? AND record_key>?))';
+            array_push($params, $kind, $kind, $this->proposalKey($after['record_key'] ?? null));
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT record_kind,record_key,candidate_key,reason,payload_json,detail_json,created_revision
+            FROM nonprofit_tax_draft_carry_proposals WHERE supplier_id=? AND draft_id=?{$cursor} ORDER BY record_kind,record_key LIMIT {$limit}");
+        $stmt->execute($params);
+        return array_map(static fn (array $row): array => ['record_kind' => $row['record_kind'], 'record_key' => $row['record_key'],
+            'candidate_key' => $row['candidate_key'], 'reason' => $row['reason'],
+            'payload' => json_decode($row['payload_json'], true, flags: JSON_THROW_ON_ERROR),
+            'detail' => json_decode($row['detail_json'], true, flags: JSON_THROW_ON_ERROR),
+            'created_revision' => (int) $row['created_revision']], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Vyřídí návrhy přenosu: použité zapíše do konceptu (rozhodnutí na kandidátní řádek, činnost, fond
+     * s členy, vazbu) s původním obsahem, zahozené jen odebere. Platnost použitého obsahu ověří běžný náhled.
+     *
+     * @param list<array{record_kind:string, record_key:string}> $apply
+     * @param list<array{record_kind:string, record_key:string}> $dismiss
+     */
+    public function resolveProposals(int $supplierId, int $draftId, int $expectedRevision, array $apply, array $dismiss): array
+    {
+        $this->assertBatch($apply, $dismiss);
+        $this->advance($supplierId, $draftId, $expectedRevision);
+        $select = $this->db->pdo()->prepare('SELECT record_kind,record_key,candidate_key,payload_json,detail_json FROM nonprofit_tax_draft_carry_proposals
+            WHERE supplier_id=? AND draft_id=? AND record_kind=? AND record_key=? FOR UPDATE');
+        $delete = $this->db->pdo()->prepare('DELETE FROM nonprofit_tax_draft_carry_proposals WHERE supplier_id=? AND draft_id=? AND record_kind=? AND record_key=?');
+        foreach ([[$apply, true], [$dismiss, false]] as [$items, $use]) {
+            foreach ($items as $item) {
+                if (!is_array($item)) throw new \InvalidArgumentException('Proposal identity is invalid.');
+                $kind = $this->proposalKind($item['record_kind'] ?? null);
+                $key = $this->proposalKey($item['record_key'] ?? null);
+                $select->execute([$supplierId, $draftId, $kind, $key]);
+                $proposal = $select->fetch(PDO::FETCH_ASSOC);
+                $select->closeCursor();
+                if ($proposal === false) throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_proposal_not_found', 'Návrh přenosu nebyl nalezen.', 404);
+                if ($use) $this->applyProposal($supplierId, $draftId, $kind, $proposal);
+                $delete->execute([$supplierId, $draftId, $kind, $key]);
+            }
+        }
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    private function applyProposal(int $supplierId, int $draftId, string $kind, array $proposal): void
+    {
+        $candidate = $proposal['candidate_key'];
+        if (!is_string($candidate) && $kind !== 'activity') {
+            throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_proposal_not_applicable',
+                'Řádek návrhu už v podkladech není; návrh lze jen zahodit.', 409);
+        }
+        $payload = json_decode((string) $proposal['payload_json'], true, flags: JSON_THROW_ON_ERROR);
+        $parts = explode('|', (string) ($candidate ?? $proposal['record_key']));
+        // Návrh nese otisk záznamu, který po obnově v konceptu zůstal (null = odebraný). Úpravu provedenou
+        // po obnově návrh bez upozornění nepřepíše.
+        $detail = json_decode((string) $proposal['detail_json'], true, flags: JSON_THROW_ON_ERROR);
+        if (is_array($detail) && array_key_exists('target_hash', $detail) && $this->recordHash($supplierId, $draftId, $kind, $parts) !== $detail['target_hash']) {
+            throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_proposal_conflict',
+                'Záznam jste po obnově konceptu upravili; návrh by úpravu přepsal. Návrh zahoďte, nebo úpravu vraťte.', 409);
+        }
+        match ($kind) {
+            'decision' => $this->upsert('decision', [$candidate], $supplierId, $draftId, $payload),
+            'activity' => $this->upsert('activity', [$proposal['record_key']], $supplierId, $draftId, $payload),
+            'link' => $this->upsert('link', $parts, $supplierId, $draftId, $payload),
+            'pool' => $this->applyPool($supplierId, $draftId, $parts, $payload),
+        };
+    }
+
+    /** Otisk záznamu konceptu podle klíče návrhu; null = záznam v konceptu není. */
+    private function recordHash(int $supplierId, int $draftId, string $kind, array $parts): ?string
+    {
+        $definition = $this->definition($kind === 'pool' ? 'pool' : $kind);
+        if (count($parts) !== count($definition['keys'])) throw new \InvalidArgumentException('Proposal key is invalid.');
+        $where = implode(' AND ', array_map(static fn (string $key): string => $key . '=?', $definition['keys']));
+        $stmt = $this->db->pdo()->prepare("SELECT record_hash FROM {$definition['table']} WHERE supplier_id=? AND draft_id=? AND {$where} FOR UPDATE");
+        $stmt->execute([$supplierId, $draftId, ...$parts]);
+        $hash = $stmt->fetchColumn();
+        $stmt->closeCursor();
+        return $hash === false ? null : (string) $hash;
+    }
+
+    private function applyPool(int $supplierId, int $draftId, array $parts, array $payload): void
+    {
+        if (count($parts) !== 2 || !is_array($payload['payload'] ?? null) || !is_array($payload['members'] ?? null)) {
+            throw new \UnexpectedValueException('Funding pool proposal is invalid.');
+        }
+        $this->upsert('pool', $parts, $supplierId, $draftId, $payload['payload']);
+        $insert = $this->db->pdo()->prepare('INSERT IGNORE INTO nonprofit_tax_draft_funding_members(supplier_id,draft_id,pool_kind,anchor,member_id) VALUES(?,?,?,?,?)');
+        foreach ($payload['members'] as $member) $insert->execute([$supplierId, $draftId, $this->poolKind($parts[0]), $this->identifier($parts[1], 'anchor'), $this->identifier($member, 'member_id')]);
+    }
+
+    private function proposalKind(mixed $value): string
+    {
+        return in_array($value, ['decision', 'activity', 'pool', 'link'], true) ? $value : throw new \InvalidArgumentException('Proposal kind is invalid.');
+    }
+
+    private function proposalKey(mixed $value): string
+    {
+        if (!is_string($value) || preg_match('/^[A-Za-z0-9_.:-]{1,160}(\|[A-Za-z0-9_.:-]{1,160})?$/D', $value) !== 1) {
+            throw new \InvalidArgumentException('Proposal key is invalid.');
+        }
+        return $value;
+    }
+
+    /** Nová hlavička bez změny podkladů a rozhodnutí (připnutí revize právního profilu). */
+    public function replaceHeader(int $supplierId, int $draftId, int $expectedRevision, array $header): array
+    {
+        $this->advance($supplierId, $draftId, $expectedRevision, ['header_json' => NonprofitTaxRules::canonicalJson($header)]);
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    public function patchRecords(int $supplierId, int $draftId, int $expectedRevision, string $kind, array $upserts, array $deletes): array
+    {
+        $this->assertBatch($upserts, $deletes);
+        $definition = $this->definition($kind);
+        $this->advance($supplierId, $draftId, $expectedRevision);
+        foreach ($upserts as $item) {
+            if (!is_array($item)) throw new \InvalidArgumentException('Draft batch item is invalid.');
+            $keys = [];
+            foreach ($definition['keys'] as $key) $keys[] = $item[$key] ?? null;
+            $payload = $item['payload'] ?? null;
+            if (!is_array($payload)) throw new \InvalidArgumentException('Draft batch payload is invalid.');
+            $this->upsert($kind, $keys, $supplierId, $draftId, $payload);
+        }
+        foreach ($deletes as $item) {
+            if (!is_array($item)) throw new \InvalidArgumentException('Draft delete identity is invalid.');
+            $where = [];
+            $params = [$supplierId, $draftId];
+            foreach ($definition['keys'] as $key) {
+                $where[] = $key . '=?';
+                $params[] = $this->identifier($item[$key] ?? null, $key);
+            }
+            $this->db->pdo()->prepare("DELETE FROM {$definition['table']} WHERE supplier_id=? AND draft_id=? AND " . implode(' AND ', $where))->execute($params);
+        }
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    public function patchMembers(int $supplierId, int $draftId, int $expectedRevision, string $poolKind, string $anchor,
+        array $upserts, array $deletes): array
+    {
+        $this->assertBatch($upserts, $deletes);
+        $poolKind = $this->poolKind($poolKind);
+        $anchor = $this->identifier($anchor, 'anchor');
+        $this->advance($supplierId, $draftId, $expectedRevision);
+        $stmt = $this->db->pdo()->prepare('SELECT 1 FROM nonprofit_tax_draft_funding_pools WHERE supplier_id=? AND draft_id=? AND pool_kind=? AND anchor=? FOR UPDATE');
+        $stmt->execute([$supplierId, $draftId, $poolKind, $anchor]);
+        if ($stmt->fetchColumn() === false) throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_pool_not_found', 'Fond financování nebyl nalezen.', 404);
+        $insert = $this->db->pdo()->prepare('INSERT IGNORE INTO nonprofit_tax_draft_funding_members(supplier_id,draft_id,pool_kind,anchor,member_id) VALUES(?,?,?,?,?)');
+        foreach ($upserts as $member) $insert->execute([$supplierId, $draftId, $poolKind, $anchor, $this->identifier($member, 'member_id')]);
+        $delete = $this->db->pdo()->prepare('DELETE FROM nonprofit_tax_draft_funding_members WHERE supplier_id=? AND draft_id=? AND pool_kind=? AND anchor=? AND member_id=?');
+        foreach ($deletes as $member) $delete->execute([$supplierId, $draftId, $poolKind, $anchor, $this->identifier($member, 'member_id')]);
+        return $this->find($supplierId, $draftId, true);
+    }
+
+    public function page(int $supplierId, int $draftId, string $kind, ?string $after = null, int $limit = 500): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $definition = $this->definition($kind);
+        if (count($definition['keys']) !== 1) throw new \InvalidArgumentException('Composite draft records require their dedicated page.');
+        $key = $definition['keys'][0];
+        $params = [$supplierId, $draftId];
+        $cursor = '';
+        if ($after !== null) {
+            $cursor = " AND {$key}>?";
+            $params[] = $this->identifier($after, $key);
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT {$key},payload_json,record_hash FROM {$definition['table']} WHERE supplier_id=? AND draft_id=?{$cursor} ORDER BY {$key} LIMIT {$limit}");
+        $stmt->execute($params);
+        return array_map(static function (array $row) use ($key): array {
+            return [$key => $row[$key], 'payload' => json_decode($row['payload_json'], true, flags: JSON_THROW_ON_ERROR), 'record_hash' => $row['record_hash']];
+        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    public function fundingPoolPage(int $supplierId, int $draftId, ?array $after = null, int $limit = 500): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $params = [$supplierId, $draftId];
+        $cursor = '';
+        if ($after !== null) {
+            $cursor = ' AND (pool_kind>? OR (pool_kind=? AND anchor>?))';
+            array_push($params, $this->poolKind($after['pool_kind'] ?? ''), $this->poolKind($after['pool_kind'] ?? ''), $this->identifier($after['anchor'] ?? null, 'anchor'));
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT pool_kind,anchor,payload_json,record_hash FROM nonprofit_tax_draft_funding_pools WHERE supplier_id=? AND draft_id=?{$cursor} ORDER BY pool_kind,anchor LIMIT {$limit}");
+        $stmt->execute($params);
+        return array_map(static fn (array $row): array => ['pool_kind' => $row['pool_kind'], 'anchor' => $row['anchor'],
+            'payload' => json_decode($row['payload_json'], true, flags: JSON_THROW_ON_ERROR), 'record_hash' => $row['record_hash']], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    public function fundingMemberPoolPage(int $supplierId, int $draftId, string $poolKind, string $anchor,
+        ?string $after = null, int $limit = 500): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $poolKind = $this->poolKind($poolKind);
+        $anchor = $this->identifier($anchor, 'anchor');
+        $params = [$supplierId, $draftId, $poolKind, $anchor];
+        $cursor = '';
+        if ($after !== null) {
+            $cursor = ' AND member_id>?';
+            $params[] = $this->identifier($after, 'member_id');
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT member_id FROM nonprofit_tax_draft_funding_members
+            WHERE supplier_id=? AND draft_id=? AND pool_kind=? AND anchor=?{$cursor} ORDER BY member_id LIMIT {$limit}");
+        $stmt->execute($params);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+    public function fundingMemberPage(int $supplierId, int $draftId, ?array $after = null, int $limit = 500): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $params = [$supplierId, $draftId];
+        $cursor = '';
+        if ($after !== null) {
+            $poolKind = $this->poolKind($after['pool_kind'] ?? '');
+            $anchor = $this->identifier($after['anchor'] ?? null, 'anchor');
+            $member = $this->identifier($after['member_id'] ?? null, 'member_id');
+            $cursor = ' AND (pool_kind>? OR (pool_kind=? AND anchor>?) OR (pool_kind=? AND anchor=? AND member_id>?))';
+            array_push($params, $poolKind, $poolKind, $anchor, $poolKind, $anchor, $member);
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT pool_kind,anchor,member_id FROM nonprofit_tax_draft_funding_members
+            WHERE supplier_id=? AND draft_id=?{$cursor} ORDER BY pool_kind,anchor,member_id LIMIT {$limit}");
+        $stmt->execute($params);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function fundingLinkPage(int $supplierId, int $draftId, ?array $after = null, int $limit = 500): array
+    {
+        if ($limit < 1 || $limit > self::MAX_BATCH) throw new \InvalidArgumentException('Draft page limit is invalid.');
+        $params = [$supplierId, $draftId];
+        $cursor = '';
+        if ($after !== null) {
+            $cursor = ' AND (source_id>? OR (source_id=? AND cost_id>?))';
+            $source = $this->identifier($after['source_id'] ?? null, 'source_id');
+            array_push($params, $source, $source, $this->identifier($after['cost_id'] ?? null, 'cost_id'));
+        }
+        $stmt = $this->db->pdo()->prepare("SELECT source_id,cost_id,payload_json,record_hash FROM nonprofit_tax_draft_funding_links WHERE supplier_id=? AND draft_id=?{$cursor} ORDER BY source_id,cost_id LIMIT {$limit}");
+        $stmt->execute($params);
+        return array_map(static fn (array $row): array => ['source_id' => $row['source_id'], 'cost_id' => $row['cost_id'],
+            'payload' => json_decode($row['payload_json'], true, flags: JSON_THROW_ON_ERROR), 'record_hash' => $row['record_hash']], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    private function advance(int $supplierId, int $draftId, int $expectedRevision, array $fields = []): void
+    {
+        $this->transactionRequired();
+        if ($expectedRevision <= 0) throw new \InvalidArgumentException('Draft expected revision is invalid.');
+        $set = ['revision_no=revision_no+1', 'updated_at=UTC_TIMESTAMP(6)'];
+        $params = [];
+        foreach ($fields as $field => $value) {
+            if (!in_array($field, ['source_manifest_id', 'source_input_hash', 'header_json'], true)) throw new \LogicException('Unsupported draft field.');
+            $set[] = $field . '=?';
+            $params[] = $value;
+        }
+        array_push($params, $supplierId, $draftId, $expectedRevision);
+        $stmt = $this->db->pdo()->prepare('UPDATE nonprofit_tax_drafts SET ' . implode(',', $set) . ' WHERE supplier_id=? AND id=? AND revision_no=?');
+        $stmt->execute($params);
+        if ($stmt->rowCount() !== 1) throw new NonprofitTaxAssessmentException('nonprofit_tax_draft_changed', 'Koncept posouzení mezitím změnila jiná operace.', 409);
+    }
+
+    /** Zápis jednoho záznamu konceptu s otiskem (jediné místo pro PATCH i použití návrhu přenosu). */
+    private function upsert(string $kind, array $rawKeys, int $supplierId, int $draftId, array $payload): void
+    {
+        $definition = $this->definition($kind);
+        if (count($rawKeys) !== count($definition['keys'])) throw new \InvalidArgumentException('Draft identity is invalid.');
+        $keys = [];
+        foreach ($definition['keys'] as $index => $key) $keys[] = $this->identifier($rawKeys[$index] ?? null, $key);
+        $hash = NonprofitTaxRules::hash(['domain' => 'J6DRAFT.' . $kind, 'keys' => $keys, 'payload' => $payload]);
+        $columns = implode(',', $definition['keys']);
+        $marks = implode(',', array_fill(0, count($definition['keys']) + 4, '?'));
+        $updates = 'payload_json=VALUES(payload_json),record_hash=VALUES(record_hash)';
+        $stmt = $this->db->pdo()->prepare("INSERT INTO {$definition['table']}(supplier_id,draft_id,{$columns},payload_json,record_hash) VALUES({$marks}) ON DUPLICATE KEY UPDATE {$updates}");
+        $stmt->execute([$supplierId, $draftId, ...$keys, NonprofitTaxRules::canonicalJson($payload), $hash]);
+    }
+
+    private function definition(string $kind): array
+    {
+        return match ($kind) {
+            'activity' => ['table' => 'nonprofit_tax_draft_activities', 'keys' => ['activity_kind_id']],
+            'decision' => ['table' => 'nonprofit_tax_draft_decisions', 'keys' => ['source_id']],
+            'pool' => ['table' => 'nonprofit_tax_draft_funding_pools', 'keys' => ['pool_kind', 'anchor']],
+            'link' => ['table' => 'nonprofit_tax_draft_funding_links', 'keys' => ['source_id', 'cost_id']],
+            default => throw new \InvalidArgumentException('Draft record kind is invalid.'),
+        };
+    }
+
+    private function assertBatch(array $upserts, array $deletes): void
+    {
+        if (count($upserts) + count($deletes) > self::MAX_BATCH) throw new \InvalidArgumentException('Draft mutation accepts at most 500 records.');
+    }
+
+    private function identifier(mixed $value, string $field): string
+    {
+        if (!is_string($value) && !is_int($value)) throw new \InvalidArgumentException('Draft identity is invalid.');
+        $value = (string) $value;
+        if (preg_match('/^[A-Za-z0-9_.:-]{1,160}$/D', $value) !== 1 || ($field === 'pool_kind' && !in_array($value, ['revenue', 'expense'], true))) {
+            throw new \InvalidArgumentException('Draft identity is invalid.');
+        }
+        return $value;
+    }
+
+    private function poolKind(string $value): string
+    {
+        return in_array($value, ['revenue', 'expense'], true) ? $value : throw new \InvalidArgumentException('Funding pool kind is invalid.');
+    }
+
+    private function transactionRequired(): void
+    {
+        if (!$this->db->pdo()->inTransaction()) throw new \LogicException('Draft mutation or current read requires a transaction.');
+    }
+
+    private static function decode(array $row): array
+    {
+        foreach (['id', 'supplier_id', 'period_id', 'revision_no', 'created_by'] as $field) $row[$field] = (int) $row[$field];
+        $row['source_manifest_id'] = isset($row['source_manifest_id']) ? (int) $row['source_manifest_id'] : null;
+        $row['header'] = json_decode($row['header_json'], true, flags: JSON_THROW_ON_ERROR);
+        unset($row['header_json']);
+        return $row;
+    }
+}
+
+

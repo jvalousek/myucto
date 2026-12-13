@@ -6,6 +6,7 @@ namespace MyInvoice\Action\Stock;
 
 use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\Json;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockLevelRepository;
 use MyInvoice\Repository\WarehouseRepository;
@@ -46,7 +47,7 @@ final class WarehouseAction
         $activeOnly = !empty($q['active']);
         $rows = $this->warehouses->listForSupplier($supplierId, $activeOnly);
         foreach ($rows as &$r) {
-            $r['value'] = $this->levels->warehouseValue($supplierId, $r['id']);
+            if (!RequestAuthorization::isClientType($request)) $r['value'] = $this->levels->warehouseValue($supplierId, $r['id']);
         }
         unset($r);
         return Json::ok($response, $rows);
@@ -62,7 +63,7 @@ final class WarehouseAction
         if ($warehouse === null) {
             return Json::error($response, 'not_found', 'Sklad nenalezen.', 404);
         }
-        $warehouse['value'] = $this->levels->warehouseValue($supplierId, $warehouse['id']);
+        if (!RequestAuthorization::isClientType($request)) $warehouse['value'] = $this->levels->warehouseValue($supplierId, $warehouse['id']);
         return Json::ok($response, $warehouse);
     }
 
@@ -149,7 +150,36 @@ final class WarehouseAction
                 ['suggestion' => 'deactivate'],
             );
         }
-        $this->warehouses->delete($supplierId, $id);
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $this->warehouses->delete($supplierId, $id);
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\PDOException $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            if (($e->errorInfo[0] ?? null) !== '23000') {
+                throw $e;
+            }
+            return Json::error(
+                $response,
+                'warehouse_in_use',
+                'Sklad nelze smazat — používají ho objednávky, rezervace, expedice, inventury nebo sestavy. Deaktivujte jej místo mazání.',
+                409,
+                ['suggestion' => 'deactivate'],
+            );
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
         $this->log($request, 'stock.warehouse_deleted', $id, []);
         return Json::ok($response, ['deleted' => true]);
     }

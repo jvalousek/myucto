@@ -4,16 +4,41 @@ declare(strict_types=1);
 
 namespace MyInvoice\Repository;
 
+use MyInvoice\Http\IsoDate;
+use MyInvoice\Service\Integration\WebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\Dimension\DraftItemDimensionRealign;
 use MyInvoice\Service\Accounting\Expense\ExpenseKind;
+use MyInvoice\Service\Accounting\ItemPostingAccounts;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Migration\Pohoda\PohodaStock;
+use MyInvoice\Service\Stock\StockItemIntrastatValidator;
 use MyInvoice\Service\Vat\VatStatusService;
 use MyInvoice\Service\Invoice\OverduePolicy;
 use MyInvoice\Service\Invoice\TimeBilling;
+use MyInvoice\Service\License\CommercialFeatureAccess;
+use MyInvoice\Service\PurchaseInvoice\ExtractionReviewSync;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceDraw;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks;
+use MyInvoice\Service\PurchaseInvoice\PurchaseItemReferences;
+use MyInvoice\Service\PurchaseInvoice\PurchaseNumberSeries;
+use MyInvoice\Service\PurchaseInvoice\PurchaseNumberingDate;
+use MyInvoice\Service\PurchaseInvoice\PurchaseVatTreatment;
+use MyInvoice\Service\PurchaseInvoice\StoredPurchaseItemColumns;
+use MyInvoice\Service\PurchaseInvoice\VendorNumberDuplicates;
+use MyInvoice\Service\Validation\PurchaseInvoiceValidation;
 use MyInvoice\Support\ExchangeRateSources;
 use MyInvoice\Support\PaymentMethods;
 use MyInvoice\Support\PublicAuthorityFeeText;
 use MyInvoice\Support\Sql\PayablePredicate;
+use MyInvoice\Support\Sql\PurchaseSettledExpr;
+use MyInvoice\Support\Sql\PurchaseCostSql;
+use MyInvoice\Service\DocumentList\DocumentListInsights;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use PDO;
+use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Service\Accounting\Dimension\DimensionFilter;
+
 
 /**
  * CRUD pro přijaté faktury (purchase invoices) — paralel k InvoiceRepository,
@@ -40,10 +65,30 @@ final class PurchaseInvoiceRepository
         private readonly AccountingModeRepository $accountingModes,
         private readonly OverduePolicy $overduePolicy,
         private readonly \MyInvoice\Service\Invoice\NumberSeriesGapGuard $gapGuard,
+        private readonly CommercialFeatureAccess $commercialFeatures,
+        private readonly \MyInvoice\Service\Payment\VatRegistryAccountCheck $vatRegistry,
     ) {}
 
     /** @var array<int,bool> currency_id → je to CZK; viz isCzkCurrency() */
     private array $czkCurrencyCache = [];
+
+    public function messageContextSummary(int $invoiceId, int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pi.varsymbol, pi.vendor_invoice_number, pi.payment_variable_symbol, pi.issue_date,
+                    pi.total_with_vat, pi.vendor_snapshot AS supplier_snapshot, pi.own_snapshot AS client_snapshot,
+                    COALESCE(NULLIF(c.company_name, ''), TRIM(CONCAT_WS(' ', c.first_name, c.last_name))) AS supplier_name,
+                    s.company_name AS customer_name, cur.code AS currency,
+                    pi.pdf_path IS NOT NULL AND pi.pdf_path <> '' AS has_original_pdf
+               FROM purchase_invoices pi
+               JOIN clients c ON c.id = pi.vendor_id AND c.supplier_id = pi.supplier_id
+               JOIN supplier s ON s.id = pi.supplier_id
+               JOIN currencies cur ON cur.id = pi.currency_id
+              WHERE pi.supplier_id = ? AND pi.id = ?"
+        );
+        $stmt->execute([$supplierId, $invoiceId]);
+        return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
 
     /**
      * Najde fakturu jen pokud patří danému tenantovi.
@@ -51,15 +96,22 @@ final class PurchaseInvoiceRepository
      */
     public function find(int $id, int $supplierId): ?array
     {
+        // DIČ dodavatele tak, jak doklad jde do Knihy DPH a KH (snapshot dokladu, jinak karta),
+        // a vedle něj DIČ z karty: detail ukáže rozdíl a nabídne převzetí z karty.
+        $vendorDicSql = \MyInvoice\Service\Report\VatLedgerService::purchaseCounterpartyDicExpr($this->db, 'pi', 'c');
         $stmt = $this->db->pdo()->prepare(
             'SELECT pi.*,
-                    c.company_name AS vendor_company_name, c.ic AS vendor_ic, c.dic AS vendor_dic,
+                    c.company_name AS vendor_company_name, c.ic AS vendor_ic,
+                    (' . $vendorDicSql . ') AS vendor_dic, c.dic AS vendor_card_dic,
                     c.is_vat_payer AS vendor_current_is_vat_payer,
                     c.main_email AS vendor_main_email, c.language AS vendor_language,
                     cur.code AS currency, cur.symbol AS currency_symbol, cur.decimals AS currency_decimals,
                     pcur.code AS payment_currency, pcur.symbol AS payment_currency_symbol,
                     ec.label AS expense_category_label, ec.code AS expense_category_code,
-                    prj.name AS project_name, prj.project_number AS project_number
+                    prj.name AS project_name, prj.project_number AS project_number,
+                    (' . PurchaseSettledExpr::paidAmount('pi') . ') AS paid_amount,
+                    (' . PurchaseSettledExpr::remainingAmount('pi') . ') AS remaining_amount,
+                    ' . PurchaseSettledExpr::paidShortfallCondition('pi', 'cur.code') . ' AS paid_shortfall
                FROM purchase_invoices pi
                JOIN clients c        ON c.id   = pi.vendor_id
                JOIN currencies cur   ON cur.id = pi.currency_id
@@ -80,12 +132,21 @@ final class PurchaseInvoiceRepository
         unset($row['vendor_current_is_vat_payer']);
 
         $row = $this->castInvoice($row);
+        $row['payment_registry_check'] = $this->currentRegistryCheck($row);
         $row['vendor_is_vat_payer'] = $snapshot !== null
             ? (bool) (int) $snapshot
             : ($vendorCurrent !== null ? (bool) (int) $vendorCurrent : true);
+        // Živý příznak z karty pro řádek identity partnera v detailu (doklad má vlastní snapshot výše).
+        $row['vendor_current_is_vat_payer'] = $vendorCurrent !== null ? (bool) (int) $vendorCurrent : null;
         $row['items'] = $this->itemsFor($id);
         $row['vat_breakdown'] = $this->buildVatBreakdown($row['items']);
         $row['vat_allocations'] = $this->vatAllocationsFor($id, $supplierId);
+        // Nárok a členění, se kterými doklad do evidence DPH opravdu jde (rozpis má přednost
+        // před hlavičkou) — detail i editor je ukazují místo samotné hodnoty v hlavičce.
+        $row['vat_treatment'] = PurchaseVatTreatment::summarize(
+            $row,
+            \MyInvoice\Service\Report\VatLedgerService::classificationMapFor($this->db->pdo(), $supplierId),
+        );
         $row['totals'] = [
             'without_vat'         => $row['total_without_vat'],
             'vat'                 => $row['total_vat'],
@@ -99,9 +160,16 @@ final class PurchaseInvoiceRepository
         //  - linked_advance   = záloha, kterou tato finální faktura vyúčtovává
         //  - settled_by       = finální faktura vyúčtovávající tuto zálohu (reverzně)
         //  - advance_link_suggestion = AI návrh (suggest & confirm), čeká na potvrzení
-        $row['linked_advance'] = $row['advance_purchase_invoice_id'] !== null
-            ? $this->briefFor((int) $row['advance_purchase_invoice_id'], $supplierId)
-            : null;
+        //  - linked_advances  = všechny vyúčtované zálohy (faktura s víc zálohami nemá hlavičku,
+        //                       {@see PurchaseAdvanceLinks}); linked_advance je první z nich
+        $row['linked_advances'] = [];
+        foreach ((new PurchaseAdvanceLinks($this->db))->advanceIds($supplierId, $id) as $linkedId) {
+            $brief = $this->briefFor($linkedId, $supplierId);
+            if ($brief !== null) {
+                $row['linked_advances'][] = $brief;
+            }
+        }
+        $row['linked_advance'] = $row['linked_advances'][0] ?? null;
         $row['advance_link_suggestion'] = $row['advance_link_suggested_id'] !== null
             ? $this->briefFor((int) $row['advance_link_suggested_id'], $supplierId)
             : null;
@@ -111,6 +179,20 @@ final class PurchaseInvoiceRepository
         $row['settled_by'] = in_array((string) ($row['document_kind'] ?? ''), ['advance', 'tax_document'], true)
             ? $this->settledByFor($id, $supplierId)
             : null;
+        // Zálohu může čerpat víc konečných faktur (PurchaseAdvanceDraw): všechny a zbytek zálohy.
+        $row['settled_by_all'] = [];
+        $row['advance_balance'] = null;
+        if ($row['settled_by'] !== null) {
+            foreach ((new PurchaseAdvanceLinks($this->db))->finalIds($supplierId, $id) as $finalId) {
+                $brief = $this->briefFor($finalId, $supplierId);
+                if ($brief !== null) {
+                    $row['settled_by_all'][] = $brief;
+                }
+            }
+        }
+        if (($row['document_kind'] ?? '') === 'advance' && ($row['status'] ?? '') !== 'cancelled') {
+            $row['advance_balance'] = (new PurchaseAdvanceDraw($this->db))->balance($supplierId, $row);
+        }
 
         // Dobropis (credit_note): původní přijatá faktura, kterou opravuje (migrace 1096).
         //  - linked_parent = shrnutí té faktury (jen když je vazba nastavená a patří tenantovi)
@@ -167,20 +249,22 @@ final class PurchaseInvoiceRepository
                                       OR (pi.document_kind = 'tax_document' AND pi.parent_purchase_invoice_id IS NULL))
                                  AND pi.status != 'cancelled'
                                  AND pi.id <> ?
-                                 AND NOT EXISTS (SELECT 1 FROM purchase_invoices s
-                                                  WHERE s.advance_purchase_invoice_id = pi.id)
+                                 AND " . PurchaseAdvanceDraw::drawableSql('pi') . "
                             )"
                 );
                 $q->execute([$supplierId, $vendorId, $id]);
                 $row['has_advance_candidates'] = (bool) $q->fetchColumn();
             }
-        } elseif ($isAdvanceLike && $row['settled_by'] === null) {
+        } elseif ($isAdvanceLike && ($row['settled_by'] === null
+            || (($row['advance_balance']['shareable'] ?? false) && ($row['advance_balance']['remaining'] ?? 0.0) > 0.005))) {
             $q = $this->db->pdo()->prepare(
                 "SELECT EXISTS (
                           SELECT 1 FROM purchase_invoices pi
                            WHERE pi.supplier_id = ? AND pi.vendor_id = ?
                              AND pi.document_kind != 'advance' AND pi.status != 'cancelled'
                              AND pi.advance_purchase_invoice_id IS NULL AND pi.id <> ?
+                             AND NOT EXISTS (SELECT 1 FROM purchase_advance_deductions pad
+                                              WHERE pad.supplier_id = pi.supplier_id AND pad.final_invoice_id = pi.id)
                         )"
             );
             $q->execute([$supplierId, $vendorId, $id]);
@@ -190,7 +274,13 @@ final class PurchaseInvoiceRepository
         // Režim účetnictví K ROKU DOKLADU (ne k dnešku) — rozhoduje o obou hláškách níž.
         // Po přechodu z daňové evidence na podvojné účetnictví musí starší doklady mluvit
         // jazykem evidence a novější jazykem deníku. Jedno čtení pro celý find().
-        $isDoubleEntry = $this->accountingModes->forYear($supplierId, $this->documentYear($row)) === 'double_entry';
+        //
+        // Bez licence se deník nevede, i když je firma v podvojném režimu (právnická
+        // osoba ho dostane už při založení, viz SupplierInitializer). Doklady se
+        // nezaúčtují, takže hlášky o otevřeném 321/314 by mluvily o knize, kterou
+        // uživatel nemá a ani neotevře (issue #146).
+        $isDoubleEntry = $this->commercialFeatures->isAvailable()
+            && $this->accountingModes->forYear($supplierId, $this->documentYear($row)) === 'double_entry';
 
         // Upozornění na dokladu se zálohou/DDKP, který zůstává NESPÁROVANÝ, i když k němu
         // pravděpodobně patří konkrétní nespárovaná faktura téhož dodavatele: dnes se rozdíl
@@ -198,6 +288,11 @@ final class PurchaseInvoiceRepository
         // stopy. U DDKP rovnou spočítá, kolik DPH zbývá doúčtovat na 343 — stejné číslo, které
         // dnes uživatel dostane až z hlášky advance_settlement_ambiguous při neúspěšném pokusu
         // o zaúčtování (viz PostingService::appendAdvanceSettlementPurchase).
+        // Konečná faktura k záloze s DDKP bez odpočtu zálohy: detail nabídne „Doplnit odpočet
+        // zálohy z DDKP" (jinak dvojí odpočet DPH a doklad nejde zaúčtovat).
+        $row['advance_deduction_missing'] = $documentKind === 'invoice' && $row['linked_advances'] !== []
+            && (new \MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceDeduction($this->db))->finalMissingDeduction($supplierId, $id);
+
         $row['unsettled_notice'] = null;
         if ($isAdvanceLike && $row['status'] !== 'cancelled' && $row['settled_by'] === null) {
             $paid = $this->paidAdvanceAmount($id, $supplierId);
@@ -269,11 +364,40 @@ final class PurchaseInvoiceRepository
         // ani účet 321 neexistuje, ruční „Uhrazeno" je tam jediný způsob, jak úhradu
         // zaznamenat — varování by hlásilo závadu, která nemůže nastat. Režim viz
         // $isDoubleEntry výš (k roku dokladu, ne k dnešku).
+        //
+        // Konečná faktura navázaná na zálohovou fakturu: o zaúčtování rozhoduje úhrada
+        // ZÁLOHY (314), ne vlastní platba faktury. Zaplacená záloha kryje fakturu přes
+        // zúčtování 321/314 v jejím zápisu, takže „uhrazeno bez zaúčtované úhrady" tu
+        // není pravda. Nezaplacená záloha naopak znamená, že zúčtování chybí — platbu
+        // patří spárovat se zálohou, ne s fakturou ({@see linked_advance_unpaid}).
+        // U faktury s víc zálohami platí obojí za všechny zálohové faktury: kryje ji jen
+        // úhrada každé z nich a upozornění stačí na kteroukoli neuhrazenou.
+        $linkedAdvanceIds = (string) ($row['document_kind'] ?? 'invoice') === 'invoice'
+            ? array_values(array_map(
+                static fn (array $a): int => (int) $a['id'],
+                array_filter($row['linked_advances'], static fn (array $a): bool => (string) ($a['document_kind'] ?? '') === 'advance'),
+            ))
+            : [];
+        $unpaidAdvanceIds = array_values(array_filter(
+            $linkedAdvanceIds,
+            fn (int $advanceId): bool => $this->paidAdvanceAmount($advanceId, $supplierId) <= 0.0,
+        ));
+        $linkedAdvancePaid = $linkedAdvanceIds !== [] && $unpaidAdvanceIds === [];
+        $row['linked_advance_unpaid'] = $unpaidAdvanceIds !== [] && $isDoubleEntry
+            && ($row['status'] ?? '') !== 'cancelled';
+        $coveredByAdvance = $linkedAdvancePaid && (float) ($row['amount_to_pay'] ?? 0) <= 0.005;
+
         $row['mark_paid_unposted'] = ($row['status'] === 'paid')
             && $row['bank_payments'] === []
             && $row['cash_payments'] === []
             && $row['settlement_payments'] === []
+            && !$coveredByAdvance
             && $isDoubleEntry;
+        // Spárovaná, ale nezaúčtovaná bankovní platba: doklad se tváří jako uhrazený,
+        // závazek 321 ale v deníku zůstává otevřený, dokud platbu někdo nezaúčtuje.
+        $row['bank_payments_unposted'] = $isDoubleEntry
+            && ($row['status'] ?? '') !== 'cancelled'
+            && array_any($row['bank_payments'], static fn (array $p): bool => !$p['posted']);
         return $row;
     }
 
@@ -292,25 +416,109 @@ final class PurchaseInvoiceRepository
         return (int) date('Y');
     }
 
+    /** Součet {@see PurchaseSettledExpr::settled()} dokladu (bez zvláštních případů paidAmount()). */
+    public function settledAmount(int $invoiceId, int $supplierId): float
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT ' . PurchaseSettledExpr::settled('pi') . ' FROM purchase_invoices pi WHERE pi.id = ? AND pi.supplier_id = ?');
+        $stmt->execute([$invoiceId, $supplierId]);
+        return (float) $stmt->fetchColumn();
+    }
+
+    /**
+     * Úhrady přijaté faktury po jednotlivých řádcích, ze stejných kanálů, se stejnými filtry
+     * a ve stejné měně a znaménku jako součet {@see PurchaseSettledExpr::settled()}: bankovní
+     * párování (přepočet {@see PurchaseSettledExpr::bankAmountSql()}), vystavené pokladní doklady
+     * ({@see PurchaseSettledExpr::cashAmountSql()}, příjmový záporně), potvrzené zápočtové dohody,
+     * potvrzené zápočty proti účtu, zápočty dobropisu a úhrada mimo evidenci. Součet těchto řádků
+     * je `settled()`. Navíc u dobropisu řádek `credit_note_applied`: zápočet dobropisu proti
+     * faktuře `settled()` dobropisu nezvedá, ale {@see \MyInvoice\Service\Invoice\CreditNoteOffsetService}
+     * mu nastaví stav `paid`, takže `paidAmount()` vrátí jeho `amount_to_pay`. Zbylý rozdíl proti
+     * `paidAmount()` má jen DDKP a ruční „uhrazeno" bez úhrady. Hlídá to AccountingDocumentTest.
+     *
+     * @return list<array{channel:string, date:?string, reference:?string, amount:float}>
+     */
+    public function settlementRows(int $invoiceId, int $supplierId): array
+    {
+        $sql = "SELECT 'bank' AS channel, DATE(pmbt.posted_at) AS paid_on,
+                       CONCAT('výpis ', COALESCE(NULLIF(pmbs.statement_number, ''), CONCAT('#', pmbt.statement_id))) AS reference,
+                       " . PurchaseSettledExpr::bankAmountSql('pm', 'pmbt', 'pmbs', 'pi', 'pmdc') . " AS amount
+                  FROM purchase_invoices pi
+                  JOIN payment_matches pm ON pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id
+             LEFT JOIN bank_transactions pmbt ON pmbt.id = pm.bank_transaction_id
+             LEFT JOIN bank_statements pmbs ON pmbs.id = pmbt.statement_id
+             LEFT JOIN currencies pmdc ON pmdc.id = pi.currency_id
+                 WHERE pi.id = ? AND pi.supplier_id = ?
+             UNION ALL
+                SELECT 'cash', pcd.issue_date, pcd.doc_number, " . PurchaseSettledExpr::cashAmountSql('pcd', 'pi', 'pcdc') . "
+                  FROM purchase_invoices pi
+                  JOIN cash_documents pcd ON pcd.supplier_id = pi.supplier_id AND pcd.purchase_invoice_id = pi.id AND pcd.status = 'posted'
+             LEFT JOIN currencies pcdc ON pcdc.id = pi.currency_id
+                 WHERE pi.id = ? AND pi.supplier_id = ?
+             UNION ALL
+                SELECT 'offset', oa.agreement_date, oa.document_no, oi.amount
+                  FROM offset_agreement_items oi
+                  JOIN offset_agreements oa ON oa.id = oi.agreement_id AND oa.status = 'confirmed'
+                 WHERE oi.doc_id = ? AND oi.supplier_id = ? AND oi.doc_type = 'purchase_invoice'
+             UNION ALL
+                SELECT 'settlement', s.settled_on, TRIM(CONCAT(COALESCE(coa.account_code, ''), ' ', COALESCE(coa.name, ''))), s.amount
+                  FROM invoice_settlements s
+             LEFT JOIN chart_of_accounts coa ON coa.id = s.account_id AND coa.supplier_id = s.supplier_id
+                 WHERE s.doc_id = ? AND s.supplier_id = ? AND s.doc_type = 'purchase_invoice' AND s.status = 'confirmed'
+             UNION ALL
+                SELECT 'credit_note', cno.offset_on, COALESCE(cn.varsymbol, cn.vendor_invoice_number), cno.amount
+                  FROM credit_note_offsets cno
+             LEFT JOIN purchase_invoices cn ON cn.id = cno.credit_note_id AND cn.supplier_id = cno.supplier_id
+                 WHERE cno.invoice_id = ? AND cno.supplier_id = ? AND cno.doc_type = 'purchase_invoice'
+             UNION ALL
+                SELECT 'credit_note_applied', cno.offset_on, COALESCE(inv.varsymbol, inv.vendor_invoice_number), -cno.amount
+                  FROM credit_note_offsets cno
+             LEFT JOIN purchase_invoices inv ON inv.id = cno.invoice_id AND inv.supplier_id = cno.supplier_id
+                 WHERE cno.credit_note_id = ? AND cno.supplier_id = ? AND cno.doc_type = 'purchase_invoice'
+             UNION ALL
+                SELECT 'outside', NULL, NULL, pi.settled_outside_amount
+                  FROM purchase_invoices pi
+                 WHERE pi.id = ? AND pi.supplier_id = ? AND pi.settled_outside_amount <> 0
+              ORDER BY paid_on IS NULL, paid_on";
+        $stmt = $this->db->pdo()->prepare($sql);
+        $stmt->execute(array_merge(...array_fill(0, 7, [$invoiceId, $supplierId])));
+        return array_map(static fn (array $r): array => [
+            'channel'   => (string) $r['channel'],
+            'date'      => $r['paid_on'] !== null ? substr((string) $r['paid_on'], 0, 10) : null,
+            'reference' => $r['reference'] !== null && trim((string) $r['reference']) !== '' ? (string) $r['reference'] : null,
+            'amount'    => round((float) $r['amount'], 2),
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
     /**
      * Bankovní úhrady přijaté faktury pro proklik na výpis (statement_id). Zahrnuje
-     * jen matche s POSTED bank zápisem (journal_entries source_type='bank',
-     * source_id=bank_transaction_id, reversed_by IS NULL). Řazeno dle data zaúčtování.
+     * všechna spárování (`payment_matches`), i dosud nezaúčtovaná: faktura spárovaná
+     * s platbou se tváří jako uhrazená, takže detail musí ukázat, čím je uhrazená,
+     * a u nezaúčtované platby upozornit, že závazek 321 zůstává v deníku otevřený.
+     * Zaúčtovaná platba nese `journal_entry_id` živého bank zápisu (source_type='bank',
+     * source_id=bank_transaction_id, reversed_by IS NULL), nezaúčtovaná `posted=false`
+     * a důvod čekajícího návrhu z fronty (`posting_note`, např. cross_currency).
+     * Řazeno dle data pohybu.
      *
      * @return list<array{bank_transaction_id:int, statement_id:int, amount:float,
      *                     posted_at:string, counterparty:?string, currency:string,
-     *                     journal_entry_id:int}>
+     *                     journal_entry_id:?int, posted:bool, posting_note:?string,
+     *                     original_amount:?float, original_currency:?string}>
      */
     private function bankPaymentsFor(int $invoiceId, int $supplierId): array
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT pm.bank_transaction_id, bt.statement_id, pm.amount,
                     bt.posted_at, bt.counterparty_name, je.id AS journal_entry_id,
-                    UPPER(COALESCE(bt.currency, bs.currency, 'CZK')) AS currency
+                    bt.original_amount, bt.original_currency,
+                    UPPER(COALESCE(bt.currency, bs.currency, 'CZK')) AS currency,
+                    (SELECT bps.note FROM bank_posting_suggestions bps
+                      WHERE bps.supplier_id = pm.supplier_id AND bps.bank_transaction_id = pm.bank_transaction_id
+                        AND bps.status IN ('pending', 'needs_input', 'blocked')
+                      ORDER BY bps.id DESC LIMIT 1) AS posting_note
                FROM payment_matches pm
                JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
                JOIN bank_statements bs ON bs.id = bt.statement_id
-               JOIN journal_entries je
+          LEFT JOIN journal_entries je
                  ON je.supplier_id = pm.supplier_id AND je.source_type = 'bank'
                 AND je.source_id = pm.bank_transaction_id AND je.reversed_by IS NULL
               WHERE pm.supplier_id = ? AND pm.purchase_invoice_id = ?
@@ -319,6 +527,7 @@ final class PurchaseInvoiceRepository
         $stmt->execute([$supplierId, $invoiceId]);
         $out = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $posted = $r['journal_entry_id'] !== null;
             $out[] = [
                 'bank_transaction_id' => (int) $r['bank_transaction_id'],
                 'statement_id'        => (int) $r['statement_id'],
@@ -326,7 +535,11 @@ final class PurchaseInvoiceRepository
                 'posted_at'           => (string) $r['posted_at'],
                 'counterparty'        => $r['counterparty_name'] !== null ? (string) $r['counterparty_name'] : null,
                 'currency'            => (string) $r['currency'],
-                'journal_entry_id'    => (int) $r['journal_entry_id'],
+                'journal_entry_id'    => $posted ? (int) $r['journal_entry_id'] : null,
+                'posted'              => $posted,
+                'posting_note'        => !$posted && $r['posting_note'] !== null ? (string) $r['posting_note'] : null,
+                'original_amount'     => $r['original_amount'] !== null ? abs((float) $r['original_amount']) : null,
+                'original_currency'   => $r['original_currency'] !== null ? (string) $r['original_currency'] : null,
             ];
         }
         return $out;
@@ -438,16 +651,11 @@ final class PurchaseInvoiceRepository
         ];
     }
 
-    /** Finální faktura, která vyúčtovává tuto zálohu (reverzní pohled). */
+    /** Finální faktura, která vyúčtovává tuto zálohu (reverzní pohled), i jako jednu z víc záloh. */
     private function settledByFor(int $advanceId, int $supplierId): ?array
     {
-        $id = $this->db->pdo()->prepare(
-            'SELECT id FROM purchase_invoices
-              WHERE advance_purchase_invoice_id = ? AND supplier_id = ? LIMIT 1'
-        );
-        $id->execute([$advanceId, $supplierId]);
-        $finalId = $id->fetchColumn();
-        return $finalId !== false ? $this->briefFor((int) $finalId, $supplierId) : null;
+        $finalId = (new PurchaseAdvanceLinks($this->db))->finalIds($supplierId, $advanceId)[0] ?? null;
+        return $finalId !== null ? $this->briefFor($finalId, $supplierId) : null;
     }
 
     /**
@@ -480,6 +688,13 @@ final class PurchaseInvoiceRepository
      *
      * @return list<array<string,mixed>>
      */
+    public function itemsForSupplier(int $purchaseInvoiceId, int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT id FROM purchase_invoices WHERE id = ? AND supplier_id = ?');
+        $stmt->execute([$purchaseInvoiceId, $supplierId]);
+        return $stmt->fetchColumn() === false ? null : $this->itemsFor($purchaseInvoiceId);
+    }
+
     public function itemsFor(int $purchaseInvoiceId): array
     {
         $stmt = $this->db->pdo()->prepare(
@@ -487,18 +702,22 @@ final class PurchaseInvoiceRepository
                     pii.unit_price_without_vat, pii.vat_rate_id, pii.vat_rate_snapshot,
                     pii.total_without_vat, pii.total_vat, pii.total_with_vat,
                     pii.order_index, pii.vat_classification_code, pii.is_fixed_asset,
-                    pii.expense_kind, pii.expense_account_code,
+                    pii.expense_kind, pii.expense_account_code, pii.counter_account_code, pii.posting_rule_key,
                     pii.accrual_from, pii.accrual_to,
                     pii.stock_item_id, si.sku AS stock_sku, si.name AS stock_name,
+                    pii.seller_item_code, pii.item_ean,
+                    pii.intrastat_cn8_code, pii.intrastat_country_of_origin, pii.advance_purchase_invoice_id,
+                    pii.purchase_order_line_id,
                     vr.code AS vat_code, vr.label_cs AS vat_label_cs, vr.label_en AS vat_label_en,
                     sa.id AS small_asset_id, sa.name AS small_asset_name, sa.status AS small_asset_status
                FROM purchase_invoice_items pii
                JOIN vat_rates vr ON vr.id = pii.vat_rate_id
                LEFT JOIN stock_items si ON si.id = pii.stock_item_id
-               -- Karta drobného majetku vzniklá z téhle položky (§DM) — vazba
-               -- purchase_invoice_item_id → small_assets existovala, ale bez ní se karta
-               -- musela dohledávat ručně. Detail dokladu teď rovnou nabídne vyřazení prodejem.
-               LEFT JOIN small_assets sa ON sa.purchase_invoice_item_id = pii.id
+               -- Detail položky má místo pro jednu kartu, i když jich z řádku vzniklo víc.
+               LEFT JOIN small_assets sa ON sa.id = (
+                   SELECT linked.id FROM small_assets linked
+                    WHERE linked.purchase_invoice_item_id = pii.id ORDER BY linked.id LIMIT 1
+               )
               WHERE pii.purchase_invoice_id = ?
               ORDER BY pii.order_index, pii.id'
         );
@@ -766,6 +985,38 @@ final class PurchaseInvoiceRepository
     }
 
     /**
+     * Id přijatých faktur, které vybírá filtr seznamu ({@see listWhere()}), pro hromadné
+     * akce: nejvýš `$limit` id a celkový počet. Bez firmy nevybere nic.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{total:int, ids:list<int>}
+     */
+    public function listIds(array $filters, int $limit, ?DocumentViewerContext $documentViewer = null): array
+    {
+        if ((int) ($filters['supplier_id'] ?? 0) <= 0) {
+            return ['total' => 0, 'ids' => []];
+        }
+        [$whereSql, $params] = $this->listWhere($filters, $documentViewer);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pi.id, COUNT(*) OVER() AS total FROM purchase_invoices pi
+               JOIN clients c ON c.id = pi.vendor_id
+               JOIN currencies cur ON cur.id = pi.currency_id
+          LEFT JOIN countries co ON co.id = c.country_id
+          LEFT JOIN expense_categories ec ON ec.id = pi.expense_category_id AND ec.supplier_id = pi.supplier_id
+          LEFT JOIN projects prj ON prj.id = pi.project_id
+              WHERE $whereSql
+              ORDER BY pi.id
+              LIMIT " . max(1, $limit)
+        );
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return [
+            'total' => $rows === [] ? 0 : (int) $rows[0]['total'],
+            'ids'   => array_map(static fn (array $r): int => (int) $r['id'], $rows),
+        ];
+    }
+
+    /**
      * Seznam přijatých faktur tenantu, seskupený po měsících podle **issue_date**
      * (datum vystavení faktury dodavatelem).
      *
@@ -780,19 +1031,73 @@ final class PurchaseInvoiceRepository
      * Filtry:
      *   supplier_id (povinné — tenant scope)
      *   q, status, document_kind, vendor_id, year, month, date_from, date_to, currency, unpaid_only, overdue,
+     *   has_visual_document, has_structured_source (0|1; vynechání = bez omezení),
      *   unpaid_as_of (YYYY-MM-DD — neuhrazeno K DATU X, ne dnešní status; stejný zdroj
      *   pravdy o úhradě jako SaldoRepository::fetchOpenPurchases, viz komentář u filtru)
      */
-    public function listGroupedByMonth(array $filters = [], int $page = 1, int $perPage = 0): array
+    public function listGroupedByMonth(array $filters = [], int $page = 1, int $perPage = 0, ?DocumentViewerContext $documentViewer = null): array
+    {
+        if ((int) ($filters['supplier_id'] ?? 0) === 0) {
+            return ['data' => [], 'meta' => ['total' => 0]];
+        }
+
+        [$whereSql, $params] = $this->listWhere($filters, $documentViewer);
+
+        return $this->listGroupedRows($whereSql, $params, $filters, $page, $perPage);
+    }
+
+    /**
+     * WHERE seznamu přijatých faktur nad aliasy `pi` (purchase_invoices), `c` (clients)
+     * a `cur` (currencies). Sdílí ho seznam i kniha přijatých faktur, aby export vybral
+     * totéž co obrazovka. Bez firmy nevybere nic.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{0:string, 1:list<mixed>}
+     */
+    public function listWhere(array $filters, ?DocumentViewerContext $documentViewer = null): array
     {
         $supplierId = (int) ($filters['supplier_id'] ?? 0);
-        if ($supplierId === 0) {
-            return ['data' => [], 'meta' => ['total' => 0]];
+        if ($supplierId <= 0) {
+            return ['1=0', []];
         }
 
         $where = ['pi.supplier_id = ?'];
         $params = [$supplierId];
 
+        // Přítomnost podkladu, nikoli kontrola obsahu či fyzického souboru.
+        // NULL viewer znamená bez přístupu k DMS; samotné companyOnly nestačí.
+        if (isset($filters['has_visual_document'])) {
+            $visual = "((pi.pdf_path IS NOT NULL AND pi.pdf_path <> '')
+                OR (pi.source_path IS NOT NULL AND pi.source_path <> '' AND pi.source_format IS NOT NULL AND pi.source_format = 'pdf'))";
+            if ($documentViewer !== null) {
+                [$visibility, $visibilityParams] = DocumentVisibility::clause($documentViewer, 'd');
+                $visual = "({$visual} OR EXISTS (
+                    SELECT 1 FROM document_links dl
+                    JOIN documents d ON d.supplier_id = dl.supplier_id AND d.id = dl.document_id
+                    WHERE dl.supplier_id = ? AND dl.supplier_id = pi.supplier_id
+                      AND dl.entity_type = 'purchase_invoice' AND dl.entity_id = pi.id
+                      AND d.deleted_at IS NULL
+                      AND (d.mime_type = 'application/pdf' OR d.mime_type LIKE 'image/%')
+                      {$visibility}
+                ))";
+                array_push($params, $supplierId, ...$visibilityParams);
+            }
+            $where[] = (string) $filters['has_visual_document'] === '1' ? $visual : "NOT {$visual}";
+        }
+        if (isset($filters['has_structured_source'])) {
+            // PDF ve source slotu ani libovolné XML v Dokumentech nejsou strukturovaný zdroj importu.
+            $structured = "(pi.source_path IS NOT NULL AND pi.source_path <> ''
+                AND pi.source_format IS NOT NULL
+                AND pi.source_format IN ('isdoc', 'isdocx', 'pohoda_xml', 'idoklad_json', 'fakturoid_json'))";
+            $where[] = (string) $filters['has_structured_source'] === '1' ? $structured : "NOT {$structured}";
+        }
+
+        // Hodnota dimenze na hlavičce, položce nebo v rozpadu (DimensionFilter::documentSql).
+        if (($filters['dimension'] ?? null) instanceof DimensionFilter) {
+            [$dimensionSql, $dimensionParams] = $filters['dimension']->documentSql('pi', 'purchase_invoice', $supplierId);
+            $where[] = $dimensionSql;
+            array_push($params, ...$dimensionParams);
+        }
         if (!empty($filters['status'])) {
             $statuses = is_array($filters['status']) ? $filters['status'] : [$filters['status']];
             $place = implode(',', array_fill(0, count($statuses), '?'));
@@ -878,8 +1183,16 @@ final class PurchaseInvoiceRepository
             // podle bankovního párování k asOf) > tolerance.
             $where[] = "NOT (pi.status = 'paid' AND pi.paid_at IS NOT NULL AND DATE(pi.paid_at) <= ?)";
             $params[] = $asOf;
-            $where[] = "(pi.amount_to_pay - COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm"
+            // Částka párování převedená do měny dokladu — týž převod jako saldo
+            // (PurchaseSettledExpr::bankAmountSql, dřív KNOWN GAP H3). Nedoplatek na dokladu
+            // ve stavu `paid` tenhle filtr nehledá: je to seznam podle stavu k datu, zbytek
+            // takového dokladu ukazuje sloupec „Zbývá uhradit" a saldokonto.
+            $where[] = "(pi.amount_to_pay - COALESCE((SELECT SUM("
+                . \MyInvoice\Support\Sql\PurchaseSettledExpr::bankAmountSql('pm', 'bt', 'ubs', 'pi', 'udc')
+                . ") FROM payment_matches pm"
                 . " JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id"
+                . " JOIN bank_statements ubs ON ubs.id = bt.statement_id"
+                . " JOIN currencies udc ON udc.id = pi.currency_id"
                 . " WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id"
                 . " AND bt.posted_at <= ?), 0)) > 0.005";
             $params[] = $asOf;
@@ -921,6 +1234,17 @@ final class PurchaseInvoiceRepository
         if (!empty($filters['needs_review'])) {
             $where[] = "pi.extraction_warning IS NOT NULL";
         }
+        // Schvalování manažerem střediska (F6, migrace 1959).
+        if (in_array($filters['approval_status'] ?? null, ['none', 'pending', 'approved', 'rejected'], true)) {
+            $where[] = 'pi.approval_status = ?';
+            $params[] = (string) $filters['approval_status'];
+        }
+        // „Uhrazeno s rozdílem" — doklad je `paid`, ale evidované úhrady ho nepokrývají
+        // (typicky ručně spárovaná nižší platba z doby, kdy párování uzavíralo doklad bez
+        // ohledu na částku). Zbytek se dá vyrovnat z detailu dokladu.
+        if (!empty($filters['paid_shortfall'])) {
+            $where[] = PurchaseSettledExpr::paidShortfallCondition('pi', 'cur.code');
+        }
         if (!empty($filters['import_batch_id'])) {
             $where[] = 'pi.import_batch_id = ?';
             $params[] = (string) $filters['import_batch_id'];
@@ -959,29 +1283,122 @@ final class PurchaseInvoiceRepository
             $params[] = '%' . $q . '%';
         }
 
-        $whereSql = implode(' AND ', $where);
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            [$sql, $extra] = $documentQuery->predicate($supplierId);
+            if ($sql !== '') {
+                $where[] = $sql;
+                array_push($params, ...$extra);
+            }
+        }
+        return [implode(' AND ', $where), $params];
+    }
 
-        // MariaDB 10.2+ window function — COUNT(*) OVER() vrací total v každém řádku.
-        // Místo 2 query (COUNT + SELECT s LIMIT) jeden round-trip, žádný race condition
-        // mezi count a paginated select, žádný duplicate WHERE / JOIN parsing.
-        $selectTotal = $perPage > 0 ? ', COUNT(*) OVER() AS total_rows' : '';
+    /**
+     * @param list<mixed> $params
+     * @param array<string,mixed> $filters
+     */
+    private function listGroupedRows(string $whereSql, array $params, array $filters, int $page, int $perPage): array
+    {
+        // DIČ uvedené na dokladu (snapshot), jinak z karty dodavatele: stejný výraz jako KH.
+        $vendorDicSql = \MyInvoice\Service\Report\VatLedgerService::purchaseCounterpartyDicExpr($this->db, 'pi', 'c');
+        $sortColumns = [
+            'number' => 'pi.varsymbol', 'vendor' => 'c.company_name', 'vendor_ic' => 'c.ic',
+            'vendor_dic' => '(' . $vendorDicSql . ')',
+            'vendor_number' => 'pi.vendor_invoice_number', 'kind' => 'pi.document_kind',
+            'issue_date' => 'pi.issue_date',
+            'tax_date' => 'COALESCE(pi.tax_date, pi.issue_date)', 'due_date' => 'pi.due_date',
+            'amount' => 'pi.total_with_vat', 'status' => 'pi.status',
+            'payment_vs' => 'pi.payment_variable_symbol', 'payment_method' => 'pi.payment_method',
+            'paid_at' => 'pi.paid_at', 'booked_at' => 'pi.booked_at',
+            'exchange_rate' => 'pi.exchange_rate', 'vat_deduction' => 'pi.vat_deduction',
+            'expense_category' => 'ec.label', 'base' => 'pi.total_without_vat',
+            'vat' => 'pi.total_vat', 'balance' => 'pi.amount_to_pay',
+            'paid_amount' => '(' . PurchaseSettledExpr::paidAmount('pi') . ')',
+            'remaining_amount' => '(' . PurchaseSettledExpr::remainingAmount('pi') . ')',
+            'project' => 'prj.name', 'received_at' => 'pi.received_at',
+            'payment_ordered_at' => 'pi.payment_ordered_at',
+            'vat_breakdown' => 'pi.total_vat',
+            'country' => 'co.iso2',
+            'note' => "CONCAT_WS(' ', NULLIF(pi.note_above_items, ''), NULLIF(pi.note_below_items, ''))",
+            'journal_notes' => "(SELECT n.body FROM journal_entries je JOIN journal_entry_notes n ON n.entry_id = je.id AND n.supplier_id = je.supplier_id WHERE je.supplier_id = pi.supplier_id AND je.source_type = 'purchase_invoice' AND je.source_id = pi.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL AND n.deleted_at IS NULL ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC LIMIT 1)",
+            'debit_accounts' => "(SELECT ca.account_code FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.side = 'debit' JOIN chart_of_accounts ca ON ca.id = jel.account_id WHERE je.supplier_id = pi.supplier_id AND je.source_type = 'purchase_invoice' AND je.source_id = pi.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL ORDER BY CASE WHEN ca.account_code REGEXP '^[56]' THEN 0 WHEN ca.account_code LIKE '343%' THEN 2 ELSE 1 END, ca.account_code LIMIT 1)",
+            'credit_accounts' => "(SELECT ca.account_code FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.side = 'credit' JOIN chart_of_accounts ca ON ca.id = jel.account_id WHERE je.supplier_id = pi.supplier_id AND je.source_type = 'purchase_invoice' AND je.source_id = pi.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL ORDER BY CASE WHEN ca.account_code REGEXP '^[56]' THEN 0 WHEN ca.account_code LIKE '343%' THEN 2 ELSE 1 END, ca.account_code LIMIT 1)",
+            'locked' => 'pi.booked_at',
+        ];
+        $sortKey = (string) ($filters['sort_key'] ?? '');
+        $sortDir = strtolower((string) ($filters['sort_dir'] ?? '')) === 'asc' ? 'ASC' : 'DESC';
+        $groupByMonth = ($filters['group_by_month'] ?? true) !== false;
+        $sortSql = isset($sortColumns[$sortKey])
+            ? $sortColumns[$sortKey] . ' ' . $sortDir . ', pi.id DESC'
+            : 'pi.issue_date DESC, pi.id DESC';
+        if ($groupByMonth && isset($sortColumns[$sortKey])) {
+            $monthDir = $sortKey === 'tax_date' ? $sortDir : 'DESC';
+            $sortSql = "DATE_FORMAT(pi.issue_date, '%Y-%m') {$monthDir}, " . $sortSql;
+        }
 
-        $sql = "SELECT pi.id, pi.varsymbol, pi.vendor_invoice_number, pi.document_kind,
+        $joinByAlias = [
+            'c'   => 'JOIN clients c ON c.id = pi.vendor_id',
+            'cur' => 'JOIN currencies cur ON cur.id = pi.currency_id',
+            'co'  => 'LEFT JOIN countries co ON co.id = c.country_id',
+            'ec'  => 'LEFT JOIN expense_categories ec ON ec.id = pi.expense_category_id AND ec.supplier_id = pi.supplier_id',
+            'prj' => 'LEFT JOIN projects prj ON prj.id = pi.project_id',
+        ];
+        $joins = implode("\n", $joinByAlias);
+
+        // Okno počítá a stránkuje jen ID. Saldo a další odvozené sloupce se načtou až pro stránku.
+        // Okno projde všechny vyhovující doklady firmy, proto připojí jen tabulky, na které
+        // odkazuje filtr nebo řazení. Dodavatel i měna jsou povinné cizí klíče, takže vnitřní
+        // JOIN počet dokladů nemění. STRAIGHT_JOIN drží doklady firmy jako první tabulku:
+        // podle statistik malé tabulky by optimalizátor jinak mohl začít číselníkem všech
+        // firem (např. celým indexem `clients`).
+        $referenced = $whereSql . ' ' . $sortSql;
+        $pageJoins = [];
+        foreach ($joinByAlias as $alias => $join) {
+            $needed = preg_match('/\b' . $alias . '\./', $referenced) === 1
+                || ($alias === 'c' && preg_match('/\bco\./', $referenced) === 1);
+            if ($needed) {
+                $pageJoins[] = $join;
+            }
+        }
+        $pageJoins = implode("\n", $pageJoins);
+
+        $pageCte = '';
+        $selectTotal = '';
+        $from = "FROM purchase_invoices pi $joins WHERE $whereSql";
+        if ($perPage > 0) {
+            $pageCte = "WITH page_ids AS (
+                SELECT STRAIGHT_JOIN pi.id, COUNT(*) OVER() AS total_rows
+                  FROM purchase_invoices pi $pageJoins
+                 WHERE $whereSql
+                 ORDER BY $sortSql
+                 LIMIT ? OFFSET ?
+            )";
+            $selectTotal = ', page_ids.total_rows';
+            $from = "FROM page_ids JOIN purchase_invoices pi ON pi.id = page_ids.id $joins";
+        }
+
+        $sql = "$pageCte SELECT STRAIGHT_JOIN pi.id, pi.varsymbol, pi.vendor_invoice_number, pi.document_kind,
+                       pi.payment_variable_symbol, pi.payment_method,
                        pi.vendor_id, pi.supplier_id,
                        pi.issue_date, pi.tax_date, pi.due_date, pi.received_at,
                        pi.currency_id, cur.code AS currency, cur.symbol AS currency_symbol, cur.decimals AS currency_decimals,
                        pi.exchange_rate, pi.exchange_rate_date,
                        pi.total_without_vat, pi.total_vat, pi.total_with_vat,
+                       pi.note_above_items, pi.note_below_items, co.iso2 AS country,
                        pi.advance_paid_amount, pi.amount_to_pay,
+                       (" . PurchaseSettledExpr::paidAmount('pi') . ") AS paid_amount,
+                       (" . PurchaseSettledExpr::remainingAmount('pi') . ") AS remaining_amount,
+                       " . PurchaseSettledExpr::paidShortfallCondition('pi', 'cur.code') . " AS paid_shortfall,
                        pi.payment_ordered_at,
-                       pi.status, pi.booked_at, pi.paid_at, pi.cancelled_at,
+                       pi.payment_registry_check, pi.payment_account_number, pi.payment_bank_code, pi.payment_iban,
+                       pi.status, pi.booked_at, pi.paid_at, pi.cancelled_at, pi.approval_status,
                        pi.extraction_warning, pi.vat_deduction, pi.vat_deduction_percent, pi.tax_deductible,
+                       pi.reverse_charge, pi.prices_include_vat,
                        ec.label AS expense_category_label, ec.code AS expense_category_code,
                        pi.project_id, prj.name AS project_name,
-                       c.company_name AS vendor_company_name, c.ic AS vendor_ic,
+                       c.company_name AS vendor_company_name, c.ic AS vendor_ic, ($vendorDicSql) AS vendor_dic,
                        DATE_FORMAT(pi.issue_date, '%Y-%m') AS month_bucket,
-                       EXISTS (SELECT 1 FROM purchase_invoices adv_f
-                               WHERE adv_f.advance_purchase_invoice_id = pi.id) AS is_settled_advance,
                        -- §DM: doklad obsahuje drobný majetek → ikonka v seznamu. Stačí, že
                        -- ho nese JEDNA položka (faktura běžně míchá majetek se službou),
                        -- proto EXISTS, ne JOIN — ten by doklad znásobil na počet položek.
@@ -989,26 +1406,15 @@ final class PurchaseInvoiceRepository
                                WHERE pii.purchase_invoice_id = pi.id
                                  AND pii.expense_kind = 'small_asset') AS has_small_asset
                        {$selectTotal}
-                  FROM purchase_invoices pi
-                  JOIN clients c ON c.id = pi.vendor_id
-                  JOIN currencies cur ON cur.id = pi.currency_id
-             LEFT JOIN expense_categories ec ON ec.id = pi.expense_category_id AND ec.supplier_id = pi.supplier_id
-             LEFT JOIN projects prj ON prj.id = pi.project_id
-                 WHERE $whereSql
-                 ORDER BY pi.issue_date DESC, pi.id DESC";
-
-        $offset = 0;
-        if ($perPage > 0) {
-            $offset = max(0, ($page - 1) * $perPage);
-            $sql .= ' LIMIT ? OFFSET ?';
-        }
+                  $from
+                 ORDER BY $sortSql";
 
         $stmt = $this->db->pdo()->prepare($sql);
         $idx = 1;
         foreach ($params as $v) $stmt->bindValue($idx++, $v);
         if ($perPage > 0) {
             $stmt->bindValue($idx++, $perPage, PDO::PARAM_INT);
-            $stmt->bindValue($idx++, $offset,  PDO::PARAM_INT);
+            $stmt->bindValue($idx++, max(0, ($page - 1) * $perPage), PDO::PARAM_INT);
         }
         $stmt->execute();
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -1021,15 +1427,13 @@ final class PurchaseInvoiceRepository
         }
 
         $grouped = [];
+        $pageIds = [];
         foreach ($rows as $row) {
             unset($row['total_rows']); // metadata, nepatří do invoice payloadu
-            // Spárovaná záloha = advance, na kterou ukazuje finální (vyúčtovací) faktura.
-            // Zachytit z DB flagu PŘED castem a vyřadit z payloadu (interní metadata).
-            $isSettledAdvance = (string) ($row['document_kind'] ?? '') === 'advance'
-                && (int) ($row['is_settled_advance'] ?? 0) === 1;
-            unset($row['is_settled_advance']);
             $row = $this->castInvoice($row);
-            $month = (string) $row['month_bucket'];
+            $row['payment_registry_check'] = $this->currentRegistryCheck($row);
+            unset($row['payment_account_number'], $row['payment_bank_code'], $row['payment_iban']);
+            $month = $groupByMonth ? (string) $row['month_bucket'] : '';
             if (!isset($grouped[$month])) {
                 $grouped[$month] = [
                     'month' => $month,
@@ -1039,53 +1443,212 @@ final class PurchaseInvoiceRepository
                 ];
             }
             $grouped[$month]['invoices'][] = $row;
-            $grouped[$month]['count']++;
+            $pageIds[] = (int) $row['id'];
+        }
 
-            // Měsíční součet = reálný náklad. Vyřadit: draft/cancelled a spárovanou/zaplacenou
-            // zálohu (advance) — náklad nese finální faktura, jinak 2× započteno.
-            // Nespárovaná nezaplacená záloha se počítá (očekávaný náklad).
-            // Řádek se i tak zobrazí (analogicky proforma u vystavených faktur).
-            //
-            // ZÁMĚRNĚ OPAČNĚ NEŽ CRM — nesjednocovat: tohle je ÚČETNÍ pohled (zaplacená
-            // záloha sedí na 314, náklad nezakládá), zatímco CrmAggregationService
-            // a PurchaseSummaryAction jsou informativní predikce, kde zaplacená
-            // a nespárovaná záloha do nákladů patří. Rozhodnutí, ne chyba —
-            // viz private/checks/NALEZY.md, N-019. Hlídá AdvanceCostPredicateParityTest.
-            //
-            // DDKP (§ 28 ZDPH) není náklad NIKDY — účtuje jen odpočet DPH ze zálohy (343/314),
-            // náklad vzniká až u vyúčtovací faktury. Bez toho hlavička měsíce nesedí
-            // s dlaždicí Náklady ani s costs_by_month o celé brutto DDKP.
-            $excludedAdvance = $row['document_kind'] === 'advance'
-                && ($row['status'] === 'paid' || $isSettledAdvance);
-            $excludedVatDoc = $row['document_kind'] === 'tax_document';
-            if (!in_array($row['status'], ['draft', 'cancelled'], true) && !$excludedAdvance && !$excludedVatDoc) {
-                $cur = $row['currency'];
-                if (!isset($grouped[$month]['totals_per_currency'][$cur])) {
-                    $grouped[$month]['totals_per_currency'][$cur] = [
-                        'currency'    => $cur,
-                        'without_vat' => 0.0,
-                        'vat'         => 0.0,
-                        'with_vat'    => 0.0,
-                    ];
-                }
-                $grouped[$month]['totals_per_currency'][$cur]['without_vat'] += (float) $row['total_without_vat'];
-                $grouped[$month]['totals_per_currency'][$cur]['vat']         += (float) $row['total_vat'];
-                $grouped[$month]['totals_per_currency'][$cur]['with_vat']    += (float) $row['total_with_vat'];
+        // Počet a součty hlavičky měsíce za CELÝ měsíc z databáze, ne z načtené
+        // stránky (#392); stejný postup jako u vystavených faktur.
+        if ($grouped !== []) {
+            $scope = null;
+            if ($perPage > 0) {
+                $scope = $groupByMonth
+                    ? ['months' => array_keys($grouped)]
+                    : ['ids' => $pageIds];
             }
+            $summaries = $this->monthSummaries($whereSql, $params, $groupByMonth, $scope, (int) ($filters['supplier_id'] ?? 0) ?: null);
+            foreach ($grouped as $month => &$g) {
+                $g['count'] = $summaries[$month]['count'] ?? count($g['invoices']);
+                $g['totals_per_currency'] = $summaries[$month]['totals_per_currency'] ?? [];
+            }
+            unset($g);
         }
-        foreach ($grouped as &$g) {
-            $g['totals_per_currency'] = array_values($g['totals_per_currency']);
-        }
-        unset($g);
 
-        $meta = ['total' => $total ?? array_sum(array_column($grouped, 'count'))];
+        $meta = ['total' => $total ?? count($rows)];
         if ($perPage > 0) {
             $meta['page']     = $page;
             $meta['per_page'] = $perPage;
             $meta['pages']    = (int) ceil(($total ?? 0) / max(1, $perPage));
         }
 
-        return ['data' => array_values($grouped), 'meta' => $meta];
+        $result = ['data' => array_values($grouped), 'meta' => $meta];
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            $insights = DocumentListInsights::read($this->db->pdo(), $documentQuery, "purchase_invoices pi $joins", $whereSql, $params);
+            if ($insights !== []) $result['insights'] = $insights;
+        }
+        return $result;
+    }
+
+    /**
+     * Počet dokladů a součty po měnách pro hlavičky měsíců seznamu přijatých faktur,
+     * nad stejným WHERE jako seznam ({@see listWhere()}). Agreguje databáze, takže
+     * hlavička ukazuje celý měsíc bez ohledu na načtené řádky (#392).
+     *
+     * Měsíční součet = reálný náklad. Vyřadit: draft/cancelled a spárovanou/zaplacenou
+     * zálohu (advance), náklad nese finální faktura, jinak 2× započteno. Nespárovaná
+     * nezaplacená záloha se počítá (očekávaný náklad). Řádek se v seznamu i tak zobrazí
+     * (analogicky proforma u vystavených faktur).
+     *
+     * ZÁMĚRNĚ OPAČNĚ NEŽ CRM — nesjednocovat: tohle je ÚČETNÍ pohled (zaplacená
+     * záloha sedí na 314, náklad nezakládá), zatímco CrmAggregationService
+     * a PurchaseSummaryAction jsou informativní predikce, kde zaplacená
+     * a nespárovaná záloha do nákladů patří. Rozhodnutí, ne chyba —
+     * viz private/checks/NALEZY.md, N-019. Hlídá AdvanceCostPredicateParityTest.
+     *
+     * DDKP (§ 28 ZDPH) není náklad NIKDY — účtuje jen odpočet DPH ze zálohy (343/314),
+     * náklad vzniká až u vyúčtovací faktury. Bez toho hlavička měsíce nesedí
+     * s dlaždicí Náklady ani s costs_by_month o celé brutto DDKP.
+     *
+     * @param list<mixed> $params
+     * @param array{months?: list<string>, ids?: list<int>}|null $scope omezení na měsíce
+     *        (YYYY-MM) nebo ID dokladů stránky; null = celý výběr
+     * @return array<string, array{count:int, totals_per_currency: list<array<string,mixed>>}>
+     */
+    public function monthSummaries(string $whereSql, array $params, bool $groupByMonth, ?array $scope = null, ?int $supplierId = null): array
+    {
+        if (isset($scope['months'])) {
+            $months = array_values(array_filter(
+                $scope['months'],
+                static fn (string $m): bool => preg_match('/^\d{4}-\d{2}$/', $m) === 1,
+            ));
+            if ($months !== []) {
+                sort($months);
+                $last = new \DateTimeImmutable(end($months) . '-01');
+                $whereSql .= ' AND pi.issue_date >= ? AND pi.issue_date < ?';
+                $params[] = $months[0] . '-01';
+                $params[] = $last->modify('+1 month')->format('Y-m-d');
+            }
+        } elseif (isset($scope['ids'])) {
+            if ($scope['ids'] === []) {
+                return [];
+            }
+            $whereSql .= ' AND pi.id IN (' . implode(',', array_fill(0, count($scope['ids']), '?')) . ')';
+            array_push($params, ...$scope['ids']);
+        }
+
+        $bucket = $groupByMonth ? "DATE_FORMAT(pi.issue_date, '%Y-%m')" : "''";
+        $excludedAdvance = "(pi.document_kind = 'advance' AND (pi.status = 'paid' OR " . AdvanceSettledSql::purchase('pi') . '))';
+        $cost = "pi.status NOT IN ('draft', 'cancelled') AND pi.document_kind <> 'tax_document' AND NOT $excludedAdvance";
+        // Odpočet zálohy z DDKP na konečné faktuře nákladem není ({@see PurchaseCostSql}).
+        $sum = static fn (string $expr): string => "ROUND(COALESCE(SUM(CASE WHEN $cost THEN $expr END), 0), 2)";
+
+        // Agregace čte všechny doklady měsíce: protistranu připojí jen filtr, který na ni
+        // odkazuje, a kódy měn se dohledají až pro výsledné skupiny. JOIN na každý doklad
+        // by jinak znásobil čtení klíčů celého měsíce. STRAIGHT_JOIN začíná doklady firmy
+        // stejně jako okno seznamu.
+        $vendorJoin = (preg_match('/\bc\./', $whereSql) === 1 ? ' JOIN clients c ON c.id = pi.vendor_id' : '')
+            . (preg_match('/\bcur\./', $whereSql) === 1 ? ' JOIN currencies cur ON cur.id = pi.currency_id' : '');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT STRAIGHT_JOIN $bucket AS month_bucket, pi.currency_id, COUNT(*) AS cnt,
+                    SUM(CASE WHEN $cost THEN 1 ELSE 0 END) AS cost_rows,
+                    " . $sum(PurchaseCostSql::net('pi')) . " AS without_vat,
+                    " . $sum(PurchaseCostSql::vat('pi')) . " AS vat,
+                    " . $sum(PurchaseCostSql::gross('pi')) . " AS with_vat
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoinFor($this->db->pdo(), 'pi', $supplierId) . $vendorJoin . "
+              WHERE $whereSql
+              GROUP BY month_bucket, pi.currency_id"
+        );
+        $stmt->execute($params);
+        $rows = \MyInvoice\Support\MonthSummaryCurrencies::attach($this->db->pdo(), $stmt->fetchAll(PDO::FETCH_ASSOC));
+
+        $out = [];
+        foreach ($rows as $r) {
+            $month = (string) $r['month_bucket'];
+            $out[$month] ??= ['count' => 0, 'totals_per_currency' => []];
+            $out[$month]['count'] += (int) $r['cnt'];
+            // Měna jen z dokladů mimo náklad (koncept, storno, spárovaná záloha) se
+            // v hlavičce neukazuje, stejně jako dřív při sčítání řádků.
+            if ((int) $r['cost_rows'] === 0) {
+                continue;
+            }
+            $out[$month]['totals_per_currency'][] = [
+                'currency'    => (string) $r['currency'],
+                'without_vat' => (float) $r['without_vat'],
+                'vat'         => (float) $r['vat'],
+                'with_vat'    => (float) $r['with_vat'],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Dávka knihy přijatých faktur: WHERE seznamu ({@see listWhere()}) jen pro doklady
+     * s číslem (koncept bez čísla do knihy nepatří), seřazená podle čísla dokladu. Stránkuje se klíčem (číslo, id), ne OFFSETem,
+     * takže celý rok dokladů nikdy neskončí v jednom poli.
+     *
+     * @param array<string,mixed> $filters
+     * @param array{0:string, 1:int}|null $after klíč posledního řádku předchozí dávky
+     * @return list<array<string,mixed>>
+     */
+    public function listBookBatch(array $filters, ?DocumentViewerContext $documentViewer, ?array $after, int $limit): array
+    {
+        [$whereSql, $params] = $this->listWhere($filters, $documentViewer);
+        $whereSql .= " AND pi.varsymbol IS NOT NULL AND pi.varsymbol <> ''";
+        if ($after !== null) {
+            $whereSql .= ' AND (pi.varsymbol > ? OR (pi.varsymbol = ? AND pi.id > ?))';
+            array_push($params, $after[0], $after[0], $after[1]);
+        }
+
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pi.id, pi.varsymbol, pi.varsymbol AS number, pi.vendor_invoice_number, pi.payment_variable_symbol,
+                    pi.document_kind, pi.status, pi.issue_date, pi.tax_date, pi.due_date,
+                    cur.code AS currency, cur.decimals AS currency_decimals,
+                    pi.total_with_vat, pi.amount_to_pay,
+                    (" . PurchaseSettledExpr::remainingAmount('pi') . ") AS remaining_amount,
+                    pi.note_above_items, c.company_name AS partner_name
+               FROM purchase_invoices pi
+               JOIN clients c ON c.id = pi.vendor_id
+               JOIN currencies cur ON cur.id = pi.currency_id
+              WHERE $whereSql
+              ORDER BY pi.varsymbol, pi.id
+              LIMIT " . max(1, $limit)
+        );
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if ($rows === []) {
+            return [];
+        }
+
+        $main = $this->mainItemDescriptions(array_map(static fn (array $r): int => (int) $r['id'], $rows));
+        foreach ($rows as &$row) {
+            $row['id'] = (int) $row['id'];
+            $row['type'] = (string) ($row['document_kind'] ?? 'invoice');
+            $row['variable_symbol'] = VariableSymbolNormalizer::forPurchasePayment($row);
+            $row['main_item'] = $main[$row['id']] ?? null;
+        }
+        unset($row);
+
+        return $rows;
+    }
+
+    /**
+     * Text hlavní položky dokladu: položka s nejvyšší částkou s DPH (v absolutní hodnotě,
+     * dobropis má řádky záporné), při shodě ta dřívější.
+     *
+     * @param list<int> $ids
+     * @return array<int,string>
+     */
+    private function mainItemDescriptions(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $place = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT purchase_invoice_id, description FROM (
+                SELECT pii.purchase_invoice_id, pii.description,
+                       ROW_NUMBER() OVER (PARTITION BY pii.purchase_invoice_id
+                                          ORDER BY ABS(pii.total_with_vat) DESC, pii.order_index, pii.id) AS rn
+                  FROM purchase_invoice_items pii
+                 WHERE pii.purchase_invoice_id IN ($place) AND TRIM(pii.description) <> ''
+             ) ranked WHERE rn = 1"
+        );
+        $stmt->execute($ids);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $out[(int) $r['purchase_invoice_id']] = (string) $r['description'];
+        }
+        return $out;
     }
 
     /**
@@ -1096,6 +1659,26 @@ final class PurchaseInvoiceRepository
      *   - varsymbol je volitelný — pokud chybí, vygeneruje se až při přechodu na received
      *   - vendor_snapshot je povinné (uložíme aktuální vendor data jako immutable)
      */
+    /**
+     * Nárok na odpočet podle plátcovství ODBĚRATELE (firmy) k datu plnění. Neplátce
+     * odpočet neuplatní, takže tuzemský doklad bez přenesení daňové povinnosti nese
+     * vždy `none`, i když volající poslal výchozí `full` podle dodavatele (issue #246).
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function tenantVatDeduction(\PDO $pdo, int $supplierId, array $data, string $vatDeduction): string
+    {
+        if ($vatDeduction === 'none' || !empty($data['reverse_charge'])) {
+            return $vatDeduction;
+        }
+        $date = (string) (($data['tax_date'] ?? null) ?: ($data['issue_date'] ?? ''));
+        if ($date === '') {
+            return $vatDeduction;
+        }
+
+        return VatStatusService::flagsAt($pdo, $supplierId, $date)['is_vat_payer'] ? $vatDeduction : 'none';
+    }
+
     public function createDraft(array $data, int $userId, int $supplierId): int
     {
         $pdo = $this->db->pdo();
@@ -1123,6 +1706,13 @@ final class PurchaseInvoiceRepository
             : (array_key_exists('is_vat_payer', $vendorRow) && $vendorRow['is_vat_payer'] !== null
                 ? ((bool) $vendorRow['is_vat_payer'] ? 1 : 0)
                 : null);
+
+        // Režim odpočtu neurčil volající (ISDOC, Pohoda XML a další importy) → od neplátce
+        // bez nároku. Editor i AI import ho posílají vždy, ty tahle větev nemění.
+        $vatDeduction = array_key_exists('vat_deduction', $data)
+            ? (in_array($data['vat_deduction'], ['full', 'none', 'proportional', 'reduced'], true) ? (string) $data['vat_deduction'] : 'full')
+            : PurchaseInvoiceValidation::defaultVatDeduction($vendorIsVatPayer === null ? null : $vendorIsVatPayer === 1, $data);
+        $vatDeduction = self::tenantVatDeduction($pdo, $supplierId, $data, $vatDeduction);
 
         // Výchozí kategorie nákladu dodavatele — aplikuje se, pokud volající kategorii
         // explicitně neurčil. Platí pro manuální zadání i pro všechny importy
@@ -1159,11 +1749,19 @@ final class PurchaseInvoiceRepository
         $vendorSnapshot = $data['vendor_snapshot'] ?? null;
         if (!is_array($vendorSnapshot)) {
             $vendorSnapshot = $this->buildVendorSnapshot($vendorId);
+            // České DIČ přečtené z dokladu (vytěžení tuzemského plnění) má přednost před
+            // kartou bez českého DIČ: KH vykazuje plnění pod českým DIČ dodavatele.
+            $documentDic = isset($data['vendor_document_dic']) ? (string) $data['vendor_document_dic'] : null;
+            if ($documentDic !== null) {
+                $vendorSnapshot = self::refreshedVendorSnapshot($vendorSnapshot, ['id' => $vendorId, 'dic' => $documentDic]);
+            }
         }
 
         // C6 (§ 73/1/a): 'manual' = účetní vědomě zadala datum přijetí ve formuláři,
         // 'import' = otisk data importu. Rozhoduje o období odpočtu ve VatLedgerService.
-        $receivedAtSource = (($data['received_at_source'] ?? null) === 'manual') ? 'manual' : 'import';
+        $hasReceivedAt = !IsoDate::isBlank($data['received_at'] ?? null);
+        $receivedAt = $hasReceivedAt ? (string) $data['received_at'] : (string) $data['issue_date'];
+        $receivedAtSource = $hasReceivedAt && ($data['received_at_source'] ?? null) === 'manual' ? 'manual' : 'import';
 
         // Forma úhrady (migrace 1128). Pořadí: co poslal volající (editor / AI import)
         // → předvolba dodavatele (`clients.default_payment_method`) → 'bank_transfer'.
@@ -1199,8 +1797,9 @@ final class PurchaseInvoiceRepository
              payment_account_number, payment_bank_code, payment_iban, payment_bic,
              payment_variable_symbol, payment_account_source, payment_account_checked_at,
              payment_method, payment_method_source,
-             status, vat_classification_code, vat_deduction, vat_deduction_percent, tax_deductible, is_fixed_asset, expense_category_id, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+             status, vat_classification_code, vat_deduction, vat_deduction_percent, tax_deductible, is_fixed_asset, expense_category_id, created_by,
+             vendor_number_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 
         $stmt = $pdo->prepare($sql);
         $stmt->execute([
@@ -1215,7 +1814,7 @@ final class PurchaseInvoiceRepository
             // Datum dodání (§ 25 vstup) je evidenční — zákonné DUZP zůstává v tax_date.
             empty($data['delivery_date']) ? null : (string) $data['delivery_date'],
             (string) $data['due_date'],
-            (string) ($data['received_at'] ?? $data['issue_date']),
+            $receivedAt,
             $receivedAtSource,
             (int) $data['currency_id'],
             $exchangeRate,
@@ -1241,12 +1840,13 @@ final class PurchaseInvoiceRepository
             $paymentMethodSource,
             $initialStatus,
             isset($data['vat_classification_code']) ? (string) $data['vat_classification_code'] : null,
-            in_array($data['vat_deduction'] ?? 'full', ['full', 'none', 'proportional', 'reduced'], true) ? (string) ($data['vat_deduction'] ?? 'full') : 'full',
+            $vatDeduction,
             max(0.0, min(100.0, (float) ($data['vat_deduction_percent'] ?? 100))),
             (array_key_exists('tax_deductible', $data) && !$data['tax_deductible']) ? 0 : 1,
             !empty($data['is_fixed_asset']) ? 1 : 0,
             $expenseCategoryId,
             $userId,
+            max(0, (int) ($data['vendor_number_seq'] ?? 0)),
         ]);
 
         $newId = (int) $pdo->lastInsertId();
@@ -1282,6 +1882,14 @@ final class PurchaseInvoiceRepository
         // a nemá číslo, pod kterým by ho účetní našla. Stejná past už jednou vznikla
         // u AI auto-paid (markAlreadyPaid) a řešila se až backfillem; pravidlo proto drží
         // ZAKLÁDÁNÍ dokladu, ne každý volající zvlášť.
+        // Řada z číselníku (ověřená akcí přes NumberSeriesSelection) musí být na dokladu
+        // dřív, než dostane číslo.
+        if (isset($data['number_series_id']) && (int) $data['number_series_id'] > 0
+            && $this->db->hasColumn('purchase_invoices', 'number_series_id')) {
+            $pdo->prepare('UPDATE purchase_invoices SET number_series_id = ? WHERE id = ? AND supplier_id = ?')
+                ->execute([(int) $data['number_series_id'], $newId, $supplierId]);
+        }
+
         if ($initialStatus === 'received' && $manualVarsymbol === null) {
             $this->ensureVarsymbol($newId, $supplierId);
         }
@@ -1444,6 +2052,62 @@ final class PurchaseInvoiceRepository
                  payment_variable_symbol = ?, payment_account_source = ?, payment_account_checked_at = ?
                WHERE id = ? AND supplier_id = ?'
         )->execute([$account, $bank, $iban, $bic, $vs, $source, $checkedAt, $id, $supplierId]);
+        $this->refreshPaymentRegistryCheck($id, $supplierId);
+    }
+
+    /** Lazy extrakce účtu proběhla bez výsledku — zapíše jen otisk, údaje účtu nechá být. */
+    public function markPaymentAccountChecked(int $id, int $supplierId): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET payment_account_checked_at = NOW() WHERE id = ? AND supplier_id = ?'
+        )->execute([$id, $supplierId]);
+    }
+
+    public function refreshPaymentRegistryCheck(int $id, int $supplierId): void
+    {
+        $dicExpr = \MyInvoice\Service\Report\VatLedgerService::purchaseCounterpartyDicExpr($this->db, 'pi', 'c');
+        $query = $this->db->pdo()->prepare(
+            "SELECT pi.vendor_id, ($dicExpr) AS vendor_dic,
+                    pi.payment_account_number, pi.payment_bank_code, pi.payment_iban
+               FROM purchase_invoices pi JOIN clients c ON c.id = pi.vendor_id AND c.supplier_id = pi.supplier_id
+              WHERE pi.supplier_id = ? AND pi.id = ?"
+        );
+        $query->execute([$supplierId, $id]);
+        $row = $query->fetch(PDO::FETCH_ASSOC);
+        if ($row === false || $this->vatRegistry::dicDigits($row['vendor_dic']) === null) {
+            return;
+        }
+
+        $payee = $this->vatRegistry::invoicePayee($row);
+        $check = $this->vatRegistry->check($row['vendor_dic'], $payee);
+        if ($check['checked_at'] === null) {
+            return;
+        }
+
+        $snapshot = [
+            'vendor_id' => (int) $row['vendor_id'],
+            'dic' => $check['dic'],
+            'payee' => $payee,
+            'status' => $check['account_verified'],
+            'checked_at' => $check['checked_at'],
+        ];
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET payment_registry_check = ?
+              WHERE supplier_id = ? AND id = ? AND vendor_id = ?
+                AND payment_account_number <=> ? AND payment_bank_code <=> ? AND payment_iban <=> ?'
+        )->execute([json_encode($snapshot, JSON_THROW_ON_ERROR), $supplierId, $id, $row['vendor_id'], ...array_values($payee)]);
+    }
+
+    private function currentRegistryCheck(array $invoice): ?array
+    {
+        $snapshot = json_decode((string) ($invoice['payment_registry_check'] ?? ''), true);
+        if (!is_array($snapshot) || (int) $invoice['vendor_id'] !== $snapshot['vendor_id']
+            || $this->vatRegistry::dicDigits($invoice['vendor_dic'] ?? null) !== $this->vatRegistry::dicDigits($snapshot['dic'])
+            || $this->vatRegistry::invoicePayee($invoice) !== $snapshot['payee']) {
+            return null;
+        }
+
+        return ['status' => $snapshot['status'], 'checked_at' => $snapshot['checked_at']];
     }
 
     /**
@@ -1589,6 +2253,19 @@ final class PurchaseInvoiceRepository
      */
     public function updateDraft(int $id, array $data, int $supplierId, bool $requireUnbooked = false): bool
     {
+        $guard = new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db);
+        return $guard->transaction(function () use ($guard, $id, $data, $supplierId, $requireUnbooked): bool {
+            if (array_key_exists('document_kind', $data) || array_key_exists('parent_purchase_invoice_id', $data)) {
+                $guard->lockPeriods($supplierId);
+                $blocker = $this->postedCreditClassificationBlocker($id, $supplierId, $data);
+                if ($blocker !== null) throw new \InvalidArgumentException($blocker);
+            }
+            return $this->updateDraftLocked($id, $data, $supplierId, $requireUnbooked);
+        });
+    }
+
+    private function updateDraftLocked(int $id, array $data, int $supplierId, bool $requireUnbooked): bool
+    {
         $hasVarsymbol = array_key_exists('varsymbol', $data);
         $manualVarsymbol = null;
         if ($hasVarsymbol) {
@@ -1601,10 +2278,28 @@ final class PurchaseInvoiceRepository
         }
 
         $kindStmt = $this->db->pdo()->prepare(
-            'SELECT document_kind FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
+            'SELECT document_kind, status, vendor_id, vendor_snapshot FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
         );
         $kindStmt->execute([$id, $supplierId]);
-        $currentKind = (string) ($kindStmt->fetchColumn() ?: '');
+        $currentRow = $kindStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $currentKind = (string) ($currentRow['document_kind'] ?? '');
+
+        // Snapshot dodavatele: koncept nese údaje karty (editor nemá vlastní pole DIČ dokladu),
+        // takže se při uložení obnoví z karty. Změna dodavatele ho obnoví vždy, i u přijatého
+        // dokladu: snapshot cizího kontaktu by doklad nepopisoval.
+        $vendorSnapshotSet = '';
+        $vendorSnapshotParam = null;
+        $newVendorId = (int) ($data['vendor_id'] ?? 0);
+        if ($newVendorId > 0 && $currentRow !== []
+            && (($currentRow['status'] ?? '') === 'draft' || $newVendorId !== (int) $currentRow['vendor_id'])) {
+            $current = is_string($currentRow['vendor_snapshot'] ?? null)
+                ? json_decode((string) $currentRow['vendor_snapshot'], true) : null;
+            $vendorSnapshotParam = json_encode(
+                self::refreshedVendorSnapshot($this->buildVendorSnapshot($newVendorId), is_array($current) ? $current : null),
+                JSON_UNESCAPED_UNICODE,
+            );
+            $vendorSnapshotSet = ', vendor_snapshot = ?';
+        }
 
         // Druh dokladu píšeme JEN když ho volající poslal — stejně jako kurz, formu úhrady
         // nebo vazbu dobropisu níž. Bez téhle podmínky by částečný PUT (samotné DUZP,
@@ -1667,7 +2362,8 @@ final class PurchaseInvoiceRepository
 
         // C6 (§ 73/1/a): zdroj data přijetí přepisujeme jen když ho volající poslal —
         // jinak by manuální update bez received_at otisk 'manual' degradoval zpět na 'import'.
-        $hasReceivedAtSource = array_key_exists('received_at_source', $data);
+        $receivedAt = IsoDate::isBlank($data['received_at'] ?? null) ? null : (string) $data['received_at'];
+        $hasReceivedAtSource = $receivedAt !== null && array_key_exists('received_at_source', $data);
         $receivedAtSourceParam = null;
         $receivedAtSourceSet = '';
         if ($hasReceivedAtSource) {
@@ -1744,7 +2440,7 @@ final class PurchaseInvoiceRepository
 
         $sql = 'UPDATE purchase_invoices SET
                 vendor_id = ?, vendor_invoice_number = ?, document_kind = ?,
-                issue_date = ?, tax_date = ?, delivery_date = ?, due_date = ?, received_at = ?,
+                issue_date = ?, tax_date = ?, delivery_date = ?, due_date = ?, received_at = COALESCE(?, received_at),
                 currency_id = ?'
               . $rateSet . ',
                 reverse_charge = ?, prices_include_vat = ?, language = ?,
@@ -1757,6 +2453,7 @@ final class PurchaseInvoiceRepository
               . $projectSet
               . $parentSet
               . ($hasVendorVatPayer ? ', vendor_is_vat_payer = ?' : '')
+              . $vendorSnapshotSet
               . $paymentSet
               . $paymentMethodSet
               . ($hasVarsymbol ? ', varsymbol = ?' : '')
@@ -1772,7 +2469,7 @@ final class PurchaseInvoiceRepository
             // Datum dodání (§ 25 vstup) je evidenční — zákonné DUZP zůstává v tax_date.
             empty($data['delivery_date']) ? null : (string) $data['delivery_date'],
             (string) $data['due_date'],
-            (string) ($data['received_at'] ?? $data['issue_date']),
+            $receivedAt,
             (int) $data['currency_id'],
             ...$rateParams,
             !empty($data['reverse_charge']) ? 1 : 0,
@@ -1787,7 +2484,12 @@ final class PurchaseInvoiceRepository
             isset($data['paid_amount_invoice_ccy']) ? (float) $data['paid_amount_invoice_ccy'] : null,
             isset($data['exchange_diff_base']) ? (float) $data['exchange_diff_base'] : null,
             isset($data['vat_classification_code']) ? (string) $data['vat_classification_code'] : null,
-            in_array($data['vat_deduction'] ?? 'full', ['full', 'none', 'proportional', 'reduced'], true) ? (string) ($data['vat_deduction'] ?? 'full') : 'full',
+            self::tenantVatDeduction(
+                $this->db->pdo(),
+                $supplierId,
+                $data,
+                in_array($data['vat_deduction'] ?? 'full', ['full', 'none', 'proportional', 'reduced'], true) ? (string) ($data['vat_deduction'] ?? 'full') : 'full',
+            ),
             max(0.0, min(100.0, (float) ($data['vat_deduction_percent'] ?? 100))),
             (array_key_exists('tax_deductible', $data) && !$data['tax_deductible']) ? 0 : 1,
             !empty($data['is_fixed_asset']) ? 1 : 0,
@@ -1797,6 +2499,7 @@ final class PurchaseInvoiceRepository
         if ($hasProject) $params[] = $projectParam;
         if ($hasParent) $params[] = $parentParam;
         if ($hasVendorVatPayer) $params[] = $vendorIsVatPayer;
+        if ($vendorSnapshotSet !== '') $params[] = $vendorSnapshotParam;
         if ($hasPayment) {
             array_push($params, ...$paymentParams);
         }
@@ -1807,8 +2510,10 @@ final class PurchaseInvoiceRepository
         $params[] = $id;
         $params[] = $supplierId;
 
+        $taxHeader = $this->sourceTaxHeader($id, $supplierId);
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute($params);
+        $this->dropSourceTaxIfHeaderChanged($id, $supplierId, $taxHeader);
 
         if ($requireUnbooked && $stmt->rowCount() === 0) {
             // rowCount 0 = buď booked_at podmínka nesedla, nebo identická data (MySQL
@@ -1837,18 +2542,88 @@ final class PurchaseInvoiceRepository
     }
 
     /**
-     * Přepíše items (smaže staré + insertne nové).
+     * Přepíše items a přesměruje vazby před smazáním starých řádků.
      * Volá se z SetItems action; následuje recompute z PurchaseInvoiceCalculator.
+     *
+     * @param bool $keepDomesticItemCodes viz {@see reconcileReverseChargeItemCodes()}
      */
-    public function replaceItems(int $purchaseInvoiceId, array $items): void
+    public function replaceItems(int $purchaseInvoiceId, array $items, bool $keepDomesticItemCodes = false): void
     {
         $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $this->replaceItemsInTransaction($purchaseInvoiceId, $items, $keepDomesticItemCodes);
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    private function replaceItemsInTransaction(int $purchaseInvoiceId, array $items, bool $keepDomesticItemCodes): void
+    {
+        $pdo = $this->db->pdo();
+        $header = $pdo->prepare('SELECT supplier_id, status FROM purchase_invoices WHERE id = ? FOR UPDATE');
+        $header->execute([$purchaseInvoiceId]);
+        $invoice = $header->fetch(PDO::FETCH_ASSOC);
+        $supplierId = (int) ($invoice['supplier_id'] ?? 0);
+
+        $columns = implode(', ', StoredPurchaseItemColumns::COLUMNS);
+        $old = $pdo->prepare(
+            "SELECT id, description, {$columns} FROM purchase_invoice_items
+              WHERE purchase_invoice_id = ? ORDER BY order_index, id FOR UPDATE"
+        );
+        $old->execute([$purchaseInvoiceId]);
+        $stored = $old->fetchAll(PDO::FETCH_ASSOC);
+        $storedOrder = array_map('intval', array_column($stored, 'id'));
+        $items = array_values($items);
+        $matches = StoredPurchaseItemColumns::match($items, $stored);
+        PurchaseItemReferences::guardReceipts($pdo, $supplierId, array_values(array_diff_key($storedOrder, array_flip($matches))));
+        $items = StoredPurchaseItemColumns::carryOver($items, $stored, $matches);
         $items = array_map(
             static fn (array $item): array => TimeBilling::normalizeInvoiceItem($item),
-            array_values($items),
+            $items,
         );
-        $pdo->prepare('DELETE FROM purchase_invoice_items WHERE purchase_invoice_id = ?')
-            ->execute([$purchaseInvoiceId]);
+        // Uložené řádky s tuzemským kódem a jejich daň PŘED přepisem: nezměněný řádek
+        // si kód 40/41 smí nechat, jen když už nesl daň dodavatele.
+        $storedDomestic = [];
+        if ($keepDomesticItemCodes) {
+            $marks = implode(',', array_fill(0, count(self::MIXED_DOCUMENT_DOMESTIC_CODES), '?'));
+            $old = $pdo->prepare(
+                "SELECT description, quantity, duration_minutes, unit, unit_price_without_vat, vat_rate_id,
+                        vat_classification_code, total_vat
+                   FROM purchase_invoice_items
+                  WHERE purchase_invoice_id = ? AND vat_classification_code IN ({$marks}) FOR UPDATE"
+            );
+            $old->execute([$purchaseInvoiceId, ...self::MIXED_DOCUMENT_DOMESTIC_CODES]);
+            foreach ($old->fetchAll(PDO::FETCH_ASSOC) ?: [] as $o) {
+                $storedDomestic[self::itemSignature($o)][] = (float) $o['total_vat'];
+            }
+        }
+        // Daň v Kč ze zdroje převodu (sloupce SOURCE_TAX_COLUMNS) zůstává u položky, jejíž
+        // daňové údaje (množství, cena, sazba, kód zařazení) se nezměnily - jinak by
+        // přepis položek, třeba jen jiný popis, změnil přiznání. Hlavičku hlídá
+        // {@see dropSourceTaxIfHeaderChanged()}. Z těla požadavku se sloupce nepřebírají.
+        $sourceTax = $pdo->prepare(
+            'SELECT id, order_index, description, quantity, unit_price_without_vat, vat_rate_id, vat_classification_code,
+                    import_tax_base_czk, import_tax_vat_czk, import_projection_vat_czk, import_tax_excluded
+               FROM purchase_invoice_items
+              WHERE purchase_invoice_id = ?
+                AND (import_tax_base_czk IS NOT NULL OR import_tax_vat_czk IS NOT NULL OR import_projection_vat_czk IS NOT NULL OR import_tax_excluded <> 0)
+              ORDER BY order_index, id FOR UPDATE'
+        );
+        $sourceTax->execute([$purchaseInvoiceId]);
+        $storedSourceTax = $sourceTax->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $keepItemIds = [];
+        $replacementIds = [];
+        $newOrder = [];
 
         $stmt = $pdo->prepare(
             'INSERT INTO purchase_invoice_items
@@ -1856,8 +2631,10 @@ final class PurchaseInvoiceRepository
                  vat_rate_id, vat_rate_snapshot,
                  total_without_vat, total_vat, total_with_vat, order_index,
                  vat_classification_code, is_fixed_asset, expense_kind, expense_account_code,
-                 accrual_from, accrual_to, stock_item_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)'
+                 counter_account_code, posting_rule_key,
+                 accrual_from, accrual_to, stock_item_id, seller_item_code, item_ean,
+                 intrastat_cn8_code, intrastat_country_of_origin, advance_purchase_invoice_id, purchase_order_line_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
 
         $vatRates = $this->vatRateMap();
@@ -1868,7 +2645,7 @@ final class PurchaseInvoiceRepository
         //   EU vendor s 0% → '24e' (přijetí služby z EU, ř.5) — typický pro Microsoft Ireland apod.
         //   non-EU vendor s 0% → '24' (přijetí služby ze 3. země, ř.12) — Anthropic, GitHub apod.
         $metaStmt = $pdo->prepare(
-            'SELECT pi.supplier_id, pi.reverse_charge, co.iso2,
+            'SELECT pi.supplier_id, pi.reverse_charge, pi.vat_classification_code, co.iso2,
                     COALESCE(pi.tax_date, pi.issue_date) AS doc_date
                FROM purchase_invoices pi
                JOIN clients c     ON c.id  = pi.vendor_id
@@ -1876,14 +2653,29 @@ final class PurchaseInvoiceRepository
               WHERE pi.id = ?'
         );
         $metaStmt->execute([$purchaseInvoiceId]);
-        $meta = $metaStmt->fetch(PDO::FETCH_ASSOC) ?: ['supplier_id' => 0, 'reverse_charge' => 0, 'iso2' => 'CZ', 'doc_date' => null];
+        $meta = $metaStmt->fetch(PDO::FETCH_ASSOC) ?: ['supplier_id' => 0, 'reverse_charge' => 0, 'vat_classification_code' => null, 'iso2' => 'CZ', 'doc_date' => null];
         $reverseCharge = (bool) $meta['reverse_charge'];
         $countryIso = (string) ($meta['iso2'] ?? 'CZ');
+
+        // Hlavička s kódem „bez nároku" (42, „mimo" a jejich per-tenant obdoby) je vědomé
+        // rozhodnutí o celém dokladu. Položka bez vlastního kódu ho převezme; jinak by jí
+        // výchozí kód podle sazby (40/41) uplatnil odpočet, který hlavička odepírá.
+        // Kód s nárokem se nepřebírá: hlavička je u něj jen dominantní kód řádků a 12%
+        // položka pod hlavičkou 40 by skončila na ř. 40 místo ř. 41.
+        $headerNoClaimCode = null;
+        $headerCode = trim((string) ($meta['vat_classification_code'] ?? ''));
+        if (!$reverseCharge && $headerCode !== '' && (int) $meta['supplier_id'] > 0
+            && PurchaseVatTreatment::isNoClaimCode(
+                $headerCode,
+                \MyInvoice\Service\Report\VatLedgerService::classificationMapFor($pdo, (int) $meta['supplier_id']),
+            )
+        ) {
+            $headerNoClaimCode = $headerCode;
+        }
 
         // Skladová karta na řádku (volitelná, Epic SKLAD/ESHOP) — jen NAZNAČUJE
         // kartu pro předvyplnění příjemkového wizardu; skutečný pohyb dělá až
         // příjemka. Guard vlastnictví: přijmeme jen id patřící témuž tenantovi.
-        $supplierId = (int) ($meta['supplier_id'] ?? 0);
         $ownedStock = [];
         $stockIds = [];
         foreach ($items as $it) {
@@ -1900,6 +2692,8 @@ final class PurchaseInvoiceRepository
             $q->execute(array_merge([$supplierId], $stockIds));
             $ownedStock = array_flip(array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN) ?: []));
         }
+        $ownedAdvances = $this->ownedDeductibleAdvances($supplierId, $items);
+        $ownedOrderLines = $this->ownedPurchaseOrderLines($supplierId, $items);
         // Základní sazba pro rok dokladu (číselník daňových konstant) — určuje, kdy
         // sazba znamená "tuzemská základní" v auto-klasifikaci.
         $docYear = !empty($meta['doc_date']) ? (int) substr((string) $meta['doc_date'], 0, 4) : (int) date('Y');
@@ -1916,23 +2710,11 @@ final class PurchaseInvoiceRepository
             $tenantIsVatPayer = VatStatusService::flagsAt($pdo, $supplierId, $docDate)['is_vat_payer'];
         }
 
+        $originCountries = $this->knownOriginCountries($items);
+
         foreach (array_values($items) as $i => $item) {
             $vatRateId = (int) ($item['vat_rate_id'] ?? 0);
             $rate = $vatRates[$vatRateId] ?? 0.0;
-            // Auto-klasifikace pro DPH přiznání / KH — pokud caller (importer / manual create)
-            // neuvedl explicitní kód, default podle sazby + RC + country. Bez tohohle by
-            // faktura NEDORAZILA do výkazů (VatClassificationMapper SKIPNE code=NULL).
-            $code = $item['vat_classification_code'] ?? null;
-            if ($code === null) {
-                $code = self::defaultClassificationCode(
-                    $rate,
-                    $reverseCharge,
-                    $countryIso,
-                    $standardRate,
-                    PublicAuthorityFeeText::indicatesPublicAuthorityFee((string) ($item['description'] ?? '')),
-                    $tenantIsVatPayer,
-                );
-            }
             $sid = isset($item['stock_item_id']) && $item['stock_item_id'] !== null && $item['stock_item_id'] !== ''
                 ? (int) $item['stock_item_id'] : 0;
             $stockItemId = ($sid > 0 && isset($ownedStock[$sid])) ? $sid : null;
@@ -1952,6 +2734,26 @@ final class PurchaseInvoiceRepository
                 ? ($kind === ExpenseKind::FixedAsset ? 1 : 0)
                 : ($legacyFixed ? 1 : 0);
 
+            // Auto-klasifikace pro DPH přiznání / KH — pokud caller (importer / manual create)
+            // neuvedl explicitní kód, default podle sazby + RC + country. Bez tohohle by
+            // faktura NEDORAZILA do výkazů (VatClassificationMapper SKIPNE code=NULL).
+            $code = $item['vat_classification_code'] ?? null;
+            if ($code === null) {
+                $code = $headerNoClaimCode ?? self::defaultClassificationCode(
+                    $rate,
+                    $reverseCharge,
+                    $countryIso,
+                    $standardRate,
+                    PublicAuthorityFeeText::indicatesPublicAuthorityFee((string) ($item['description'] ?? '')),
+                    $tenantIsVatPayer,
+                    self::supplyIsGoods($kind, $stockItemId !== null),
+                );
+            }
+
+            [$accrualFrom, $accrualTo] = self::normalizeAccrualRange($item['accrual_from'] ?? null, $item['accrual_to'] ?? null);
+            $posting = ItemPostingAccounts::normalizeInput($item);
+
+            $orderIndex = (int) ($item['order_index'] ?? $i);
             $stmt->execute([
                 $purchaseInvoiceId,
                 (string) ($item['description'] ?? ''),
@@ -1961,7 +2763,7 @@ final class PurchaseInvoiceRepository
                 (float) ($item['unit_price_without_vat'] ?? 0),
                 $vatRateId,
                 $rate,
-                (int) ($item['order_index'] ?? $i),
+                $orderIndex,
                 $code !== null ? (string) $code : null,
                 $isFixedAsset,
                 $kind?->value,
@@ -1970,13 +2772,325 @@ final class PurchaseInvoiceRepository
                 isset($item['expense_account_code']) && trim((string) $item['expense_account_code']) !== ''
                     ? trim((string) $item['expense_account_code'])
                     : null,
+                $posting['counter_account_code'],
+                $posting['posting_rule_key'],
                 // Časové rozlišení nákladu (§DČR) — období od–do. Prázdné → NULL (bez rozlišení).
                 // Odklad na 381 dělá až uzávěrka; tady se jen ULOŽÍ zadané období.
-                self::normalizeAccrualDate($item['accrual_from'] ?? null),
-                self::normalizeAccrualDate($item['accrual_to'] ?? null),
+                $accrualFrom,
+                $accrualTo,
                 $stockItemId,
+                self::itemCode($item['seller_item_code'] ?? null),
+                self::itemEan($item['item_ean'] ?? null),
+                self::cn8Code($item['intrastat_cn8_code'] ?? null),
+                self::originCountry($item['intrastat_country_of_origin'] ?? null, $originCountries),
+                // Odpočet zálohy (migrace 2307): jen záloha firmy, kterou lze vyúčtovat.
+                isset($ownedAdvances[(int) ($item['advance_purchase_invoice_id'] ?? 0)])
+                    ? (int) $item['advance_purchase_invoice_id']
+                    : null,
+                // Řádek objednávky (migrace 1331): z něj bere cenu příjem z objednávky
+                // a příjem z faktury jím uzavírá objednávku. Jen řádek objednávky firmy.
+                isset($ownedOrderLines[(int) ($item['purchase_order_line_id'] ?? 0)])
+                    ? (int) $item['purchase_order_line_id']
+                    : null,
             ]);
+
+            $newId = (int) $pdo->lastInsertId();
+            $newOrder[$newId] = $orderIndex;
+            if (isset($matches[$i])) {
+                $replacementIds[$storedOrder[$matches[$i]]] = $newId;
+            }
+
+            if ($storedSourceTax !== []) {
+                $kept = self::unchangedSourceTax($storedSourceTax, $storedOrder, $item, $i, $vatRateId, $code !== null ? (string) $code : null);
+                if ($kept !== null) {
+                    $pdo->prepare('UPDATE purchase_invoice_items SET import_tax_base_czk = ?, import_tax_vat_czk = ?, import_projection_vat_czk = ?, import_tax_excluded = ?
+                                    WHERE id = ? AND purchase_invoice_id = ?')
+                        ->execute([$kept['import_tax_base_czk'], $kept['import_tax_vat_czk'], $kept['import_projection_vat_czk'],
+                            (int) $kept['import_tax_excluded'], $newId, $purchaseInvoiceId]);
+                }
+            }
+
+            if ($keepDomesticItemCodes && in_array((string) $code, self::MIXED_DOCUMENT_DOMESTIC_CODES, true)) {
+                $sig = self::itemSignature([
+                    'description' => $item['description'] ?? '', 'quantity' => $item['quantity'] ?? 1,
+                    'duration_minutes' => $item['duration_minutes'], 'unit' => $item['unit'] ?? 'ks',
+                    'unit_price_without_vat' => $item['unit_price_without_vat'] ?? 0,
+                    'vat_rate_id' => $vatRateId, 'vat_classification_code' => $code,
+                ]);
+                // Nezměněný řádek: rozhoduje uložená daň. Nový nebo změněný: nese daň, má-li sazbu.
+                $carriesSupplierVat = isset($storedDomestic[$sig]) && $storedDomestic[$sig] !== []
+                    ? abs((float) array_shift($storedDomestic[$sig])) > 0.0
+                    : $rate > 0.0;
+                if ($carriesSupplierVat) {
+                    $keepItemIds[] = $newId;
+                }
+            }
         }
+
+        if ($storedOrder !== []) {
+            PurchaseItemReferences::remap($pdo, $supplierId, $purchaseInvoiceId, $replacementIds);
+            $pdo->prepare(
+                "DELETE FROM purchase_invoice_items WHERE purchase_invoice_id = ?
+                  AND id IN (SELECT id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$')) old_rows)"
+            )->execute([$purchaseInvoiceId, json_encode($storedOrder, JSON_THROW_ON_ERROR)]);
+
+            if ($invoice['status'] === 'draft') {
+                asort($newOrder, SORT_NUMERIC);
+                $newPositions = array_flip(array_keys($newOrder));
+                $positionMap = [];
+                foreach ($storedOrder as $index => $oldId) {
+                    if (isset($replacementIds[$oldId])) {
+                        $positionMap[$index + 1] = $newPositions[$replacementIds[$oldId]] + 1;
+                    }
+                }
+                (new DraftItemDimensionRealign($this->db))->realignPositions(
+                    $supplierId, 'purchase_invoice', $purchaseInvoiceId, count($storedOrder), $positionMap,
+                );
+            }
+        }
+
+        $this->reconcileReverseChargeItemCodes($purchaseInvoiceId, $keepDomesticItemCodes, $keepDomesticItemCodes ? $keepItemIds : null);
+
+        // Odrážky hlášení AI extrakce u řádků, které teď druh nákladu mají, zmizí.
+        if ($supplierId > 0) {
+            (new ExtractionReviewSync($this->db))->afterItemsChanged($supplierId, $purchaseInvoiceId);
+        }
+    }
+
+    /**
+     * Zálohy firmy, jejichž odpočet smí řádek nést (zálohová faktura nebo samostatný DDKP,
+     * stejně jako {@see linkAdvance()}). Cizí nebo neexistující id se zahodí, stejně jako
+     * skladová karta jiné firmy. Shodu s vazbou dokladu hlídá zaúčtování.
+     *
+     * @param list<array<string,mixed>> $items
+     * @return array<int,true>
+     */
+    private function ownedDeductibleAdvances(int $supplierId, array $items): array
+    {
+        $ids = [];
+        foreach ($items as $it) {
+            $id = is_array($it) ? (int) ($it['advance_purchase_invoice_id'] ?? 0) : 0;
+            if ($id > 0) {
+                $ids[$id] = $id;
+            }
+        }
+        if ($ids === [] || $supplierId <= 0) {
+            return [];
+        }
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $q = $this->db->pdo()->prepare(
+            "SELECT id FROM purchase_invoices
+              WHERE supplier_id = ? AND id IN ({$ph})
+                AND (document_kind = 'advance' OR (document_kind = 'tax_document' AND parent_purchase_invoice_id IS NULL))"
+        );
+        $q->execute([$supplierId, ...array_values($ids)]);
+        return array_fill_keys(array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN) ?: []), true);
+    }
+
+    /**
+     * Řádky nákupních objednávek firmy, na které smí řádek faktury odkazovat. Cizí nebo
+     * neexistující id se zahodí, stejně jako skladová karta jiné firmy.
+     *
+     * @param list<array<string,mixed>> $items
+     * @return array<int,true>
+     */
+    private function ownedPurchaseOrderLines(int $supplierId, array $items): array
+    {
+        $ids = [];
+        foreach ($items as $it) {
+            $id = is_array($it) && is_numeric($it['purchase_order_line_id'] ?? null) ? (int) $it['purchase_order_line_id'] : 0;
+            if ($id > 0) {
+                $ids[$id] = $id;
+            }
+        }
+        if ($ids === [] || $supplierId <= 0) {
+            return [];
+        }
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $q = $this->db->pdo()->prepare("SELECT id FROM purchase_order_lines WHERE supplier_id = ? AND id IN ({$ph})");
+        $q->execute([$supplierId, ...array_values($ids)]);
+        return array_fill_keys(array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN) ?: []), true);
+    }
+
+    /** Tuzemské kódy přijatého plnění — u dokladu s přenesenou povinností nikdy nepatří na řádek. */
+    public const DOMESTIC_INPUT_CODES = ['40', '41', '42'];
+
+    /** Kódy odpočtu daně dodavatele, které smíšený doklad s přenesením vědomě nese vedle řádku § 92a. */
+    public const MIXED_DOCUMENT_DOMESTIC_CODES = ['40', '41'];
+
+    /**
+     * Srovná kódy řádků dokladu s přenesenou povinností (issue #119).
+     *
+     * Kód řádku má v evidenci DPH přednost před hlavičkou ({@see \MyInvoice\Service\Report\VatLedgerService}).
+     * Řádek, který dostal tuzemský kód 40/41/42 ještě před zatržením přenesené
+     * povinnosti nebo s dodavatelem omylem z CZ, editor při každém uložení posílá
+     * zpět, takže by na dokladu zůstal natrvalo: daň na výstupu nevznikne a
+     * identifikované osobě doklad z přiznání zmizí celý (ř. 40 nevyplňuje).
+     * Takový řádek převezme kód přenesené povinnosti z hlavičky, a když ho hlavička
+     * nemá, odvodí se znovu jako u nového řádku. Jiné kódy řádků (23/24/24e/25/5,
+     * mimo, osvobozené) zůstávají, jsou to vědomá volba.
+     *
+     * `$keepDomesticItemCodes`: doklad měl přenesení v hlavičce už před uložením. Kód 40/41
+     * pak zůstává u tuzemské položky smíšeného dokladu s daní dodavatele (§ 92a vedle
+     * běžného plnění): uložený řádek, který daň dodavatele už nesl (total_vat ≠ 0), nebo
+     * řádek v tomto uložení nový či změněný se sazbou ({@see replaceItems()} předá jejich
+     * id v `$keepItemIds`). Starý doklad s kódem 40 a nulovou daní se dál přepíše, jinak
+     * by mu uložení samo zvedlo částku k úhradě o daň.
+     * Neplátci (identifikované osobě) a u zahraničního dodavatele se přepisuje vždy:
+     * odpočet tuzemské daně dodavatele tam nedává smysl.
+     *
+     * @return int počet opravených řádků
+     */
+    /** @param list<int>|null $keepItemIds */
+    public function reconcileReverseChargeItemCodes(int $purchaseInvoiceId, bool $keepDomesticItemCodes = false, ?array $keepItemIds = null): int
+    {
+        $pdo = $this->db->pdo();
+        $metaStmt = $pdo->prepare(
+            'SELECT pi.supplier_id, pi.reverse_charge, pi.vat_classification_code, co.iso2,
+                    COALESCE(pi.tax_date, pi.issue_date) AS doc_date
+               FROM purchase_invoices pi
+               LEFT JOIN clients c    ON c.id  = pi.vendor_id
+               LEFT JOIN countries co ON co.id = c.country_id
+              WHERE pi.id = ?'
+        );
+        $metaStmt->execute([$purchaseInvoiceId]);
+        $meta = $metaStmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($meta) || !(bool) $meta['reverse_charge']) {
+            return 0;
+        }
+        $marks = implode(',', array_fill(0, count(self::DOMESTIC_INPUT_CODES), '?'));
+        $itemsStmt = $pdo->prepare(
+            "SELECT id, vat_rate_id, description, vat_classification_code, total_vat, expense_kind, stock_item_id
+               FROM purchase_invoice_items
+              WHERE purchase_invoice_id = ? AND vat_classification_code IN ({$marks})"
+        );
+        $itemsStmt->execute([$purchaseInvoiceId, ...self::DOMESTIC_INPUT_CODES]);
+        $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if ($items === []) {
+            return 0;
+        }
+
+        $supplierId = (int) $meta['supplier_id'];
+        $headerRcCode = null;
+        $headerCode = $meta['vat_classification_code'] !== null ? (string) $meta['vat_classification_code'] : '';
+        if ($headerCode !== '') {
+            $rc = $pdo->prepare(
+                "SELECT 1 FROM vat_classifications
+                  WHERE code = ? AND is_reverse_charge = 1 AND archived = 0
+                    AND direction IN ('purchase','both')
+                    AND (supplier_id IS NULL OR supplier_id = ?)
+                  LIMIT 1"
+            );
+            $rc->execute([$headerCode, $supplierId]);
+            if ($rc->fetchColumn() !== false) {
+                $headerRcCode = $headerCode;
+            }
+        }
+
+        $docDate = !empty($meta['doc_date']) ? (string) $meta['doc_date'] : date('Y-m-d');
+        $standardRate = $this->taxConstants->vatRateStandard((int) substr($docDate, 0, 4));
+        $tenantIsVatPayer = true;
+        if ($supplierId > 0 && $this->db->hasTable('supplier_vat_status_history')) {
+            $tenantIsVatPayer = VatStatusService::flagsAt($pdo, $supplierId, $docDate)['is_vat_payer'];
+        }
+        // Daň dodavatele na tuzemském řádku nese jen tuzemský dodavatel (§ 92a je tuzemský
+        // režim). Kód 40 u zahraničního dodavatele je pozůstatek omylem zvolené země (#119).
+        $vendorIsDomestic = strtoupper((string) ($meta['iso2'] ?? 'CZ')) === 'CZ';
+        $vatRates = $this->vatRateMap();
+        $update = $pdo->prepare('UPDATE purchase_invoice_items SET vat_classification_code = ? WHERE id = ?');
+        $fixed = 0;
+        foreach ($items as $item) {
+            if ($keepDomesticItemCodes && $tenantIsVatPayer && $vendorIsDomestic
+                && in_array((string) $item['vat_classification_code'], self::MIXED_DOCUMENT_DOMESTIC_CODES, true)
+                && ($keepItemIds !== null
+                    ? in_array((int) $item['id'], $keepItemIds, true)
+                    : abs((float) $item['total_vat']) > 0.0)
+            ) {
+                continue;
+            }
+            $code = $headerRcCode ?? self::defaultClassificationCode(
+                $vatRates[(int) $item['vat_rate_id']] ?? 0.0,
+                true,
+                (string) ($meta['iso2'] ?? 'CZ'),
+                $standardRate,
+                PublicAuthorityFeeText::indicatesPublicAuthorityFee((string) ($item['description'] ?? '')),
+                $tenantIsVatPayer,
+                self::supplyIsGoods(
+                    ExpenseKind::tryFromNullable($item['expense_kind'] !== null ? (string) $item['expense_kind'] : null),
+                    $item['stock_item_id'] !== null,
+                ),
+            );
+            if ($code === null || in_array($code, self::DOMESTIC_INPUT_CODES, true)) {
+                continue;
+            }
+            $update->execute([$code, (int) $item['id']]);
+            $fixed++;
+        }
+        return $fixed;
+    }
+
+    /**
+     * Otisk řádku pro poznání nezměněné položky mezi uloženým stavem a novým tělem
+     * ({@see replaceItems()} řádky maže a vkládá znovu, id se nezachovají).
+     *
+     * @param array<string,mixed> $row
+     */
+    /**
+     * Uložená položka s daní v Kč ze zdroje, která odpovídá nové položce: podle `id`, bez něj
+     * podle pořadí. Vrátí ji jen se stejným množstvím, cenou, sazbou a kódem zařazení.
+     *
+     * @param list<array<string,mixed>> $stored položky s daní ze zdroje
+     * @param list<int> $order id všech uložených položek v pořadí
+     * @param array<string,mixed> $item
+     * @return ?array<string,mixed>
+     */
+    private static function unchangedSourceTax(array $stored, array $order, array $item, int $position, int $vatRateId, ?string $code): ?array
+    {
+        $itemId = isset($item['id']) && is_numeric($item['id']) ? (int) $item['id'] : ($order[$position] ?? 0);
+        foreach ($stored as $row) {
+            if ((int) $row['id'] !== $itemId) {
+                continue;
+            }
+            $same = abs((float) $row['quantity'] - (float) ($item['quantity'] ?? 1)) < 0.00005
+                && abs((float) $row['unit_price_without_vat'] - (float) ($item['unit_price_without_vat'] ?? 0)) < 0.0000005
+                && (int) $row['vat_rate_id'] === $vatRateId
+                && (string) ($row['vat_classification_code'] ?? '') === (string) ($code ?? '');
+            return $same ? $row : null;
+        }
+        return null;
+    }
+
+    private static function itemSignature(array $row): string
+    {
+        $num = static fn (mixed $v): string => number_format((float) ($v ?? 0), 4, '.', '');
+        return implode('|', [
+            trim((string) ($row['description'] ?? '')),
+            $num($row['quantity'] ?? 1),
+            ($row['duration_minutes'] ?? null) === null ? '' : (string) (int) $row['duration_minutes'],
+            (string) ($row['unit'] ?? ''),
+            $num($row['unit_price_without_vat'] ?? 0),
+            (string) (int) ($row['vat_rate_id'] ?? 0),
+            (string) ($row['vat_classification_code'] ?? ''),
+        ]);
+    }
+
+    /**
+     * Období řádku jako dvojice. Obrácené období (od > do) uzávěrka neumí rozpustit,
+     * takže se neuloží vůbec místo toho, aby tiše vyrobilo nesmyslný odklad na 381.
+     * Na rozdíl od vydané strany ({@see InvoiceRepository::accrualPeriod()}) se neúplná
+     * dvojice zachovává: editor přijaté faktury ji ukládá jako rozpracovaný stav a
+     * uzávěrka řádek bez obou dat nebere.
+     *
+     * @return array{0:?string,1:?string}
+     */
+    public static function normalizeAccrualRange(mixed $from, mixed $to): array
+    {
+        $f = self::normalizeAccrualDate($from);
+        $t = self::normalizeAccrualDate($to);
+        if ($f !== null && $t !== null && $f > $t) {
+            return [null, null];
+        }
+        return [$f, $t];
     }
 
     /**
@@ -2012,8 +3126,9 @@ final class PurchaseInvoiceRepository
      *     0% → '24' (přijetí služby ze 3. země / od neusazené osoby, ř.12 — Anthropic, GitHub)
      *     jinak tuzemsko sazby
      *
-     * Pro pořízení zboží z EU ('23') či dovoz zboží ze 3. země ('25') si user
-     * změní ručně — default 0%+zahraničí mapujeme na SLUŽBY, což je častější CZ IT use case.
+     * Povahu plnění u RC + základní sazby určuje `$isGoods` ({@see supplyIsGoods()}):
+     * zboží → '23' (EU) / '25' (3. země), služba i neznámá povaha → '24e' / '24'.
+     * Default 0%+zahraničí mapujeme na SLUŽBY, což je častější CZ IT use case.
      * AI import sem u RC dokladů nespadne: nastavuje explicitní kód (23/24/25 dle
      * supply_nature) + tuzemskou sazbu 21 % už v AiPdfExtractoru (issue #116).
      */
@@ -2030,6 +3145,8 @@ final class PurchaseInvoiceRepository
         // Je TENANT plátcem DPH k datu dokladu? Neplátce ani identifikovaná osoba nemůže
         // být v tuzemském § 92a → kód '5' se jim nepřiřazuje (zahraniční samovyměření ano).
         bool $tenantIsVatPayer = true,
+        // Povaha plnění řádku: true = zboží, false = služba, null = nepoznáno.
+        ?bool $isGoods = null,
     ): ?string {
         $r = (int) round($rate);
         $std = (int) round($standardRate);
@@ -2057,16 +3174,18 @@ final class PurchaseInvoiceRepository
         if ($isForeign && $r === 0) {
             return $isEu ? '24e' : '24';
         }
-        // EU vendor + RC + 21 % → pořízení zboží z JČS (kód 23, ř. 3 + ř. 43 mirror + KH A.2).
-        // Vzácnější použití (vendor obvykle fakturuje bez DPH), ale když má 21 % sazbu
-        // (typicky reverse-charge invoice s vyčíslenou daní pro info), tohle je správně.
-        if ($isEu && $reverseCharge && $r >= $std) return '23';
-        // Dodavatel ze 3. země / neusazená osoba + RC + základní sazba → přijetí služby
-        // (kód 24, ř. 12 + KH A.2). Dřív takový doklad propadl na tuzemský § 92a ('5',
-        // ř. 10 + KH B.1), přestože přenesenou povinnost mezi plátci v tuzemsku
-        // se zahraničním dodavatelem uplatnit nelze. Dovoz ZBOŽÍ (ř. 7, kód 25) se ze
-        // sazby nepozná — ten vybírá AI dle povahy plnění nebo uživatel ručně.
-        if ($isForeign && $reverseCharge && $r >= $std) return '24';
+        // Zahraniční dodavatel + RC + základní sazba → samovyměření podle povahy plnění.
+        // Zboží (skladová karta, materiál, drobný hmotný majetek): EU → pořízení z JČS
+        // (kód 23, ř. 3 + KH A.2), 3. země → dovoz (kód 25, ř. 7). Jinak služba: EU → 24e
+        // (ř. 5), 3. země → 24 (ř. 12). Neznámá povaha padá na službu stejně jako u 0 %;
+        // dřív EU + 21 % dostalo vždy '23' a služba z EU skončila na ř. 3 (issue #150).
+        // Tuzemský § 92a ('5') se zahraničním dodavatelem uplatnit nelze.
+        if ($isForeign && $reverseCharge && $r >= $std) {
+            if ($isGoods === true) {
+                return $isEu ? '23' : '25';
+            }
+            return $isEu ? '24e' : '24';
+        }
         // CZ tuzemsko (nebo zahraniční vendor s CZ DPH, vzácné). Tuzemský § 92a jen pro
         // plátce — neplátci/identifikované osobě kód '5' nepřiřadíme (viz $tenantIsVatPayer).
         if ($reverseCharge && $tenantIsVatPayer && $r >= $std) return '5';
@@ -2078,6 +3197,68 @@ final class PurchaseInvoiceRepository
         // záměrně nemapujeme (např. německá 19 % není česká DPH → user vybere ručně).
         if ($r >= 5 && $r <= 15)          return '41';
         return null;
+    }
+
+    /**
+     * Povaha plnění řádku přijatého dokladu pro {@see defaultClassificationCode()}.
+     *
+     * Zboží = vazba na skladovou kartu, materiál nebo drobný hmotný majetek. Služba =
+     * služba nebo drobný nehmotný majetek. Dlouhodobý majetek bývá hmotný i nehmotný,
+     * takže o povaze nevypovídá, stejně jako nevyplněný druh nákladu (null).
+     */
+    public static function supplyIsGoods(?ExpenseKind $kind, bool $hasStockItem): ?bool
+    {
+        if ($hasStockItem) {
+            return true;
+        }
+        return match ($kind) {
+            ExpenseKind::Material, ExpenseKind::SmallAsset => true,
+            ExpenseKind::Service, ExpenseKind::SmallIntangible => false,
+            default => null,
+        };
+    }
+
+    /** KN8 z dokladu („7318.16.39“, „73181639“): po odstranění teček přesně 8 číslic, jiný tvar se zahodí. */
+    private static function cn8Code(mixed $value): ?string
+    {
+        $code = is_scalar($value) ? str_replace('.', '', trim((string) $value)) : '';
+        return preg_match('/^\d{8}$/D', $code) === 1 ? $code : null;
+    }
+
+    /** @param array<string,true> $known kódy, které zná číselník zemí */
+    private static function originCountry(mixed $value, array $known): ?string
+    {
+        $code = is_scalar($value) ? strtoupper(trim((string) $value)) : '';
+        return isset($known[$code]) || in_array($code, StockItemIntrastatValidator::NON_ISO_ORIGIN_CODES, true) ? $code : null;
+    }
+
+    /** Dvoupísmenné kódy z řádků, které zná číselník zemí. @return array<string,true> */
+    private function knownOriginCountries(array $items): array
+    {
+        $codes = array_values(array_unique(array_filter(array_map(
+            static fn (mixed $it): string => is_array($it) && is_scalar($it['intrastat_country_of_origin'] ?? null)
+                ? strtoupper(trim((string) $it['intrastat_country_of_origin'])) : '',
+            $items,
+        ), static fn (string $c): bool => preg_match('/^[A-Z]{2}$/D', $c) === 1)));
+        if ($codes === []) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT iso2 FROM countries WHERE iso2 IN (' . implode(',', array_fill(0, count($codes), '?')) . ')');
+        $stmt->execute($codes);
+        return array_fill_keys(array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN) ?: []), true);
+    }
+
+    /** Kód zboží z řádku: oříznutý, prázdný nebo delší než sloupec je NULL (zkrácený by se mohl shodovat s jinou kartou). */
+    private static function itemCode(mixed $value): ?string
+    {
+        $code = is_scalar($value) ? trim((string) $value) : '';
+        return $code === '' || mb_strlen($code) > 80 ? null : $code;
+    }
+
+    /** EAN z řádku: platný tvar i kontrolní číslice, jinak NULL (špatně přečtený kód se neuloží). */
+    private static function itemEan(mixed $value): ?string
+    {
+        return is_scalar($value) ? PohodaStock::ean((string) $value) : null;
     }
 
     /**
@@ -2128,11 +3309,46 @@ final class PurchaseInvoiceRepository
      */
     public function setExchangeRate(int $id, ?float $rate, ?string $rateDate, string $source, int $supplierId): void
     {
+        $taxHeader = $this->sourceTaxHeader($id, $supplierId);
         $this->db->pdo()
             ->prepare('UPDATE purchase_invoices
                           SET exchange_rate = ?, exchange_rate_date = ?, exchange_rate_source = ?
                         WHERE id = ? AND supplier_id = ?')
             ->execute([$rate, $rateDate, ExchangeRateSources::normalize($source), $id, $supplierId]);
+        $this->dropSourceTaxIfHeaderChanged($id, $supplierId, $taxHeader);
+    }
+
+    /** Sloupce položky s daní v Kč ze zdroje převodu ({@see VatLedgerService}: `import_tax_*`, `import_projection_vat_czk`). */
+    public const SOURCE_TAX_COLUMNS = ['import_tax_base_czk', 'import_tax_vat_czk', 'import_projection_vat_czk', 'import_tax_excluded'];
+
+    /**
+     * Údaje hlavičky, ze kterých se počítá základ a daň položek v Kč. Daň v Kč ze zdroje
+     * převodu (ABRA, POHODA - samovyměření kurzem ke dni plnění) platí jen pro ně; změna
+     * měny, kurzu, režimu přenesení nebo cen s DPH ji zneplatní.
+     *
+     * @return ?array<string,string>
+     */
+    private function sourceTaxHeader(int $id, int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT currency_id, exchange_rate, reverse_charge, prices_include_vat FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
+        );
+        $stmt->execute([$id, $supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : array_map(static fn (mixed $v): string => (string) $v, $row);
+    }
+
+    /** Změnila-li se hlavička ({@see sourceTaxHeader()}), daň v Kč ze zdroje převodu položky ztrácí. */
+    private function dropSourceTaxIfHeaderChanged(int $id, int $supplierId, ?array $before): void
+    {
+        if ($before === null || $this->sourceTaxHeader($id, $supplierId) === $before) {
+            return;
+        }
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoice_items i JOIN purchase_invoices pi ON pi.id = i.purchase_invoice_id AND pi.supplier_id = ?
+                SET i.import_tax_base_czk = NULL, i.import_tax_vat_czk = NULL, i.import_projection_vat_czk = NULL, i.import_tax_excluded = 0
+              WHERE i.purchase_invoice_id = ?'
+        )->execute([$supplierId, $id]);
     }
 
     /**
@@ -2165,8 +3381,23 @@ final class PurchaseInvoiceRepository
      */
     public function setStatus(int $id, string $newStatus, int $supplierId, ?string $paidDate = null, ?int $bookedBy = null, bool $requireUnbooked = false): bool
     {
+        if ($newStatus === 'received' && !$this->db->pdo()->inTransaction()) {
+            // Odemykání musí sdílet transakci s current-read kontrolou předpisu.
+            return \MyInvoice\Infrastructure\Database\TransactionFailure::retrying($this->db->pdo(), fn (): bool =>
+                (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(
+                    fn (): bool => $this->setStatus($id, $newStatus, $supplierId, $paidDate, $bookedBy, $requireUnbooked),
+                ),
+            );
+        }
         if (!in_array($newStatus, ['draft', 'received', 'booked', 'paid', 'cancelled'], true)) {
             throw new \InvalidArgumentException("Invalid status: $newStatus");
+        }
+
+        $wasDraft = false;
+        if ($newStatus === 'received') {
+            $lock = $this->db->pdo()->prepare('SELECT status FROM purchase_invoices WHERE supplier_id = ? AND id = ? FOR UPDATE');
+            $lock->execute([$supplierId, $id]);
+            $wasDraft = $lock->fetchColumn() === 'draft';
         }
 
         $sets = ['status = ?'];
@@ -2202,26 +3433,28 @@ final class PurchaseInvoiceRepository
 
         $sql = 'UPDATE purchase_invoices SET ' . implode(', ', $sets)
              . ' WHERE id = ? AND supplier_id = ?'
-             . ($requireUnbooked ? ' AND booked_at IS NULL' : '');
+             . ($requireUnbooked ? ' AND booked_at IS NULL' : '')
+             . ($newStatus === 'cancelled' ? " AND status <> 'cancelled'" : '');
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute($params);
 
+        if ($wasDraft && $stmt->rowCount() > 0) {
+            WebhookEvents::enqueue($this->db->pdo(), $supplierId, WebhookEvents::PURCHASE_RECEIVED, ['purchase_invoice_id' => $id]);
+            (new \MyInvoice\Service\PurchaseInvoice\PurchaseReceivedPaymentStatus($this->db))
+                ->afterDraftReceived($supplierId, $id);
+        }
+
         // State machine nezná no-op přechod (status se vždy mění), takže rowCount 0
         // při requireUnbooked = booked_at podmínka nesedla → doklad mezitím zaúčtován.
-        return !$requireUnbooked || $stmt->rowCount() > 0;
+        return (!$requireUnbooked && $newStatus !== 'cancelled') || $stmt->rowCount() > 0;
     }
 
     /** Aktivní posted zápis k PF (posted_at NOT NULL, reversed_by NULL) — drží zámek. */
     private function hasActivePostedEntry(int $id, int $supplierId): bool
     {
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT 1 FROM journal_entries
-              WHERE supplier_id = ? AND source_type = 'purchase_invoice' AND source_id = ?
-                AND posted_at IS NOT NULL AND reversed_by IS NULL
-              LIMIT 1"
-        );
-        $stmt->execute([$supplierId, $id]);
-        return $stmt->fetchColumn() !== false;
+        // Bez zámku období: příjem konceptu PF nesmí čekat na běžící uzávěrku.
+        return (new \MyInvoice\Service\Accounting\DocumentPostingGroup($this->db))
+            ->hasActive($supplierId, 'purchase_invoice', $id);
     }
 
     /**
@@ -2240,6 +3473,23 @@ final class PurchaseInvoiceRepository
         if ($finalId === $advanceId) {
             throw new \RuntimeException('Nelze propojit doklad sám se sebou.');
         }
+        // Vazba přiřadí záloze celou stranu čerpání faktury na 314; nesmí se potkat
+        // s čerpáním po dvojicích (purchase_advance_deductions). Zámky dokladů jako čerpání.
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) $pdo->beginTransaction();
+        try {
+            AdvanceDeductionRepository::assertLinkAllowed($pdo, $supplierId, 'purchase_invoice', $finalId, $advanceId);
+            $this->linkAdvanceLocked($finalId, $advanceId, $supplierId);
+            if ($ownTx) $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    private function linkAdvanceLocked(int $finalId, int $advanceId, int $supplierId): void
+    {
         $final   = $this->find($finalId, $supplierId);
         $advance = $this->find($advanceId, $supplierId);
         if ($final === null || $advance === null) {
@@ -2276,15 +3526,19 @@ final class PurchaseInvoiceRepository
         if ((int) $final['currency_id'] !== (int) $advance['currency_id']) {
             throw new \RuntimeException('Záloha i finální faktura musí být ve stejné měně.');
         }
+        // Hlavičkou vyúčtovává zálohu jen jedna faktura (uq_pi_advance_link); další ji čerpá
+        // ze zbytku přes PurchaseAdvanceLinks::append(). Bez téhle kontroly by uživatel
+        // dostal syrovou chybu unikátního klíče.
+        $taken = $this->db->pdo()->prepare(
+            'SELECT 1 FROM purchase_invoices WHERE supplier_id = ? AND advance_purchase_invoice_id = ? AND id <> ? LIMIT 1'
+        );
+        $taken->execute([$supplierId, $advanceId, $finalId]);
+        if ($taken->fetchColumn() !== false) {
+            throw new \RuntimeException('Záloha je už vyúčtovaná jinou fakturou. Další faktura ji čerpá jen ze zbytku, navažte ji v detailu faktury tlačítkem Spárovat se zálohou.');
+        }
 
-        $paid = $this->paidAdvanceAmount($advanceId, $supplierId);
-        $paidInInvoiceCurrency = (float) ($advance['paid_amount_invoice_ccy'] ?? 0);
-        $advanceBase = $paidInInvoiceCurrency > 0.0
-            ? $paidInInvoiceCurrency
-            : ($paid > 0.0
-                ? $paid
-                : (($advance['status'] ?? '') === 'paid' ? (float) $advance['total_with_vat'] : 0.0));
-        $advanceTotal = min($advanceBase, (float) $final['total_with_vat']);
+        $advanceTotal = (new \MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount($this->db))
+            ->forFinal($supplierId, $advance, (float) $final['total_with_vat'], $finalId);
         $setAdvancePaid = ((float) ($final['advance_paid_amount'] ?? 0)) == 0.0;
 
         $sql = 'UPDATE purchase_invoices
@@ -2297,37 +3551,10 @@ final class PurchaseInvoiceRepository
         $this->db->pdo()->prepare($sql)->execute($params);
     }
 
+    /** Viz {@see \MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount::paidAdvanceAmount()}. */
     private function paidAdvanceAmount(int $advanceId, int $supplierId): float
     {
-        $bank = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(pm.amount), 0)
-               FROM payment_matches pm
-               JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
-               JOIN bank_statements bs ON bs.id = bt.statement_id
-               JOIN purchase_invoices pi ON pi.id = pm.purchase_invoice_id
-               JOIN currencies cur ON cur.id = pi.currency_id
-               JOIN journal_entries je
-                 ON je.supplier_id = pm.supplier_id AND je.source_type = 'bank'
-                AND je.source_id = pm.bank_transaction_id AND je.reversed_by IS NULL
-              WHERE pm.supplier_id = ? AND pm.purchase_invoice_id = ?
-                AND UPPER(COALESCE(bt.currency, bs.currency, 'CZK')) = cur.code"
-        );
-        $bank->execute([$supplierId, $advanceId]);
-
-        $cash = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(cd.total_amount), 0)
-               FROM cash_documents cd
-               JOIN purchase_invoices pi ON pi.id = cd.purchase_invoice_id
-               JOIN currencies cur ON cur.id = pi.currency_id
-               JOIN journal_entries je
-                 ON je.supplier_id = cd.supplier_id AND je.source_type = 'cash'
-                AND je.source_id = cd.id AND je.reversed_by IS NULL
-              WHERE cd.supplier_id = ? AND cd.purchase_invoice_id = ?
-                AND UPPER(cd.currency_code) = cur.code"
-        );
-        $cash->execute([$supplierId, $advanceId]);
-
-        return round((float) $bank->fetchColumn() + (float) $cash->fetchColumn(), 2);
+        return (new \MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount($this->db))->paidAdvanceAmount($advanceId, $supplierId);
     }
 
     /**
@@ -2343,25 +3570,50 @@ final class PurchaseInvoiceRepository
      *
      * @throws \RuntimeException když je doklad zaúčtovaný
      */
-    public function unlinkAdvance(int $finalId, int $supplierId): void
+    public function unlinkAdvance(int $finalId, int $supplierId, ?int $advanceId = null): void
     {
-        $posted = $this->db->pdo()->prepare(
-            "SELECT 1 FROM journal_entries
-              WHERE supplier_id = ? AND source_type = 'purchase_invoice' AND source_id = ?
-                AND posted_at IS NOT NULL AND reversed_by IS NULL
-              LIMIT 1"
-        );
-        $posted->execute([$supplierId, $finalId]);
-        if ($posted->fetchColumn() !== false) {
+        // Faktura s víc zálohami: vazbu nesou řádky čerpání, odpojí je vlastník vazby.
+        if ((new PurchaseAdvanceLinks($this->db))->unlinkDocument($supplierId, $finalId, $advanceId)) {
+            return;
+        }
+        if ($advanceId !== null) {
+            $q = $this->db->pdo()->prepare('SELECT advance_purchase_invoice_id FROM purchase_invoices WHERE id = ? AND supplier_id = ?');
+            $q->execute([$finalId, $supplierId]);
+            $current = $q->fetchColumn();
+            if ($current === false || $current === null || (int) $current !== $advanceId) {
+                throw new \RuntimeException('Faktura tuto zálohu nevyúčtovává.');
+            }
+        }
+        if ($this->hasActivePostedEntry($finalId, $supplierId)) {
             throw new \RuntimeException(
                 'Zaúčtovanou fakturu nelze odpojit od zálohy — zúčtování zálohy je součástí '
                 . 'účetního zápisu. Nejdřív zápis stornuj, teprve pak vazbu zruš.'
             );
         }
 
+        // Odpočet v hlavičce, který doplnilo propojení (stejný výpočet jako linkAdvance), se vrátí
+        // na 0, jinak by faktura bez vazby dál vypadala jako uhrazená zálohou. Ruční korekce
+        // (jiná částka) zůstává. Shodně s vydanou stranou (InvoiceRepository::unlinkAdvance).
+        $final = $this->find($finalId, $supplierId);
+        $linkedId = (int) ($final['advance_purchase_invoice_id'] ?? 0);
+        $reset = false;
+        if ($final !== null && $linkedId > 0 && (float) ($final['advance_paid_amount'] ?? 0) > 0) {
+            $adv = $this->db->pdo()->prepare(
+                'SELECT id, status, total_with_vat, paid_amount_invoice_ccy FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
+            );
+            $adv->execute([$linkedId, $supplierId]);
+            $advance = $adv->fetch(PDO::FETCH_ASSOC);
+            if ($advance !== false) {
+                $linked = (new \MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount($this->db))
+                    ->forFinal($supplierId, $advance, (float) $final['total_with_vat'], $finalId);
+                $reset = $linked > 0 && abs((float) $final['advance_paid_amount'] - $linked) < 0.005;
+            }
+        }
+
         $this->db->pdo()
             ->prepare('UPDATE purchase_invoices
-                          SET advance_purchase_invoice_id = NULL
+                          SET advance_purchase_invoice_id = NULL'
+                . ($reset ? ', advance_paid_amount = 0' : '') . '
                         WHERE id = ? AND supplier_id = ?')
             ->execute([$finalId, $supplierId]);
     }
@@ -2397,13 +3649,27 @@ final class PurchaseInvoiceRepository
     {
         $final = $this->find($finalId, $supplierId);
         if ($final === null) return [];
+        return $this->advanceCandidatesFor(
+            (int) $final['vendor_id'], (int) $final['currency_id'], (float) $final['total_with_vat'], $supplierId, $finalId,
+        );
+    }
+
+    /**
+     * Jádro {@see advanceCandidates()} pro doklad, který ještě nemusí být uložený (editor
+     * nové konečné faktury): dodavatel, měna a částka z formuláře, `$excludeId` = doklad sám.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function advanceCandidatesFor(int $vendorId, int $currencyId, float $totalWithVat, int $supplierId, int $excludeId = 0): array
+    {
         // Řazení: nejdřív stejná měna, pak nejbližší HRUBÁ částka (total_with_vat) k
         // finální faktuře — záloha bývá ve výši celé/části faktury. Porovnáváme proti
         // total_with_vat (před odečtem zálohy), NE amount_to_pay (to bývá 0, když je
         // faktura už uhrazená zálohou). Nakonec nejnovější.
         $stmt = $this->db->pdo()->prepare(
             "SELECT pi.id, pi.varsymbol, pi.vendor_invoice_number, pi.document_kind,
-                    pi.status, pi.issue_date, pi.total_with_vat, cur.code AS currency
+                    pi.status, pi.issue_date, pi.total_with_vat, pi.paid_amount_invoice_ccy, cur.code AS currency,
+                    " . AdvanceSettledSql::purchase('pi') . " AS partially_drawn
                FROM purchase_invoices pi
                JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ?
@@ -2416,27 +3682,43 @@ final class PurchaseInvoiceRepository
                      OR (pi.document_kind = 'tax_document' AND pi.parent_purchase_invoice_id IS NULL))
                 AND pi.status != 'cancelled'
                 AND pi.id <> ?
-                AND NOT EXISTS (SELECT 1 FROM purchase_invoices s
-                                 WHERE s.advance_purchase_invoice_id = pi.id)
+                -- Záloha už čerpaná jinou fakturou se nabízí, dokud z ní něco zbývá (PurchaseAdvanceDraw).
+                AND " . PurchaseAdvanceDraw::drawableSql('pi') . "
               ORDER BY (pi.currency_id = ?) DESC,
                        ABS(pi.total_with_vat - ?) ASC,
                        pi.issue_date DESC, pi.id DESC
               LIMIT 50"
         );
-        $stmt->execute([
-            $supplierId, (int) $final['vendor_id'], $finalId,
-            (int) $final['currency_id'], (float) $final['total_with_vat'],
-        ]);
-        return array_map(fn (array $r) => [
-            'id'                    => (int) $r['id'],
-            'varsymbol'             => $r['varsymbol'] !== null ? (string) $r['varsymbol'] : null,
-            'vendor_invoice_number' => $r['vendor_invoice_number'] !== null ? (string) $r['vendor_invoice_number'] : null,
-            'document_kind'         => (string) $r['document_kind'],
-            'status'                => (string) $r['status'],
-            'issue_date'            => $r['issue_date'] !== null ? (string) $r['issue_date'] : null,
-            'total_with_vat'        => (float) $r['total_with_vat'],
-            'currency'              => (string) $r['currency'],
-        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        $stmt->execute([$supplierId, $vendorId, $excludeId, $currencyId, $totalWithVat]);
+        $draws = new PurchaseAdvanceDraw($this->db);
+        $own = $excludeId > 0 ? (new PurchaseAdvanceLinks($this->db))->advanceIds($supplierId, $excludeId) : [];
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            if (in_array((int) $r['id'], $own, true)) {
+                continue;
+            }
+            // Zbytek zálohy jen u zálohy, kterou už čerpá jiná faktura; nezaplacenou
+            // nevyúčtovanou zálohu lze navázat i předem.
+            $remaining = null;
+            if ((int) $r['partially_drawn'] === 1) {
+                $remaining = $draws->balance($supplierId, $r, $excludeId)['remaining'];
+                if ($remaining <= 0.005) {
+                    continue;
+                }
+            }
+            $out[] = [
+                'id'                    => (int) $r['id'],
+                'varsymbol'             => $r['varsymbol'] !== null ? (string) $r['varsymbol'] : null,
+                'vendor_invoice_number' => $r['vendor_invoice_number'] !== null ? (string) $r['vendor_invoice_number'] : null,
+                'document_kind'         => (string) $r['document_kind'],
+                'status'                => (string) $r['status'],
+                'issue_date'            => $r['issue_date'] !== null ? (string) $r['issue_date'] : null,
+                'total_with_vat'        => (float) $r['total_with_vat'],
+                'currency'              => (string) $r['currency'],
+                'remaining'             => $remaining,
+            ];
+        }
+        return $out;
     }
 
     /**
@@ -2478,6 +3760,9 @@ final class PurchaseInvoiceRepository
                 AND pi.status != 'cancelled'
                 AND pi.advance_purchase_invoice_id IS NULL
                 AND pi.id <> ?
+                -- Faktura, která už čerpá zálohu v saldokontu, se vazbou nepáruje (linkAdvance ji odmítne).
+                AND NOT EXISTS (SELECT 1 FROM purchase_advance_deductions pad
+                                 WHERE pad.supplier_id = pi.supplier_id AND pad.final_invoice_id = pi.id)
               ORDER BY (pi.currency_id = ?) DESC,
                        ABS(pi.total_with_vat - ?) ASC,
                        pi.issue_date DESC, pi.id DESC
@@ -2537,6 +3822,56 @@ final class PurchaseInvoiceRepository
     }
 
     /**
+     * Rychlé hledání přijatých faktur ve více firmách naráz, když je aktivní firma
+     * nenašla. O tom, zda smí uživatel výsledek firmy vidět, rozhoduje VOLAJÍCÍ.
+     *
+     * Naše číslo i číslo dodavatele se porovnávají od začátku, aby obě větve šly po
+     * indexech (supplier_id, varsymbol) a (supplier_id, vendor_invoice_number).
+     *
+     * @param list<int> $supplierIds
+     * @return list<array{id:int, supplier_id:int, varsymbol:?string, vendor_invoice_number:?string,
+     *   document_kind:?string, status:string, issue_date:?string, total_with_vat:float,
+     *   currency:string, company_name:string}>
+     */
+    public function searchQuickAcrossSuppliers(array $supplierIds, string $q, int $limit): array
+    {
+        $supplierIds = array_values(array_unique(array_filter($supplierIds, static fn (int $id): bool => $id > 0)));
+        $q = trim($q);
+        if ($q === '' || $supplierIds === []) return [];
+        $prefix = addcslashes($q, '%_\\') . '%';
+        $in = implode(',', array_fill(0, count($supplierIds), '?'));
+        $limit = max(1, min(100, $limit));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pi.id, pi.supplier_id, pi.varsymbol, pi.vendor_invoice_number, pi.document_kind,
+                    pi.status, pi.issue_date, pi.total_with_vat,
+                    COALESCE(cur.code, 'CZK') AS currency, c.company_name
+               FROM (
+                     (SELECT id FROM purchase_invoices WHERE supplier_id IN ($in) AND varsymbol LIKE ? LIMIT $limit)
+                     UNION
+                     (SELECT id FROM purchase_invoices WHERE supplier_id IN ($in) AND vendor_invoice_number LIKE ? LIMIT $limit)
+                    ) hit
+               JOIN purchase_invoices pi ON pi.id = hit.id
+               JOIN clients c ON c.id = pi.vendor_id
+          LEFT JOIN currencies cur ON cur.id = pi.currency_id
+              ORDER BY pi.issue_date DESC, pi.id DESC
+              LIMIT $limit"
+        );
+        $stmt->execute([...$supplierIds, $prefix, ...$supplierIds, $prefix]);
+        return array_map(static fn (array $r) => [
+            'id'                    => (int) $r['id'],
+            'supplier_id'           => (int) $r['supplier_id'],
+            'varsymbol'             => $r['varsymbol'] !== null ? (string) $r['varsymbol'] : null,
+            'vendor_invoice_number' => $r['vendor_invoice_number'] !== null ? (string) $r['vendor_invoice_number'] : null,
+            'document_kind'         => $r['document_kind'] !== null ? (string) $r['document_kind'] : null,
+            'status'                => (string) $r['status'],
+            'issue_date'            => $r['issue_date'] !== null ? (string) $r['issue_date'] : null,
+            'total_with_vat'        => (float) $r['total_with_vat'],
+            'currency'              => (string) $r['currency'],
+            'company_name'          => (string) $r['company_name'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
      * Najde nespárovanou zálohu (advance) téhož dodavatele, jejíž číslo dokladu nebo
      * variabilní symbol odpovídá odkazu z faktury (např. "zaplaceno zálohou č. X").
      * Porovnává bez mezer (variabilní symbol může být na dokladu rozdělený). Vrací
@@ -2554,8 +3889,7 @@ final class PurchaseInvoiceRepository
                 AND pi.status != 'cancelled'
                 AND (REPLACE(COALESCE(pi.vendor_invoice_number,''), ' ', '') = ?
                   OR REPLACE(COALESCE(pi.varsymbol,''), ' ', '') = ?)
-                AND NOT EXISTS (SELECT 1 FROM purchase_invoices s
-                                 WHERE s.advance_purchase_invoice_id = pi.id)
+                AND NOT " . AdvanceSettledSql::purchase('pi') . "
               ORDER BY pi.issue_date DESC LIMIT 1"
         );
         $stmt->execute([$supplierId, $vendorId, $norm, $norm]);
@@ -2587,14 +3921,15 @@ final class PurchaseInvoiceRepository
      * číslo nevezme — skočí za nejvyšší skutečně použité číslo dané řady a najde
      * první volné. Unique index `uq_pi_supplier_varsymbol` je definitivní pojistka.
      *
-     * $period je YYYYMM (období DUZP/vystavení); čítačový klíč se z něj odvodí dle scope.
+     * $period je YYYYMM (období data pro číslování, {@see PurchaseNumberingDate}); čítačový klíč se z něj odvodí dle scope.
+     * $kind = typ dokladu; řadu (šablonu a klíč počítadla) určuje {@see PurchaseNumberSeries}.
      */
-    public function nextVarsymbol(int $supplierId, ?string $period = null, string $prefix = 'PF'): string
+    public function nextVarsymbol(int $supplierId, ?string $period = null, string $prefix = 'PF', string $kind = 'invoice'): string
     {
         $period   = $period ?? date('Ym');
         $prefix   = preg_match('/^[A-Z]{2}$/', $prefix) ? $prefix : 'PF';
-        $template = $this->purchaseTemplate($supplierId);
-        $counterPeriod = $this->purchaseCounterPeriod($template, $period);
+        ['key' => $seriesKey, 'template' => $template] = $this->purchaseSeries($supplierId, $kind);
+        $counterPeriod = PurchaseNumberSeries::counterKey($seriesKey, $template, $period);
 
         // Stejná pojistka proti díře na konci řady jako u vydaných dokladů.
         $this->gapGuard?->clamp(
@@ -2633,39 +3968,29 @@ final class PurchaseInvoiceRepository
         return $rendered;
     }
 
-    /** Per-supplier šablona interního čísla přijaté faktury, nebo vestavěný default. */
-    private function purchaseTemplate(int $supplierId): string
+    /**
+     * Řada přijatého dokladu daného typu (šablona + klíč řady), viz {@see PurchaseNumberSeries}.
+     *
+     * @return array{key: string, template: string}
+     */
+    public function purchaseSeries(int $supplierId, ?string $kind): array
     {
-        $stmt = $this->db->pdo()->prepare('SELECT purchase_invoice_number_format FROM supplier WHERE id = ? LIMIT 1');
-        $stmt->execute([$supplierId]);
-        $t = trim((string) ($stmt->fetchColumn() ?: ''));
-        return $t !== '' ? $t : self::PURCHASE_DEFAULT_TEMPLATE;
+        return PurchaseNumberSeries::resolve($this->purchaseSeriesSettings($supplierId), $kind);
     }
 
-    /** Vyrenderuje číslo ze šablony: {PP} prefix, {YYYY}/{YY}/{MM} z období, {C+} čítač. */
+    /** @return array<string,mixed> nastavení číslování přijatých dokladů firmy */
+    public function purchaseSeriesSettings(int $supplierId): array
+    {
+        $cols = implode(', ', PurchaseNumberSeries::supplierColumns());
+        $stmt = $this->db->pdo()->prepare("SELECT {$cols} FROM supplier WHERE id = ? LIMIT 1");
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) ? $row : [];
+    }
+
     private function renderPurchaseNumber(string $template, string $prefix, string $period, int $counter): string
     {
-        $out = strtr($template, [
-            '{PP}'   => $prefix,
-            '{YYYY}' => substr($period, 0, 4),
-            '{YY}'   => substr($period, 2, 2),
-            '{MM}'   => substr($period, 4, 2),
-        ]);
-        return preg_replace_callback('/\{(C+)\}/', static function (array $m) use ($counter): string {
-            return str_pad((string) $counter, strlen($m[1]), '0', STR_PAD_LEFT);
-        }, $out) ?? $out;
-    }
-
-    /** Klíč čítače dle scope šablony: měsíční (YYYYMM) / roční (YYYY) / jediná řada (ALL). */
-    private function purchaseCounterPeriod(string $template, string $period): string
-    {
-        if (str_contains($template, '{MM}')) {
-            return $period; // YYYYMM
-        }
-        if (str_contains($template, '{YYYY}') || str_contains($template, '{YY}')) {
-            return substr($period, 0, 4); // YYYY
-        }
-        return 'ALL';
+        return PurchaseNumberSeries::render($template, $prefix, $period, $counter);
     }
 
     /** Atomický increment counteru období; vrací novou hodnotu (≥1). */
@@ -2697,7 +4022,7 @@ final class PurchaseInvoiceRepository
      * se počítá napříč daňovými typy). 0 = žádná shoda. Jen zrychlený skok —
      * korektnost garantuje exact-match smyčka v nextVarsymbol().
      */
-    private function highestUsedPurchaseCounter(int $supplierId, string $template, string $period): int
+    public function highestUsedPurchaseCounter(int $supplierId, string $template, string $period): int
     {
         [$regex, $likePrefix] = $this->buildPurchaseMatcher($template, $period);
         if ($regex === null) {
@@ -2724,7 +4049,7 @@ final class PurchaseInvoiceRepository
 
     /**
      * Postaví [PCRE regex, LIKE prefix] pro zpětné vyparsování čítače z interního čísla.
-     * Datumové placeholdery se dosadí konkrétně, {PP} → [A-Z]{2}, {C+} → (\d+).
+     * Datumové placeholdery se dosadí konkrétně, {PP} → daňový prefix, {C+} → (\d+).
      * LIKE prefix = literály (+ '__' za {PP}) až po první {C+} pro zúžení skenu.
      *
      * @return array{0: ?string, 1: string}  [regex nebo null (šablona bez čítače), likePrefix]
@@ -2749,7 +4074,9 @@ final class PurchaseInvoiceRepository
         $beforeCounter = true;
         foreach ($parts as $p) {
             if ($p === "\x00P\x00") {
-                $regex .= '[A-Z]{2}';
+                // Jen skutečné daňové prefixy: šablona faktur by jinak brala za svá
+                // i čísla vlastní řady účtenek (UC2610001) a přeskakovala je.
+                $regex .= '(?:' . implode('|', PurchaseNumberSeries::TAX_PREFIXES) . ')';
                 if ($beforeCounter) {
                     $likePrefix .= '__';
                 }
@@ -2788,6 +4115,16 @@ final class PurchaseInvoiceRepository
         return (int) $sel->fetchColumn();
     }
 
+    /** Nastaví counter řady přesně na $value (přečíslování srovná řadu na skutečně použitá čísla). */
+    public function setPurchaseCounter(int $supplierId, string $counterKey, int $value): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO purchase_invoice_counters (supplier_id, period, last_number)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)'
+        )->execute([$supplierId, $counterKey, max(0, $value)]);
+    }
+
     /**
      * Po změně daňového uplatnění (vat_deduction / tax_deductible) přepíše daňový
      * PREFIX ({PP}) auto-generovaného interního čísla na ten odpovídající novému
@@ -2798,8 +4135,9 @@ final class PurchaseInvoiceRepository
      */
     public function reprefixVarsymbol(int $id, int $supplierId): void
     {
+        $seriesColumn = $this->db->hasColumn('purchase_invoices', 'number_series_id') ? 'number_series_id' : 'NULL AS number_series_id';
         $stmt = $this->db->pdo()->prepare(
-            'SELECT varsymbol, vat_deduction, tax_deductible FROM purchase_invoices WHERE id = ? AND supplier_id = ?'
+            "SELECT varsymbol, vat_deduction, tax_deductible, document_kind, {$seriesColumn} FROM purchase_invoices WHERE id = ? AND supplier_id = ?"
         );
         $stmt->execute([$id, $supplierId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -2808,13 +4146,23 @@ final class PurchaseInvoiceRepository
         $vs = (string) ($row['varsymbol'] ?? '');
         if ($vs === '') return; // draft / bez čísla
 
-        $template = $this->purchaseTemplate($supplierId);
+        // Číslo z nové řady číselníku má šablonu své řady (prefix řady dosazený).
+        $native = $this->numberSeriesAllocator()->nativeById($supplierId, $row['number_series_id'] !== null ? (int) $row['number_series_id'] : null);
+        $template = $native !== null
+            ? str_replace('{PREFIX}', (string) $native['prefix'], (string) $native['template'])
+            : $this->purchaseSeries($supplierId, (string) ($row['document_kind'] ?? 'invoice'))['template'];
         // Bez {PP} se daňový prefix v čísle nevyskytuje → není co přepisovat (např. legacy 'PF-…').
         if (!str_contains($template, '{PP}')) return;
 
         $expected = self::varsymbolPrefix((string) ($row['vat_deduction'] ?? 'full'), (bool) ($row['tax_deductible'] ?? 1));
         $newVs = $this->swapTemplatePrefix($template, $vs, $expected);
         if ($newVs === null || $newVs === $vs) return; // ruční / cizí číslo, nebo prefix už sedí
+
+        // Čísla z řady sdílí čítač napříč prefixy, takže obsazené cílové číslo znamená
+        // číslo mimo řadu (převod, ruční zadání). To se nepřepisuje, uložení nesmí spadnout.
+        $taken = $this->db->pdo()->prepare('SELECT 1 FROM purchase_invoices WHERE supplier_id = ? AND varsymbol = ? AND id <> ? LIMIT 1');
+        $taken->execute([$supplierId, $newVs, $id]);
+        if ($taken->fetchColumn() !== false) return;
 
         $this->db->pdo()->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ? AND supplier_id = ?')
             ->execute([$newVs, $id, $supplierId]);
@@ -2833,7 +4181,8 @@ final class PurchaseInvoiceRepository
             $regex .= match (true) {
                 $tok === '{PP}'                       => '(?<pp>[A-Z]{2})',
                 $tok === '{YYYY}'                     => '\d{4}',
-                $tok === '{YY}', $tok === '{MM}'      => '\d{2}',
+                $tok === '{YY}'                       => '\d{2}',
+                $tok === '{MM}'                       => '(?:0[1-9]|1[0-2])',
                 (bool) preg_match('/^\{C+\}$/', $tok) => '\d+',
                 $tok === ''                           => '',
                 default                               => preg_quote($tok, '/'),
@@ -2869,11 +4218,13 @@ final class PurchaseInvoiceRepository
 
     /**
      * Přiřadí varsymbol fakture, pokud ho nemá. Idempotentní — pokud už ho má, nedělá nic.
+     * Měsíc a rok čísla plyne z data pro číslování podle nastavení firmy ({@see PurchaseNumberingDate}).
      */
     public function ensureVarsymbol(int $id, int $supplierId): string
     {
         $pdo = $this->db->pdo();
-        $stmt = $pdo->prepare('SELECT varsymbol, issue_date, vat_deduction, tax_deductible FROM purchase_invoices WHERE id = ? AND supplier_id = ?');
+        $seriesColumn = $this->db->hasColumn('purchase_invoices', 'number_series_id') ? 'number_series_id' : 'NULL AS number_series_id';
+        $stmt = $pdo->prepare("SELECT varsymbol, issue_date, received_at, tax_date, vat_deduction, tax_deductible, document_kind, {$seriesColumn} FROM purchase_invoices WHERE id = ? AND supplier_id = ?");
         $stmt->execute([$id, $supplierId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -2883,7 +4234,8 @@ final class PurchaseInvoiceRepository
             return (string) $row['varsymbol'];
         }
 
-        $period = date('Ym', strtotime((string) $row['issue_date']));
+        $numberingDate = PurchaseNumberingDate::of($row, PurchaseNumberingDate::stored($this->db, $supplierId));
+        $period = str_replace('-', '', substr($numberingDate, 0, 7));
         $prefix = self::varsymbolPrefix((string) ($row['vat_deduction'] ?? 'full'), (bool) ($row['tax_deductible'] ?? 1));
 
         // Číslo se čerpá ve stejné transakci, která ho zapíše na doklad (viz
@@ -2894,15 +4246,39 @@ final class PurchaseInvoiceRepository
             $pdo->beginTransaction();
         }
         try {
-            $varsymbol = $this->nextVarsymbol($supplierId, $period, $prefix);
-            $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ? AND supplier_id = ?')
-                ->execute([$varsymbol, $id, $supplierId]);
+            // Řada z číselníku: volba na dokladu, jinak výchozí řada. Převedená řada nebo
+            // prázdný číselník čísluje dosavadní cestou podle druhu dokladu.
+            $chosen = $row['number_series_id'] !== null ? (int) $row['number_series_id'] : null;
+            $date = new \DateTimeImmutable($numberingDate);
+            $native = $this->numberSeriesAllocator()->nativeFor($supplierId, 'purchase', $chosen, $date);
+            $varsymbol = $native !== null
+                ? $this->numberSeriesAllocator()->allocate($supplierId, $native, $date, $prefix)
+                : $this->nextVarsymbol($supplierId, $period, $prefix, (string) ($row['document_kind'] ?? 'invoice'));
+            $usedSeries = $native !== null ? (int) $native['id'] : null;
+            if ($usedSeries !== $chosen) {
+                $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ?, number_series_id = ? WHERE id = ? AND supplier_id = ?')
+                    ->execute([$varsymbol, $usedSeries, $id, $supplierId]);
+            } else {
+                $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ? AND supplier_id = ?')
+                    ->execute([$varsymbol, $id, $supplierId]);
+            }
             if ($ownTransaction) $pdo->commit();
         } catch (\Throwable $e) {
             if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
             throw $e;
         }
         return $varsymbol;
+    }
+
+    private ?\MyInvoice\Service\NumberSeries\NumberSeriesAllocator $numberSeriesAllocator = null;
+
+    /** Číselník řad; repository se staví i ručně (testy), proto si ho skládá sama. */
+    private function numberSeriesAllocator(): \MyInvoice\Service\NumberSeries\NumberSeriesAllocator
+    {
+        return $this->numberSeriesAllocator ??= new \MyInvoice\Service\NumberSeries\NumberSeriesAllocator(
+            $this->db,
+            new NumberSeriesRepository($this->db),
+        );
     }
 
     /**
@@ -2955,9 +4331,30 @@ final class PurchaseInvoiceRepository
      */
     public function setExtractionWarning(int $id, int $supplierId, ?string $warning): void
     {
+        // Vyčištění hlášení (Beru na vědomí / kontrola dokončena) maže i strukturované
+        // podklady ke kontrole — bez hlášení už není co kontrolovat.
         $this->db->pdo()->prepare(
-            'UPDATE purchase_invoices SET extraction_warning = ? WHERE id = ? AND supplier_id = ?'
-        )->execute([$warning, $id, $supplierId]);
+            $warning === null
+                ? 'UPDATE purchase_invoices SET extraction_warning = NULL, extraction_review = NULL WHERE id = ? AND supplier_id = ?'
+                : 'UPDATE purchase_invoices SET extraction_warning = ? WHERE id = ? AND supplier_id = ?'
+        )->execute($warning === null ? [$id, $supplierId] : [$warning, $id, $supplierId]);
+    }
+
+    /**
+     * Strukturované podklady ke kontrole AI extrakce (migrace 1893), např. návrhy
+     * druhu nákladu po řádcích. Null podklady smaže.
+     *
+     * @param array<string,mixed>|null $review
+     */
+    public function setExtractionReview(int $id, int $supplierId, ?array $review): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET extraction_review = ? WHERE id = ? AND supplier_id = ?'
+        )->execute([
+            $review === null ? null : json_encode($review, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+            $id,
+            $supplierId,
+        ]);
     }
 
     /**
@@ -2983,6 +4380,26 @@ final class PurchaseInvoiceRepository
         $pdo->prepare(
             'UPDATE purchase_invoices SET extraction_warning = ? WHERE id = ? AND supplier_id = ?'
         )->execute([$combined, $id, $supplierId]);
+    }
+
+    /**
+     * Připíše k automaticky založenému dokladu varování o pravděpodobné duplicitě
+     * s jiným datem vystavení ({@see VendorNumberDuplicates::likely()}). Shody lze předat,
+     * pokud je volající zjistil dřív (rozhodoval podle nich o stavu dokladu).
+     *
+     * @param list<array<string,mixed>>|null $matches
+     * @return bool zda se varování připsalo
+     */
+    public function flagLikelyVendorDuplicate(int $id, int $supplierId, ?array $matches = null): bool
+    {
+        $matches ??= VendorNumberDuplicates::likelyForInvoice($this->db->pdo(), $id, $supplierId);
+        $warning = VendorNumberDuplicates::likelyWarning($matches);
+        if ($warning === null) {
+            return false;
+        }
+        $this->appendExtractionWarning($id, $supplierId, $warning);
+
+        return true;
     }
 
     /**
@@ -3071,6 +4488,31 @@ final class PurchaseInvoiceRepository
 
     public function updateDocumentKind(int $id, int $supplierId, string $kind): ?string
     {
+        $guard = new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db);
+        return $guard->transaction(function () use ($guard, $id, $supplierId, $kind): ?string {
+            $guard->lockPeriods($supplierId);
+            $blocker = $this->postedCreditClassificationBlocker($id, $supplierId, ['document_kind' => $kind]);
+            return $blocker ?? $this->updateDocumentKindLocked($id, $supplierId, $kind);
+        });
+    }
+
+    private function postedCreditClassificationBlocker(int $id, int $supplierId, array $data): ?string
+    {
+        $q = $this->db->pdo()->prepare('SELECT document_kind, parent_purchase_invoice_id FROM purchase_invoices WHERE supplier_id = ? AND id = ? FOR UPDATE');
+        $q->execute([$supplierId, $id]);
+        $row = $q->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) return null;
+        $kind = array_key_exists('document_kind', $data) ? (string) ($data['document_kind'] ?? 'invoice') : $row['document_kind'];
+        if (!in_array($kind, ['invoice', 'receipt', 'credit_note', 'advance', 'tax_document'], true)) $kind = 'invoice';
+        $parent = array_key_exists('parent_purchase_invoice_id', $data) ? (($data['parent_purchase_invoice_id'] ?? null) ? (int) $data['parent_purchase_invoice_id'] : null) : ($row['parent_purchase_invoice_id'] === null ? null : (int) $row['parent_purchase_invoice_id']);
+        if ($kind !== 'credit_note' && $row['document_kind'] !== 'credit_note') return null;
+        if ($kind === $row['document_kind'] && $parent === ($row['parent_purchase_invoice_id'] === null ? null : (int) $row['parent_purchase_invoice_id'])) return null;
+        if (!$this->hasActivePostedEntry($id, $supplierId)) return null;
+        return 'Druh ani vazbu dobropisu nelze měnit, dokud má doklad zaúčtovaný zápis. Nejprve proveďte řízené storno.';
+    }
+
+    private function updateDocumentKindLocked(int $id, int $supplierId, string $kind): ?string
+    {
         $allowed = ['invoice', 'receipt', 'credit_note', 'advance'];
         if (!in_array($kind, $allowed, true)) {
             return 'Neplatný typ dokladu.';
@@ -3149,10 +4591,13 @@ final class PurchaseInvoiceRepository
     /**
      * Vrátí ID faktury s daným pdf_hash u tenanta, nebo null. Pro dedup při PDF uploadu / inbox scanu.
      */
-    public function findIdByPdfHash(int $supplierId, string $sha256): ?int
+    public function findIdByPdfHash(int $supplierId, string $sha256, bool $activeOnly = false): ?int
     {
+        // `$activeOnly`: stornovaný doklad dedup importu neblokuje — storno znamená „tenhle
+        // doklad neplatí", takže znovu nahraný originál má vzniknout jako nový doklad.
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id FROM purchase_invoices WHERE supplier_id = ? AND pdf_hash = ? LIMIT 1'
+            'SELECT id FROM purchase_invoices WHERE supplier_id = ? AND pdf_hash = ?'
+                . ($activeOnly ? " AND status <> 'cancelled'" : '') . ' LIMIT 1'
         );
         $stmt->execute([$supplierId, $sha256]);
         $id = $stmt->fetchColumn();
@@ -3167,10 +4612,11 @@ final class PurchaseInvoiceRepository
      * cesty by opakovaný sken téhož souboru pokaždé znovu prošel celým importem (nový
      * doklad sice neodmítl unikátní klíč, ale report ho počítal jako `created`).
      */
-    public function findIdBySourceHash(int $supplierId, string $sha256): ?int
+    public function findIdBySourceHash(int $supplierId, string $sha256, bool $activeOnly = false): ?int
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id FROM purchase_invoices WHERE supplier_id = ? AND source_hash = ? LIMIT 1'
+            'SELECT id FROM purchase_invoices WHERE supplier_id = ? AND source_hash = ?'
+                . ($activeOnly ? " AND status <> 'cancelled'" : '') . ' LIMIT 1'
         );
         $stmt->execute([$supplierId, $sha256]);
         $id = $stmt->fetchColumn();
@@ -3183,17 +4629,30 @@ final class PurchaseInvoiceRepository
      * tím detekuje "tahle faktura už je v systému" před voláním createDraft (které by
      * jinak hodilo SQLSTATE 23000 duplicate key).
      */
-    public function findIdByVendorInvoice(int $supplierId, int $vendorId, string $vendorInvoiceNumber, string $issueDate): ?int
+    public function findIdByVendorInvoice(int $supplierId, int $vendorId, string $vendorInvoiceNumber, string $issueDate, bool $activeOnly = false): ?int
     {
+        // `$activeOnly` viz findIdByPdfHash(); unikátní klíč stornovaný doklad dál drží,
+        // nový proto dostane další pořadí ({@see importDuplicateSeq()}).
         $stmt = $this->db->pdo()->prepare(
             'SELECT id FROM purchase_invoices
               WHERE supplier_id = ? AND vendor_id = ?
-                AND vendor_invoice_number = ? AND issue_date = ?
+                AND vendor_invoice_number = ? AND issue_date = ?'
+                . ($activeOnly ? " AND status <> 'cancelled'" : '') . '
               LIMIT 1'
         );
         $stmt->execute([$supplierId, $vendorId, $vendorInvoiceNumber, $issueDate]);
         $id = $stmt->fetchColumn();
         return $id === false ? null : (int) $id;
+    }
+
+    /**
+     * Pořadí `vendor_number_seq` pro importovaný doklad, jehož číslo a datum už nese jen
+     * stornovaný doklad téhož dodavatele (0 = shoda neexistuje). Import (AI, ISDOC, fronta)
+     * se ptá jen na nestornované duplikáty, unikátní klíč ale drží i storno.
+     */
+    public function importDuplicateSeq(int $supplierId, int $vendorId, string $vendorInvoiceNumber, string $issueDate): int
+    {
+        return VendorNumberDuplicates::nextSeq($this->db->pdo(), $supplierId, $vendorId, $vendorInvoiceNumber, $issueDate);
     }
 
     /**
@@ -3264,6 +4723,52 @@ final class PurchaseInvoiceRepository
         $out = [];
         foreach ($rows as $r) $out[(int) $r['id']] = (float) $r['rate_percent'];
         return $out;
+    }
+
+    /**
+     * Snapshot dodavatele z aktuální karty (stejný tvar, jaký doklad dostane při pořízení).
+     *
+     * @return array<string,mixed>
+     */
+    public function cardVendorSnapshot(int $vendorId): array
+    {
+        return $this->buildVendorSnapshot($vendorId);
+    }
+
+    /**
+     * Přepíše snapshot dodavatele dokladu (převzetí údajů z karty). Deník se nemění:
+     * popis zápisu i partner jdou z dokladu, ale DIČ do zápisu nevstupuje.
+     *
+     * @param array<string,mixed> $snapshot
+     */
+    public function replaceVendorSnapshot(int $id, int $supplierId, array $snapshot): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET vendor_snapshot = ? WHERE id = ? AND supplier_id = ?'
+        )->execute([json_encode($snapshot, JSON_UNESCAPED_UNICODE), $id, $supplierId]);
+    }
+
+    /**
+     * Snapshot dodavatele obnovený z karty při uložení konceptu. Editor vlastní pole DIČ
+     * dokladu nemá, takže koncept nese údaje karty. Výjimka: doklad nese platné české DIČ
+     * a karta české DIČ nemá (karta s DIČ jiného státu nebo bez DIČ, typicky dohledaná podle
+     * IČO). Tuzemské plnění se v KH vykazuje pod českým DIČ, proto zůstává to z dokladu.
+     *
+     * @param array<string,mixed> $card
+     * @param array<string,mixed>|null $current
+     * @return array<string,mixed>
+     */
+    public static function refreshedVendorSnapshot(array $card, ?array $current): array
+    {
+        $currentDic = is_array($current)
+            && (!isset($current['id']) || (int) $current['id'] === (int) ($card['id'] ?? 0))
+            ? ($current['dic'] ?? null) : null;
+        if (\MyInvoice\Service\Vat\CounterpartyDic::isCzech(is_string($currentDic) ? $currentDic : null)
+            && !\MyInvoice\Service\Vat\CounterpartyDic::isCzech(isset($card['dic']) ? (string) $card['dic'] : null)) {
+            $card['dic'] = $currentDic;
+        }
+
+        return $card;
     }
 
     /**
@@ -3340,6 +4845,12 @@ final class PurchaseInvoiceRepository
         ] as $f) {
             if (array_key_exists($f, $row) && $row[$f] !== null) $row[$f] = (float) $row[$f];
         }
+        foreach (['paid_amount', 'remaining_amount'] as $f) {
+            if (array_key_exists($f, $row) && $row[$f] !== null) $row[$f] = round((float) $row[$f], 2);
+        }
+        if (array_key_exists('paid_shortfall', $row)) {
+            $row['paid_shortfall'] = (bool) $row['paid_shortfall'];
+        }
         // Decode JSON snapshots (DB column je longtext, ne JSON type)
         foreach (['vendor_snapshot', 'own_snapshot'] as $f) {
             if (isset($row[$f]) && is_string($row[$f]) && $row[$f] !== '') {
@@ -3353,6 +4864,11 @@ final class PurchaseInvoiceRepository
             $decoded = (is_string($raw) && $raw !== '') ? json_decode($raw, true) : null;
             $row['vat_overrides'] = (is_array($decoded) && $decoded !== []) ? $decoded : null;
         }
+        if (array_key_exists('extraction_review', $row)) {
+            $raw = $row['extraction_review'];
+            $decoded = (is_string($raw) && $raw !== '') ? json_decode($raw, true) : null;
+            $row['extraction_review'] = is_array($decoded) ? $decoded : null;
+        }
         return $row;
     }
 
@@ -3362,6 +4878,11 @@ final class PurchaseInvoiceRepository
             if (isset($row[$f])) $row[$f] = (int) $row[$f];
         }
         $row['duration_minutes'] = $row['duration_minutes'] !== null ? (int) $row['duration_minutes'] : null;
+        foreach (['advance_purchase_invoice_id', 'purchase_order_line_id'] as $f) {
+            if (array_key_exists($f, $row)) {
+                $row[$f] = $row[$f] !== null ? (int) $row[$f] : null;
+            }
+        }
         foreach ([
             'quantity', 'unit_price_without_vat', 'vat_rate_snapshot',
             'total_without_vat', 'total_vat', 'total_with_vat',

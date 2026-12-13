@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { BenefitBasketUsage } from '@/api/payrollBenefitBaskets'
 
+vi.mock('vue-router', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-router')>(),
+  useRoute: () => ({ query: {} }),
+}))
+
 const m = vi.hoisted(() => ({
   overview: vi.fn(),
   monthlyOverview: vi.fn(),
@@ -61,6 +66,8 @@ function usage(overrides: Partial<BenefitBasketUsage> = {}): BenefitBasketUsage 
     unfrozen_count: 0,
     reversed_count: 0,
     reversed_minor: 0,
+    taken_over_minor: 0,
+    taken_over_months: 0,
     status: 'ok',
     split_drift: false,
     ...overrides,

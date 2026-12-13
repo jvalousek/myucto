@@ -1,3 +1,4 @@
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 
 export type TaxpayerType = 'fo' | 'po'
@@ -32,6 +33,9 @@ export interface TaxReturnProjectionItem {
 export interface TaxReturnProjection {
   vh_posted: number
   vh_projected: number
+  /** Projektovaný ř. 70 / ř. 170 (s rozdílem nezaúčtovaných odpisů). */
+  projected_increases?: number
+  projected_decreases?: number
   projected_base: number
   projected_tax: number
   is_projection: boolean
@@ -92,6 +96,7 @@ export interface AvailableVariant {
 }
 
 export interface TaxReturnState {
+  nonprofit_filing_proof_hash?: string
   return: {
     year: number
     type: TaxpayerType
@@ -108,12 +113,22 @@ export interface TaxReturnState {
   variant_seq: number
   available_variants: AvailableVariant[]
   last_known_tax_suggested: number | null
+  /** Finalizované DPPO: odpovídá účetnictví období stavu při finalizaci? null = nelze posoudit. */
+  books_current?: boolean | null
+  /** Proč: otisk účetnictví, u přiznání bez otisku porovnání uloženého VH s VH z knih.
+   *  vh_differs_tax_same = VH se liší, zaokrouhlený základ i daň ale zůstávají. */
+  books_current_reason?: 'fingerprint_match' | 'fingerprint_mismatch' | 'vh_match' | 'vh_differs_tax_same' | 'vh_differs_tax_changed' | 'not_assessable' | null
+  /** U přiznání bez otisku: VH uložený v přiznání, VH z aktuálních knih a rozdíl. */
+  books_vh?: { stored: number; current: number; difference: number } | null
   computed: {
     lines: TaxReturnLine[]
     tax?: number
     balance_due?: number
     next_advances?: { regime: string; count: number; amount: number; total: number; note: string; filing_deadline?: string }
-    summary?: Record<string, number>
+    summary?: Record<string, number> & {
+      /** Osobní společnost: v.o.s. rozděluje celý základ společníkům, k.s. část komplementářům (ř. 201). */
+      partnership?: 'vos' | 'ks' | null
+    }
     amendment?: TaxReturnAmendment
     projection?: TaxReturnProjection | null
     warnings?: string[]
@@ -260,14 +275,38 @@ export interface ReconcileResult {
   amendment: ReconcileAmendment
   extra: Record<string, ReconcileExtraLine>
   diff: ReconcileDiff
+  /** Tabulka B přílohy č. 1 II. oddílu (odpisy), řádky = čísla řádků tabulky. */
+  table_b?: ReconcileDiff
   warnings: string[]
   variant: TaxReturnVariant
   variant_seq: number
   return_status: 'draft' | 'final' | null
 }
 
+// Převzetí podaného přiznání k DPPO (EPO XML) do vstupů přiznání a evidence ztrát.
+export interface FiledImportDiffRow extends ReconcileDiffRow {
+  /** accounting = spočteno z účetnictví, input = ze vstupů přiznání, derived = mezisoučet */
+  kind: 'accounting' | 'input' | 'derived'
+}
+
+export interface FiledImportResult {
+  year: number
+  variant: TaxReturnVariant
+  variant_seq: number
+  filing: Pick<ReconcileFilingInfo, 'dapdpp_forma' | 'verze_pis' | 'zdobd_od' | 'zdobd_do' | 'supplier'>
+  current: { exists: boolean; status: 'draft' | 'final' | null; row_version: number; inputs: Record<string, unknown> }
+  proposed: Record<string, unknown>
+  losses: { year_loss: number; applied: number }
+  diff: Omit<ReconcileDiff, 'rows'> & { rows: FiledImportDiffRow[] }
+  input_mismatches: number
+  notices: string[]
+  blocked: string | null
+  status?: 'created' | 'replaced' | 'kept'
+}
+
 export interface InsuranceSummary {
   year: number
+  cssz_xml_available: boolean
   tax_base_7: number
   is_secondary: boolean
   social: InsuranceBranch
@@ -278,7 +317,7 @@ export interface InsuranceSummary {
 }
 
 function supplierParam(params: URLSearchParams): void {
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
 }
 
@@ -292,15 +331,58 @@ function vsQuery(variant?: TaxReturnVariant, seq?: number): string {
   return s ? `?${s}` : ''
 }
 
+/** Řádek karty Daňové ztráty (§ 34 ZDP). */
+export interface TaxLossRow {
+  origin_year: number
+  amount: number
+  applied: number
+  remaining: number
+  expires_year: number
+  applicable: boolean
+  /** Ručně zaevidovaná ztráta (bez přiznání v MyÚčtu) jde upravit a smazat. */
+  editable?: boolean
+  starts_on?: string | null
+  ends_on?: string | null
+  applied_opening?: number
+  applied_opening_year?: number | null
+}
+
+export interface TaxLossCard {
+  losses: TaxLossRow[]
+  available_total: number
+  suggested: number
+  carry_years: number
+}
+
+/** Ruční zaevidování ztráty z let před MyÚčtem (údaje z podaných přiznání). */
+export interface OpeningLossInput {
+  amount: number
+  applied_before: number
+  applied_until_year: number | null
+  starts_on: string
+  ends_on: string
+  reason: string
+}
+
 export const taxReturnApi = {
+  saveOpeningLoss: (type: TaxpayerType, year: number, originYear: number, body: OpeningLossInput) =>
+    api.put<{ tax_losses: TaxLossCard }>(`/tax-return/${type}/${year}/losses/${originYear}`, body).then(r => r.data.tax_losses),
+
+  deleteOpeningLoss: (type: TaxpayerType, year: number, originYear: number) =>
+    api.delete<{ tax_losses: TaxLossCard }>(`/tax-return/${type}/${year}/losses/${originYear}`).then(r => r.data.tax_losses),
+
   get: (type: TaxpayerType, year: number, variant?: TaxReturnVariant, seq?: number) =>
     api.get<TaxReturnState>(`/tax-return/${type}/${year}${vsQuery(variant, seq)}`).then(r => r.data),
 
   saveInputs: (type: TaxpayerType, year: number, inputs: Record<string, unknown>, rowVersion: number, variant?: TaxReturnVariant, seq?: number) =>
     api.put<TaxReturnState>(`/tax-return/${type}/${year}/inputs${vsQuery(variant, seq)}`, { inputs, row_version: rowVersion }).then(r => r.data),
 
-  finalize: (type: TaxpayerType, year: number, rowVersion: number, variant?: TaxReturnVariant, seq?: number) =>
-    api.post<TaxReturnState>(`/tax-return/${type}/${year}/finalize${vsQuery(variant, seq)}`, { row_version: rowVersion }).then(r => r.data),
+  finalize: (type: TaxpayerType, year: number, rowVersion: number, variant?: TaxReturnVariant, seq?: number, nonprofitFilingProofHash?: string) =>
+    api.post<TaxReturnState>(`/tax-return/${type}/${year}/finalize${vsQuery(variant, seq)}`, { row_version: rowVersion, ...(nonprofitFilingProofHash ? { nonprofit_filing_proof_hash: nonprofitFilingProofHash } : {}) }).then(r => r.data),
+
+  // Předfinalizační kontrola znovu (po návratu na stránku se mohly změnit karty majetku a deník).
+  prefinalizeCheck: (type: TaxpayerType, year: number, variant?: TaxReturnVariant, seq?: number) =>
+    api.get<PreFinalizeCheckResult>(`/tax-return/${type}/${year}/prefinalize-check${vsQuery(variant, seq)}`).then(r => r.data),
 
   reopen: (type: TaxpayerType, year: number, rowVersion: number, variant?: TaxReturnVariant, seq?: number) =>
     api.post<TaxReturnState>(`/tax-return/${type}/${year}/reopen${vsQuery(variant, seq)}`, { row_version: rowVersion }).then(r => r.data),
@@ -315,12 +397,12 @@ export const taxReturnApi = {
     if (variant === 'dodatecne' && seq && seq > 0) params.set('seq', String(seq))
     return `/api/tax-return/${type}/${year}/xml?${params.toString()}`
   },
-  previewXmlUrl: (year: number, variant?: TaxReturnVariant, seq?: number): string => {
+  previewXmlUrl: (year: number, variant?: TaxReturnVariant, seq?: number, type: TaxpayerType = 'fo'): string => {
     const params = new URLSearchParams()
     supplierParam(params)
     if (variant && variant !== 'radne') params.set('variant', variant)
     if (variant === 'dodatecne' && seq && seq > 0) params.set('seq', String(seq))
-    return `/api/tax-return/fo/${year}/xml/preview?${params.toString()}`
+    return `/api/tax-return/${type}/${year}/xml/preview?${params.toString()}`
   },
 
   // Pracovní PDF sestava přiznání (DPPO i DPFO) — kontrola s účetní a archiv, není podáním.
@@ -406,6 +488,23 @@ export const taxReturnApi = {
     const fd = new FormData()
     fd.append('file', file, file.name)
     return api.post<ReconcileResult>(`/tax-return/po/${year}/reconcile${vsQuery(variant, seq)}`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then(r => r.data)
+  },
+
+  // Převzetí podaného přiznání k DPPO: náhled (nic neukládá) a převzetí do vstupů.
+  filedImportPreview: (year: number, file: File, variant?: TaxReturnVariant, seq?: number) => {
+    const fd = new FormData()
+    fd.append('file', file, file.name)
+    return api.post<FiledImportResult>(`/tax-return/po/${year}/filed-import/preview${vsQuery(variant, seq)}`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then(r => r.data)
+  },
+
+  filedImport: (year: number, file: File, variant?: TaxReturnVariant, seq?: number) => {
+    const fd = new FormData()
+    fd.append('file', file, file.name)
+    return api.post<FiledImportResult>(`/tax-return/po/${year}/filed-import${vsQuery(variant, seq)}`, fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     }).then(r => r.data)
   },

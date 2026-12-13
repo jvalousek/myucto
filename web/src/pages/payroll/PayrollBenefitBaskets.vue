@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
+import type { ActionIcon } from '@/components/ui/buttonStyles'
 /**
  * Přehled čerpání košů osvobození za firmu (§ 6 odst. 9 ZDP).
  *
@@ -23,6 +25,7 @@
  */
 import { computed, onMounted, ref, watch, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import {
   BENEFIT_EXEMPTION_BASKETS,
   MONTHLY_BENEFIT_EXEMPTION_BASKETS,
@@ -37,21 +40,18 @@ import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
+import PayrollFoodServiceTipsPanel from '@/pages/payroll/PayrollFoodServiceTipsPanel.vue'
 import { formatMoneyMinor as money } from '@/composables/useFormat'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
+import { payrollQueryPeriod } from './payrollComponentsUi'
 
 const { t } = useI18n()
+const route = useRoute()
 const pageId = useId()
 
 const PAGE_SIZE = 50
 
 type BasketTab = 'annual' | 'monthly'
-
-/** Aktuální měsíc jako `YYYY-MM`; `toISOString` by posunul lednový začátek o TZ. */
-function thisMonth(): string {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-}
 
 const items = ref<BenefitBasketUsage[]>([])
 const years = ref<number[]>([])
@@ -64,7 +64,8 @@ const error = ref('')
 
 const tab = ref<BasketTab>('annual')
 const year = ref(new Date().getFullYear())
-const period = ref(thisMonth())
+const period = ref(payrollQueryPeriod(route.query))
+watch(() => route.query.period, () => { period.value = payrollQueryPeriod(route.query, period.value) })
 const basket = ref<PayrollBenefitExemptionBasket | ''>('')
 const search = ref('')
 
@@ -72,9 +73,9 @@ const monthly = computed(() => tab.value === 'monthly')
 // Popisky se skládají z LITERÁLNÍCH klíčů, ne z `${tab}` — statická i18n brána
 // (`web/scripts/check-i18n.mjs`) na složený klíč nedosáhne a chybějící překlad
 // by se projevil až syrovým kódem na obrazovce.
-const tabs = computed<{ key: BasketTab; label: string }[]>(() => [
-  { key: 'annual', label: t('payroll.benefit_baskets.tab_annual') },
-  { key: 'monthly', label: t('payroll.benefit_baskets.tab_monthly') },
+const tabs = computed<{ key: BasketTab; label: string; icon: ActionIcon }[]>(() => [
+  { key: 'annual', icon: 'calendar', label: t('payroll.benefit_baskets.tab_annual') },
+  { key: 'monthly', icon: 'clock', label: t('payroll.benefit_baskets.tab_monthly') },
 ])
 const basketOptions = computed(() =>
   monthly.value ? MONTHLY_BENEFIT_EXEMPTION_BASKETS : BENEFIT_EXEMPTION_BASKETS,
@@ -105,6 +106,7 @@ const STATUS_BADGE: Record<BenefitBasketStatus, string> = {
   exceeded: 'bg-danger-50 text-danger-600',
   incomplete: 'bg-neutral-100 text-neutral-600',
   limit_unavailable: 'bg-neutral-100 text-neutral-600',
+  unlimited: 'bg-success-50 text-success-700',
 }
 
 const BAR_COLOR: Record<BenefitBasketStatus, string> = {
@@ -113,6 +115,7 @@ const BAR_COLOR: Record<BenefitBasketStatus, string> = {
   exceeded: 'bg-danger-500',
   incomplete: 'bg-neutral-300',
   limit_unavailable: 'bg-neutral-300',
+  unlimited: 'bg-success-500',
 }
 
 async function load() {
@@ -162,7 +165,7 @@ function resetFilters() {
   basket.value = ''
   search.value = ''
   year.value = new Date().getFullYear()
-  period.value = thisMonth()
+  period.value = payrollQueryPeriod(route.query)
 }
 
 /**
@@ -242,12 +245,15 @@ onMounted(load)
         role="tab"
         :aria-selected="tab === item.key"
         :data-test="`basket-tab-${item.key}`"
-        class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+        class="-mb-px inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
         :class="tab === item.key
           ? 'border-payroll-600 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
         @click="selectTab(item.key)"
-      >{{ item.label }}</button>
+      >
+        <TabIcon :name="item.icon" />
+        {{ item.label }}
+      </button>
     </div>
 
     <div class="bg-primary-50 border border-primary-200 rounded-lg p-4 mb-4 text-sm text-neutral-700">
@@ -334,6 +340,13 @@ onMounted(load)
       </div>
     </div>
 
+    <!-- Spropitné ze stravovacích služeb (§ 6 odst. 9 písm. g) ZDP) až od roku 2027. -->
+    <PayrollFoodServiceTipsPanel
+      v-if="monthly && /^\d{4}-\d{2}$/.test(period) && Number(period.slice(0, 4)) >= 2027"
+      :period="period"
+      class="mb-4"
+    />
+
     <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
     <EmptyState
@@ -365,7 +378,7 @@ onMounted(load)
       </div>
 
       <div class="hidden md:block overflow-x-auto">
-        <table class="w-full text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50">
             <tr>
               <th v-if="tbl.isVisible('employee')" class="px-3 py-2 text-left text-xs uppercase tracking-wide font-medium text-neutral-500">{{ t('payroll.benefit_baskets.col.employee') }}</th>
@@ -432,6 +445,13 @@ onMounted(load)
                 >
                   {{ t('payroll.benefit_baskets.reversed_note', { count: row.reversed_count, amount: money(row.reversed_minor) }) }}
                 </div>
+                <div
+                  v-if="row.taken_over_months > 0"
+                  class="text-[11px] text-neutral-600 mt-0.5"
+                  :data-test="`basket-taken-over-${row.employee_id}-${row.basket}`"
+                >
+                  {{ t('payroll.benefit_baskets.taken_over_note', { count: row.taken_over_months, amount: money(row.taken_over_minor) }) }}
+                </div>
               </td>
             </tr>
           </tbody>
@@ -467,6 +487,9 @@ onMounted(load)
           </p>
           <p v-if="row.reversed_count > 0" class="text-[11px] text-neutral-600 mt-1">
             {{ t('payroll.benefit_baskets.reversed_note', { count: row.reversed_count, amount: money(row.reversed_minor) }) }}
+          </p>
+          <p v-if="row.taken_over_months > 0" class="text-[11px] text-neutral-600 mt-1">
+            {{ t('payroll.benefit_baskets.taken_over_note', { count: row.taken_over_months, amount: money(row.taken_over_minor) }) }}
           </p>
         </div>
       </div>

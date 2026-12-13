@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\PayrollModuleStateRepository;
+use MyInvoice\Repository\Payroll\PayrollPaymentBatchDiscardRepository;
 use MyInvoice\Repository\Payroll\PayrollPaymentBatchRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Payment\CzechBankAccountValidator;
 use MyInvoice\Service\Payment\IbanValidator;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchBuilder;
+use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchDiscardService;
+use MyInvoice\Service\Payroll\Payment\PayrollPaymentLateDateException;
 use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
@@ -18,6 +21,7 @@ use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Clock\MockClock;
 
@@ -41,7 +45,7 @@ final class PayrollPaymentBatchBuilderTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $encryption = $container->get(SecretEncryption::class);
         $sensitiveData = $container->get(PayrollSensitiveData::class);
@@ -592,6 +596,279 @@ final class PayrollPaymentBatchBuilderTest extends TestCase
         );
     }
 
+    /**
+     * Zaplatit dřív smí účetní vždy. Zvolené datum se propíše do snapshotu
+     * i do každé instrukce (z nich vzniká ABO/SEPA/PDF), zákonný termín
+     * zůstává pro kontrolu prodlení a datum je součást idempotence.
+     */
+    public function testEarlierPaymentDateIsFrozenIntoSnapshotAndInstructions(): void
+    {
+        $builder = $this->builderAt('2099-01-06 08:00:00 Europe/Prague');
+        $liabilityId = $this->insertBankLiability(100_000);
+        $request = [['liability_id' => $liabilityId, 'amount_minor' => 30_000]];
+        $payer = "currency:{$this->payerCurrencyId}";
+
+        $early = $builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-01-06');
+        $replay = $builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-01-06');
+        $statutory = $builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId);
+
+        self::assertSame('2099-01-06', $early['planned_payment_date']);
+        self::assertTrue($replay['replayed']);
+        self::assertSame($early['batch_id'], $replay['batch_id']);
+        self::assertTrue($statutory['created'], 'Jiné datum úhrady je jiná dávka.');
+        self::assertSame('2099-01-10', $statutory['planned_payment_date']);
+
+        $stored = $this->batch($early['batch_id']);
+        self::assertSame('2099-01-06', $this->stringValue($stored, 'planned_payment_date'));
+        $snapshot = json_decode($this->encryption->decryptFor(
+            $this->stringValue($stored, 'snapshot_ciphertext'),
+            "payroll-payment-batch:{$this->supplierId}:"
+                . $this->stringValue($stored, 'batch_reference'),
+        ), true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($snapshot);
+        self::assertSame('2099-01-06', $snapshot['planned_payment_date'] ?? null);
+        self::assertSame('2099-01-10', $snapshot['statutory_due_on'] ?? null);
+        self::assertTrue($snapshot['is_shifted'] ?? null);
+        $item = $this->items($early['batch_id'])[0];
+        $instruction = json_decode($this->encryption->decryptFor(
+            $this->stringValue($item, 'instruction_ciphertext'),
+            "payroll-payment-item:{$this->supplierId}:"
+                . $this->stringValue($item, 'item_reference'),
+        ), true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($instruction);
+        self::assertSame('2099-01-06', $instruction['planned_payment_date'] ?? null);
+    }
+
+    #[TestWith([false], 'změna po výplatním období')]
+    #[TestWith([true], 'změna uvnitř výplatního období')]
+    public function testEmployeeSymbolsUsePayrollMonthAndPrimaryEmploymentAndRemainFrozen(bool $withinPeriod): void
+    {
+        $pdo = $this->db->pdo();
+        $employment = $pdo->prepare(
+            'INSERT INTO payroll_employments (supplier_id, employee_id, code, relation_type, is_primary, start_date)
+             VALUES (?, ?, ?, ?, ?, ?)',
+        );
+        $employment->execute([$this->supplierId, $this->employeeId, '987', 'dpp', 0, '2098-01-01']);
+        $secondaryId = (int) $pdo->lastInsertId();
+        $employment->execute([$this->supplierId, $this->employeeId, '123', 'employment', 1, '2098-01-01']);
+        $primaryId = (int) $pdo->lastInsertId();
+        $primaryEnd = $withinPeriod ? '2099-01-15' : '2099-01-31';
+        $successorStart = $withinPeriod ? '2099-01-16' : '2099-02-01';
+        $pdo->prepare('UPDATE payroll_employments SET end_date = ?, is_primary = 0 WHERE id = ?')
+            ->execute([$primaryEnd, $primaryId]);
+        $employment->execute([$this->supplierId, $this->employeeId, '456', 'employment', 1, $successorStart]);
+        $successorId = (int) $pdo->lastInsertId();
+        $snapshot = $pdo->prepare(
+            'INSERT INTO payroll_run_employments
+                (supplier_id, revision_id, period_start, employee_id, employment_id, input_json, input_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?)',
+        );
+        $employments = [[$secondaryId, '987', false, '2098-01-01', null], [$primaryId, '123', true, '2098-01-01', $primaryEnd]];
+        if ($withinPeriod) {
+            $employments[] = [$successorId, '456', true, $successorStart, null];
+        }
+        foreach ($employments as [$id, $code, $primary, $start, $end]) {
+            $input = CanonicalJson::encode(['employment' => [
+                'id' => $id, 'code' => $code, 'is_primary' => $primary, 'start_date' => $start, 'end_date' => $end,
+            ]]);
+            $snapshot->execute([$this->supplierId, $this->revisionId, '2099-01-01', $this->employeeId,
+                $id, $input, hash('sha256', $input)]);
+        }
+        $settings = $pdo->prepare(
+            'UPDATE payroll_person_accounts SET variable_symbol_template = ?, specific_symbol_template = ?
+             WHERE supplier_id = ? AND id = ?',
+        );
+        $settings->execute(['{YY}{MM}{0,6:OSC}', '{0,6:OSC}', $this->supplierId, $this->accountId]);
+        $liabilityId = $this->insertBankLiability(100_000);
+        $request = [['liability_id' => $liabilityId, 'amount_minor' => 60_000]];
+        $payer = "currency:{$this->payerCurrencyId}";
+        $first = $this->builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-02-10', true);
+
+        $settings->execute([null, '987', $this->supplierId, $this->accountId]);
+        $again = $this->builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-02-10', true);
+        self::assertTrue($again['replayed']);
+        self::assertSame($first['batch_id'], $again['batch_id']);
+        $item = $this->items($again['batch_id'])[0];
+        $instruction = json_decode($this->encryption->decryptFor(
+            $this->stringValue($item, 'instruction_ciphertext'),
+            "payroll-payment-item:{$this->supplierId}:" . $this->stringValue($item, 'item_reference'),
+        ), true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($instruction);
+        self::assertSame('2099-02-10', $instruction['planned_payment_date']);
+        self::assertSame($withinPeriod ? '9901000456' : '9901000123', $instruction['variable_symbol']);
+        self::assertSame($withinPeriod ? '000456' : '000123', $instruction['specific_symbol']);
+    }
+
+    public function testSameAccountWithDistinctPeriodSymbolsProducesSeparateTransfers(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_accounts SET specific_symbol_template = ? WHERE supplier_id = ? AND id = ?',
+        )->execute(['{YY}{MM}', $this->supplierId, $this->accountId]);
+        $january = $this->insertBankLiability(100_000);
+        $this->revisionId = $this->createApprovedRevision($pdo, '2098-12-01');
+        $december = $this->insertBankLiability(60_000);
+        $batch = $this->builder->build($this->supplierId, 'abo', "currency:{$this->payerCurrencyId}", [
+            ['liability_id' => $january, 'amount_minor' => 100_000],
+            ['liability_id' => $december, 'amount_minor' => 60_000],
+        ], $this->actorId);
+        $symbols = [];
+        foreach ($this->items($batch['batch_id']) as $item) {
+            $instruction = json_decode($this->encryption->decryptFor(
+                $this->stringValue($item, 'instruction_ciphertext'),
+                "payroll-payment-item:{$this->supplierId}:" . $this->stringValue($item, 'item_reference'),
+            ), true, flags: JSON_THROW_ON_ERROR);
+            self::assertIsArray($instruction);
+            self::assertNull($instruction['variable_symbol'] ?? null);
+            $symbols[] = $instruction['specific_symbol'];
+        }
+        sort($symbols);
+        self::assertSame(['9812', '9901'], $symbols);
+    }
+
+    public function testRejectsPaymentDateInThePast(): void
+    {
+        $builder = $this->builderAt('2099-01-06 08:00:00 Europe/Prague');
+        $liabilityId = $this->insertBankLiability(10_000);
+
+        try {
+            $builder->build(
+                $this->supplierId,
+                'abo',
+                "currency:{$this->payerCurrencyId}",
+                [['liability_id' => $liabilityId, 'amount_minor' => 10_000]],
+                $this->actorId,
+                '2099-01-05',
+            );
+            self::fail('Minulé datum úhrady musí být odmítnuto.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('minulosti', $exception->getMessage());
+        }
+        self::assertSame(0, $this->allocatedMinor($liabilityId));
+    }
+
+    public function testLatePaymentDateRequiresExplicitConfirmation(): void
+    {
+        $builder = $this->builderAt('2099-01-06 08:00:00 Europe/Prague');
+        $liabilityId = $this->insertBankLiability(10_000);
+        $request = [['liability_id' => $liabilityId, 'amount_minor' => 10_000]];
+        $payer = "currency:{$this->payerCurrencyId}";
+
+        try {
+            $builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-01-12');
+            self::fail('Datum po splatnosti musí vyžadovat potvrzení.');
+        } catch (PayrollPaymentLateDateException $exception) {
+            self::assertSame('2099-01-10', $exception->latestOnTimeDate);
+        }
+        self::assertSame(0, $this->allocatedMinor($liabilityId));
+
+        $late = $builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId, '2099-01-12', true);
+        self::assertSame('2099-01-12', $late['planned_payment_date']);
+    }
+
+    /**
+     * Zahozená dávka vrátí závazky do „Co zaplatit" a týž výběr jde sestavit
+     * znovu - ne „přehrát" na zahozenou dávku.
+     */
+    public function testDiscardReleasesLiabilitiesForANewBatch(): void
+    {
+        $liabilityId = $this->insertBankLiability(50_000);
+        $request = [['liability_id' => $liabilityId, 'amount_minor' => 50_000]];
+        $payer = "currency:{$this->payerCurrencyId}";
+        $first = $this->builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId);
+
+        $discard = $this->discardService($this->builder)->discard(
+            $this->supplierId,
+            $first['batch_id'],
+            false,
+            $this->actorId,
+        );
+        $again = $this->discardService($this->builder)->discard(
+            $this->supplierId,
+            $first['batch_id'],
+            false,
+            $this->actorId,
+        );
+        $second = $this->builder->build($this->supplierId, 'abo', $payer, $request, $this->actorId);
+
+        self::assertTrue($discard['discarded']);
+        self::assertSame('none', $discard['handover_state']);
+        self::assertTrue($again['replayed']);
+        self::assertTrue($second['created']);
+        self::assertNotSame($first['batch_id'], $second['batch_id']);
+        self::assertSame(1, $this->countRows(
+            'payroll_payment_batch_discards',
+            'supplier_id = ? AND batch_id = ?',
+            [$this->supplierId, $first['batch_id']],
+        ));
+        // Původní dávka i její alokace zůstávají jako auditní stopa.
+        self::assertSame(2, $this->countRows(
+            'payroll_payment_batches',
+            'supplier_id = ?',
+            [$this->supplierId],
+        ));
+    }
+
+    /**
+     * Nové datum = zahodit a sestavit znovu, atomicky. Když nová dávka
+     * neprojde (minulé datum), stará zůstane živá.
+     */
+    public function testRescheduleReplacesBatchAtomically(): void
+    {
+        $builder = $this->builderAt('2099-01-06 08:00:00 Europe/Prague');
+        $liabilityId = $this->insertBankLiability(40_000);
+        $first = $builder->build(
+            $this->supplierId,
+            'abo',
+            "currency:{$this->payerCurrencyId}",
+            [['liability_id' => $liabilityId, 'amount_minor' => 40_000]],
+            $this->actorId,
+        );
+        $service = $this->discardService($builder);
+
+        try {
+            $service->reschedule($this->supplierId, $first['batch_id'], '2099-01-01', false, false, $this->actorId);
+            self::fail('Minulé datum musí přeplánování odmítnout.');
+        } catch (\DomainException) {
+        }
+        self::assertSame(0, $this->countRows(
+            'payroll_payment_batch_discards',
+            'supplier_id = ?',
+            [$this->supplierId],
+        ));
+
+        $result = $service->reschedule($this->supplierId, $first['batch_id'], '2099-01-06', false, false, $this->actorId);
+
+        self::assertSame($first['batch_id'], $result['discarded_batch_id']);
+        self::assertSame('2099-01-06', $result['batch']['planned_payment_date']);
+        self::assertSame(40_000, $result['batch']['declared_total_minor']);
+        self::assertNotSame($first['batch_id'], $result['batch']['batch_id']);
+    }
+
+    private function builderAt(string $now): PayrollPaymentBatchBuilder
+    {
+        return new PayrollPaymentBatchBuilder(
+            new PayrollPaymentBatchRepository($this->db),
+            $this->sensitiveData,
+            $this->encryption,
+            new IbanValidator(),
+            new CzechBankAccountValidator(),
+            new MockClock($now),
+            new PayrollProductionGate(new PayrollModuleStateRepository($this->db)),
+        );
+    }
+
+    private function discardService(
+        PayrollPaymentBatchBuilder $builder,
+    ): PayrollPaymentBatchDiscardService {
+        return new PayrollPaymentBatchDiscardService(
+            new PayrollPaymentBatchRepository($this->db),
+            new PayrollPaymentBatchDiscardRepository($this->db),
+            $builder,
+            new PayrollProductionGate(new PayrollModuleStateRepository($this->db)),
+        );
+    }
+
     private function insertBankLiability(
         int $amountMinor,
         string $currencyCode = 'CZK',
@@ -708,14 +985,14 @@ final class PayrollPaymentBatchBuilderTest extends TestCase
         return (int) $this->db->pdo()->lastInsertId();
     }
 
-    private function createApprovedRevision(PDO $pdo): int
+    private function createApprovedRevision(PDO $pdo, string $periodStart = '2099-01-01'): int
     {
         $pdo->prepare(
             'INSERT INTO payroll_runs
                 (supplier_id, period_start, payment_date, status,
                  current_revision_no)
-             VALUES (?, "2099-01-01", "2099-01-10", "approved", 1)',
-        )->execute([$this->supplierId]);
+             VALUES (?, ?, "2099-01-10", "approved", 1)',
+        )->execute([$this->supplierId, $periodStart]);
         $runId = (int) $pdo->lastInsertId();
         $input = '{"schema_version":"payroll-run-input.v2"}';
         $result = '{"schema_version":"payroll-run-result.v2"}';
@@ -985,7 +1262,7 @@ final class PayrollPaymentBatchBuilderTest extends TestCase
      */
     private function countRows(string $table, string $where, array $params): int
     {
-        if ($table !== 'payroll_payment_batches') {
+        if (!in_array($table, ['payroll_payment_batches', 'payroll_payment_batch_discards'], true)) {
             throw new \InvalidArgumentException('Nepovolená testovací tabulka.');
         }
         $statement = $this->db->pdo()->prepare(

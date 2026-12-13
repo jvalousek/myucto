@@ -29,7 +29,8 @@ use MyInvoice\Service\Invoice\InvoicePaymentService;
  * potvrzení už jen znovu (idempotentně) přepíše týž účetní zápis, nezdvojí platby
  * ani nevyrovná doklady podruhé.
  *
- * V1 rozsah: jen CZK doklady (booking = měna dokladu). Přijatá faktura vyrovnaná
+ * Rozsah: jen CZK doklady, protože jedna částka dohody odúčtuje obě saldokonta.
+ * Cizoměnový zápočet potřebuje ocenit oba předpisy samostatně. Přijatá faktura vyrovnaná
  * částečně (zápočet < zbytek) zůstává ve stavu 'received'/'booked' — účetní zápis
  * 321 ji přesto sníží; plné označení 'paid' se děje jen při úplném pokrytí.
  */
@@ -45,6 +46,7 @@ final class OffsetService
         private readonly PurchaseInvoiceRepository $purchaseInvoices,
         private readonly DocumentSeriesService $series,
         private readonly PostingRuleRepository $rules,
+        private readonly FxSettlementPosting $settlementPosting,
     ) {}
 
     /**
@@ -214,7 +216,7 @@ final class OffsetService
                 }
             }
 
-            $lines = $this->buildLines($supplierId, $total);
+            $lines = $this->buildLines($supplierId, $total, $items);
             $postMeta = array_merge($meta, [
                 'entry_date'  => $date,
                 'document_no' => (string) $agreement['document_no'],
@@ -391,17 +393,47 @@ final class OffsetService
     }
 
     /**
+     * Obě strany dohody se rozpadnou podle saldokontních účtů jednotlivých předpisů.
+     * Haléřový rozdíl povolený při sestavení dohody se vyrovná na výchozím závazku.
+     *
+     * @param list<array<string,mixed>> $items
      * @return list<array{account_code:string, side:'debit'|'credit', amount:float}>
      */
-    private function buildLines(int $supplierId, float $total): array
+    private function buildLines(int $supplierId, float $total, array $items): array
     {
         $rule = $this->rules->resolve($supplierId, 'offset.mutual');
-        $debit  = $rule['debit_account_code'] ?? '321';
-        $credit = $rule['credit_account_code'] ?? '311';
-        return [
-            ['account_code' => (string) $debit,  'side' => 'debit',  'amount' => round($total, 2)],
-            ['account_code' => (string) $credit, 'side' => 'credit', 'amount' => round($total, 2)],
-        ];
+        $byType = ['purchase_invoice' => [], 'invoice' => []];
+        foreach ($items as $item) {
+            $byType[$item['doc_type']][(int) $item['doc_id']] =
+                ($byType[$item['doc_type']][(int) $item['doc_id']] ?? 0) + self::cents((float) $item['amount']);
+        }
+
+        $debit = $this->offsetSide($supplierId, 'purchase_invoice', $byType['purchase_invoice'], $rule['debit_account_code'] ?? '321', self::cents($total));
+        $credit = $this->offsetSide($supplierId, 'invoice', $byType['invoice'], $rule['credit_account_code'] ?? '311', self::cents($total));
+        return [...$debit, ...$credit];
+    }
+
+    /**
+     * @param 'invoice'|'purchase_invoice' $docType
+     * @param array<int,int> $amounts částky v haléřích podle ID dokladu
+     * @return list<array{account_code:string, side:'debit'|'credit', amount:float}>
+     */
+    private function offsetSide(int $supplierId, string $docType, array $amounts, string $fallback, int $total): array
+    {
+        $side = $docType === 'purchase_invoice' ? 'debit' : 'credit';
+        $accounts = $this->settlementPosting->saldoAccountsOrFallback($supplierId, $docType, array_keys($amounts), $fallback);
+        $byAccount = [$fallback => $total - array_sum($amounts)];
+        foreach ($amounts as $docId => $cents) {
+            $code = $accounts[$docId];
+            $byAccount[$code] = ($byAccount[$code] ?? 0) + $cents;
+        }
+        $lines = [];
+        foreach ($byAccount as $code => $cents) {
+            if ($cents !== 0) {
+                $lines[] = ['account_code' => (string) $code, 'side' => $side, 'amount' => $cents / 100.0];
+            }
+        }
+        return $lines;
     }
 
     private function purchaseStatus(int $supplierId, int $docId): string

@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission;
 
+use MyInvoice\Service\Payroll\Pension\PayrollPensionStatus;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpAnnualStatement;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpAnnualStatementBuilder;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpValidationException;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpXmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpXmlValidator;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -211,15 +213,343 @@ final class EldpAnnualStatementBuilderTest extends TestCase
         (new EldpXmlValidator())->validate($statement, $xml);
     }
 
-    /** Měsíc porodu bez příjmu je souběh omluvné a neomluvné části. */
-    public function testMaternityBirthMonthWithoutIncomeBlocks(): void
+    /**
+     * Měsíc porodu bez příjmu zůstává dobou pojištění (omluvné dny před
+     * porodem) — stejné rozhodnutí jako v měsíčním hlášení, jediné místo
+     * `EldpExcludedPeriodDeriver::insuranceMonthStatus()`.
+     */
+    public function testMaternityBirthMonthWithoutIncomeStaysInsured(): void
     {
         $revisions = $this->maternityYear();
         $revisions[4] = $this->revision(2025, 5, absences: [$this->maternityAbsence()], baseMinor: 0);
 
-        $this->expectException(EldpValidationException::class);
-        $this->expectExceptionMessage('§ 11 odst. 2');
-        $this->build($revisions);
+        $statement = $this->build($revisions);
+
+        $xml = (new EldpXmlSerializer())->serialize($statement);
+        self::assertStringContainsString('<penezitaPomocMaterstvi>47</penezitaPomocMaterstvi>', $xml);
+    }
+
+    /**
+     * Metodická pomůcka ČSSZ k ELDP, příklad 5: neplacené volno celý srpen
+     * a od 7. 8. pracovní neschopnost. „Srpen je měsícem pojištěným",
+     * vyloučenou dobou je jen pracovní neschopnost (25 dnů). Dřív souběh
+     * omluvného důvodu s neplaceným volnem zastavil celý roční list.
+     */
+    public function testUnpaidLeaveMonthWithSicknessIsInsuredMonth(): void
+    {
+        $revisions = $this->wholeYear(2025);
+        $revisions[7] = $this->revision(
+            2025,
+            8,
+            absences: [
+                [
+                    'id' => 9300,
+                    'absence_type' => 'unpaid_leave',
+                    'date_from' => '2025-08-01',
+                    'date_to' => '2025-08-06',
+                ],
+                [
+                    'id' => 9301,
+                    'absence_type' => 'dpn',
+                    'date_from' => '2025-08-07',
+                    'date_to' => '2025-08-31',
+                ],
+            ],
+            baseMinor: 0,
+        );
+
+        $statement = $this->build($revisions);
+
+        $sections = $statement->sections();
+        self::assertCount(1, $sections);
+        self::assertSame(365, $sections[0]['insurance_days']);
+        self::assertSame(25, $sections[0]['excluded_days']['docasNeschopnost']);
+    }
+
+    /**
+     * Ověřená sleva pracujícího důchodce dokládá, že zaměstnanec pobírá
+     * starobní důchod. Potvrzení, které žádný důchod neuvádí, s ní neprojde;
+     * dřív z toho vznikl list s kódem „++" za celý rok.
+     */
+    public function testWorkingPensionerWithoutDeclaredPensionIsBlocked(): void
+    {
+        try {
+            $this->build($this->withWorkingPensionerDiscount($this->wholeYear(2025)));
+            self::fail('Sleva pracujícího důchodce bez potvrzeného důchodu musí blokovat.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame(
+                ['eldp_pension_status_conflict'],
+                array_column($exception->blockers, 'code'),
+            );
+        }
+    }
+
+    /**
+     * § 38 odst. 1 věta druhá zákona č. 582/1991 Sb. ve znění od 1. 1. 2025:
+     * za poživatele starobního důchodu v plné výši, který není účasten
+     * pojištění v cizině, se evidenční list nevede. Výplata od prosince 2024
+     * znamená, že za rok 2025 se nevede žádný měsíc.
+     */
+    public function testFullOldAgePensionerForWholeYear2025HasNoStatement(): void
+    {
+        try {
+            $this->build(
+                $this->withWorkingPensionerDiscount($this->wholeYear(2025)),
+                confirmation: $this->confirmation(pension: ['full_pension_paid_from' => '2024-12']),
+            );
+            self::fail('Za plného starobního důchodce se list za rok 2025 nevede.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_not_kept_full_old_age_pension', $exception->validationCode);
+        }
+    }
+
+    /**
+     * List se vede „do měsíce, od něhož náleží výplata starobního důchodu
+     * v plné výši" včetně tohoto měsíce (Metodická pomůcka ELDP, příklad 8a:
+     * důchod od 1. 5., list do 31. 5.).
+     */
+    public function testFullOldAgePensionFromJuly2025KeepsJanuaryToJuly(): void
+    {
+        $statement = $this->build(
+            $this->wholeYear(2025),
+            confirmation: $this->confirmation(pension: ['full_pension_paid_from' => '2025-07']),
+        );
+
+        $sections = $statement->sections();
+        self::assertCount(1, $sections);
+        self::assertSame('1++', $sections[0]['code']);
+        self::assertSame('2025-01-01', $sections[0]['valid_from']);
+        self::assertSame('2025-07-31', $sections[0]['valid_to']);
+        self::assertSame(212, $sections[0]['insurance_days']);
+        self::assertSame(70_000, $sections[0]['assessment_base_czk']);
+        self::assertCount(7, $statement->payload['source_revisions']);
+        self::assertSame('2025-08-01', $statement->payload['pension']['not_kept_from']);
+    }
+
+    /**
+     * Důchod přiznaný od 15. 4. náleží k výplatě od dubna: list se vede do
+     * měsíce, od něhož náleží výplata (Všeobecné zásady ELDP; Metodická pomůcka
+     * ELDP, příklad 8a), tedy do 30. 4., ne do května. Měsíc výplaty odvozuje
+     * ze zákonné evidence {@see PayrollPensionStatus::forInterval()}. Důchod
+     * od 1. 4. končí list týmž měsícem (diskuse JMHZ #363: první měsíc bez
+     * ELDP je květen); sleva pracujícího důchodce za duben na tom nic nemění.
+     */
+    #[DataProvider('aprilPensionStarts')]
+    public function testFullOldAgePensionFromMidAprilEndsTheStatementInApril(string $effectiveFrom): void
+    {
+        $evidence = PayrollPensionStatus::normalize([], [[
+            'pension_type_code' => '1',
+            'early_retirement' => '0',
+            'reduced_retirement_age' => '0',
+            'effective_from' => $effectiveFrom,
+            'effective_to' => null,
+        ]]);
+        $pension = PayrollPensionStatus::forInterval($evidence, '2025-01-01', '2025-12-31');
+        self::assertSame('2025-04', $pension['full_pension_paid_from']);
+
+        $statement = $this->build(
+            $this->wholeYear(2025),
+            confirmation: $this->confirmation(pension: ['full_pension_paid_from' => $pension['full_pension_paid_from']]),
+        );
+
+        $sections = $statement->sections();
+        self::assertCount(1, $sections);
+        self::assertSame('2025-04-30', $sections[0]['valid_to']);
+        self::assertSame(120, $sections[0]['insurance_days']);
+        self::assertSame('2025-05-01', $statement->payload['pension']['not_kept_from']);
+    }
+
+    /** @return iterable<string,array{string}> */
+    public static function aprilPensionStarts(): iterable
+    {
+        yield 'důchod od 15. 4.' => ['2025-04-15'];
+        yield 'důchod od 1. 4.' => ['2025-04-01'];
+    }
+
+    public function testFullOldAgePensionerInsuredAbroadKeepsTheWholeYear(): void
+    {
+        $sections = $this->build(
+            $this->withWorkingPensionerDiscount($this->wholeYear(2025)),
+            confirmation: $this->confirmation(pension: [
+                'full_pension_paid_from' => '2025-01',
+                'foreign_insurance' => true,
+            ]),
+        )->sections();
+
+        self::assertCount(1, $sections);
+        self::assertSame(365, $sections[0]['insurance_days']);
+    }
+
+    /**
+     * Do roku 2024 se list za pracujícího důchodce vedl dál (Metodická pomůcka
+     * ČSSZ k ELDP, příklad 8): pravidlo plného důchodu platí až od roku 2025.
+     */
+    public function testFullOldAgePensionerBefore2025StillGetsStatement(): void
+    {
+        $sections = $this->build(
+            $this->wholeYear(2024),
+            2024,
+            $this->confirmation(pension: ['full_pension_paid_from' => '2024-01']),
+        )->sections();
+
+        self::assertCount(1, $sections);
+        self::assertSame(366, $sections[0]['insurance_days']);
+    }
+
+    /**
+     * Číselník kódů ELDP: druhý znak „D" = výdělečná činnost po dovršení
+     * důchodového věku. Dřív vznikal vždy kód „++".
+     */
+    public function testPensionAgeReachedSplitsTheYearIntoCodeD(): void
+    {
+        $statement = $this->build(
+            $this->wholeYear(2025),
+            confirmation: $this->confirmation(pension: ['pension_age_reached_on' => '2025-04-01']),
+        );
+
+        $sections = $statement->sections();
+        self::assertSame(['1++', '1D+'], array_column($sections, 'code'));
+        self::assertSame('2025-03-31', $sections[0]['valid_to']);
+        self::assertSame(90, $sections[0]['insurance_days']);
+        self::assertSame('2025-04-01', $sections[1]['valid_from']);
+        self::assertSame('2025-12-31', $sections[1]['valid_to']);
+        self::assertSame(275, $sections[1]['insurance_days']);
+        // Logický test ELDP12 č. 61: základ úhrnem v řádku po dovršení věku,
+        // v navazujícím řádku před ním se neuvádí.
+        self::assertSame(0, $sections[0]['assessment_base_czk']);
+        self::assertSame(120_000, $sections[1]['assessment_base_czk']);
+        self::assertSame(0, $sections[1]['deducted_days_total']);
+
+        $xml = (new EldpXmlSerializer())->serialize($statement);
+        self::assertStringContainsString('<kod>1D+</kod>', $xml);
+        (new EldpXmlValidator())->validate($statement, $xml);
+    }
+
+    /**
+     * Den uprostřed měsíce by vyžadoval rozdělit měsíční vyměřovací základ,
+     * který výpočet za část měsíce nevede. Místo vymyšleného rozdělení blokátor.
+     */
+    public function testPensionAgeReachedMidMonthBlocks(): void
+    {
+        try {
+            $this->build(
+                $this->wholeYear(2025),
+                confirmation: $this->confirmation(pension: ['pension_age_reached_on' => '2025-03-15']),
+            );
+            self::fail('Kód D od poloviny měsíce nesmí vymyslet rozdělení základu.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame(
+                ['eldp_pension_age_mid_month_unsupported'],
+                array_column($exception->blockers, 'code'),
+            );
+            self::assertSame('2025-03-01', $exception->blockers[0]['detail']['period_start']);
+        }
+    }
+
+    /**
+     * Poživatel předčasného starobního důchodu před dovršením věku: list se
+     * vede s běžným kódem, D mu nepatří (Zadání ELDP12 v1.04, údaj 20: D jen
+     * po splnění podmínky nároku podle § 29 odst. 1 nebo 3).
+     */
+    public function testEarlyOldAgePensionerKeepsStatementWithoutCodeD(): void
+    {
+        $sections = $this->build(
+            $this->withWorkingPensionerDiscount($this->wholeYear(2025)),
+            confirmation: $this->confirmation(pension: ['early_pension_from' => '2024-09-01']),
+        )->sections();
+
+        self::assertCount(1, $sections);
+        self::assertSame('1++', $sections[0]['code']);
+        self::assertSame(365, $sections[0]['insurance_days']);
+    }
+
+    public function testPensionStatusMustBeConfirmedExplicitly(): void
+    {
+        $confirmation = $this->confirmation();
+        unset($confirmation['pension_status']);
+
+        try {
+            $this->build($this->wholeYear(2025), confirmation: $confirmation);
+            self::fail('Bez potvrzení důchodových údajů se list nesestaví.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_pension_status_not_confirmed', $exception->validationCode);
+        }
+    }
+
+    /**
+     * Od roku 2027 žádné přechodné ustanovení nedopadá: termín určuje výzva
+     * a list necituje přechodné ustanovení „za rok 2026".
+     */
+    public function testAuthorityRequestAfter2026TakesTheDueDateFromTheRequest(): void
+    {
+        $confirmation = $this->confirmation();
+        $confirmation['requested_by_authority'] = true;
+        $confirmation['authority_request_received_on'] = '2027-09-10';
+        $confirmation['authority_request_due_on'] = '2027-09-30';
+
+        $deadline = $this->build($this->months(2027, 1, 8), 2027, $confirmation)
+            ->payload['deadline'];
+
+        self::assertSame('cz-eldp-deadlines.authority-request.stated-due.v1', $deadline['ruleset_id']);
+        self::assertSame('2027-09-30', $deadline['due_on']);
+        self::assertStringNotContainsString('rok 2026', $deadline['legal_basis']);
+        self::assertStringContainsString('§ 38a odst. 1 a 2', $deadline['legal_basis']);
+    }
+
+    public function testAuthorityRequestAfter2026WithoutDueDateIsRefused(): void
+    {
+        $confirmation = $this->confirmation();
+        $confirmation['requested_by_authority'] = true;
+        $confirmation['authority_request_received_on'] = '2027-09-10';
+
+        try {
+            $this->build($this->months(2027, 1, 8), 2027, $confirmation);
+            self::fail('Bez lhůty z výzvy se termín za rok 2027 nevymýšlí.');
+        } catch (EldpValidationException $exception) {
+            self::assertSame('eldp_authority_request_due_on_missing', $exception->validationCode);
+        }
+    }
+
+    /** List za rok 2025 na výzvu cituje § 39 odst. 3 starého znění, ne rok 2026. */
+    public function testAuthorityRequestFor2025CitesTheOldWording(): void
+    {
+        $confirmation = $this->confirmation();
+        $confirmation['requested_by_authority'] = true;
+        $confirmation['authority_request_received_on'] = '2026-02-10';
+
+        $deadline = $this->build($this->wholeYear(2025), 2025, $confirmation)
+            ->payload['deadline'];
+
+        self::assertSame('cz-eldp-deadlines.authority-request.pre-2026.v1', $deadline['ruleset_id']);
+        self::assertSame('2026-02-18', $deadline['due_on']);
+        self::assertStringContainsString('§ 39 odst. 3', $deadline['legal_basis']);
+        self::assertStringNotContainsString('rok 2026', $deadline['legal_basis']);
+    }
+
+    /**
+     * @param list<array<string,mixed>> $revisions
+     * @return list<array<string,mixed>>
+     */
+    private function withWorkingPensionerDiscount(array $revisions): array
+    {
+        return array_map(function (array $revision): array {
+            $input = json_decode($revision['input_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+            $input['people'][0]['statutory_evidence'] = [
+                'social' => ['working_pensioner_discount' => ['status' => 'verified']],
+            ];
+            $inputJson = CanonicalJson::encode($input);
+            $result = json_decode($revision['result_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+            $result['source_snapshot_hash'] = hash('sha256', $inputJson);
+            $resultJson = CanonicalJson::encode($result);
+
+            return [
+                ...$revision,
+                'input_snapshot_json' => $inputJson,
+                'input_snapshot_hash' => hash('sha256', $inputJson),
+                'result_snapshot_json' => $resultJson,
+                'result_snapshot_hash' => hash('sha256', $resultJson),
+            ];
+        }, $revisions);
     }
 
     /** @return list<array<string,mixed>> */
@@ -347,7 +677,12 @@ final class EldpAnnualStatementBuilderTest extends TestCase
         self::assertSame(0, $sections[0]['excluded_days_total']);
     }
 
-    public function testMonthWithoutIncomeMixingSicknessAndUnpaidLeaveBlocks(): void
+    /**
+     * Neplacené volno vedle dovolené v měsíci s nulovým příjmem si odporuje
+     * (dovolená by příjem založila) a omluvný důvod podle § 16 odst. 4
+     * písm. a) v měsíci není: měsíc zůstává nevysvětlený a list se zastaví.
+     */
+    public function testMonthWithoutIncomeMixingPaidAbsenceAndUnpaidLeaveBlocks(): void
     {
         $revisions = $this->wholeYear(2025);
         $revisions[5] = $this->revision(
@@ -362,7 +697,7 @@ final class EldpAnnualStatementBuilderTest extends TestCase
                 ],
                 [
                     'id' => 9312,
-                    'absence_type' => 'dpn',
+                    'absence_type' => 'vacation',
                     'date_from' => '2025-06-16',
                     'date_to' => '2025-06-30',
                 ],
@@ -375,20 +710,25 @@ final class EldpAnnualStatementBuilderTest extends TestCase
         $this->build($revisions);
     }
 
-    public function testDeductedDaysMustBeConfirmedExplicitly(): void
+    /**
+     * Odečtené doby se odvozují, potvrzení „žádné nejsou" už list nepotřebuje
+     * (u kódu D by bylo nepravdivé).
+     */
+    public function testStatementNoLongerRequiresDeductedDaysConfirmation(): void
     {
         $confirmation = $this->confirmation();
         unset($confirmation['deducted_days_none']);
 
-        $this->expectException(EldpValidationException::class);
-        $this->expectExceptionMessage('odečítané doby');
-        (new EldpAnnualStatementBuilder())->build(
+        $statement = (new EldpAnnualStatementBuilder())->build(
             self::SUPPLIER_ID,
             self::EMPLOYMENT_ID,
             2025,
             $this->wholeYear(2025),
             $confirmation,
         );
+
+        self::assertTrue($statement->payload['confirmation']['deducted_days_derived']);
+        self::assertSame(0, $statement->sections()[0]['deducted_days_total']);
     }
 
     /**
@@ -637,24 +977,34 @@ final class EldpAnnualStatementBuilderTest extends TestCase
             ->submissionSchema();
     }
 
-    /** @param list<array<string,mixed>> $revisions */
-    private function build(array $revisions, int $year = 2025): EldpAnnualStatement
-    {
+    /**
+     * @param list<array<string,mixed>> $revisions
+     * @param array<string,mixed>|null $confirmation
+     */
+    private function build(
+        array $revisions,
+        int $year = 2025,
+        ?array $confirmation = null,
+    ): EldpAnnualStatement {
         return (new EldpAnnualStatementBuilder())->build(
             self::SUPPLIER_ID,
             self::EMPLOYMENT_ID,
             $year,
             $revisions,
-            $this->confirmation(),
+            $confirmation ?? $this->confirmation(),
         );
     }
 
-    /** @return array<string,mixed> */
-    private function confirmation(): array
+    /**
+     * @param array<string,mixed> $pension
+     * @return array<string,mixed>
+     */
+    private function confirmation(array $pension = []): array
     {
         return [
             'excluded_days_confirmed' => true,
             'deducted_days_none' => true,
+            'pension_status' => $pension + ['pension_age_reached_on' => null, 'early_pension_from' => null, 'full_pension_paid_from' => null, 'foreign_insurance' => false],
             'requested_by_authority' => false,
             'note' => 'Syntetický evidenční list pro test, žádná reálná data.',
         ];

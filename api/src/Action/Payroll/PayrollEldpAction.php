@@ -6,6 +6,7 @@ namespace MyInvoice\Action\Payroll;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Repository\Payroll\PayrollPensionRequestRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionConflictException;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
@@ -15,6 +16,7 @@ use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpManualCompletionException;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpManualCompletionService;
+use MyInvoice\Service\Payroll\Submission\Eldp\EldpStatementCopyService;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpStatementService;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpValidationException;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -37,6 +39,8 @@ final class PayrollEldpAction
         private readonly PayrollModuleAccess $access,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly PayrollPensionRequestRepository $pensionRequests,
+        private readonly EldpStatementCopyService $copies,
     ) {}
 
     public function get(Request $request, Response $response): Response
@@ -93,9 +97,12 @@ final class PayrollEldpAction
                 'evidence_schema' => 'jmhz-1.4.3.6 eldpType',
                 'submission_schema_available' => false,
                 'stops_at_status' => 'prepared',
-                'legal_basis' => 'Zákon č. 582/1991 Sb., § 38 odst. 4 a § 39 odst. 2 '
-                    . 'až 4, ve znění účinném do 31. 12. 2025, § 38a odst. 2 a 3 '
+                'legal_basis' => 'Zákon č. 582/1991 Sb., § 38 odst. 1 a 4 a § 39 odst. 2 '
+                    . 'až 4, ve znění účinném do 31. 12. 2025, § 38a odst. 1 až 3 '
                     . 'a čl. V bod 8 zákona č. 360/2025 Sb.',
+                // Lhůtu z výzvy obrazovka chce jen tam, kde ji neurčuje zákon.
+                'authority_request_due_on_required_from_year' =>
+                    EldpDeadlinePolicy::LAST_ANNUAL_YEAR + 2,
                 // Od roku 2026 už zaměstnavatel roční evidenční list nevede;
                 // agenda zůstává jen pro vyjmenované výjimky.
                 'annual_employer_duty' => false,
@@ -104,9 +111,46 @@ final class PayrollEldpAction
                     EldpDeadlinePolicy::ANNUAL_RULESET,
                     EldpDeadlinePolicy::TERMINATION_RULESET,
                     EldpDeadlinePolicy::AUTHORITY_REQUEST_RULESET,
+                    EldpDeadlinePolicy::AUTHORITY_REQUEST_PRE_2026_RULESET,
+                    EldpDeadlinePolicy::AUTHORITY_REQUEST_STATED_RULESET,
                 ],
             ],
         ]);
+    }
+
+    /**
+     * Stejnopis zmrazeného evidenčního listu (PDF): `variant=employee` pro
+     * zaměstnance (výchozí), `variant=employer` pro evidenci zaměstnavatele
+     * s polem pro podpis pojištěnce.
+     */
+    public function copy(Request $request, Response $response): Response
+    {
+        if (!$this->guard($request, $response, AccessLevel::READ, $error)) {
+            return $this->guardFailure($error);
+        }
+        try {
+            $query = $request->getQueryParams();
+            $variant = $query['variant'] ?? EldpStatementCopyService::VARIANT_EMPLOYEE;
+            $artifact = $this->copies->render(
+                $this->currentSupplierId($request),
+                $this->queryEnvironment($request),
+                $this->queryPositiveInt($query, 'employment_id'),
+                $this->queryPositiveInt($query, 'year'),
+                is_string($variant) ? $variant : '',
+            );
+        } catch (EldpValidationException $exception) {
+            return $this->failure($response, $exception);
+        } catch (\OutOfBoundsException $exception) {
+            return Json::error($response, 'not_found', $exception->getMessage(), 404);
+        } catch (\InvalidArgumentException $exception) {
+            return Json::error($response, 'validation_failed', $exception->getMessage(), 422);
+        }
+        $response->getBody()->write($artifact['pdf']);
+
+        return $response
+            ->withHeader('Content-Type', 'application/pdf')
+            ->withHeader('Content-Disposition', 'attachment; filename="' . $artifact['filename'] . '"')
+            ->withHeader('Cache-Control', 'private, no-store');
     }
 
     public function prepare(Request $request, Response $response): Response
@@ -115,36 +159,77 @@ final class PayrollEldpAction
             return $this->guardFailure($error);
         }
         $employmentId = 0;
+        $pensionRequestId = null;
         try {
             $body = $this->body($request);
             $employmentId = $this->positiveInt($body, 'employment_id');
+            $year = $this->positiveInt($body, 'year');
+            /*
+             * Evidenční list na výzvu z evidence výzev: údaje výzvy (žadatel,
+             * doručení, lhůta, úmrtí) se berou ze zapsané výzvy, aby list
+             * a výzva měly tentýž termín.
+             */
+            $fromRequest = [];
+            if (($body['pension_request_id'] ?? null) !== null) {
+                $pensionRequestId = $this->positiveInt($body, 'pension_request_id');
+                $fromRequest = $this->pensionRequests->eldpConfirmation(
+                    $this->currentSupplierId($request),
+                    $pensionRequestId,
+                    $employmentId,
+                    $year,
+                );
+            }
             $result = $this->service->prepare(
                 $this->currentSupplierId($request),
                 $employmentId,
-                $this->positiveInt($body, 'year'),
+                $year,
                 $this->environment($body),
-                [
+                $fromRequest + [
                     'excluded_days_confirmed' =>
                         $this->bool($body, 'excluded_days_confirmed'),
-                    'deducted_days_none' =>
-                        $this->bool($body, 'deducted_days_none'),
+                    // Odečtené doby sestavovač odvozuje z nepřítomností;
+                    // datum úmrtí je volitelné (list typu 03).
+                    'death_on' => $this->nullableString($body, 'death_on'),
                     'requested_by_authority' =>
                         $this->bool($body, 'requested_by_authority'),
                     'authority_request_received_on' =>
                         $this->nullableString($body, 'authority_request_received_on'),
+                    'authority_request_due_on' =>
+                        $this->nullableString($body, 'authority_request_due_on'),
+                    // Důchodové údaje ověřuje sestavovač; chybí-li, list se
+                    // nesestaví a obsluha dostane srozumitelný důvod.
+                    'pension_status' => is_array($body['pension_status'] ?? null)
+                        ? $body['pension_status']
+                        : null,
                     'note' => $this->string($body, 'note'),
+                    // Opravný list a datum vyhotovení jsou volitelné: klient,
+                    // který je neposílá, sestaví řádný list jako dřív.
+                    'correction' => array_key_exists('correction', $body)
+                        ? $this->bool($body, 'correction')
+                        : false,
+                    'prepared_on' => $this->nullableString($body, 'prepared_on'),
                 ],
                 $this->string($body, 'idempotency_key'),
                 $this->requiredUserId($request),
             );
         } catch (EldpValidationException $exception) {
             return $this->failure($response, $exception);
+        } catch (\OutOfBoundsException $exception) {
+            return Json::error($response, 'not_found', $exception->getMessage(), 404);
         } catch (\InvalidArgumentException $exception) {
             return Json::error(
                 $response,
                 'validation_failed',
                 $exception->getMessage(),
                 422,
+            );
+        }
+        if ($pensionRequestId !== null) {
+            $this->pensionRequests->linkEldpStatement(
+                $this->currentSupplierId($request),
+                $pensionRequestId,
+                $result['statement_id'],
+                $result['environment'],
             );
         }
 
@@ -156,11 +241,14 @@ final class PayrollEldpAction
             [
                 'employment_id' => $employmentId,
                 'statement_kind' => $result['statement_kind'],
+                'eldp_type' => $result['eldp_type'],
+                'corrects_statement_id' => $result['corrects_statement_id'],
                 'due_on' => $result['due_on'],
                 'submission_id' => $result['submission_id'],
                 'submission_status' => $result['submission_status'],
                 'created' => $result['created'],
                 'environment' => $result['environment'],
+                'pension_request_id' => $pensionRequestId,
             ],
         );
 
@@ -170,7 +258,7 @@ final class PayrollEldpAction
     /** @param array<string,string> $args */
     public function complete(Request $request, Response $response, array $args): Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Ruční dokončení ELDP vyžaduje přihlášenou relaci.');
         }
         if (!$this->guard($request, $response, AccessLevel::WRITE, $error)) {

@@ -1,0 +1,284 @@
+import type { JournalSourceRef } from '@/utils/journalSourceLink'
+export type J6ProfileKind = 'narrow_vpp' | 'broad_vpp' | 'non_vpp' | 'svj' | 'documented'
+export type J6PoolKind = 'revenue' | 'expense'
+export type J6PreviewKind = 'decision' | 'result' | 'coverage' | 'usage' | 'funding_reference' | 'funding_history'
+export type J6FrozenKind = 'decision' | 'result' | 'coverage' | 'usage'
+
+export interface J6Profile { kind: J6ProfileKind; evidence: string; entity_kind?: string }
+export interface J6Method { mode: 'documented_manual'; valid_from: string; valid_to: string; legal_basis: string; evidence: string }
+/** Připnutá revize právního profilu DPPO, ze které koncept převzal postavení. */
+export interface J6LegalProfilePin { id: number; revision_no: number; record_hash: string }
+export interface J6DraftHeader { profile: J6Profile; method?: J6Method; legal_profile?: J6LegalProfilePin }
+export type J6LegalProfileState = 'none' | 'manual' | 'pinned_current' | 'pinned_same_kind_outdated' | 'conflict' | 'unavailable'
+/** Shoda konceptu s potvrzeným právním profilem DPPO období; bez konceptu je state null. */
+export interface J6LegalProfileStatus {
+  state: J6LegalProfileState | null
+  current: { id: number; revision_no: number; kind: Exclude<J6ProfileKind, 'documented'>; entity_type: string | null } | null
+  pinned: { id: number; revision_no: number } | null
+  /** Koncept tvrdí postavení profilu a lze připnout jeho aktuální revizi. */
+  pinnable: boolean
+  /** Jen bez konceptu: zapnutý modul SVJ; bez potvrzeného profilu založení pustí jen postavení SVJ. */
+  svj_module?: boolean
+  /** Jen u stavu unavailable (a bez konceptu): právní profil období nejde načíst. */
+  error?: { code: string; message: string }
+}
+export interface J6Draft {
+  id: number
+  supplier_id: number
+  period_id: number
+  revision_no: number
+  source_manifest_id: number
+  source_input_hash: string
+  header: J6DraftHeader
+  created_by: number
+  created_at: string
+  updated_at: string
+}
+export type J6DraftAction = 'open' | 'restore' | 'reset' | 'pin' | 'preview' | 'confirm' | 'resolve'
+/** Dostupnost akce podle serveru (J6DraftAvailability); stejný důvod server vrátí při odmítnutí. */
+export interface J6ActionCapability { allowed: boolean; code: string | null; message: string | null }
+export interface J6Capabilities {
+  can_edit: boolean
+  can_preview: boolean
+  can_confirm: boolean
+  source_complete: boolean
+  /** Podklady se od snímku konceptu změnily; null = nezjišťováno (po úpravě konceptu). */
+  source_stale?: boolean | null
+  /** false = sonda změny pravidel vynechána (odpověď úprav); klient ponechá poslední známý stav akcí. */
+  rules_checked?: boolean
+  pending_proposals?: number
+  actions?: Record<J6DraftAction, J6ActionCapability>
+  reason_code: string | null
+}
+export interface J6DraftEnvelope { draft: J6Draft; capabilities: J6Capabilities; legal_profile: J6LegalProfileStatus }
+export interface J6Period { id: number; fiscal_year: number; starts_on: string; ends_on: string }
+export interface J6SnapshotHeader {
+  schema: 'nonprofit-j6-source.v2'
+  scope: 'current-period-source'
+  supplier_id: number
+  period_id: number
+  period: J6Period
+  frameworks: unknown[]
+  ruleset: string
+  funding_history_mode: 'paged_assessment_graph_v1'
+  source_fact_schemas: Record<string, string>
+}
+export interface J6CurrentSourceHeader { header: J6SnapshotHeader; input_hash: string; root_hash: string; row_count: number; finding_count: number; chunk_count: number }
+
+export interface J6SourceRow {
+  id: string
+  line_id: number
+  entry_id: number
+  line_no: number
+  account_id: number
+  account_code: string
+  date: string
+  /** `receipt` = přijetí na fond (kredit 911), posuzuje se v roce přijetí mimo výsledek hospodaření. */
+  kind: 'revenue' | 'expense' | 'receipt' | 'fund_decrease'
+  amount_cents: number
+  activity: string | null
+  activity_kind_id: number | null
+  tax_regime: string | null
+  mandatory_non_deductible: boolean
+  neutral: boolean
+  axes: Record<string, { name?: string; code?: string; value_id?: number }> | []
+  provenance: Record<string, unknown>
+  origin: { line_id: number; type: string; id: number | null }
+  source_type: string
+  source_id: number | null
+  allocation: Record<string, unknown> | null
+  module_facts: Record<string, unknown> | unknown[]
+  fund_release?: J6FundRelease
+  /** Storno přijetí na fond z dřívějšího období: do ř. 30 se nepromítá, opravuje se rok přijetí. */
+  prior_period_reversal?: true
+}
+export type J6FindingCode = 'missing_activity' | 'missing_activity_kind' | 'missing_tax_regime' | 'invalid_activity' | 'invalid_tax_regime' | 'unknown_activity_origin' | 'unknown_activity_kind_origin' | 'unknown_tax_regime_origin' | 'joint_allocation_required' | 'joint_dimensions_changed'
+  | 'fund_debit_requires_paged' | 'fund_entry_ambiguous' | 'fund_receipt_requires_paged' | 'fund_release_requires_paged'
+export interface J6SourceFinding { line_id: number; code: J6FindingCode }
+export interface J6DraftSourcePage { draft: J6Draft; rows: J6SourceRow[]; findings: J6SourceFinding[]; after: string | null }
+/** Zjištění podkladů období po účtu a kódu (jeden průchod podkladů na vyžádání). */
+export interface J6SourceFindingGroup { account_id: number; account_code: string; account_name: string | null; code: J6FindingCode; line_count: number }
+export interface J6SourceFindingSummary { source: J6CurrentSourceHeader; line_count: number; groups: J6SourceFindingGroup[] }
+/** Řádek se zjištěním; zdroj zápisu nese stejná pole jako deník (journalSourceLink). */
+export interface J6SourceFindingLine extends JournalSourceRef {
+  line_id: number
+  entry_id: number
+  line_no: number
+  date: string
+  account_code: string
+  kind: 'revenue' | 'expense'
+  amount_cents: number
+  codes: J6FindingCode[]
+  source_type: string
+  source_id: number | null
+  /** Další pole zdroje, která deník vrací ke štítku (číslo dokladu zdroje, reference banky, název majetku). */
+  source_ref?: string | null
+  source_bank_ref?: string | null
+  source_asset_name?: string | null
+  document_no: string | null
+  description: string | null
+}
+export interface J6SourceFindingFilter { code?: J6FindingCode; account?: string }
+export interface J6SourceFindingPage { rows: J6SourceFindingLine[]; after: string | null }
+
+/** Osy členění, které hromadné rozhodnutí doplňuje. */
+export type J6ClassificationAxis = 'activity' | 'activity_kind' | 'tax_regime'
+export interface J6ClassificationFilter { accounts?: string[]; source_types?: string[]; partner_id?: number | null; date_from?: string | null; date_to?: string | null }
+export interface J6ClassificationRequest { filter: J6ClassificationFilter; values: Partial<Record<J6ClassificationAxis, number | null>>; apply_rules: boolean }
+export interface J6ClassificationAxisCounts { set: number; replace: number; document: number; from_rule: number; kept: number }
+export interface J6ClassificationPreview {
+  line_count: number
+  assignment_count: number
+  untouched_lines: number
+  by_axis: Record<J6ClassificationAxis, J6ClassificationAxisCounts>
+  accounts: { account_code: string; line_count: number; amount_cents: number }[]
+  plan_hash: string
+  blocked: { code: string; message: string } | null
+  rules_available: boolean
+}
+export interface J6ClassificationSkip { entry_id: number; lines: number; code: string; message: string }
+export interface J6ClassificationResult {
+  batch_id: number
+  line_count: number
+  changed_lines: number
+  documented_assignments: number
+  skipped_entries: number
+  skipped_lines: number
+  skipped: J6ClassificationSkip[]
+}
+export interface J6ClassificationBatch {
+  id: number
+  filter: J6ClassificationFilter
+  assignments: { values: Partial<Record<J6ClassificationAxis, { type_id: number; value_id: number }>>; apply_rules: boolean }
+  reason: string
+  result: J6ClassificationResult | null
+  created_at: string
+  created_by_name: string | null
+}
+
+export interface J6TaxDecision {
+  final_regime?: 'subject' | 'exempt' | 'out_of_scope' | ''
+  final_method?: 'return' | 'none' | 'final_withholding' | 'unbooked_addition' | 'deferred' | ''
+  title: string
+  evidence: string
+  legal_basis?: string
+  deductible_cents?: number
+  cohort?: string
+  facts?: Record<string, string | number | boolean | J6GiftReceiptReference>
+}
+/** Odkaz zúčtování daru z fondu na jeho přijetí (řádek kreditu fondu), případně doložení roku přijetí bez posouzení. */
+export interface J6GiftReceiptReference { line_id?: number; treatment_evidence?: string; regime?: 'subject' | 'out_of_scope' }
+/** Vazba výnosu na čerpání fondu: modul fondů (s řádkem přijetí a nákladem) nebo ruční zápis 911/648. */
+export type J6FundRelease =
+  | { mode: 'capital'; capital_source_id: number; event_id: number; operation: 'release' | 'reverse'; receipt_line_id: number; cost_line_id: number | null; capital_endowment?: true; receipt_carried?: true }
+  | { mode: 'manual'; fund_line_id: number; prior_period_reversal?: true; reversed_line_id?: number }
+export interface J6TaxActivity { evidence: string; cohorts?: Record<string, string> }
+export interface J6TaxPool { evidence: string; prior_period_review?: { evidence: string; legal_basis: string; adjustment_cents: number } }
+export interface J6TaxFundingLink { amount_cents: number; evidence: string; deductible_funded_cents?: number }
+export interface J6DecisionRow { source_id: string; payload: J6TaxDecision; record_hash: string }
+export interface J6ActivityRow { activity_kind_id: string; payload: J6TaxActivity; record_hash: string }
+export interface J6PoolRow { pool_kind: J6PoolKind; anchor: string; payload: J6TaxPool; record_hash: string }
+export interface J6LinkRow { source_id: string; cost_id: string; payload: J6TaxFundingLink; record_hash: string }
+export interface J6MemberRow { member_id: string }
+export interface J6DraftCollectionPage<T> { draft: J6Draft; rows: T[]; after: string | null }
+
+export interface J6PatchRequest<TUpsert, TDelete> { expected_revision: number; upserts: TUpsert[]; deletes: TDelete[] }
+export interface J6PreviewReceipt {
+  header: Record<string, unknown>
+  root_hashes: Record<J6FrozenKind, string>
+  counts: Record<J6FrozenKind, number>
+  evidence_root_hashes: Record<'funding_reference' | 'funding_history', string>
+  evidence_counts: Record<'funding_reference' | 'funding_history', number>
+  summary: Record<string, number | string | boolean | null>
+  preview_token: string
+  expires_in: 900
+}
+export interface J6PreviewPage { kind: J6PreviewKind; rows: Record<string, unknown>[]; next_page: number | null }
+export type J6AssessmentStatus = 'confirmed' | 'withdrawn'
+export type J6StorageVersion = 'paged_v2' | 'legacy_json_v1' | 'legacy_json_v2'
+export interface J6BridgeSummary {
+  accounting_result_cents: number
+  excluded_revenue_cents: number
+  cost_addbacks_cents: number
+  assessed_result_cents: number
+  source_row_count: number
+  [key: string]: number | string | boolean | null
+}
+export interface J6AssessmentSummary {
+  id: number
+  supplier_id: number
+  period_id: number
+  revision_no: number
+  previous_id: number | null
+  status: J6AssessmentStatus
+  reason: string
+  ruleset: string
+  storage_version: J6StorageVersion
+  created_by: number
+  created_at: string
+  summary: J6BridgeSummary | null
+  source_input_hash: string | null
+  snapshot_input_hash: string | null
+  receipt_hash: string | null
+  legal_profile?: J6LegalProfilePin | null
+  conversion_required?: boolean
+}
+export interface J6HistoryHead { assessment_id: number | null; revision_no: number; status: J6AssessmentStatus | null }
+export interface J6AssessmentHistoryPage { head: J6HistoryHead; rows: J6AssessmentSummary[]; after: string | null }
+export interface J6PeriodSummary { source: J6CurrentSourceHeader; latest: J6AssessmentSummary | null }
+export interface J6CurrentDraft { draft: J6Draft | null; capabilities: J6Capabilities | null; actions?: Record<J6DraftAction, J6ActionCapability>; legal_profile: J6LegalProfileStatus }
+export type J6RestoreKind = 'carried' | 'carried_result_changed' | 'review' | 'invalid' | 'changed' | 'vanished' | 'unverified' | 'new'
+  | 'activity_carried' | 'activity_vanished' | 'pool_carried' | 'pool_review' | 'link_carried' | 'link_review' | 'blocking'
+export interface J6RestorePreview {
+  preview_token: string
+  plan_hash: string
+  counts: Record<J6RestoreKind | 'proposals', number>
+  posture_changed: boolean
+  source_changed: boolean
+  target: { profile: J6Profile; legal_profile: J6LegalProfilePin | null; method: boolean }
+  expires_in: number
+}
+export interface J6RestoreRowSummary { line_id: number | null; account_code: string | null; date: string | null; kind: 'revenue' | 'expense' | null; amount_cents: number | null; activity_kind_id: number | null }
+export interface J6RestoreResult { regime?: string; method?: string; deductible_cents?: number; error?: string }
+export interface J6RestoreRow {
+  source_id?: string
+  row?: J6RestoreRowSummary | null
+  title?: string | null
+  review_fields?: string[]
+  message?: string
+  before?: J6RestoreResult
+  after?: J6RestoreResult
+  code?: string
+  target_posture?: string
+  activity_kind_id?: string
+  pool_kind?: J6PoolKind
+  anchor?: string
+  cost_id?: string
+}
+export interface J6RestorePage { kind: J6RestoreKind; rows: J6RestoreRow[]; next_page: number | null }
+export interface J6RestorePreviewRequest { expected_revision: number; profile?: J6Profile; method?: J6Method }
+export interface J6RestoreRequest extends J6RestorePreviewRequest { plan_hash: string }
+export type J6ProposalKind = 'decision' | 'activity' | 'pool' | 'link'
+export interface J6Proposal {
+  record_kind: J6ProposalKind
+  record_key: string
+  candidate_key: string | null
+  reason: string
+  payload: Record<string, unknown>
+  detail: { row?: J6RestoreRowSummary | null; title?: string | null; review_fields?: string[]; message?: string }
+  created_revision: number
+}
+export interface J6ProposalIdentity { record_kind: J6ProposalKind; record_key: string }
+export interface J6ResolveProposalsRequest { expected_revision: number; apply: J6ProposalIdentity[]; dismiss: J6ProposalIdentity[] }
+export interface J6AssessmentCompletion { assessment_id: number; supplier_id: number; period_id: number; revision: number; status: J6AssessmentStatus; request_hash: string; receipt: Record<string, unknown> }
+export interface J6WithdrawRequest { reason: string; idempotency_key: string }
+export interface J6ConvertRequest { expected_storage_version: J6StorageVersion; expected_input_hash: string; reason: string }
+export type J6DocumentFormat = 'pdf' | 'xlsx'
+export interface J6FrozenSourcePage { rows: J6SourceRow[]; findings: J6SourceFinding[]; after: string | null }
+export interface J6FrozenCalculationPage { kind: J6FrozenKind; rows: Record<string, unknown>[]; after: string | null }
+
+/** Postavení vynechte, je-li potvrzený právní profil DPPO: server ho převezme a připne revizi. */
+export interface J6DraftOpenRequest { profile?: J6Profile; method?: J6Method }
+export interface J6PinLegalProfileRequest { expected_revision: number }
+export interface J6DraftResetRequest extends J6DraftOpenRequest { expected_revision: number }
+export interface J6ConfirmRequest { expected_revision: number; expected_assessment_id: number | null; reason: string; idempotency_key: string }

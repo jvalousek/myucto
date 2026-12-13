@@ -66,9 +66,143 @@ final class PayrollRegistrationA1DraftBuilderTest extends TestCase
             $draft['suggested']['permanent_address']['house_number'],
         );
         // Varianta OST vyžaduje údaje, které aplikace vůbec nevede.
-        self::assertContains('employment.employment_status_code', $missing);
         self::assertContains('employment.position_name', $missing);
         self::assertContains('facts.highest_education_code', $missing);
+        // „Práce probíhá převážně" je jen pro chráněný trh práce, nechybí.
+        self::assertNotContains('employment.prevailing_workplace_code', $missing);
+    }
+
+    /**
+     * REGZEC25-fact.highedu-07: občanu ČR s DPČ nebo DPP návrh rovnou dosadí
+     * vzdělání „Z" (nerelevantní) a nehlásí ho jako chybějící.
+     */
+    public function testSuggestsEducationNotRelevantForCzechCitizenWithAgreement(): void
+    {
+        foreach (['dpc' => 'A', 'dpp' => 'T'] as $relationType => $activity) {
+            $sources = self::sources();
+            $sources['employment']['relation_type'] = $relationType;
+            $sources['terms']['activity_code'] = $activity;
+            $sources['terms']['relationship_detail_code'] = null;
+            $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+                $sources,
+                self::identity(),
+                null,
+                null,
+                '2026-08-14',
+                0,
+                null,
+            );
+
+            self::assertSame('Z', $draft['suggested']['facts']['highest_education_code'], $activity);
+            self::assertNotContains('facts.highest_education_code', self::missingFields($draft));
+            self::assertArrayHasKey('facts.highest_education_code', $draft['sources']);
+        }
+
+        $employment = (new PayrollRegistrationA1DraftBuilder())->build(
+            self::sources(),
+            self::identity(),
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+        self::assertNull($employment['suggested']['facts']['highest_education_code']);
+    }
+
+    /**
+     * Postavení v zaměstnání se navrhne z druhu vztahu a doby určité jako
+     * čtyřmístný kód NKPZ — dvoumístný kód ČSSZ nepřijímá.
+     */
+    public function testSuggestsFourDigitEmploymentStatusFromRelationType(): void
+    {
+        $build = static function (string $relationType, ?string $fixedTermEndOn, string $activity): array {
+            $sources = self::sources();
+            $sources['employment']['relation_type'] = $relationType;
+            $sources['terms']['activity_code'] = $activity;
+            $sources['terms']['relationship_detail_code'] = $activity === '1' ? '1' : null;
+            $sources['terms']['fixed_term_end_on'] = $fixedTermEndOn;
+
+            return (new PayrollRegistrationA1DraftBuilder())->build(
+                $sources,
+                self::identity(),
+                null,
+                null,
+                '2026-08-14',
+                0,
+                null,
+            );
+        };
+
+        foreach ([
+            ['employment', null, '1', '1111'],
+            ['employment', '2026-12-31', '1', '1112'],
+            ['dpc', null, 'A', '1211'],
+            ['dpp', '2026-10-31', 'T', '1222'],
+        ] as [$relationType, $fixedTermEndOn, $activity, $expected]) {
+            $draft = $build($relationType, $fixedTermEndOn, $activity);
+            self::assertSame(
+                $expected,
+                $draft['suggested']['employment']['employment_status_code'],
+                $relationType,
+            );
+            self::assertNotContains(
+                'employment.employment_status_code',
+                self::missingFields($draft),
+            );
+            self::assertArrayHasKey(
+                'employment.employment_status_code',
+                $draft['sources'],
+            );
+        }
+    }
+
+    /**
+     * DPČ se sjednanou odměnou pod rozhodným příjmem je zaměstnáním malého
+     * rozsahu (matice REGZEC25 job.zmr-01, job.sme-05). ČSSZ přijala všechny
+     * tři takové A1 se `sme="A"`; návrh dřív dával u DPČ vždy „ne".
+     */
+    public function testDpcSmallScaleFollowsAgreedRewardAgainstDecisiveIncome(): void
+    {
+        $build = static function (?int $agreedMinor, ?int $thresholdMinor): array {
+            $sources = self::sources();
+            $sources['employment']['relation_type'] = 'dpc';
+            $sources['terms']['activity_code'] = 'A';
+            $sources['terms']['relationship_detail_code'] = null;
+            $sources['terms']['monthly_gross_minor'] = $agreedMinor;
+            $sources['terms']['small_scale_threshold_minor'] = $thresholdMinor;
+
+            return (new PayrollRegistrationA1DraftBuilder())->build(
+                $sources,
+                self::identity(),
+                null,
+                null,
+                '2026-08-14',
+                0,
+                null,
+            );
+        };
+
+        foreach ([
+            [300_000, 450_000, true],
+            [449_999, 450_000, true],
+            [450_000, 450_000, false],
+            [800_000, 450_000, false],
+        ] as [$agreed, $threshold, $expected]) {
+            $draft = $build($agreed, $threshold);
+            self::assertSame($expected, $draft['suggested']['employment']['small_scale'], (string) $agreed);
+            self::assertNotContains('employment.small_scale', self::missingFields($draft));
+            self::assertArrayHasKey('employment.small_scale', $draft['sources']);
+        }
+
+        // Bez odměny nebo rozhodného příjmu zůstává dosavadní „ne", aby se
+        // nezastavilo dohlášení A3 (příznak nenese); zdroj na to upozorní.
+        foreach ([[null, 450_000], [300_000, null]] as [$agreed, $threshold]) {
+            $draft = $build($agreed, $threshold);
+            self::assertFalse($draft['suggested']['employment']['small_scale']);
+            self::assertNotContains('employment.small_scale', self::missingFields($draft));
+            self::assertStringContainsString('chybí', $draft['sources']['employment.small_scale']);
+        }
     }
 
     public function testForeignerRequiresIdentityDocumentTheApplicationDoesNotTrack(): void
@@ -97,6 +231,128 @@ final class PayrollRegistrationA1DraftBuilderTest extends TestCase
             $draft['suggested']['foreign_worker']['permit_from'],
         );
         self::assertContains('foreign_worker.permit_identifier', $missing);
+    }
+
+    /**
+     * Občan EU/EHP/Švýcarska má volný přístup na trh práce ze zákona (§ 87
+     * zákona o zaměstnanosti). Návrh A1 ho dřív nechal „chybět" a u osoby
+     * bez povolení žádal pracovní oprávnění, které nepotřebuje.
+     */
+    public function testEuCitizenIsPrefilledWithFreeAccessToTheLabourMarket(): void
+    {
+        $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+            self::sources(),
+            ['citizenship_country_code' => 'SK'],
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+        $missing = self::missingFields($draft);
+
+        self::assertTrue($draft['foreigner']);
+        self::assertTrue($draft['suggested']['foreign_worker']['free_access']);
+        self::assertSame('1', $draft['suggested']['foreign_worker']['free_access_reason_code']);
+        self::assertNull($draft['suggested']['foreign_worker']['permit_from']);
+        self::assertNotContains('foreign_worker.free_access', $missing);
+        self::assertNotContains('foreign_worker.permit', $missing);
+        self::assertNotContains('foreign_worker.permit_identifier', $missing);
+        // Doklad totožnosti zůstává povinný i u občana EU.
+        self::assertContains('proof_identity.number', $missing);
+    }
+
+    /**
+     * EDV 1.4.0.6 (ID 10071, 10526, 10248, 10061/10062): u cizince jsou tyhle
+     * údaje povinné a aplikace je nevede, návrh je musí vyjmenovat. U občana ČR
+     * se nehlásí nic.
+     */
+    public function testForeignerGapsIncludeTheConditionallyRequiredAttributes(): void
+    {
+        $sources = self::sources();
+        $sources['tax_residence'] = ['residence' => 'non-resident', 'country_code' => 'UA'];
+        $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+            $sources,
+            ['citizenship_country_code' => 'UA'],
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+        $missing = self::missingFields($draft);
+
+        foreach ([
+            'proof_identity.foreign_issuer',
+            'employment.expected_workplaces',
+            'employment.required_education_code',
+            'tax_residency.identifier',
+            'foreign_worker.issuing_labour_office_code',
+        ] as $field) {
+            self::assertContains($field, $missing, $field);
+        }
+
+        $czech = self::missingFields((new PayrollRegistrationA1DraftBuilder())->build(
+            self::sources(),
+            self::identity(),
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        ));
+        foreach (['employment.expected_workplaces', 'employment.required_education_code'] as $field) {
+            self::assertNotContains($field, $czech, $field);
+        }
+    }
+
+    /** PSČ jde na ČSSZ bez mezer, návrh ho nabízí ve stejném tvaru jako uložený profil. */
+    public function testPostalCodeIsSuggestedWithoutSpaces(): void
+    {
+        $sources = self::sources();
+        $sources['permanent_address']['postal_code'] = '602 00';
+        $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+            $sources,
+            self::identity(),
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+
+        self::assertSame('60200', $draft['suggested']['permanent_address']['postal_code']);
+    }
+
+    public function testActivityNDraftOffersTheForeignInsurerSection(): void
+    {
+        $sources = self::sources();
+        $sources['terms']['activity_code'] = 'N';
+        $sources['terms']['relationship_detail_code'] = '1';
+        $draft = (new PayrollRegistrationA1DraftBuilder())->build(
+            $sources,
+            self::identity(),
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+
+        self::assertContains('foreign_insurance.current', self::missingFields($draft));
+        self::assertArrayHasKey('foreign_insurance', $draft['suggested']);
+        self::assertNull($draft['suggested']['foreign_insurance']['country_code']);
+
+        $plain = (new PayrollRegistrationA1DraftBuilder())->build(
+            self::sources(),
+            self::identity(),
+            null,
+            null,
+            '2026-08-14',
+            0,
+            null,
+        );
+        self::assertNotContains('foreign_insurance.current', self::missingFields($plain));
     }
 
     public function testUnverifiedEvidenceIsReportedRatherThanAssumed(): void

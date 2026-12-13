@@ -10,7 +10,9 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Ai\OllamaEndpointGuard;
 use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\Import\AiModelCatalog;
 use MyInvoice\Service\Import\AnthropicClient;
 use MyInvoice\Service\Import\AzureOpenAiClient;
 use MyInvoice\Service\Import\GeminiClient;
@@ -18,7 +20,11 @@ use MyInvoice\Service\Import\InvoiceExtractionPrompt;
 use MyInvoice\Service\Import\LlmGatewayRouter;
 use MyInvoice\Service\Import\LlmProviderCapabilities;
 use MyInvoice\Service\Import\LlmProviderRegistry;
+use MyInvoice\Service\Import\OllamaClient;
 use MyInvoice\Service\Import\OpenAiClient;
+use MyInvoice\Service\Import\PdfIsdocExtractor;
+use MyInvoice\Service\Import\PdfPageRasterizer;
+use MyInvoice\Service\Import\PdfTotalExtractor;
 use MyInvoice\Service\Import\ResidencyPolicy;
 use PDO;
 use PDOStatement;
@@ -104,7 +110,7 @@ final class AiProviderContractTest extends TestCase
     public function testResidencyPolicy_blocksEuRequiredToUs_allProviders(): void
     {
         $policy = new ResidencyPolicy();
-        foreach (['anthropic', 'azure_openai', 'openai', 'gemini'] as $provider) {
+        foreach (['anthropic', 'azure_openai', 'openai', 'gemini', 'ollama'] as $provider) {
             // us + eu-required → výjimka.
             try {
                 $policy->assertAllowed($provider, 'us', true);
@@ -147,7 +153,7 @@ final class AiProviderContractTest extends TestCase
      */
     public function testRouter_euRequiredBlocksAllDelegatedMethods_allProviders(): void
     {
-        foreach (['anthropic', 'azure_openai', 'openai', 'gemini'] as $provider) {
+        foreach (['anthropic', 'azure_openai', 'openai', 'gemini', 'ollama'] as $provider) {
             $router = $this->makeRouter($provider, true, 'eu');
             // extrakce — všechny 4 metody vrací residency_conflict (žádný HTTP call).
             self::assertSame(['ok' => false, 'error' => 'residency_conflict'], $router->extractInvoice(1, '%PDF-1.4 x'), "$provider extractInvoice");
@@ -203,7 +209,7 @@ final class AiProviderContractTest extends TestCase
             if (str_contains($sql, 'gemini_api_key_enc')) {
                 $stmt->method('fetch')->willReturn([
                     'gemini_api_key_enc' => 'ENC',
-                    'gemini_default_model' => 'gemini-3-flash',
+                    'gemini_default_model' => 'gemini-4-hydrogen',
                 ]);
             } elseif (str_contains($sql, 'company_name')) {
                 $stmt->method('fetch')->willReturn(false);
@@ -236,7 +242,7 @@ final class AiProviderContractTest extends TestCase
         self::assertSame(16384, $payload['generationConfig']['maxOutputTokens']);
         self::assertSame('low', $payload['generationConfig']['thinkingConfig']['thinkingLevel']);
         self::assertStringContainsString(
-            '/models/' . LlmProviderCapabilities::GEMINI_DEFAULT_MODEL . ':generateContent',
+            '/models/gemini-4-hydrogen:generateContent',
             (string) $history[0]['request']->getUri(),
         );
     }
@@ -270,13 +276,13 @@ final class AiProviderContractTest extends TestCase
     {
         $caps = LlmProviderCapabilities::anthropic();
 
-        self::assertSame('claude-sonnet-5', $caps->strongerModel('claude-haiku-4-5'));
-        self::assertSame('claude-opus-5', $caps->strongerModel('claude-sonnet-5'));
-        self::assertSame('claude-opus-5', $caps->strongerModel('claude-sonnet-4-6'));
-        self::assertSame('claude-fable-5', $caps->strongerModel('claude-opus-5'));
-        self::assertSame('claude-fable-5', $caps->strongerModel('claude-opus-4-7'));
+        self::assertSame('claude-sonnet-5-5', $caps->strongerModel('claude-haiku-4-5'));
+        self::assertSame('claude-opus-5-5', $caps->strongerModel('claude-sonnet-5'));
+        self::assertSame('claude-opus-5-5', $caps->strongerModel('claude-sonnet-4-6'));
+        self::assertSame('claude-fable-5-2', $caps->strongerModel('claude-opus-5'));
+        self::assertSame('claude-fable-5-2', $caps->strongerModel('claude-opus-4-7'));
         // Vrchol žebříčku — dál už není kam.
-        self::assertNull($caps->strongerModel('claude-fable-5'));
+        self::assertNull($caps->strongerModel('claude-fable-5-2'));
         self::assertNull($caps->strongerModel(null));
 
         // Celý řetěz z defaultu doběhne na vrchol a nezacyklí se.
@@ -289,7 +295,7 @@ final class AiProviderContractTest extends TestCase
             $model  = $caps->strongerModel($model);
         }
         self::assertSame(
-            ['claude-haiku-4-5', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5'],
+            ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2'],
             $seen,
         );
     }
@@ -302,33 +308,160 @@ final class AiProviderContractTest extends TestCase
     public function testStrongerModel_escalationChainSurvivesWhitelistBumps(): void
     {
         $openai = LlmProviderCapabilities::openai(null, null);
-        // nano → mini → plný model.
-        self::assertSame('gpt-5.4-mini', $openai->strongerModel('gpt-5.4-nano'));
-        foreach (['gpt-5.4-mini', 'gpt-4o-mini'] as $weak) {
+        self::assertSame('gpt-6-luna', $openai->strongerModel('gpt-5.4-nano'));
+        foreach (['gpt-5.4-mini', 'gpt-6-luna', 'gpt-6.1-terra'] as $weak) {
             $up = $openai->strongerModel($weak);
             self::assertNotNull($up, "openai $weak neeskaluje");
             self::assertContains($up, $openai->models);
             self::assertStringNotContainsString('mini', $up);
             self::assertStringNotContainsString('nano', $up);
         }
-        self::assertNull($openai->strongerModel('gpt-5.6-sol'));
-        // Default OpenAI modelu musí být levný tier, aby escalace vůbec měla kam jít.
-        self::assertNotNull($openai->strongerModel(LlmProviderCapabilities::OPENAI_DEFAULT_MODEL));
+        self::assertSame('gpt-6.2-sol', $openai->strongerModel('gpt-6-luna'));
+        self::assertSame('gpt-6.2-astra', $openai->strongerModel('gpt-6.2-sol'));
+        self::assertNull($openai->strongerModel('gpt-6.2-astra'));
 
         $gemini = LlmProviderCapabilities::gemini(null);
         // flash-lite nesmí spadnout do tieru flash — jinak by eskaloval sám na sebe.
-        self::assertSame('gemini-3.7-flash', $gemini->strongerModel('gemini-3.5-flash-lite'));
-        foreach (['gemini-3.7-flash', 'gemini-3.5-flash'] as $weak) {
+        self::assertSame('gemini-3.8-flash', $gemini->strongerModel('gemini-3.5-flash-lite'));
+        foreach (['gemini-3.6-flash', 'gemini-4-hydrogen'] as $weak) {
             $up = $gemini->strongerModel($weak);
             self::assertNotNull($up, "gemini $weak neeskaluje");
             self::assertContains($up, $gemini->models);
-            self::assertStringContainsString('pro', $up);
+            self::assertSame('gemini-4-carbon', $up);
         }
-        self::assertNull($gemini->strongerModel('gemini-2.5-pro'));
+        self::assertNull($gemini->strongerModel('gemini-4-carbon'));
         self::assertNotNull($gemini->strongerModel(LlmProviderCapabilities::GEMINI_DEFAULT_MODEL));
 
         // Model mimo žebříček providera neeskaluje (fail-closed, žádný náhodný upgrade).
         self::assertNull($gemini->strongerModel('gemini-nesmysl-x'));
+    }
+
+    public function testOpenAiModelDiscoveryReturnsOnlyPdfModelFamiliesFromProject(): void
+    {
+        $ids = ['gpt-4.1-mini', 'gpt-6.2-sol', 'gpt-6.2-sol', 'gpt-6.2-sol-2026-11-12',
+            'gpt-6.2-astra', 'gpt-5.5-pro', 'gpt-5.4-pro', 'gpt-5.2-pro', 'gpt-5.4-pro-2026-03-05',
+            'gpt-5-mini', 'gpt-5.4-codex',
+            'gpt-4o-realtime-preview', 'gpt-image-1', 'gpt-audio', 'gpt-oss-120b', 'gpt-5.5-cyber',
+            'gpt-5.5-chat-latest', 'chat-latest', 'text-embedding-3-small', 'omni-moderation-latest', 'whisper-1'];
+        $body = ['data' => array_map(static fn (string $id) => ['id' => $id], $ids)];
+        $sent = [];
+        $handler = HandlerStack::create(new MockHandler([new Response(200, [], (string) json_encode($body))]));
+        $handler->push(Middleware::history($sent));
+        $client = new OpenAiClient(
+            $this->createStub(Connection::class),
+            $this->createStub(SecretEncryption::class),
+            new NullLogger(),
+            new Client(['handler' => $handler]),
+        );
+
+        $models = $client->listModels('sk-test-fixture', 'https://eu.api.openai.com/');
+        self::assertSame([
+            'models' => ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol-2026-11-12', 'gpt-5-mini', 'gpt-4.1-mini'],
+            'error' => null,
+        ], $models);
+        self::assertCount(1, $sent);
+        $request = $sent[0]['request'];
+        self::assertSame('GET', $request->getMethod());
+        self::assertSame('https://eu.api.openai.com/v1/models', (string) $request->getUri());
+        self::assertSame('Bearer sk-test-fixture', $request->getHeaderLine('Authorization'));
+        self::assertSame('', (string) $request->getBody());
+    }
+
+    public function testSavedOpenAiModelIsAvailableInExtractionWithoutDiscovery(): void
+    {
+        $snapshot = 'gpt-6.2-sol-2026-11-12';
+        $caps = LlmProviderCapabilities::openai(null, $snapshot);
+        self::assertSame($snapshot, $caps->defaultModel);
+        self::assertContains($snapshot, $caps->models);
+        self::assertNotContains($snapshot, LlmProviderCapabilities::openai(null, null)->models);
+        self::assertSame('gpt-6.2-sol', $caps->strongerModel('gpt-5.4-mini'));
+    }
+
+    public function testSavedOpenAiProModelFallsBackToAChatModel(): void
+    {
+        $caps = LlmProviderCapabilities::openai(null, 'gpt-5.5-pro');
+        self::assertSame(LlmProviderCapabilities::OPENAI_DEFAULT_MODEL, $caps->defaultModel);
+        self::assertNotContains('gpt-5.5-pro', $caps->models);
+        self::assertNotContains('gpt-5.4-pro', $caps->models);
+        self::assertNotContains('gpt-5.2-pro', $caps->models);
+    }
+
+    public function testEmptyModelUsesTheProviderDefault(): void
+    {
+        foreach ([null, ''] as $model) {
+            $openai = LlmProviderCapabilities::openai(null, $model);
+            self::assertSame('gpt-6-luna', $openai->defaultModel);
+            self::assertTrue(LlmProviderCapabilities::isOpenaiPdfModel($openai->defaultModel));
+            self::assertSame('claude-sonnet-5-5', LlmProviderCapabilities::anthropic(defaultModel: $model)->defaultModel);
+            self::assertSame('gemini-3.5-flash-lite', LlmProviderCapabilities::gemini($model)->defaultModel);
+        }
+    }
+
+    public function testRetiredModelsAreReplacedWithoutMovingToAMoreExpensiveTier(): void
+    {
+        foreach ([
+            ['anthropic', 'claude-3-5-haiku-20241022', 'claude-haiku-5-5'],
+            ['anthropic', 'claude-sonnet-4-20250514', 'claude-sonnet-5-5'],
+            ['anthropic', 'claude-opus-4-1-20250805', 'claude-opus-5-5'],
+            ['openai', 'gpt-4-turbo-preview', 'gpt-6-luna'],
+            ['openai', 'o1-pro', 'gpt-6-luna'],
+            ['openai', 'o4-mini', 'gpt-6-luna'],
+            ['openai', 'gpt-5.3-codex', 'gpt-6-luna'],
+            ['openai', 'gpt-5.2-chat-latest', 'gpt-6-luna'],
+            ['gemini', 'gemini-3.1-flash-lite-preview', 'gemini-3.5-flash-lite'],
+            ['gemini', 'gemini-3.7-flash', 'gemini-3.5-flash-lite'],
+            ['gemini', 'gemini-2.5-pro-preview-06-05', 'gemini-3.5-flash-lite'],
+            ['gemini', 'gemini-2.5-flash-preview-05-20', 'gemini-3.5-flash-lite'],
+        ] as [$provider, $model, $replacement]) {
+            self::assertSame($replacement, LlmProviderCapabilities::resolveModel($provider, $model, '2026-11-26'), $model);
+        }
+
+        self::assertSame('gpt-4o-mini', LlmProviderCapabilities::resolveModel('openai', 'gpt-4o-mini'));
+        self::assertSame('gemini-2.5-flash-lite', LlmProviderCapabilities::resolveModel('gemini', 'gemini-2.5-flash-lite'));
+        self::assertSame('gpt-4-turbo', LlmProviderCapabilities::resolveModel('azure_openai', 'gpt-4-turbo'));
+        self::assertSame('o4-mini', LlmProviderCapabilities::resolveModel('ollama', 'o4-mini'));
+    }
+
+    public function testUnknownSavedModelsArePreserved(): void
+    {
+        self::assertSame('gpt-test', LlmProviderCapabilities::openai(null, 'gpt-test')->defaultModel);
+        self::assertSame('gemini-unknown-legacy', LlmProviderCapabilities::gemini('gemini-unknown-legacy')->defaultModel);
+    }
+
+    public function testScheduledRetirementsApplyFromThePublishedUtcDate(): void
+    {
+        $claude = 'claude-sonnet-4-5-20250929';
+        self::assertTrue(LlmProviderCapabilities::isAnthropicPdfModel($claude, '2026-11-29'));
+        self::assertSame($claude, LlmProviderCapabilities::resolveModel('anthropic', $claude, '2026-11-29'));
+        self::assertFalse(LlmProviderCapabilities::isAnthropicPdfModel($claude, '2026-11-30'));
+        self::assertSame('claude-sonnet-5-5', LlmProviderCapabilities::resolveModel('anthropic', $claude, '2026-11-30'));
+
+        $gemini = 'gemini-3.1-flash-lite';
+        self::assertTrue(LlmProviderCapabilities::isGeminiPdfModel($gemini, '2027-05-06'));
+        self::assertSame($gemini, LlmProviderCapabilities::resolveModel('gemini', $gemini, '2027-05-06'));
+        self::assertFalse(LlmProviderCapabilities::isGeminiPdfModel($gemini, '2027-05-07'));
+        self::assertSame('gemini-3.5-flash-lite', LlmProviderCapabilities::resolveModel('gemini', $gemini, '2027-05-07'));
+    }
+
+    public function testOpenAiModelDiscoveryStopsAtRedirect(): void
+    {
+        $sent = [];
+        $handler = HandlerStack::create(new MockHandler([
+            new Response(302, ['Location' => 'https://example.test/v1/models']),
+        ]));
+        $handler->push(Middleware::history($sent));
+        $client = new OpenAiClient(
+            $this->createStub(Connection::class),
+            $this->createStub(SecretEncryption::class),
+            new NullLogger(),
+            new Client(['handler' => $handler]),
+        );
+
+        self::assertSame(AiModelCatalog::UNAVAILABLE, $client->listModels('sk-test-fixture', 'https://example.test')['error']);
+        self::assertSame([], $sent);
+        self::assertSame(AiModelCatalog::UNAVAILABLE, $client->listModels('sk-test-fixture', '')['error']);
+        self::assertCount(1, $sent);
+        self::assertSame('https://api.openai.com/v1/models', (string) $sent[0]['request']->getUri());
     }
 
     /**
@@ -351,10 +484,12 @@ final class AiProviderContractTest extends TestCase
         );
 
         $openai = LlmProviderCapabilities::openai(null, null);
-        self::assertSame(
-            ['reasoning_effort' => 'high'],
-            $openai->effortPayload('gpt-5.6-sol', LlmProviderCapabilities::EFFORT_ACCURATE),
-        );
+        foreach (['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-sol'] as $model) {
+            self::assertSame(
+                ['reasoning_effort' => 'high'],
+                $openai->effortPayload($model, LlmProviderCapabilities::EFFORT_ACCURATE),
+            );
+        }
         self::assertSame(
             ['reasoning_effort' => 'low'],
             $openai->effortPayload('gpt-5.4-mini', LlmProviderCapabilities::EFFORT_FAST),
@@ -368,16 +503,45 @@ final class AiProviderContractTest extends TestCase
         $gemini = LlmProviderCapabilities::gemini(null);
         self::assertSame(
             ['thinkingConfig' => ['thinkingLevel' => 'high']],
-            $gemini->effortPayload('gemini-3.7-flash', LlmProviderCapabilities::EFFORT_ACCURATE),
+            $gemini->effortPayload('gemini-4-hydrogen', LlmProviderCapabilities::EFFORT_ACCURATE),
         );
         // gemini-2.5 zná jen starší thinkingBudget.
         self::assertSame(
             ['thinkingConfig' => ['thinkingBudget' => 8192]],
-            $gemini->effortPayload('gemini-2.5-pro', LlmProviderCapabilities::EFFORT_ACCURATE),
+            $gemini->effortPayload('gemini-2.5-flash-lite', LlmProviderCapabilities::EFFORT_ACCURATE),
         );
         // Azure deployment může nést cokoliv → fail-safe mlčíme.
         self::assertSame([], LlmProviderCapabilities::azureOpenai('https://x.openai.azure.com', 'gpt-5')
             ->effortPayload('gpt-5', LlmProviderCapabilities::EFFORT_ACCURATE));
+    }
+
+    public function testOllamaCapabilities(): void
+    {
+        $local = LlmProviderCapabilities::ollama('vision-model:7b', 'eu');
+        self::assertSame('ollama', $local->id);
+        self::assertSame(['vision-model:7b'], $local->models);
+        self::assertSame('vision-model:7b', $local->defaultModel);
+        self::assertSame('eu', $local->dataRegion);
+        self::assertSame('Lokální (Ollama)', $local->residencyLabel);
+        self::assertNull($local->strongerModel('vision-model:7b'), 'Ollama nemá žebříček eskalace');
+
+        $remote = LlmProviderCapabilities::ollama(null, 'cokoliv');
+        self::assertSame([], $remote->models);
+        self::assertSame('', $remote->defaultModel);
+        self::assertSame('us', $remote->dataRegion, 'neznámý region = fail-closed us');
+        self::assertSame('Vzdálená (Ollama)', $remote->residencyLabel);
+    }
+
+    public function testOllamaEffortAndKey(): void
+    {
+        $caps = LlmProviderCapabilities::ollama('vision-model:7b', 'eu');
+        self::assertSame(['think' => false], $caps->effortPayload('vision-model:7b', LlmProviderCapabilities::EFFORT_FAST));
+        self::assertSame(['think' => true], $caps->effortPayload('vision-model:7b', LlmProviderCapabilities::EFFORT_ACCURATE));
+        self::assertSame([], $caps->effortPayload('vision-model:7b', LlmProviderCapabilities::EFFORT_DEFAULT));
+
+        self::assertNull($caps->validateKey('tok-' . str_repeat('a', 30)));
+        self::assertNotNull($caps->validateKey('má mezeru'));
+        self::assertNotNull($caps->validateKey(str_repeat('a', 513)));
     }
 
     /**
@@ -479,7 +643,7 @@ final class AiProviderContractTest extends TestCase
                 $s->method('execute')->willReturn(true);
             }
             if (str_contains($sql, 'openai_api_key_enc')) {
-                $s->method('fetch')->willReturn(['openai_api_key_enc' => 'ENC', 'openai_default_model' => 'gpt-4o-mini', 'openai_base_url' => null]);
+                $s->method('fetch')->willReturn(['openai_api_key_enc' => 'ENC', 'openai_default_model' => 'gpt-6.2-sol', 'openai_base_url' => null]);
             } elseif (str_contains($sql, 'company_name')) {
                 $s->method('fetch')->willReturn(false); // tenantContext → prázdný blok
             } else {
@@ -500,6 +664,7 @@ final class AiProviderContractTest extends TestCase
         self::assertSame($golden, $result['data'], 'data normalizovaná dle golden schema');
         self::assertSame(1, $updateCount, 'čítač se smí inkrementovat právě jednou (žádné dvojí počítání)');
         $payload = json_decode((string) $history[0]['request']->getBody(), true);
+        self::assertSame('gpt-6.2-sol', $payload['model']);
         self::assertSame(16384, $payload['max_completion_tokens']);
         self::assertArrayNotHasKey('max_tokens', $payload);
         self::assertTrue($payload['response_format']['json_schema']['strict']);
@@ -554,7 +719,119 @@ final class AiProviderContractTest extends TestCase
         self::assertTrue($payload['response_format']['json_schema']['strict']);
     }
 
+    /**
+     * Faktura se 40+ položkami potřebuje přes 8k výstupních tokenů. Se starým
+     * stropem 4096 se JSON usekl a uživatel viděl jen „Claude vrátil invalid JSON".
+     */
+    public function testAnthropicInvoiceRequest_hasSameOutputLimitAsOtherProviders(): void
+    {
+        [$client, $history] = $this->anthropicClient([
+            'content'     => [['type' => 'text', 'text' => (string) json_encode($this->goldenData())]],
+            'model'       => 'claude-haiku-4-5',
+            'stop_reason' => 'end_turn',
+        ]);
+
+        $result = $client->extractInvoice(1, "%PDF-1.4\nfake");
+
+        self::assertTrue($result['ok']);
+        $payload = json_decode((string) $history[0]['request']->getBody(), true);
+        self::assertSame(16384, $payload['max_tokens']);
+    }
+
+    public function testAnthropicInvoice_truncatedOutputReportsLimitInsteadOfInvalidJson(): void
+    {
+        [$client] = $this->anthropicClient([
+            'content'     => [['type' => 'text', 'text' => "{\n  \"vendor\": {\n    \"company_name\": \"ACME s.r.o.\",\n"]],
+            'model'       => 'claude-haiku-4-5',
+            'stop_reason' => 'max_tokens',
+        ]);
+
+        $result = $client->extractInvoice(1, "%PDF-1.4\nfake");
+
+        self::assertFalse($result['ok']);
+        self::assertStringContainsString('nestihl vrátit celý doklad', $result['error']);
+    }
+
+    /**
+     * Klíč bez přiřazeného workspace Anthropic odmítne bez hlavičky anthropic-workspace-id.
+     * S uloženým ID ji nese každý požadavek, bez něj se hlavičky nemění.
+     */
+    public function testAnthropicRequests_sendWorkspaceHeaderOnlyWhenConfigured(): void
+    {
+        $body = [
+            'content'     => [['type' => 'text', 'text' => (string) json_encode($this->goldenData())]],
+            'model'       => 'claude-haiku-4-5',
+            'stop_reason' => 'end_turn',
+        ];
+
+        [$client, $history] = $this->anthropicClient($body, 'wrkspc_01AbC-x_9');
+        self::assertTrue($client->extractInvoice(1, "%PDF-1.4\nfake")['ok']);
+        self::assertTrue($client->testConnection(1)['ok']);
+        self::assertCount(2, $history);
+        foreach ($history as $entry) {
+            self::assertSame('wrkspc_01AbC-x_9', $entry['request']->getHeaderLine('anthropic-workspace-id'));
+        }
+
+        [$client, $history] = $this->anthropicClient($body);
+        self::assertTrue($client->extractInvoice(1, "%PDF-1.4\nfake")['ok']);
+        self::assertTrue($client->testConnection(1)['ok']);
+        foreach ($history as $entry) {
+            self::assertFalse($entry['request']->hasHeader('anthropic-workspace-id'));
+            self::assertSame('2023-06-01', $entry['request']->getHeaderLine('anthropic-version'));
+        }
+        self::assertSame(
+            ['x-api-key' => 'k', 'anthropic-version' => '2023-06-01', 'content-type' => 'application/json'],
+            AnthropicClient::requestHeaders('k', null),
+        );
+        self::assertSame(AnthropicClient::requestHeaders('k', null), AnthropicClient::requestHeaders('k', ''));
+    }
+
+    public function testAnthropicWorkspaceId_validation(): void
+    {
+        self::assertNull(AnthropicClient::workspaceIdError(''));
+        self::assertNull(AnthropicClient::workspaceIdError('wrkspc_01ABCdef-ghi'));
+        self::assertNull(AnthropicClient::workspaceIdError(str_repeat('a', 128)));
+        self::assertNotNull(AnthropicClient::workspaceIdError(str_repeat('a', 129)));
+        self::assertNotNull(AnthropicClient::workspaceIdError('wrkspc 01'));
+        self::assertNotNull(AnthropicClient::workspaceIdError("wrkspc_01\r\nX-Injected: 1"));
+        self::assertNotNull(AnthropicClient::workspaceIdError('wrkspc_01;drop'));
+        self::assertNotNull(AnthropicClient::workspaceIdError('wrkspč'));
+    }
+
     // ── Harness ──────────────────────────────────────────────────────────────
+
+    /** @return array{0: AnthropicClient, 1: \ArrayObject<int, array<string, mixed>>} */
+    private function anthropicClient(array $responseBody, ?string $workspaceId = null): array
+    {
+        $history = new \ArrayObject();
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(200, [], (string) json_encode($responseBody)),
+            new Response(200, [], (string) json_encode($responseBody)),
+        ]));
+        $stack->push(Middleware::history($history));
+        $http = new Client(['handler' => $stack, 'http_errors' => false]);
+
+        $pdo = $this->createMock(PDO::class);
+        $pdo->method('prepare')->willReturnCallback(function (string $sql) use ($workspaceId) {
+            $stmt = $this->createMock(PDOStatement::class);
+            $stmt->method('execute')->willReturn(true);
+            if (str_contains($sql, 'anthropic_api_key_enc')) {
+                $stmt->method('fetch')->willReturn([
+                    'anthropic_api_key_enc' => 'ENC', 'anthropic_default_model' => 'claude-haiku-4-5', 'anthropic_workspace_id' => $workspaceId,
+                ]);
+            } else {
+                $stmt->method('fetch')->willReturn(false);
+            }
+            return $stmt;
+        });
+        $conn = $this->createMock(Connection::class);
+        $conn->method('pdo')->willReturn($pdo);
+
+        $crypto = $this->createMock(SecretEncryption::class);
+        $crypto->method('decrypt')->willReturn('sk-ant-' . str_repeat('a', 40));
+
+        return [new AnthropicClient($conn, $crypto, new NullLogger(), $http), $history];
+    }
 
     private function makeRouter(string $provider, bool $euRequired, string $declaredRegion): LlmGatewayRouter
     {
@@ -589,6 +866,8 @@ final class AiProviderContractTest extends TestCase
             new AzureOpenAiClient($conn, $crypto, $logger),
             new OpenAiClient($conn, $crypto, $logger),
             new GeminiClient($conn, $crypto, $logger),
+            new OllamaClient($conn, $crypto, $logger, new OllamaEndpointGuard(static fn (): array => [], ''),
+                new PdfPageRasterizer($logger, false, ''), new PdfTotalExtractor(new PdfIsdocExtractor())),
         );
 
         return new LlmGatewayRouter($conn, $registry, new ResidencyPolicy(), $logger);

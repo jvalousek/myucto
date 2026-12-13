@@ -160,8 +160,9 @@ final class OutboundUrlGuard
         if ($host === '') {
             throw new OutboundRequestException('URL neobsahuje host.');
         }
-        // Koncová tečka ("host." == "host") by rozbila porovnání s allowlistem.
-        $host = rtrim($host, '.');
+        if (str_ends_with($host, '.')) {
+            throw new OutboundRequestException('Host v URL nesmí končit tečkou.', OutboundRequestException::TARGET_BLOCKED);
+        }
 
         $port = isset($parts['port']) ? (int) $parts['port'] : 443;
         if ($port < 1 || $port > 65535) {
@@ -203,6 +204,7 @@ final class OutboundUrlGuard
         int $timeout = self::DEFAULT_TIMEOUT,
         int $maxBytes = self::DEFAULT_MAX_BYTES,
         ?string $basicAuth = null,
+        bool $directConnection = false,
     ): OutboundResponse {
         $target = $this->validate($url, $allowedHosts);
 
@@ -262,6 +264,10 @@ final class OutboundUrlGuard
         // Připoj se na už ověřené IP; hostname zůstává pro SNI i validaci certifikátu.
         if (!$target->hostIsIpLiteral) {
             $opts[CURLOPT_RESOLVE] = [$target->host . ':' . $target->port . ':' . implode(',', $target->ips)];
+        }
+
+        if ($directConnection) {
+            $opts[CURLOPT_PROXY] = '';
         }
 
         if ($headers !== []) {

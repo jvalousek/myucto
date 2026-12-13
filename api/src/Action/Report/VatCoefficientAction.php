@@ -65,7 +65,7 @@ final class VatCoefficientAction
     public function setProvisional(Request $request, Response $response): Response
     {
         if (!$this->allowed($request, AccessLevel::WRITE)) {
-            return Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = SupplierGuard::currentId($request);
         $body = (array) ($request->getParsedBody() ?? []);
@@ -113,7 +113,7 @@ final class VatCoefficientAction
         try {
             $coef = $this->builder->computeAnnualCoefficient($supplierId, $year);
         } catch (\Throwable $e) {
-            return Json::error($response, 'settlement_failed', $e->getMessage(), 500);
+            return Json::internalError($response, 'settlement_failed', $e->getMessage(), 500);
         }
         if ($coef['kr_year'] <= 0.0) {
             return Json::error(

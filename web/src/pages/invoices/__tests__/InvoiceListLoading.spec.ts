@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -12,12 +12,15 @@ vi.mock('@/api/invoices', () => ({ invoicesApi: { listGrouped: mocks.list } }))
 vi.mock('@/api/clients', () => ({ clientsApi: { list: async () => ({ data: [] }) } }))
 vi.mock('@/api/codebooks', () => ({ codebooksApi: { currencies: async () => [] } }))
 vi.mock('@/api/revenueCategories', () => ({ revenueCategoriesApi: { list: async () => [] } }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({}) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true, canWrite: () => false }) }))
 vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({}) }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: vi.fn() }) }))
 vi.mock('@/composables/useYearOptions', () => ({ useYearOptions: () => [] }))
 vi.mock('@/composables/useListKeyboard', () => ({ useListKeyboard: () => ({ activeIndex: -1 }) }))
-vi.mock('@/composables/useTablePrefs', () => ({ useTablePrefs: () => ({}) }))
+vi.mock('@/composables/useUserPrefs', () => ({ ensurePrefsLoaded: vi.fn().mockResolvedValue(undefined), getPagePrefs: () => ref({}) }))
+vi.mock('@/composables/useTablePrefs', () => ({ useTablePrefs: () => ({
+  sort: ref(null), flag: () => true, isVisible: () => false,
+}) }))
 vi.mock('@/composables/useSavedFilters', () => ({
   useSavedFilters: (_page: string, opts: { applyQuery: (query: Record<string, string>) => void }) => {
     mocks.apply = opts.applyQuery
@@ -60,6 +63,20 @@ describe('invoice list loading', () => {
     wrapper.unmount()
   })
 
+  it('preserves the unscheduled draft drilldown across URL synchronization and clears its chip', async () => {
+    const { wrapper, router } = await open({ cashflow_draft_unscheduled: '1', currency: 'EUR' })
+    expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({ cashflow_draft_unscheduled: true, currency: 'EUR', year: undefined }))
+    const vm = wrapper.vm as unknown as { search: string; clearFilter: (key: string) => void }
+    vm.search = 'synthetic'
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(router.currentRoute.value.query.cashflow_draft_unscheduled).toBe('1')
+    vm.clearFilter('cashflow_draft_unscheduled')
+    await flushPromises()
+    expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({ cashflow_draft_unscheduled: undefined }))
+    wrapper.unmount()
+  })
+
   it('applies a saved default and another saved view once each', async () => {
     mocks.defaultQuery = { q: 'default', revenue_category: '7' }
     const { wrapper } = await open()
@@ -98,6 +115,22 @@ describe('invoice list loading', () => {
     await flushPromises()
     await vi.advanceTimersByTimeAsync(350)
     expect(mocks.list).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('counts loaded rows, not the whole-month count of a partially loaded month', async () => {
+    const invoices = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, status: 'issued', invoice_type: 'invoice' }))
+    mocks.list.mockReset().mockResolvedValue({
+      data: [
+        { month: '2026-12', count: 30, totals_per_currency: [], invoices: invoices.slice(0, 30) },
+        { month: '2026-11', count: 24, totals_per_currency: [], invoices: invoices.slice(30) },
+      ],
+      meta: { total: 136, page: 1, pages: 3 },
+    })
+    const { wrapper } = await open()
+    const vm = wrapper.vm as unknown as { loadedCount: number; workRows: unknown[] }
+    expect(vm.workRows).toHaveLength(50)
+    expect(vm.loadedCount).toBe(50)
     wrapper.unmount()
   })
 

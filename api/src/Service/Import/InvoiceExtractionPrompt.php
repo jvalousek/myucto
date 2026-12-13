@@ -42,6 +42,7 @@ JSON schema:
     "ic": string|null,
     "dic": string|null,
     "vat_dic": string|null,
+    "vat_ids": string[],
     "street": string|null,
     "city": string|null,
     "zip": string|null,
@@ -72,9 +73,14 @@ JSON schema:
   "delivery_date": "YYYY-MM-DD"|null,
   "due_date": "YYYY-MM-DD"|null,
   "currency": "CZK"|"EUR"|"USD"|...,
+  "exchange_rate": number|null,
   "items": [
     {
       "description": string,
+      "seller_item_code": string|null,
+      "item_ean": string|null,
+      "intrastat_cn8_code": string|null,
+      "intrastat_country_of_origin": string|null,
       "quantity": number,
       "unit": string,
       "unit_price_without_vat": number,
@@ -82,7 +88,9 @@ JSON schema:
       "vat_rate": number,
       "expense_kind": "service"|"material"|"small_asset"|"fixed_asset"|null,
       "expense_kind_confidence": number,
-      "expense_kind_reasoning": string|null
+      "expense_kind_reasoning": string|null,
+      "accrual_from": "YYYY-MM-DD"|null,
+      "accrual_to": "YYYY-MM-DD"|null
     }
   ],
   "unit_prices_include_vat": boolean,
@@ -105,6 +113,9 @@ JSON schema:
 DŮLEŽITÉ k DATŮM (`issue_date`, `tax_date`, `due_date`):
 - Na faktuře je typicky VÍC dat. Přiřaď je VÝHRADNĚ podle POPISKU u data,
   NIKDY podle pořadí/pozice na stránce.
+- Datum může být rozdělené mezi řádky, i uprostřed roku. Pokud je to možné, spoj
+  části data u jeho popisku a dej přednost čitelnému čtyřmístnému roku u data
+  se stejným dnem a měsícem na jiném místě dokladu, například na dokladu z terminálu.
 - `issue_date` = DATUM VYSTAVENÍ dokladu. Ber ho VÝHRADNĚ z popisků: "Datum vystavení",
   "Vystaveno", "Datum vystavení dokladu", "Vystavená dňa"/"Dátum vystavenia" (SK),
   "Date of issue", "Invoice date", "Issued".
@@ -224,9 +235,17 @@ DŮLEŽITÉ k `vendor.dic` a `vendor.vat_dic` (doklad může nést DVĚ RŮZNÁ 
   registrací) → `dic` = DIČ subjektu, `vat_dic` = DIČ k DPH. NEVYBÍREJ jen jedno
   z nich a NEZAMĚŇUJ je; skupinové DIČ do `dic` NIKDY nepatří.
 - Když jsou obě uvedená a jsou STEJNÁ, vrať tutéž hodnotu v obou polích.
+- `vat_ids` = VŠECHNA DIČ / VAT ID dodavatele, která doklad uvádí, každé zvlášť a tak,
+  jak jsou vytištěná (včetně `dic` a `vat_dic`). Zahraniční firma registrovaná k DPH
+  v ČR uvádí DIČ svého státu (DE…, AT…) i české DIČ (CZ…): vrať OBĚ, nevybírej jen jedno.
+  Žádné DIČ → prázdné pole `[]`.
 
 DŮLEŽITÉ k poli `vendor_invoice_number`:
 - Číslo dokladu tak jak je vytištěné. Účtenka nemusí mít číslo → null. NEVYMÝŠLEJ.
+- Je to VLASTNÍ číslo dokladu u nadpisu („Faktura 20940012", „Faktura č."), NIKDY číslo
+  dokladu, na který se odkazuje („Daňový doklad k proformě 1-20940077", „k záloze č.",
+  „k objednávce č."). Odkaz na proformu/zálohu patří do `advance_reference`.
+- NEPŘEBÍREJ číslo z variabilního symbolu — VS se od čísla dokladu může lišit.
 - U DOBROPISU (`credit_note`) sem dej VLASTNÍ číslo opravného dokladu („Opravný daňový
   doklad č.", „Dobropis č.", „Doklad č."), NIKDY číslo opravované faktury z odkazu
   („k faktuře č.", „Opravovaný/Původní doklad č.") — to patří do `corrected_invoice_number`.
@@ -237,7 +256,8 @@ DŮLEŽITÉ k poli `corrected_invoice_number` (JEN u dobropisu):
 
 DŮLEŽITÉ k poli `payment` (platební údaje DODAVATELE = příjemce platby):
 - `bank_account` = číslo účtu v českém formátu "[předčíslí-]číslo/kód_banky" jak je na dokladu.
-- `iban` = IBAN dodavatele; `variable_symbol` = VS platby (typicky číslo faktury).
+- `iban` = IBAN dodavatele; `variable_symbol` = VS platby opsaný z pole „Variabilní symbol".
+  Nedoplňuj ho z čísla dokladu — u dokladu k proformě nese VS proformy.
 - VŽDY účet DODAVATELE, NIKDY odběratele. Pokud údaj NENÍ → null.
 
 DŮLEŽITÉ k dobropisu (document_kind="credit_note"):
@@ -281,8 +301,10 @@ DŮLEŽITÉ k poli `payment.method` (FORMA ÚHRADY):
 - `payment.method_confidence` = 0..1, jak jistě jsi formu vyčetl (0 když vracíš null).
 
 DŮLEŽITÉ k poli `advance_reference`:
-- Odkaz na zaplacenou zálohu/proformu ("Odečet zálohy", "k zálohové faktuře č. …") →
-  vrať identifikátor té zálohy; jinak null.
+- Odkaz na zaplacenou zálohu/proformu ("Odečet zálohy", "Odpočet zálohy",
+  "k zálohové faktuře č. …",
+  "uhrazeno na základě výzvy k úhradě #…", "výzva k platbě č. …") → vrať identifikátor
+  té zálohy; jinak null. Výzva k úhradě / k platbě je proforma.
 - U daňového dokladu k přijaté platbě (`document_kind="tax_document"`) sem VŽDY dej číslo
   zálohové faktury / proformy, ke které se doklad váže (VS nebo číslo té zálohy).
 
@@ -304,6 +326,11 @@ DŮLEŽITÉ k `vat_recap` (rekapitulace DPH po sazbách):
 DŮLEŽITÉ k `items`:
 - Vrať POUZE listové (atomické) položky. NIKDY agregační/subtotalové/součtové řádky
   ("Celkem", "Mezisoučet", "Subtotal", "Total" sekce).
+- Řádek ODPOČTU / ÚHRADY ZÁLOHY ("Odpočet zálohy", "Odečet zálohy", "Uhrazeno zálohou",
+  "Zaplaceno zálohou"), který NEMÁ vlastní sazbu ani DPH, NENÍ položka a do `items`
+  NEPATŘÍ — jde jen o úhradu. Jeho číslo zálohy dej do `advance_reference`.
+- Když řádek odpočtu zálohy MÁ sazbu a částku DPH (záloha už byla zdaněna daňovým
+  dokladem k přijaté platbě), vrať ho jako položku se ZÁPORNOU cenou a jeho sazbou.
 - U vícestránkových dokladů (faktura + rozpis) vrať jen fakturační řádky z hlavní
   faktury, jejichž součet odpovídá "K úhradě". NIKDY řádky z podrobného rozpisu.
 
@@ -318,7 +345,66 @@ DŮLEŽITÉ k poli `total_with_vat`:
 - NIKDY ze subtotalu sekce/skupiny. Pokud si nejsi jistý → NULL.
 - Když doklad finální "K úhradě" NEUVÁDÍ VŮBEC (typicky souhrnný doklad hrazený
   inkasem nebo kartou), ale MÁ daňovou rekapitulaci → vezmi celkem s DPH z rekapitulace.
-EOT . "\n\n" . self::scanFieldRules();
+EOT . "\n\n" . self::exchangeRateFieldRules() . "\n\n" . self::accrualFieldRules() . "\n\n" . self::itemCodeFieldRules() . "\n\n" . self::scanFieldRules();
+    }
+
+    /**
+     * Kurz uvedený na dokladu v cizí měně (§ 29/1/l ZDPH: tuzemský plátce uvádí daň v Kč
+     * a kurz, kterým ji přepočetl). Sdílí ho všichni provideři včetně inline promptu
+     * {@see AnthropicClient}; použije se jen u tuzemského dokladu s DPH, jinak ČNB.
+     */
+    public static function exchangeRateFieldRules(): string
+    {
+        return <<<'EOT'
+DŮLEŽITÉ k poli `exchange_rate` (KURZ UVEDENÝ NA DOKLADU):
+- Vyplň JEN u dokladu v cizí měně (`currency` není CZK), který VÝSLOVNĚ uvádí kurz pro přepočet
+  na Kč: „Kurz", „Kurz ČNB", „Přepočítací kurz", „Exchange rate", „1 EUR = 24,461 CZK".
+- Hodnota = počet Kč za 1 jednotku měny dokladu (1 EUR = 24,461 CZK → 24.461). Když doklad uvádí
+  kurz za 100 jednotek (např. 100 HUF = 6,52 CZK), přepočti ho na 1 jednotku (0.0652).
+- Kurz NIKDY nedopočítávej z částek v Kč ani ho nedoplňuj z vlastní znalosti. Když ho doklad
+  neuvádí nebo je doklad v CZK, vrať null.
+EOT;
+    }
+
+    /**
+     * Pravidla pro období plnění položky (časové rozlišení 381/384). Sdílí je všichni
+     * provideři včetně inline promptu {@see AnthropicClient}. Když model období nevrátí,
+     * importér ho zkusí rozpoznat z popisu přes AccrualPeriodDetector.
+     */
+    public static function accrualFieldRules(): string
+    {
+        return <<<'EOT'
+DŮLEŽITÉ k polím `accrual_from` a `accrual_to` (OBDOBÍ PLNĚNÍ POLOŽKY):
+- Vyplň JEN tehdy, když položka výslovně uvádí období, za které se služba poskytuje:
+  předplatné, licence, pojištění, nájem/pronájem, podpora, hosting, paušál („období
+  1. 10. 2026 – 30. 9. 2027", „10/2026–09/2027", „za rok 2027", „za září 2026").
+- `accrual_from` = první den období, `accrual_to` = poslední den období, obojí YYYY-MM-DD.
+  Měsíc znamená od prvního do posledního dne měsíce, rok od 1. 1. do 31. 12.
+- Datum vystavení, DUZP, splatnost ani datum dodání období NEJSOU. Když položka období
+  neuvádí, vrať u obou polí null. NEODHADUJ délku předplatného.
+EOT;
+    }
+
+    /**
+     * Pravidla pro kód zboží na řádku — podle něj se řádek páruje se skladovou kartou.
+     * Sdílí je všichni provideři včetně inline promptu {@see AnthropicClient}.
+     */
+    public static function itemCodeFieldRules(): string
+    {
+        return <<<'EOT'
+DŮLEŽITÉ k polím `seller_item_code` a `item_ean` (KÓD ZBOŽÍ NA ŘÁDKU):
+- `seller_item_code` = kód položky, pod kterým ji vede dodavatel: sloupec „Kód", „Kód zboží",
+  „Katalogové číslo", „Obj. číslo", „Part Number", „Article", „Art. No.", „Item", „SKU".
+  Opiš ho ZNAK PO ZNAKU včetně úvodních nul a písmen. NESPOJUJ ho do `description`
+  a `description` o něj nezkracuj, když je i v textu popisu.
+- `item_ean` = čárový kód zboží (EAN/GTIN, jen číslice v délce 8, 12, 13 nebo 14), když ho řádek uvádí. Jiný údaj sem nepatří, pak null.
+- Pořadové číslo řádku, číslo dodacího listu ani objednávky kódem NEJSOU. Celní kód (Commodity
+  code, HS, KN, CN) a země původu kódem zboží také NEJSOU.
+- Když řádek kód neuvádí (typicky služby, doprava, balné), vrať null. NEVYMÝŠLEJ ho.
+- `intrastat_cn8_code` = celní kód zboží z řádku (Commodity code, HS, KN, CN), 8 číslic bez teček.
+- `intrastat_country_of_origin` = země původu zboží z řádku (Country of Origin, Made in) jako
+  dvoupísmenný ISO kód. Země dodavatele to není. Když je řádek neuvádí, vrať u obou polí null.
+EOT;
     }
 
     /**
@@ -403,7 +489,8 @@ Z PDF faktury vrátíš JEN platební údaje DODAVATELE (příjemce platby) ve f
 Schema: {"bank_account": string|null, "iban": string|null, "variable_symbol": string|null}
 - `bank_account` = číslo účtu dodavatele v českém formátu "[předčíslí-]číslo/kód_banky" jak je na dokladu.
 - `iban` = IBAN dodavatele pokud je uveden.
-- `variable_symbol` = variabilní symbol platby (VS), typicky shodný s číslem faktury.
+- `variable_symbol` = variabilní symbol platby (VS) opsaný z pole „Variabilní symbol".
+  Nedoplňuj ho z čísla dokladu — u dokladu k proformě nese VS proformy.
 - VŽDY jde o účet PŘÍJEMCE PLATBY = DODAVATELE, NIKDY odběratele.
 - Pokud údaj na dokladu NENÍ → null. NEVYMÝŠLEJ.
 EOT;
@@ -428,6 +515,9 @@ EOT;
                 // nese DVĚ DIČ. `dic` zůstává DIČ subjektu (na něm stojí párování karty
                 // dodavatele), tohle je to druhé, podle kterého se ověřuje plátcovství.
                 'vat_dic'      => ['type' => ['string', 'null']],
+                // Všechna DIČ/VAT ID strany z dokladu (DE… i CZ… u zahraniční firmy registrované
+                // v ČR); výběr DIČ pro kartu a KH dělá až VendorVatIdSelection.
+                'vat_ids'      => ['type' => ['array', 'null'], 'items' => ['type' => 'string']],
                 'street'       => ['type' => ['string', 'null']],
                 'city'         => ['type' => ['string', 'null']],
                 'zip'          => ['type' => ['string', 'null']],
@@ -473,6 +563,8 @@ EOT;
                 'delivery_date'          => ['type' => ['string', 'null']],
                 'due_date'               => ['type' => ['string', 'null']],
                 'currency'               => ['type' => 'string'],
+                // Kurz Kč za 1 jednotku měny, jen když ho doklad výslovně uvádí (viz exchangeRateFieldRules).
+                'exchange_rate'          => ['type' => ['number', 'null']],
                 'items'                  => [
                     'type'     => 'array',
                     'minItems' => 1,
@@ -480,6 +572,11 @@ EOT;
                         'type'       => 'object',
                         'properties' => [
                             'description'            => ['type' => 'string'],
+                            // Kód zboží pro párování se skladovou kartou (viz itemCodeFieldRules).
+                            'seller_item_code'       => ['type' => ['string', 'null']],
+                            'item_ean'               => ['type' => ['string', 'null']],
+                            'intrastat_cn8_code'          => ['type' => ['string', 'null']],
+                            'intrastat_country_of_origin' => ['type' => ['string', 'null']],
                             'quantity'               => ['type' => 'number'],
                             'unit'                   => ['type' => ['string', 'null']],
                             'unit_price_without_vat' => ['type' => 'number'],
@@ -491,6 +588,10 @@ EOT;
                             'expense_kind'            => ['type' => ['string', 'null'], 'enum' => ['service', 'material', 'small_asset', 'fixed_asset', null]],
                             'expense_kind_confidence' => ['type' => ['number', 'null'], 'minimum' => 0, 'maximum' => 1],
                             'expense_kind_reasoning'  => ['type' => ['string', 'null'], 'maxLength' => 300],
+                            // Období plnění položky (časové rozlišení); znovu se validuje
+                            // v AccrualPeriodDetector::resolveForItem().
+                            'accrual_from'            => ['type' => ['string', 'null']],
+                            'accrual_to'              => ['type' => ['string', 'null']],
                         ],
                     ],
                 ],
@@ -576,6 +677,16 @@ EOT;
 
         if ($tenantRole === LlmGatewayInterface::TENANT_ROLE_ANY) {
             return self::roleNeutralContext($tenantHint) . $notes;
+        }
+        if ($tenantRole === LlmGatewayInterface::TENANT_ROLE_VENDOR) {
+            return sprintf(
+                "DŮLEŽITÝ KONTEXT (čti jako první, předchází všechna ostatní pravidla):\n"
+                . "- Toto je extrakce VYDANÉ faktury pro firmu: %s. Tato firma je dodavatel a patří do `vendor`.\n"
+                . "- Pole `customer` vyplň z bloku Odběratel, Zákazník nebo Bill to. Odběratelem může být soukromá osoba.\n"
+                . "- U odběratele bez IČO a DIČ uveď jeho jméno do `customer.company_name` a chybějící údaje ponech `null`.\n"
+                . "- Pokud odběratele nelze přečíst, ponech jeho pole `null`. Údaje z hlavičky dodavatele patří do `vendor`.\n\n",
+                $tenantHint,
+            ) . $notes;
         }
 
         return sprintf(

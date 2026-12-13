@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Eshop;
 
 use MyInvoice\Action\Eshop\IntegrationAction;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Security\EffectiveRole;
+use MyInvoice\Service\Demo\DemoMode;
 use MyInvoice\Service\Integration\IntegrationConnectionService;
+use MyInvoice\Service\Integration\IntegrationSampleProvisioner;
 use MyInvoice\Tests\Integration\Stock\StockTestCase;
 use MyInvoice\Tests\Support\WorkerLockWaitTrait;
 use PHPUnit\Framework\Attributes\Group;
@@ -108,6 +111,20 @@ final class IntegrationSampleProvisionerTest extends StockTestCase
         self::assertSame(1, $this->countConnections($sid), 'Ani další otevření seznamu ukázku nepřidá.');
     }
 
+    /** Veřejná ukázka je jen ke čtení: ani uživatel s právem úprav ukázku nezaloží. */
+    public function testDemoCreatesNoSampleAndNoMarker(): void
+    {
+        $sid = $this->createSupplier();
+        self::assertInstanceOf(\DI\Container::class, $this->container);
+        $provisioner = $this->container->make(IntegrationSampleProvisioner::class, [
+            'demo' => new DemoMode(new Config(['demo' => ['enabled' => true]])),
+        ]);
+
+        self::assertFalse($provisioner->ensure($sid, $this->userId));
+        self::assertNull($this->seededAt($sid));
+        self::assertSame(0, $this->countConnections($sid));
+    }
+
     public function testCompaniesAreIsolatedAndReadersCreateNothing(): void
     {
         $plain = $this->createSupplier();
@@ -144,7 +161,7 @@ $expectedDatabase = $argv[4];
 require $root . '/api/vendor/autoload.php';
 $config = \MyInvoice\Infrastructure\Config\Config::load($root);
 if ((string) $config->get('db.name') !== $expectedDatabase) { exit(10); }
-$container = \MyInvoice\Bootstrap::buildApp()->getContainer();
+$container = \MyInvoice\Bootstrap::buildContainer();
 $pdo = $container->get(\MyInvoice\Infrastructure\Database\Connection::class)->pdo();
 if ((string) $pdo->query('SELECT DATABASE()')->fetchColumn() !== $expectedDatabase) { exit(11); }
 file_put_contents($controlFile, json_encode(['ready' => true, 'connection_id' => (int) $pdo->query('SELECT CONNECTION_ID()')->fetchColumn()], JSON_THROW_ON_ERROR));

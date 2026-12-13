@@ -7,6 +7,7 @@ namespace MyInvoice\Repository\Payroll;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Payroll\Document\PayrollDocumentCryptoErasure;
+use MyInvoice\Service\Payroll\Personnel\PayrollPersonnelFileService;
 use MyInvoice\Service\Payroll\Retention\PayrollRetentionAssessment;
 use MyInvoice\Service\Payroll\Retention\PayrollRetentionService;
 use PDO;
@@ -66,6 +67,7 @@ final class PayrollErasureProposalRepository
         private readonly PayrollPersonAnonymizationRepository $anonymization,
         private readonly ActivityLogger $activityLogger,
         private readonly PayrollDocumentCryptoErasure $documentErasure,
+        private readonly PayrollPersonnelFileService $personnelFile,
     ) {}
 
     /**
@@ -466,9 +468,11 @@ final class PayrollErasureProposalRepository
             );
         }
 
-        $asOf = (string) $proposal['as_of'];
+        // Návrh s datem v budoucnosti (založený před zavedením kontroly v API) se
+        // posuzuje nejpozději k dnešku, aby lhůty nevypršely předčasně.
+        $asOf = min((string) $proposal['as_of'], substr($this->databaseNow(), 0, 10));
 
-        $summary = ['done' => 0, 'skipped_hold' => 0, 'skipped_changed' => 0];
+        $summary =['done' => 0, 'skipped_hold' => 0, 'skipped_changed' => 0];
 
         // Přeposouzení se dělá JEDNOU, uvnitř transakce, těsně před prvním zásahem.
         // Osoby jsou na sobě nezávislé, takže výmaz jedné posudek ostatních nemění —
@@ -596,7 +600,11 @@ final class PayrollErasureProposalRepository
             ];
         }
 
-        $counts = $action === PayrollRetentionAssessment::ACTION_ERASE
+        // Personální spis nemá zákonnou lhůtu, která by osobu držela: po
+        // uplynutí retence se odstraní celý dřív, než se osoba smaže nebo
+        // anonymizuje. Jinak by ji jeho stráž ve smazání držela napořád.
+        $counts = $this->personnelFile->purge($supplierId, $employeeId, $userId, $ip, (string) $userAgent);
+        $counts += $action === PayrollRetentionAssessment::ACTION_ERASE
             ? $this->deletion->delete($supplierId, $employeeId, $userId, $ip, $userAgent)
             : $this->anonymization->anonymize($supplierId, $employeeId, $userId, $ip, $userAgent);
 

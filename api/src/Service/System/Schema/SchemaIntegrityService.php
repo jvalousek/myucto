@@ -59,6 +59,8 @@ final class SchemaIntegrityService
                 => 'migrace starší řady, která z repozitáře zmizela; její změny nesou pozdější migrace',
             '1720_gopay_payout_account_no_default.sql'
                 => 'krátce vydaná a vrácená migrace; její efekt srovnává 1814_gopay_payout_account_default.sql',
+            '1897_card_clearing_removal.sql'
+                => 'krátce vydaná a vrácená migrace; smazané sloupce mezičlenu karet vrací 1898_card_clearing_restore.sql',
         ],
         'table' => [
             'bank_statement_owners'
@@ -244,7 +246,9 @@ final class SchemaIntegrityService
                 $current = $have['columns'][$column] ?? null;
                 if ($current === null) {
                     $findings[] = self::finding(self::STATUS_FAIL, 'column_missing', $object, (string) $definition, '');
-                } elseif ($current !== $definition) {
+                } elseif ($current !== $definition && !self::equivalentCompressedJsonDefault(
+                    (string) $column, (string) $definition, (string) $current, $want['checks'], $have['checks'],
+                )) {
                     $core = self::columnCore((string) $definition) !== self::columnCore((string) $current);
                     $findings[] = self::finding(
                         $core ? self::STATUS_FAIL : self::STATUS_WARN,
@@ -262,7 +266,7 @@ final class SchemaIntegrityService
                 self::diffNamed($name, 'index', (array) $want['indexes'], (array) $have['indexes'],
                     static fn (string $name, string $definition): bool => $name === 'PRIMARY' || str_starts_with($definition, 'UNIQUE ')),
                 self::diffNamed($name, 'foreign_key', (array) $want['foreign_keys'], (array) $have['foreign_keys'],
-                    static fn (): bool => true),
+                    static fn (): bool => true, sameObject: self::bothAutomaticForeignKeyNames(...)),
                 self::diffNamed($name, 'check', (array) $want['checks'], (array) $have['checks'],
                     static fn (): bool => true, changedIsFail: false),
             );
@@ -340,6 +344,7 @@ final class SchemaIntegrityService
         array $have,
         callable $missingIsFail,
         bool $changedIsFail = true,
+        ?\Closure $sameObject = null,
     ): array {
         $findings = [];
         $prefix = $table !== '' ? $table . '.' : '';
@@ -360,6 +365,9 @@ final class SchemaIntegrityService
             $renamedTo = array_search($definition, $extra, true);
             if ($renamedTo !== false) {
                 unset($extra[$renamedTo]);
+                if ($sameObject !== null && $sameObject($name, (string) $renamedTo)) {
+                    continue;
+                }
                 $findings[] = self::finding(self::STATUS_WARN, $kind . '_renamed', $prefix . $name, $name, (string) $renamedTo);
                 continue;
             }
@@ -375,10 +383,31 @@ final class SchemaIntegrityService
         return $findings;
     }
 
+    private static function bothAutomaticForeignKeyNames(string $expected, string $actual): bool
+    {
+        $automatic = static fn (string $name): bool => preg_match('/^(?:[0-9]+|.+_ibfk_[0-9]+)$/D', $name) === 1;
+
+        return $automatic($expected) && $automatic($actual);
+    }
+
     /** Typ a NULL/NOT NULL — část definice sloupce, jejíž změna mění, co jde uložit. */
     private static function columnCore(string $definition): string
     {
         return preg_match('/^(.*?) (NOT NULL|NULL)(?: |$)/', $definition, $m) === 1 ? $m[1] . ' ' . $m[2] : $definition;
+    }
+
+    private static function equivalentCompressedJsonDefault(string $column, string $expected, string $actual,
+        array $expectedChecks, array $actualChecks): bool
+    {
+        $definition = 'longtext /*M!100301 COMPRESSED*/ NOT NULL';
+        $withDefault = $definition . " DEFAULT ''";
+        if (!(($expected === $definition && $actual === $withDefault)
+            || ($expected === $withDefault && $actual === $definition))) {
+            return false;
+        }
+
+        $jsonCheck = 'json_valid(`' . $column . '`)';
+        return in_array($jsonCheck, $expectedChecks, true) && in_array($jsonCheck, $actualChecks, true);
     }
 
     /** @return array{severity:string,code:string,object:string,expected:string,actual:string} */

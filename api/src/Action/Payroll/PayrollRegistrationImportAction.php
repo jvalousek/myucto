@@ -19,7 +19,9 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *
  * Jen přihlášená relace: import zakládá osoby a zapisuje identifikátory ČSSZ,
  * stejně jako karta osoby, která je session-only. Použití navíc vyžaduje právo
- * na pracovní vztahy, protože vztahy zakládá, aktivuje a ukončuje.
+ * na pracovní vztahy, protože vztahy zakládá, aktivuje a ukončuje. Věty NEMPRI,
+ * HZUPN a OZUSPOJ zakládají případy dávek a záměry slevy, takže jejich zápis
+ * navíc vyžaduje právo `payroll.submissions` (náhled ho nevyžaduje).
  */
 final class PayrollRegistrationImportAction
 {
@@ -44,12 +46,45 @@ final class PayrollRegistrationImportAction
                 $this->environment($body),
                 $body['files'] ?? null,
                 $body['pairs'] ?? null,
+                $body['relation_types'] ?? null,
+                $body['terminations'] ?? null,
+                $body['received_on'] ?? null,
+                $body['stored_submissions'] ?? null,
+                self::mayAdvanceStart($request),
             );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
 
         return Json::ok($response, $preview);
+    }
+
+    /**
+     * Uložená měsíční hlášení předchozího programu, ze kterých jde ještě převzít
+     * mzdy bez nového nahrání souboru.
+     */
+    public function storedReports(Request $request, Response $response): Response
+    {
+        if (($error = $this->authorize($request, $response, false)) !== null) {
+            return $error;
+        }
+        try {
+            $environment = $this->environment($request->getQueryParams());
+            $reports = $this->imports->storedReports($this->currentSupplierId($request), $environment);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+
+        return Json::ok($response, ['stored_submissions' => $reports]);
+    }
+
+    /**
+     * Posun začátku vedení mezd jinde chrání právo na nastavení mezd
+     * ({@see PayrollActivationAction::advanceStart()}); import ho bez něj nenabídne ani neprovede.
+     */
+    private static function mayAdvanceStart(Request $request): bool
+    {
+        return RequestAuthorization::allows($request, 'payroll.settings', AccessLevel::WRITE);
     }
 
     public function apply(Request $request, Response $response): Response
@@ -80,9 +115,32 @@ final class PayrollRegistrationImportAction
                 ($body['apply_averages'] ?? false) === true,
                 ($body['auto_approve_changes'] ?? false) === true,
                 ($body['auto_approve_averages'] ?? false) === true,
+                ($body['apply_takeover'] ?? false) === true,
+                $body['relation_types'] ?? null,
+                $body['terminations'] ?? null,
+                $body['received_on'] ?? null,
+                // Podání dávek (NEMPRI, HZUPN) a záměry slevy (OZUSPOJ) jinde chrání
+                // právo ke správě podání; import je smí zapsat jen s ním.
+                RequestAuthorization::allows($request, 'payroll.submissions', AccessLevel::WRITE),
+                $body['stored_submissions'] ?? null,
+                ($body['advance_start'] ?? false) === true,
+                self::mayAdvanceStart($request),
             );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        $moved = $result['start_advance'] ?? null;
+        if (is_array($moved) && $moved['to'] !== null) {
+            $this->logger->log(
+                'payroll.activation.start_advanced',
+                $this->userId($request),
+                'payroll_module_state',
+                $supplierId,
+                ['from' => $moved['from'], 'to' => $moved['to'], 'last' => $moved['last'], 'source' => 'jmhz_import'],
+                $ip,
+                $request->getHeaderLine('User-Agent'),
+                $supplierId,
+            );
         }
         $this->logger->log(
             'payroll.registration_import.applied',
@@ -93,6 +151,12 @@ final class PayrollRegistrationImportAction
                 'environment' => $body['environment'] ?? null,
                 'opening_balances_saved' => $result['opening_balances']['saved'],
                 'averages_created' => $result['averages']['created'],
+                'takeover_months_saved' => $result['takeover']['saved'] ?? 0,
+                'stored_submissions' => is_array($body['stored_submissions'] ?? null) ? count($body['stored_submissions']) : 0,
+                'start_advanced_from' => is_array($moved) ? $moved['from'] : null,
+                'start_advanced_to' => is_array($moved) ? $moved['to'] : null,
+                'outcome' => $result['outcome'],
+                'unresolved' => count($result['unresolved']),
             ],
             $ip,
             $request->getHeaderLine('User-Agent'),
@@ -104,7 +168,7 @@ final class PayrollRegistrationImportAction
 
     private function authorize(Request $request, Response $response, bool $writesEmployments): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

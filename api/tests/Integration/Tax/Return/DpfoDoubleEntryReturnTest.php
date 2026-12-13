@@ -10,6 +10,7 @@ use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Tax\Return\DpfoReturnDataProvider;
+use MyInvoice\Service\Tax\Return\TaxReturnService;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -28,6 +29,7 @@ final class DpfoDoubleEntryReturnTest extends TestCase
     private Connection $db;
     private PostingService $posting;
     private DpfoReturnDataProvider $provider;
+    private TaxReturnService $returns;
     private AccountingPeriodRepository $periods;
 
     private int $supplierId = 0;
@@ -41,10 +43,11 @@ final class DpfoDoubleEntryReturnTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db       = $c->get(Connection::class);
             $this->posting  = $c->get(PostingService::class);
             $this->provider = $c->get(DpfoReturnDataProvider::class);
+            $this->returns  = $c->get(TaxReturnService::class);
             $this->periods  = $c->get(AccountingPeriodRepository::class);
             $seeder         = $c->get(ChartOfAccountsSeeder::class);
         } catch (\Throwable $e) {
@@ -88,6 +91,23 @@ final class DpfoDoubleEntryReturnTest extends TestCase
             }
             $this->db->close();
         }
+    }
+
+    /** Čtení přes API token koncept přiznání nezakládá; náhled v aplikaci ano. */
+    public function testReadWithoutSideEffectsDoesNotCreateDraft(): void
+    {
+        $count = fn (): int => (int) $this->db->pdo()
+            ->query('SELECT COUNT(*) FROM income_tax_returns WHERE supplier_id = ' . $this->supplierId)
+            ->fetchColumn();
+
+        $read = $this->returns->getReturn($this->supplierId, self::YEAR, 'fo', $this->userId, sideEffects: false);
+
+        self::assertSame('draft', $read['return']['status']);
+        self::assertSame(0, $read['return']['row_version']);
+        self::assertSame(0, $count(), 'Neuložený řádek: čtení nic nezapsalo.');
+
+        $this->returns->getReturn($this->supplierId, self::YEAR, 'fo', $this->userId);
+        self::assertSame(1, $count(), 'Náhled v aplikaci koncept založí jako dosud.');
     }
 
     public function testSection7DerivedFromProfitAndLoss(): void
@@ -147,6 +167,29 @@ final class DpfoDoubleEntryReturnTest extends TestCase
     }
 
     /**
+     * Rozpuštění účetní opravné položky (559) z minulého roku bez nové tvorby: obrat
+     * nedaňových účtů je záporný. Výdaje § 7 musí zůstat skutečnými daňovými náklady
+     * (518 200 000), základ 300 000 Kč = tržby − daňové náklady; rozpuštění se nezdaní
+     * (§ 23 odst. 3 písm. c) bod 3 ZDP) a reprezentace 513 se přičte zpět.
+     */
+    public function testReleaseOfNonDeductibleProvisionDoesNotDistortSection7(): void
+    {
+        $this->manual([['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00], ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00]], self::YEAR . '-03-01');
+        $this->manual([['account_code' => '518', 'side' => 'debit', 'amount' => 200000.00], ['account_code' => '321', 'side' => 'credit', 'amount' => 200000.00]], self::YEAR . '-04-01');
+        $this->manual([['account_code' => '513', 'side' => 'debit', 'amount' => 20000.00], ['account_code' => '221', 'side' => 'credit', 'amount' => 20000.00]], self::YEAR . '-05-01');
+        $this->manual([['account_code' => '391', 'side' => 'debit', 'amount' => 50000.00], ['account_code' => '559', 'side' => 'credit', 'amount' => 50000.00]], self::YEAR . '-06-01');
+
+        $result = $this->provider->gather($this->supplierId, self::YEAR);
+
+        self::assertEqualsWithDelta(500000.0, $result['s7_income'], 0.001);
+        self::assertEqualsWithDelta(200000.0, $result['s7_expenses'], 0.001);
+        self::assertEqualsWithDelta(300000.0, $result['s7_base'], 0.001);
+        $warnings = implode("\n", $result['warnings']);
+        self::assertStringContainsString('Nedaňové náklady (§25 ZDP, 20 000 Kč', $warnings);
+        self::assertStringContainsString('Rozpuštění účetních rezerv a opravných položek (50 000 Kč)', $warnings);
+    }
+
+    /**
      * REGRESE (nález N1): ruční položky §23 (manual_increase_items/manual_decrease_items,
      * stejné jako DPPO) se promítnou do §7 základu FO s podvojným účetnictvím.
      */
@@ -172,6 +215,66 @@ final class DpfoDoubleEntryReturnTest extends TestCase
         self::assertStringContainsString('Ruční položky', implode("\n", $result['warnings']));
     }
 
+    /**
+     * FO s účetnictvím: Příloha 1 nese roční úhrn čistého obratu (VetaT.kc_cisobr, § 1d
+     * odst. 2 ZoÚ) ze stejného výkazu zisku a ztráty jako DPPO (ke konci zdaňovacího
+     * roku), ř. 101/102 zůstávají prázdné. Zkušební EPO 8. 12. 2026 bez něj: „vedete
+     * účetnictví a není vyplněn roční úhrn čistého obratu". Tržby 602 = 500 000.
+     */
+    public function testNetTurnoverGoesToAppendix1(): void
+    {
+        $this->manual([
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+        $this->closePeriod();
+
+        $xml = (string) $this->returns->previewXml($this->supplierId, self::YEAR, 'fo')['xml'];
+
+        self::assertMatchesRegularExpression('/<VetaT [^>]*kc_cisobr="500000"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaT [^>]*uc_soust="2"/', $xml);
+        self::assertDoesNotMatchRegularExpression('/<VetaT [^>]*kc_prij7=/', $xml);
+    }
+
+    /** Rozběhnutý rok: výsledovka je k dnešku, roční úhrn čistého obratu se nepředstírá. */
+    public function testRunningYearDoesNotAnnualizeIncompleteTurnover(): void
+    {
+        $this->manual([
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+
+        $built = $this->returns->previewXml($this->supplierId, self::YEAR, 'fo');
+
+        self::assertDoesNotMatchRegularExpression('/kc_cisobr=/', (string) $built['xml']);
+        self::assertStringContainsString('není sestavena ke konci', implode("\n", $built['warnings']));
+    }
+
+    /**
+     * FO s účetnictvím: DPFDP7 nese rozvahu a výkaz zisku a ztráty (VetaUA/UB/UD) z účetního
+     * období roku ke konci období (ne k dnešku) a projde XSD.
+     */
+    public function testPreviewCarriesFinancialStatements(): void
+    {
+        $this->manual([
+            ['account_code' => '221', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+        $this->closePeriod();
+
+        $built = $this->returns->previewXml($this->supplierId, self::YEAR, 'fo');
+        $xml = (string) $built['xml'];
+
+        self::assertMatchesRegularExpression('/<VetaD [^>]*uv_vyhl="500"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaD [^>]*d_uv="31\.12\.' . self::YEAR . '"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUA [^>]*c_radku="1"[^>]*kc_netto="500"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUB [^>]*c_radku="55"[^>]*kc_sled="500"/', $xml);
+        // Mikro ÚJ: zkrácená rozvaha (uv_rozsah_rozv="M"), pasiva jen souhrnné řádky.
+        self::assertMatchesRegularExpression('/<VetaD [^>]*uv_rozsah_rozv="M"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUD [^>]*kc_sled="500"[^>]*c_radku="1"/', $xml);
+        self::assertNotSame('failed', $built['xsd_status'], implode(' | ', $built['warnings']));
+    }
+
     public function testClosingEntriesExcludedFromSection7(): void
     {
         // Provozní výnos 602 = 100 000; uzávěrkový převod 6xx→710 (source_type='closing')
@@ -195,6 +298,15 @@ final class DpfoDoubleEntryReturnTest extends TestCase
         self::assertEqualsWithDelta(100000.0, $result['s7_income'], 0.001, 'Uzávěrkový převod se z §7 vylučuje.');
     }
 
+    public function testYearLossFinalizesAndReopensWithoutInventingDppoPeriodProof(): void
+    {
+        $this->manual([['account_code'=>'518','side'=>'debit','amount'=>400000.00],['account_code'=>'321','side'=>'credit','amount'=>400000.00]],self::YEAR.'-06-01');
+        $draft=$this->returns->getReturn($this->supplierId,self::YEAR,'fo',$this->userId);self::assertGreaterThan(0,$draft['computed']['summary']['year_tax_loss']);
+        $final=$this->returns->finalize($this->supplierId,self::YEAR,'fo',$draft['return']['row_version'],$this->userId);self::assertSame('final',$final['return']['status']);
+        $q=$this->db->pdo()->prepare('SELECT period_proof_kind,period_proof_hash FROM tax_losses WHERE supplier_id=? AND taxpayer_type="fo" AND origin_year=?');$q->execute([$this->supplierId,self::YEAR]);self::assertSame(['period_proof_kind'=>null,'period_proof_hash'=>null],$q->fetch(PDO::FETCH_ASSOC));
+        self::assertSame('draft',$this->returns->reopen($this->supplierId,self::YEAR,'fo',$final['return']['row_version'],$this->userId)['return']['status']);
+    }
+
     /** @param list<array{account_code:string,side:string,amount:float}> $lines */
     private function manual(array $lines, string $date): int
     {
@@ -205,5 +317,12 @@ final class DpfoDoubleEntryReturnTest extends TestCase
             $lines,
             ['entry_date' => $date, 'posted_by' => $this->userId, 'user_id' => $this->userId],
         );
+    }
+
+    /** Přiznání se podává za uplynulý rok: uzavřené období má výkazy ke konci období. */
+    private function closePeriod(): void
+    {
+        $this->db->pdo()->prepare("UPDATE accounting_periods SET status = 'closed' WHERE supplier_id = ? AND fiscal_year = ?")
+            ->execute([$this->supplierId, self::YEAR]);
     }
 }

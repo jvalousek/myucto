@@ -262,8 +262,77 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
         self::assertSame(100_000, $result->cappedAssessmentBaseMinorUnits);
         self::assertSame(80_000, $result->people[0]->relationships[0]->cappedAssessmentBaseMinorUnits);
         self::assertSame(20_000, $result->people[0]->relationships[1]->cappedAssessmentBaseMinorUnits);
-        self::assertSame(7_100, $result->employeeContributionMinorUnits);
+        // Pojistné zaměstnance po vztazích (kontrola 118 JMHZ): 7,1 % z 800 Kč
+        // = 56,80 → 57 Kč, z 200 Kč = 14,20 → 15 Kč; osoba 72 Kč.
+        self::assertSame(5_700, $result->people[0]->relationships[0]->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(1_500, $result->people[0]->relationships[1]->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(7_200, $result->employeeContributionMinorUnits);
         self::assertSame(24_800, $result->employerContributionMinorUnits);
+    }
+
+    /**
+     * Souběh dvou účastných vztahů: měsíční hlášení vykazuje 10370 na
+     * formuláři každého vztahu a kontrola 118 ČSSZ chce 7,1 % z jeho 10477
+     * zaokrouhleno nahoru. Pojistné osoby je proto součet pojistného vztahů,
+     * ne jedno zaokrouhlení z úhrnu. Stejně tak sleva pracujícího
+     * důchodce (pokyny MPSV k 10487: u každého zaměstnání samostatně).
+     */
+    public function testConcurrentParticipatingRelationshipsRoundEmployeeContributionPerRelationship(): void
+    {
+        $result = $this->calculate([
+            $this->person(
+                'person-1',
+                [
+                    $this->relationship('hpp', SocialEmploymentKind::Employment, 4_000_100, 4_000_100),
+                    $this->relationship('dpc', SocialEmploymentKind::Dpc, 500_100, 500_100),
+                ],
+                0,
+                workingPensioner: SocialDiscountEvidence::Verified,
+            ),
+        ]);
+
+        $person = $result->people[0];
+        self::assertSame(SocialCalculationStatus::Calculated, $person->status);
+        [$dpc, $hpp] = $person->relationships;
+        self::assertSame('hpp', $hpp->relationshipId);
+        // 7,1 % z 40 001 Kč = 2 840,071 → 2 841; z 5 001 Kč = 355,071 → 356.
+        self::assertSame(284_100, $hpp->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(35_600, $dpc->employeeContributionBeforeDiscountMinorUnits);
+        // 6,5 % z 40 001 Kč = 2 600,065 → 2 601; z 5 001 Kč = 325,065 → 326.
+        self::assertSame(260_100, $hpp->workingPensionerDiscountMinorUnits);
+        self::assertSame(32_600, $dpc->workingPensionerDiscountMinorUnits);
+        self::assertSame(319_700, $person->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(292_700, $person->workingPensionerDiscountMinorUnits);
+        self::assertSame(27_000, $person->employeeContributionMinorUnits);
+        self::assertNull($person->contributionStep);
+        self::assertSame(4_000_100, $hpp->employeeContributionStep?->inputMinorUnits);
+        self::assertSame(27_000, $result->employeeContributionMinorUnits);
+        $json = $hpp->jsonSerialize();
+        self::assertSame(284_100, $json['employee_contribution_before_discount_minor_units']);
+        self::assertSame(24_000, $json['employee_contribution_minor_units']);
+    }
+
+    public function testSingleContributingRelationshipKeepsPersonCalculation(): void
+    {
+        $result = $this->calculate([
+            $this->person(
+                'person-1',
+                [
+                    $this->relationship('hpp', SocialEmploymentKind::Employment, 4_000_100, 4_000_100),
+                    $this->relationship('dpp', SocialEmploymentKind::Dpp, 300_000, 300_000),
+                ],
+                0,
+            ),
+        ]);
+
+        $person = $result->people[0];
+        [$dpp, $hpp] = $person->relationships;
+        self::assertSame('hpp', $hpp->relationshipId);
+        self::assertSame(284_100, $person->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(284_100, $hpp->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(0, $dpp->employeeContributionBeforeDiscountMinorUnits);
+        self::assertSame(0, $dpp->workingPensionerDiscountMinorUnits);
+        self::assertNotNull($person->contributionStep);
     }
 
     public function testAnnualMaximumWithMultipleRelationshipsRequiresExplicitAllocationOrder(): void
@@ -450,6 +519,61 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
     }
 
     /**
+     * OZUSPOJ-LAW-7a-3 / § 7a odst. 3 písm. d): zaměstnanec s postižením
+     * (odst. 1 písm. f) u zaměstnavatele na chráněném trhu práce slevu nemá.
+     */
+    public function testDisabledEmployeeOfAProtectedLaborMarketEmployerGetsNoDiscount(): void
+    {
+        $result = $this->discountedPerson(
+            1_000_000,
+            reason: SocialPartTimeDiscountReason::DisabledPerson,
+            protectedLaborMarket: true,
+        );
+
+        self::assertSame(0, $result->partTimeDiscountMinorUnits);
+        self::assertSame(
+            SocialPartTimeDiscountOutcome::ProtectedLaborMarket,
+            $result->people[0]->relationships[0]->partTimeEmployerDiscountOutcome,
+        );
+    }
+
+    /**
+     * OZUSPOJ-LAW-7a-3 / § 7a odst. 3 písm. e): zaměstnanec uvedený v měsíčním
+     * přehledu nákladů na náhrady mezd pro příspěvek v době částečné práce
+     * (§ 120e odst. 5 zákona o zaměstnanosti) slevu nemá, ať je důvod jakýkoli.
+     */
+    public function testEmployeeListedInThePartialWorkOverviewGetsNoDiscount(): void
+    {
+        foreach ([SocialPartTimeDiscountReason::Age55Plus, SocialPartTimeDiscountReason::DisabledPerson] as $reason) {
+            $result = $this->discountedPerson(1_000_000, reason: $reason, partialWork: true);
+
+            self::assertSame(0, $result->partTimeDiscountMinorUnits, $reason->value);
+            self::assertSame(
+                SocialPartTimeDiscountOutcome::PartialWorkContribution,
+                $result->people[0]->relationships[0]->partTimeEmployerDiscountOutcome,
+                $reason->value,
+            );
+        }
+        self::assertSame(50_000, $this->discountedPerson(1_000_000)->partTimeDiscountMinorUnits);
+    }
+
+    public function testProtectedLaborMarketDoesNotTouchOtherReasonsOrOrdinaryEmployers(): void
+    {
+        $ordinary = $this->discountedPerson(
+            1_000_000,
+            reason: SocialPartTimeDiscountReason::DisabledPerson,
+        );
+        self::assertSame(50_000, $ordinary->partTimeDiscountMinorUnits);
+
+        $otherReason = $this->discountedPerson(
+            1_000_000,
+            reason: SocialPartTimeDiscountReason::Age55Plus,
+            protectedLaborMarket: true,
+        );
+        self::assertSame(50_000, $otherReason->partTimeDiscountMinorUnits);
+    }
+
+    /**
      * Sjednaná týdenní doba není jen vstup posouzení § 7a odst. 2 — je to
      * jediný pramen položky 10373 měsíčního hlášení. Když ji výsledek nenese,
      * musela by ji příprava podání dopočítat odjinud.
@@ -500,6 +624,68 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
         self::assertSame(
             SocialPartTimeDiscountOutcome::AssessmentBaseAboveLimit,
             $result->people[0]->relationships[0]->partTimeEmployerDiscountOutcome,
+        );
+    }
+
+    /**
+     * 10373 je týdenní doba ze všech pracovních poměrů osoby dohromady,
+     * i z těch, ze kterých se sleva neuplatňuje. Výsledek ji nese u vztahu,
+     * ze kterého se sleva uplatňuje, jako týž úhrn, nad kterým rozhodl § 7a
+     * odst. 2; DPČ do něj nepatří.
+     */
+    public function testClaimedRelationshipCarriesTheWeeklyTimeOfAllEmployments(): void
+    {
+        $result = $this->calculate([
+            $this->person('person-1', [
+                $this->relationship(
+                    'hpp-1',
+                    SocialEmploymentKind::Employment,
+                    450_000,
+                    1_000_000,
+                    partTimeDiscount: SocialDiscountEvidence::Verified,
+                    allocationOrder: 1,
+                    assessableMillihours: 50_000,
+                    weeklyMillihours: 20_000,
+                ),
+                $this->relationship(
+                    'hpp-2',
+                    SocialEmploymentKind::Employment,
+                    450_000,
+                    500_000,
+                    allocationOrder: 2,
+                    assessableMillihours: 20_000,
+                    weeklyMillihours: 8_000,
+                ),
+                $this->relationship(
+                    'dpc',
+                    SocialEmploymentKind::Dpc,
+                    450_000,
+                    500_000,
+                    allocationOrder: 3,
+                    weeklyMillihours: 10_000,
+                ),
+            ]),
+        ]);
+
+        self::assertSame(SocialCalculationStatus::Calculated, $result->status, implode(', ', $result->issues));
+        $byId = [];
+        foreach ($result->people[0]->relationships as $relationship) {
+            $byId[$relationship->relationshipId] = $relationship;
+        }
+        $claimed = $byId['hpp-1'];
+        $other = $byId['hpp-2'];
+        self::assertSame(
+            SocialPartTimeDiscountOutcome::Applied,
+            $claimed->partTimeEmployerDiscountOutcome,
+        );
+        self::assertSame(
+            28_000,
+            $claimed->jsonSerialize()['part_time_discount_weekly_working_millihours_total'],
+        );
+        self::assertSame(20_000, $claimed->jsonSerialize()['agreed_weekly_working_millihours']);
+        self::assertArrayNotHasKey(
+            'part_time_discount_weekly_working_millihours_total',
+            $other->jsonSerialize(),
         );
     }
 
@@ -1063,6 +1249,8 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
         ?int $weeklyMillihours = null,
         ?int $employmentDays = null,
         ?SocialPartTimeDiscountReason $reason = null,
+        bool $protectedLaborMarket = false,
+        bool $partialWork = false,
     ): \MyInvoice\Service\Payroll\SocialInsurance\SocialInsuranceMonthResult {
         return $this->calculate([
             $this->person('person-1', [
@@ -1076,6 +1264,8 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
                     assessableMillihours: $assessableMillihours,
                     weeklyMillihours: $weeklyMillihours,
                     employmentDays: $employmentDays,
+                    protectedLaborMarket: $protectedLaborMarket,
+                    partialWork: $partialWork,
                 ),
             ]),
         ]);
@@ -1097,6 +1287,8 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
         ?int $employmentDays = null,
         ?int $monthDays = null,
         bool $workedHoursMissing = false,
+        bool $protectedLaborMarket = false,
+        bool $partialWork = false,
     ): SocialInsuranceRelationshipInput {
         return new SocialInsuranceRelationshipInput(
             $id,
@@ -1131,6 +1323,8 @@ final class SocialInsuranceMonthCalculatorTest extends TestCase
             $kind === SocialEmploymentKind::Employment
                 ? ($weeklyMillihours ?? 20_000)
                 : $weeklyMillihours,
+            $protectedLaborMarket,
+            $partialWork,
         );
     }
 

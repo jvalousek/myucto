@@ -2,39 +2,40 @@
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { reportsApi, type DphPriznaniPreview, type DphSettings, type DphTrendRow, type DphDraftsPrediction, type DphVariant, type DphCrossCheckDocument, type DphCrossCheckFinding, type DphCrossCheck343Reason } from '@/api/reports'
+import { reportsApi, type DphPriznaniPreview, type DphTrendRow, type DphDraftsPrediction, type DphVariant, type DphCrossCheckDocument, type DphCrossCheckFinding, type DphCrossCheck343Reason } from '@/api/reports'
 import { vatClearingApi, type VatClearingStatus } from '@/api/vatClearing'
 import { apiErrorMessage } from '@/api/errors'
 import { formatMoney, formatDate } from '@/composables/useFormat'
 import { useYearOptions } from '@/composables/useYearOptions'
+import { useVatReportPeriod } from '@/composables/useVatReportPeriod'
 import { ICONS, btnOutline, btnFilled } from '@/components/ui/buttonStyles'
 import { useAuthStore } from '@/stores/auth'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { downloadApiFile } from '@/utils/downloadFile'
 import DateInput from '@/components/ui/DateInput.vue'
+import PendingApprovalVatNotice from '@/components/reports/PendingApprovalVatNotice.vue'
+import CounterpartyDicVatNotice from '@/components/reports/CounterpartyDicVatNotice.vue'
+import VatBookSectionActions from '@/components/reports/VatBookSectionActions.vue'
+import DphCrossCheckDocumentLink from '@/components/reports/DphCrossCheckDocumentLink.vue'
+import SubmissionDeadlineCard from '@/components/reports/SubmissionDeadlineCard.vue'
 
 const { t, locale } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 
-const now = new Date()
-const year = ref(now.getFullYear())
-const month = ref(now.getMonth() + 1)
-
-const settings = ref<DphSettings | null>(null)
+const { year, month, periodOverride, effectivePeriod, settings, ready, settingsError, initialize } = useVatReportPeriod()
 const preview = ref<DphPriznaniPreview | null>(null)
+const loadedPeriod = ref<{ year: number; month: number; period: 'monthly' | 'quarterly' } | null>(null)
+function lineBookRoute(line: string) {
+  // Informativní korekce (ř. 33/34) nemají v Knize DPH vlastní oddíl dokladů.
+  if (!loadedPeriod.value || !/^(?:[1-8]|1[0-3]|2[0-6]|30|31|4[0-4]k?|47|50|51b?)$/.test(line)) return null
+  return { path: '/reports/dph-book', query: { ...loadedPeriod.value, dph_line: line, remember: '0' } }
+}
 const trend = ref<DphTrendRow[]>([])
 const draftsPrediction = ref<DphDraftsPrediction | null>(null)
-const loading = ref(false)
+const loading = ref(true)
 const error = ref('')
-
-// Period override (jinak default ze settings.vat_period)
-const periodOverride = ref<'monthly' | 'quarterly' | ''>('')
-const effectivePeriod = computed<'monthly' | 'quarterly'>(() => {
-  if (periodOverride.value) return periodOverride.value
-  return (settings.value?.vat_period as 'monthly' | 'quarterly') || 'monthly'
-})
 
 const isQuarterly = computed(() => effectivePeriod.value === 'quarterly')
 
@@ -50,32 +51,44 @@ const reason = ref('')
 const isAmendment = computed(() => variant.value === 'dodatecne' || variant.value === 'dodatecne_opravne')
 const amendmentReady = computed(() => !isAmendment.value || dZjist.value !== '')
 
+let loadSeq = 0
 async function loadAll() {
+  if (!ready.value) return
+  const seq = ++loadSeq
+  const requestedYear = year.value
+  const requestedMonth = month.value
+  const requestedPeriod = effectivePeriod.value
+  const requestedVariant = variant.value
+  const requestedDate = isAmendment.value ? dZjist.value : undefined
+  const requestedReason = isAmendment.value ? reason.value : undefined
   loading.value = true
   error.value = ''
   try {
-    const [s, tr, dp] = await Promise.all([
-      reportsApi.dphSettings(),
+    const [tr, dp] = await Promise.all([
       reportsApi.dphTrend(12),
-      reportsApi.dphDraftsPrediction(year.value, month.value, periodOverride.value || undefined).catch(() => null),
+      reportsApi.dphDraftsPrediction(requestedYear, requestedMonth, requestedPeriod).catch(() => null),
     ])
-    settings.value = s
+    if (seq !== loadSeq) return
     trend.value = tr
     draftsPrediction.value = dp
     // Dodatečné bez data zjištění nelze spočítat — počkáme, až uživatel datum zadá.
     if (amendmentReady.value) {
-      preview.value = await reportsApi.dphPreview(
-        year.value, month.value, periodOverride.value || undefined,
-        variant.value, isAmendment.value ? dZjist.value : undefined,
-        isAmendment.value ? reason.value : undefined,
+      const result = await reportsApi.dphPreview(
+        requestedYear, requestedMonth, requestedPeriod,
+        requestedVariant, requestedDate, requestedReason,
       )
+      if (seq === loadSeq) {
+        preview.value = result
+        loadedPeriod.value = { year: requestedYear, month: requestedMonth, period: result?.summary?.period_type ?? requestedPeriod }
+      }
     } else {
       preview.value = null
+      loadedPeriod.value = null
     }
   } catch (e) {
-    error.value = apiErrorMessage(e)
+    if (seq === loadSeq) error.value = apiErrorMessage(e)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -91,7 +104,7 @@ const clearingDone = ref('')
 async function loadClearing() {
   clearing.value = null
   clearingError.value = ''
-  if (!auth.canRead('accounting')) return
+  if (!ready.value || !auth.canRead('accounting')) return
   try {
     clearing.value = await vatClearingApi.status(year.value, month.value)
   } catch {
@@ -141,7 +154,16 @@ function setCrossCheckPage(finding: DphCrossCheckFinding, page: number) {
 }
 
 const blockingCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(f => f.blocking))
-const infoCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(f => !f.blocking))
+// Doklady ve schvalování má vlastní výpis s odkazy na doklad (PendingApprovalVatNotice);
+// do brány stažení (blockingCrossCheck) ale patří dál.
+const isPendingApproval = (f: DphCrossCheckFinding) => f.check.startsWith('pending_approval_')
+// DIČ protistrany v KH má také vlastní výpis (odkaz na doklad, převzetí údajů z karty).
+const isCounterpartyDic = (f: DphCrossCheckFinding) => f.check.startsWith('counterparty_dic_')
+const hasOwnNotice = (f: DphCrossCheckFinding) => isPendingApproval(f) || isCounterpartyDic(f)
+const pendingApprovalCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(isPendingApproval))
+const counterpartyDicCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(isCounterpartyDic))
+const blockingCrossCheckShown = computed(() => blockingCrossCheck.value.filter(f => !hasOwnNotice(f)))
+const infoCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(f => !f.blocking && !hasOwnNotice(f)))
 
 // Kontrola 343 — lidská věta ke kódu reason (01-UX P2: vždy věta, nikdy jen kód).
 // Exhaustivní Record: nová hodnota enumu bez věty = chyba vue-tsc.
@@ -189,14 +211,18 @@ function formatCrossAmount(value: number | null): string {
 }
 
 async function downloadXml() {
-  if (!preview.value) return
+  if (!ready.value || !preview.value || loading.value) return
   const acknowledge = blockingCrossCheck.value.length > 0
-    ? confirm(t('reports.dph.cross_check.confirm_download_anyway'))
+    ? confirm(blockingCrossCheckShown.value.length > 0
+      ? t('reports.dph.cross_check.confirm_download_anyway')
+      : counterpartyDicCrossCheck.value.some(f => f.blocking)
+        ? t('reports.counterparty_dic.confirm_download_anyway')
+        : t('reports.pending_approval.confirm_download_anyway'))
     : false
   if (blockingCrossCheck.value.length > 0 && !acknowledge) return
   try {
     await downloadApiFile(reportsApi.dphDownloadUrl(
-      year.value, month.value, periodOverride.value || undefined, acknowledge,
+      year.value, month.value, effectivePeriod.value, acknowledge,
       variant.value, isAmendment.value ? dZjist.value : undefined,
       isAmendment.value ? reason.value : undefined,
     ))
@@ -223,14 +249,14 @@ function setQuarter(q: number) {
 }
 
 const linesSorted = computed(() => {
-  if (!preview.value) return []
+  if (!ready.value || !preview.value || loading.value) return []
   return Object.entries(preview.value.summary.lines)
     .map(([line, data]) => ({ line, ...data }))
-    .sort((a, b) => Number(a.line) - Number(b.line))
+    .sort((a, b) => parseInt(a.line, 10) - parseInt(b.line, 10) || a.line.localeCompare(b.line))
 })
 
-const outputLines = computed(() => linesSorted.value.filter(l => Number(l.line) < 40))
-const inputLines = computed(() => linesSorted.value.filter(l => Number(l.line) >= 40))
+const outputLines = computed(() => linesSorted.value.filter(l => parseInt(l.line, 10) < 40))
+const inputLines = computed(() => linesSorted.value.filter(l => parseInt(l.line, 10) >= 40))
 
 // Vývoj DPH řazený sestupně dle data — nejnovější měsíc nahoře.
 const trendSorted = computed(() => [...trend.value].sort((a, b) => b.period.localeCompare(a.period)))
@@ -255,26 +281,32 @@ function formatMonthLabel(period: string): string {
   return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString('cs-CZ', { month: 'short', year: '2-digit' })
 }
 
-// Deadline countdown
-const daysToDeadline = computed(() => {
-  if (!preview.value?.summary.submission_deadline) return null
-  const deadline = new Date(preview.value.summary.submission_deadline)
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.ceil((deadline.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
-})
-
-watch([year, month, periodOverride, variant, dZjist, reason], () => {
+watch([ready, year, month, effectivePeriod, variant, dZjist, reason], () => {
+  if (!ready.value) {
+    ++loadSeq
+    preview.value = null
+    loadedPeriod.value = null
+    loading.value = !settingsError.value
+    return
+  }
   postFilingPage.value = 1
   clearingDone.value = ''
   for (const key of Object.keys(crossCheckPages)) delete crossCheckPages[key]
   void loadAll()
   void loadClearing()
 })
-onMounted(() => {
-  void loadAll()
-  void loadClearing()
+watch(settingsError, value => {
+  if (value) {
+    error.value = apiErrorMessage(value)
+    loading.value = false
+  }
 })
+function retrySettings() {
+  loading.value = true
+  error.value = ''
+  void initialize()
+}
+onMounted(() => { void initialize() })
 </script>
 
 <template>
@@ -293,12 +325,12 @@ onMounted(() => {
       <div class="flex items-center gap-2 flex-wrap">
         <!-- Period toggle (override settings.vat_period) -->
         <div class="flex rounded-md border border-neutral-300 overflow-hidden text-sm">
-          <button type="button" @click="periodOverride = 'monthly'"
+          <button type="button" :disabled="!ready" @click="periodOverride = 'monthly'"
             :class="effectivePeriod === 'monthly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="px-3 h-9 cursor-pointer">
             {{ t('reports.dph.monthly') }}
           </button>
-          <button type="button" @click="periodOverride = 'quarterly'"
+          <button type="button" :disabled="!ready" @click="periodOverride = 'quarterly'"
             :class="effectivePeriod === 'quarterly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="px-3 h-9 cursor-pointer border-l border-neutral-300">
             {{ t('reports.dph.quarterly') }}
@@ -306,14 +338,14 @@ onMounted(() => {
         </div>
 
         <!-- Quarter picker pokud quarterly, jinak month -->
-        <select v-if="isQuarterly" :value="currentQuarter" @change="setQuarter(Number(($event.target as HTMLSelectElement).value))"
+        <select :disabled="!ready" v-if="isQuarterly" :value="currentQuarter" @change="setQuarter(Number(($event.target as HTMLSelectElement).value))"
           class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
           <option v-for="q in quarterOptions" :key="q" :value="q">Q{{ q }}</option>
         </select>
-        <select v-else v-model.number="month" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+        <select v-else :disabled="!ready" v-model.number="month" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
           <option v-for="(label, i) in monthOptions" :key="i + 1" :value="i + 1">{{ label }}</option>
         </select>
-        <select v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+        <select :disabled="!ready" v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
           <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>
         </select>
         <button v-if="auth.canRead('reports.export')" type="button" @click="downloadXml" :disabled="loading || !preview"
@@ -355,8 +387,12 @@ onMounted(() => {
       {{ t('common.loading') }}…
     </div>
 
-    <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-500 rounded-md p-3 text-sm">
-      {{ error }}
+    <div v-else-if="error" class="bg-danger-50 border border-danger-500/40 text-danger-500 rounded-md p-3 text-sm flex flex-wrap items-center gap-3">
+      <span>{{ error }}</span>
+      <button v-if="settingsError" type="button" @click="retrySettings" :class="btnOutline('neutral')">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
+        {{ t('common.retry') }}
+      </button>
     </div>
 
     <div v-else-if="preview" class="space-y-4">
@@ -376,7 +412,7 @@ onMounted(() => {
         <ul class="list-disc list-inside">
           <li v-for="d in pagedPostFilingDocs" :key="d.source + d.invoice_id">
             <span class="font-mono">{{ d.doc_number ?? ('#' + d.invoice_id) }}</span>
-            — {{ formatMoney(d.total, 'CZK') }}
+            - {{ formatMoney(d.total, 'CZK') }}
             <span class="text-xs text-neutral-500">({{ t('reports.dph.post_filing.changed_at') }}: {{ d.updated_at }})</span>
           </li>
         </ul>
@@ -387,8 +423,7 @@ onMounted(() => {
         {{ t('reports.dph.post_filing.legacy_snapshot_warning') }}
       </div>
 
-      <!-- Interní doklad zúčtování DPH (migrace 1332) — 343.100/343.200 → 343.900.
-           Primární spouštěč je PODÁNÍ přiznání; tady je náhled a ruční přepočet. -->
+      <!-- Náhled a ruční přepočet interního dokladu zúčtování DPH. -->
       <div v-if="clearing && clearing.freshness !== 'not_applicable'"
         class="rounded-md border p-3 text-sm space-y-2"
         :class="clearing.freshness === 'ok'
@@ -406,13 +441,21 @@ onMounted(() => {
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-xs">
-          <div>{{ t('reports.dph.clearing.output_vat') }} ({{ clearing.accounts.output }}): {{ formatMoney(clearing.output_vat, 'CZK') }}</div>
-          <div>{{ t('reports.dph.clearing.input_vat') }} ({{ clearing.accounts.input }}): {{ formatMoney(clearing.input_vat, 'CZK') }}</div>
+          <div v-for="direction in (['output', 'input'] as const)" :key="direction">
+            {{ direction === 'output' ? t('reports.dph.clearing.output_vat') : t('reports.dph.clearing.input_vat') }}:
+            {{ formatMoney(direction === 'output' ? clearing.output_vat : clearing.input_vat, 'CZK') }}
+            <dl class="mt-1">
+              <div v-for="account in clearing.accounts_detail.filter(account => account.direction === direction)" :key="account.account_code" class="flex flex-wrap gap-x-2">
+                <dt>{{ account.account_code }}</dt>
+                <dd>{{ formatMoney(account.amount, 'CZK') }}</dd>
+              </div>
+            </dl>
+          </div>
           <div class="font-semibold">{{ t('reports.dph.clearing.settlement') }} ({{ clearing.accounts.settlement }}): {{ formatMoney(clearing.settlement, 'CZK') }}</div>
         </div>
 
         <p v-if="clearing.freshness === 'stale' && clearing.posted" class="text-xs">
-          {{ t('reports.dph.clearing.stale_hint', {
+          {{ clearing.posted.settlement === clearing.settlement ? t('reports.dph.clearing.stale_accounts_hint') : t('reports.dph.clearing.stale_hint', {
             posted: formatMoney(clearing.posted.settlement, 'CZK'),
             fresh: formatMoney(clearing.settlement, 'CZK'),
           }) }}
@@ -425,10 +468,13 @@ onMounted(() => {
             at: formatDate(clearing.run.computed_at),
           }) }}
           <template v-if="clearing.run.submission_id">
-            — {{ t('reports.dph.clearing.linked_submission', { id: clearing.run.submission_id, variant: clearing.run.submission_variant ?? '?' }) }}
+            - {{ t('reports.dph.clearing.linked_submission', { id: clearing.run.submission_id, variant: clearing.run.submission_variant ?? '?' }) }}
           </template>
         </p>
 
+        <p v-if="clearing.writable && clearing.writable_lock_exception" class="text-xs" data-testid="clearing-lock-exception">
+          {{ t('reports.dph.clearing.lock_exception') }}
+        </p>
         <p v-if="!clearing.writable" class="text-xs font-medium">
           {{ t('reports.dph.clearing.blocked.' + (clearing.writable_reason ?? 'period_not_open')) }}
         </p>
@@ -462,9 +508,11 @@ onMounted(() => {
       </div>
 
       <!-- Křížová kontrola DPHDP3↔KH↔SH↔343 (C8') -->
-      <div v-if="blockingCrossCheck.length > 0" class="bg-danger-50 border border-danger-500/40 rounded-md p-3 text-sm text-danger-700 space-y-3">
+      <PendingApprovalVatNotice :findings="pendingApprovalCrossCheck" />
+      <CounterpartyDicVatNotice :findings="counterpartyDicCrossCheck" @changed="loadAll" />
+      <div v-if="blockingCrossCheckShown.length > 0" class="bg-danger-50 border border-danger-500/40 rounded-md p-3 text-sm text-danger-700 space-y-3">
         <strong>{{ t('reports.dph.cross_check.title') }}</strong>
-        <div v-for="f in blockingCrossCheck" :key="f.check" class="border-t border-danger-500/20 pt-2 first:border-0 first:pt-0">
+        <div v-for="f in blockingCrossCheckShown" :key="f.check" class="border-t border-danger-500/20 pt-2 first:border-0 first:pt-0">
           <div class="font-medium">{{ f.label }}</div>
           <div class="mt-0.5">{{ f.note }}</div>
           <div class="mt-1 font-mono text-xs">
@@ -473,7 +521,7 @@ onMounted(() => {
           </div>
           <ul v-if="f.documents.length > 0" class="mt-1 list-disc list-inside">
             <li v-for="d in pagedCrossCheckDocuments(f)" :key="d.invoice_id + d.source">
-              {{ d.doc_number ?? ('#' + d.invoice_id) }} — {{ formatCrossAmount(d.declared) }} vs {{ formatCrossAmount(d.counter) }}<template v-if="d.reason"> — <span :title="d.reason">{{ reasonText(d) }}</span></template>
+              <DphCrossCheckDocumentLink :document="d" /> - {{ formatCrossAmount(d.declared) }} vs {{ formatCrossAmount(d.counter) }}<template v-if="d.reason"> — <span :title="d.reason">{{ reasonText(d) }}</span></template>
             </li>
           </ul>
           <PaginationBar embedded :page="crossCheckPage(f)" :per-page="documentPageSize" :total="f.documents.length" @update:page="setCrossCheckPage(f, $event)" />
@@ -487,7 +535,7 @@ onMounted(() => {
             <div class="mt-0.5">{{ f.note }}</div>
             <ul class="mt-1 list-disc list-inside">
               <li v-for="d in pagedCrossCheckDocuments(f)" :key="d.invoice_id + d.source">
-                {{ d.doc_number ?? ('#' + d.invoice_id) }} — {{ formatCrossAmount(d.declared) }} vs {{ formatCrossAmount(d.counter) }}<template v-if="d.reason"> — <span :title="d.reason">{{ reasonText(d) }}</span></template>
+                <DphCrossCheckDocumentLink :document="d" /> - {{ formatCrossAmount(d.declared) }} vs {{ formatCrossAmount(d.counter) }}<template v-if="d.reason"> — <span :title="d.reason">{{ reasonText(d) }}</span></template>
               </li>
             </ul>
             <PaginationBar embedded :page="crossCheckPage(f)" :per-page="documentPageSize" :total="f.documents.length" @update:page="setCrossCheckPage(f, $event)" />
@@ -497,7 +545,7 @@ onMounted(() => {
             <div class="mt-0.5">{{ findingNote(f) }}</div>
             <ul v-if="f.documents.length > 0" class="mt-1 list-disc list-inside">
               <li v-for="d in pagedCrossCheckDocuments(f)" :key="d.invoice_id + d.source">
-                {{ d.doc_number ?? ('#' + d.invoice_id) }}
+                <DphCrossCheckDocumentLink :document="d" />
               </li>
             </ul>
             <PaginationBar embedded :page="crossCheckPage(f)" :per-page="documentPageSize" :total="f.documents.length" @update:page="setCrossCheckPage(f, $event)" />
@@ -534,18 +582,8 @@ onMounted(() => {
           </div>
         </div>
         <!-- Deadline countdown -->
-        <div v-if="preview.summary.submission_deadline" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-          <div class="text-xs uppercase tracking-wide text-neutral-500 font-medium mb-1">{{ t('reports.dph.deadline') }}</div>
-          <div class="text-xl font-bold font-mono"
-            :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-900'">
-            {{ preview.summary.submission_deadline }}
-          </div>
-          <div class="text-xs mt-1"
-            :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-500'">
-            <template v-if="daysToDeadline !== null && daysToDeadline >= 0">{{ t('reports.dph.deadline_in', { n: daysToDeadline }) }}</template>
-            <template v-else-if="daysToDeadline !== null">{{ t('reports.dph.deadline_passed', { n: Math.abs(daysToDeadline) }) }}</template>
-          </div>
-        </div>
+        <SubmissionDeadlineCard v-if="preview.summary.submission_deadline"
+          :deadline="preview.summary.submission_deadline" :filed-at="preview.summary.filed_at" />
       </div>
 
       <!-- Predikce DPH pro zvolené období (zahrnuje vystavené i koncepty) -->
@@ -597,7 +635,7 @@ onMounted(() => {
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-success-500"></span>{{ t('reports.dph.vat_input') }}</span>
           </div>
         </header>
-        <table class="w-full text-xs">
+        <div class="max-md:overflow-x-auto"><table class="w-full text-xs">
           <thead class="bg-neutral-50 text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-20">{{ t('reports.dph.line') }}</th>
@@ -625,7 +663,7 @@ onMounted(() => {
               </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- DPH na výstupu -->
@@ -635,13 +673,14 @@ onMounted(() => {
         </header>
         <EmptyState v-if="outputLines.length === 0" dense accent="neutral" icon="doc"
           :title="t('reports.dph.no_output_lines')" />
-        <table v-else class="w-full text-sm">
+        <div v-else class="max-md:overflow-x-auto"><table class="w-full text-sm">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-16">{{ t('reports.dph.line') }}</th>
               <th class="text-left px-3 py-2">{{ t('reports.dph.description') }}</th>
               <th class="text-right px-3 py-2">{{ t('reports.dph.base') }}</th>
               <th class="text-right px-5 py-2">{{ t('reports.dph.vat') }}</th>
+              <th class="w-12 px-3 py-2 text-right"><span class="sr-only">{{ t('common.actions') }}</span></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-100">
@@ -650,9 +689,12 @@ onMounted(() => {
               <td class="px-3 py-2.5 text-neutral-700">{{ l.label }}</td>
               <td class="px-3 py-2.5 text-right font-mono">{{ formatMoney(l.base, 'CZK') }}</td>
               <td class="px-5 py-2.5 text-right font-mono">{{ formatMoney(l.vat, 'CZK') }}</td>
+              <td class="w-12 px-3 py-2.5 text-right">
+                <VatBookSectionActions :to="lineBookRoute(l.line)" :label="t('reports.dph_book.open_line_beside', { line: l.line })" />
+              </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- DPH na vstupu -->
@@ -662,13 +704,14 @@ onMounted(() => {
         </header>
         <EmptyState v-if="inputLines.length === 0" dense accent="neutral" icon="doc"
           :title="t('reports.dph.no_input_lines')" />
-        <table v-else class="w-full text-sm">
+        <div v-else class="max-md:overflow-x-auto"><table class="w-full text-sm">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-16">{{ t('reports.dph.line') }}</th>
               <th class="text-left px-3 py-2">{{ t('reports.dph.description') }}</th>
               <th class="text-right px-3 py-2">{{ t('reports.dph.base') }}</th>
               <th class="text-right px-5 py-2">{{ t('reports.dph.vat') }}</th>
+              <th class="w-12 px-3 py-2 text-right"><span class="sr-only">{{ t('common.actions') }}</span></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-100">
@@ -677,9 +720,12 @@ onMounted(() => {
               <td class="px-3 py-2.5 text-neutral-700">{{ l.label }}</td>
               <td class="px-3 py-2.5 text-right font-mono">{{ formatMoney(l.base, 'CZK') }}</td>
               <td class="px-5 py-2.5 text-right font-mono">{{ formatMoney(l.vat, 'CZK') }}</td>
+              <td class="w-12 px-3 py-2.5 text-right">
+                <VatBookSectionActions :to="lineBookRoute(l.line)" :label="t('reports.dph_book.open_line_beside', { line: l.line })" />
+              </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- Tip -->

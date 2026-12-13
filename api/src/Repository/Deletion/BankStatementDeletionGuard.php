@@ -68,6 +68,25 @@ final class BankStatementDeletionGuard extends ForeignKeyDeletionGuard
                     ['table' => 'bank_transaction_imports', 'column' => 'original_statement_id'],
                 ],
             ],
+            'unit_payment_evidence' => [
+                'message' => 'Výpis nelze smazat, protože %d vazeb jeho pohybů patří do plateb jednotek. Zkontrolujte evidenci plateb jednotek.',
+                'references' => [
+                    [
+                        'table' => 'unit_payment_sources', 'column' => 'bank_transaction_id',
+                        'via' => [
+                            'table' => 'bank_transactions', 'column' => 'id',
+                            'parent_column' => 'statement_id', 'parent_table' => 'bank_statements',
+                        ],
+                    ],
+                    [
+                        'table' => 'unit_payment_workflows', 'column' => 'bank_transaction_id',
+                        'via' => [
+                            'table' => 'bank_transactions', 'column' => 'id',
+                            'parent_column' => 'statement_id', 'parent_table' => 'bank_statements',
+                        ],
+                    ],
+                ],
+            ],
             'payroll_payment_evidence' => [
                 'message' => 'Výpis nelze smazat — %d jeho položek je použito jako doklad o vyplacení '
                     . 'mezd. Nejdřív to spárování zrušte v Mzdy → Platby, teprve pak půjde výpis smazat.',
@@ -88,6 +107,16 @@ final class BankStatementDeletionGuard extends ForeignKeyDeletionGuard
         $counts = $this->countBlockers($supplierId, $statementId);
         if ($counts !== []) {
             return new DeletionConflict('has_dependencies', self::describe($counts), $counts);
+        }
+        $euroPayments = $this->db->pdo()->prepare('SELECT COUNT(*) FROM bank_transactions bt
+            JOIN other_item_allocations a ON a.bank_transaction_id = bt.id AND a.supplier_id = ?
+            WHERE bt.statement_id = ? AND a.fx_entry_id IS NOT NULL');
+        $euroPayments->execute([$supplierId, $statementId]);
+        $paymentCount = (int) $euroPayments->fetchColumn();
+        if ($paymentCount > 0) {
+            return new DeletionConflict('has_dependencies',
+                sprintf('Výpis obsahuje podklady k %d eurovým úhradám v účetním deníku a je součástí jejich historie.', $paymentCount),
+                ['other_item_euro_payments' => $paymentCount]);
         }
 
         $release = $this->release->deletionBlockers($supplierId, $statementId);

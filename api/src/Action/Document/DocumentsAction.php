@@ -112,7 +112,7 @@ final class DocumentsAction
             return Json::error($response, 'not_found', 'Dokument nenalezen.', 404);
         }
         $doc['tags']        = $this->tags->tagsForDocument($id);
-        $doc['links']       = $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request));
+        $doc['links']       = $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request), self::hiddenLinkTypes($request));
         $doc['attachments'] = $this->documents->listChildren($id, $sid, $viewer);
         $doc['breadcrumb']  = $this->breadcrumb($sid, $doc['folder_id']);
         if ($doc['doc_type'] === 'zfo') {
@@ -237,7 +237,17 @@ final class DocumentsAction
         if (mb_strlen($q) < 2) {
             return Json::ok($response, ['documents' => [], 'query' => $q]);
         }
-        return Json::ok($response, ['documents' => $this->documents->search($sid, $q, $this->viewer($request)), 'query' => $q]);
+        // Cesta ke složce, ať jde v našeptávači poznat, který z podobně pojmenovaných dokumentů je který.
+        $paths = [];
+        $docs = array_map(function (array $doc) use ($sid, &$paths): array {
+            $folderId = $doc['folder_id'] !== null ? (int) $doc['folder_id'] : null;
+            if ($folderId !== null && !array_key_exists($folderId, $paths)) {
+                $paths[$folderId] = implode(' / ', array_column($this->breadcrumb($sid, $folderId), 'name'));
+            }
+            $doc['folder_path'] = $folderId !== null ? $paths[$folderId] : null;
+            return $doc;
+        }, $this->documents->search($sid, $q, $this->viewer($request)));
+        return Json::ok($response, ['documents' => $docs, 'query' => $q]);
     }
 
     /** GET /api/documents/by-entity/{type}/{id} */
@@ -248,6 +258,22 @@ final class DocumentsAction
         $eid = (int) ($args['id'] ?? 0);
         if (!in_array($type, DocumentLinkRepository::ENTITY_TYPES, true)) {
             return Json::error($response, 'bad_entity', 'Neplatný typ entity.', 400);
+        }
+        if ($type === 'other_item') {
+            if (!RequestAuthorization::allows($request, 'other_items', AccessLevel::READ)) {
+                return Json::error($response, 'forbidden', 'Chybí oprávnění k ostatním položkám.', 403);
+            }
+            if (!$this->links->entityBelongsToSupplier($type, $eid, $sid)) {
+                return Json::error($response, 'not_found', 'Propojená entita nenalezena.', 404);
+            }
+        }
+        if ($type === 'internal_document') {
+            if (!RequestAuthorization::allows($request, 'accounting', AccessLevel::READ)) {
+                return Json::error($response, 'forbidden', 'Chybí oprávnění k účetnictví.', 403);
+            }
+            if (!$this->links->entityBelongsToSupplier($type, $eid, $sid)) {
+                return Json::error($response, 'not_found', 'Propojená entita nenalezena.', 404);
+            }
         }
         return Json::ok($response, ['documents' => $this->documents->listByEntity($sid, $type, $eid, $this->viewer($request))]);
     }
@@ -272,13 +298,19 @@ final class DocumentsAction
         if (!in_array($type, DocumentLinkRepository::ENTITY_TYPES, true) || $eid <= 0) {
             return Json::error($response, 'bad_entity', 'Neplatná vazba.', 400);
         }
+        if ($type === 'other_item' && !RequestAuthorization::allows($request, 'other_items', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění k ostatním položkám.', 403);
+        }
+        if ($type === 'internal_document' && !RequestAuthorization::allows($request, 'accounting.journal.write', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění k interním dokladům.', 403);
+        }
         // Ověř, že cílová entita patří aktuálnímu dodavateli — jinak by vznikla
         // dangling/cizí vazba (read-back je sice scoped, ale nezakládáme smetí).
         if (!$this->links->entityBelongsToSupplier($type, $eid, $sid)) {
             return Json::error($response, 'not_found', 'Propojená entita nenalezena.', 404);
         }
         $this->links->attach($sid, $id, $type, $eid);
-        return Json::ok($response, ['links' => $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request))]);
+        return Json::ok($response, ['links' => $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request), self::hiddenLinkTypes($request))]);
     }
 
     /** DELETE /api/documents/{id}/links {entity_type, entity_id} */
@@ -293,8 +325,14 @@ final class DocumentsAction
         $q = $request->getQueryParams();
         $type = (string) ($body['entity_type'] ?? $q['entity_type'] ?? '');
         $eid = (int) ($body['entity_id'] ?? $q['entity_id'] ?? 0);
+        if ($type === 'other_item' && !RequestAuthorization::allows($request, 'other_items', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění k ostatním položkám.', 403);
+        }
+        if ($type === 'internal_document' && !RequestAuthorization::allows($request, 'accounting.journal.write', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění k interním dokladům.', 403);
+        }
         $this->links->detach($sid, $id, $type, $eid);
-        return Json::ok($response, ['links' => $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request))]);
+        return Json::ok($response, ['links' => $this->links->linksForDocument($id, $sid, self::redactedLinkTypes($request), self::hiddenLinkTypes($request))]);
     }
 
     /**
@@ -306,6 +344,15 @@ final class DocumentsAction
     private static function redactedLinkTypes(Request $request): array
     {
         return RequestAuthorization::allows($request, 'cash', AccessLevel::READ) ? [] : ['cash_document'];
+    }
+
+    /** Ostatní položky a interní doklady bez práva čtení neodhalují ani existenci vazby. */
+    private static function hiddenLinkTypes(Request $request): array
+    {
+        return array_values(array_filter([
+            RequestAuthorization::allows($request, 'other_items', AccessLevel::READ) ? null : 'other_item',
+            RequestAuthorization::allows($request, 'accounting', AccessLevel::READ) ? null : 'internal_document',
+        ]));
     }
 
     /** GET /api/documents/trash */
@@ -430,6 +477,26 @@ final class DocumentsAction
         $folderIds = array_values(array_filter(array_map('intval', (array) ($body['folder_ids'] ?? []))));
         if ($ids === [] && $folderIds === []) {
             return Json::error($response, 'no_ids', 'Nebyly vybrány žádné položky.', 400);
+        }
+
+        // Jedna trasa, víc operací: každá vyžaduje TOTÉŽ právo jako její
+        // jednotlivá podoba (přesun, smazání, úprava štítků v detailu).
+        $permission = match ($action) {
+            'move' => 'documents.move',
+            'delete' => 'documents.delete',
+            'tag' => 'documents',
+            default => null,
+        };
+        if ($permission !== null
+            && !RequestAuthorization::allows($request, $permission, AccessLevel::WRITE)
+        ) {
+            return Json::error(
+                $response,
+                'forbidden_permission',
+                'Pro tuto hromadnou akci nemáte oprávnění.',
+                403,
+                ['permission' => $permission, 'required_level' => 'write'],
+            );
         }
 
         $userId = $this->userId($request);

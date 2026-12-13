@@ -2,6 +2,9 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import WorkspaceLayoutToggle from '@/components/workspace/WorkspaceLayoutToggle.vue'
+import WorkspaceWindowButton from '@/components/workspace/WorkspaceWindowButton.vue'
+import WorkspaceFavoritesButton from '@/components/workspace/WorkspaceFavoritesButton.vue'
+import WorkspaceReloadButton from '@/components/workspace/WorkspaceReloadButton.vue'
 import WorkspaceNavLink from '@/components/workspace/WorkspaceNavLink.vue'
 
 interface QuickAction {
@@ -14,6 +17,8 @@ const props = defineProps<{
   quickActions: QuickAction[]
   manualHref: string
   placement: 'above' | 'below'
+  /** Úsporný režim lišty: přepínač panelů jako jedno tlačítko s nabídkou. */
+  compactLayout?: boolean
 }>()
 
 const { t } = useI18n()
@@ -24,7 +29,12 @@ watch(() => props.manualHref, () => { open.value = false })
 
 <template>
   <div class="items-center gap-1 text-sm">
-    <WorkspaceLayoutToggle />
+    <div class="mr-1 flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100/80 p-0.5 shadow-inner ring-1 ring-neutral-200/80" role="group" :aria-label="t('favorites.group_label')">
+      <WorkspaceFavoritesButton class="h-7! hover:bg-surface!" />
+      <WorkspaceReloadButton class="h-7! hover:bg-surface!" />
+      <WorkspaceWindowButton class="h-7! hover:bg-surface!" />
+    </div>
+    <WorkspaceLayoutToggle :compact="compactLayout" />
 
     <div v-if="quickActions.length > 0" class="relative">
       <button
@@ -57,6 +67,7 @@ watch(() => props.manualHref, () => { open.value = false })
             v-for="action in quickActions"
             :key="action.to"
             :to="action.to"
+            fresh
             class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700"
             @click="open = false"
           >

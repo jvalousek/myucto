@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { IsdsDirectAccess, IsdsStoredAccess } from './isdsAccess'
 import { downloadApiFile } from '@/utils/downloadFile'
 
 /**
@@ -150,6 +151,7 @@ export interface OutboxSubmission {
   agenda_code: string
   recipient_id: number | null
   recipient_box_id: string | null
+  isds_sender_box_id?: string | null
   subject: string
   artifact_kind: 'payroll_submission' | 'tax_submission' | 'document'
   artifact_id: number
@@ -181,6 +183,8 @@ export interface OutboxSubmission {
   last_error_message: string | null
   row_version: number
   created_at: string
+  /** Úřad výsledek zpracování neposílá, povinnost splňuje samo dodání do schránky. */
+  settles_on_delivery?: boolean
   /**
    * Smí zrušená zpráva zmizet nadobro? Server ji doplňuje JEN u zrušených
    * řádků — jinde je `undefined`, protože se tam mazat nedá vůbec.
@@ -238,6 +242,12 @@ export interface InboxMessage {
   sender_ident: string | null
   classification: InboxClassification
   matched_outbox_id: number | null
+  /** Podání, ke kterému zpráva patří; vrací jen seznam příchozích zpráv. */
+  matched_outbox_subject?: string | null
+  matched_outbox_artifact_kind?: string | null
+  matched_outbox_artifact_id?: number | null
+  matched_payroll_submission_id?: number | null
+  matched_payroll_period_start?: string | null
   document_id: number | null
   signature_status: 'unverified' | 'trusted'
   delivered_at: string | null
@@ -259,6 +269,91 @@ export interface InboxMessage {
   sender_is_public_authority?: boolean | null
   delivery_resolved_at?: string | null
   delivery_note?: string | null
+  /** Kategorie zprávy (migrace 1982); starší instalace pole nevrací. */
+  category_id?: number | null
+  category_source?: 'auto' | 'rule' | 'manual' | null
+  category_code?: InboxCategoryCode | null
+  category_name?: string | null
+  direction?: 'received' | 'sent' | null
+  read_at?: string | null
+  read_by?: number | null
+  attachment_count?: number
+  sender_ref_number?: string | null
+  recipient_ref_number?: string | null
+  recipient_ident?: string | null
+}
+
+export type InboxCategoryCode =
+  | 'tax_office'
+  | 'social_security'
+  | 'health_insurance'
+  | 'courts_enforcement'
+  | 'public_authority'
+  | 'business_partners'
+  | 'isds_system'
+  | 'own_submissions'
+  | 'other'
+
+export interface InboxCategory {
+  id: number
+  /** Systémová kategorie; `null` = vlastní kategorie uživatele. */
+  code: InboxCategoryCode | null
+  /** Vlastní název; `null` = výchozí překlad podle `code`. */
+  name: string | null
+  sort_order: number
+  is_system: boolean
+}
+
+export type InboxRuleField = 'sender_box' | 'sender_name' | 'subject'
+
+export interface InboxCategoryRule {
+  id: number
+  category_id: number
+  match_field: InboxRuleField
+  pattern: string
+  origin: 'auto' | 'user'
+  created_by: number | null
+  created_at: string
+}
+
+export interface InboxCategoryOverview {
+  categories: InboxCategory[]
+  rules: InboxCategoryRule[]
+}
+
+export interface InboxBrowseParams {
+  visibility?: 'active' | 'hidden' | 'all'
+  q?: string
+  category?: number
+  sender?: string
+  classification?: InboxClassification
+  direction?: 'received' | 'sent'
+  read?: 'read' | 'unread'
+  attachments?: '1'
+  sort?: 'delivered' | 'sender' | 'subject' | 'category'
+  order?: 'asc' | 'desc'
+  year?: number
+  month?: number
+  limit?: number
+  offset?: number
+}
+
+export interface InboxBrowseResult {
+  items: InboxMessage[]
+  total: number
+  years?: number[]
+  limit: number
+  offset: number
+  state: InboxPollState | null
+  /** Bez migrace 1982 server kategorie ani počty nevrací. */
+  categories?: InboxCategory[]
+  facets?: {
+    categories: Array<{ category_id: number | null; count: number; unread: number }>
+    directions: { received: number; sent: number }
+    classifications: Partial<Record<InboxClassification, number>>
+    unread: number
+  }
+  senders?: Array<{ box_id: string; name: string | null; count: number }>
 }
 
 /**
@@ -506,6 +601,8 @@ export interface InboxPollResult {
   failed: number
   unclassified: number
   error?: string | null
+  /** Doručenky odeslaných zpráv stažené ve stejné relaci; `null`, když se nestáhly. */
+  receipts?: { attached: number; pending: number; failed: number } | null
 }
 
 export interface MobileKeyInboxStart {
@@ -552,6 +649,21 @@ export interface MobileKeyOutboxConfirmBatch {
   state: number
   description: string
   results: MobileKeyBatchItemResult[] | null
+  /**
+   * Relace ponechaná po odeslání k dotažení doručenek (5 minut). `null` =
+   * nic neodešlo nebo relaci ponechat nešlo — doručenky se pak načtou ručně.
+   */
+  receipt_session?: MobileKeyReceiptSession | null
+}
+
+export interface MobileKeyReceiptSession {
+  session_token: string
+  expires_at: string
+}
+
+/** Dotažení doručenek v ponechané relaci; `session_open` = má smysl zkusit znovu. */
+export interface ReceiptSessionResult extends ReceiptBatchResult {
+  session_open: boolean
 }
 
 /**
@@ -706,14 +818,11 @@ export const dataBoxApi = {
       { environment },
     ).then(r => r.data),
 
-  /**
-   * Odeslání jménem a heslem. Heslo jde jen tímhle requestem do ISDS a nikam
-   * se neukládá — proto se pokaždé zadává znovu.
-   */
-  passwordSend: (id: number, environment: string, username: string, password: string) =>
+  /** Odeslání jednorázovými údaji nebo výslovně potvrzeným uloženým přístupem. */
+  passwordSend: (id: number, environment: string, access: IsdsDirectAccess) =>
     api.post<{ result: { row: OutboxSubmission; dispatched: boolean } }>(
       `/submissions/outbox/${id}/password-send`,
-      { environment, username, password },
+      { environment, ...access },
     ).then(r => r.data.result),
 
   /** Odeslání systémovým certifikátem; `authorized` je vědomé potvrzení uživatele. */
@@ -723,8 +832,23 @@ export const dataBoxApi = {
       { environment, authorized: true },
     ).then(r => r.data.result),
 
-  resolve: (id: number, environment: string) =>
-    api.post<OutboxSubmission>(`/submissions/outbox/${id}/resolve`, { environment }).then(r => r.data),
+  /** Vyžádá SMS kód k odeslání; heslo přežije do druhého kroku jen v krátkém šifrovaném flow. */
+  smsSendStart: (id: number, environment: string, username: string, password: string) =>
+    api.post<SmsInboxStart>(`/submissions/outbox/${id}/sms/start`, {
+      environment,
+      username,
+      password,
+    }).then(r => r.data),
+
+  /** Ověří SMS kód a v téže relaci podání odešle. */
+  smsSendComplete: (id: number, environment: string, flowToken: string, smsCode: string) =>
+    api.post<{ result: { row: OutboxSubmission; dispatched: boolean } }>(
+      `/submissions/outbox/${id}/sms/complete`,
+      { environment, flow_token: flowToken, sms_code: smsCode },
+    ).then(r => r.data.result),
+
+  resolve: (id: number, environment: string, access?: IsdsStoredAccess) =>
+    api.post<OutboxSubmission>(`/submissions/outbox/${id}/resolve`, { environment, ...access }).then(r => r.data),
 
   cancel: (id: number) =>
     api.post<OutboxSubmission>(`/submissions/outbox/${id}/cancel`, {}).then(r => r.data),
@@ -782,6 +906,10 @@ export const dataBoxApi = {
   gatewayStartPayroll: (id: number) =>
     api.post<GatewayStart>(`/payroll/submissions/isds-gateway/outbox/${id}`, {}).then(r => r.data),
 
+  /** Brána pro daňové podání zařazené z Daně → Podání (oprávnění reports.submit). */
+  gatewayStartTax: (id: number) =>
+    api.post<GatewayStart>(`/reports/submissions/isds-gateway/outbox/${id}`, {}).then(r => r.data),
+
   gatewayCapabilities: () =>
     api.get<{ items: IsdsGatewayCapability[] }>('/submissions/gateway/capability')
       .then(r => r.data.items),
@@ -798,6 +926,12 @@ export const dataBoxApi = {
 
   gatewayCompletePayroll: (appToken: string, sessionId: string) =>
     api.post<GatewayComplete>('/payroll/submissions/isds-gateway/callback', {
+      app_token: appToken,
+      session_id: sessionId,
+    }).then(r => r.data),
+
+  gatewayCompleteTax: (appToken: string, sessionId: string) =>
+    api.post<GatewayComplete>('/reports/submissions/isds-gateway/callback', {
       app_token: appToken,
       session_id: sessionId,
     }).then(r => r.data),
@@ -836,6 +970,54 @@ export const dataBoxApi = {
     }).then(r => r.data),
 
   /**
+   * Příchozí zprávy s kategoriemi, filtry, hledáním a řazením. Starší server
+   * nové parametry ignoruje a vrátí jen `items`/`total` bez počtů.
+   */
+  browseInbox: (environment: string, params: InboxBrowseParams) =>
+    api.get<InboxBrowseResult>('/submissions/inbox', {
+      params: { environment, ...params },
+    }).then(r => r.data),
+
+  inboxCategories: () =>
+    api.get<InboxCategoryOverview>('/submissions/inbox/categories').then(r => r.data),
+
+  createInboxCategory: (name: string) =>
+    api.post<InboxCategoryOverview>('/submissions/inbox/categories', { name }).then(r => r.data),
+
+  /** `name: null` vrátí systémové kategorii výchozí název. */
+  renameInboxCategory: (id: number, name: string | null) =>
+    api.put<InboxCategoryOverview>(`/submissions/inbox/categories/${id}`, { name }).then(r => r.data),
+
+  deleteInboxCategory: (id: number) =>
+    api.delete<InboxCategoryOverview>(`/submissions/inbox/categories/${id}`).then(r => r.data),
+
+  createInboxRule: (categoryId: number, matchField: InboxRuleField, pattern: string) =>
+    api.post<InboxCategoryOverview>('/submissions/inbox/category-rules', {
+      category_id: categoryId,
+      match_field: matchField,
+      pattern,
+    }).then(r => r.data),
+
+  updateInboxRule: (id: number, categoryId: number) =>
+    api.put<InboxCategoryOverview>(`/submissions/inbox/category-rules/${id}`, { category_id: categoryId })
+      .then(r => r.data),
+
+  deleteInboxRule: (id: number) =>
+    api.delete<InboxCategoryOverview>(`/submissions/inbox/category-rules/${id}`).then(r => r.data),
+
+  /** Ruční přeřazení; `applyToSender` založí pravidlo pro schránku odesílatele. */
+  assignInboxCategory: (id: number, categoryId: number, applyToSender: boolean) =>
+    api.post<{ item: InboxMessage }>(`/submissions/inbox/${id}/category`, {
+      category_id: categoryId,
+      apply_to_sender: applyToSender,
+    }).then(r => r.data.item),
+
+  markAllInboxRead: (params: Record<string, unknown>) =>
+    api.post<{ updated: number }>('/submissions/inbox/read-all', null, { params }).then(r => r.data.updated),
+  markInboxRead: (id: number, read: boolean) =>
+    api.post<{ item: InboxMessage }>(`/submissions/inbox/${id}/read`, { read }).then(r => r.data.item),
+
+  /**
    * Zpracovat uloženou zprávu znovu. Nesahá na síť — pracuje s originálem,
    * který je v aplikaci uložený, takže se kvůli tomu nemusí znovu vybírat
    * schránka (což je právní úkon).
@@ -867,11 +1049,10 @@ export const dataBoxApi = {
       { environment, acknowledged: true },
     ).then(r => r.data),
 
-  pollInboxWithPassword: (environment: string, username: string, password: string) =>
+  pollInboxWithPassword: (environment: string, access: IsdsDirectAccess) =>
     api.post<InboxPollResult>('/submissions/inbox/poll/password', {
       environment,
-      username,
-      password,
+      ...access,
       acknowledged: true,
     }).then(r => r.data),
 
@@ -925,6 +1106,39 @@ export const dataBoxApi = {
       environment,
     }).then(r => r.data),
 
+  /** Dávka jménem a heslem: jedno zadání údajů pro všechna vybraná podání. */
+  passwordSendBatch: (outboxIds: number[], environment: string, access: IsdsDirectAccess) =>
+    api.post<{ results: MobileKeyBatchItemResult[] }>('/submissions/outbox/password-send-batch', {
+      outbox_ids: outboxIds,
+      environment,
+      ...access,
+    }).then(r => r.data.results),
+
+  /** Dávka systémovým certifikátem; `authorized` je vědomé potvrzení za celou dávku. */
+  certificateSendBatch: (outboxIds: number[], environment: string) =>
+    api.post<{ results: MobileKeyBatchItemResult[] }>('/submissions/outbox/certificate-send-batch', {
+      outbox_ids: outboxIds,
+      environment,
+      authorized: true,
+    }).then(r => r.data.results),
+
+  /** SMS kód pro dávku; přihlášení není vázané na jedno podání. */
+  smsSendStartBatch: (environment: string, username: string, password: string) =>
+    api.post<SmsInboxStart>('/submissions/outbox/sms/start-batch', {
+      environment,
+      username,
+      password,
+    }).then(r => r.data),
+
+  /** Ověří SMS kód a v jedné relaci odešle všechna vybraná podání. */
+  smsSendCompleteBatch: (outboxIds: number[], environment: string, flowToken: string, smsCode: string) =>
+    api.post<{ results: MobileKeyBatchItemResult[] }>('/submissions/outbox/sms/complete-batch', {
+      outbox_ids: outboxIds,
+      environment,
+      flow_token: flowToken,
+      sms_code: smsCode,
+    }).then(r => r.data.results),
+
   /**
    * Dodejky ke VŠEM odeslaným zprávám, které je ještě nemají, v jednom
    * přihlášení certifikátem.
@@ -942,11 +1156,20 @@ export const dataBoxApi = {
     ).then(r => r.data),
 
   /** Dávka v relaci otevřené jménem a heslem; údaje se nikam neukládají. */
-  downloadReceiptsBatchWithPassword: (environment: string, username: string, password: string) =>
+  /**
+   * Doručenky odeslaných zpráv v relaci Mobilního klíče, kterou uživatel
+   * potvrdil při odeslání. Novou relaci nikdy nezakládá; `finish` ji ukončí.
+   */
+  downloadReceiptsInMobileKeySession: (sessionToken: string, environment: string, finish = false) =>
+    api.post<ReceiptSessionResult>('/submissions/outbox/receipts/download/mobile-key/session', {
+      session_token: sessionToken,
+      environment,
+      finish,
+    }).then(r => r.data),
+  downloadReceiptsBatchWithPassword: (environment: string, access: IsdsDirectAccess) =>
     api.post<ReceiptBatchResult>('/submissions/outbox/receipts/download/password', {
       environment,
-      username,
-      password,
+      ...access,
     }).then(r => r.data),
 
   /** Vyžádá SMS kód pro dávkové stažení dodejek. */
@@ -1019,10 +1242,10 @@ export const dataBoxApi = {
    * Není to vyzvednutí schránky — ptáme se na NAŠI odeslanou zprávu, takže se
    * tím nic nedoručuje a žádná lhůta nezačíná běžet.
    */
-  downloadReceipt: (id: number, environment: string) =>
+  downloadReceipt: (id: number, environment: string, access?: IsdsStoredAccess) =>
     api.post<ReceiptUploadResult>(
       `/submissions/outbox/${id}/receipt/download`,
-      { environment },
+      { environment, ...access },
     ).then(r => r.data),
 
   /** Totéž v relaci potvrzené Mobilním klíčem; zahajuje ji `startMobileKeyOutbox`. */

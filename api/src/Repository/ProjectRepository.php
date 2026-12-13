@@ -11,6 +11,24 @@ final class ProjectRepository
 {
     public function __construct(private readonly Connection $db) {}
 
+    private function saveBillingTemplate(int $id, int $supplierId, array $data): void
+    {
+        $current = $this->db->pdo()->prepare('SELECT p.billing_template_id, cur.code FROM projects p JOIN currencies cur ON cur.id = p.currency_id WHERE p.id = ?');
+        $current->execute([$id]);
+        $project = $current->fetch(PDO::FETCH_ASSOC);
+        $templateId = array_key_exists('billing_template_id', $data) ? $data['billing_template_id'] : ($project['billing_template_id'] ?? null);
+        if ($templateId !== null) {
+            if (!filter_var($templateId, FILTER_VALIDATE_INT) || (int) $templateId <= 0) {
+                throw new \InvalidArgumentException('Cenové ujednání nepatří aktuální firmě.');
+            }
+            $templateId = (int) $templateId;
+            $template = (new WorkReportBillingTemplateRepository($this->db))->find($templateId, $supplierId);
+            if ($template === null) throw new \InvalidArgumentException('Cenové ujednání nepatří aktuální firmě.');
+            if ($template['currency'] !== $project['code']) throw new \InvalidArgumentException('Měna cenového ujednání se liší od měny zakázky.');
+        }
+        $this->db->pdo()->prepare('UPDATE projects SET billing_template_id = ? WHERE id = ?')->execute([$templateId, $id]);
+    }
+
     public function find(int $id): ?array
     {
         $stmt = $this->db->pdo()->prepare(
@@ -38,7 +56,7 @@ final class ProjectRepository
             'SELECT p.id, p.name, p.status, p.currency_id, cur.code AS currency,
                     p.hourly_rate, p.payment_due_days, p.payment_due_unit, p.project_number,
                     p.contract_number, p.budget_total, p.budget_yearly, p.budget_monthly,
-                    p.default_revenue_category_id, p.billing_emails_mode, p.archived_at
+                    p.default_revenue_category_id, p.billing_template_id, p.billing_emails_mode, p.archived_at
                FROM projects p
                JOIN currencies cur ON cur.id = p.currency_id
               WHERE p.client_id = ?
@@ -49,7 +67,7 @@ final class ProjectRepository
         return array_map(fn (array $r) => $this->cast($r), $rows);
     }
 
-    public function listAll(array $filters = [], int $page = 1, int $perPage = 50, string $sort = 'name'): array
+    public function listAll(array $filters = [], int $page = 1, int $perPage = 50, string $sort = 'name', bool $includeInvoices = true): array
     {
         $where = ['p.archived_at IS NULL'];
         $params = [];
@@ -73,6 +91,8 @@ final class ProjectRepository
         $stmt->execute($params);
         $total = (int) $stmt->fetchColumn();
 
+        if (!$includeInvoices && in_array($sort, ['revenue', 'last_activity'], true)) $sort = 'name';
+
         // Whitelist řazení (defense proti SQLi přes user input)
         $orderBy = match ($sort) {
             'revenue'       => 'revenue DESC, p.name',
@@ -83,16 +103,15 @@ final class ProjectRepository
 
         $offset = max(0, ($page - 1) * $perPage);
         // Cache `project_revenue_cache` per měnu projektu (přepočítáváno přes StatsRecomputer)
+        $invoiceColumns = $includeInvoices ? ', COALESCE(prc.revenue, 0) AS revenue, prc.last_invoice_date, COALESCE(prc.invoice_count, 0) AS invoice_count' : '';
+        $invoiceJoin = $includeInvoices ? 'LEFT JOIN project_revenue_cache prc ON prc.project_id = p.id AND prc.currency_id = p.currency_id' : '';
         $sql = "SELECT p.*, c.company_name AS client_company_name,
                        c.main_email AS client_main_email,
-                       cur.code AS currency,
-                       COALESCE(prc.revenue, 0) AS revenue,
-                       prc.last_invoice_date,
-                       COALESCE(prc.invoice_count, 0) AS invoice_count
+                       cur.code AS currency $invoiceColumns
                   FROM projects p
                   JOIN clients   c   ON c.id   = p.client_id
                   JOIN currencies cur ON cur.id = p.currency_id
-             LEFT JOIN project_revenue_cache prc ON prc.project_id = p.id AND prc.currency_id = p.currency_id
+                  $invoiceJoin
                  WHERE $whereSql
                  ORDER BY $orderBy
                  LIMIT ? OFFSET ?";
@@ -109,7 +128,8 @@ final class ProjectRepository
         $emailsByProject = $this->billingEmailsForMany(array_map(static fn (array $r) => (int) $r['id'], $rows));
 
         return [
-            'data' => array_map(function (array $r) use ($emailsByProject) {
+            'data' => array_map(function (array $r) use ($emailsByProject, $includeInvoices) {
+                if (!$includeInvoices) unset($r['revenue'], $r['last_invoice_date'], $r['invoice_count']);
                 $r = $this->cast($r);
                 $r['billing_emails'] = $emailsByProject[(int) $r['id']] ?? [];
                 return $r;
@@ -163,6 +183,7 @@ final class ProjectRepository
             ]);
             $id = (int) $pdo->lastInsertId();
 
+            $this->saveBillingTemplate($id, $supplierId, $data);
             $this->saveBillingEmails($id, $data['billing_emails'] ?? []);
 
             $pdo->commit();
@@ -174,12 +195,39 @@ final class ProjectRepository
     }
 
     /**
+     * Částečný update (#113): klíč, který v payloadu chybí, převezme uloženou hodnotu;
+     * null / "" ji smaže. `$current` = řádek z {@see find()}. Fakturační e-maily se
+     * nedoplňují — update() je bez klíče `billing_emails` vůbec nepřepisuje.
+     */
+    public function mergeWithStored(array $current, array $data): array
+    {
+        foreach ([
+            'name', 'payment_due_days', 'payment_due_unit', 'project_number', 'contract_number',
+            'budget_total', 'budget_yearly', 'budget_monthly', 'hourly_rate', 'status',
+            'requires_work_report_approval', 'note', 'billing_emails_mode',
+        ] as $key) {
+            if (!array_key_exists($key, $data) && array_key_exists($key, $current)) {
+                $data[$key] = $current[$key];
+            }
+        }
+        if (!array_key_exists('currency_id', $data) && !array_key_exists('currency', $data)) {
+            $data['currency_id'] = $current['currency_id'] ?? null;
+        }
+        return $data;
+    }
+
+    /**
      * Vrací počet vydaných faktur, do kterých byla doplněna výchozí kategorie tržby
      * (backfill při nastavení/změně default_revenue_category_id). 0 = žádný backfill.
      */
     public function update(int $id, array $data): int
     {
         $pdo = $this->db->pdo();
+        $stored = $this->find($id);
+        $writeBillingEmails = array_key_exists('billing_emails', $data);
+        if ($stored !== null) {
+            $data = $this->mergeWithStored($stored, $data);
+        }
         // Supplier lookup pro currency scope + aktuální default kategorie tržby (přes client projektu — nemění se)
         $stmt = $pdo->prepare('SELECT c.supplier_id, p.default_revenue_category_id
                                  FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.id = ?');
@@ -222,7 +270,10 @@ final class ProjectRepository
                 $id,
             ]);
 
-            $this->saveBillingEmails($id, $data['billing_emails'] ?? []);
+            $this->saveBillingTemplate($id, $supplierId, $data);
+            if ($writeBillingEmails) {
+                $this->saveBillingEmails($id, is_array($data['billing_emails']) ? $data['billing_emails'] : []);
+            }
 
             // Backfill: doplnit nově nastavenou kategorii do vydaných faktur zakázky,
             // které kategorii nemají vyplněnou (revenue_category_id IS NULL).

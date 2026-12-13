@@ -3,6 +3,8 @@ import { mount, shallowMount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import type { ChartAccount } from '@/api/accounting'
 import type { BankTransaction } from '@/api/bank'
+import type { TablePrefsCtrl } from '@/composables/useTablePrefs'
+import { bankAppearanceKey } from '../bankAppearance'
 
 const m = vi.hoisted(() => ({
   listAccounts: vi.fn(),
@@ -10,10 +12,11 @@ const m = vi.hoisted(() => ({
   aiAvailability: vi.fn(),
   postTransaction: vi.fn(),
   createRule: vi.fn(),
+  createJournalNote: vi.fn(),
 }))
 
 vi.mock('@/api/accounting', () => ({
-  accountingApi: { listAccounts: m.listAccounts },
+  accountingApi: { listAccounts: m.listAccounts, createJournalNote: m.createJournalNote },
 }))
 
 vi.mock('@/api/bankPosting', () => ({
@@ -30,8 +33,21 @@ vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn() }),
 }))
 
+vi.mock('@/components/bank/useBankJournalNavigation', () => ({
+  useBankJournalNavigation: () => ({ cashTarget: () => null, entryTarget: () => null, open: vi.fn(), href: () => '' }),
+}))
 vi.mock('@/composables/useHotkey', () => ({ useHotkey: () => {} }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: () => true }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true, canWrite: () => true }) }))
+// Řádek pohybu se ptá na vazby SVJ jen u známé firmy; test žádnou nemá.
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: null }) }))
+// Dimenze (Firma → Dimenze) jsou u firmy vypnuté — řádek pohybu je nevykreslí.
+vi.mock('@/composables/useDimensions', () => ({
+  useDimensions: () => ({
+    enabled: { value: false }, canEdit: { value: false }, documentTypes: { value: [] },
+    valueById: { value: new Map() }, typeById: { value: new Map() },
+    load: () => Promise.resolve(), valueLabel: () => '', pathOf: () => [],
+  }),
+}))
 
 vi.mock('@/composables/useFormat', () => ({
   formatMoney: (v: number) => String(v),
@@ -94,10 +110,18 @@ function tx(amount: number): BankTransaction {
   } as BankTransaction
 }
 
-async function open(amount: number) {
+async function open(amount: number, currency = 'CZK', appearance?: TablePrefsCtrl) {
+  const movement = currency === 'EUR'
+    ? { ...tx(amount), currency, amount_czk: amount * 25, fx_rate: 25 }
+    : tx(amount)
   const wrapper = mount(PostTransactionModal, {
-    props: { tx: tx(amount), currency: 'CZK' },
-    global: { stubs: { AutomationBadge: true, ConfidenceLabel: true, RuleForm: true, RuleTemplatesModal: true } },
+    props: { tx: movement, currency },
+    global: {
+      provide: appearance ? {
+        [bankAppearanceKey as symbol]: appearance,
+      } : {},
+      stubs: { AutomationBadge: true, ConfidenceLabel: true, RuleForm: true, RuleTemplatesModal: true },
+    },
   })
   await flushPromises()
   return wrapper
@@ -120,6 +144,19 @@ describe('PostTransactionModal — našeptávač účtů', () => {
     m.aiAvailability.mockResolvedValue({ available: false })
     m.postTransaction.mockReset()
     m.createRule.mockReset().mockResolvedValue({ rule: { id: 10 } })
+  })
+
+  it('pole účtů MD a Dal jsou zarovnaná doleva jako zbytek formuláře', async () => {
+    const wrapper = await open(10)
+    expect(wrapper.get('[data-test="posting-debit"]').classes()).toContain('text-left')
+    expect(wrapper.get('[data-test="posting-credit"]').classes()).toContain('text-left')
+  })
+
+  it('nápověda k saldokontnímu účtu se zalamuje, i když dialog leží v buňce s nowrap a text-right', async () => {
+    const wrapper = await open(10)
+    const hint = wrapper.get('[data-test="posting-debit"]').element.closest('.overflow-y-auto') as HTMLElement
+    expect(hint.classList.contains('whitespace-normal')).toBe(true)
+    expect(hint.classList.contains('text-left')).toBe(true)
   })
 
   it('prefills matched invoice accounts from the backend preview, including bank analytic', async () => {
@@ -152,6 +189,39 @@ describe('PostTransactionModal — našeptávač účtů', () => {
     expect(submit().attributes('disabled')).toBeUndefined()
   })
 
+  it('přepne vzhled rozepsaného zaúčtování a uchová účty i poznámku až do potvrzení', async () => {
+    const density = ref<'comfortable' | 'compact'>('comfortable')
+    const appearance = { density, setDensity: (mode: typeof density.value) => { density.value = mode } } as TablePrefsCtrl
+    m.postTransaction.mockResolvedValue({ journal_entry_id: 1, document_no: 'TEST' })
+    m.createJournalNote.mockResolvedValue({})
+    const wrapper = await open(10, 'CZK', appearance)
+    const modal = wrapper.get('[data-test="bank-posting-modal"]')
+    const debit = modal.get('[data-test="posting-debit"]')
+    const credit = modal.get('[data-test="posting-credit"]')
+    const note = modal.get('[data-test="post-note"]')
+    await debit.setValue('221.100')
+    await credit.setValue('518')
+    await note.setValue('Rozepsaná poznámka k účtování')
+
+    const toggle = modal.get('[data-test="document-density-toggle"] button')
+    await toggle.trigger('click')
+    expect(density.value).toBe('compact')
+    expect(modal.attributes('data-document-density')).toBe('compact')
+    expect(modal.get('[data-test="post-note"]').element).toBe(note.element)
+    expect((note.element as HTMLTextAreaElement).value).toBe('Rozepsaná poznámka k účtování')
+    expect(m.postTransaction).not.toHaveBeenCalled()
+
+    await toggle.trigger('click')
+    expect(modal.attributes('data-document-density')).toBe('comfortable')
+    const submit = modal.findAll('button').find(button => button.text() === 'bank.posting.action_post')!
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+    await flushPromises()
+    expect(m.postTransaction).toHaveBeenCalledWith(1, expect.objectContaining({ debit_account_code: '221.100', credit_account_code: '518' }))
+    expect(m.createJournalNote).toHaveBeenCalledWith(1, 'Rozepsaná poznámka k účtování')
+    wrapper.unmount()
+  })
+
   it('allows manual accounts when the preview cannot yet resolve the bank analytic', async () => {
     m.previewTransaction.mockResolvedValue({ bank_account_code: null, matched: false, lines: [], resolved: false, reason: null })
     m.postTransaction.mockResolvedValue({ journal_entry_id: 1, document_no: 'TEST' })
@@ -163,6 +233,87 @@ describe('PostTransactionModal — našeptávač účtů', () => {
     expect(submit.attributes('disabled')).toBeUndefined()
     await submit.trigger('click')
     expect(m.postTransaction).toHaveBeenCalledWith(1, expect.objectContaining({ debit_account_code: '221', credit_account_code: '518' }))
+  })
+
+  it('zobrazí kód i hlášku API při chybě ručního zaúčtování EUR', async () => {
+    const error = { code: 'same_account', message: 'Účet MD a účet Dal se musí lišit.' }
+    m.postTransaction.mockRejectedValue({ response: { data: { error } } })
+    const wrapper = await open(10, 'EUR')
+    await wrapper.get('[data-test="posting-credit"]').setValue('518')
+    await wrapper.findAll('button').find(b => b.text() === 'bank.posting.action_post')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain(error.code)
+    expect(wrapper.get('[role="alert"]').text()).toContain(error.message)
+    expect(wrapper.emitted('posted')).toBeUndefined()
+  })
+
+  it('zobrazí důvod selhání automatické kontace z náhledu', async () => {
+    m.previewTransaction.mockResolvedValue({
+      bank_account_code: '221', matched: true, lines: [], resolved: true,
+      reason: 'missing_exchange_rate', message: 'Pro EUR chybí kurz k datu pohybu.',
+    })
+    const wrapper = await open(10, 'EUR')
+    expect(wrapper.get('[role="alert"]').text()).toContain('missing_exchange_rate')
+    expect(wrapper.get('[role="alert"]').text()).toContain('Pro EUR chybí kurz k datu pohybu.')
+  })
+
+  it('předvyplní dvojici, pokud oba řádky nesou stejný kurz a nominál jako pohyb', async () => {
+    const trace = { amount: 250, currency_code: 'EUR', fx_rate: 25, amount_foreign: 10 }
+    m.previewTransaction.mockResolvedValue({ bank_account_code: '221.400', matched: true, resolved: true, reason: null, lines: [
+      { ...trace, account_code: '221.400', side: 'debit' },
+      { ...trace, account_code: '324', side: 'credit' },
+    ] })
+    m.listAccounts.mockResolvedValue([...CHART, account(324, '324', 'Přijaté zálohy', null)])
+    m.postTransaction.mockResolvedValue({ journal_entry_id: 1, document_no: 'TEST' })
+    const wrapper = await open(10, 'EUR')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await wrapper.findAll('button').find(b => b.text() === 'bank.posting.action_post')!.trigger('click')
+    expect(m.postTransaction).toHaveBeenCalledWith(1, expect.objectContaining({
+      debit_account_code: '221.400', credit_account_code: '324',
+    }))
+  })
+
+  it.each([true, false])('odesílá příznak cizí měny podle jednotky rozpisu (%s)', async (foreign) => {
+    m.postTransaction.mockResolvedValue({ journal_entry_id: 1, document_no: 'TEST' })
+    const wrapper = await open(10, 'EUR')
+    const button = (key: string) => wrapper.findAll('button').find(b => b.text().includes(key))!
+    await button('bank.posting.split_on').trigger('click')
+    await wrapper.get('[data-test="posting-split-foreign"]').setValue(foreign)
+    await button('bank.posting.split_add_line').trigger('click')
+    const accounts = wrapper.findAll('[data-test="posting-split"]')
+    const amounts = wrapper.findAll('input[type="number"]')
+    const factor = foreign ? 1 : 25
+    await accounts[1].setValue('518')
+    await accounts[2].setValue('518')
+    await amounts[1].setValue(6 * factor)
+    await amounts[2].setValue(4 * factor)
+    await button('bank.posting.action_post').trigger('click')
+    await flushPromises()
+    expect(m.postTransaction).toHaveBeenCalledOnce()
+    const payload = m.postTransaction.mock.calls[0][1]
+    expect(payload.lines.map((line: { amount: number }) => line.amount)).toEqual([10 * factor, 6 * factor, 4 * factor])
+    expect(payload.amounts_in_foreign).toBe(foreign ? true : undefined)
+  })
+
+  it('uloží poznámku k novému zápisu až po zaúčtování, prázdnou neposílá', async () => {
+    m.previewTransaction.mockResolvedValue({ bank_account_code: null, matched: false, lines: [], resolved: false, reason: null })
+    m.postTransaction.mockResolvedValue({ journal_entry_id: 29216, document_no: 'TEST' })
+    m.createJournalNote.mockReset().mockResolvedValue({})
+    const wrapper = await open(10)
+    await wrapper.get('[data-test="posting-debit"]').setValue('221')
+    await wrapper.get('[data-test="posting-credit"]').setValue('518')
+    await wrapper.get('[data-test="post-note"]').setValue('  test  ')
+    await wrapper.findAll('button').find(b => b.text() === 'bank.posting.action_post')!.trigger('click')
+    await flushPromises()
+    expect(m.createJournalNote).toHaveBeenCalledWith(29216, 'test')
+
+    m.createJournalNote.mockClear()
+    const empty = await open(10)
+    await empty.get('[data-test="posting-debit"]').setValue('221')
+    await empty.get('[data-test="posting-credit"]').setValue('518')
+    await empty.findAll('button').find(b => b.text() === 'bank.posting.action_post')!.trigger('click')
+    await flushPromises()
+    expect(m.createJournalNote).not.toHaveBeenCalled()
   })
 
   it('retains explicit existing posting accounts', async () => {
@@ -228,12 +379,13 @@ describe('PostTransactionModal — našeptávač účtů', () => {
     expect(m.postTransaction).not.toHaveBeenCalled()
   })
 
-  it('opens the original rule dialog from the movement menu and only saves a rule', async () => {
+  it('opens the rule dialog from the movement menu and applies the rule to that movement', async () => {
     const wrapper = shallowMount(BankTransactionRow, {
       props: { tx: tx(-100), layout: 'mobile', isDoubleEntry: true, actions: {
+        canRunDetailAction: () => true,
         expandedDocs: ref(new Set()), expandedSuggestions: ref(new Set()), suggestionFor: () => null,
       } as unknown as BankTransactionActions },
-      global: { stubs: { RuleFormModal: false, RuleForm: true, Teleport: true } },
+      global: { stubs: { WorkspaceTeleport: false, RuleFormModal: false, RuleForm: true, Teleport: true } },
     })
     const menu = wrapper.findComponent({ name: 'RowActionsMenu' })
     menu.props('actions').find((action: { key: string }) => action.key === 'create-posting-rule').run()
@@ -243,15 +395,17 @@ describe('PostTransactionModal — našeptávač účtů', () => {
     expect(wrapper.text()).not.toContain('bank.posting.split_on')
     const form = wrapper.findComponent({ name: 'RuleForm' })
     expect(form.props('showDryRun')).toBe(true)
-    expect(form.props('modelValue')).toEqual(expect.objectContaining({ amount_min: null, amount_max: null, priority: 100, applies_currency: 'CZK' }))
+    expect(form.props('modelValue')).toEqual(expect.objectContaining({ amount_min: 90, amount_max: 111, priority: 40, applies_currency: 'CZK' }))
     const rule = { ...form.props('modelValue'), debit_account_code: '518', credit_account_code: '221.100', message_contains: 'hosting' }
     form.vm.$emit('update:modelValue', rule)
     await flushPromises()
+    m.createRule.mockResolvedValueOnce({ rule: { id: 10, debit_account_code: '518', credit_account_code: '221.100' }, source_result: { status: 'posted', entry_id: 5 } })
     const save = wrapper.findAll('button').find(button => button.text() === 'common.save')!
     await save.trigger('click')
     await flushPromises()
     expect(m.createRule).toHaveBeenCalledWith(expect.objectContaining({ debit_account_code: '518', credit_account_code: '221.100', message_contains: 'hosting', mode: 'suggest' }))
-    expect(m.createRule.mock.calls[0][0]).toHaveProperty('backfill_suggestions', false)
+    expect(m.createRule.mock.calls[0][0]).toHaveProperty('source_transaction_id', 1)
+    expect(m.createRule.mock.calls[0][0]).not.toHaveProperty('backfill_suggestions')
     expect(m.postTransaction).not.toHaveBeenCalled()
     expect(wrapper.emitted('changed')).toHaveLength(1)
     expect(wrapper.emitted('posted')).toBeUndefined()

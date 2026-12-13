@@ -2,7 +2,7 @@
 import { ref, onMounted, onBeforeUnmount, reactive, watch, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { settingsApi, type VatRate, type Country, type Unit } from '@/api/settings'
+import { settingsApi, type VatRate, type Country, type Unit, type InvoiceCounterType } from '@/api/settings'
 import { expenseCategoriesApi, type ExpenseCategory } from '@/api/expenseCategories'
 import { revenueCategoriesApi, type RevenueCategory } from '@/api/revenueCategories'
 import { vatClassificationsApi, type VatClassification } from '@/api/vatClassifications'
@@ -15,11 +15,13 @@ import { useHotkey } from '@/composables/useHotkey'
 import { useToast } from '@/composables/useToast'
 import { useAutoSlug } from '@/composables/useAutoSlug'
 import { ICONS, btnFilled, btnOutline, btnOutlineSm } from '@/components/ui/buttonStyles'
-import { renderVarsymbolTemplate, hasCounterPlaceholder } from '@/utils/varsymbol'
+import NumberTemplateInput from '@/components/ui/NumberTemplateInput.vue'
+import { numberTemplateState } from '@/utils/numberTemplate'
 import { formatMonth } from '@/composables/useFormat'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { appIsoDate } from '@/utils/date'
 import DateInput from '@/components/ui/DateInput.vue'
+import InvoiceCounterField from '@/components/settings/InvoiceCounterField.vue'
 
 const { t, te } = useI18n()
 const route = useRoute()
@@ -154,7 +156,7 @@ const unitOpen = ref(false)
 function newUnit() {
   Object.assign(unitDraft, {
     id: undefined, code: '', label_cs: '', label_en: '',
-    is_default: false, display_order: 0, _new: true,
+    is_default: false, display_order: 0, quantity_decimals: null, _new: true,
   })
   unitOpen.value = true
 }
@@ -302,19 +304,16 @@ const revenueSlug = useAutoSlug((s) => { revenueDraft.code = s }, { maxLen: 20 }
 const revenueHasNumbering = computed(() =>
   !!(revenueDraft.invoice_number_format || revenueDraft.proforma_number_format || revenueDraft.credit_note_number_format))
 
-/**
- * Živý náhled řady kategorie. Counter úmyslně 1 — skutečnou hodnotu zná až DB
- * (a při vystavení ji dodá /api/invoices/preview-varsymbol); tady jde o kontrolu
- * tvaru šablony, ne o predikci konkrétního čísla.
- */
-function revenueNumberingPreview(field: RevenueNumberingField): string {
-  return renderVarsymbolTemplate(revenueDraft[field], new Date(), 1)
-}
+/** Chybný tvar čísla v některém poli řady kategorie; do opravy nejde uložit. */
+const revenueNumberingInvalid = computed(() =>
+  (['invoice_number_format', 'proforma_number_format', 'credit_note_number_format'] as const)
+    .some((f) => numberTemplateState(t, revenueDraft[f]).invalid))
 
-function revenueNumberingWarning(field: RevenueNumberingField): string {
-  const tpl = revenueDraft[field]
-  if (!tpl || hasCounterPlaceholder(tpl)) return ''
-  return t('revenue_categories.numbering_must_have_counter')
+/** Pole šablony → typ dokladu, jehož počítadlo se u něj nastavuje (issue #74). */
+const REVENUE_COUNTER_TYPE: Record<RevenueNumberingField, InvoiceCounterType> = {
+  invoice_number_format: 'invoice',
+  proforma_number_format: 'proforma',
+  credit_note_number_format: 'credit_note',
 }
 
 async function loadRevenueCategories() {
@@ -450,7 +449,7 @@ function dphLineLabel(line: string): string {
   // Plochý klíč (`line_42`), ne vnořený `line_opt.42` — číselný segment cesty si
   // vue-i18n vykládá jako index pole.
   const key = `vat_classifications.line_${line}`
-  return te(key) ? `${line} — ${t(key)}` : line
+  return te(key) ? `${line} - ${t(key)}` : line
 }
 
 async function loadVatClassifications() {
@@ -754,8 +753,8 @@ async function removeHoliday(h: PublicHoliday) {
 const taxYears = ref<TaxConstantsYear[]>([])
 const taxYear = ref<number>(0)
 const taxModel = ref<TaxConstantsData | null>(null)
-const taxConstantsTab = ref<'fo' | 'osvc' | 'payroll' | 'po' | 'vat' | 'assets' | 'reporting'>('fo')
-const taxConstantTabs = ['fo', 'osvc', 'payroll', 'po', 'vat', 'assets', 'reporting'] as const
+const taxConstantsTab = ref<'fo' | 'osvc' | 'payroll' | 'po' | 'nonprofit' | 'vat' | 'assets' | 'reporting'>('fo')
+const taxConstantTabs = ['fo', 'osvc', 'payroll', 'po', 'nonprofit', 'vat', 'assets', 'reporting'] as const
 const taxScalarFields: Record<typeof taxConstantTabs[number], readonly string[]> = {
   fo: ['tax_rate_low', 'tax_rate_high', 'tax_high_threshold', 'credit_taxpayer', 'credit_spouse',
     'spouse_income_limit', 'spouse_child_max_age', 'minimum_wage', 'child_bonus_min',
@@ -773,7 +772,9 @@ const taxScalarFields: Record<typeof taxConstantTabs[number], readonly string[]>
   vat: ['vat_rate_standard', 'vat_rate_reduced', 'vat_limit_low', 'vat_limit_high',
     'kh_item_threshold', 'vat_coefficient_full_threshold_pct'],
   assets: ['fixed_asset_limit', 'm1_depreciation_limit'],
-  reporting: ['transition_receivables_max_years', 'tax_loss_carry_years'],
+  nonprofit: ['nonprofit_reduction_rate', 'nonprofit_reduction_min', 'nonprofit_reduction_max',
+    'nonprofit_reduction_university_min', 'nonprofit_reduction_university_max'],
+  reporting: ['transition_receivables_max_years', 'tax_loss_carry_years', 'tax_loss_carryback_years', 'tax_loss_carryback_limit'],
 }
 const taxIsOverride = ref(false)
 const taxIsNew = ref(false)   // nově přidaný, ještě neuložený rok
@@ -1154,6 +1155,7 @@ watch(tab, (newTab) => {
               <th class="px-3 py-2 text-left font-medium">{{ t('codebooks.name_en') }}</th>
               <th class="px-3 py-2 text-center font-medium">{{ t('codebooks.is_default') }}</th>
               <th class="px-3 py-2 text-center font-medium">{{ t('codebooks.display_order') }}</th>
+              <th class="px-3 py-2 text-center font-medium">{{ t('codebooks.quantity_decimals') }}</th>
               <th class="px-3 py-2 w-32"></th>
             </tr>
           </thead>
@@ -1164,6 +1166,7 @@ watch(tab, (newTab) => {
               <td class="px-3 py-2 text-neutral-500">{{ u.label_en }}</td>
               <td class="px-3 py-2 text-center"><span v-if="u.is_default" class="text-primary-600">✓</span></td>
               <td class="px-3 py-2 text-center font-mono text-xs">{{ u.display_order }}</td>
+              <td class="px-3 py-2 text-center font-mono text-xs">{{ u.quantity_decimals ?? '—' }}</td>
               <td class="px-3 py-2 text-right whitespace-nowrap">
                 <div class="flex items-center justify-end gap-1.5">
                   <button v-if="auth.isSuperadmin" @click="editUnit(u)" :class="btnOutlineSm('primary')">{{ t('common.edit') }}</button>
@@ -1189,6 +1192,9 @@ watch(tab, (newTab) => {
                 <span class="text-xs text-neutral-500">· {{ u.label_en }}</span>
               </div>
               <span v-if="u.is_default" class="text-primary-600 text-xs">✓ {{ t('codebooks.is_default') }}</span>
+            </div>
+            <div v-if="u.quantity_decimals != null" class="text-xs text-neutral-500">
+              {{ t('codebooks.quantity_decimals') }}: <span class="font-mono">{{ u.quantity_decimals }}</span>
             </div>
             <div class="flex justify-end gap-2">
               <button v-if="auth.isSuperadmin" @click="editUnit(u)" :class="btnOutline('primary')">
@@ -1588,10 +1594,11 @@ watch(tab, (newTab) => {
         <div class="space-y-4">
           <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
             <h3 class="text-xs font-semibold uppercase tracking-wide text-neutral-500 mb-3">{{ t(`codebooks.tax_tab_${taxConstantsTab}`) }}</h3>
+            <p v-if="taxConstantsTab === 'nonprofit'" class="text-sm text-neutral-500 mb-3">{{ t('codebooks.tax_nonprofit_hint') }}</p>
             <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <label v-for="key in taxScalarFields[taxConstantsTab]" :key="key" class="block">
                 <span class="text-xs text-neutral-500">{{ t(`codebooks.tax_f_${key}`) }}</span>
-                <input v-model.number="taxModel[key]" type="number" step="any" class="mt-0.5 h-9 w-full px-2 border border-neutral-300 rounded text-sm font-mono" />
+                <input v-model.number="taxModel[key]" :data-tax-key="key" type="number" :min="taxConstantsTab === 'nonprofit' ? 0 : undefined" :max="key === 'nonprofit_reduction_rate' ? 1 : undefined" :step="taxConstantsTab === 'nonprofit' && key !== 'nonprofit_reduction_rate' ? 1 : 'any'" class="mt-0.5 h-9 w-full px-2 border border-neutral-300 rounded text-sm font-mono" />
               </label>
             </div>
           </div>
@@ -2055,15 +2062,17 @@ watch(tab, (newTab) => {
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div v-for="field in (['invoice_number_format', 'proforma_number_format', 'credit_note_number_format'] as const)" :key="field">
                 <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t(`revenue_categories.${field}`) }}</label>
-                <input v-model="revenueDraft[field]" type="text" maxlength="60"
+                <NumberTemplateInput v-model="revenueDraft[field]" :options="{ period: revenueDraft.invoice_number_period }"
                   :placeholder="field === 'proforma_number_format' ? '9{YY}{CCCC}' : '{YY}{CCCC}'"
-                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
-                <p v-if="revenueNumberingWarning(field)" class="text-xs text-warning-600 mt-1">
-                  {{ revenueNumberingWarning(field) }}
-                </p>
-                <p v-else-if="revenueDraft[field]" class="text-xs text-neutral-500 mt-1 font-mono">
-                  {{ t('revenue_categories.numbering_preview') }}: {{ revenueNumberingPreview(field) }}
-                </p>
+                  input-class="h-10 px-3 rounded-md text-sm" />
+                <!--
+                  Počítadlo řady kategorie (issue #74). Jen u ULOŽENÉ kategorie: endpoint
+                  míří na její id a na šablonu, kterou zná server — u nové kategorie ani
+                  jedno zatím neexistuje.
+                -->
+                <InvoiceCounterField v-if="revenueDraft.id" :type="REVENUE_COUNTER_TYPE[field]"
+                  :template="revenueDraft[field]" :period="revenueDraft.invoice_number_period"
+                  :revenue-category-id="revenueDraft.id" />
               </div>
               <div>
                 <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('revenue_categories.invoice_number_period') }}</label>
@@ -2083,7 +2092,7 @@ watch(tab, (newTab) => {
           <button @click="revenueOpen = false" :class="btnOutline('neutral')">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>
             {{ t('common.cancel') }}</button>
-          <button @click="saveRevenue" :class="btnFilled('primary')">
+          <button @click="saveRevenue" :disabled="revenueNumberingInvalid" :class="btnFilled('primary')">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
             {{ t('common.save') }}</button>
         </div>
@@ -2150,6 +2159,15 @@ watch(tab, (newTab) => {
           <div>
             <label class="block text-sm font-medium mb-1">{{ t('codebooks.display_order') }}</label>
             <input v-model.number="unitDraft.display_order" type="number" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
+          </div>
+          <div>
+            <label class="block text-sm font-medium mb-1">{{ t('codebooks.quantity_decimals') }}</label>
+            <select v-model="unitDraft.quantity_decimals" data-test="unit-quantity-decimals"
+              class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm bg-surface">
+              <option :value="null">{{ t('codebooks.quantity_decimals_unlimited') }}</option>
+              <option v-for="n in [0, 1, 2, 3]" :key="n" :value="n">{{ n }}</option>
+            </select>
+            <p class="mt-1 text-xs text-neutral-500">{{ t('codebooks.quantity_decimals_hint') }}</p>
           </div>
           <label class="flex items-center gap-2 text-sm">
             <input v-model="unitDraft.is_default" type="checkbox" class="rounded border-neutral-300 text-primary-600" />

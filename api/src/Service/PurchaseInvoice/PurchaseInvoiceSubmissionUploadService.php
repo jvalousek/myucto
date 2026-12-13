@@ -10,6 +10,7 @@ use MyInvoice\Repository\PurchaseInvoiceSubmissionRepository;
 use MyInvoice\Service\Document\DocumentException;
 use MyInvoice\Service\Document\DocumentIngestService;
 use MyInvoice\Service\Document\DocumentStorage;
+use MyInvoice\Support\PdfBytes;
 use PDOException;
 use Psr\Http\Message\UploadedFileInterface;
 
@@ -73,6 +74,8 @@ final class PurchaseInvoiceSubmissionUploadService
         string $via,
         ?string $note = null,
         ?string $kindHint = null,
+        ?int $bankTransactionId = null,
+        ?\DateTimeImmutable $receivedAt = null,
     ): array {
         return $this->ingest(
             basename(str_replace('\\', '/', trim($originalName))),
@@ -81,13 +84,14 @@ final class PurchaseInvoiceSubmissionUploadService
             $via,
             $note,
             $kindHint,
-            null,
+            $bankTransactionId,
             null,
             static function (string $tmp) use ($bytes): void {
                 if (@file_put_contents($tmp, $bytes) === false) {
                     throw new \RuntimeException('Obsah přílohy se nepodařilo zapsat do dočasného souboru.');
                 }
             },
+            $receivedAt,
         );
     }
 
@@ -105,6 +109,7 @@ final class PurchaseInvoiceSubmissionUploadService
         ?int $bankTransactionId,
         ?int $supersedesSubmissionId,
         callable $writer,
+        ?\DateTimeImmutable $receivedAt = null,
     ): array {
         if ($originalName === '') {
             throw new PurchaseInvoiceSubmissionException('no_filename', 'Soubor nemá platný název.', 400);
@@ -117,7 +122,7 @@ final class PurchaseInvoiceSubmissionUploadService
                 415,
             );
         }
-        if (!in_array($via, ['portal', 'document_request', 'staff', 'email'], true)) {
+        if (!in_array($via, ['portal', 'document_request', 'staff', 'email', 'cloud'], true)) {
             throw new \InvalidArgumentException('Neplatný zdroj podání.');
         }
         $kindHint = $kindHint !== null && in_array($kindHint, self::KIND_HINTS, true) ? $kindHint : null;
@@ -128,11 +133,12 @@ final class PurchaseInvoiceSubmissionUploadService
         if ($supersedesSubmissionId !== null) {
             $old = $this->submissions->find($supersedesSubmissionId, $supplierId);
             if ($old === null
-                || (string) $old['status'] !== 'needs_information'
+                || !in_array((string) $old['status'], ['needs_information', 'rejected'], true)
+                || !empty($old['purchase_invoice_id']) || !empty($old['split_parent_id'])
                 || (int) ($old['replacement_submission_id'] ?? 0) > 0) {
                 throw new PurchaseInvoiceSubmissionException(
                     'invalid_replacement',
-                    'Nahrazované podání neexistuje, nečeká na doplnění nebo už bylo nahrazeno.',
+                    'Nahrazované podání neexistuje, nelze nahradit nebo už bylo nahrazeno.',
                     409,
                 );
             }
@@ -193,10 +199,16 @@ final class PurchaseInvoiceSubmissionUploadService
             $ownTransaction = !$pdo->inTransaction();
             if ($ownTransaction) $pdo->beginTransaction();
             try {
+                $folderId = $this->ingest->ensureFolderPath(
+                    $supplierId,
+                    null,
+                    SubmissionFolder::segments($receivedAt ?? new \DateTimeImmutable()),
+                    $userId,
+                );
                 $ingested = $this->ingest->ingestOriginalTemp(
                     $tmp,
                     $supplierId,
-                    null,
+                    $folderId,
                     $originalName,
                     $userId,
                 );
@@ -260,9 +272,9 @@ final class PurchaseInvoiceSubmissionUploadService
 
     private function validateMagic(string $path, string $extension): void
     {
-        $head = (string) @file_get_contents($path, false, null, 0, 512);
+        $head = (string) @file_get_contents($path, false, null, 0, 1024);
         $valid = match ($extension) {
-            'pdf' => str_starts_with($head, '%PDF-'),
+            'pdf' => $this->repairPdfHeader($path, $head),
             'jpg', 'jpeg' => str_starts_with($head, "\xFF\xD8\xFF"),
             'png' => str_starts_with($head, "\x89PNG\r\n\x1A\n"),
             'isdoc', 'xml' => str_contains($head, '<'),
@@ -276,6 +288,24 @@ final class PurchaseInvoiceSubmissionUploadService
                 422,
             );
         }
+    }
+
+    /**
+     * PDF, jehož hlavička `%PDF-` není na prvním bajtu (prázdný řádek nebo BOM před
+     * ní, {@see PdfBytes}), se v dočasném souboru opraví ještě před hashem a uložením.
+     * Do fronty i k vytěžení tak jde PDF, které začíná hlavičkou.
+     */
+    private function repairPdfHeader(string $path, string $head): bool
+    {
+        $offset = PdfBytes::headerOffset($head);
+        if ($offset === null) {
+            return false;
+        }
+        if ($offset === 0) {
+            return true;
+        }
+        $bytes = @file_get_contents($path);
+        return is_string($bytes) && @file_put_contents($path, PdfBytes::normalize($bytes)) !== false;
     }
 
     private function bankTransactionBelongsToSupplier(int $id, int $supplierId): bool

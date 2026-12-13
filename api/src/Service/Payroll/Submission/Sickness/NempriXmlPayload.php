@@ -7,27 +7,25 @@ namespace MyInvoice\Service\Payroll\Submission\Sickness;
 /**
  * Obsah jednoho e-podání NEMPRI25.
  *
- * ## Co tu vědomě NENÍ
+ * ## Rozhodné období
  *
- * **`rozhodneObdobi`.** Od 1. 4. 2026 se údaje potřebné pro výpočet dávek
- * sdělují VÝHRADNĚ jednotným měsíčním hlášením — § 97 odst. 4 věta první
- * zák. č. 187/2006 Sb.: „Údaje potřebné pro výpočet dávek je zaměstnavatel
- * povinen sdělit prostřednictvím jednotného měsíčního hlášení podle zákona
- * o jednotném měsíčním hlášení zaměstnavatele" a věta druhá je vymezuje jako
- * „vyměřovací základy pro pojistné na nemocenské a důchodové pojištění podle
- * § 18 odst. 2 a vyloučené dny podle § 18 odst. 7". `CtRozhodneObdobi` je
- * v XSD `minOccurs="0"` právě proto. Vyplnit započitatelný příjem sem
- * i do JMHZ by znamenalo dvě verze téhož čísla, které se mohou rozejít.
+ * DV NEMPRI25 vede rozhodné období u dávek s akcí vznik jako povinné vždy,
+ * a to úplné: všechny měsíce se součty, nebo jen pravděpodobnou výši příjmu.
+ * Výjimku pro měsíce pokryté jednotným měsíčním hlášením norma nezná. Výklad
+ * a pravidla jsou v {@see NempriDecisivePeriodResolver}.
+ *
+ * ## Platební spojení
+ *
+ * § 97 odst. 2 věta druhá ukládá předat s podklady „údaje o způsobu výplaty
+ * mzdy, platu nebo odměny“. Věta proto nese `platebniSpojeni` podle výplatního
+ * profilu zaměstnance; viz {@see NempriPaymentConnection}.
+ *
+ * ## Co tu vědomě NENÍ
  *
  * **`prilohy`.** `CtPrilohy` umí 1 až 9 příloh v base64. § 97 odst. 1 věta
  * třetí je vyžaduje, jen když zaměstnanec předal podklady v listinné podobě
  * — tedy u dokladů, které aplikace nedrží. Přidat sem prázdnou přílohovou
  * část by tvrdilo, že žádné takové podklady nejsou.
- *
- * **`platebniSpojeni`.** Způsob výplaty dávky si volí POJIŠTĚNEC v žádosti,
- * ne zaměstnavatel. Zaměstnavatel podle § 97 odst. 2 věty první sděluje
- * „údaje o způsobu výplaty mzdy, platu nebo odměny", což je jiný údaj než
- * účet, na který má chodit dávka.
  */
 final readonly class NempriXmlPayload
 {
@@ -74,5 +72,8 @@ final readonly class NempriXmlPayload
         public ?string $contactWorkerName = null,
         public ?string $contactWorkerPhone = null,
         public ?string $contactWorkerEmail = null,
+        public ?NempriBenefitApplication $application = null,
+        public ?NempriDecisivePeriod $decisivePeriod = null,
+        public ?NempriPaymentConnection $paymentConnection = null,
     ) {}
 }

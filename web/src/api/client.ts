@@ -1,7 +1,43 @@
 import axios from 'axios'
+import { domainLoginContinuationQuery, domainLoginRequestContext } from '@/security/domainLoginContext'
 import { readStorageQuotaHeaders } from '@/api/storageQuota'
 import { isClientDomainAuthenticatedPath } from '@/security/clientRoutePolicy'
 import { safeReturnPath } from '@/utils/returnPath'
+import { getWindowSupplierScope, requestSupplierId } from '@/workspace/supplierContext'
+import { postWindowFrameMessage } from '@/workspace/frameProtocol'
+import { ssoRequiredLoginPath } from '@/security/oidc'
+import { beginSsoRenewal } from '@/security/ssoRenewal'
+import { forgetSharedResource, recordSharedResponse, takeSharedSeed } from '@/api/sharedSeed'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
+
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    suppressLoginRedirect?: boolean
+    /** GET už jednou zopakovaný po odpovědi 429. */
+    rateLimitRetried?: boolean
+  }
+}
+
+/** Výchozí prodleva před opakováním GET po 429, když server neposlal `Retry-After`. */
+export const RATE_LIMIT_RETRY_MS = 1500
+/** Strop prodlevy, aby obrazovka nečekala na opakování déle, než uživatel vydrží. */
+const RATE_LIMIT_MAX_RETRY_MS = 10_000
+
+let rateLimitMessage: () => string = () => 'Příliš mnoho požadavků, zkuste to za chvíli.'
+/** Přeložený text hlášky pro 429; dodává ho aplikace, klient na i18n nesahá. */
+export function setRateLimitMessage(provider: () => string) {
+  rateLimitMessage = provider
+}
+
+export function rateLimitRetryDelay(retryAfter: unknown): number {
+  const seconds = Number(retryAfter)
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, RATE_LIMIT_MAX_RETRY_MS)
+  const date = typeof retryAfter === 'string' ? Date.parse(retryAfter) : Number.NaN
+  if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), RATE_LIMIT_MAX_RETRY_MS)
+  return RATE_LIMIT_RETRY_MS
+}
+
+const SSO_LOGIN_ENDPOINTS = ['/auth/login', '/auth/webauthn/login/options', '/auth/webauthn/login/verify']
 
 export const api = axios.create({
   baseURL: '/api',
@@ -30,14 +66,22 @@ export function setCsrfToken(token: string | null) {
 }
 export function setDomainSupplierLock(supplierId: number | null) {
   domainSupplierLock = supplierId && supplierId > 0 ? supplierId : null
-  if (domainSupplierLock !== null) localStorage.removeItem('myinvoice.current_supplier_id')
+  if (domainSupplierLock !== null && !domainLoginRequestContext() && !getWindowSupplierScope()) localStorage.removeItem('myinvoice.current_supplier_id')
 }
 export function setForbiddenPermissionHandler(handler: () => void | Promise<void>) {
   forbiddenPermissionHandler = handler
 }
 
 api.interceptors.request.use((config) => {
-  if (csrfToken && config.method && config.method.toUpperCase() !== 'GET') {
+  const flow = domainLoginRequestContext()
+  // Veřejný bootstrap musí fungovat i po expiraci toku, aby šel zopakovat úklid.
+  const publicDomainMetadata = ['/auth/setup-status', '/auth/domain-context'].includes(config.url ?? '')
+  if (flow && !publicDomainMetadata) {
+    config.headers.set('X-Domain-Login-Request', flow.requestToken)
+    config.headers.set('X-Domain-Login-State', flow.state)
+  }
+  if (csrfToken && config.method && config.method.toUpperCase() !== 'GET'
+      && !config.headers.has('X-CSRF-Token')) {
     config.headers.set('X-CSRF-Token', csrfToken)
   }
   // Pošli aktuální UI locale, aby backend hlášky chodily ve správném jazyce.
@@ -45,18 +89,39 @@ api.interceptors.request.use((config) => {
   const locale = localStorage.getItem('locale') || 'cs'
   config.headers.set('Accept-Language', locale)
 
+  // Okno pracovní plochy převezme zázemí, které hlavní stránka už načetla (`sharedSeed.ts`).
+  if (getWindowSupplierScope() && (config.method ?? 'get').toLowerCase() === 'get' && !config.params) {
+    const shared = takeSharedSeed(config.url)
+    if (shared) {
+      config.adapter = async request => ({ data: shared.data, status: 200, statusText: 'OK', headers: {}, config: request, request: null })
+    }
+  }
+
   // Multi-supplier — aktuální supplier z localStorage (Pinia persist).
-  // Server fallbackuje na MIN(supplier.id) když chybí/neplatný.
-  if (domainSupplierLock !== null) {
+  // Když chybí/neplatný, server použije výchozí firmu účtu (users.default_supplier_id).
+  const windowScope = getWindowSupplierScope()
+  if (flow || (domainSupplierLock !== null && !windowScope)) {
     config.headers.delete('X-Supplier-Id')
   } else {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
-    if (sid && /^\d+$/.test(sid) && !config.headers.has('X-Supplier-Id')) {
+    const sid = requestSupplierId()
+    if (sid && (windowScope || !config.headers.has('X-Supplier-Id'))) {
       config.headers.set('X-Supplier-Id', sid)
     }
   }
   return config
 })
+
+/** Cesta hlavního okna aplikace, ve kterém běží okno pracovní plochy. */
+function parentAppPath(): string | null {
+  try {
+    return `${window.parent.location.pathname}${window.parent.location.search}`
+  } catch {
+    return null
+  }
+}
+
+/** Příznak pro přihlašovací stránku: relaci ukončilo novější přihlášení jinde. */
+export const SESSION_SUPERSEDED_KEY = 'myucto:session-superseded'
 
 // 401 → redirect na /login (kromě situace kdy už jsme na /login nebo /setup)
 api.interceptors.response.use(
@@ -64,6 +129,26 @@ api.interceptors.response.use(
     // H-10: stav diskové kvóty jede v hlavičkách každé odpovědi, ať se admin
     // o blížícím se zámku dozví dřív, než mu přestane jít uložit doklad.
     readStorageQuotaHeaders(response.headers)
+    // Zapisující požadavek ohlásí změnu dat správci oken, který podle cesty pozná
+    // dotčená okna (`workspace/dataDependencies.ts`). Okno v iframe mu ji pošle,
+    // hlavní dokument ji vyvolá jako událost.
+    const method = response.config.method?.toLowerCase() ?? 'get'
+    if (method === 'get' && !response.config.params && response.request !== null && !getWindowSupplierScope()) {
+      recordSharedResponse(response.config.url, Number(response.config.headers?.['X-Supplier-Id'] ?? 0) || 0, response.data)
+    }
+    if (!['get', 'head', 'options'].includes(method)) {
+      const path = new URL(response.config.url ?? '', window.location.origin).pathname.replace(/^\/api\//, '/')
+      if (method === 'post' && ['/dashboard-widgets/query', '/v1/dashboard-widgets/query'].includes(path)) {
+        return response
+      }
+      const resource = path.split('/')[1]
+      if (resource) forgetSharedResource(resource)
+      if (resource && /^[a-z0-9-]+$/.test(resource)) {
+        const scope = getWindowSupplierScope()
+        if (scope) postWindowFrameMessage({ type: 'myucto-window-mutation', id: scope.windowId, resource, path })
+        else window.dispatchEvent(new CustomEvent('myucto:data-mutation', { detail: { resource, path } }))
+      }
+    }
     return response
   },
   (error) => {
@@ -77,12 +162,58 @@ api.interceptors.response.use(
     // nic, takže blokující stav kvůli nim nesmí zhasnout.
     if (error.response?.headers) readStorageQuotaHeaders(error.response.headers, { trusted: false })
 
+    // 429: čtení se jednou zopakuje po `Retry-After`, zápis nikdy (mohl by se
+    // provést dvakrát). Uživatel dostane srozumitelný toast místo syrové odpovědi.
+    if (status === 429) {
+      const config = error.config
+      if (config && (config.method ?? 'get').toLowerCase() === 'get' && !config.rateLimitRetried && !config.signal?.aborted) {
+        config.rateLimitRetried = true
+        const delay = rateLimitRetryDelay(error.response?.headers?.['retry-after'])
+        return new Promise(resolve => setTimeout(resolve, delay)).then(() => api.request(config))
+      }
+      const message = rateLimitMessage()
+      error.response.data = { ...(error.response.data && typeof error.response.data === 'object' ? error.response.data : {}),
+        error: { code: 'rate_limited', message } }
+      window.dispatchEvent(new CustomEvent('myucto:rate-limited', { detail: { message } }))
+      return Promise.reject(error)
+    }
+
     if (status === 401 && [
       'unauthenticated',
       'session_expired',
       'invalid_token',
       'mfa_reauthentication_required',
+      'session_superseded',
     ].includes(code)) {
+      // Přihlašovací stránka pak řekne, proč relace skončila (limit relací podle licence).
+      if (code === 'session_superseded') {
+        try { sessionStorage.setItem(SESSION_SUPERSEDED_KEY, '1') } catch { /* soukromé okno */ }
+      }
+      const windowScope = getWindowSupplierScope()
+      // Sezení z Entra ID vyprší po pevné době. Místo formuláře se aplikace tiše
+      // přihlásí znovu u poskytovatele a vrátí uživatele na stejnou stránku
+      // (security/ssoRenewal.ts). Neplatí pro zákaznickou doménu ani rozběhnuté
+      // přihlášení vlastní domény, ani pro relaci ukončenou přihlášením jinde.
+      if (code === 'unauthenticated' && domainSupplierLock === null && !domainLoginContinuationQuery()) {
+        const appPath = windowScope ? parentAppPath() : `${window.location.pathname}${window.location.search}`
+        if (appPath !== null && !appPath.startsWith('/login') && !appPath.startsWith('/setup')) {
+          const renewal = beginSsoRenewal(appPath)
+          if (renewal.action === 'wait') return Promise.reject(error)
+          if (renewal.action === 'renew') {
+            if (windowScope) {
+              postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: renewal.url, mode: 'assign' })
+            } else {
+              window.location.href = renewal.url
+            }
+            return Promise.reject(error)
+          }
+        }
+      }
+      if (windowScope) {
+        postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: '/login' })
+        return Promise.reject(error)
+      }
+      if (error.config?.suppressLoginRedirect) return Promise.reject(error)
       const path = window.location.pathname
       if (!path.startsWith('/login') && !path.startsWith('/setup')) {
         /*
@@ -105,16 +236,35 @@ api.interceptors.response.use(
         const safe = domainSupplierLock !== null && isClientDomainAuthenticatedPath(returnPath)
           ? returnPath
           : (domainSupplierLock !== null ? '' : safeReturnPath(returnPath, ''))
-        window.location.href = safe === ''
-          ? '/login'
-          : `/login?return_to=${encodeURIComponent(safe)}`
+        const continuation = domainLoginContinuationQuery()
+        if (continuation) {
+          window.location.href = `/login?${new URLSearchParams(continuation)}`
+        } else {
+          window.location.href = safe === ''
+            ? '/login'
+            : `/login?return_to=${encodeURIComponent(safe)}`
+        }
       }
     }
+    // Firma v ochranné lhůtě MyEET jen pro čtení: čtení běží dál, zápis skončil 402.
+    // AppLayout podle události obnoví profil, aby se ukázalo upozornění s cestou k úhradě.
+    if (status === 402 && code === 'myeet_license_readonly') {
+      window.dispatchEvent(new CustomEvent('myinvoice:myeet-readonly'))
+    }
+    if (status === 402 && code === 'myeet_license_expired'
+        && !['/auth/mobile/authorize', '/auth/myeet/renew'].includes(error.config?.url ?? '')
+        && (getWindowSupplierScope() ? parentAppPath()?.split('?')[0] : window.location.pathname) !== '/profile/subscription') {
+      navigateFullPage('/profile/subscription', 'replace')
+    }
     if (status === 423 && code === 'session_locked') {
+      const frame = getWindowSupplierScope()
+      if (frame) postWindowFrameMessage({ type: 'myucto-window-locked', id: frame.windowId })
       window.dispatchEvent(new CustomEvent('myinvoice:session-locked'))
     }
     if (status === 423 && code === 'setup_required') {
-      window.location.href = '/setup'
+      const windowScope = getWindowSupplierScope()
+      if (windowScope) postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: '/setup' })
+      else window.location.href = '/setup'
     }
     // 403 totp_setup_required = require_totp=true a uživatel nemá aktivní TOTP.
     // Backend takhle blokuje všechno mimo whitelist (/me, /logout, /totp/*).
@@ -123,12 +273,33 @@ api.interceptors.response.use(
     // /login NEVYJÍMÁME — když máš stale session a otevřeš /login, redirect
     // na /setup-totp je správný.
     if (status === 403 && code === 'totp_setup_required') {
-      if (window.location.pathname !== '/setup-mfa') {
+      const windowScope = getWindowSupplierScope()
+      if (windowScope) {
+        postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: '/setup-mfa?method=totp' })
+      } else if (window.location.pathname !== '/setup-mfa') {
         window.location.href = '/setup-mfa?method=totp'
       }
     }
+    // 403 sso_required = firma vyžaduje přihlášení přes účet organizace a tohle
+    // sezení vzniklo heslem nebo passkey. Přihlašovací endpointy stejný kód
+    // vrací formuláři, který ho zobrazí sám.
+    if (status === 403 && code === 'sso_required' && !SSO_LOGIN_ENDPOINTS.includes(error.config?.url ?? '')) {
+      const target = ssoRequiredLoginPath(
+        error.response?.data?.error?.provider,
+        `${window.location.pathname}${window.location.search}`,
+      )
+      const windowScope = getWindowSupplierScope()
+      if (windowScope) {
+        postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: target })
+      } else if (!window.location.pathname.startsWith('/login')) {
+        window.location.href = target
+      }
+    }
     if (status === 403 && code === 'mfa_setup_required') {
-      if (window.location.pathname !== '/setup-mfa') {
+      const windowScope = getWindowSupplierScope()
+      if (windowScope) {
+        postWindowFrameMessage({ type: 'myucto-window-global', id: windowScope.windowId, to: '/setup-mfa' })
+      } else if (window.location.pathname !== '/setup-mfa') {
         window.location.href = '/setup-mfa'
       }
     }
@@ -138,14 +309,32 @@ api.interceptors.response.use(
     // (interceptor hlavičku posílá vždy) a uživatel by se do aplikace vůbec nedostal.
     // Smaž stale výběr a reloadni — server bez hlavičky fallbackne na první přiřazenou
     // firmu. Reload jen když klíč existoval → žádná smyčka.
-    if (status === 403 && code === 'forbidden_supplier') {
-      if (localStorage.getItem('myinvoice.current_supplier_id') !== null) {
+    if (status === 403 && code === 'forbidden_supplier' && !domainLoginRequestContext()) {
+      const windowScope = getWindowSupplierScope()
+      if (windowScope) {
+        postWindowFrameMessage({ type: 'myucto-window-error', id: windowScope.windowId, code: 'access-revoked' })
+      } else if (localStorage.getItem('myinvoice.current_supplier_id') !== null) {
         localStorage.removeItem('myinvoice.current_supplier_id')
         window.location.reload()
       }
     }
-    if (status === 403 && code === 'forbidden_permission') {
+    if (status === 403 && code === 'forbidden_permission' && !domainLoginRequestContext()) {
       void forbiddenPermissionHandler?.()
+    }
+
+    // Demo režim odmítá mutace globálně (DemoReadOnlyMiddleware), takže hláška
+    // patří sem, ne do jednotlivých formulářů. Dokud ji uměla jen hrstka
+    // obrazovek přes `blockDemoMutation()`, zůstalo všude jinde tlačítko bez
+    // odezvy — návštěvník nepoznal, jestli se uložilo, nebo aplikace spadla.
+    //
+    // Text se překládá až v AppLayoutu, stejně jako u `session-locked` níž:
+    // `createI18n` běží při importu `@/i18n`, takže tahat ho sem znamená vtáhnout
+    // ho do KAŽDÉHO testu, který se dotkne API klienta — a ty vue-i18n mockují
+    // částečně, takže se rozbilo 36 testových souborů hned při načtení modulu.
+    if (status === 403 && code === 'demo_read_only') {
+      const scope = getWindowSupplierScope()
+      if (scope) postWindowFrameMessage({ type: 'myucto-window-demo-read-only', id: scope.windowId })
+      window.dispatchEvent(new CustomEvent('myinvoice:demo-read-only'))
     }
 
     // 503 config_missing / bootstrap_failed = backend není nakonfigurovaný

@@ -58,7 +58,7 @@ final class PurchaseMatchActivityLogTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             // ActivityLogger injektován → ověřujeme zápis do activity_log; mailer/payments null.
             $this->matcher = new StatementMatcher(
@@ -142,6 +142,7 @@ final class PurchaseMatchActivityLogTest extends TestCase
         string $status = 'received',
         ?string $txVs = self::TEST_VS,
         string $counterpartyName = '',
+        string $documentKind = 'invoice',
     ): void
     {
         $pdo = $this->db->pdo();
@@ -152,9 +153,9 @@ final class PurchaseMatchActivityLogTest extends TestCase
                 (supplier_id, vendor_id, varsymbol, vendor_invoice_number, document_kind,
                  issue_date, tax_date, due_date, received_at, currency_id, vendor_snapshot,
                  total_without_vat, total_with_vat, status, paid_at, created_by)
-             VALUES (?, ?, ?, ?, 'invoice', ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)"
         )->execute([
-            $this->supplierId, $this->vendorId, self::TEST_VS, self::TEST_VS,
+            $this->supplierId, $this->vendorId, self::TEST_VS, self::TEST_VS, $documentKind,
             $d, $d, $d, $d, $this->currencyId, $amount, $amount, $status,
             $status === 'paid' ? $d : null, $this->userId,
         ]);
@@ -199,6 +200,45 @@ final class PurchaseMatchActivityLogTest extends TestCase
                 AND action = 'purchase_invoice.payment_matched'"
         )->fetchColumn();
         self::assertSame(1, $logCount, 'Auto-spárování platby musí zapsat aktivitu purchase_invoice.payment_matched.');
+    }
+
+    public function testAbortedActivityLogRollsBackMatchInsteadOfContinuingInAutocommit(): void
+    {
+        $this->seed(2500.00);
+        $c = Bootstrap::buildContainer();
+        $logger = new class($this->db) extends ActivityLogger {
+            public function log(
+                string $action,
+                ?int $userId = null,
+                ?string $entityType = null,
+                ?int $entityId = null,
+                ?array $payload = null,
+                ?string $ip = null,
+                ?string $userAgent = null,
+                ?int $supplierId = null,
+            ): void {
+                $e = new \PDOException('SQLSTATE[40001]: Deadlock found when trying to get lock');
+                $e->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock'];
+                throw $e;
+            }
+        };
+        $matcher = new StatementMatcher($this->db, $c->get(FinalFromProformaCreator::class), null, null, null, $logger);
+
+        try {
+            $matcher->match($this->transactionId);
+            self::fail('Odvolaná transakce se nesmí spolknout v auditním zápisu párování.');
+        } catch (\PDOException $e) {
+            self::assertSame(1213, $e->errorInfo[1] ?? null);
+        }
+
+        $pdo = $this->db->pdo();
+        self::assertFalse($pdo->inTransaction());
+        self::assertSame(0, (int) $pdo->query(
+            "SELECT COUNT(*) FROM payment_matches WHERE bank_transaction_id = {$this->transactionId}"
+        )->fetchColumn());
+        self::assertSame('received', $pdo->query(
+            "SELECT status FROM purchase_invoices WHERE id = {$this->purchaseId}"
+        )->fetchColumn());
     }
 
     public function testUnmatchRemovesPurchaseAllocationAndRestoresInvoice(): void
@@ -350,6 +390,20 @@ final class PurchaseMatchActivityLogTest extends TestCase
         self::assertEqualsWithDelta($amount, (float) $allocations[0]['amount'], 0.001);
     }
 
+    public function testSecondPassMatchesCardPaidAdvanceWithoutVs(): void
+    {
+        $this->seed(2500.00, 'received', null, 'GOPAY *' . self::VENDOR_MARKER . ' CZE', 'advance');
+
+        $res = $this->matcher->matchBatch([$this->transactionId])[$this->transactionId];
+
+        self::assertSame('auto_exact', $res['status'] ?? null);
+        self::assertSame($this->purchaseId, $res['purchase_invoice_id'] ?? null);
+        self::assertTrue($res['amount_date'] ?? false);
+        self::assertSame('paid', $this->db->pdo()->query(
+            "SELECT status FROM purchase_invoices WHERE id = {$this->purchaseId}"
+        )->fetchColumn());
+    }
+
     public function testPrimaryPassDefersAmountDateFallback(): void
     {
         $this->seed(2500.00, 'received', null);
@@ -475,9 +529,38 @@ final class PurchaseMatchActivityLogTest extends TestCase
         )->fetchColumn());
     }
 
+    public function testOutgoingPaymentMatchesPurchaseMarkedPaidWithoutPayment(): void
+    {
+        // Faktura ručně označená jako uhrazená v den příkazu, výpis dorazí druhý den.
+        $this->seed(2500.00, 'paid', self::TEST_VS);
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE purchase_invoices SET paid_at = ? WHERE id = ?')->execute(['2099-06-14', $this->purchaseId]);
+
+        $res = $this->matcher->match($this->transactionId);
+
+        self::assertSame('auto_exact', $res['status'] ?? null);
+        self::assertSame($this->purchaseId, $res['purchase_invoice_id'] ?? null);
+        self::assertSame(1, (int) $pdo->query(
+            "SELECT COUNT(*) FROM payment_matches WHERE bank_transaction_id = {$this->transactionId} AND purchase_invoice_id = {$this->purchaseId}"
+        )->fetchColumn());
+        self::assertSame(['paid', '2099-06-14'], array_values($pdo->query(
+            "SELECT status, DATE_FORMAT(paid_at, '%Y-%m-%d') FROM purchase_invoices WHERE id = {$this->purchaseId}"
+        )->fetch(PDO::FETCH_NUM)));
+    }
+
     public function testOutgoingPaymentToAlreadyPaidPurchaseRequiresReview(): void
     {
         $this->seed(2500.00, 'paid', self::TEST_VS);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO bank_transactions (statement_id, posted_at, amount, currency, variable_symbol)
+             VALUES (?, '2099-06-10', -2500, 'CZK', ?)"
+        )->execute([$this->statementId, self::TEST_VS]);
+        $firstPaymentId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO payment_matches (supplier_id, bank_transaction_id, purchase_invoice_id, amount, match_type, match_confidence)
+             VALUES (?, ?, ?, 2500, 'auto', 95)"
+        )->execute([$this->supplierId, $firstPaymentId, $this->purchaseId]);
 
         $res = $this->matcher->match($this->transactionId);
 

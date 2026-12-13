@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Architecture;
 
+use MyInvoice\Tests\Support\SourceCorpus;
 use PHPUnit\Framework\TestCase;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
 
 final class RbacSourceGuardsTest extends TestCase
 {
@@ -67,7 +66,7 @@ final class RbacSourceGuardsTest extends TestCase
             $relative = str_replace('\\', '/', substr($path, strlen($src) + 1));
             if (in_array($relative, self::BACKEND_ROLE_IDENTITY_BOUNDARY, true)) continue;
             $method = null;
-            foreach (file($path, FILE_IGNORE_NEW_LINES) ?: [] as $index => $line) {
+            foreach (explode("\n", SourceCorpus::read($path)) as $index => $line) {
                 if (preg_match('/\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $line, $methodMatch) === 1) {
                     $method = $methodMatch[1];
                 }
@@ -81,6 +80,87 @@ final class RbacSourceGuardsTest extends TestCase
         self::assertSame([], $violations, 'Autorizační role-check musí používat PermissionResolver/PermissionChecker; výjimky patří jen na hranici identity role.');
     }
 
+    /**
+     * Úprava vystavené faktury a jejího výkazu se rozhoduje jedním helperem
+     * (správce nebo právo `invoices.edit_issued`). Vlastní kontrola na správce by
+     * právo z editoru rolí tiše obešla.
+     */
+    public function testIssuedInvoiceEditUsesSinglePermissionHelper(): void
+    {
+        $src = dirname(__DIR__, 2) . '/src/Action';
+        foreach ([
+            'Invoice/UpdateInvoiceAction.php',
+            'WorkReport/SaveWorkReportAction.php',
+            'WorkReport/SaveWorkReportMaterialsAction.php',
+            'WorkReport/DeleteWorkReportAction.php',
+        ] as $relative) {
+            $source = SourceCorpus::read($src . '/' . $relative);
+            self::assertStringContainsString('RequestAuthorization::canEditIssuedInvoice($request)', $source, $relative);
+            self::assertStringNotContainsString('isCompanyAdmin(', $source, $relative);
+        }
+    }
+
+    /**
+     * Oprava DPH zařazení přijaté faktury a podané období DPH se rozhodují helpery
+     * RequestAuthorization, ne vlastní kontrolou na správce.
+     */
+    public function testPurchaseVatTreatmentUsesPermissionHelpers(): void
+    {
+        $src = dirname(__DIR__, 2) . '/src/Action/PurchaseInvoice';
+        $action = SourceCorpus::read($src . '/ChangePurchaseInvoiceVatTreatmentAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangePurchaseVatTreatment($request)', $action);
+        self::assertStringContainsString('RequestAuthorization::canRepostPurchaseVatTreatment($request)', $action);
+        self::assertStringContainsString('RequestAuthorization::canChangeFiledVatPeriod($request)', $action);
+        self::assertStringNotContainsString('isCompanyAdmin(', $action);
+        $kinds = SourceCorpus::read($src . '/SetPurchaseInvoiceExpenseKindsAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangeFiledVatPeriod($request)', $kinds);
+    }
+
+    /** Změnu formy účetního zápisu rozhoduje helper RequestAuthorization, ne vlastní kontrola na správce. */
+    public function testEntryFormChangeUsesPermissionHelper(): void
+    {
+        $action = SourceCorpus::read(dirname(__DIR__, 2) . '/src/Action/Accounting/EntryFormAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangeEntryForm($request)', $action);
+        self::assertStringNotContainsString('isCompanyAdmin(', $action);
+    }
+
+    /** Posun zámku k datu a jeho pojistky (podané DPH, uzavřené období) rozhodují helpery RequestAuthorization. */
+    public function testPeriodLockUsesPermissionHelpers(): void
+    {
+        $action = SourceCorpus::read(dirname(__DIR__, 2) . '/src/Action/Accounting/PeriodLockAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangePeriodLock($request)', $action);
+        self::assertStringContainsString('RequestAuthorization::canUnlockProtectedPeriods($request)', $action);
+        self::assertStringNotContainsString('isCompanyAdmin(', $action);
+        self::assertStringNotContainsString('requireAdmin(', $action);
+    }
+
+    /**
+     * Zúčtování DPH z agendy DPH, z kontroly uzávěrky i při zápisu podání mimo MyÚčto
+     * rozhoduje jeden helper (právo účtovat). Zápis podání sám (`reports.submit`) účtovat
+     * nesmí: bez helperu by delegovaná role s právem podávat zaúčtovala vyrovnání pod zámek.
+     */
+    public function testVatClearingUsesSinglePermissionHelper(): void
+    {
+        $src = dirname(__DIR__, 2) . '/src/Action';
+        $clearing = SourceCorpus::read($src . '/Accounting/VatClearingAction.php');
+        self::assertSame(2, substr_count($clearing, 'if (!RequestAuthorization::canPostVatClearing($request))'), 'run i applyAssessment');
+        self::assertStringNotContainsString("'accounting.journal.post'", $clearing);
+        $external = SourceCorpus::read($src . '/Report/TaxSubmissionExternalAction.php');
+        self::assertStringContainsString("'can_post'     => RequestAuthorization::canPostVatClearing(\$request)", $external);
+        self::assertStringNotContainsString('isCompanyAdmin(', $external);
+    }
+
+    /** Vrácení importu historie skladu, retry/cancel jeho úlohy i zastavení převzetí rozhoduje helper, ne vlastní kontrola. */
+    public function testStockHistoryRollbackUsesPermissionHelper(): void
+    {
+        $src = dirname(__DIR__, 2) . '/src';
+        foreach (['Action/Stock/StockHistoryImportAction.php', 'Service/Eshop/CatalogJobAccessPolicy.php', 'Action/Eshop/CatalogJobAction.php'] as $relative) {
+            $source = SourceCorpus::read($src . '/' . $relative);
+            self::assertStringContainsString('RequestAuthorization::canRollbackStockHistoryImport($request)', $source, $relative);
+            self::assertStringNotContainsString('isCompanyAdmin(', $source, $relative);
+        }
+    }
+
     public function testFrontendDoesNotAuthorizeByLegacyRoleName(): void
     {
         $src = dirname(__DIR__, 3) . '/web/src';
@@ -88,7 +168,7 @@ final class RbacSourceGuardsTest extends TestCase
         foreach (self::sourceFiles($src, ['ts', 'vue']) as $path) {
             $relative = str_replace('\\', '/', substr($path, strlen($src) + 1));
             if (in_array($relative, self::FRONTEND_ROLE_IDENTITY_BOUNDARY, true)) continue;
-            foreach (file($path, FILE_IGNORE_NEW_LINES) ?: [] as $index => $line) {
+            foreach (explode("\n", SourceCorpus::read($path)) as $index => $line) {
                 if (!preg_match('/(?:===|!==|==|!=|includes\s*\(|in_array\s*\()[^;]*(?:[\'\"](?:admin|superadmin|accountant|readonly|client)[\'\"])/', $line)) continue;
                 if (!preg_match('/\b(?:role|role_type|system_key|is_superadmin)\b/i', $line)) continue;
                 $violations[] = $relative . ':' . ($index + 1) . ' ' . trim($line);
@@ -158,7 +238,11 @@ final class RbacSourceGuardsTest extends TestCase
         self::assertStringContainsString('capacity->mutateSeats(', $roleAdmin);
         self::assertGreaterThanOrEqual(2, substr_count($userAdmin, 'capacity->mutateSeats('));
         self::assertStringContainsString('capacity->mutateSeats(', $userSuppliers);
-        self::assertStringContainsString('licenseCapacity->createCompany(', $settings);
+        // Firmu zakládá SupplierCreator (aplikace i dávkový převod) — pod kapacitní bránou.
+        $creator = file_get_contents($src . '/Service/Supplier/SupplierCreator.php');
+        self::assertIsString($creator);
+        self::assertStringContainsString('licenseCapacity->createCompany(', $creator);
+        self::assertStringContainsString('supplierCreator->create(', $settings);
         self::assertStringContainsString('countActiveSeats()', $capacityGate);
         self::assertStringContainsString('withActiveCompanies(', $capacityGate);
     }
@@ -173,10 +257,9 @@ final class RbacSourceGuardsTest extends TestCase
     private static function sourceFiles(string $root, array $extensions): array
     {
         $files = [];
-        $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root));
-        foreach ($iterator as $file) {
-            if (!$file->isFile() || !in_array(strtolower($file->getExtension()), $extensions, true)) continue;
-            $files[] = $file->getPathname();
+        foreach (SourceCorpus::files($root, '') as $path) {
+            if (!in_array(strtolower(pathinfo($path, PATHINFO_EXTENSION)), $extensions, true)) continue;
+            $files[] = $path;
         }
         sort($files);
         return $files;

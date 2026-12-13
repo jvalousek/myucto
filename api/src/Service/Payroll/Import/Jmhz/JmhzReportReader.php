@@ -180,6 +180,26 @@ final class JmhzReportReader
     }
 
     /**
+     * Formulář osoby z dokumentu, který složil {@see JmhzAttributeDocument} z atributů
+     * jiného mzdového programu (PAMICA). Soubor tu není, takže se nic neověřuje proti
+     * XSD; mapa elementů na vlastnosti formuláře je ale tatáž jako u nahraného hlášení.
+     *
+     * @throws RegistrationImportFileException formulář nemá platné GUID, typ nebo hodnotu
+     */
+    public function formFromDocument(DOMDocument $document, int $position): JmhzReportForm
+    {
+        $xpath = new DOMXPath($document);
+        $xpath->registerNamespace('p', JmhzSchemaCatalog::NS_PODANI);
+        $xpath->registerNamespace('f', JmhzSchemaCatalog::NS_FORM);
+        $root = $document->documentElement
+            ?? throw new RegistrationImportFileException('Hlášení je prázdné.');
+        $node = $this->element($xpath, 'p:formulareOsob/p:formularOsoby', $root)
+            ?? throw new RegistrationImportFileException('Hlášení nemá formulář osoby.');
+
+        return $this->form($xpath, $node, $position);
+    }
+
+    /**
      * @return list<string> varování měkkého režimu (prázdné = soubor prošel XSD)
      */
     private function validate(DOMDocument $document): array
@@ -302,6 +322,7 @@ final class JmhzReportReader
             lenient: $warnings !== [],
             warnings: $warnings,
             forms: $forms,
+            variableSymbol: $this->text($xpath, 'p:hlavicka/p:variabilniSymbol', $root),
         );
     }
 
@@ -411,7 +432,244 @@ final class JmhzReportReader
             irregularBonuses: $i('f:mzda/f:mzdaRozpad/f:odmenyNepravidelne'),
             standbyPay: $i('f:mzda/f:odmeny/f:pohotovost'),
             averageHourlyMilli: $this->scaled($t('f:mzda/f:vydelek/f:vydelekPrumernyHod'), 3, 'vydelekPrumernyHod'),
+            insuranceFrom: $this->lenientDate($t('f:pojisteni/f:trvani/f:pojisteniOd')),
+            insuranceTo: $this->lenientDate($t('f:pojisteni/f:trvani/f:pojisteniDo')),
+            eldp: $this->eldp($xpath, $body),
+            employeeSocial: $this->lenientInt($t('f:pojisteni/f:pojisteniZamestnanec/f:socialniPojisteni')),
+            employerSocial: $this->lenientInt($t('f:pojisteni/f:pojisteniZamestnavatel/f:socialniPojisteni')),
+            employeeHealth: $this->lenientInt($t('f:souhrnDataZec/f:zdravPojZamestnanec/f:zdravotniPojisteni')),
+            employerHealth: $this->lenientInt($t('f:souhrnDataZec/f:zdravPojZamestnavatel/f:zdravotniPojisteni')),
+            netWage: $this->lenientInt($t('f:souhrnDataZec/f:mzdaCista/f:mzdaCista')),
+            deductionsRecorded: $this->lenientBool($t('f:souhrnDataZec/f:mzdaCista/f:srazkyZeMzdyEvidovany')),
+            tariff: $i('f:mzda/f:mzdaRozpad/f:tarif'),
+            unworkedMillihours: $this->lenientScaled($t('f:prubehZamestnani/f:neodpracovaneHodiny/f:hodinyNeodpracCelkem'), 3),
+            leaveMillihours: $this->lenientScaled($t('f:prubehZamestnani/f:neodpracovaneHodiny/f:hodinyNeodpracDovol'), 3),
+            absenceMillihours: $this->absenceMillihours($xpath, $body),
+            uninsuredIncome: $i('f:pojisteni/f:vymerovaciZaklad/f:prijemNepojistenaCinnost'),
+            employerDiscount: $this->lenientBool($t('f:pojisteni/f:slevaZamestnavatele/f:slevaZamestnavateleEvidovana')),
+            employerDiscountReasons: $this->texts($xpath, 'f:pojisteni/f:slevaZamestnavatele/f:slevaZamestnavateleRozpad/f:duvodUplatneni', $body),
+            employerContributions: $this->employerContributions($xpath, $body),
         );
+    }
+
+    /**
+     * Příspěvky zaměstnavatele z osvobozených příjmů souhrnných dat (`prispevekZamestnavatele`).
+     * Blok smí měkký režim přejít, proto se čte tolerantně; chybějící položka je nula.
+     *
+     * @return array{pension_supplementary:int,supplementary_savings:int,pension_insurance:int,life_insurance:int,dip:int,long_term_care:int}|null
+     */
+    private function employerContributions(DOMXPath $xpath, DOMElement $body): ?array
+    {
+        $block = $this->element($xpath, 'f:souhrnDataZec/f:prijmy/f:prispevekZamestnavatele', $body);
+        if ($block === null) {
+            return null;
+        }
+        $amount = fn (string $path): int => max(0, $this->lenientInt($this->text($xpath, $path, $block)) ?? 0);
+
+        return [
+            'pension_supplementary' => $amount('f:prispevekPenzPripoj'),
+            'supplementary_savings' => $amount('f:prispevekDoplnPenzPripoj'),
+            'pension_insurance' => $amount('f:prispevekPenzPoj'),
+            'life_insurance' => $amount('f:prispevekZivotPoj'),
+            'dip' => $amount('f:prispevekDip'),
+            'long_term_care' => $amount('f:prispevekZelPojDlPece'),
+        ];
+    }
+
+    /** @return list<string> neprázdné texty všech výskytů cesty */
+    private function texts(DOMXPath $xpath, string $path, DOMNode $context): array
+    {
+        $nodes = $xpath->query($path, $context);
+        $out = [];
+        foreach ($nodes === false ? [] : $nodes as $node) {
+            $value = trim((string) $node->textContent);
+            if ($value !== '') {
+                $out[] = $value;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Seznam ELDP formuláře: kód první sekce s kódem a součty dnů přes sekce.
+     * Blok `eldpSeznam` smí měkký režim přejít, proto se čte tolerantně.
+     *
+     * `sickness_excluded_days` jsou vyloučené dny § 18 odst. 7 (10366), `null`
+     * když je hlášení nevydalo ({@see sicknessExcludedDays()}). `absence_days`
+     * jsou dny nepřítomností, které se v příštím měsíci mohou táhnout dál
+     * (nemoc 10358 a 10474, peněžitá pomoc v mateřství 10359, ošetřovné 10360,
+     * výplata dávek 10475) — převzetí podle nich upozorní na rozběhnutou
+     * neschopnost.
+     *
+     * @return array{code:?string,insurance_days:int,excluded_days:int,sickness_excluded_days:?int,absence_days:array<string,int>}|null
+     */
+    private function eldp(DOMXPath $xpath, DOMElement $body): ?array
+    {
+        $entries = $xpath->query('f:pojisteni/f:eldpSeznam/f:eldp', $body);
+        if ($entries === false || $entries->length === 0) {
+            return null;
+        }
+        $code = null;
+        $days = 0;
+        $excluded = 0;
+        $sickness = 0;
+        $sicknessKnown = false;
+        $sicknessUnknown = false;
+        $absence = array_fill_keys(self::ABSENCE_DAY_ELEMENTS, 0);
+        foreach ($entries as $entry) {
+            if (!$entry instanceof DOMElement) {
+                continue;
+            }
+            $code ??= $this->text($xpath, 'f:kod', $entry);
+            $days += $this->lenientInt($this->text($xpath, 'f:pocetDnu', $entry)) ?? 0;
+            $excluded += $this->excludedDays($xpath, $entry);
+            $section = $this->sicknessExcludedDays($xpath, $entry);
+            if ($section === null) {
+                $sicknessUnknown = $sicknessUnknown
+                    || $this->element($xpath, 'f:vylouceneDny', $entry) !== null;
+            } else {
+                $sickness += $section;
+                $sicknessKnown = true;
+            }
+            foreach (self::ABSENCE_DAY_ELEMENTS as $element) {
+                $absence[$element] += $this->lenientInt(
+                    $this->text($xpath, 'f:vylouceneDny/f:' . $element, $entry),
+                ) ?? 0;
+            }
+        }
+
+        return [
+            'code' => $code,
+            'insurance_days' => $days,
+            'excluded_days' => $excluded,
+            'sickness_excluded_days' => $sicknessKnown && !$sicknessUnknown ? $sickness : null,
+            'absence_days' => $absence,
+        ];
+    }
+
+    /** Podpoložky vyloučených dnů, které ukazují na nepřítomnost s dávkou nebo náhradou mzdy. */
+    private const ABSENCE_DAY_ELEMENTS = [
+        'docasNeschopnost', 'penezitaPomocMaterstvi', 'osetrovaniClenaRodiny',
+        'pracovniNeschopnost', 'vyplaceniDavek',
+    ];
+
+    /**
+     * Vyloučené dny § 18 odst. 7 zák. č. 187/2006 Sb. jedné sekce ELDP.
+     *
+     * Úhrn 10366, a když ho program nevyplnil, součet rozpadu 10473 + 10474 +
+     * 10475 (datový slovník: 10366 = jejich součet). Úhrn vyloučených DOB
+     * 10357 je jiná veličina (§ 16 odst. 4 zák. č. 155/1995 Sb.) a tady se
+     * nepoužije: měsíc neplaceného volna má 10357 = 0 a 10366 = 31. `null`,
+     * když sekce nenese ani úhrn, ani rozpad — nula by byla vymyšlený údaj.
+     */
+    private function sicknessExcludedDays(DOMXPath $xpath, DOMElement $entry): ?int
+    {
+        $total = $this->lenientInt($this->text($xpath, 'f:vylouceneDny/f:vyloucenePar18', $entry));
+        if ($total !== null) {
+            return $total;
+        }
+        $sum = null;
+        foreach (self::EXCLUDED_REASONS as $element) {
+            $days = $this->lenientInt($this->text($xpath, 'f:vylouceneDny/f:' . $element, $entry));
+            if ($days !== null) {
+                $sum = ($sum ?? 0) + $days;
+            }
+        }
+
+        return $sum;
+    }
+
+    /** Podpoložky úhrnu vyloučených dob 10357 (§ 16 odst. 4 písm. a) a j) zákona č. 155/1995 Sb.). */
+    private const EXCLUDED_BREAKDOWN = ['docasNeschopnost', 'penezitaPomocMaterstvi', 'osetrovaniClenaRodiny', 'otcovska', 'vyloucenePar16'];
+    /** Vyloučené dny vykazované po důvodech (10473–10475); `vyloucenePar18` patří k nemocenskému, ne k ELDP. */
+    private const EXCLUDED_REASONS = ['omluvenaNepritomnost', 'pracovniNeschopnost', 'vyplaceniDavek'];
+
+    /**
+     * Vyloučené dny jedné sekce ELDP: úhrn 10357, když ho program vyplnil. Cizí
+     * programy ho ale často vynechávají a nesou jen podpoložky (typicky dny
+     * výplaty dávek u mateřské) — pak je úhrnem větší ze součtů obou rozpisů,
+     * které se vzájemně překrývají.
+     */
+    private function excludedDays(DOMXPath $xpath, DOMElement $entry): int
+    {
+        $total = $this->lenientInt($this->text($xpath, 'f:vylouceneDny/f:vylouceneDobyCelkem', $entry));
+        if ($total !== null) {
+            return $total;
+        }
+        $sum = function (array $elements) use ($xpath, $entry): int {
+            $days = 0;
+            foreach ($elements as $element) {
+                $days += $this->lenientInt($this->text($xpath, 'f:vylouceneDny/f:' . $element, $entry)) ?? 0;
+            }
+
+            return $days;
+        };
+
+        return max($sum(self::EXCLUDED_BREAKDOWN), $sum(self::EXCLUDED_REASONS));
+    }
+
+    /**
+     * Nemoc (s náhradou i bez ní) a OČR v součtu. Chybějící prvek je
+     * nula jen tehdy, když blok neodpracovaných hodin existuje; bez bloku `null`.
+     */
+    private function absenceMillihours(DOMXPath $xpath, DOMElement $body): ?int
+    {
+        $block = $this->element($xpath, 'f:prubehZamestnani/f:neodpracovaneHodiny', $body);
+        if ($block === null) {
+            return null;
+        }
+        $sum = 0;
+        foreach (['hodinyNeodpracNeschop', 'hodinyNeodpracOcr', 'hodinyNeodpracBezNahrady'] as $element) {
+            $value = $this->text($xpath, 'f:' . $element, $block);
+            if ($value === null) {
+                continue;
+            }
+            $hours = $this->lenientScaled($value, 3);
+            if ($hours === null) {
+                return null;
+            }
+            $sum += $hours;
+        }
+
+        return $sum;
+    }
+
+    private function lenientInt(?string $value): ?int
+    {
+        return $value !== null && preg_match('/^\d{1,15}$/D', $value) === 1 ? (int) $value : null;
+    }
+
+    private function lenientBool(?string $value): ?bool
+    {
+        return match ($value) {
+            'true', '1' => true,
+            'false', '0' => false,
+            default => null,
+        };
+    }
+
+    private function lenientScaled(?string $value, int $scale): ?int
+    {
+        try {
+            return $this->scaled($value, $scale, 'hodiny');
+        } catch (RegistrationImportFileException) {
+            return null;
+        }
+    }
+
+    /**
+     * Začátek pojištění (10354) leží v bloku `trvani`, který měkký režim smí
+     * přejít. Slouží jen jako náznak nástupu u exportu zaměstnanců, proto
+     * nečitelná hodnota soubor neodmítne — prostě se nepoužije.
+     */
+    private function lenientDate(?string $value): ?string
+    {
+        try {
+            return $this->date($value, 'pojisteniOd');
+        } catch (RegistrationImportFileException) {
+            return null;
+        }
     }
 
     /** @return array<string,mixed>|null */

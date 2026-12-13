@@ -103,6 +103,11 @@ final class EldpDeadlinePolicy
     public const TERMINATION_RULESET = 'cz-eldp-deadlines.termination.v1';
     public const AUTHORITY_REQUEST_RULESET =
         'cz-eldp-deadlines.authority-request.v1';
+    public const AUTHORITY_REQUEST_PRE_2026_RULESET =
+        'cz-eldp-deadlines.authority-request.pre-2026.v1';
+    public const AUTHORITY_REQUEST_STATED_RULESET =
+        'cz-eldp-deadlines.authority-request.stated-due.v1';
+    public const DEATH_RULESET = 'cz-eldp-deadlines.death.v1';
 
     private const SOURCES = [
         'law' => '582/1991 Sb., § 38 odst. 4 a § 39 odst. 2 až 4',
@@ -193,22 +198,153 @@ final class EldpDeadlinePolicy
     }
 
     /**
-     * Evidenční list vyžádaný ČSSZ/ÚSSZ za rok 2026.
+     * Evidenční list jen s příjmem zúčtovaným po skončení zaměstnání (kód
+     * „P+"), když zaměstnání skončilo už v předchozím roce.
+     *
+     * Je to tatáž zákonná mez jako u skončení v průběhu roku — údaje se
+     * zapisují do jednoho měsíce po KONEČNÉM vyúčtování příjmů, nejpozději do
+     * 31. ledna následujícího roku (§ 38 odst. 4 ve znění do 31. 12. 2025).
+     * Konečným vyúčtováním je tu měsíc dodatečného zúčtování, protože skončení
+     * vztahu do vykazovaného roku nespadá.
      */
-    public function forAuthorityRequest(string $requestReceivedOn): EldpDeadlineWindow
+    public function forPostTerminationIncome(
+        int $year,
+        string $finalSettlementOn,
+    ): EldpDeadlineWindow {
+        self::assertYear($year);
+        $settlement = self::date($finalSettlementOn, 'Konečné vyúčtování příjmů');
+        if ($settlement->format('Y') !== (string) $year) {
+            throw new \InvalidArgumentException(
+                'Dodatečné zúčtování příjmu musí ležet ve vykazovaném roce.',
+            );
+        }
+        $oneMonthAfter = self::addMonthClamped($settlement)->format('Y-m-d');
+
+        return $this->window(
+            $settlement->format('Y-m-d'),
+            min($oneMonthAfter, sprintf('%04d-01-31', $year + 1)),
+            self::TERMINATION_RULESET,
+            'post_termination_income_one_month_after_settlement_capped_31_january',
+            'termination',
+            'Zákon č. 582/1991 Sb., § 38 odst. 4 ve znění účinném do 31. 12. 2025 — '
+                . 'příjem zúčtovaný po skončení zaměstnání se do evidenčního listu '
+                . 'zapisuje do jednoho měsíce po konečném vyúčtování příjmů, '
+                . 'nejpozději do 31. ledna následujícího roku.',
+        );
+    }
+
+    /**
+     * Evidenční list v souvislosti s úmrtím občana (typ 03, opravný 53).
+     *
+     * § 39 odst. 4 písm. b) zákona č. 582/1991 Sb. ve znění účinném do
+     * 31. 12. 2025: nebyl-li list vyžádán, předkládá se do 3 měsíců od úmrtí.
+     * Vyžádaný list má vlastní okno ({@see self::forAuthorityRequest()}).
+     */
+    public function forDeath(int $year, string $deathOn): EldpDeadlineWindow
     {
+        self::assertYear($year);
+        $death = self::date($deathOn, 'Datum úmrtí');
+        if ((int) $death->format('Y') < $year) {
+            throw new \InvalidArgumentException('Úmrtí nemůže předcházet vykazovanému roku.');
+        }
+        // Den se shodným označením o tři měsíce později, chybí-li, poslední den měsíce.
+        $target = $death->modify('first day of +3 months');
+        $due = $target->setDate(
+            (int) $target->format('Y'),
+            (int) $target->format('m'),
+            min((int) $death->format('d'), (int) $target->format('t')),
+        );
+
+        return $this->window(
+            $death->format('Y-m-d'),
+            $due->format('Y-m-d'),
+            self::DEATH_RULESET,
+            'death_within_3_months',
+            'termination',
+            'Zákon č. 582/1991 Sb., § 39 odst. 4 písm. b) ve znění účinném do 31. 12. 2025 — '
+                . 'evidenční list občana, který zemřel, se předkládá do 3 měsíců od úmrtí, '
+                . 'nebyl-li vyžádán orgánem sociálního zabezpečení.',
+        );
+    }
+
+    /**
+     * Evidenční list vyžádaný ČSSZ/ÚSSZ.
+     *
+     * Lhůta i její zákonný důvod závisí na vykazovaném roce, ne na dni výzvy:
+     *
+     * - **rok 2026**: přechodné ustanovení čl. V bod 8 zák. č. 360/2025 Sb.:
+     *   do 8 dnů ode dne obdržení výzvy (ruleset `authority-request.v1`, beze
+     *   změny proti dřívějším listům, aby se zmrazené listy daly zopakovat),
+     * - **roky do 2025**: § 39 odst. 3 ve znění účinném do 31. 12. 2025, které
+     *   se na ně podle čl. V bod 1 použije: také 8 dnů od obdržení výzvy, ale
+     *   s vlastním citovaným ustanovením (dřív list za rok 2025 citoval
+     *   přechodné ustanovení „za rok 2026"),
+     * - **roky od 2027**: žádné přechodné ustanovení už nedopadá a samostatný
+     *   list zaměstnavateli neukládá žádná obecná lhůta; § 38a odst. 1 a 2 se
+     *   cituje jen jako obdoba (lhůta pro hlášení na výzvu). Termín proto
+     *   určuje sama výzva a bez něj se lhůta nevymýšlí.
+     *
+     * @param string|null $requestDueOn lhůta uvedená ve výzvě; povinná pro roky
+     *        od 2027, jinak se nepoužije
+     */
+    public function forAuthorityRequest(
+        string $requestReceivedOn,
+        int $year,
+        ?string $requestDueOn = null,
+    ): EldpDeadlineWindow {
+        self::assertYear($year);
         $received = self::date($requestReceivedOn, 'Datum doručení výzvy');
-        $dueOn = $received->modify('+8 days')->format('Y-m-d');
+        $transitionYear = self::LAST_ANNUAL_YEAR + 1;
+        if ($year === $transitionYear) {
+            return $this->window(
+                $received->format('Y-m-d'),
+                $received->modify('+8 days')->format('Y-m-d'),
+                self::AUTHORITY_REQUEST_RULESET,
+                'authority_request_within_8_days',
+                'annual',
+                'Čl. V bod 8 zákona č. 360/2025 Sb. — evidenční list s údaji '
+                    . 'za rok 2026 vyžádaný ČSSZ/ÚSSZ se předkládá do 8 dnů ode dne '
+                    . 'obdržení výzvy.',
+            );
+        }
+        if ($year < $transitionYear) {
+            return $this->window(
+                $received->format('Y-m-d'),
+                $received->modify('+8 days')->format('Y-m-d'),
+                self::AUTHORITY_REQUEST_PRE_2026_RULESET,
+                'authority_request_within_8_days_old_wording',
+                'annual',
+                'Zákon č. 582/1991 Sb., § 39 odst. 3 ve znění účinném do 31. 12. 2025 '
+                    . '(čl. V bod 1 zákona č. 360/2025 Sb.): evidenční list za rok '
+                    . $year . ' je zaměstnavatel povinen předložit na výzvu orgánu '
+                    . 'sociálního zabezpečení do 8 dnů ode dne obdržení výzvy.',
+            );
+        }
+        if ($requestDueOn === null) {
+            throw new EldpValidationException(
+                'eldp_authority_request_due_on_missing',
+                'Za rok ' . $year . ' žádná zákonná lhůta pro samostatný evidenční '
+                    . 'list na výzvu neplatí, termín určuje výzva ČSSZ/ÚSSZ. Zadejte '
+                    . 'lhůtu, kterou výzva uvádí.',
+            );
+        }
+        $due = self::date($requestDueOn, 'Lhůta uvedená ve výzvě');
+        if ($due < $received) {
+            throw new EldpValidationException(
+                'eldp_authority_request_due_on_invalid',
+                'Lhůta uvedená ve výzvě nemůže předcházet dni jejího doručení.',
+            );
+        }
 
         return $this->window(
             $received->format('Y-m-d'),
-            $dueOn,
-            self::AUTHORITY_REQUEST_RULESET,
-            'authority_request_within_8_days',
+            $due->format('Y-m-d'),
+            self::AUTHORITY_REQUEST_STATED_RULESET,
+            'authority_request_due_on_stated_in_request',
             'annual',
-            'Čl. V bod 8 zákona č. 360/2025 Sb. — evidenční list s údaji '
-                . 'za rok 2026 vyžádaný ČSSZ/ÚSSZ se předkládá do 8 dnů ode dne '
-                . 'obdržení výzvy.',
+            'Zákon č. 582/1991 Sb., § 38a odst. 1 a 2 obdobně: evidenční list za rok '
+                . $year . ' se sestavuje jen na výzvu ČSSZ/ÚSSZ a předkládá se ve lhůtě, '
+                . 'kterou určila výzva.',
         );
     }
 
@@ -266,15 +402,48 @@ final class EldpDeadlinePolicy
         return [
             'allowed' => false,
             'routine' => false,
-            'reason' => 'Zaměstnavatel evidenční list nevyhotovuje ani nepředkládá — '
-                . 'údaje pro důchodové pojištění sděluje jednotným měsíčním hlášením '
-                . 'a evidenční list z nich sestaví ČSSZ (§ 38 odst. 1 a 2 zákona '
-                . 'č. 582/1991 Sb.). Zaměstnanci je dostupný na ePortálu ČSSZ '
-                . '(§ 39 odst. 1). Samostatný list se vyhotovuje jen za období před '
-                . 'rokem 2026, u zaměstnání skončených před 1. 4. 2026 a na výzvu '
-                . 'ČSSZ/ÚSSZ podle § 38a odst. 2 a 3.',
+            'reason' => self::notApplicableReason($year, $participationEndOn),
             'rule' => 'assembled_by_cssz_from_monthly_report',
         ];
+    }
+
+    /**
+     * Proč TENHLE rozsah evidenční list nemá — konkrétně, ne výčtem pravidel.
+     *
+     * Obecná věta „samostatný list se vyhotovuje jen …" nutila účetní dohledat,
+     * kterou výjimku jejich vztah nesplňuje. Věta proto jmenuje rok, a u roku
+     * 2026 i to, zda zaměstnání trvá, nebo skončilo až po 31. 3. 2026 —
+     * přesně ten údaj, na kterém přechodné ustanovení stojí.
+     */
+    private static function notApplicableReason(int $year, ?string $participationEndOn): string
+    {
+        // Rok přechodného ustanovení se odvozuje od posledního ročního roku,
+        // ne zadrátovaným letopočtem (PayrollCalendarYearPinGuardTest).
+        $transitionYear = self::LAST_ANNUAL_YEAR + 1;
+        $why = match (true) {
+            $year > $transitionYear => "Za rok {$year} žádná výjimka z měsíčního hlášení neplatí.",
+            $participationEndOn !== null => 'Zaměstnání skončilo ' . self::czechDate($participationEndOn)
+                . ", tedy až po 31. 3. {$transitionYear}, takže na ně přechodné ustanovení nedopadá.",
+            default => "Zaměstnání v roce {$transitionYear} trvá (neskončilo před 1. 4. "
+                . "{$transitionYear}), takže na ně přechodné ustanovení nedopadá.",
+        };
+
+        return "Za rok {$year} zaměstnavatel evidenční list nevyhotovuje ani nepředkládá. "
+            . $why
+            . ' Údaje pro důchodové pojištění jdou jednotným měsíčním hlášením a evidenční '
+            . 'list z nich sestaví ČSSZ (§ 38 odst. 1 a 2 zákona č. 582/1991 Sb.); '
+            . 'zaměstnanci je dostupný na ePortálu ČSSZ (§ 39 odst. 1). Chybí-li v něm '
+            . 'údaje, opravte je opravným měsíčním hlášením. Samostatný list připravíte '
+            . 'jen na výzvu ČSSZ/ÚSSZ podle § 38a odst. 2 a 3.';
+    }
+
+    private static function czechDate(string $date): string
+    {
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+
+        return $parsed instanceof \DateTimeImmutable
+            ? $parsed->format('j. n. Y')
+            : $date;
     }
 
     /**

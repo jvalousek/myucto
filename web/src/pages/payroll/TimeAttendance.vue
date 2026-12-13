@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import Drawer from '@/components/ui/Drawer.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { workSummaryRemediation } from './payrollRemediation'
+import { groupWorkSummaryIssues, workSummaryRemediation } from './payrollRemediation'
+import { bulkConditionalBlocker, conditionalPayload, suggestedConditional, supportsHolidayTimeOff } from './timeApprovalConditional'
 import { revealField } from '@/utils/revealField'
+import { formatPeriod } from '@/composables/useFormat'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { safeReturnPath } from './jmhzFreezeBlockers'
 import {
   payrollApi,
   type PayrollOvertimeAveragingBasis,
@@ -11,16 +15,23 @@ import {
   type PayrollOvertimeProtectionKind,
   type PayrollTimeCategory,
   type PayrollTimeEntry,
+  type PayrollTimeHistory,
+  type PayrollTimeHistoryItem,
   type PayrollTimeImportPreview,
   type PayrollTimeOverview,
   type PayrollTimeOverviewItem,
 } from '@/api/payroll'
+import { payrollAbsenceApi, type PayrollAbsence } from '@/api/payrollAbsences'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import {
   buildPayrollGridBatch,
   formatPayrollGridHours,
   isWorkedCategory,
+  parsePayrollGridHours,
+  payrollAbsenceDays,
   payrollDayPlans,
+  payrollPlannedShifts,
+  payrollEditorNextWorkday,
   payrollGridCellKey,
   payrollGridCellState,
   payrollGridFlags,
@@ -32,20 +43,33 @@ import {
 } from '@/pages/payroll/payrollTimeGrid'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
+import PayrollTimeSourceNotice from '@/components/payroll/PayrollTimeSourceNotice.vue'
+import PayrollSwitchToEntriesButton from '@/components/payroll/PayrollSwitchToEntriesButton.vue'
+import { formatPayrollDuration } from './payrollDuration'
 import PayrollFocusNotice from '@/components/payroll/PayrollFocusNotice.vue'
-import { payrollQueryId } from '@/pages/payroll/payrollAgendaLinks'
+import { payrollQueryId, payrollQueryValue } from '@/pages/payroll/payrollAgendaLinks'
+import PayrollPeriodScopePicker from '@/components/payroll/PayrollPeriodScopePicker.vue'
+import {
+  payrollPeriodRange,
+  payrollPeriodScopeFromQuery,
+  payrollPeriodScopeToQuery,
+  type PayrollPeriodScope,
+} from '@/pages/payroll/payrollPeriodScope'
 import PayrollFileDropzone, {
   type PayrollFileRejectReason,
 } from '@/components/payroll/PayrollFileDropzone.vue'
 import Modal from '@/components/ui/Modal.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
-import { btnFilled, btnOutline, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
+import { btnFilled, btnFilledSm, btnOutline, btnOutlineSm, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import {
   formatPayrollMinutes,
+  payrollIsoToWallTime,
+  payrollMonthCoversFund,
   payrollWallTimeToIso,
 } from '@/pages/payroll/payrollTime'
 import { localPayrollPeriod, payrollQueryPeriod } from '@/pages/payroll/payrollComponentsUi'
+import { isHistoricalPayrollPeriod } from '@/pages/payroll/payrollHistoricalPeriod'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
@@ -58,6 +82,10 @@ const auth = useAuthStore()
 const toast = useToast()
 const route = useRoute()
 const router = useRouter()
+const quickInputsReturn = computed(() => {
+  const target = safeReturnPath(route.query.return)
+  return target?.startsWith('/payroll/quick-inputs?') ? target : null
+})
 const pageRoot = ref<HTMLElement | null>(null)
 const primaryModifierLabel = isApplePlatform() ? 'Cmd' : 'Ctrl'
 // Období z odkazu má přednost: kdo sem přijde z přípravy mzdového běhu za
@@ -96,6 +124,7 @@ const total = ref(0)
 const offset = ref(0)
 const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
 const editorOpen = ref(false)
+let editorTrigger: HTMLElement | null = null
 const importOpen = ref(false)
 const recordType = ref<'entry' | 'shift'>('entry')
 const employmentId = ref<number | null>(null)
@@ -126,9 +155,25 @@ watch([category, recordType], () => { difficultyFactorCount.value = '' })
  */
 const recordBlockedReason = computed<string | null>(() => {
   if (!selected.value) return t('payroll.time.editor.blocked_no_employment')
+  if (recordType.value === 'entry' && !usesDailyEntries(selected.value)) return t('payroll.worked_hours.daily_source_locked')
   if (!startsAt.value || !endsAt.value) return t('payroll.time.editor.blocked_no_range')
+  const minutes = recordWallMinutes.value
+  if (minutes !== null && minutes <= 0) return t('payroll.time.editor.blocked_end_before_start')
+  if (minutes !== null && minutes > 24 * 60) return t('payroll.time.editor.blocked_too_long')
   if (!difficultyFactorsValid.value) return t('payroll.time.editor.blocked_difficulty_factors')
   return null
+})
+/** Délka zápisu podle nástěnného času — stačí na hlídání překlepu v datu. */
+const recordWallMinutes = computed<number | null>(() => {
+  const start = Date.parse(`${startsAt.value}:00Z`)
+  const end = Date.parse(`${endsAt.value}:00Z`)
+  if (Number.isNaN(start) || Number.isNaN(end)) return null
+  return Math.round((end - start) / 60_000)
+})
+const recordLongWarning = computed<string | null>(() => {
+  const minutes = recordWallMinutes.value
+  if (minutes === null || minutes <= 12 * 60 || minutes > 24 * 60) return null
+  return t('payroll.time.editor.long_warning', { hours: formatPayrollMinutes(minutes) })
 })
 const importBlockedReason = computed<string | null>(() =>
   importPreview.value && !importPreview.value.supported
@@ -223,14 +268,25 @@ const approvalRareAbsences = ref<Record<string, string>>({
   unpaid_leave: '',
   unexcused: '',
   compensatory_time_off: '',
+  holiday_time_off: '',
 })
+/*
+ * Pracovní volno bez náhrady mzdy (výkon veřejné funkce, neplacená překážka)
+ * stojí v souhrnu na bloku neplaceného volna — server ho tam navrhuje
+ * (PayrollJmhzAbsenceHoursDeriver), takže ho dialog musí i ukázat.
+ */
 const RARE_ABSENCE_BLOCKS = [
-  { key: 'maternity', absenceType: 'ppm', suggestion: 'maternity_hours' },
-  { key: 'paternity', absenceType: 'paternity', suggestion: 'paternity_hours' },
-  { key: 'parental', absenceType: 'parental', suggestion: 'parental_hours' },
-  { key: 'unpaid_leave', absenceType: 'unpaid_leave', suggestion: 'unpaid_leave_hours' },
-  { key: 'unexcused', absenceType: 'unexcused', suggestion: 'unexcused_hours' },
-  { key: 'compensatory_time_off', absenceType: 'compensatory_time_off', suggestion: 'compensatory_time_off_hours' },
+  { key: 'maternity', absenceTypes: ['ppm'], suggestion: 'maternity_hours' },
+  { key: 'paternity', absenceTypes: ['paternity'], suggestion: 'paternity_hours' },
+  { key: 'parental', absenceTypes: ['parental'], suggestion: 'parental_hours' },
+  {
+    key: 'unpaid_leave',
+    absenceTypes: ['unpaid_leave', 'public_function', 'employee_obstacle_unpaid', 'invalid_termination'],
+    suggestion: 'unpaid_leave_hours',
+  },
+  { key: 'unexcused', absenceTypes: ['unexcused'], suggestion: 'unexcused_hours' },
+  { key: 'compensatory_time_off', absenceTypes: ['compensatory_time_off'], suggestion: 'compensatory_time_off_hours' },
+  { key: 'holiday_time_off', absenceTypes: ['holiday_compensatory_time_off'], suggestion: 'holiday_time_off_hours' },
 ] as const
 const approvalNote = ref('')
 const reopenItem = ref<PayrollTimeOverviewItem | null>(null)
@@ -257,6 +313,81 @@ const selected = computed(() =>
  */
 const focusEmploymentId = ref<number | null>(payrollQueryId(route.query, 'employment'))
 const visibleItems = computed(() => overview.value?.items ?? [])
+
+type TimeSourceItem = Pick<PayrollTimeOverviewItem, 'summary' | 'month' | 'hourly_remuneration_in_period'>
+function timeSource(item: TimeSourceItem) {
+  return item.summary.work_source ?? item.month.work_source ?? 'entries'
+}
+/*
+ * Importovaný měsíc měsíčně odměňovaného vztahu zůstává v docházce beze
+ * změny; souhrn importu jako vybraný zdroj hodin platí jen pro hodinový výpočet.
+ */
+function usesDailyEntries(item: TimeSourceItem): boolean {
+  const source = timeSource(item)
+  return source === 'entries' || (source === 'import_summary' && item.hourly_remuneration_in_period !== true)
+}
+/*
+ * Importovaný měsíc vztahu bez hodinového odměňování nemá upozornění na zdroj
+ * (přehled zůstává beze změny), server ale zápis směny odmítne a zdroj hodin
+ * přepnout nedovolí (krácení měsíční mzdy). Bez pokynu by účetní nevěděla,
+ * že má nejdřív nastavit hodinovou sazbu; pak se nabídne „Počítat ze směn".
+ */
+function importNeedsHourlyRate(item: TimeSourceItem): boolean {
+  return timeSource(item) === 'import_summary'
+    && usesDailyEntries(item)
+    && item.month.status === 'open'
+    && canWrite.value
+}
+/** Publikované směny měsíce; při přechodu z importu je jde převzít jako odpracovaný čas. */
+function publishedShiftCount(item: PayrollTimeOverviewItem): number {
+  return item.shifts.filter(shift => shift.status === 'published').length
+}
+/*
+ * Měsíc přešel z importu na směny. Rozdíl proti původnímu souhrnu jen
+ * upozorní na chybějící nebo navíc zapsanou směnu, schválení neblokuje.
+ */
+function importComparisonText(item: PayrollTimeOverviewItem): string {
+  const comparison = item.import_summary_comparison
+  if (!comparison) return ''
+  return t('payroll.time.import_comparison', {
+    entries: formatPayrollDuration(comparison.entries_worked_duration_units),
+    imported: formatPayrollDuration(comparison.import_worked_duration_units),
+  })
+}
+function workedTimeLabel(item: TimeSourceItem): string {
+  if (item.summary.worked_duration_units != null) return formatPayrollDuration(item.summary.worked_duration_units)
+  if (!usesDailyEntries(item) || item.summary.actual_minutes === null) return t('payroll.worked_hours.unknown')
+  return formatPayrollMinutes(item.summary.actual_minutes)
+}
+function differenceLabel(minutes: number | null): string {
+  return minutes === null ? t('payroll.worked_hours.unknown') : formatPayrollMinutes(minutes)
+}
+
+/*
+ * Zobrazený měsíc zpracoval předchozí program.
+ *
+ * Po převodu mezd tu visely stovky neschválených měsíců jako rozdělaná práce,
+ * i když mzdový běh za ně nejde založit. Docházka se proto jen OZNAČÍ:
+ * záznamy zůstávají, protože jsou podkladem pro srovnávací sestavu a pro
+ * počáteční stavy kumulací, jen se nečtou jako nedodělek.
+ */
+const historicalMonth = computed(() => overview.value?.historical === true)
+const payrollStartPeriod = computed(() => overview.value?.payroll_start_period ?? null)
+
+function monthStatusKey(
+  item: PayrollTimeOverviewItem,
+): 'approved' | 'historical' | 'incomplete' | 'open' {
+  if (item.month.status === 'approved') return 'approved'
+  if (historicalMonth.value) return 'historical'
+  return item.summary.incomplete ? 'incomplete' : 'open'
+}
+
+function monthStatusClass(item: PayrollTimeOverviewItem): string {
+  const key = monthStatusKey(item)
+  if (key === 'approved') return 'bg-success-50 text-success-600'
+  if (key === 'historical') return 'bg-neutral-100 text-neutral-600'
+  return key === 'incomplete' ? 'bg-warning-50 text-warning-700' : 'bg-payroll-50 text-payroll-600'
+}
 const employmentOptions = computed(() => visibleItems.value.map(item => ({
   value: item.employment.id,
   label: item.employment.full_name,
@@ -275,21 +406,156 @@ const focusName = computed(() =>
 )
 function clearFocus() {
   focusEmploymentId.value = null
-  const query = { ...route.query }
+  // Historie bez zúžení nedává smysl — byl by to součin lidí a měsíců. Zrušení
+  // filtru proto vrací rozsah na měsíc, jinak by na obrazovce zůstal výpis,
+  // ke kterému už není čí.
+  scope.value = 'month'
+  const query = payrollPeriodScopeToQuery(route.query, 'month')
   delete query.employment
   void router.replace({ query })
   offset.value = 0
   void load()
+}
+
+/**
+ * Rozsah výpisu: měsíc (zadávání), rok nebo celá historie (čtení).
+ *
+ * Rozsah, jeho klíč v adrese i převod na meze měsíců žijí ve sdíleném
+ * `payrollPeriodScope` — stejný přepínač používají i ostatní mzdové agendy
+ * zúžené na jeden vztah a dvě vlastní definice „co je rok" by se rozešly.
+ */
+const HISTORY_PAGE_SIZE = 12
+
+const scope = ref(payrollPeriodScopeFromQuery(route.query))
+const history = ref<PayrollTimeHistory | null>(null)
+const historyLoading = ref(false)
+// Stejný důvod jako u `loadFailed`: nenačtená historie a prázdná historie
+// vypadají na obrazovce stejně, dokud se nerozliší.
+const historyFailed = ref(false)
+const historyOffset = ref(0)
+const historyPage = computed(() => Math.floor(historyOffset.value / HISTORY_PAGE_SIZE) + 1)
+/** Rozsah jde nabídnout jen tehdy, když je jasné, čí historii ukázat. */
+const scopeAvailable = computed(() => focusEmploymentId.value !== null)
+const historyVisible = computed(() => scopeAvailable.value && scope.value !== 'month')
+/** Rok volby „Rok" se bere z vybraného období, ne z kalendáře. */
+const scopeYear = computed(() => period.value.slice(0, 4))
+
+function setScope(next: PayrollPeriodScope) {
+  if (scope.value === next) return
+  scope.value = next
+  historyOffset.value = 0
+  void router.replace({ query: payrollPeriodScopeToQuery(route.query, next) })
+  if (next !== 'month') void loadHistory()
+}
+
+async function loadHistory() {
+  const employmentId = focusEmploymentId.value
+  if (employmentId === null) return
+  const range = payrollPeriodRange(scope.value, period.value)
+  historyLoading.value = true
+  historyFailed.value = false
+  try {
+    history.value = await payrollApi.timeHistory(employmentId, {
+      ...(range === null ? {} : { from: range.from, to: range.to }),
+      limit: HISTORY_PAGE_SIZE,
+      offset: historyOffset.value,
+    })
+  } catch (error: any) {
+    historyFailed.value = true
+    toast.error(error?.response?.data?.error?.message || t('payroll.time.history.load_failed'))
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+function goToHistoryPage(nextPage: number) {
+  historyOffset.value = Math.max(0, (nextPage - 1) * HISTORY_PAGE_SIZE)
+  void loadHistory()
+}
+
+/**
+ * Stav měsíce v historii se čte STEJNĚ jako v přehledu: schválený, nedokončený,
+ * jinak otevřený. Kdyby si historie pořadí prohodila, tentýž měsíc by měl na
+ * dvou obrazovkách jiný odznak.
+ */
+function historyStatusKey(
+  month: PayrollTimeHistoryItem,
+): 'approved' | 'historical' | 'incomplete' | 'open' {
+  if (month.month.status === 'approved') return 'approved'
+  // Historie jde přes víc měsíců naráz, takže se hranice porovnává řádek po
+  // řádku. Před prvním mzdovým obdobím není neschválený měsíc nedodělek.
+  if (isHistoricalPayrollPeriod(month.period, history.value?.payroll_start_period)) {
+    return 'historical'
+  }
+  return month.summary.incomplete ? 'incomplete' : 'open'
+}
+
+function historyStatusClass(month: PayrollTimeHistoryItem): string {
+  const key = historyStatusKey(month)
+  if (key === 'approved') return 'bg-success-50 text-success-600'
+  if (key === 'historical') return 'bg-neutral-100 text-neutral-600'
+  return key === 'incomplete' ? 'bg-warning-50 text-warning-700' : 'bg-payroll-50 text-payroll-600'
+}
+
+/** Řádek historie vede zpátky do zadávání — na TEN měsíc, ne na dnešek. */
+function openHistoryMonth(monthPeriod: string) {
+  period.value = monthPeriod
+  scope.value = 'month'
+  historyOffset.value = 0
+  const query = payrollPeriodScopeToQuery(route.query, 'month')
+  query.period = monthPeriod
+  void router.replace({ query })
+  reload()
 }
 // Hromadné schválení pracuje s tím, co je na obrazovce — se zúžením tedy
 // s jedním člověkem, ne se všemi, které schovává filtr.
 const selectableItems = computed(() =>
   visibleItems.value.filter(item => item.month.status === 'open'),
 )
+/*
+ * „Schválit měsíc všem" pracuje s CELÝM výběrem podle filtru, ne se stránkou.
+ * Dřív vzalo 25 viditelných řádků, ač kontrola běhu hlásila desítky vztahů;
+ * zbytek byl na dalších stránkách a tlačítko „všem" lhalo. Počet dává server
+ * (`open_total`), řádky ostatních stránek se načtou až po kliknutí.
+ */
+const openTotal = computed(() => overview.value?.open_total ?? selectableItems.value.length)
+const bulkAllItems = ref<PayrollTimeOverviewItem[] | null>(null)
+const bulkPool = computed(() => bulkAllItems.value ?? selectableItems.value)
+
+async function loadAllOpenItems(): Promise<PayrollTimeOverviewItem[]> {
+  const found: PayrollTimeOverviewItem[] = []
+  const requestedPeriod = period.value
+  const incomplete = incompleteOnly.value
+  const employment = focusEmploymentId.value
+  const search = searchArgs()
+  for (let cursor = 0, page = 0; page < 20; page += 1) {
+    const result = await payrollApi.timeMonth(
+      requestedPeriod,
+      incomplete,
+      { limit: 200, offset: cursor },
+      employment,
+      ...search,
+    )
+    found.push(...result.items.filter(item => item.month.status === 'open'))
+    cursor += result.items.length
+    if (result.items.length === 0 || cursor >= result.total) break
+  }
+  return found
+}
 const allSelectableSelected = computed(() =>
   selectableItems.value.length > 0
   && selectableItems.value.every(item => selectedEmploymentIds.value.includes(item.employment.id)),
 )
+/*
+ * Svátky v jinak pracovní dny z náhledu souhrnu. Účetní je nezadává — server
+ * je při schválení přičte k 10275 a 10276 — dialog je jen ukáže, aby nebylo
+ * záhadou, proč v hlášení neodpracované hodiny jsou.
+ */
+const approvalHolidayHours = computed<string | null>(() => {
+  const millihours = approvalItem.value?.jmhz_work_summary.preview?.holiday_millihours
+  if (typeof millihours !== 'number' || millihours <= 0) return null
+  return String(millihours / 1000)
+})
 const approvalConditionalComplete = computed(() =>
   approvalUnworkedOccurred.value !== null
   && approvalObstaclesOccurred.value !== null
@@ -319,6 +585,24 @@ const APPROVAL_REQUIRED_FIELDS = [
   ['weekly_work', () => approvalWeeklyWork.value],
   ['worked', () => approvalWorked.value],
 ] as const
+
+/*
+ * Dohoda, člen orgánu a společník se do povinného podílu OZP nezapočítávají;
+ * stanovenou týdenní dobu (10261) mají podle pokynů MPSV „missingovou hodnotu
+ * 99" a server jinou nepřijme. Pole s číslem 99 vypadalo jako týdenní úvazek
+ * 99 h, proto se místo něj ukáže vysvětlení a hodnota se jen odešle.
+ */
+const WEEKLY_WORK_NOT_STATED_RELATIONS = ['dpp', 'dpc', 'partner_dependent', 'statutory_body']
+
+const approvalWeeklyWorkNotStated = computed(() =>
+  WEEKLY_WORK_NOT_STATED_RELATIONS.includes(approvalItem.value?.employment.relation_type ?? '')
+  && approvalItem.value?.jmhz_work_summary.preview?.suggestions.weekly_work_hours === '99')
+
+const approvalIsAgreement = computed(() =>
+  ['dpp', 'dpc'].includes(approvalItem.value?.employment.relation_type ?? ''))
+
+const approvalRoundedHours = computed(() =>
+  approvalItem.value?.jmhz_work_summary.preview?.rounded_suggestions?.includes('worked_hours') ?? false)
 
 const approvalMissingField = computed(
   () => APPROVAL_REQUIRED_FIELDS.find(([, read]) => read().trim() === '')?.[0] ?? null,
@@ -357,18 +641,66 @@ function relationLabel(type: string): string {
   return t(`payroll.people.relations.${type}`)
 }
 
+/*
+ * Hledání podle jména nebo kódu (Q8-18). Mřížka má 25 řádků na stránku
+ * a firma stovky vztahů — konkrétního člověka šlo dosud najít jen proklikem
+ * z karty. Hledá server, ať se najde i člověk z jiné stránky.
+ */
+const nameSearch = ref('')
+let nameSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+function searchArgs(): [] | [string] {
+  const value = nameSearch.value.trim()
+  return value === '' ? [] : [value]
+}
+
+const overviewKey = computed(() => JSON.stringify([period.value, incompleteOnly.value, offset.value, focusEmploymentId.value, nameSearch.value.trim()]))
+const loadedOverviewKey = ref<string | null>(null)
+const currentOverview = computed(() => loadedOverviewKey.value === overviewKey.value)
+let overviewSequence = 0
+
+watch(nameSearch, () => {
+  if (nameSearchTimer) clearTimeout(nameSearchTimer)
+  nameSearchTimer = setTimeout(() => {
+    offset.value = 0
+    void load()
+  }, 300)
+})
+
 async function load() {
+  const sequence = ++overviewSequence
+  const requestedKey = overviewKey.value
   loading.value = true
   loadFailed.value = false
   try {
-    overview.value = await payrollApi.timeMonth(
+    const data = await payrollApi.timeMonth(
       period.value,
       incompleteOnly.value,
       { limit: pageSize, offset: offset.value },
       focusEmploymentId.value,
+      ...searchArgs(),
     )
-    total.value = overview.value.total
-    selectedEmploymentIds.value = []
+    if (sequence !== overviewSequence || requestedKey !== overviewKey.value) return
+    overview.value = data
+    total.value = data.total
+    const selectable = currentOverview.value ? new Set(data.items.filter(item => item.month.status === 'open').map(item => item.employment.id)) : null
+    selectedEmploymentIds.value = selectable === null ? [] : selectedEmploymentIds.value.filter(id => selectable.has(id))
+    loadedOverviewKey.value = requestedKey
+    // Proklik z mzdového běhu („Otevřít docházku a schválit měsíc") rovnou
+    // nabídne hromadné schválení všech otevřených měsíců.
+    if (payrollQueryValue(route.query, 'approve') === 'all') {
+      const { approve: _approve, ...query } = route.query
+      void router.replace({ query })
+      if (canApprove.value && openTotal.value > 0) void approveAllOpen()
+    }
+    if (payrollQueryValue(route.query, 'confirm_jmhz') === '1' && focusEmploymentId.value !== null) {
+      const focusedMonth = overview.value.items.find(item => item.employment.id === focusEmploymentId.value)
+      if (canApprove.value && focusedMonth?.month.status === 'open') {
+        const { confirm_jmhz: _confirmation, ...query } = route.query
+        void router.replace({ query })
+        openApproval(focusedMonth)
+      }
+    }
     // Předvybraný vztah má přednost před prvním v seznamu — jinak by odkaz
     // z karty zúžil tabulku, ale editor otevřel někoho jiného.
     const focused = focusEmploymentId.value !== null
@@ -381,12 +713,13 @@ async function load() {
       employmentId.value = overview.value.items[0].employment.id
     }
   } catch (error: any) {
+    if (sequence !== overviewSequence || requestedKey !== overviewKey.value) return
     // `overview` zůstává, jak bylo — prázdná docházka a nenačtená docházka
     // vypadaly na obrazovce stejně.
     loadFailed.value = true
     toast.error(error?.response?.data?.error?.message || t('payroll.time.load_failed'))
   } finally {
-    loading.value = false
+    if (sequence === overviewSequence) loading.value = false
   }
 }
 
@@ -400,7 +733,26 @@ function goToPage(nextPage: number) {
 function reload() {
   offset.value = 0
   void load()
+  // V rozsahu „Rok" určuje vybrané období, o který rok jde — přepnutí měsíce
+  // proto musí přenačíst i historii, jinak by hlavička hlásila jiný rok, než
+  // jaký je ve výpisu.
+  if (historyVisible.value) {
+    historyOffset.value = 0
+    void loadHistory()
+  }
 }
+
+function changePeriod() {
+  if (route.query.period !== period.value) void router.replace({ query: { ...route.query, period: period.value } })
+  reload()
+}
+
+watch(() => route.query.period, () => {
+  const next = payrollQueryPeriod(route.query, period.value)
+  if (period.value === next) return
+  period.value = next
+  reload()
+})
 
 /*
  * Editor si drží POSLEDNÍ zadaný den, ne první den měsíce.
@@ -423,17 +775,141 @@ function setDefaultTimes() {
 
 function openEditor(item?: PayrollTimeOverviewItem) {
   if (item) employmentId.value = item.employment.id
+  editingRecord.value = null
   setDefaultTimes()
+  editorTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
   editorOpen.value = true
 }
 
-/** Posun na následující den v témže měsíci; poslední den zůstane, kde je. */
-function nextEditorDay(date: string): string {
-  const parsed = new Date(`${date}T00:00:00Z`)
-  if (Number.isNaN(parsed.getTime())) return date
-  const next = new Date(parsed.getTime() + 86_400_000)
-  const iso = next.toISOString().slice(0, 10)
-  return iso.startsWith(`${period.value}-`) ? iso : date
+function closeEditor(): void {
+  editorOpen.value = false
+  const trigger = editorTrigger
+  editorTrigger = null
+  void nextTick(() => trigger?.focus({ preventScroll: true }))
+}
+
+/**
+ * Konec už posunul někdo jiný (Uložit a další den, úprava zápisu) — watcher
+ * níž ho nesmí posunout podruhé, jinak směna 08:00–16:30 skončí o den později.
+ */
+let endAlreadyShifted = false
+
+function setEditorRange(start: string, end: string) {
+  if (start !== startsAt.value) endAlreadyShifted = true
+  startsAt.value = start
+  endsAt.value = end
+}
+
+/*
+ * Zápisy vybraného vztahu v měsíci — aby šla chybná směna najít, opravit
+ * (nová revize přes `supersedes_id`) nebo zrušit. Dřív stránka ukazovala jen
+ * souhrn a počet směn, takže 32hodinová směna šla opravit jen v databázi.
+ */
+type TimeRecordKind = 'shift' | 'entry'
+interface TimeRecordRow {
+  kind: TimeRecordKind
+  id: number
+  rowVersion: number
+  startsAt: string
+  endsAt: string
+  timezone: string
+  netMinutes: number
+  label: string
+  tooLong: boolean
+  inactive: boolean
+}
+const editingRecord = ref<{ kind: TimeRecordKind; id: number; rowVersion: number } | null>(null)
+const cancelCandidate = ref<TimeRecordRow | null>(null)
+
+const selectedRecords = computed<TimeRecordRow[]>(() => {
+  const item = selected.value
+  if (!item) return []
+  const span = (start: string, end: string) => (Date.parse(end) - Date.parse(start)) / 60_000
+  const rows: TimeRecordRow[] = [
+    ...(item.shifts ?? []).map(shift => ({
+      kind: 'shift' as const,
+      inactive: false,
+      id: shift.id,
+      rowVersion: shift.row_version,
+      startsAt: shift.starts_at,
+      endsAt: shift.ends_at,
+      timezone: shift.timezone_name,
+      netMinutes: shift.net_minutes,
+      label: t('payroll.time.records.shift'),
+      tooLong: span(shift.starts_at, shift.ends_at) > 12 * 60,
+    })),
+    ...(item.entries ?? []).map(entry => ({
+      kind: 'entry' as const,
+      inactive: !usesDailyEntries(item),
+      id: entry.id,
+      rowVersion: entry.row_version,
+      startsAt: entry.starts_at,
+      endsAt: entry.ends_at,
+      timezone: entry.timezone_name,
+      netMinutes: entry.net_minutes,
+      label: t(`payroll.time.category.${entry.category}`),
+      tooLong: span(entry.starts_at, entry.ends_at) > 12 * 60,
+    })),
+  ]
+  return rows.sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt))
+})
+
+function formatRecordRange(row: TimeRecordRow): string {
+  const start = payrollIsoToWallTime(row.startsAt, row.timezone)
+  const end = payrollIsoToWallTime(row.endsAt, row.timezone)
+  const day = (value: string) => `${Number(value.slice(8, 10))}. ${Number(value.slice(5, 7))}.`
+  return start.slice(0, 10) === end.slice(0, 10)
+    ? `${day(start)} ${start.slice(11)}–${end.slice(11)}`
+    : `${day(start)} ${start.slice(11)} – ${day(end)} ${end.slice(11)}`
+}
+
+function editRecord(row: TimeRecordRow) {
+  const item = selected.value
+  if (!item || row.inactive) return
+  recordType.value = row.kind
+  timezone.value = row.timezone
+  if (row.kind === 'shift') {
+    const shift = item.shifts.find(candidate => candidate.id === row.id)
+    if (!shift) return
+    breakMinutes.value = shift.break_minutes
+    remoteWork.value = shift.remote_work
+    standbyMinutes.value = shift.standby_minutes
+    publish.value = shift.status === 'published'
+  } else {
+    const entry = item.entries.find(candidate => candidate.id === row.id)
+    if (!entry) return
+    breakMinutes.value = entry.break_minutes
+    category.value = entry.category
+  }
+  setEditorRange(
+    payrollIsoToWallTime(row.startsAt, row.timezone),
+    payrollIsoToWallTime(row.endsAt, row.timezone),
+  )
+  editingRecord.value = { kind: row.kind, id: row.id, rowVersion: row.rowVersion }
+}
+
+async function confirmCancelRecord() {
+  const row = cancelCandidate.value
+  const item = selected.value
+  if (!row || !item || row.inactive) return
+  saving.value = true
+  try {
+    await payrollApi.cancelTimeRecord(row.kind === 'shift' ? 'shifts' : 'entries', row.id, {
+      employment_id: item.employment.id,
+      row_version: row.rowVersion,
+      month_row_version: item.month.row_version,
+    })
+    toast.success(t('payroll.time.records.cancelled'))
+    if (editingRecord.value?.id === row.id && editingRecord.value.kind === row.kind) {
+      editingRecord.value = null
+    }
+    cancelCandidate.value = null
+    await load()
+  } catch (error: any) {
+    toast.error(error?.response?.data?.error?.message || t('payroll.time.records.cancel_failed'))
+  } finally {
+    saving.value = false
+  }
 }
 
 /**
@@ -451,6 +927,10 @@ function nextEditorDay(date: string): string {
 watch(startsAt, (nove, stare) => {
   const novyDen = nove.slice(0, 10)
   const staryDen = stare?.slice(0, 10) ?? ''
+  if (endAlreadyShifted) {
+    endAlreadyShifted = false
+    return
+  }
   if (novyDen === '' || novyDen === staryDen || endsAt.value === '') return
   const posun = dayDifference(staryDen, novyDen)
   if (posun === null) return
@@ -475,26 +955,35 @@ function shiftDay(day: string, days: number): string {
  * o den. Bez toho stálo pět výjimek v měsíci pět otevření editoru.
  */
 async function saveRecordAndContinue() {
-  const before = startsAt.value.slice(0, 10)
-  await saveRecord(true)
-  if (editorOpen.value) {
-    const day = nextEditorDay(before)
-    startsAt.value = `${day}T${startsAt.value.slice(11)}`
-    endsAt.value = `${day}T${endsAt.value.slice(11)}`
+  const beforeStart = startsAt.value
+  const beforeEnd = endsAt.value
+  // Neuložený den se nepřeskakuje: chyba by jinak zmizela spolu s ním.
+  if (!await saveRecord(true)) return
+  if (editorOpen.value && selected.value) {
+    const next = payrollEditorNextWorkday(
+      beforeStart,
+      beforeEnd,
+      period.value,
+      payrollDayPlans(selected.value, payrollMonthDays(period.value), GRID_FALLBACK_MINUTES),
+    )
+    setEditorRange(next.startsAt, next.endsAt)
   }
 }
 
-async function saveRecord(keepOpen = false) {
-  if (!selected.value) return
+async function saveRecord(keepOpen = false): Promise<boolean> {
+  if (!selected.value) return false
+  // Oprava existujícího zápisu je nová revize téhož druhu; při přepnutí druhu
+  // (směna ↔ skutečnost) jde o nový zápis a původní zůstává.
+  const editing = editingRecord.value?.kind === recordType.value ? editingRecord.value : null
   const common = {
     employment_id: selected.value.employment.id,
     starts_at: payrollWallTimeToIso(startsAt.value, timezone.value),
     ends_at: payrollWallTimeToIso(endsAt.value, timezone.value),
     timezone: timezone.value,
     break_minutes: breakMinutes.value,
-    row_version: 0,
+    row_version: editing?.rowVersion ?? 0,
     month_row_version: selected.value.month.row_version,
-    supersedes_id: null,
+    supersedes_id: editing?.id ?? null,
   }
   saving.value = true
   try {
@@ -518,15 +1007,18 @@ async function saveRecord(keepOpen = false) {
       })
     }
     toast.success(t('payroll.time.saved'))
+    editingRecord.value = null
     lastEditorTimes.value = {
       date: startsAt.value.slice(0, 10),
       start: startsAt.value.slice(11, 16),
       end: endsAt.value.slice(11, 16),
     }
-    if (!keepOpen) editorOpen.value = false
+    if (!keepOpen) closeEditor()
     await load()
+    return true
   } catch (error: any) {
     toast.error(error?.response?.data?.error?.message || t('payroll.time.save_failed'))
+    return false
   } finally {
     saving.value = false
   }
@@ -535,7 +1027,10 @@ async function saveRecord(keepOpen = false) {
 async function createCalendar(item: PayrollTimeOverviewItem) {
   saving.value = true
   try {
-    await payrollApi.saveTimeCalendar(item.employment.id, {
+    // Bez kalendáře ho server složí z týdenní pracovní doby v podmínkách vztahu
+    // od prvního dne vztahu v měsíci; pevný rozvrh 5 × 8 h dával zaměstnání
+    // malého rozsahu fond plného úvazku a nástup uprostřed měsíce nepokryl.
+    await payrollApi.saveTimeCalendar(item.employment.id, item.calendar ? {
       name: t('payroll.time.calendar.default_name'),
       timezone: 'Europe/Prague',
       schedule_type: 'regular',
@@ -545,7 +1040,7 @@ async function createCalendar(item: PayrollTimeOverviewItem) {
       month_row_version: item.month.row_version,
       week_pattern: { 1: 480, 2: 480, 3: 480, 4: 480, 5: 480, 6: 0, 7: 0 },
       days: [],
-    })
+    } : { from_terms: true, period: period.value })
     toast.success(t('payroll.time.calendar.saved'))
     await load()
   } catch (error: any) {
@@ -581,30 +1076,22 @@ function openApproval(item: PayrollTimeOverviewItem) {
    * „ne" i tehdy, když návrh interakce vůbec nepřišel — plyne rovnou
    * z `requires_unworked_hours_followup`.
    */
-  const bezAbsenci = preview !== null && !preview.requires_unworked_hours_followup
+  // Stejné předvyplnění jako hromadné schválení (timeApprovalConditional).
+  const conditional = suggestedConditional(preview)
   clearConditionalValues()
-  approvalUnworkedOccurred.value
-    = suggestions?.unworked_hours_occurred ?? (bezAbsenci ? false : null)
-  approvalObstaclesOccurred.value = approvalUnworkedOccurred.value === null
-    ? null
-    : (suggestions?.work_obstacles_occurred ?? (bezAbsenci ? false : null))
-  if (approvalUnworkedOccurred.value === true) {
-    approvalUnworkedTotal.value = suggestions?.unworked_total_hours ?? ''
-    approvalUnworkedPaid.value = suggestions?.unworked_paid_hours ?? ''
-    approvalDpnWithoutCompensation.value
-      = suggestions?.dpn_without_employer_compensation_hours ?? ''
-    approvalDpnWithCompensation.value
-      = suggestions?.dpn_with_employer_compensation_hours ?? ''
-    approvalVacation.value = suggestions?.vacation_hours ?? ''
-    approvalCare.value = suggestions?.care_hours ?? ''
-    for (const block of RARE_ABSENCE_BLOCKS) {
-      approvalRareAbsences.value[block.key] = suggestions?.[block.suggestion] ?? ''
-    }
+  approvalUnworkedOccurred.value = conditional.unworkedOccurred
+  approvalObstaclesOccurred.value = conditional.obstaclesOccurred
+  approvalUnworkedTotal.value = conditional.hours.unworked_total_hours ?? ''
+  approvalUnworkedPaid.value = conditional.hours.unworked_paid_hours ?? ''
+  approvalDpnWithoutCompensation.value = conditional.hours.dpn_without_employer_compensation_hours ?? ''
+  approvalDpnWithCompensation.value = conditional.hours.dpn_with_employer_compensation_hours ?? ''
+  approvalVacation.value = conditional.hours.vacation_hours ?? ''
+  approvalCare.value = conditional.hours.care_hours ?? ''
+  for (const block of RARE_ABSENCE_BLOCKS) {
+    approvalRareAbsences.value[block.key] = conditional.hours[block.suggestion] ?? ''
   }
-  if (approvalObstaclesOccurred.value === true) {
-    approvalEmployeeObstacle.value = suggestions?.employee_obstacle_paid_hours ?? ''
-    approvalEmployerObstacle.value = suggestions?.employer_obstacle_hours ?? ''
-  }
+  approvalEmployeeObstacle.value = conditional.hours.employee_obstacle_paid_hours ?? ''
+  approvalEmployerObstacle.value = conditional.hours.employer_obstacle_hours ?? ''
   approvalNote.value = ''
 }
 
@@ -636,7 +1123,9 @@ function fillWorkedAsAgreed() {
  */
 const visibleRareAbsenceBlocks = computed(() => {
   const types = approvalItem.value?.jmhz_work_summary.preview?.absence_types ?? []
-  return RARE_ABSENCE_BLOCKS.filter(block => types.includes(block.absenceType))
+  return RARE_ABSENCE_BLOCKS.filter(block =>
+    (block.key !== 'holiday_time_off' || supportsHolidayTimeOff(approvalItem.value?.jmhz_work_summary.preview))
+    && block.absenceTypes.some(type => types.includes(type)))
 })
 
 function clearConditionalValues() {
@@ -737,7 +1226,7 @@ function overtimeWarnings(item: PayrollTimeOverviewItem) {
  * neschválí, takže se panel obarvuje jinak než u pouhého varování.
  */
 function overtimeProhibitions(item: PayrollTimeOverviewItem) {
-  return item.overtime_limits?.findings.filter(finding => finding.requires_override) ?? []
+  return item.overtime_limits?.findings.filter(finding => finding.requires_override && finding.actual_minutes !== null) ?? []
 }
 
 function overtimePanelClass(item: PayrollTimeOverviewItem): string {
@@ -754,14 +1243,15 @@ function overtimeVisible(item: PayrollTimeOverviewItem): boolean {
   const limits = item.overtime_limits
   if (!limits) return false
   return limits.findings.length > 0
-    || limits.ordered_year_minutes > 0
-    || limits.agreed_year_minutes > 0
+    || (limits.ordered_year_minutes !== null && limits.ordered_year_minutes > 0)
+    || (limits.agreed_year_minutes !== null && limits.agreed_year_minutes > 0)
 }
 
 /** § 93 odst. 4 a 5 — stav klouzavého okna včetně vyňatého náhradního volna. */
 function overtimeAveragingSummary(item: PayrollTimeOverviewItem): string {
   const limits = item.overtime_limits
   if (!limits || limits.averaging_from === null || limits.averaging_to === null) return ''
+  if (limits.averaging_minutes === null) return t('payroll.time.overtime.averaging_unknown')
   const parts = [t('payroll.time.overtime.averaging_summary', {
     weeks: limits.averaging_weeks,
     from: limits.averaging_from,
@@ -769,7 +1259,7 @@ function overtimeAveragingSummary(item: PayrollTimeOverviewItem): string {
     used: formatPayrollMinutes(limits.averaging_minutes),
     limit: formatPayrollMinutes(limits.averaging_limit_minutes),
   })]
-  if (limits.averaging_compensated_minutes > 0) {
+  if (limits.averaging_compensated_minutes !== null && limits.averaging_compensated_minutes > 0) {
     parts.push(t('payroll.time.overtime.averaging_compensated', {
       minutes: formatPayrollMinutes(limits.averaging_compensated_minutes),
     }))
@@ -785,6 +1275,7 @@ function overtimeAveragingSummary(item: PayrollTimeOverviewItem): string {
 function overtimeYearSummary(item: PayrollTimeOverviewItem): string {
   const limits = item.overtime_limits
   if (!limits) return ''
+  if (limits.ordered_year_minutes === null) return t('payroll.time.overtime.year_unknown')
   return t('payroll.time.overtime.year_summary', {
     used: formatPayrollMinutes(limits.ordered_year_minutes),
     limit: formatPayrollMinutes(limits.ordered_year_limit_minutes),
@@ -1106,6 +1597,9 @@ async function approve() {
         unpaid_leave_hours: optionalHours(approvalRareAbsences.value.unpaid_leave),
         unexcused_hours: optionalHours(approvalRareAbsences.value.unexcused),
         compensatory_time_off_hours: optionalHours(approvalRareAbsences.value.compensatory_time_off),
+        ...(supportsHolidayTimeOff(item.jmhz_work_summary.preview)
+          ? { holiday_time_off_hours: optionalHours(approvalRareAbsences.value.holiday_time_off) }
+          : {}),
         confirmation_note: approvalNote.value.trim(),
       },
     })
@@ -1180,17 +1674,27 @@ const bulkApprovalOpen = ref(false)
 const bulkStandardFund = ref('')
 const bulkNote = ref('')
 
-type BulkExclusion = { name: string; employmentId: number; reason: string }
+type BulkExclusion = { name: string; employmentId: number; reason: string; fix: { to: RouteLocationRaw; label: string } | null }
 
-const bulkSelectedItems = computed(() => selectableItems.value.filter(item =>
+const bulkSelectedItems = computed(() => bulkPool.value.filter(item =>
   selectedEmploymentIds.value.includes(item.employment.id),
 ))
 
 function bulkExclusionReason(item: PayrollTimeOverviewItem): string | null {
   const preview = item.jmhz_work_summary?.preview
   if (!preview) return t('payroll.time.bulk.excluded.no_preview')
-  if (preview.requires_unworked_hours_followup) {
-    return t('payroll.time.bulk.excluded.absences')
+  // Náhled s nálezy server odmítne; dávka by jen vyrobila 422 za každý řádek.
+  if (preview.issues.length > 0) {
+    return [...new Set(groupWorkSummaryIssues(preview.issues)
+      .map(issue => t(workSummaryRemediation(issue.code, item.employment.id, period.value).problemKey)))].join(' ')
+  }
+  // Měsíc s nepřítomností jde dávkou, když z návrhu serveru vznikne stejně
+  // úplný souhrn jako v dialogu jednoho vztahu (timeApprovalConditional).
+  const conditional = bulkConditionalBlocker(preview)
+  if (conditional !== null) {
+    return conditional === 'undetermined'
+      ? t('payroll.time.bulk.excluded.absences_undetermined')
+      : t('payroll.time.bulk.excluded.absences_incomplete')
   }
   const suggestions = preview.suggestions
   if (!suggestions.agreed_fund_hours
@@ -1205,6 +1709,27 @@ function bulkExclusionReason(item: PayrollTimeOverviewItem): string | null {
 const bulkCandidates = computed(() =>
   bulkSelectedItems.value.filter(item => bulkExclusionReason(item) === null))
 
+/**
+ * Kam vede náprava vyřazeného měsíce: první nález s cílem nápravy, u absence,
+ * kterou návrh neumí doložit, evidence nepřítomností. Jinak zůstává jen
+ * schválení jednotlivě přímo z dialogu.
+ */
+function bulkExclusionFix(item: PayrollTimeOverviewItem): BulkExclusion['fix'] {
+  const preview = item.jmhz_work_summary?.preview
+  if (!preview) return null
+  for (const issue of groupWorkSummaryIssues(preview.issues)) {
+    const remediation = workSummaryRemediation(issue.code, item.employment.id, period.value)
+    if (remediation.path) return { to: remediation.path, label: t(remediation.actionKey) }
+  }
+  // Práce ve dni celodenní nepřítomnosti: zápis práce smaže řádek mřížky na této
+  // stránce, chybnou nepřítomnost oprava v evidenci nepřítomností.
+  if (preview.issues.some(issue => issue.code === 'work_on_absence_day')
+    || (preview.issues.length === 0 && bulkConditionalBlocker(preview) !== null)) {
+    return { to: absenceRoute(item), label: t('payroll.time.guide.absence_action') }
+  }
+  return null
+}
+
 const bulkExclusions = computed<BulkExclusion[]>(() => bulkSelectedItems.value
   .map(item => ({ item, reason: bulkExclusionReason(item) }))
   .filter((row): row is { item: PayrollTimeOverviewItem; reason: string } =>
@@ -1213,6 +1738,7 @@ const bulkExclusions = computed<BulkExclusion[]>(() => bulkSelectedItems.value
     name: row.item.employment.full_name,
     employmentId: row.item.employment.id,
     reason: row.reason,
+    fix: bulkExclusionFix(row.item),
   })))
 
 const bulkBlockedReason = computed<string | null>(() => {
@@ -1225,12 +1751,46 @@ const bulkBlockedReason = computed<string | null>(() => {
   return null
 })
 
+/*
+ * Člen orgánu a společník (formulář cinnostKS) mají podle pokynů MPSV
+ * stanovený fond 10259 nulový. Společné pole hromadného schválení je fond
+ * plného úvazku pro ostatní vztahy; u nich se bere vlastní návrh serveru.
+ */
+const CORPORATE_BODY_RELATIONS = ['partner_dependent', 'statutory_body']
+
+function isCorporateBodyRelation(relationType: string | null | undefined): boolean {
+  return CORPORATE_BODY_RELATIONS.includes(relationType ?? '')
+}
+
+/*
+ * Stanovený fond navrhuje server PODLE VZTAHU (stanovená týdenní doba 37,5
+ * až 40 h), takže v dávce nemusí být pro všechny stejný. Dávka dřív vzala
+ * návrh prvního řádku a vnutila ho všem: lidem na 40 h tak zapsala fond
+ * vztahu na 37,5 h (C-11). Nezměněné pole teď znamená „návrh každého vztahu";
+ * přepsaná hodnota platí pro celou dávku.
+ */
+const bulkStandardFundSuggested = ref('')
+
+const bulkDistinctFunds = computed(() => [...new Set(bulkCandidates.value
+  .filter(item => !isCorporateBodyRelation(item.employment.relation_type))
+  .map(item => item.jmhz_work_summary?.preview?.suggestions.standard_fund_hours ?? '')
+  .filter(value => value !== ''))])
+
+function bulkStandardFundFor(item: PayrollTimeOverviewItem, override: string): string {
+  const own = item.jmhz_work_summary?.preview?.suggestions.standard_fund_hours ?? null
+  if (isCorporateBodyRelation(item.employment.relation_type)) return own ?? '0'
+  return override === bulkStandardFundSuggested.value.trim() && own !== null ? own : override
+}
+
 function openBulkApproval() {
   if (bulkSelectedItems.value.length === 0) return
   // Návrh serveru je pro celý měsíc stejný, takže stačí vzít ho z prvního
   // způsobilého řádku. Prázdné pole tu dřív znamenalo opsat totéž číslo ručně.
-  bulkStandardFund.value = bulkCandidates.value[0]
+  const fundSource = bulkCandidates.value.find(item => !isCorporateBodyRelation(item.employment.relation_type))
+    ?? bulkCandidates.value[0]
+  bulkStandardFund.value = fundSource
     ?.jmhz_work_summary?.preview?.suggestions.standard_fund_hours ?? ''
+  bulkStandardFundSuggested.value = bulkStandardFund.value
   bulkNote.value = ''
   approveFailures.value = []
   bulkApprovalOpen.value = true
@@ -1238,6 +1798,76 @@ function openBulkApproval() {
 
 function closeBulkApproval() {
   bulkApprovalOpen.value = false
+  bulkAllItems.value = null
+}
+
+/**
+ * „Schválit měsíc všem" — výběr všech otevřených měsíců na stránce a rovnou
+ * dávkový dialog. Dřív se hromadné schválení objevilo až po zaškrtnutí
+ * řádků, takže účetní měsíc schvalovala člověka po člověku.
+ */
+async function approveAllOpen() {
+  const requestedKey = overviewKey.value
+  bulkAllItems.value = null
+  if (openTotal.value > selectableItems.value.length) {
+    saving.value = true
+    try {
+      const items = await loadAllOpenItems()
+      if (requestedKey !== overviewKey.value) return
+      bulkAllItems.value = items
+    } catch (error: any) {
+      toast.error(error?.response?.data?.error?.message || t('payroll.time.load_failed'))
+      return
+    } finally {
+      saving.value = false
+    }
+  }
+  selectedEmploymentIds.value = bulkPool.value.map(item => item.employment.id)
+  openBulkApproval()
+}
+
+/*
+ * Pracovní poměr, kde zapsaná práce spolu s nepřítomnostmi a svátky
+ * nepokrývá fond (payrollMonthCoversFund). Hromadné schválení by do hlášení
+ * ČSSZ poslalo méně odpracovaných hodin bez vysvětlení. Neblokuje se: dialog
+ * to ukáže a nabídne doplnit chybějící dny podle kalendáře jedním klikem.
+ * Dohody (DPP, DPČ) sem nepatří - jejich „fond" je jen sjednaný rozsah.
+ */
+const bulkUnderFund = computed(() => bulkCandidates.value.filter(item =>
+  item.employment.relation_type === 'employment'
+  && !payrollMonthCoversFund(item)))
+
+async function fillUnderFundAndReturn() {
+  const ids = new Set(bulkUnderFund.value.map(item => item.employment.id))
+  if (ids.size === 0) return
+  const selection = [...selectedEmploymentIds.value]
+  closeBulkApproval()
+  await fillWorkdays(ids)
+  if (gridDirtyCount.value > 0) await saveGrid()
+  if (gridCellErrorCount.value > 0 || gridSaveError.value) return
+  selectedEmploymentIds.value = selection.filter(id =>
+    selectableItems.value.some(item => item.employment.id === id))
+  openBulkApproval()
+}
+
+/** Řádek, který dávka nevezme, se odbaví jednotlivě — rovnou z dialogu. */
+function approveExcludedSingly(employmentId: number) {
+  const item = bulkPool.value.find(candidate => candidate.employment.id === employmentId)
+    ?? visibleItems.value.find(candidate => candidate.employment.id === employmentId)
+  if (!item) return
+  closeBulkApproval()
+  openApproval(item)
+}
+
+function absenceRoute(item?: PayrollTimeOverviewItem) {
+  return {
+    name: 'payroll-absences',
+    query: {
+      tab: 'absences',
+      period: period.value,
+      ...(item ? { employment: String(item.employment.id) } : {}),
+    },
+  }
 }
 
 async function approveSelected() {
@@ -1245,6 +1875,7 @@ async function approveSelected() {
   if (items.length === 0 || bulkBlockedReason.value !== null) return
   const standardFund = bulkStandardFund.value.trim()
   const note = bulkNote.value.trim()
+  const requestedPeriod = period.value
   saving.value = true
   // Nesbírá se PRVNÍ důvod, ale VŠECHNY: „nepodařilo se schválit 3 vztahy"
   // znamená otevřít tři řádky a hádat, který na čem spadl.
@@ -1254,34 +1885,18 @@ async function approveSelected() {
     const preview = item.jmhz_work_summary?.preview
     if (!preview) continue
     try {
-      await payrollApi.approveTimeMonth(period.value, {
+      await payrollApi.approveTimeMonth(requestedPeriod, {
         employment_id: item.employment.id,
         row_version: item.month.row_version,
         jmhz_work_summary: {
           source_snapshot_sha256: preview.source_snapshot_sha256,
-          standard_fund_hours: standardFund,
+          standard_fund_hours: bulkStandardFundFor(item, standardFund),
           agreed_fund_hours: preview.suggestions.agreed_fund_hours ?? '',
           weekly_work_hours: preview.suggestions.weekly_work_hours ?? '',
           worked_hours: preview.suggestions.worked_hours ?? '',
-          // Měsíc bez absencí — odvozeno serverem, ne odhadnuto tady.
-          unworked_hours_occurred: false,
-          work_obstacles_occurred: false,
-          unworked_total_hours: null,
-          unworked_paid_hours: null,
-          dpn_without_employer_compensation_hours: null,
-          dpn_with_employer_compensation_hours: null,
-          vacation_hours: null,
-          care_hours: null,
-          employee_obstacle_paid_hours: null,
-          employer_obstacle_hours: null,
-          // Hromadné schválení bere jen měsíce BEZ nepřítomnosti, takže vzácné
-          // druhy tu nemají jak vzniknout a zůstávají nevyplněné.
-          maternity_hours: null,
-          paternity_hours: null,
-          parental_hours: null,
-          unpaid_leave_hours: null,
-          unexcused_hours: null,
-          compensatory_time_off_hours: null,
+          // Podmíněné bloky odvozuje server z evidence (i u měsíce s dovolenou
+          // nebo DPN); dávka bere jen měsíce, kde je návrh úplný.
+          ...conditionalPayload(preview, suggestedConditional(preview)),
           confirmation_note: note,
         },
       })
@@ -1290,13 +1905,32 @@ async function approveSelected() {
       failures.push(describeApproveFailure(error, item))
     }
   }
+  if (requestedPeriod !== period.value) {
+    closeBulkApproval()
+    saving.value = false
+    return
+  }
   approveFailures.value = failures
   if (approved > 0) toast.success(t('payroll.time.bulk.approved', { count: approved }))
   // Dialog se zavírá jen tehdy, když opravdu všechno prošlo. Když neprošlo nic,
   // zavření vzalo s sebou i ručně přepsaný zákonný fond a poznámku — účetní je
   // po znovuotevření psala celé znovu, aby narazila na tutéž chybu.
-  if (failures.length === 0) bulkApprovalOpen.value = false
+  const wholeSelection = bulkAllItems.value !== null
+  if (failures.length === 0) closeBulkApproval()
   await load()
+  // Načtení výběr vynuluje; neschválené řádky v dialogu zůstanou, ať je vidět,
+  // u koho co chybí, a ne „Schválí se 0 vztahů".
+  const failedIds = new Set(failures.map(failure => failure.employmentId))
+  if (failures.length > 0 && wholeSelection) {
+    try {
+      bulkAllItems.value = await loadAllOpenItems()
+    } catch {
+      bulkAllItems.value = null
+    }
+  }
+  selectedEmploymentIds.value = bulkPool.value
+    .map(row => row.employment.id)
+    .filter(id => failedIds.has(id))
   saving.value = false
 }
 
@@ -1460,7 +2094,7 @@ const gridEditableCategory = computed(() => isWorkedCategory(gridCategory.value)
  * dvacet tisíc. Takhle je to O(1) lookup v mapě.
  */
 const gridRows = computed(() => visibleItems.value.map(item => {
-  const entries = item.entries ?? []
+  const entries = usesDailyEntries(item) ? (item.entries ?? []) : []
   const cells = new Map<string, {
     minutes: number
     locked: boolean
@@ -1475,7 +2109,7 @@ const gridRows = computed(() => visibleItems.value.map(item => {
     const plan = plans.get(day.date)
     cells.set(day.date, {
       minutes: state.minutes,
-      locked: state.locked,
+      locked: !usesDailyEntries(item) || state.locked,
       worked: payrollGridWorkedMinutes(entries, day.date),
       flags: payrollGridFlags(entries, day.date)
         .map(flag => t(`payroll.time.category.${flag}`))
@@ -1498,7 +2132,33 @@ const gridRows = computed(() => visibleItems.value.map(item => {
 }))
 type PayrollGridRow = (typeof gridRows)['value'][number]
 const gridDirtyKeys = computed(() => Object.keys(gridDrafts.value))
-const gridDirtyCount = computed(() => gridDirtyKeys.value.length)
+/*
+ * Čítač na tlačítku počítá jen buňky, které se od uloženého stavu opravdu
+ * liší. Smazaná rozepsaná hodnota už změna není — dřív tlačítko hlásilo
+ * „Uložit (21)" i po vymazání všech jednadvaceti buněk.
+ */
+const gridRowsById = computed(() => new Map(gridRows.value.map(row => [row.item.employment.id, row])))
+const gridDirtyCount = computed(() => Object.entries(gridDrafts.value).filter(([key, value]) => {
+  const [employmentId, date] = key.split('|')
+  const saved = gridRowsById.value.get(Number(employmentId))?.cells.get(date)?.minutes ?? 0
+  return value.trim() !== formatPayrollGridHours(saved)
+}).length)
+
+/** Odpracováno v řádku včetně rozepsaných buněk — ať součet sedí hned, ne až po uložení. */
+function gridRowWorked(row: PayrollGridRow): number {
+  if (!gridEditableCategory.value) return row.workedTotal
+  let total = row.workedTotal
+  for (const day of gridDays.value) {
+    const draft = gridDrafts.value[gridKey(row.item.employment.id, day.date)]
+    if (draft === undefined) continue
+    const parsed = parsePayrollGridHours(draft)
+    const saved = row.cells.get(day.date)?.minutes ?? 0
+    // Nečitelný zápis ani vymazání uloženého dne se neuloží, součet je nemění.
+    if (parsed === false || ((parsed === null || parsed === 0) && saved > 0)) continue
+    total += (parsed ?? 0) - saved
+  }
+  return total
+}
 const gridBlockedReason = computed<string | null>(() => {
   if (!canWrite.value) return t('payroll.time.grid.blocked_no_permission')
   if (gridDirtyCount.value === 0) return t('payroll.time.grid.blocked_nothing_changed')
@@ -1564,6 +2224,7 @@ function gridCellTitle(row: PayrollGridRow, date: string): string {
   const parts: string[] = []
   const error = gridCellErrors.value[gridKey(row.item.employment.id, date)]
   if (error) parts.push(error)
+  if (!usesDailyEntries(row.item)) parts.push(t('payroll.worked_hours.daily_source_locked'))
   if (row.item.month.status !== 'open') parts.push(t('payroll.time.grid.month_approved'))
   if (cell?.locked) parts.push(t('payroll.time.grid.problems.locked'))
   if (cell?.holidayName) parts.push(cell.holidayName)
@@ -1635,28 +2296,113 @@ function focusGridCell(row: number, column: number) {
  * hromadnou akci nepřijde — a svátky ani víkendy se neplní vůbec, protože je
  * kalendář (a v něm `CzechHolidayCalendar`) označuje jako nepracovní.
  */
-function fillWorkdays() {
+async function fillWorkdays(onlyEmploymentIds?: Set<number>) {
   if (gridFillBlockedReason.value) return
+  // Dny schválené nepřítomnosti (DPN, ošetřovné, dovolená…) se neplní — jinak
+  // by v tentýž den vznikla práce i nemoc. Nepřítomnosti se čtou až tady, ať
+  // přehled docházky kvůli nim nezpomalí.
+  let absenceDays = new Map<number, Set<string>>()
+  try {
+    absenceDays = payrollAbsenceDays(await loadMonthAbsences(), period.value)
+  } catch {
+    gridSaveError.value = t('payroll.time.grid.absences_failed')
+    return
+  }
   let filled = 0
+  let skippedAbsence = 0
   let withoutCalendar = 0
   const drafts = { ...gridDrafts.value }
   for (const row of gridRows.value) {
-    if (row.item.month.status !== 'open') continue
+    if (row.item.month.status !== 'open' || !usesDailyEntries(row.item)) continue
+    if (onlyEmploymentIds && !onlyEmploymentIds.has(row.item.employment.id)) continue
     if (!row.item.calendar) withoutCalendar += 1
+    const absent = absenceDays.get(row.item.employment.id)
     for (const day of gridDays.value) {
       const cell = row.cells.get(day.date)
       if (!cell?.workday) continue
       const key = gridKey(row.item.employment.id, day.date)
       const current = drafts[key] ?? formatPayrollGridHours(cell.minutes)
       if (current !== '') continue
+      if (absent?.has(day.date)) {
+        skippedAbsence += 1
+        continue
+      }
       drafts[key] = formatPayrollGridHours(row.plannedMinutes(day.date) || GRID_FALLBACK_MINUTES)
       filled += 1
     }
   }
   gridDrafts.value = drafts
-  gridNote.value = withoutCalendar > 0
+  const note = withoutCalendar > 0
     ? t('payroll.time.grid.filled_without_calendar', { count: filled, people: withoutCalendar })
     : t('payroll.time.grid.filled', { count: filled })
+  gridNote.value = skippedAbsence > 0
+    ? `${note} ${t('payroll.time.grid.skipped_absence', { count: skippedAbsence })}`
+    : note
+}
+
+/** Schválené i neschválené nepřítomnosti měsíce, po stránkách po dvou stech. */
+async function loadMonthAbsences(): Promise<PayrollAbsence[]> {
+  const from = `${period.value}-01`
+  const to = payrollMonthDays(period.value).at(-1)?.date ?? from
+  const all: PayrollAbsence[] = []
+  for (let offset = 0, page = 0; page < 10; page += 1) {
+    const result = await payrollAbsenceApi.absencesPage(from, to, focusEmploymentId.value ?? undefined, { limit: 200, offset })
+    all.push(...result.absences)
+    offset += result.absences.length
+    if (result.absences.length === 0 || offset >= result.total) break
+  }
+  return all
+}
+
+/*
+ * Rozvrhnout směny podle kalendáře (Q8-19). Náhrada mzdy při DPN i za
+ * dovolenou se počítá z neodpracovaných směn; bez nich se nepřítomnost
+ * neschválí. Směny se zakládají po jedné (každá zvedá verzi měsíce), jen do
+ * dnů, které ještě směnu nemají, a rovnou publikované.
+ */
+async function planShifts(item: PayrollTimeOverviewItem) {
+  if (!canWrite.value || item.month.status !== 'open') return
+  const plans = payrollDayPlans(item, payrollMonthDays(period.value), GRID_FALLBACK_MINUTES)
+  const existing = new Set((item.shifts ?? []).map(shift =>
+    payrollIsoToWallTime(shift.starts_at, shift.timezone_name).slice(0, 10)))
+  const planned = payrollPlannedShifts(plans, existing)
+  if (planned.length === 0) {
+    toast.info(t('payroll.time.plan_shifts.nothing'))
+    return
+  }
+  saving.value = true
+  let monthVersion = item.month.row_version
+  let created = 0
+  const shiftZone = item.calendar?.timezone_name || 'Europe/Prague'
+  try {
+    for (const shift of planned) {
+      const result = await payrollApi.saveShift({
+        employment_id: item.employment.id,
+        calendar_id: item.calendar?.id ?? null,
+        starts_at: payrollWallTimeToIso(shift.startsAt, shiftZone),
+        ends_at: payrollWallTimeToIso(shift.endsAt, shiftZone),
+        timezone: shiftZone,
+        break_minutes: shift.breakMinutes,
+        remote_work: false,
+        standby_minutes: 0,
+        publish: true,
+        row_version: 0,
+        month_row_version: monthVersion,
+        supersedes_id: null,
+      })
+      monthVersion = result.month.row_version
+      created += 1
+    }
+    toast.success(t('payroll.time.plan_shifts.done', { count: created, name: item.employment.full_name }))
+  } catch (error: any) {
+    toast.error(t('payroll.time.plan_shifts.failed', {
+      count: created,
+      message: error?.response?.data?.error?.message ?? '',
+    }))
+  } finally {
+    saving.value = false
+    await load()
+  }
 }
 
 function previousPeriod(value: string): string {
@@ -1679,7 +2425,7 @@ function previousPeriod(value: string): string {
 async function copyPreviousMonth() {
   if (!canWrite.value) return
   const needed = new Set(gridRows.value
-    .filter(row => row.item.month.status === 'open')
+    .filter(row => row.item.month.status === 'open' && usesDailyEntries(row.item))
     .map(row => row.item.employment.id))
   if (needed.size === 0) return
   gridSaving.value = true
@@ -1694,7 +2440,7 @@ async function copyPreviousMonth() {
       const previous = await payrollApi.timeMonth(source, false, { limit: 200, offset: cursor })
       known = previous.total
       for (const item of previous.items) {
-        if (needed.has(item.employment.id)) found.set(item.employment.id, item.entries ?? [])
+        if (needed.has(item.employment.id)) found.set(item.employment.id, usesDailyEntries(item) ? (item.entries ?? []) : [])
       }
       cursor += previous.items.length
       if (previous.items.length === 0) break
@@ -1765,7 +2511,7 @@ async function saveGrid() {
       const context = new Map(gridRows.value.map(row => [row.item.employment.id, {
         entries: row.entries,
         monthRowVersion: row.item.month.row_version,
-        open: row.item.month.status === 'open',
+        open: row.item.month.status === 'open' && usesDailyEntries(row.item),
       }]))
       const drafts = [...remaining].flatMap(key => {
         const [employmentId, date] = key.split('|')
@@ -1806,8 +2552,15 @@ async function saveGrid() {
         { limit: pageSize, offset: offset.value },
         focusEmploymentId.value,
         incompleteOnly.value,
+        ...searchArgs(),
       )
-      overview.value = result.month
+      // Odpověď dávky nese jen přehled, ne hranici historie — ta se drží
+      // z načtení stránky, jinak by značka „historické" po uložení zmizela.
+      overview.value = {
+        payroll_start_period: payrollStartPeriod.value,
+        historical: historicalMonth.value,
+        ...result.month,
+      }
       total.value = result.month.total
       const failures = new Map(result.failures.map(failure => [failure.index, failure]))
       const afterRound = { ...gridDrafts.value }
@@ -1926,7 +2679,7 @@ function approveFailureTarget(failure: ApproveFailure): RouteLocationRaw | null 
     case 'overtime_conflict':
       return { name: 'payroll-quick-inputs', query: { employment } }
     case 'inputs_locked':
-      return { name: 'payroll-runs' }
+      return { name: 'payroll-runs', query: { period: period.value } }
   }
 }
 
@@ -1934,13 +2687,47 @@ function clearApproveError() {
   approveFailures.value = []
 }
 
-onMounted(() => {
-  void load()
+/*
+ * Proklik z karty (`?employment=…` bez měsíce) otevíral zpracovávaný měsíc.
+ * U člověka, který nastoupí až později, tak stránka hlásila „vztah k firmě
+ * nepatří". Vztah se proto dohledá: začíná-li až po zobrazeném měsíci, otevře
+ * se měsíc nástupu; jinak se prázdno pojmenuje jménem, bez obvinění odkazu.
+ */
+const focusKnownName = ref<string | null>(null)
+
+async function resolveFocusMissing() {
+  focusKnownName.value = null
+  if (!focusMissing.value || focusEmploymentId.value === null) return
+  try {
+    const history = await payrollApi.timeHistory(focusEmploymentId.value, { limit: 1 })
+    focusKnownName.value = history.employment.full_name
+    const start = history.employment.actual_start_date ?? history.employment.start_date
+    const hasExplicitPeriod = payrollQueryValue(route.query, 'period') !== null
+    if (!hasExplicitPeriod && start && start.slice(0, 7) > period.value) {
+      period.value = start.slice(0, 7)
+      void router.replace({ query: { ...route.query, period: period.value } })
+      await load()
+    }
+  } catch {
+    // Vztah se nenašel ani v historii — zůstává hláška o slepém zúžení.
+  }
+}
+
+onMounted(async () => {
+  // Rozsah z adresy platí hned při otevření — sdílený odkaz na historii nesmí
+  // skončit u měsíční mřížky.
+  if (historyVisible.value) void loadHistory()
+  await load()
+  await resolveFocusMissing()
 })
 </script>
 
 <template>
   <div ref="pageRoot" class="space-y-6">
+    <RouterLink v-if="quickInputsReturn" :to="quickInputsReturn" :class="btnOutlineSm('neutral')" data-test="time-back-to-quick-inputs">
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.chevronLeft" /></svg>
+      {{ t('payroll.worked_hours.back_to_quick_input') }}
+    </RouterLink>
     <header class="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h1 class="text-2xl font-semibold text-neutral-900">{{ t('payroll.time.title') }}</h1>
@@ -1951,33 +2738,129 @@ onMounted(() => {
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>
           {{ t('payroll.time.overtime.averaging_action') }}
         </button>
-        <button v-if="canWrite" :class="btnOutline('neutral')" @click="importOpen = !importOpen">
+        <!--
+          Import i řádkové zadání pracují s JEDNÍM měsícem, takže v historii
+          nemají co nabídnout — tlačítko bez cílového měsíce je past.
+        -->
+        <button v-if="canWrite && !historyVisible" :class="btnOutline('neutral')" @click="importOpen = !importOpen">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.upload" /></svg>
           {{ t('payroll.time.import.button') }}
         </button>
-        <button v-if="canWrite" :class="btnFilled('primary')" @click="openEditor()">
+        <button v-if="canWrite && !historyVisible" :class="btnFilled('primary')" @click="openEditor()">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>
           {{ t('payroll.time.add') }}
         </button>
       </div>
     </header>
 
+    <!--
+      Měsíc před začátkem vedení mezd v MyÚčtu. Data zůstávají na obrazovce,
+      jen se nečtou jako nedodělek — mzdový běh za takové období nejde založit.
+    -->
+    <section
+      v-if="!historyVisible && historicalMonth"
+      data-testid="payroll-time-historical-notice"
+      class="rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-sm text-neutral-700"
+    >
+      <p class="font-medium text-neutral-900">{{ t('payroll.historical.title') }}</p>
+      <p class="mt-1">
+        {{ t('payroll.historical.attendance', { period: formatPeriod(payrollStartPeriod ?? '') }) }}
+      </p>
+    </section>
+
+    <!--
+      Průvodce měsícem. Obrazovka má hodně nástrojů (mřížka, směny, kalendáře,
+      přesčasy), ale běžný měsíc jsou tři kroky - a ty musí být vidět dřív
+      než nástroje. Nepřítomnost se zadává v agendě Nepřítomnosti, mřížka ji
+      pak sama vynechá; dřív na ni odtud nevedla žádná cesta.
+    -->
+    <section
+      v-if="!historicalMonth && !historyVisible"
+      class="rounded-xl border border-payroll-200 bg-payroll-50 p-4 text-sm text-neutral-800"
+      data-test="payroll-time-guide"
+    >
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <details class="min-w-0 flex-1">
+          <summary class="cursor-pointer font-semibold text-neutral-900">{{ t('payroll.time.guide.title') }}</summary>
+          <ol class="mt-2 max-w-prose list-inside list-decimal space-y-1">
+            <li>{{ t('payroll.time.guide.work') }}</li>
+            <li>{{ t('payroll.time.guide.absence') }}</li>
+            <li>{{ t('payroll.time.guide.approve') }}</li>
+          </ol>
+        </details>
+        <div class="flex flex-wrap items-center gap-2">
+          <RouterLink :to="absenceRoute()" :class="[btnOutlineSm('neutral'), 'whitespace-nowrap']" data-test="payroll-time-guide-absence">
+            <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>{{ t('payroll.time.guide.absence_action') }}
+          </RouterLink>
+          <button
+            v-if="canApprove && currentOverview && !loadFailed && openTotal > 0"
+            type="button"
+            :class="[btnFilledSm('success'), 'whitespace-nowrap']"
+            :disabled="saving || loading"
+            data-test="payroll-time-approve-all"
+            @click="approveAllOpen"
+          >
+            <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.badgeCheck" /></svg>{{ t('payroll.time.guide.approve_action', { count: openTotal }) }}
+          </button>
+          <span v-else-if="currentOverview && !loadFailed && openTotal > 0" class="text-xs text-warning-800" data-test="payroll-time-approval-pending">{{ t('payroll.time.guide.open_count', { count: openTotal }) }}</span>
+          <template v-else-if="currentOverview && !loading && !loadFailed && openTotal === 0 && visibleItems.length > 0">
+            <span class="text-xs text-success-700">{{ t('payroll.time.guide.all_approved') }}</span>
+            <RouterLink
+              :to="{ name: 'payroll-runs', query: { period } }"
+              :class="[btnFilledSm('primary'), 'whitespace-nowrap']"
+              data-test="payroll-time-guide-runs"
+            >
+              <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.chevronRight" /></svg>{{ t('payroll.time.guide.to_runs') }}
+            </RouterLink>
+          </template>
+        </div>
+      </div>
+    </section>
+
     <section class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
       <div class="flex flex-wrap items-end gap-4">
         <label class="block">
           <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.time.period') }}</span>
-          <input v-model="period" type="month" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm" @change="reload">
+          <input v-model="period" type="month" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm" :disabled="saving" @change="changePeriod">
         </label>
-        <label class="inline-flex h-9 items-center gap-2 text-sm text-neutral-700">
+        <!--
+          Rozsah se nabízí jen u zúžení na jeden vztah: historie celé firmy je
+          součin lidí a měsíců, který nikdo nepřečte. Přepínač je sdílený se
+          zbytkem mzdových agend, ne vlastní kopie téhož.
+        -->
+        <div v-if="scopeAvailable" class="block">
+          <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.agendas.scope.label') }}</span>
+          <PayrollPeriodScopePicker
+            :model-value="scope"
+            :year="scopeYear"
+            @update:model-value="setScope"
+          />
+        </div>
+        <button v-if="historyVisible" :class="btnOutline('neutral')" :disabled="historyLoading" @click="loadHistory">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>
+          {{ t('payroll.time.reload') }}
+        </button>
+        <label v-if="!historyVisible && focusEmploymentId === null" class="relative block">
+          <span class="sr-only">{{ t('payroll.time.search_label') }}</span>
+          <svg class="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-neutral-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.search" /></svg>
+          <input
+            v-model="nameSearch"
+            type="search"
+            data-test="payroll-time-search"
+            :placeholder="t('payroll.time.search_placeholder')"
+            class="h-9 w-56 rounded-md border border-neutral-300 bg-surface pl-8 pr-3 text-sm"
+          >
+        </label>
+        <label v-if="!historyVisible" class="inline-flex h-9 items-center gap-2 text-sm text-neutral-700">
           <input v-model="incompleteOnly" type="checkbox" class="rounded border-neutral-300 text-payroll-600" @change="reload">
           {{ t('payroll.time.incomplete_only') }}
         </label>
-        <button :class="btnOutline('neutral')" :disabled="loading" @click="load">
+        <button v-if="!historyVisible" :class="btnOutline('neutral')" :disabled="loading" @click="load">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>
           {{ t('payroll.time.reload') }}
         </button>
         <button
-          v-if="canApprove && selectedEmploymentIds.length > 0"
+          v-if="!historyVisible && canApprove && selectedEmploymentIds.length > 0"
           data-test="bulk-approve-open"
           :class="btnFilled('success')"
           :disabled="saving"
@@ -2028,20 +2911,13 @@ onMounted(() => {
       </ul>
     </section>
 
-    <section v-if="editorOpen" class="rounded-xl border border-payroll-500/30 bg-payroll-50 p-4 shadow-sm sm:p-6">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.time.editor.title') }}</h2>
-        <button :class="btnOutline('neutral')" @click="editorOpen = false">
-          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>
-          {{ t('common.cancel') }}
-        </button>
-      </div>
+    <Drawer v-if="editorOpen" :title="editingRecord ? t('payroll.time.records.editing_title') : t('payroll.time.editor.title')" width-class="max-w-2xl" @close="!saving && closeEditor()">
       <!--
         Editor je `<form>` schválně: dokud jím nebyl, Enter v poli nedělal nic
         a záznam se dal uložit jen myší. Enter teď formulář odešle.
       -->
       <form data-test="time-record-form" @submit.prevent="saveRecord()">
-      <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label class="block">
           <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.time.editor.employment') }}</span>
           <SearchableSelect
@@ -2144,10 +3020,74 @@ onMounted(() => {
           <p v-if="recordBlockedReason" :class="BTN_DISABLED_NOTE" data-test="time-record-save-blocked">
             {{ recordBlockedReason }}
           </p>
+          <p v-else-if="recordLongWarning" class="text-xs text-warning-700" data-test="time-record-long-warning">
+            {{ recordLongWarning }}
+          </p>
         </div>
       </div>
       </form>
-    </section>
+
+      <details :open="editingRecord !== null" class="mt-4 border-t border-neutral-200 pt-3" data-test="time-records">
+        <summary class="cursor-pointer text-sm font-medium text-neutral-900">
+          {{ t('payroll.time.records.title', { name: selected?.employment.full_name ?? '' }) }}
+        </summary>
+        <p class="mt-1 max-w-prose text-xs text-neutral-600">{{ t('payroll.time.records.hint') }}</p>
+        <p v-if="selected && !usesDailyEntries(selected)" class="mt-2 rounded-md border border-warning-200 bg-warning-50 p-3 text-xs text-warning-800" data-test="time-inactive-records-hint">{{ t('payroll.worked_hours.inactive_entries_hint') }}</p>
+        <p v-if="selectedRecords.length === 0" class="mt-3 text-sm text-neutral-500">{{ t('payroll.time.records.empty') }}</p>
+        <ul v-else class="mt-3 divide-y divide-neutral-200 rounded-lg border border-neutral-200 bg-surface">
+          <li
+            v-for="row in selectedRecords"
+            :key="`${row.kind}-${row.id}`"
+            class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
+            :class="editingRecord?.id === row.id && editingRecord?.kind === row.kind ? 'bg-payroll-50' : ''"
+            :data-test="`time-record-${row.kind}-${row.id}`"
+          >
+            <span class="min-w-0">
+              <span class="font-medium text-neutral-900">{{ formatRecordRange(row) }}</span>
+              <span class="text-neutral-600"> · {{ row.label }} · {{ formatPayrollMinutes(row.netMinutes) }} h</span>
+              <span v-if="row.inactive" class="ml-2 rounded bg-neutral-100 px-1.5 py-0.5 text-xs text-neutral-600" data-test="time-inactive-entry">{{ t('payroll.worked_hours.inactive_entry') }}</span>
+              <span v-if="row.tooLong" class="ml-2 inline-flex rounded-full bg-warning-50 px-2 py-0.5 text-xs font-medium text-warning-700" data-test="time-record-too-long">
+                {{ t('payroll.time.records.too_long') }}
+              </span>
+            </span>
+            <span v-if="canWrite && selected?.month.status === 'open' && !row.inactive" class="flex flex-wrap gap-2">
+              <button type="button" :class="[btnOutline('primary'), 'whitespace-nowrap']" :disabled="saving" data-test="time-record-edit" @click="editRecord(row)">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
+                {{ t('payroll.time.records.edit') }}
+              </button>
+              <button type="button" :class="[btnOutline('danger'), 'whitespace-nowrap']" :disabled="saving" data-test="time-record-cancel" @click="cancelCandidate = row">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.trash" /></svg>
+                {{ t('payroll.time.records.cancel') }}
+              </button>
+            </span>
+          </li>
+        </ul>
+        <p v-if="selected && selected.month.status !== 'open' && selectedRecords.length > 0" class="mt-2 text-xs text-neutral-500">
+          {{ t('payroll.time.records.month_locked') }}
+        </p>
+      </details>
+    </Drawer>
+
+    <Modal
+      v-if="cancelCandidate"
+      :title="t('payroll.time.records.cancel_title')"
+      width-class="max-w-md"
+      @close="cancelCandidate = null"
+    >
+      <p class="text-sm text-neutral-700" data-test="time-record-cancel-text">
+        {{ t('payroll.time.records.cancel_text', { range: formatRecordRange(cancelCandidate), kind: cancelCandidate.label }) }}
+      </p>
+      <div class="mt-4 flex flex-wrap justify-end gap-2">
+        <button type="button" :class="btnOutline('neutral')" :disabled="saving" @click="cancelCandidate = null">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+          {{ t('common.cancel') }}
+        </button>
+        <button type="button" :class="btnFilled('danger')" :disabled="saving" data-test="time-record-cancel-confirm" @click="confirmCancelRecord">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.trash" /></svg>
+          {{ t('payroll.time.records.cancel_confirm') }}
+        </button>
+      </div>
+    </Modal>
 
     <section v-if="importOpen" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
       <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.time.import.title') }}</h2>
@@ -2211,6 +3151,13 @@ onMounted(() => {
       @clear="clearFocus"
     />
     <PayrollFocusNotice
+      v-else-if="focusMissing && focusKnownName"
+      :name="focusKnownName"
+      named
+      empty
+      @clear="clearFocus"
+    />
+    <PayrollFocusNotice
       v-else-if="focusMissing"
       :name="String(focusEmploymentId)"
       missing
@@ -2225,7 +3172,7 @@ onMounted(() => {
       (editor + karty níž) a mřížka se nabídne větou.
     -->
     <section
-      v-if="!loading && !loadFailed && gridRows.length > 0"
+      v-if="!historyVisible && currentOverview && !loadFailed && gridRows.length > 0"
       class="hidden rounded-xl border border-neutral-200 bg-surface shadow-sm md:block"
       data-test="payroll-time-grid"
     >
@@ -2280,7 +3227,7 @@ onMounted(() => {
         <p class="font-medium">{{ gridSaveError }}</p>
         <ul v-if="gridCellErrorList.length" class="mt-2 space-y-1 text-xs">
           <li v-for="failure in gridCellErrorList" :key="failure.key">
-            {{ failure.name }} · {{ failure.date }} — {{ failure.message }}
+            {{ failure.name }} · {{ failure.date }} - {{ failure.message }}
           </li>
         </ul>
         <p v-if="gridCellErrorCount > gridCellErrorList.length" class="mt-1 text-xs">
@@ -2313,6 +3260,7 @@ onMounted(() => {
               <th scope="row" class="sticky left-0 z-10 max-w-[16rem] bg-surface px-3 py-1 text-left font-normal">
                 <span class="block truncate font-medium text-neutral-900">{{ row.item.employment.full_name }}</span>
                 <span class="block font-mono text-[10px] text-neutral-400">{{ row.item.employment.code }}</span>
+                <span v-if="!usesDailyEntries(row.item)" class="block text-[10px] text-payroll-700" data-test="grid-summary-source">{{ t(timeSource(row.item) === 'manual_summary' ? 'payroll.worked_hours.source_manual' : 'payroll.worked_hours.source_import') }}</span>
               </th>
               <td
                 v-for="(day, dayIndex) in gridDays"
@@ -2342,8 +3290,8 @@ onMounted(() => {
                   aria-hidden="true"
                 >•</span>
               </td>
-              <td class="px-3 py-1 text-right font-medium text-neutral-700">
-                {{ formatPayrollMinutes(row.workedTotal) }}
+              <td class="px-3 py-1 text-right font-medium text-neutral-700" :data-test="`grid-worked-total-${row.item.employment.id}`">
+                {{ usesDailyEntries(row.item) ? formatPayrollMinutes(gridRowWorked(row)) : workedTimeLabel(row.item) }}
               </td>
             </tr>
           </tbody>
@@ -2354,7 +3302,7 @@ onMounted(() => {
         Jedno společné Uložit dole, ne tlačítko u každého řádku — mřížka je
         jeden formulář o sedmi stech políčkách, ne dvacet pět formulářů.
       -->
-      <div class="sticky bottom-0 flex flex-wrap items-center justify-end gap-3 border-t border-neutral-200 bg-surface/95 px-4 py-3">
+      <div class="sticky bottom-[var(--app-footer-height,0px)] flex flex-wrap items-center justify-end gap-3 border-t border-neutral-200 bg-surface/95 px-4 py-3">
         <p class="mr-auto text-xs text-neutral-500">{{ t('payroll.time.grid.keyboard_hint', { primary: primaryModifierLabel }) }}</p>
         <div class="flex flex-col items-end gap-1.5">
           <button
@@ -2374,12 +3322,118 @@ onMounted(() => {
       </div>
     </section>
     <p
-      v-if="!loading && !loadFailed && gridRows.length > 0"
+      v-if="!historyVisible && currentOverview && !loadFailed && gridRows.length > 0"
       class="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-3 text-sm text-neutral-600 md:hidden"
       data-test="grid-mobile-note"
     >{{ t('payroll.time.grid.mobile_note') }}</p>
 
-    <div v-if="loading" class="space-y-3">
+    <!--
+      ─── Historie po měsících ──────────────────────────────────────────────
+      Čtení, ne zadávání: řádek je celý měsíc se stejnými součty, jaké ukazuje
+      spodní tabulka v rozsahu „Měsíc". Zpátky k zadávání vede „Otevřít měsíc".
+    -->
+    <section
+      v-if="historyVisible"
+      class="rounded-xl border border-neutral-200 bg-surface shadow-sm"
+      data-test="payroll-time-history"
+    >
+      <div class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 p-4">
+        <div>
+          <h2 class="font-semibold text-neutral-900">{{ t('payroll.time.history.title') }}</h2>
+          <p class="mt-1 max-w-prose text-sm text-neutral-500">{{ t('payroll.time.history.subtitle') }}</p>
+        </div>
+        <p v-if="history" class="text-xs text-neutral-500" data-test="history-range">
+          {{ t('payroll.time.history.range', {
+            from: formatPeriod(history.range.from),
+            to: formatPeriod(history.range.to),
+          }) }}
+        </p>
+      </div>
+
+      <div v-if="historyLoading" class="space-y-3 p-4">
+        <div v-for="index in 4" :key="index" class="h-12 animate-pulse rounded-lg bg-neutral-100" />
+      </div>
+      <EmptyState
+        v-else-if="historyFailed"
+        variant="failed"
+        data-test="history-failed"
+        :message="t('payroll.time.history.load_failed')"
+        @action="loadHistory"
+      />
+      <div v-else-if="!history?.items.length" class="p-8 text-center">
+        <h3 class="font-semibold text-neutral-900">{{ t('payroll.time.history.empty') }}</h3>
+        <p class="mt-1 text-sm text-neutral-500">{{ t('payroll.time.history.empty_hint') }}</p>
+      </div>
+      <template v-else>
+        <div class="hidden overflow-x-auto md:block">
+          <table data-test="payroll-time-history-table" class="min-w-full divide-y divide-neutral-200 text-sm">
+            <thead><tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
+              <th class="px-4 py-3">{{ t('payroll.time.history.period') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.columns.fund') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.columns.plan') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.columns.actual') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.columns.difference') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.columns.status') }}</th>
+              <th class="px-4 py-3">{{ t('payroll.time.history.records') }}</th>
+              <th class="px-4 py-3 text-right">{{ t('payroll.time.columns.actions') }}</th>
+            </tr></thead>
+            <tbody class="divide-y divide-neutral-100">
+              <tr v-for="month in history.items" :key="month.period" :data-test="`history-row-${month.period}`">
+                <td class="px-4 py-3 font-medium text-neutral-900">{{ formatPeriod(month.period) }}<PayrollTimeSourceNotice v-if="!usesDailyEntries(month)" :source="timeSource(month)" :manual-summary="month.manual_summary" :employment-id="history.employment.id" :period="month.period" /></td>
+                <td class="px-4 py-3">{{ formatPayrollMinutes(month.summary.fund_minutes) }}</td>
+                <td class="px-4 py-3">{{ formatPayrollMinutes(month.summary.planned_minutes) }}</td>
+                <td class="px-4 py-3" :data-test="`history-actual-${month.period}`">{{ workedTimeLabel(month) }}</td>
+                <td class="px-4 py-3" :class="month.summary.difference_minutes === 0 ? 'text-success-600' : 'text-warning-700'">{{ differenceLabel(month.summary.difference_minutes) }}</td>
+                <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-medium" :class="historyStatusClass(month)">{{ t(`payroll.time.status.${historyStatusKey(month)}`) }}</span></td>
+                <td class="px-4 py-3 text-xs text-neutral-500">{{ t(usesDailyEntries(month) ? 'payroll.time.history.records_value' : 'payroll.worked_hours.inactive_record_counts', { shifts: month.shift_count, entries: month.entry_count }) }}</td>
+                <td class="px-4 py-3">
+                  <div class="flex flex-wrap justify-end gap-2">
+                    <button
+                      :class="btnOutline('neutral')"
+                      :data-test="`history-open-${month.period}`"
+                      @click="openHistoryMonth(month.period)"
+                    >
+                      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.search" /></svg>
+                      {{ t('payroll.time.history.open_month') }}
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="space-y-3 p-4 md:hidden">
+          <article v-for="month in history.items" :key="month.period" class="rounded-lg border border-neutral-200 p-4">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <h3 class="font-semibold text-neutral-900">{{ formatPeriod(month.period) }}</h3>
+              <PayrollTimeSourceNotice v-if="!usesDailyEntries(month)" :source="timeSource(month)" :manual-summary="month.manual_summary" :employment-id="history.employment.id" :period="month.period" />
+              <span class="rounded-full px-2 py-1 text-xs font-medium" :class="historyStatusClass(month)">{{ t(`payroll.time.status.${historyStatusKey(month)}`) }}</span>
+            </div>
+            <dl class="mt-4 grid grid-cols-2 gap-3 text-sm">
+              <div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.fund') }}</dt><dd>{{ formatPayrollMinutes(month.summary.fund_minutes) }}</dd></div>
+              <div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.plan') }}</dt><dd>{{ formatPayrollMinutes(month.summary.planned_minutes) }}</dd></div>
+              <div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.actual') }}</dt><dd>{{ workedTimeLabel(month) }}</dd></div>
+              <div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.difference') }}</dt><dd>{{ differenceLabel(month.summary.difference_minutes) }}</dd></div>
+            </dl>
+            <div class="mt-4 flex flex-wrap gap-2">
+              <button :class="btnOutline('neutral')" @click="openHistoryMonth(month.period)">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.search" /></svg>
+                {{ t('payroll.time.history.open_month') }}
+              </button>
+            </div>
+          </article>
+        </div>
+        <PaginationBar
+          embedded
+          :page="historyPage"
+          :per-page="12"
+          :total="history.total"
+          @update:page="goToHistoryPage"
+        />
+      </template>
+    </section>
+
+    <div v-else-if="loading && !currentOverview" class="space-y-3">
       <div v-for="index in 4" :key="index" class="h-28 animate-pulse rounded-xl bg-neutral-100" />
     </div>
     <EmptyState
@@ -2400,7 +3454,7 @@ onMounted(() => {
         <DensityToggle :ctrl="tbl" />
       </div>
       <div class="hidden overflow-x-auto md:block">
-        <table data-test="payroll-time-summary" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+        <table v-column-labels="tbl" data-test="payroll-time-summary" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
           <thead><tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
             <th class="w-10 px-4 py-3">
               <input
@@ -2430,18 +3484,25 @@ onMounted(() => {
                   @change="toggleSelection(item.employment.id)"
                 >
               </td>
-              <td class="px-4 py-3"><p class="font-medium text-neutral-900">{{ item.employment.full_name }}</p><p class="text-xs text-neutral-500">{{ relationLabel(item.employment.relation_type) }}</p><p class="font-mono text-[11px] text-neutral-400">{{ item.employment.code }}</p></td>
+              <td class="px-4 py-3"><p class="font-medium text-neutral-900">{{ item.employment.full_name }}</p><p class="text-xs text-neutral-500">{{ relationLabel(item.employment.relation_type) }}</p><p class="font-mono text-[11px] text-neutral-400">{{ item.employment.code }}</p><PayrollTimeSourceNotice v-if="!usesDailyEntries(item)" :source="timeSource(item)" :manual-summary="item.manual_summary" :employment-id="item.employment.id" :period="period" :month-row-version="item.month.status === 'open' ? item.month.row_version : null" :can-switch="canWrite && auth.canWrite('payroll.inputs.write')" :name="item.employment.full_name" :published-shift-count="publishedShiftCount(item)" @switched="load()" /><div v-if="importNeedsHourlyRate(item)" class="mt-2 space-y-1" :data-test="`time-import-needs-rate-${item.employment.id}`"><p class="max-w-xs text-xs text-warning-800">{{ t('payroll.worked_hours.switch_to_entries.needs_rate') }}</p><RouterLink :to="{ name: 'payroll-people', query: { person: String(item.employment.employee_id) } }" :class="[btnOutlineSm('warning'), 'whitespace-nowrap']"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>{{ t('payroll.worked_hours.switch_to_entries.open_card') }}</RouterLink><template v-if="item.import_amounts_keepable"><p class="max-w-xs pt-1 text-xs text-neutral-600">{{ t('payroll.worked_hours.switch_to_entries.keep.hint') }}</p><PayrollSwitchToEntriesButton keep-import-inputs :employment-id="item.employment.id" :period="period" :month-row-version="item.month.row_version" :name="item.employment.full_name" :published-shift-count="publishedShiftCount(item)" :entry-count="item.entries.length" @switched="load()" /></template><p v-else class="max-w-xs pt-1 text-xs text-neutral-600" :data-test="`time-import-keep-blocked-${item.employment.id}`">{{ t('payroll.worked_hours.switch_to_entries.keep.blocked') }}</p></div><p v-if="item.import_summary_comparison?.differs" class="mt-2 max-w-xs text-xs text-neutral-500" :data-test="`time-import-comparison-${item.employment.id}`">{{ importComparisonText(item) }}</p></td>
               <td v-if="tbl.isVisible('fund')" class="px-4 py-3">{{ formatPayrollMinutes(item.summary.fund_minutes) }}</td>
               <td v-if="tbl.isVisible('plan')" class="px-4 py-3">{{ formatPayrollMinutes(item.summary.planned_minutes) }}</td>
-              <td v-if="tbl.isVisible('actual')" class="px-4 py-3">{{ formatPayrollMinutes(item.summary.actual_minutes) }}</td>
-              <td v-if="tbl.isVisible('difference')" class="px-4 py-3" :class="item.summary.difference_minutes === 0 ? 'text-success-600' : 'text-warning-700'">{{ formatPayrollMinutes(item.summary.difference_minutes) }}</td>
-              <td v-if="tbl.isVisible('status')" class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-medium" :class="item.month.status === 'approved' ? 'bg-success-50 text-success-600' : item.summary.incomplete ? 'bg-warning-50 text-warning-700' : 'bg-payroll-50 text-payroll-600'">{{ t(`payroll.time.status.${item.month.status === 'approved' ? 'approved' : item.summary.incomplete ? 'incomplete' : 'open'}`) }}</span></td>
+              <td v-if="tbl.isVisible('actual')" class="px-4 py-3" :data-test="`time-actual-${item.employment.id}`">{{ workedTimeLabel(item) }}</td>
+              <td v-if="tbl.isVisible('difference')" class="px-4 py-3" :class="item.summary.difference_minutes === 0 ? 'text-success-600' : 'text-warning-700'">{{ differenceLabel(item.summary.difference_minutes) }}</td>
+              <td v-if="tbl.isVisible('status')" class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-medium" :class="monthStatusClass(item)">{{ t(`payroll.time.status.${monthStatusKey(item)}`) }}</span></td>
               <td class="px-4 py-3"><div class="flex flex-wrap justify-end gap-2">
                 <button v-if="canWrite && item.month.status === 'open'" :class="btnOutline('neutral')" :data-work-entries="item.employment.id" @click="openEditor(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>{{ t('payroll.time.add') }}</button>
-                <button v-if="canWrite && item.month.status === 'open'" :class="btnOutline('neutral')" :disabled="saving" :data-work-calendar="item.employment.id" @click="createCalendar(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>{{ t(item.calendar ? 'payroll.time.calendar.new_version' : 'payroll.time.calendar.create') }}</button>
+                <RouterLink v-if="canWrite && item.month.status === 'open'" :to="absenceRoute(item)" :class="[btnOutline('neutral'), 'whitespace-nowrap']" :data-test="`time-absence-${item.employment.id}`"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>{{ t('payroll.time.absence_action') }}</RouterLink>
                 <button v-if="canApprove && item.month.status === 'open'" :class="btnOutline('success')" :disabled="saving" @click="openApproval(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.badgeCheck" /></svg>{{ t('payroll.time.approve') }}</button>
-                <button v-if="canWrite" :class="btnOutline('neutral')" :disabled="saving" @click="openConsent(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t('payroll.time.overtime.consent_action') }}</button>
                 <button v-if="canReopen && item.month.status === 'approved'" :class="btnOutline('warning')" :disabled="saving" @click="openReopen(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.uturn" /></svg>{{ t('payroll.time.reopen') }}</button>
+                <details v-if="canWrite" class="relative" :data-test="`time-more-${item.employment.id}`">
+                  <summary :class="[btnOutline('neutral'), 'list-none cursor-pointer whitespace-nowrap']"><svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.chevron" /></svg>{{ t('payroll.time.more_actions') }}</summary>
+                  <div class="absolute right-0 z-20 mt-1 flex w-72 flex-col gap-1 rounded-lg border border-neutral-200 bg-surface p-2 text-left shadow-lg">
+                    <button v-if="item.month.status === 'open'" type="button" class="flex items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-neutral-100" :disabled="saving" :title="t('payroll.time.plan_shifts.hint')" :data-test="`plan-shifts-${item.employment.id}`" @click="planShifts(item)"><svg class="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg><span><span class="block font-medium">{{ t('payroll.time.plan_shifts.action') }}</span><span class="block text-xs text-neutral-500">{{ t('payroll.time.plan_shifts.short_hint') }}</span></span></button>
+                    <button v-if="item.month.status === 'open'" type="button" class="flex items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-neutral-100" :disabled="saving" :data-work-calendar="item.employment.id" @click="createCalendar(item)"><svg class="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg><span><span class="block font-medium">{{ t(item.calendar ? 'payroll.time.calendar.new_version' : 'payroll.time.calendar.create') }}</span><span class="block text-xs" :class="item.calendar ? 'text-warning-700' : 'text-neutral-500'">{{ t(item.calendar ? 'payroll.time.calendar.new_version_hint' : 'payroll.time.calendar.short_hint') }}</span></span></button>
+                    <button type="button" class="flex items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-neutral-100" :disabled="saving" @click="openConsent(item)"><svg class="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg><span class="font-medium">{{ t('payroll.time.overtime.consent_action') }}</span></button>
+                  </div>
+                </details>
               </div></td>
             </tr>
             <tr v-if="overtimeVisible(item)" :data-test="`overtime-limits-${item.employment.id}`">
@@ -2461,7 +3522,7 @@ onMounted(() => {
                     :data-test="`overtime-finding-${finding.code}`"
                   >
                     <span class="mr-2 rounded bg-white/70 px-1.5 py-0.5 text-[11px] font-medium">{{ finding.provision }}</span>
-                    {{ finding.message }}
+                    {{ finding.code === 'overtime_manual_summary_review_required' ? t('payroll.time.overtime.manual_review') : finding.message }}
                   </p>
                   <p class="mt-1 text-xs">{{ overtimeYearSummary(item) }} {{ overtimeConsentSummary(item) }}</p>
                   <p
@@ -2487,14 +3548,35 @@ onMounted(() => {
                 </div>
               </td>
             </tr>
+            <tr v-if="item.juvenile_work_time?.length" :data-test="`juvenile-work-time-${item.employment.id}`">
+              <td />
+              <td :colspan="detailColspan" class="px-4 pb-4">
+                <div class="rounded-lg border border-warning-500/40 bg-warning-50 px-3 py-2 text-sm text-warning-700">
+                  <p class="text-xs font-semibold uppercase tracking-wide">{{ t('payroll.time.juvenile.title') }}</p>
+                  <p class="mt-1 max-w-prose text-xs leading-snug">{{ t('payroll.time.juvenile.hint') }}</p>
+                  <p
+                    v-for="finding in item.juvenile_work_time"
+                    :key="finding.code + finding.scope_from"
+                    class="mt-1 max-w-prose leading-snug"
+                    :data-test="`juvenile-finding-${finding.code}`"
+                  >
+                    <span class="mr-2 rounded bg-white/70 px-1.5 py-0.5 text-[11px] font-medium">{{ finding.provision }}</span>
+                    {{ finding.message }}
+                  </p>
+                </div>
+              </td>
+            </tr>
             </template>
           </tbody>
         </table>
       </div>
       <div class="space-y-3 p-4 md:hidden">
         <article v-for="item in visibleItems" :key="item.employment.id" class="rounded-lg border border-neutral-200 p-4">
-          <div class="flex flex-wrap items-start justify-between gap-2"><div class="flex items-start gap-3"><input v-if="item.month.status === 'open'" type="checkbox" class="mt-1" :checked="selectedEmploymentIds.includes(item.employment.id)" :aria-label="t('payroll.time.bulk.select', { name: item.employment.full_name })" @change="toggleSelection(item.employment.id)"><div><h2 class="font-semibold text-neutral-900">{{ item.employment.full_name }}</h2><p class="text-xs text-neutral-500">{{ relationLabel(item.employment.relation_type) }}</p><p class="font-mono text-[11px] text-neutral-400">{{ item.employment.code }}</p></div></div><span class="rounded-full px-2 py-1 text-xs font-medium" :class="item.month.status === 'approved' ? 'bg-success-50 text-success-600' : item.summary.incomplete ? 'bg-warning-50 text-warning-700' : 'bg-payroll-50 text-payroll-600'">{{ t(`payroll.time.status.${item.month.status === 'approved' ? 'approved' : item.summary.incomplete ? 'incomplete' : 'open'}`) }}</span></div>
-          <dl class="mt-4 grid grid-cols-2 gap-3 text-sm"><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.fund') }}</dt><dd>{{ formatPayrollMinutes(item.summary.fund_minutes) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.plan') }}</dt><dd>{{ formatPayrollMinutes(item.summary.planned_minutes) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.actual') }}</dt><dd>{{ formatPayrollMinutes(item.summary.actual_minutes) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.difference') }}</dt><dd>{{ formatPayrollMinutes(item.summary.difference_minutes) }}</dd></div></dl>
+          <div class="flex flex-wrap items-start justify-between gap-2"><div class="flex items-start gap-3"><input v-if="item.month.status === 'open'" type="checkbox" class="mt-1" :checked="selectedEmploymentIds.includes(item.employment.id)" :aria-label="t('payroll.time.bulk.select', { name: item.employment.full_name })" @change="toggleSelection(item.employment.id)"><div><h2 class="font-semibold text-neutral-900">{{ item.employment.full_name }}</h2><p class="text-xs text-neutral-500">{{ relationLabel(item.employment.relation_type) }}</p><p class="font-mono text-[11px] text-neutral-400">{{ item.employment.code }}</p></div></div><span class="rounded-full px-2 py-1 text-xs font-medium" :class="monthStatusClass(item)">{{ t(`payroll.time.status.${monthStatusKey(item)}`) }}</span></div>
+          <PayrollTimeSourceNotice v-if="!usesDailyEntries(item)" :source="timeSource(item)" :manual-summary="item.manual_summary" :employment-id="item.employment.id" :period="period" :month-row-version="item.month.status === 'open' ? item.month.row_version : null" :can-switch="canWrite && auth.canWrite('payroll.inputs.write')" :name="item.employment.full_name" :published-shift-count="publishedShiftCount(item)" @switched="load()" />
+          <div v-if="importNeedsHourlyRate(item)" class="mt-3 space-y-1"><p class="text-xs text-warning-800">{{ t('payroll.worked_hours.switch_to_entries.needs_rate') }}</p><RouterLink :to="{ name: 'payroll-people', query: { person: String(item.employment.employee_id) } }" :class="[btnOutlineSm('warning'), 'whitespace-nowrap']"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>{{ t('payroll.worked_hours.switch_to_entries.open_card') }}</RouterLink><template v-if="item.import_amounts_keepable"><p class="pt-1 text-xs text-neutral-600">{{ t('payroll.worked_hours.switch_to_entries.keep.hint') }}</p><PayrollSwitchToEntriesButton keep-import-inputs :employment-id="item.employment.id" :period="period" :month-row-version="item.month.row_version" :name="item.employment.full_name" :published-shift-count="publishedShiftCount(item)" :entry-count="item.entries.length" @switched="load()" /></template><p v-else class="pt-1 text-xs text-neutral-600" :data-test="`time-import-keep-blocked-m-${item.employment.id}`">{{ t('payroll.worked_hours.switch_to_entries.keep.blocked') }}</p></div>
+          <p v-if="item.import_summary_comparison?.differs" class="mt-2 text-xs text-neutral-500">{{ importComparisonText(item) }}</p>
+          <dl class="mt-4 grid grid-cols-2 gap-3 text-sm"><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.fund') }}</dt><dd>{{ formatPayrollMinutes(item.summary.fund_minutes) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.plan') }}</dt><dd>{{ formatPayrollMinutes(item.summary.planned_minutes) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.actual') }}</dt><dd>{{ workedTimeLabel(item) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.time.columns.difference') }}</dt><dd>{{ differenceLabel(item.summary.difference_minutes) }}</dd></div></dl>
           <div
             v-if="overtimeVisible(item)"
             class="mt-4 rounded-lg border px-3 py-2 text-sm"
@@ -2511,17 +3593,27 @@ onMounted(() => {
               class="mt-1 leading-snug"
             >
               <span class="mr-2 rounded bg-white/70 px-1.5 py-0.5 text-[11px] font-medium">{{ finding.provision }}</span>
-              {{ finding.message }}
+              {{ finding.code === 'overtime_manual_summary_review_required' ? t('payroll.time.overtime.manual_review') : finding.message }}
             </p>
             <p class="mt-1 text-xs">{{ overtimeYearSummary(item) }} {{ overtimeConsentSummary(item) }}</p>
             <p v-if="overtimeAveragingSummary(item)" class="mt-1 text-xs">{{ overtimeAveragingSummary(item) }}</p>
+          </div>
+          <div v-if="item.juvenile_work_time?.length" class="mt-4 rounded-lg border border-warning-500/40 bg-warning-50 px-3 py-2 text-sm text-warning-700">
+            <p class="text-xs font-semibold uppercase tracking-wide">{{ t('payroll.time.juvenile.title') }}</p>
+            <p class="mt-1 text-xs leading-snug">{{ t('payroll.time.juvenile.hint') }}</p>
+            <p v-for="finding in item.juvenile_work_time" :key="finding.code + finding.scope_from" class="mt-1 leading-snug">
+              <span class="mr-2 rounded bg-white/70 px-1.5 py-0.5 text-[11px] font-medium">{{ finding.provision }}</span>
+              {{ finding.message }}
+            </p>
           </div>
           <div class="mt-4 flex flex-wrap gap-2">
             <button v-if="canWrite" :class="btnOutline('neutral')" :disabled="saving" @click="openConsent(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t('payroll.time.overtime.consent_action') }}</button>
             <button v-if="canWrite" :class="btnOutline('neutral')" :disabled="saving" @click="openProtection(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.lock" /></svg>{{ t('payroll.time.overtime.protection_action') }}</button>
             <button v-if="canWrite" :class="btnOutline('neutral')" :disabled="saving" @click="openCompensation(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>{{ t('payroll.time.overtime.compensation_action') }}</button>
             <button v-if="canWrite && item.month.status === 'open'" :class="btnOutline('neutral')" :data-work-entries="item.employment.id" @click="openEditor(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>{{ t('payroll.time.add') }}</button>
-            <button v-if="canWrite && item.month.status === 'open'" :class="btnOutline('neutral')" :disabled="saving" :data-work-calendar="item.employment.id" @click="createCalendar(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>{{ t(item.calendar ? 'payroll.time.calendar.new_version' : 'payroll.time.calendar.create') }}</button>
+            <RouterLink v-if="canWrite && item.month.status === 'open'" :to="absenceRoute(item)" :class="[btnOutline('neutral'), 'whitespace-nowrap']"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>{{ t('payroll.time.absence_action') }}</RouterLink>
+            <button v-if="canWrite && item.month.status === 'open' && !item.calendar" :class="btnOutline('neutral')" :disabled="saving" :data-work-calendar="item.employment.id" @click="createCalendar(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.cycle" /></svg>{{ t('payroll.time.calendar.create') }}</button>
+            <button v-if="canWrite && item.month.status === 'open'" :class="btnOutline('neutral')" :disabled="saving" :title="t('payroll.time.plan_shifts.hint')" @click="planShifts(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>{{ t('payroll.time.plan_shifts.action') }}</button>
             <button v-if="canApprove && item.month.status === 'open'" :class="btnOutline('success')" @click="openApproval(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.badgeCheck" /></svg>{{ t('payroll.time.approve') }}</button>
             <button v-if="canReopen && item.month.status === 'approved'" :class="btnOutline('warning')" @click="openReopen(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.uturn" /></svg>{{ t('payroll.time.reopen') }}</button>
           </div>
@@ -2549,11 +3641,17 @@ onMounted(() => {
         <p class="rounded-lg border border-payroll-200 bg-payroll-50 p-3 text-sm text-payroll-800">
           {{ t('payroll.time.jmhz.hint') }}
         </p>
+        <p v-if="approvalItem.import_summary_comparison?.differs" class="text-xs text-neutral-500" data-test="approval-import-comparison">
+          {{ importComparisonText(approvalItem) }}
+        </p>
+        <p v-if="approvalItem.juvenile_work_time?.length" class="text-xs text-warning-800" data-test="approval-juvenile-work-time">
+          {{ t('payroll.time.juvenile.approval_hint', { count: approvalItem.juvenile_work_time.length }) }}
+        </p>
         <ul
           v-if="approvalItem.jmhz_work_summary.preview?.issues.length"
           class="space-y-1 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700"
         >
-          <li v-for="issue in approvalItem.jmhz_work_summary.preview.issues" :key="issue.code">
+          <li v-for="issue in groupWorkSummaryIssues(approvalItem.jmhz_work_summary.preview.issues)" :key="issue.code">
             <div data-test="work-summary-guidance">
               <p class="font-medium">{{ t(workSummaryRemediation(issue.code, approvalItem.employment.id, period).problemKey) }}</p>
               <p class="mt-1">{{ t(workSummaryRemediation(issue.code, approvalItem.employment.id, period).stepKey) }}</p>
@@ -2566,7 +3664,7 @@ onMounted(() => {
                 {{ t(workSummaryRemediation(issue.code, approvalItem.employment.id, period).actionKey) }}
               </button>
             </div>
-            <details class="mt-2 text-xs"><summary>{{ t('payroll.remediation.technical') }}</summary><p>{{ issue.code }}</p><p>{{ issue.message }}</p></details>
+            <details class="mt-2 text-xs"><summary>{{ t('payroll.remediation.technical') }}</summary><p>{{ issue.code }}</p><p v-for="message in issue.messages" :key="message">{{ message }}</p></details>
           </li>
         </ul>
         <p
@@ -2601,19 +3699,33 @@ onMounted(() => {
           <label class="block">
             <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.time.jmhz.agreed_fund') }}</span>
             <input v-model="approvalAgreedFund" data-test="jmhz-agreed-fund" inputmode="decimal" required class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
-            <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.time.jmhz.agreed_fund_hint') }}</span>
+            <span class="mt-1 block text-xs text-neutral-500" data-test="jmhz-agreed-fund-hint">{{ t(approvalIsAgreement ? 'payroll.time.jmhz.agreed_fund_hint_agreement' : 'payroll.time.jmhz.agreed_fund_hint') }}</span>
           </label>
-          <label class="block">
+          <div v-if="approvalWeeklyWorkNotStated" class="block" data-test="jmhz-weekly-work-not-stated">
+            <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.time.jmhz.weekly_work') }}</span>
+            <p class="flex h-9 items-center text-sm text-neutral-700">{{ t('payroll.time.jmhz.weekly_work_not_stated') }}</p>
+            <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.time.jmhz.weekly_work_not_stated_hint') }}</span>
+          </div>
+          <label v-else class="block">
             <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.time.jmhz.weekly_work') }}</span>
             <input v-model="approvalWeeklyWork" data-test="jmhz-weekly-work" inputmode="decimal" required class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
           </label>
           <label class="block">
             <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.time.jmhz.worked') }}</span>
             <input v-model="approvalWorked" data-test="jmhz-worked" inputmode="decimal" required class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+            <span v-if="approvalRoundedHours" data-test="jmhz-worked-rounded" class="mt-1 block text-xs text-neutral-500">{{ t('payroll.time.jmhz.worked_rounded_hint') }}</span>
           </label>
         </div>
-        <p class="text-sm text-neutral-600">
-          {{ t('payroll.time.jmhz.evidence_days', { count: approvalItem.jmhz_work_summary.preview?.suggestions.evidence_days ?? 0 }) }}
+        <p class="text-sm text-neutral-600" data-test="jmhz-evidence-days">
+          <template v-if="approvalIsAgreement">{{ t('payroll.time.jmhz.evidence_days_agreement') }}</template>
+          <template v-else>{{ t('payroll.time.jmhz.evidence_days', { count: approvalItem.jmhz_work_summary.preview?.suggestions.evidence_days ?? 0 }) }}</template>
+        </p>
+        <p
+          v-if="approvalHolidayHours !== null"
+          data-test="jmhz-holiday-hours"
+          class="rounded-lg border border-payroll-500/30 bg-payroll-50 p-3 text-sm text-neutral-700"
+        >
+          {{ t('payroll.time.jmhz.holiday_hours_hint', { hours: approvalHolidayHours }) }}
         </p>
         <fieldset class="space-y-2 rounded-lg border border-neutral-200 p-3">
           <legend class="px-1 text-sm font-medium text-neutral-700">
@@ -2739,6 +3851,11 @@ onMounted(() => {
             class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm"
           >
           <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.time.bulk.standard_fund_hint') }}</span>
+          <span
+            v-if="bulkDistinctFunds.length > 1"
+            class="mt-1 block text-xs text-warning-700"
+            data-test="bulk-standard-fund-per-employment"
+          >{{ t('payroll.time.bulk.standard_fund_per_employment', { values: bulkDistinctFunds.join(', ') }) }}</span>
         </label>
         <label class="block">
           <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.time.jmhz.note') }}</span>
@@ -2757,11 +3874,76 @@ onMounted(() => {
           class="rounded-lg border border-warning-500/40 bg-warning-50 p-3 text-sm text-warning-700"
         >
           <p class="font-medium">{{ t('payroll.time.bulk.excluded.title', { count: bulkExclusions.length }) }}</p>
-          <ul class="mt-2 space-y-1">
-            <li v-for="row in bulkExclusions" :key="row.employmentId">
-              <span class="font-medium">{{ row.name }}</span> — {{ row.reason }}
+          <ul class="mt-2 space-y-2">
+            <li v-for="row in bulkExclusions" :key="row.employmentId" class="flex flex-wrap items-center justify-between gap-2">
+              <span><span class="font-medium">{{ row.name }}</span> - {{ row.reason }}</span>
+              <span class="flex flex-wrap gap-2">
+                <RouterLink v-if="row.fix" :to="row.fix.to" data-test="bulk-approve-excluded-fix" :class="[btnOutlineSm('warning'), 'whitespace-nowrap']" @click="closeBulkApproval">
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.edit" /></svg>
+                  {{ row.fix.label }}
+                </RouterLink>
+                <button type="button" :class="[btnOutlineSm('success'), 'whitespace-nowrap']" :disabled="saving" @click="approveExcludedSingly(row.employmentId)">
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.badgeCheck" /></svg>
+                  {{ t('payroll.time.bulk.excluded.approve_single') }}
+                </button>
+              </span>
             </li>
           </ul>
+        </section>
+
+        <section
+          v-if="approveFailures.length"
+          data-test="bulk-approve-failures"
+          class="rounded-lg border border-danger-500/40 bg-danger-50 p-3 text-sm text-danger-700"
+        >
+          <p class="font-medium">{{ t('payroll.time.bulk.failed', { count: approveFailures.length }) }}</p>
+          <ul class="mt-2 space-y-2">
+            <li v-for="failure in approveFailures" :key="failure.employmentId" data-test="bulk-approve-failure-row">
+              <p class="font-medium">{{ failure.name }}</p>
+              <p class="mt-0.5 max-w-prose leading-snug">{{ failure.message }}</p>
+              <RouterLink
+                v-if="approveFailureTarget(failure)"
+                :to="approveFailureTarget(failure)!"
+                class="mt-1 inline-flex text-sm font-medium underline"
+                @click="closeBulkApproval"
+              >{{ t(`payroll.time.approve_errors.link.${failure.code}`) }}</RouterLink>
+            </li>
+          </ul>
+        </section>
+
+        <section
+          v-if="bulkUnderFund.length"
+          data-test="bulk-approve-under-fund"
+          class="rounded-lg border border-warning-500/40 bg-warning-50 p-3 text-sm text-warning-800"
+        >
+          <p class="font-medium">{{ t('payroll.time.bulk.under_fund.title', { count: bulkUnderFund.length }) }}</p>
+          <ul class="mt-1 space-y-0.5">
+            <li v-for="item in bulkUnderFund" :key="item.employment.id">
+              <span class="font-medium">{{ item.employment.full_name }}</span>
+              - {{ t('payroll.time.bulk.under_fund.row', {
+                worked: workedTimeLabel(item),
+                fund: formatPayrollMinutes(item.summary.fund_minutes),
+              }) }}
+            </li>
+          </ul>
+          <p class="mt-2 max-w-prose text-xs">{{ t('payroll.time.bulk.under_fund.hint') }}</p>
+          <div class="mt-2 flex flex-wrap gap-2">
+            <button
+              v-if="canWrite"
+              type="button"
+              :class="[btnOutlineSm('primary'), 'whitespace-nowrap']"
+              :disabled="saving || gridSaving"
+              data-test="bulk-fill-under-fund"
+              @click="fillUnderFundAndReturn"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>
+              {{ t('payroll.time.bulk.under_fund.fill') }}
+            </button>
+            <RouterLink :to="absenceRoute()" :class="[btnOutlineSm('neutral'), 'whitespace-nowrap']">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.calendar" /></svg>
+              {{ t('payroll.time.guide.absence_action') }}
+            </RouterLink>
+          </div>
         </section>
 
         <div class="flex flex-wrap justify-end gap-2">

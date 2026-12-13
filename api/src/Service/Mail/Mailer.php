@@ -8,16 +8,23 @@ use DateTimeImmutable;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\NamedLockName;
 use MyInvoice\Repository\EmailProfileRepository;
 use MyInvoice\Repository\EmailTemplateRepository;
+use MyInvoice\Repository\SupplierEmailTemplateRepository;
 use MyInvoice\Service\Branding\AccentColor;
 use MyInvoice\Service\Mail\RateLimit\MailOutbox;
 use MyInvoice\Service\Mail\RateLimit\MailRateLimitEventLog;
 use MyInvoice\Service\Mail\RateLimit\MailRateLimiter;
 use MyInvoice\Service\Mail\RateLimit\MailRecipientBatcher;
 use MyInvoice\Service\Mail\RateLimit\MailSendCounter;
+use MyInvoice\Service\SalesQuote\QuoteDeliveryRecorder;
+use MyInvoice\Service\SalesQuote\QuoteMailer;
 use MyInvoice\Service\Signing\Email\EmailSigningService;
 use MyInvoice\Service\System\ManagedModeGuard;
+use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\InstanceAdmin\InstanceSmtpRepository;
+use MyInvoice\Service\InstanceAdmin\NeutralSmtpTestSender;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Mailer as SymfonyMailer;
@@ -63,6 +70,8 @@ final class Mailer
     private ?MailOutbox $outbox = null;
     /** Reentrance guard: vyprazdňování fronty volá zpátky sendTemplateDetailed(). */
     private bool $draining = false;
+    private bool $instanceSmtpLoaded = false;
+    private ?array $instanceSmtp = null;
 
     public function __construct(
         private readonly Config $config,
@@ -73,6 +82,8 @@ final class Mailer
         private readonly ?EmailProfileRepository $emailProfiles = null,
         private readonly ?SentMailAppenderInterface $sentMailImap = null,
         ?MailRateLimiter $rateLimiter = null,
+        private readonly ?InvoiceIsdocAttachments $invoiceIsdoc = null,
+        private readonly ?\MyInvoice\Service\ActivityLogger $activity = null,
     ) {
         // ⚠️ Vědomě NENÍ promoted readonly property: PHP-DI optional class-param
         // nevyplní, takže by tu při ručním bindingu v Bootstrapu zůstal null a
@@ -86,9 +97,10 @@ final class Mailer
      * @param array<string,mixed> $vars
      * @param string[]      $cc
      * @param string[]      $bcc
-     * @param array<int,array{path:string,name:string,contentType:string}> $attachments
+     * @param array<int,array{path?:string,content?:string,name:string,contentType:string,invoice_isdoc?:bool}> $attachments
      * @param ?int          $userId Přihlášený uživatel pro výběr user podpisového profilu.
      * @param array<string,mixed>|null $emailProfileOverride Explicitní profil pro test konfigurace.
+     * @param ?int $templateSupplierId Firma z důvěryhodného dokladu/operace, nikdy z fallbacku pro branding.
      * @return string Krátký SMTP server response z poslední odpovědi (např.
      *               „250 2.0.0 Ok: queued as ABCDEF"). Plný transcript jde
      *               do log/myinvoice-*.log na úrovni info.
@@ -104,6 +116,7 @@ final class Mailer
         array $attachments = [],
         ?int $userId = null,
         ?array $emailProfileOverride = null,
+        ?int $templateSupplierId = null,
     ): string {
         try {
             return $this->sendTemplateDetailed(
@@ -117,6 +130,7 @@ final class Mailer
                 $attachments,
                 $userId,
                 $emailProfileOverride,
+                $templateSupplierId,
             )['smtp_response'];
         } catch (MailDeliveredArchiveException $e) {
             return $e->smtpResponse();
@@ -128,9 +142,10 @@ final class Mailer
      * @param array<string,mixed> $vars
      * @param string[]      $cc
      * @param string[]      $bcc
-     * @param array<int,array{path:string,name:string,contentType:string}> $attachments
+     * @param array<int,array{path?:string,content?:string,name:string,contentType:string,invoice_isdoc?:bool}> $attachments
      * @param ?int          $userId Přihlášený uživatel pro výběr user podpisového profilu.
      * @param array<string,mixed>|null $emailProfileOverride Explicitní profil pro test konfigurace.
+     * @param ?int $templateSupplierId Firma z důvěryhodného dokladu/operace, nikdy z fallbacku pro branding.
      * @return array{
      *   smtp_response:string,
      *   imap_append:array{status:'skipped'|'saved'|'failed',folder:?string,error:?string}
@@ -147,9 +162,20 @@ final class Mailer
         array $attachments = [],
         ?int $userId = null,
         ?array $emailProfileOverride = null,
+        ?int $templateSupplierId = null,
+        bool $keepOutboxRow = false,
     ): array {
         if ((bool) $this->config->get('demo.enabled', false)) {
             throw new DemoModeMailBlockedException('Demo režim neodesílá e-maily.');
+        }
+        // Prázdný jednorázový předmět (API/MCP posílá `""`) není předmět — jinak by
+        // odešel e-mail s prázdnou hlavičkou Subject místo předmětu šablony či klienta.
+        if ($subjectOverride !== null && trim($subjectOverride) === '') {
+            $subjectOverride = null;
+        }
+
+        if ($this->invoiceIsdoc !== null) {
+            $attachments = $this->invoiceIsdoc->forEmail($code, $vars, $attachments, $userId);
         }
 
         // ── H-16: brzda odchozí pošty ────────────────────────────────────────
@@ -185,6 +211,8 @@ final class Mailer
                     $attachments,
                     $userId,
                     $emailProfileOverride,
+                    $templateSupplierId,
+                    $keepOutboxRow,
                 );
                 if (($result['deferred'] ?? false) === true) {
                     $deferred++;
@@ -209,6 +237,14 @@ final class Mailer
 
         $decision = $throttle->decide($now);
         if ($decision->isDeferred()) {
+            if ($keepOutboxRow) {
+                return [
+                    'smtp_response' => $decision->smtpResponse(),
+                    'imap_append' => ['status' => 'skipped', 'folder' => null, 'error' => null],
+                    'deferred' => true,
+                    'retry_at' => $decision->retryAt ?? $now,
+                ];
+            }
             $queuedId = $this->outbox()->enqueue(
                 $now,
                 $decision->retryAt ?? $now,
@@ -225,6 +261,7 @@ final class Mailer
                     'attachments'      => $attachments,
                     'user_id'          => $userId,
                     'email_profile'    => $emailProfileOverride,
+                    'template_supplier_id' => $templateSupplierId,
                 ],
             );
 
@@ -256,7 +293,7 @@ final class Mailer
 
         $vars['locale'] = $locale;
         $managedSystemMail = (new ManagedModeGuard($this->config))->isManaged()
-            && in_array($code, ['password_reset', 'user_invite', 'login_otp'], true);
+            && in_array($code, ['password_reset', 'user_invite', 'user_sso_invite', 'login_otp'], true);
         if ($managedSystemMail) {
             $vars['supplier'] = null;
         } elseif (!isset($vars['supplier'])) {
@@ -283,23 +320,38 @@ final class Mailer
         }
 
         // Pokud je v DB override, vyrenderuj přímo ze stringu (vyšší priorita než file).
-        $dbTpl = $this->templates->find($code, $locale)
-              ?? $this->templates->find($code, 'cs');
+        $resolved = $this->templateResolver()->resolve($code, $locale, $templateSupplierId);
+        $dbTpl = $resolved['source'] !== 'default' ? $resolved : null;
 
         if ($dbTpl !== null) {
             // DB šablona je editovatelná adminem — sandboxujeme proti SSTI
             $sandbox = $this->sandboxedTwig();
-            $subjectTemplate = $subjectOverride ?? $dbTpl['subject'];
-            $vars['subject'] = $sandbox->createTemplate($subjectTemplate)->render($vars);
+            // Předmět podle klienta (InvoiceEmailVarsBuilder, #277) přebíjí předmět
+            // šablony; ustoupí jen explicitnímu předmětu pro jedno odeslání. Je to
+            // hotový text, ne Twig — přes sandbox by se HTML-escapoval a složená
+            // závorka v názvu klienta by šablonu rozbila.
+            $clientSubject = is_string($vars['client_subject'] ?? null) && $vars['client_subject'] !== ''
+                ? $vars['client_subject']
+                : null;
+            if ($subjectOverride === null && $clientSubject !== null) {
+                $vars['subject'] = $clientSubject;
+            } else {
+                $subjectTemplate = $subjectOverride ?? $dbTpl['subject'];
+                $vars['subject'] = $sandbox->createTemplate($subjectTemplate)->render($vars);
+            }
             $html = $sandbox->createTemplate($dbTpl['body_html'])->render($vars);
             $text = $sandbox->createTemplate($dbTpl['body_text'])->render($vars);
         } else {
-            $htmlTemplate = "{$code}.{$locale}.html.twig";
-            $textTemplate = "{$code}.{$locale}.txt.twig";
+            $resolvedLocale = $resolved['resolved_locale'];
+            $htmlTemplate = "{$code}.{$resolvedLocale}.html.twig";
+            $textTemplate = "{$code}.{$resolvedLocale}.txt.twig";
             if (!$twig->getLoader()->exists($htmlTemplate)) {
                 $htmlTemplate = "{$code}.cs.html.twig";
                 $textTemplate = "{$code}.cs.txt.twig";
             }
+            // Předmět z vars (faktura: předmět klienta nebo výchozí) má přednost před
+            // jednorázovým předmětem stejně jako dřív. Změna by přepsala předmět
+            // e-mailů API/MCP volajícím, kteří `subject_override` posílají už dnes.
             if (!isset($vars['subject'])) {
                 $vars['subject'] = $subjectOverride ?? $this->defaultSubject($code, $locale);
             }
@@ -308,7 +360,7 @@ final class Mailer
         }
 
         // From: per-supplier override (vars['supplier'].email + display_name) > globální cfg
-        $globalFromEmail = (string) $this->config->get('smtp.from_email');
+        $globalFromEmail = (string) ($this->instanceSmtp()['from_email'] ?? $this->config->get('smtp.from_email'));
         $globalFromName  = (string) $this->config->get('smtp.from_name');
         $supplier = is_array($vars['supplier'] ?? null) ? $vars['supplier'] : null;
         $emailProfile = $managedSystemMail ? null : ($emailProfileOverride ?? $this->defaultEmailProfile($supplier));
@@ -388,7 +440,11 @@ final class Mailer
         }
 
         foreach ($attachments as $att) {
-            $email->attachFromPath($att['path'], $att['name'], $att['contentType']);
+            if (array_key_exists('content', $att)) {
+                $email->attach($att['content'], $att['name'], $att['contentType']);
+            } else {
+                $email->attachFromPath($att['path'], $att['name'], $att['contentType']);
+            }
         }
 
         // POZOR (Bcc + DKIM/S/MIME): obálku (MAIL FROM + RCPT TO) musíme zachytit
@@ -606,59 +662,221 @@ final class Mailer
         $this->draining = true;
         try {
             foreach ($this->outbox()->due($now, $max) as $item) {
-                $payload = $item['payload'];
-                try {
-                    $result = $this->sendTemplateDetailed(
-                        $item['template'],
-                        $item['locale'],
-                        array_values((array) ($payload['to'] ?? [])),
-                        (array) ($payload['vars'] ?? []),
-                        isset($payload['subject_override']) ? (string) $payload['subject_override'] : null,
-                        array_values((array) ($payload['cc'] ?? [])),
-                        array_values((array) ($payload['bcc'] ?? [])),
-                        array_values((array) ($payload['attachments'] ?? [])),
-                        isset($payload['user_id']) ? (int) $payload['user_id'] : null,
-                        is_array($payload['email_profile'] ?? null) ? $payload['email_profile'] : null,
-                    );
-                } catch (MailDeliveredArchiveException) {
-                    // Zpráva JE doručená, selhalo jen uložení kopie do IMAP —
-                    // opakovat by znamenalo poslat ji příjemci podruhé.
-                    $this->outbox()->markSent($item['id'], $now);
-                    $report['sent']++;
-                    continue;
-                } catch (\Throwable $e) {
-                    $this->outbox()->markRetry(
-                        $item['id'],
-                        $now->setTimestamp($now->getTimestamp()
-                            + max(60, (int) $this->config->get('smtp.rate_limit.defer_retry_seconds', 900))),
-                        $e->getMessage(),
-                        $item['attempts'],
-                    );
-                    $report['failed']++;
-                    continue;
+                $status = match ($item['template']) {
+                    QuoteMailer::TEMPLATE => $this->flushDeferredQuote($item, $now),
+                    CompanyMessageEmailNotifications::TEMPLATE => $this->flushDeferredCompanyMessage($item, $now),
+                    default => $this->flushDeferredItem($item, $now),
+                };
+                if ($status !== null) {
+                    $report[$status]++;
                 }
-
-                if (($result['deferred'] ?? false) === true) {
-                    // Brzda sepla znovu — ve frontě je NOVÝ řádek s pozdějším
-                    // časem, tenhle se uzavírá jako přesunutý (ne odeslaný,
-                    // ne chybný).
-                    $this->outbox()->markRequeued(
-                        $item['id'],
-                        $now,
-                        isset($result['outbox_id']) ? (int) $result['outbox_id'] : null,
-                    );
-                    $report['deferred']++;
-                    continue;
-                }
-
-                $this->outbox()->markSent($item['id'], $now);
-                $report['sent']++;
             }
         } finally {
             $this->draining = false;
         }
 
         return $report;
+    }
+
+    private function flushDeferredItem(array $item, DateTimeImmutable $now, bool $keepOutboxRow = false): string
+    {
+        $payload = $item['payload'];
+        try {
+            $result = $this->sendTemplateDetailed(
+                $item['template'],
+                $item['locale'],
+                array_values((array) ($payload['to'] ?? [])),
+                (array) ($payload['vars'] ?? []),
+                isset($payload['subject_override']) ? (string) $payload['subject_override'] : null,
+                array_values((array) ($payload['cc'] ?? [])),
+                array_values((array) ($payload['bcc'] ?? [])),
+                array_values((array) ($payload['attachments'] ?? [])),
+                isset($payload['user_id']) ? (int) $payload['user_id'] : null,
+                is_array($payload['email_profile'] ?? null) ? $payload['email_profile'] : null,
+                isset($payload['template_supplier_id']) ? (int) $payload['template_supplier_id'] : null,
+                $keepOutboxRow,
+            );
+        } catch (MailDeliveredArchiveException $e) {
+            $result = ['smtp_response' => $e->smtpResponse(), 'imap_append' => $e->imapAppend()];
+        } catch (\Throwable $e) {
+            $this->outbox()->markRetry(
+                $item['id'],
+                $now->setTimestamp($now->getTimestamp()
+                    + max(60, (int) $this->config->get('smtp.rate_limit.defer_retry_seconds', 900))),
+                $e->getMessage(),
+                $item['attempts'],
+            );
+            $this->logDeferredPaymentThanks($item, false, $e->getMessage());
+            if ($item['attempts'] + 1 >= MailOutbox::MAX_ATTEMPTS) {
+                $this->recordDeferredQuote($item, 'failed', ['error' => mb_substr($e->getMessage(), 0, 1000)]);
+            }
+            return 'failed';
+        }
+
+        if (($result['deferred'] ?? false) === true) {
+            if ($keepOutboxRow) {
+                $this->outbox()->postpone($item['id'], $result['retry_at']);
+                return 'deferred';
+            }
+            $nextId = isset($result['outbox_id']) ? (int) $result['outbox_id'] : null;
+            $this->outbox()->markRequeued($item['id'], $now, $nextId);
+            $this->recordDeferredQuote($item, 'deferred', ['outbox_id' => $nextId]);
+            return 'deferred';
+        }
+
+        $this->outbox()->markSent($item['id'], $now);
+        $this->logDeferredPaymentThanks($item, true, (string) ($result['smtp_response'] ?? ''));
+        $this->recordDeferredQuote($item, 'sent', $result);
+        return 'sent';
+    }
+
+    private function flushDeferredCompanyMessage(array $item, DateTimeImmutable $now): ?string
+    {
+        $pdo = $this->db->pdo();
+        if ($pdo->inTransaction()) return null;
+
+        $name = NamedLockName::for($this->db, 'company_message_mail', $item['id']);
+        $lock = $pdo->prepare('SELECT GET_LOCK(?, 0)');
+        $lock->execute([$name]);
+        if ((int) $lock->fetchColumn() !== 1) return null;
+
+        try {
+            $query = $pdo->prepare("SELECT attempts FROM mail_outbox
+                WHERE id = ? AND template = ? AND status = 'pending' AND not_before <= ?");
+            $query->execute([$item['id'], CompanyMessageEmailNotifications::TEMPLATE, $now->format(MailSendCounter::SQL_FORMAT)]);
+            $attempts = $query->fetchColumn();
+            if ($attempts === false) return null;
+
+            $payload = $item['payload'];
+            $supplierId = (int) ($payload['supplier_id'] ?? 0);
+            $topicId = (int) ($payload['topic_id'] ?? 0);
+            $overdueOn = is_string($payload['overdue_on'] ?? null) ? $payload['overdue_on'] : null;
+            $recipient = (new CompanyMessageEmailNotifications($this->db))->recipient(
+                $supplierId, $topicId, (int) ($payload['message_id'] ?? 0), (int) ($payload['recipient_id'] ?? 0), $overdueOn,
+            );
+            if ($recipient === null) {
+                $this->outbox()->cancelPending($item['id']);
+                return null;
+            }
+
+            $baseUrl = rtrim((string) $this->config->get('app.url', ''), '/');
+            if (!in_array(parse_url($baseUrl, PHP_URL_SCHEME), ['http', 'https'], true) || !parse_url($baseUrl, PHP_URL_HOST)) {
+                $this->outbox()->markFailed($item['id'], 'Chybí platná adresa aplikace pro odkaz do zpráv.');
+                return 'failed';
+            }
+            $expectsReply = (int) ($payload['expects_reply'] ?? 0) === 1;
+            $locale = $recipient['locale'] === 'en' ? 'en' : 'cs';
+            $deadline = $overdueOn === null ? false : DateTimeImmutable::createFromFormat('!Y-m-d', $overdueOn);
+            $subject = match (true) {
+                $deadline !== false => $locale === 'en' ? 'Reply overdue in MyÚčto' : 'Odpověď po termínu v MyÚčtu',
+                $expectsReply => $locale === 'en' ? 'Your reply is requested in MyÚčto' : 'Čeká na vás odpověď v MyÚčtu',
+                default => $locale === 'en' ? 'New message in MyÚčto' : 'Nová zpráva v MyÚčtu',
+            };
+            $item['attempts'] = (int) $attempts;
+            $item['locale'] = $locale;
+            $item['payload'] = [
+                'to' => [$recipient['email']],
+                'subject_override' => $subject,
+                'vars' => [
+                    'supplier' => [],
+                    'company_name' => $recipient['company_name'],
+                    'topic_title' => $recipient['title'],
+                    'topic_url' => $baseUrl . '/documents/messages?topic=' . $topicId,
+                    'expects_reply' => $expectsReply,
+                    'overdue_on' => $deadline === false ? null : $deadline->format($locale === 'en' ? 'j M Y' : 'j. n. Y'),
+                ],
+            ];
+            return $this->flushDeferredItem($item, $now, keepOutboxRow: true);
+        } finally {
+            $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$name]);
+        }
+    }
+
+    private function flushDeferredQuote(array $item, DateTimeImmutable $now): ?string
+    {
+        $pdo = $this->db->pdo();
+        if ($pdo->inTransaction()) {
+            return null;
+        }
+        $attemptId = (int) ($item['payload']['vars']['quote_delivery_attempt_id'] ?? 0);
+        $supplierId = (int) ($item['payload']['template_supplier_id'] ?? 0);
+        if ($attemptId < 1 || $supplierId < 1) {
+            $this->outbox()->markFailed($item['id'], 'Chybí identifikace odesílání nabídky.');
+            return 'failed';
+        }
+        $name = NamedLockName::for($this->db, 'quote_mail_delivery', $attemptId);
+        $lock = $pdo->prepare('SELECT GET_LOCK(?, 0)');
+        $lock->execute([$name]);
+        if ((int) $lock->fetchColumn() !== 1) {
+            return null;
+        }
+        try {
+            $query = $pdo->prepare(
+                "SELECT m.attempts, e.delivery_status
+                   FROM mail_outbox m
+                   LEFT JOIN sales_quote_events e ON e.supplier_id = ? AND e.id = ?
+                  WHERE m.id = ? AND m.status = 'pending' AND m.not_before <= ?"
+            );
+            $query->execute([$supplierId, $attemptId, $item['id'], $now->format(MailSendCounter::SQL_FORMAT)]);
+            $current = $query->fetch(\PDO::FETCH_ASSOC);
+            if ($current === false) {
+                return null;
+            }
+            if ($current['delivery_status'] === 'sent') {
+                $this->outbox()->markSent($item['id'], $now);
+                return null;
+            }
+            if (!in_array($current['delivery_status'], ['pending', 'deferred'], true)) {
+                $this->outbox()->markFailed($item['id'], 'Pokus o odeslání nabídky už není aktivní.');
+                return 'failed';
+            }
+            $item['attempts'] = (int) $current['attempts'];
+            return $this->flushDeferredItem($item, $now);
+        } finally {
+            $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$name]);
+        }
+    }
+
+    private function recordDeferredQuote(array $item, string $status, array $details): void
+    {
+        if ($item['template'] !== QuoteMailer::TEMPLATE) {
+            return;
+        }
+        $supplierId = (int) $item['payload']['template_supplier_id'];
+        $attemptId = (int) $item['payload']['vars']['quote_delivery_attempt_id'];
+        try {
+            (new QuoteDeliveryRecorder($this->db))->record($supplierId, $attemptId, $status, $details);
+        } catch (\Throwable $e) {
+            $this->logger->error('quote.mail_delivery_status_failed', [
+                'supplier_id' => $supplierId, 'attempt_id' => $attemptId, 'status' => $status, 'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Poděkování za úhradu zbrzděné limitem se v aktivitě faktury objevilo jen jako
+     * „ve frontě" — skutečné doručení nebo selhání z fronty se k faktuře dopisuje tady.
+     *
+     * @param array{template:string, payload:array<string,mixed>} $item
+     */
+    private function logDeferredPaymentThanks(array $item, bool $sent, ?string $detail): void
+    {
+        $invoiceId = (int) ($item['payload']['vars']['invoice']['id'] ?? 0);
+        if ($this->activity === null || $item['template'] !== 'invoice_payment_thanks' || $invoiceId <= 0) {
+            return;
+        }
+        $this->activity->log(
+            $sent ? 'invoice.payment_thanks_sent' : 'invoice.payment_thanks_failed',
+            isset($item['payload']['user_id']) ? (int) $item['payload']['user_id'] : null,
+            'invoice',
+            $invoiceId,
+            [
+                'varsymbol'  => $item['payload']['vars']['invoice']['varsymbol'] ?? null,
+                'recipients' => array_values((array) ($item['payload']['to'] ?? [])),
+                'deferred'   => true,
+                $sent ? 'smtp_response' : 'reason' => $detail,
+            ],
+        );
     }
 
     private function drainDeferredIfCli(DateTimeImmutable $now): void
@@ -721,7 +939,7 @@ final class Mailer
     private function sendPlainAlert(string $to, string $subject, string $body): bool
     {
         try {
-            $from = (string) $this->config->get('smtp.from_email', '');
+            $from = (string) ($this->instanceSmtp()['from_email'] ?? $this->config->get('smtp.from_email', ''));
             if ($from === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
                 return false;
             }
@@ -879,11 +1097,26 @@ final class Mailer
             return Transport::fromDsn($this->sendmailDsn($command));
         }
 
+        if (($instance = $this->instanceSmtp()) !== null) {
+            return NeutralSmtpTestSender::transport($instance);
+        }
+
         // Bez profilu (nebo profil s transport_type='global'): použij PŮVODNÍ globální
         // transport přes Transport::fromDsn(buildDsn()) — bit-za-bit shodný s masterem.
         // Ruční EsmtpTransport (smtpTransport) se tak dotkne JEN profilů s vlastním SMTP;
         // instalace, které si SMTP v profilu vědomě nenastaví, mají zaručeně 0 regresí.
         return Transport::fromDsn($this->buildDsn());
+    }
+
+    /** Schválený transport je opt-in; staré instalace a konfigurace hostingu se nemění. */
+    private function instanceSmtp(): ?array
+    {
+        if (!$this->instanceSmtpLoaded) {
+            $this->instanceSmtp = (new InstanceSmtpRepository($this->db, $this->config,
+                new SecretEncryption($this->config), new ManagedModeGuard($this->config)))->runtime();
+            $this->instanceSmtpLoaded = true;
+        }
+        return $this->instanceSmtp;
     }
 
     /**
@@ -1099,10 +1332,10 @@ final class Mailer
      *
      * @return array{field:string,message:string}|null
      */
-    public function validateUserTemplate(string $bodyHtml, string $bodyText): ?array
+    public function validateUserTemplate(string $bodyHtml, string $bodyText, ?string $subject = null): ?array
     {
         $sandbox = $this->sandboxedTwig();
-        foreach (['body_html' => $bodyHtml, 'body_text' => $bodyText] as $field => $body) {
+        foreach (['subject' => $subject ?? '', 'body_html' => $bodyHtml, 'body_text' => $bodyText] as $field => $body) {
             if ($body === '') continue;
             try {
                 // Trial render s prázdnými vars stačí — SecurityNotAllowed* errors
@@ -1143,6 +1376,91 @@ final class Mailer
         return null;
     }
 
+    /** Same sandbox as outgoing database templates, with synthetic values only. */
+    public function previewUserTemplate(string $code, string $locale, array $template, array $validationVars = []): array
+    {
+        $vars = array_replace(EmailTemplatePreviewData::variables($locale), $validationVars);
+        $sandbox = $this->sandboxedTwig();
+        $subject = $sandbox->createTemplate($template['subject'])->render($vars);
+        $vars['subject'] = $subject;
+        return [
+            'subject' => $subject,
+            'body_html' => $sandbox->createTemplate($template['body_html'])->render($vars),
+            'body_text' => $sandbox->createTemplate($template['body_text'])->render($vars),
+        ];
+    }
+
+    /** Validate before persistence; required content must survive actual rendering. */
+    public function validateSupplierTemplate(string $code, string $locale, array $template): ?array
+    {
+        foreach (['subject', 'body_html', 'body_text'] as $field) {
+            if (!is_string($template[$field] ?? null) || trim($template[$field]) === '') {
+                return ['field' => $field, 'message' => 'Vyplňte všechna pole šablony.'];
+            }
+            if (strlen($template[$field]) > 1048576) return ['field' => $field, 'message' => 'Šablona je příliš dlouhá.'];
+        }
+        if (mb_strlen($template['subject']) > 255 || preg_match('/[\r\n\x00]/', $template['subject'])) {
+            return ['field' => 'subject', 'message' => 'Předmět je příliš dlouhý nebo obsahuje nepovolené znaky.'];
+        }
+        $error = $this->validateUserTemplate($template['body_html'], $template['body_text'], $template['subject']);
+        if ($error !== null) return $error;
+        $required = (new EmailTemplateCatalog($this->config))->requiredVariable($code);
+        do {
+            $sentinel = $required === 'code' ? (string) random_int(100000, 999999) : 'https://preview.example.test/validate/' . bin2hex(random_bytes(18));
+        } while ($required === 'code' && $sentinel === EmailTemplatePreviewData::variables($locale)['code']);
+        try {
+            $rendered = $this->previewUserTemplate($code, $locale, $template, $required !== null ? [$required => $sentinel] : []);
+        } catch (\Throwable $e) {
+            return ['field' => 'body_html', 'message' => 'Šablonu nelze vykreslit: ' . $e->getMessage()];
+        }
+        if (trim($rendered['subject']) === '' || mb_strlen($rendered['subject']) > 255 || preg_match('/[\r\n\x00]/', $rendered['subject'])) {
+            return ['field' => 'subject', 'message' => 'Vykreslený předmět je neplatný.'];
+        }
+        if ($required !== null) {
+            $message = $required === 'message'
+                ? 'Šablona musí obsahovat text zprávy z nabídky (message).'
+                : 'Šablona musí zachovat funkční odkaz nebo kód: ' . $required;
+            if (!$this->hasVisibleFunctionalValue($rendered['body_html'], $sentinel, !in_array($required, ['code', 'message'], true))) {
+                return ['field' => 'body_html', 'message' => $message];
+            }
+            if (!str_contains($rendered['body_text'], $sentinel)) {
+                return ['field' => 'body_text', 'message' => $message];
+            }
+        }
+        return null;
+    }
+
+    private function hasVisibleFunctionalValue(string $html, string $value, bool $link): bool
+    {
+        $dom = new \DOMDocument();
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $dom->loadHTML('<?xml encoding="utf-8" ?>' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+        $xpath = new \DOMXPath($dom);
+        foreach ($xpath->query($link ? '//a[@href]' : '//text()') as $node) {
+            if ($link && $node->getAttribute('href') !== $value) continue;
+            $visibleText = '';
+            $textNodes = $link ? $xpath->query('.//text()', $node) : [$node];
+            foreach ($textNodes as $textNode) {
+                $visible = true;
+                for ($ancestor = $textNode; $ancestor !== null; $ancestor = $ancestor->parentNode) {
+                    if (!$ancestor instanceof \DOMElement) continue;
+                    if (in_array(strtolower($ancestor->tagName), ['script', 'style', 'template', 'head', 'textarea'], true)
+                        || $ancestor->hasAttribute('hidden')
+                        || preg_match('/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?|font-size\s*:\s*0(?:px|em|rem|%|pt)?)(?:\s*!important)?\s*(?:;|$)/i', $ancestor->getAttribute('style'))
+                    ) { $visible = false; break; }
+                }
+                if ($visible) $visibleText .= $textNode->textContent;
+            }
+            if ($link ? trim($visibleText) !== '' : str_contains($visibleText, $value)) return true;
+        }
+        return false;
+    }
+
     /**
      * Sandboxovaný Twig pro renderování DB šablon — chrání proti SSTI:
      * povoleny jen základní tagy, filtry a accessory na safe variables.
@@ -1152,7 +1470,7 @@ final class Mailer
     {
         if ($this->sandboxTwig === null) {
             // `extends`/`block`/`use` musí být povoleny — uložená DB šablona dědí
-            // z `_layout.html.twig` (viz EmailTemplateAction::loadDefaults, který
+            // z `_layout.html.twig` (viz EmailTemplateCatalog::defaults, který
             // vrátí celé tělo včetně `{% extends %}{% block content %}`).
             // Tyto tagy jsou čistě strukturální (nespouští PHP) a FilesystemLoader
             // je rooted v `templates/email/`, takže nelze přes ně načíst soubor mimo.
@@ -1291,44 +1609,13 @@ final class Mailer
         return ['bytes' => $bytes, 'contentType' => $m[1]];
     }
 
+    public function templateResolver(): EmailTemplateResolver
+    {
+        return new EmailTemplateResolver($this->templates, new SupplierEmailTemplateRepository($this->db), new EmailTemplateCatalog($this->config));
+    }
+
     private function defaultSubject(string $code, string $locale): string
     {
-        $app = (string) $this->config->get('app.name', 'MyÚčto.cz');
-        $subjects = [
-            'cs' => [
-                'password_reset'    => 'Obnova hesla — ' . $app,
-                'user_invite'       => 'Váš účet je připravený — ' . $app,
-                'login_otp'         => 'Ověřovací kód pro přihlášení — ' . $app,
-                'email_profile_test'=> 'Test odesílacího profilu — ' . $app,
-                'invoice_send'      => 'Faktura — ' . $app,
-                'invoice_payment_thanks' => 'Poděkování za úhradu — ' . $app,
-                'invoice_reminder'  => 'Upomínka — ' . $app,
-                'proforma_reminder' => 'Připomínka zálohy — ' . $app,
-                'recurring_draft_reminder' => 'Koncept pravidelné faktury se brzy vystaví — ' . $app,
-                'work_report_link'  => 'Náhled na výkaz práce — ' . $app,
-                'work_report_access_code' => 'Ověřovací kód pro náhled výkazu práce — ' . $app,
-                // Předmět vědomě neuvádí, o jaký dokument jde ani za jaké období:
-                // předmět zprávy vidí i ten, kdo si jen prohlédne notifikaci na
-                // uzamčené obrazovce nebo náhled ve firemní schránce.
-                'payroll_document_secure_link' => 'Váš mzdový dokument — ' . $app,
-                'payroll_document_access_code' => 'Ověřovací kód pro mzdový dokument — ' . $app,
-            ],
-            'en' => [
-                'password_reset'    => 'Password reset — ' . $app,
-                'user_invite'       => 'Your account is ready — ' . $app,
-                'login_otp'         => 'Sign-in verification code — ' . $app,
-                'email_profile_test'=> 'Sending profile test — ' . $app,
-                'invoice_send'      => 'Invoice — ' . $app,
-                'invoice_payment_thanks' => 'Thank you for your payment — ' . $app,
-                'invoice_reminder'  => 'Reminder — ' . $app,
-                'proforma_reminder' => 'Advance payment reminder — ' . $app,
-                'recurring_draft_reminder' => 'Recurring invoice draft will be issued soon — ' . $app,
-                'work_report_link'  => 'Work report preview — ' . $app,
-                'work_report_access_code' => 'Verification code for work report preview — ' . $app,
-                'payroll_document_secure_link' => 'Your payroll document — ' . $app,
-                'payroll_document_access_code' => 'Verification code for your payroll document — ' . $app,
-            ],
-        ];
-        return $subjects[$locale][$code] ?? ($subjects['cs'][$code] ?? $app);
+        return (new EmailTemplateCatalog($this->config))->fallbackSubject($code, $locale);
     }
 }

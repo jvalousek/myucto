@@ -6,6 +6,7 @@ import { useToast } from '@/composables/useToast'
 import { formatMoney, formatMonth } from '@/composables/useFormat'
 import { compare as engineCompare, predict as enginePredict, regular as engineRegular, pausalPeriods, pausalRateChange, type EngineProfile } from '@/composables/useTaxEngine'
 import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import TaxOptimizerEetOff from '@/components/tax/TaxOptimizerEetOff.vue'
 
 const { t } = useI18n()
 const toast = useToast()
@@ -117,7 +118,10 @@ function monthLabel(m: number | null): string {
 async function save() {
   saving.value = true
   try {
-    await taxApi.saveProfile({ year: year.value, ...profile })
+    // Rodinu (děti, manžel) edituje jen přiznání. Rodná čísla chodí maskovaná a backend
+    // je převezme podle id řádku, které se uložením mění, takže se rodina neposílá vůbec.
+    const { children: _children, spouse_claim: _spouse, ...rest } = profile
+    await taxApi.saveProfile({ year: year.value, ...rest })
     if (analysis.value) analysis.value.profile = { ...profile, saved: true }
     toast.success(t('tax.saved'))
   } catch (e: any) {
@@ -136,9 +140,9 @@ async function save() {
     </div>
 
     <!-- Přepínač roku / režimu -->
-    <div v-if="analysis" class="inline-flex gap-1.5 bg-neutral-100 border border-neutral-200 rounded-xl p-1.5 mb-6">
+    <div v-if="analysis" class="inline-flex gap-1.5 bg-neutral-100 border border-neutral-200 rounded-xl p-1.5 mb-6 max-md:flex max-md:max-w-full max-md:overflow-x-auto">
       <button v-for="y in analysis.available_years" :key="y" @click="load(y)" type="button"
-        class="flex flex-col items-center min-w-[7.5rem] px-5 py-2 rounded-lg transition cursor-pointer border"
+        class="flex flex-col items-center min-w-[7.5rem] max-md:min-w-[5.5rem] max-md:shrink-0 px-5 max-md:px-3 py-2 rounded-lg transition cursor-pointer border"
         :class="y === year
           ? 'bg-primary-600 border-primary-600 text-white shadow-md'
           : 'bg-surface border-neutral-200 text-neutral-600 hover:border-primary-300 hover:text-neutral-900'">
@@ -256,6 +260,13 @@ async function save() {
 
       <!-- ── VÝSLEDKY ── -->
       <div>
+        <TaxOptimizerEetOff
+          v-if="analysis.eet_off_terms && analysis.profile.flat_tax_band === 'band1' && profile.flat_tax_band === 'band1'"
+          :key="year"
+          :year="year"
+          :terms="analysis.eet_off_terms"
+          class="mb-4"
+        />
         <!-- Čistý příjem za minulý měsíc (odhad, nezávisle na zvoleném roce) -->
         <div v-if="analysis.last_month" class="bg-surface border border-neutral-200 rounded-lg shadow-sm mb-6 overflow-hidden">
           <button type="button" @click="lastMonthOpen = !lastMonthOpen"

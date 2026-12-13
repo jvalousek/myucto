@@ -61,7 +61,7 @@ final class RecurringTemplateOssApiTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $this->container = Bootstrap::buildApp()->getContainer();
+            $this->container = Bootstrap::buildContainer();
             $this->db = $this->container->get(Connection::class);
             $this->pdo = $this->db->pdo();
             $this->action = $this->container->get(RecurringTemplateAction::class);
@@ -229,6 +229,18 @@ final class RecurringTemplateOssApiTest extends TestCase
      * ale bez země spotřeby) se ukládá jako NE-OSS, protože takovou položku by cron při
      * každém běhu vyrobil jako neplatnou.
      */
+    public function testManualPriceFlagDoesNotLetNonPositiveTemplateThrough(): void
+    {
+        $today = (new \DateTimeImmutable('today'))->format('Y-m-d');
+        $payload = $this->payload($today, ['manual_price' => true]);
+        $payload['items'][0]['unit_price_without_vat'] = 0;
+
+        $created = $this->call('create', 'POST', $payload);
+
+        self::assertSame(400, $created['status'], json_encode($created['body'], JSON_UNESCAPED_UNICODE));
+        self::assertArrayHasKey('amount_to_pay', $created['body']['error']['fields'] ?? []);
+    }
+
     public function testOssWithoutConsumerCountryIsStoredAsNonOss(): void
     {
         $this->setSupplierOss(true, '2020-01-01', null);
@@ -291,6 +303,24 @@ final class RecurringTemplateOssApiTest extends TestCase
 
         self::assertSame(0, (int) ($row['oss_applicable'] ?? 1), 'Mimo registraci nesmí řádek nést OSS');
         self::assertSame(1, (int) ($row['oss_needs_manual_review'] ?? 0), 'Přebití rozhodnutí musí být vidět v datech');
+    }
+
+    /**
+     * Šablona jen z textových řádků (item_kind 'text') by se uložila a každý běh
+     * generátoru by pak spadl. Uložení ji musí odmítnout validační chybou na items.
+     */
+    public function testTemplateWithOnlyTextRowsIsRejected(): void
+    {
+        $body = $this->payload((new \DateTimeImmutable('today'))->format('Y-m-d'), []);
+        $body['items'] = [['item_kind' => 'text', 'description' => 'Jen text', 'order_index' => 0]];
+
+        $created = $this->call('create', 'POST', $body);
+        if (isset($created['body']['id'])) {
+            $this->createdTemplateIds[] = (int) $created['body']['id'];
+        }
+
+        self::assertSame(400, $created['status'], json_encode($created['body'], JSON_UNESCAPED_UNICODE));
+        self::assertArrayHasKey('items', $created['body']['error']['fields'] ?? []);
     }
 
     /** @param array<string,mixed> $oss @return array<string,mixed> */

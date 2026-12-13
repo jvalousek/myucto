@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Tax\Return;
 
+use MyInvoice\Service\Tax\DpfoCalculator;
+use MyInvoice\Service\Tax\TaxFamilyIdentifierService;
+
 final class DpfoEpoBusinessValidator
 {
     /** @return list<string> */
@@ -16,8 +19,6 @@ final class DpfoEpoBusinessValidator
             $errors[] = 'DPFO: chybí položkový seznam činností §7.';
         }
         $activityIncome = 0.0;
-        $activityActualExpenses = 0.0;
-        $hasActualActivity = false;
         foreach ($activities as $activity) {
             if (!is_array($activity)) {
                 continue;
@@ -27,18 +28,39 @@ final class DpfoEpoBusinessValidator
                 $errors[] = 'DPFO: každá činnost §7 musí mít platný CZ-NACE.';
             }
             $activityIncome += (float) ($activity['income'] ?? 0);
-            if (($activity['expense_mode'] ?? 'pausal') === 'actual') {
-                $hasActualActivity = true;
-                $activityActualExpenses += (float) ($activity['expenses'] ?? 0);
-            }
         }
         if ($activities !== [] && abs($activityIncome - (float) ($s7['income'] ?? 0)) > 0.01) {
             $errors[] = 'DPFO: součet příjmů činností §7 nesouhlasí s řádkem 101.';
         }
-        if ($activities !== [] && abs($activityIncome - (float) ($podklady['s7_income'] ?? 0)) > 0.01) {
+
+        $profile = (array) ($podklady['profile'] ?? []);
+        $modeConflict = DpfoCalculator::section7ExpenseModeConflict(
+            array_values((array) ($podklady['activities'] ?? $activities)),
+            ($podklady['accounting_mode'] ?? '') === 'double_entry' || !array_key_exists('use_actual_expenses', $profile)
+                ? null : !empty($profile['use_actual_expenses']),
+        );
+        if ($modeConflict !== null) {
+            $errors[] = 'DPFO: ' . $modeConflict;
+        }
+
+        $sourceActivities = (array) ($podklady['activities'] ?? $activities);
+        $sourceIncome = 0.0;
+        $sourceActualExpenses = 0.0;
+        $hasActualActivity = false;
+        foreach ($sourceActivities as $activity) {
+            if (!is_array($activity)) {
+                continue;
+            }
+            $sourceIncome += (float) ($activity['income'] ?? 0);
+            if (($activity['expense_mode'] ?? 'pausal') === 'actual') {
+                $hasActualActivity = true;
+                $sourceActualExpenses += (float) ($activity['expenses'] ?? 0);
+            }
+        }
+        if ($sourceActivities !== [] && abs(round($sourceIncome - (float) ($podklady['s7_income'] ?? 0), 2)) > 0.01) {
             $errors[] = 'DPFO: příjmy přiřazené činnostem §7 nesouhlasí s peněžním deníkem.';
         }
-        if ($hasActualActivity && abs($activityActualExpenses - (float) ($podklady['s7_expenses'] ?? 0)) > 0.01) {
+        if ($hasActualActivity && abs(round($sourceActualExpenses - (float) ($podklady['s7_expenses'] ?? 0), 2)) > 0.01) {
             $errors[] = 'DPFO: skutečné výdaje přiřazené činnostem §7 nesouhlasí s peněžním deníkem.';
         }
 
@@ -73,13 +95,15 @@ final class DpfoEpoBusinessValidator
         }
 
         $family = (array) ($result['family'] ?? []);
+        // Dítě bez uplatněných měsíců (prázdné `months`) je platný řádek tabulky č. 2 —
+        // pokyny do ní řadí i děti bez zvýhodnění (nulové počty), např. kvůli slevě na
+        // manžela/ku. Úplnost se proto posuzuje jen podle identifikace.
         foreach ((array) ($family['children'] ?? []) as $child) {
             if (!is_array($child)
                 || trim((string) ($child['first_name'] ?? '')) === ''
                 || trim((string) ($child['last_name'] ?? '')) === ''
-                || (empty($child['birth_number']) && empty($child['birth_date']))
-                || (array) ($child['months'] ?? []) === []) {
-                $errors[] = 'DPFO: neúplné identifikační nebo měsíční údaje dítěte.';
+                || (!TaxFamilyIdentifierService::hasBirthNumber($child) && empty($child['birth_date']))) {
+                $errors[] = 'DPFO: neúplné identifikační údaje dítěte.';
                 break;
             }
         }
@@ -87,12 +111,33 @@ final class DpfoEpoBusinessValidator
         if (is_array($spouse) && (
             trim((string) ($spouse['first_name'] ?? '')) === ''
             || trim((string) ($spouse['last_name'] ?? '')) === ''
-            || (empty($spouse['birth_number']) && empty($spouse['birth_date']))
+            || (!TaxFamilyIdentifierService::hasBirthNumber($spouse) && empty($spouse['birth_date']))
             || empty($spouse['income_proved'])
             || empty($spouse['shared_household_proved'])
             || empty($spouse['child_under_three_proved'])
         )) {
             $errors[] = 'DPFO: nárok na manželskou slevu není úplně doložen.';
+        }
+        // § 35bb ZDP a pokyny k tab. č. 2: sleva na manžela/ku se váže na dítě, které v roce
+        // nebylo starší 3 let a musí být v tabulce dětí i bez uplatněného zvýhodnění. Zkušební
+        // EPO bez něj slevu odmítá kritickou chybou. Dítě bez data narození (jen rodné číslo)
+        // se počítá jako vyhovující — věk z rodného čísla tu neověřujeme.
+        $fields = (array) ($result['fields'] ?? []);
+        $year = (int) ($podklady['year'] ?? 0);
+        if ($year > 0 && ((float) ($fields['kc_op15_1c'] ?? 0) > 0 || (float) ($fields['kc_manztpp'] ?? 0) > 0)) {
+            $youngestAllowed = sprintf('%04d-01-01', $year - 3);
+            $hasYoungChild = false;
+            foreach ((array) ($family['children'] ?? []) as $child) {
+                $birth = is_array($child) ? trim((string) ($child['birth_date'] ?? '')) : '';
+                if (is_array($child) && ($birth === '' || substr($birth, 0, 10) >= $youngestAllowed)) {
+                    $hasYoungChild = true;
+                    break;
+                }
+            }
+            if (!$hasYoungChild) {
+                $errors[] = 'DPFO: sleva na manžela/manželku vyžaduje v tabulce dětí vyživované dítě, které v roce '
+                    . 'nebylo starší 3 let — doplňte ho v daňovém profilu (Děti) i bez uplatněného zvýhodnění.';
+            }
         }
 
         $closing = $s7['closing'] ?? null;

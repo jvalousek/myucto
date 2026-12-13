@@ -22,6 +22,7 @@ final class AttendancePersonAggregator
 {
     private const TEXT_FIELDS = [
         'relation_label', 'department', 'cost_center', 'position', 'weekly_hours', 'start_end_note', 'monthly_wage',
+        'hourly_rate', 'end_date',
     ];
 
     /** Slova, která odlišují otce a syna — jméno lišící se jen jimi je jiná osoba. */
@@ -125,7 +126,7 @@ final class AttendancePersonAggregator
             if (AttendanceMeaning::isIdentity($meaning)) {
                 $text = $this->identityText($cell, $meaning);
                 if ($text !== '' && (!isset($identity[$meaning]) || $priority < $identity[$meaning]['priority'])) {
-                    $identity[$meaning] = ['value' => $text, 'priority' => $priority];
+                    $identity[$meaning] = ['value' => $text, 'priority' => $priority, 'source' => $sheet->source($row, $column)];
                 }
                 continue;
             }
@@ -147,6 +148,7 @@ final class AttendancePersonAggregator
             'personal_number' => $personalNumber,
             'identity' => array_map(static fn (array $item): string => $item['value'], $identity),
             'identity_priority' => array_map(static fn (array $item): array => $item['priority'], $identity),
+            'identity_source' => array_map(static fn (array $item): string => $item['source'], $identity),
             'values' => $values,
             'sheet_id' => $sheet->id(),
             'row' => $row,
@@ -165,6 +167,7 @@ final class AttendancePersonAggregator
 
         $identity = [];
         $identityPriority = [];
+        $identitySource = [];
         $sources = [];
         $candidates = [];
         $seenRows = [];
@@ -176,6 +179,7 @@ final class AttendancePersonAggregator
                 if (!isset($identity[$meaning])) {
                     $identity[$meaning] = $value;
                     $identityPriority[$meaning] = $priority;
+                    $identitySource[$meaning] = $observation['identity_source'][$meaning];
                     continue;
                 }
                 if ($meaning === 'birth_number'
@@ -186,6 +190,7 @@ final class AttendancePersonAggregator
                 if ($priority < $identityPriority[$meaning]) {
                     $identity[$meaning] = $value;
                     $identityPriority[$meaning] = $priority;
+                    $identitySource[$meaning] = $observation['identity_source'][$meaning];
                 }
             }
             foreach ($observation['values'] as $value) {
@@ -318,17 +323,65 @@ final class AttendancePersonAggregator
                 <=> array_search($b['meaning'], AttendanceMeaning::HOURS, true),
         );
 
-        $birthNumber = isset($identity['_birth_conflict']) ? null : ($identity['birth_number'] ?? null);
+        $birthDate = self::isoDate((string) ($identity['birth_date'] ?? ''));
+        $birthRead = AttendanceBirthNumber::read(
+            isset($identity['_birth_conflict']) ? null : ($identity['birth_number'] ?? null),
+            $birthDate,
+        );
+        $birthNumber = $birthRead['value'];
+        array_push($warnings, ...$birthRead['warnings']);
+        $workedDays = null;
+        $workedDaysText = trim((string) ($identity['worked_days'] ?? ''));
+        if ($workedDaysText !== '') {
+            $workedDays = self::workedDays($workedDaysText);
+            if ($workedDays === null) {
+                $warnings[] = "Odpracované dny „{$workedDaysText}“ nejde přečíst. Zapište celé číslo 0 až 31; počet dnů se nepoužil.";
+            }
+        }
+        $insurerCode = trim((string) ($identity['health_insurer_code'] ?? ''));
         $person = [
             'key' => $key,
             'display_name' => (string) $group[0]['name'],
             'personal_number' => $identity['personal_number'] ?? null,
             'birth_number_masked' => null,
+            'bank_account_masked' => null,
         ];
         foreach (self::TEXT_FIELDS as $field) {
             $person[$field] = $identity[$field] ?? null;
         }
         $person += AttendanceText::noteDates((string) ($identity['start_end_note'] ?? ''));
+        // Samostatný sloupec s datem nástupu má přednost před datem z poznámky.
+        $startDate = trim((string) ($identity['start_date'] ?? ''));
+        if ($startDate !== '') {
+            $start = self::isoDate($startDate);
+            if ($start === null) {
+                $warnings[] = "Datum nástupu „{$startDate}“ nejde přečíst. Zapište ho jako den. měsíc. rok.";
+            } else {
+                $person['start_on'] = $start;
+            }
+        }
+        // Sjednaný konec dohody nebo doby určité není ukončení z poznámky
+        // (`end_on`): vztah k němu teprve skončí, varování o ukončení nepatří.
+        $person['agreed_end_on'] = null;
+        $endDate = trim((string) ($identity['end_date'] ?? ''));
+        if ($endDate !== '') {
+            $person['agreed_end_on'] = self::isoDate($endDate);
+            if ($person['agreed_end_on'] === null) {
+                $warnings[] = "Konec dohody „{$endDate}“ nejde přečíst. Zapište ho jako den. měsíc. rok.";
+            }
+        }
+        $bankAccount = trim((string) ($identity['bank_account'] ?? ''));
+        // Údaje pro registraci ČSSZ (adresa, občanství…) klient celé nedostane;
+        // náhled z nich ukáže jen to, co se zapíše ({@see AttendanceRegistrationData}).
+        $registration = [];
+        foreach (AttendanceMeaning::REGISTRATION as $field) {
+            $value = trim((string) ($identity[$field] ?? ''));
+            if ($value !== '') {
+                $registration[$field] = $value;
+            }
+        }
+
+        $person['worked_days'] = $workedDays;
 
         return $person + [
             'sources' => $sources,
@@ -340,6 +393,12 @@ final class AttendancePersonAggregator
             'warnings' => array_values(array_unique($warnings)),
             '_name_key' => $nameKey,
             '_birth_number' => $birthNumber,
+            '_birth_number_error' => $birthRead['error'],
+            '_worked_days_source' => $workedDays === null ? null : ($identitySource['worked_days'] ?? null),
+            '_birth_date' => $birthDate,
+            '_health_insurer_code' => $insurerCode === '' ? null : $insurerCode,
+            '_bank_account' => $bankAccount === '' ? null : $bankAccount,
+            '_registration' => $registration,
             '_metrics' => $internalMetrics,
             '_components' => $internalComponents,
             '_deductions' => $internalDeductions,
@@ -467,11 +526,55 @@ final class AttendancePersonAggregator
                 }
             }
         }
+        if (in_array($meaning, ['birth_date', 'start_date', 'end_date', 'tax_declaration_from'], true) && $cell->kind === AttendanceCell::NUMBER) {
+            return self::excelDate((float) $cell->number) ?? '';
+        }
         if ($cell->kind === AttendanceCell::ERROR) {
             return '';
         }
 
         return trim((string) preg_replace('/\s+/u', ' ', $cell->textValue()));
+    }
+
+    /** Počet odpracovaných dnů v měsíci: celé číslo 0 až 31, jinak null. */
+    public static function workedDays(string $value): ?int
+    {
+        $value = str_replace(',', '.', trim($value));
+        if (preg_match('/^\d{1,2}(?:\.0+)?$/D', $value) !== 1) {
+            return null;
+        }
+        $days = (int) $value;
+
+        return $days <= 31 ? $days : null;
+    }
+
+    /** Pořadové číslo dne z Excelu (1900 systém) jako YYYY-MM-DD. */
+    private static function excelDate(float $serial): ?string
+    {
+        $days = (int) floor($serial);
+        if ($days < 1 || $days > 2958465) {
+            return null;
+        }
+
+        return (new \DateTimeImmutable('1899-12-30'))->modify("+{$days} days")->format('Y-m-d');
+    }
+
+    /**
+     * Datum z textu podkladů: „1. 5. 1990", „01.05.1990" nebo „1990-05-01".
+     * Nečitelné nebo neexistující datum se nepoužije.
+     */
+    public static function isoDate(string $value): ?string
+    {
+        $value = trim($value);
+        if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$/D', $value, $match) === 1) {
+            [$year, $month, $day] = [(int) $match[1], (int) $match[2], (int) $match[3]];
+        } elseif (preg_match('/^(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})(?:\s.*)?$/D', $value, $match) === 1) {
+            [$day, $month, $year] = [(int) $match[1], (int) $match[2], (int) $match[3]];
+        } else {
+            return null;
+        }
+
+        return checkdate($month, $day, $year) ? sprintf('%04d-%02d-%02d', $year, $month, $day) : null;
     }
 
     /** @return array{value:int}|array{error:string} */

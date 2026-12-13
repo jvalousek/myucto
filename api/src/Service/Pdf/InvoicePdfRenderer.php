@@ -8,12 +8,19 @@ use Mpdf\Mpdf;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Codebook\UnitLabels;
+use MyInvoice\Service\Codebook\UnitPrecision;
+use MyInvoice\Service\Eet\EetReceiptRecords;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\SupplierPaymentQrSettingsRepository;
 use MyInvoice\Repository\WorkReportRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Export\IsdocExporter;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\InvoiceCalendar;
+use MyInvoice\Service\Invoice\SimplifiedDocumentPolicy;
 use MyInvoice\Service\Invoice\CzkRecap;
+use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Service\Invoice\SnapshotBuilder;
 use MyInvoice\Service\Oss\OssInvoiceClause;
 use MyInvoice\Service\Qr\PaymentQrDueDate;
@@ -67,12 +74,17 @@ final class InvoicePdfRenderer
         bool $forceRegenerate = false,
         ?int $userId = null,
         ?array $invoiceData = null,
+        bool $persist = true,
     ): string
     {
-        $persist = !(bool) $this->config->get('demo.enabled', false);
-        $invoice = $invoiceData ?? $this->repo->find($invoiceId);
+        $persist = $persist && !(bool) $this->config->get('demo.enabled', false);
+        $invoice = $invoiceData ?? $this->repo->find($invoiceId, includeImportedCzk: true);
         if ($invoice === null) {
             throw new \RuntimeException("Faktura #{$invoiceId} nenalezena");
+        }
+        // Interní doklad splátky odběratel nedostává, daňovým dokladem je kalendář (§ 31, § 31a).
+        if (!empty($invoice['calendar_id'])) {
+            return $this->render((int) $invoice['calendar_id'], $forceRegenerate, $userId, persist: $persist);
         }
 
         $cachedPath = $this->cachePath($invoice);
@@ -83,15 +95,26 @@ final class InvoicePdfRenderer
             $invoiceId,
         );
 
+        $eetRecords = new EetReceiptRecords($this->db);
+        $eetSupplierId = (int) ($invoice['supplier_id'] ?? 0);
+        $eetInvoiceId = (int) $invoice['id'];
+        $eetVisibility = $eetRecords->invoicePdfVisibility($eetSupplierId);
+        $eetChangedAt = $eetVisibility['show'] ? $eetRecords->lastChangeForInvoice($eetSupplierId, $eetInvoiceId) : 0.0;
+
         // Cache je validní jen když je novější než šablona, CSS a kód renderu.
-        // `work_report.twig` do seznamu patří: faktura s výkazem víceprací ho
-        // vkládá jako druhou stranu, takže jeho změna mění i tenhle doklad.
+        // `work_report.twig` a `work_report_items.twig` do seznamu patří: faktura
+        // s výkazem víceprací je vkládá jako druhou stranu, takže jejich změna mění
+        // i tenhle doklad.
         $tplMtime = max(
             @filemtime(Bootstrap::rootDir() . '/styles/invoice.css') ?: 0,
             @filemtime(Bootstrap::rootDir() . '/api/templates/invoice/invoice.twig') ?: 0,
             @filemtime(Bootstrap::rootDir() . '/api/templates/invoice/work_report.twig') ?: 0,
+            @filemtime(Bootstrap::rootDir() . '/api/templates/invoice/work_report_items.twig') ?: 0,
             @filemtime(__DIR__ . '/TimeBillingPdfPresenter.php') ?: 0,
             @filemtime(__FILE__) ?: 0,
+            // Údaje EET se mění i bez změny faktury (POK z fronty, oprava tržby).
+            $eetChangedAt,
+            $eetVisibility['changed_at'],
         );
         $isFresh = static fn (string $p): bool =>
             is_file($p) && (@filemtime($p) ?: 0) >= $tplMtime;
@@ -146,11 +169,18 @@ final class InvoicePdfRenderer
                 // PDF renderujeme bez přílohy, nezdržujeme uživatele.
                 $isdocXml = null;
             }
+            // Vložené ISDOC se podepisuje vlastním XML podpisem (POHODA ho při
+            // importu ověřuje přímo v XML) a ještě před vložením do PDF, aby ho
+            // následný podpis PDF kryl už podepsané. Mimo try výše: při
+            // failure_policy fail_closed se chyba podpisu nesmí tiše spolknout.
+            if ($isdocXml !== null) {
+                $isdocXml = $this->pdfSigning->signIsdocIfEnabled($isdocXml, $supplierData, $invoiceId, $userId);
+            }
         }
 
-        $rendered = $this->renderHtmlAndCss($invoice);
+        $rendered = $this->renderHtmlAndCss($invoice, showEet: $eetVisibility['show']);
 
-        $mpdf = $this->newMpdf($tmpDir);
+        $mpdf = $this->newMpdf($tmpDir, $this->bankInFooter($invoice));
         // PDF metadata — bez Title/Author, aby Chrome viewer nezobrazoval text nad PDF.
         $mpdf->SetTitle('');
         $mpdf->SetAuthor('');
@@ -192,6 +222,12 @@ final class InvoicePdfRenderer
             $userId,
         );
 
+        if ($eetVisibility !== $eetRecords->invoicePdfVisibility($eetSupplierId)
+            || ($eetVisibility['show'] && $eetChangedAt !== $eetRecords->lastChangeForInvoice($eetSupplierId, $eetInvoiceId))
+        ) {
+            touch($tmpPath, 0);
+        }
+
         if (is_file($cachedPath)) {
             @unlink($cachedPath); // pokud locked, fail silently
         }
@@ -216,7 +252,7 @@ final class InvoicePdfRenderer
      */
     public function renderUnsignedInvoiceOnly(int $invoiceId, string $outputPath): void
     {
-        $invoice = $this->repo->find($invoiceId);
+        $invoice = $this->repo->find($invoiceId, includeImportedCzk: true);
         if ($invoice === null) {
             throw new \RuntimeException("Faktura #{$invoiceId} nenalezena");
         }
@@ -230,7 +266,7 @@ final class InvoicePdfRenderer
         }
 
         $rendered = $this->renderHtmlAndCss($invoice, includeWorkReport: false);
-        $mpdf = $this->newMpdf($tmpDir);
+        $mpdf = $this->newMpdf($tmpDir, $this->bankInFooter($invoice));
         $mpdf->SetTitle('');
         $mpdf->SetAuthor('');
         $mpdf->SetCreator('MyInvoice.cz');
@@ -261,6 +297,7 @@ final class InvoicePdfRenderer
     public function renderHtmlAndCss(
         array $invoice,
         bool $includeWorkReport = true,
+        ?bool $showEet = null,
     ): array
     {
         $cssPath = Bootstrap::rootDir() . '/styles/invoice.css';
@@ -270,6 +307,7 @@ final class InvoicePdfRenderer
             $invoice,
             includeCss: false,
             includeWorkReport: $includeWorkReport,
+            showEet: $showEet,
         );
         return ['body' => $body, 'css' => $css];
     }
@@ -278,6 +316,7 @@ final class InvoicePdfRenderer
         array $invoice,
         bool $includeCss = true,
         bool $includeWorkReport = true,
+        ?bool $showEet = null,
     ): string
     {
         // Použij snapshots pokud jsou (issued+), jinak živá data
@@ -287,6 +326,9 @@ final class InvoicePdfRenderer
         }
         $clientData   = $this->resolveClient($invoice);
         $bankData     = $this->resolveBank($invoice);
+        $eetRecords = new EetReceiptRecords($this->db);
+        $eetSupplierId = (int) ($invoice['supplier_id'] ?? 0);
+        $showEet ??= $eetRecords->invoicePdfVisibility($eetSupplierId)['show'];
 
         // QR generování:
         //   CZK SPAYD vyžaduje VS jako mandatory pole → bez varsymbolu skip
@@ -298,25 +340,37 @@ final class InvoicePdfRenderer
         // (amount_to_pay − paid_total) — znovu stažené/poslané PDF po částečné
         // úhradě nesmí chtít celou částku. Cache se při změně plateb invaliduje.
         $remaining = round((float) $invoice['amount_to_pay'] - (float) ($invoice['paid_total'] ?? 0), 2);
+        // Pozastávka (migrace 2409): QR zní jen na to, co je splatné teď. Po úhradě části
+        // „nyní" až na pozastávku, a to teprve od její splatnosti ({@see InvoiceRetention::payableNow()}).
+        $hasRetention = InvoiceRetention::has($invoice);
+        if ($hasRetention) {
+            $remaining = InvoiceRetention::payableNow($invoice);
+        }
         $hasAmount = $remaining > 0;
         $isCzk = ((string) $invoice['currency']) === 'CZK';
-        $hasVs = !empty($invoice['varsymbol']);
-        $isPaid = ($invoice['status'] ?? '') === 'paid';
+        $hasVs = VariableSymbolNormalizer::forInvoicePayment($invoice) !== '';
+        // Stejné „zaplaceno" jako e-mail a web faktura: zaplacená faktura s dodatečně
+        // přidanými položkami nesmí tvrdit „Neplaťte prosím znovu" a skrýt QR doplatku.
+        $isPaid = \MyInvoice\Service\Invoice\InvoicePaidState::isEffectivelyPaid($invoice);
         $paymentMethod = (string) ($invoice['payment_method'] ?? 'bank_transfer');
         $isBankTransfer = $paymentMethod === 'bank_transfer';
         // Platební kalendář QR kód nedostane. Žádná jedna platba se na něm nekoná —
         // rozpis jich má dvanáct — takže QR na celkovou částku by vyzýval k úhradě
         // celého roku najednou, přesně proti tomu, co doklad sjednává.
-        $isPaymentCalendar = ($invoice['invoice_type'] ?? '') === 'payment_calendar';
+        $isPaymentCalendar = InvoiceCalendar::hasSchedule($invoice['invoice_type'] ?? null);
         if ($hasAmount && $bankData !== null && (!$isCzk || $hasVs) && !$isPaid && $isBankTransfer && !$isPaymentCalendar) {
             $qrSettings = $this->paymentQrSettings->find((int) ($invoice['supplier_id'] ?? 0));
             $qrUri = $this->qr->generate(
                 (string) $invoice['currency'],
                 $remaining,
-                (string) ($invoice['varsymbol'] ?? ''),
+                VariableSymbolNormalizer::forInvoicePayment($invoice),
                 $bankData,
                 (string) ($supplierData['display_name'] ?? $supplierData['company_name'] ?? 'MyÚčto.cz'),
-                PaymentQrDueDate::parse($invoice['due_date'] ?? null),
+                PaymentQrDueDate::parse($hasRetention ? InvoiceRetention::payableDueDate($invoice) : ($invoice['due_date'] ?? null)),
+                message: QrPaymentGenerator::invoiceMessage(
+                    VariableSymbolNormalizer::forInvoicePayment($invoice),
+                    $invoice['language'] ?? null,
+                ),
                 includeDueDate: (bool) ($qrSettings[SupplierPaymentQrSettingsRepository::INVOICE_FIELD] ?? false),
             );
         }
@@ -353,32 +407,65 @@ final class InvoicePdfRenderer
             }
         }
 
-        $invoice['items'] = TimeBillingPdfPresenter::invoiceItems(
-            $this->withBaseQuantity($invoice),
+        $unitLabels = (new UnitLabels($this->db))->byUnit((string) $locale);
+        $invoice['items'] = self::withUnitLabels($this->withQuantityDecimals(TimeBillingPdfPresenter::invoiceItems(
+            $this->withTrackingLines($this->withBaseQuantity($invoice), (int) ($invoice['supplier_id'] ?? 0), (string) $locale, $unitLabels),
             !empty($invoice['prices_include_vat']),
+        )), $unitLabels);
+        if (!empty($supplierData['invoice_pdf_show_item_code'])) {
+            $invoice['items'] = $this->withCardCodeFallback($invoice['items'], (int) ($invoice['supplier_id'] ?? 0));
+        }
+        // Recyklační příspěvek (§ 73 z. 542/2020 Sb.): rozpis sazby pod řádkem a souhrn
+        // po typech. Doklad bez řádku příspěvku zůstává beze změny.
+        $docCurrency = (string) ($invoice['currency'] ?? 'CZK') ?: 'CZK';
+        $recyclingFees = RecyclingFeePdfPresenter::summary(
+            (array) $invoice['items'],
+            $docCurrency,
+            is_numeric($invoice['exchange_rate'] ?? null) ? (float) $invoice['exchange_rate'] : null,
         );
+        if ($recyclingFees !== null) {
+            $invoice['items'] = RecyclingFeePdfPresenter::withRateLines($invoice['items'], (string) $locale, $docCurrency);
+        }
+        $lineDiscountColumns = false;
+        if (self::hasLineDiscount($invoice['items']) && $this->showsLineDiscount((int) ($invoice['supplier_id'] ?? 0))) {
+            $invoice['items'] = self::withLineDiscount(
+                $invoice['items'],
+                !empty($invoice['prices_include_vat']),
+                !empty($invoice['reverse_charge']),
+                (string) $locale,
+            );
+            $lineDiscountColumns = true;
+        }
         $workReport = $includeWorkReport
-            ? $this->workReports->findByInvoice((int) $invoice['id'])
+            ? $this->workReports->findByInvoice((int) $invoice['id'], (int) ($invoice['supplier_id'] ?? 0))
             : null;
         if ($workReport !== null) {
             $workReport = TimeBillingPdfPresenter::workReport($workReport);
+            $workReport['materials'] = self::withUnitLabels((array) ($workReport['materials'] ?? []), $unitLabels);
         }
 
         $vars = [
             'invoice'           => $invoice,
             'supplier'          => $supplierData,
             'client'            => $clientData,
+            // Zjednodušený doklad s volbou „netisknout odběratele" (migrace 2037).
+            'hide_customer'     => SimplifiedDocumentPolicy::hidesCustomer($invoice, $supplierData),
             'bank'              => $bankData,
             'qr_data_uri'       => $qrUri,
-            // Platební VS = jen číslice (max 10) — `varsymbol` může nést pomlčku z čísla
-            // dokladu, kterou banka nepřijme. Velký titulek dokladu zůstává s pomlčkou,
-            // ale do platebního řádku tiskneme validní VS (shodné s QR a párováním).
-            'payment_varsymbol' => VariableSymbolNormalizer::forPayment((string) ($invoice['varsymbol'] ?? '')),
+            // Platební VS = samostatný payment_variable_symbol, jinak číslice z čísla
+            // dokladu (max 10). Velký titulek dokladu zůstává s pomlčkou, do platebního
+            // řádku tiskneme validní VS (shodné s QR a párováním).
+            'payment_varsymbol' => VariableSymbolNormalizer::forInvoicePayment($invoice),
             'is_paid'           => $isPaid,
             'payment_method'    => $paymentMethod,
+            // Vyúčtování s výsledkem k vyplacení: místo výzvy k úhradě „K vrácení"
+            // s kladnou částkou. Dobropis má vlastní texty a sem nepatří.
+            'refund_amount'     => self::refundInvoiceAmount($invoice),
+            // Pozastávka pod součty: Celkem beze změny, pozastávka a „K úhradě nyní".
+            'retention'         => $hasRetention ? self::retentionView($invoice, $remaining) : null,
             'locale'            => $locale,
             'doc_type_label'    => $this->docTypeLabel($invoice, $locale, $supplierData),
-            'doc_title'         => $this->docTitle($invoice),
+            'doc_title'         => $this->docTitle($invoice, $supplierData),
             'parent_varsymbol'  => $this->parentVarsymbol($invoice),
             'work_report'       => $workReport,
             'date_format'       => $locale === 'en' ? 'M j, Y' : 'j. n. Y',
@@ -388,9 +475,12 @@ final class InvoicePdfRenderer
             // drží celé číslo „298 833,00" na jednom řádku spolehlivě.
             'thousand_sep'      => $locale === 'en' ? ',' : "\u{00A0}",
             'css'               => $css,
-            // Patička: kdo doklad vystavil. Autor dokladu, ne stahující uživatel —
-            // viz issuedBy().
+            // Patička: kdo doklad vystavil. Vystavitel, případně autor dokladu, ne
+            // stahující uživatel — viz issuedBy().
             'issued_by'         => $this->issuedBy($invoice),
+            // Upstream volba firmy „Vystavil" v údajích dokladu. Doklad ho nese
+            // v patičce vždy, proměnnou předáváme kvůli kompatibilitě šablon.
+            'issued_by_label'   => $this->issuedByLabel($invoice),
             'hide_pdf_czk_recap'=> $hidePdfCzkRecap,
             'pdf_czk_vat'       => $pdfCzkVat,
             // Doložka o odvodu daně v režimu OSS (§ 110a a násl. ZDPH). Doklad s cizí
@@ -401,11 +491,93 @@ final class InvoicePdfRenderer
             // z platebního kalendáře daňový doklad; bez něj se doklad tiskl jako běžná
             // faktura s jediným datem splatnosti, tedy bez toho jediného, kvůli čemu
             // vzniká. U ostatních typů dokladu zůstává prázdný.
-            'payment_schedule'  => ($invoice['invoice_type'] ?? '') === 'payment_calendar'
+            'payment_schedule'  => InvoiceCalendar::hasSchedule($invoice['invoice_type'] ?? null)
                 ? $this->paymentSchedule->forInvoice((int) $invoice['supplier_id'], (int) $invoice['id'])
                 : [],
+            // Sloupce „Cena/j před slevou | Sleva | Cena/j po slevě" (migrace 2035).
+            'line_discount_columns' => $lineDiscountColumns,
+            'recycling_fees'    => $recyclingFees,
+            // Tržby EET přijatých plateb, stejné údaje jako účtenka pro zákazníka.
+            'eet_records'       => $showEet ? $eetRecords->forInvoice($eetSupplierId, (int) ($invoice['id'] ?? 0)) : [],
         ];
         return $twig->render('invoice.twig', $vars);
+    }
+
+    /**
+     * Má doklad aspoň jeden řádek se slevou z ceníkové ceny? Přirážka (záporná sleva)
+     * se nepočítá, ta se zákazníkovi nerozepisuje.
+     *
+     * @param array<int|string,mixed> $items
+     */
+    private static function hasLineDiscount(array $items): bool
+    {
+        foreach ($items as $item) {
+            if (is_array($item) && self::lineDiscountPct($item) !== null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @param array<string,mixed> $item */
+    private static function lineDiscountPct(array $item): ?float
+    {
+        if (($item['item_kind'] ?? 'standard') !== 'standard' || ($item['list_unit_price'] ?? null) === null) {
+            return null;
+        }
+        $pct = $item['line_discount_pct'] ?? null;
+        return $pct !== null && (float) $pct > 0 ? (float) $pct : null;
+    }
+
+    /**
+     * Volba `supplier.invoice_pdf_show_line_discount` (migrace 2035). Čte se živě jako
+     * rozpis balení: je to volba vzhledu, ne údaj dokladu, a snapshot dodavatele ji
+     * u starších dokladů nemá.
+     */
+    private function showsLineDiscount(int $supplierId): bool
+    {
+        if ($supplierId <= 0) {
+            return false;
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT invoice_pdf_show_line_discount FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return (int) $stmt->fetchColumn() === 1;
+    }
+
+    /**
+     * Řádkům se slevou doplní `pdf_list_unit_price` (cena za jednotku před slevou bez DPH)
+     * a `pdf_discount_label` (procento na nejvýš dvě místa, bez koncových nul). Ostatní řádky, přirážku
+     * i hlavičkový slevový řádek nechá beze změny: ty tisknou jen výslednou cenu.
+     *
+     * Cena před slevou je ve stejném základu jako `pdf_unit_price`. V režimu „ceny
+     * s DPH" nese řádek brutto, proto se ceníková cena převede poměrem netto/brutto
+     * téhož řádku (sedí i na přenesenou daňovou povinnost, kde je poměr 1). Řádek
+     * se 100% slevou poměr nemá, ceník se převede sazbou.
+     *
+     * @param array<int|string,mixed> $items
+     * @return array<int|string,mixed>
+     */
+    private static function withLineDiscount(array $items, bool $pricesIncludeVat, bool $reverseCharge, string $locale): array
+    {
+        foreach ($items as $i => $item) {
+            $pct = is_array($item) ? self::lineDiscountPct($item) : null;
+            if ($pct === null) {
+                continue;
+            }
+            $list = (float) $item['list_unit_price'];
+            if ($pricesIncludeVat) {
+                $stored = (float) ($item['unit_price_without_vat'] ?? 0);
+                $rate = (float) ($item['vat_rate_snapshot'] ?? 0);
+                $list = abs($stored) > 0.0000001
+                    ? $list * (float) ($item['pdf_unit_price'] ?? $stored) / $stored
+                    : ($reverseCharge ? $list : $list * 100 / (100 + $rate));
+            }
+            $decimals = (int) ($item['unit_price_decimals'] ?? 2);
+            $items[$i]['pdf_list_unit_price'] = round($list, max(2, $decimals));
+            // Na dokladu stačí dvě desetinná místa (16,67 %), uložené procento má tři.
+            $items[$i]['pdf_discount_label'] = rtrim(rtrim(number_format($pct, 2, $locale === 'en' ? '.' : ',', ''), '0'), '.,');
+        }
+        return $items;
     }
 
     /**
@@ -417,6 +589,43 @@ final class InvoicePdfRenderer
      * @param array<string,mixed> $invoice
      * @return array{all_items:bool, countries:list<array{iso2:string,name_cs:string,name_en:string}>}|null
      */
+    /**
+     * Údaje pozastávky pro šablonu PDF (a web fakturu, ať obě ukazují totéž rozdělení).
+     *
+     * @param array<string,mixed> $invoice
+     * @return array{amount:float, percent:?float, due_date:?string, note:?string, amount_now:float,
+     *     outstanding_retention:float, payable_now:float}
+     */
+    public static function retentionView(array $invoice, ?float $payableNow = null): array
+    {
+        return [
+            'amount'                => InvoiceRetention::amount($invoice),
+            'percent'               => ($invoice['retention_mode'] ?? null) === InvoiceRetention::MODE_PERCENT
+                ? (float) $invoice['retention_percent'] : null,
+            'due_date'              => ($invoice['retention_due_date'] ?? null) ? substr((string) $invoice['retention_due_date'], 0, 10) : null,
+            'note'                  => ($invoice['retention_note'] ?? null) !== null && $invoice['retention_note'] !== '' ? (string) $invoice['retention_note'] : null,
+            'amount_now'            => InvoiceRetention::amountNow($invoice),
+            'outstanding_retention' => InvoiceRetention::outstandingRetention($invoice),
+            'payable_now'           => $payableNow ?? InvoiceRetention::payableNow($invoice),
+        ];
+    }
+
+    /**
+     * Částka k vrácení u faktury se zápornou částkou k úhradě ({@see RefundDocument}),
+     * null u všech ostatních dokladů. Finální faktura ze zálohy (parent) sem nepatří.
+     */
+    public static function refundInvoiceAmount(array $invoice): ?float
+    {
+        if (($invoice['invoice_type'] ?? '') !== 'invoice'
+            || (int) ($invoice['parent_invoice_id'] ?? 0) > 0
+            || !RefundDocument::isRefundDocument($invoice)
+        ) {
+            return null;
+        }
+
+        return RefundDocument::refundAmount($invoice);
+    }
+
     public function ossClause(array $invoice): ?array
     {
         $items = (array) ($invoice['items'] ?? []);
@@ -438,7 +647,12 @@ final class InvoicePdfRenderer
         return OssInvoiceClause::build($items, $names);
     }
 
-    private function newMpdf(string $tmpDir): Mpdf
+    /**
+     * @param bool $bankInFooter bankovní spojení v patičce (migrace 2198): dlouhý název banky
+     *        nebo zahraniční IBAN patičku zalomí, spodní okraj proto roste s její výškou
+     *        (`stretch` = nejméně 18 mm). Bez volby zůstává pevný okraj.
+     */
+    private function newMpdf(string $tmpDir, bool $bankInFooter = false): Mpdf
     {
         // Okraje drží sloupcovou mřížku ze `styles/invoice.css` — dělicí linka na
         // 93.8 mm, platební pruh a tabulka položek jsou na ně navázané. Kdo je
@@ -454,14 +668,22 @@ final class InvoicePdfRenderer
             'margin_footer'     => 4.4,
             'tempDir'           => $tmpDir,
             'autoPageBreak'     => true,
+            ...($bankInFooter ? ['setAutoBottomMargin' => 'stretch'] : []),
             ...MpdfFontConfig::options(),
         ]);
+    }
+
+    /** Volba firmy `invoice_pdf_bank_in_footer` (migrace 2198), čtená stejně jako šablonou. */
+    private function bankInFooter(array $invoice): bool
+    {
+        return !empty($this->resolveSupplier($invoice)['invoice_pdf_bank_in_footer']);
     }
 
     /**
      * Kdo doklad vystavil — pro patičku dokladu.
      *
-     * Bere AUTORA dokladu (`invoices.created_by`), ne přihlášeného uživatele: PDF se
+     * Bere VYSTAVITELE dokladu (`invoices.issued_by_name`), u konceptu jeho autora
+     * (`invoices.created_by`), ne přihlášeného uživatele: PDF se
      * cachuje a servíruje opakovaně, takže údaj vázaný na toho, kdo si ho zrovna
      * stáhl, by na dokladu lhal každému dalšímu čtenáři.
      *
@@ -471,9 +693,13 @@ final class InvoicePdfRenderer
      */
     private function issuedBy(array $invoice): ?string
     {
-        $name = trim((string) ($invoice['created_by_name'] ?? ''));
-        if ($name !== '') {
-            return $name;
+        // Upstream od 7.0 eviduje vystavitele (`issued_by_name`, snapshot při vystavení);
+        // ten má přednost před autorem konceptu.
+        foreach (['issued_by_name', 'created_by_name'] as $key) {
+            $name = trim((string) ($invoice[$key] ?? ''));
+            if ($name !== '') {
+                return $name;
+            }
         }
 
         $userId = (int) ($invoice['created_by'] ?? 0);
@@ -521,7 +747,7 @@ final class InvoicePdfRenderer
                 AND c.code = "CZK"
                 AND i.status <> "paid"
                 AND i.payment_method = "bank_transfer"
-                AND i.invoice_type <> "payment_calendar"
+                AND i.invoice_type NOT IN ("payment_calendar", "rent_calendar", "advance_calendar")
                 AND i.varsymbol IS NOT NULL AND i.varsymbol <> ""
                 AND (i.pdf_path IS NOT NULL OR i.pdf_generated_at IS NOT NULL)'
         );
@@ -556,6 +782,8 @@ final class InvoicePdfRenderer
             return $this->locale === 'en' ? $en : $cs;
         }));
 
+        $this->twig->addFunction(new \Twig\TwigFunction('meta_rows', MetaGridLayout::rows(...)));
+
         return $this->twig;
     }
 
@@ -563,18 +791,11 @@ final class InvoicePdfRenderer
     private function applyLiveBrandingProfile(array $supplier, array $invoice): array
     {
         if (empty($invoice['branding_profile_id'])) return $supplier;
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT bp.* FROM supplier s
-               JOIN branding_profiles bp ON bp.id = ?
-                                        AND bp.supplier_id = s.id AND bp.is_active = 1
-              WHERE s.id = ? AND s.branding_profiles_enabled = 1'
-        );
-        $stmt->execute([
-            (int) $invoice['branding_profile_id'],
+        $profile = $this->snapshots->effectiveBrandingProfile(
             (int) ($invoice['supplier_id'] ?? 0),
-        ]);
-        $profile = $stmt->fetch(\PDO::FETCH_ASSOC);
-        if ($profile === false) return $supplier;
+            (int) $invoice['branding_profile_id'],
+        );
+        if ($profile === null) return $supplier;
         return \MyInvoice\Service\Branding\BrandingProfileOverlay::apply($supplier, $profile);
     }
 
@@ -689,7 +910,148 @@ final class InvoicePdfRenderer
         if (empty($row)) return null;
         $hasCzk = !empty($row['account_number']) && !empty($row['bank_code']);
         $hasIban = !empty($row['iban']);
-        return ($hasCzk || $hasIban) ? $row : null;
+        if (!$hasCzk && !$hasIban) return null;
+        // Zahraniční kód banky (sort code) se netiskne jako „číslo / kód": má vlastní řádek.
+        $row['foreign_bank_code'] = \MyInvoice\Service\Bank\CurrencyBankAccountFields::foreignBankCode(
+            isset($row['bank_code']) ? (string) $row['bank_code'] : null,
+            isset($row['iban']) ? (string) $row['iban'] : null,
+        );
+        return $row;
+    }
+
+    /**
+     * Vybraná sériová čísla a šarže řádku (migrace 2016) pod popisem položky:
+     * „Výr. č.: VIN1, VIN2“ a „Šarže: L1 (exp. 31. 12. 2027): 2 ks, L2: 1 ks“.
+     * Tiskne se vždy, když řádek výběr má: VIN na faktuře za vozidlo potřebuje
+     * kupující k registraci, šarže slouží k dohledání při stažení zboží.
+     *
+     * Množství šarže je vždy v základní jednotce karty, i když řádek fakturuje balení
+     * a firma rozpis balení na PDF netiskne (`base_unit` z withBaseQuantity pak chybí).
+     *
+     * @param array<int|string,mixed> $items
+     * @param array<string,string> $unitLabels {@see UnitLabels::byUnit()}
+     * @return array<int|string,mixed>
+     */
+    private function withTrackingLines(array $items, int $supplierId, string $locale, array $unitLabels): array
+    {
+        $en = $locale === 'en';
+        $lotLines = [];
+        foreach ($items as $i => $item) {
+            if (is_array($item) && !empty($item['stock_item_id']) && is_array($item['tracking_allocations'] ?? null)
+                && array_filter($item['tracking_allocations'], static fn ($a): bool => is_array($a) && !empty($a['lot_code'])) !== []) {
+                $lotLines[$i] = ['stock_item_id' => (int) $item['stock_item_id'], 'unit' => (string) ($item['unit'] ?? '')];
+            }
+        }
+        $baseUnits = $lotLines !== [] && $supplierId > 0
+            ? array_map(static fn (array $ratio): string => $ratio['base_unit'], (new \MyInvoice\Service\Stock\StockUnitConverter($this->db))->ratios($supplierId, $lotLines))
+            : [];
+        foreach ($items as $i => $item) {
+            $allocations = is_array($item) ? ($item['tracking_allocations'] ?? []) : [];
+            if (!is_array($allocations) || $allocations === []) {
+                continue;
+            }
+            $unit = UnitLabels::label($unitLabels, (string) ($baseUnits[$i] ?? $item['base_unit'] ?? $item['unit'] ?? ''));
+            $serials = [];
+            $lots = [];
+            foreach ($allocations as $a) {
+                if (!empty($a['serial_number'])) {
+                    $serials[] = (string) $a['serial_number'];
+                } elseif (!empty($a['lot_code'])) {
+                    $expires = !empty($a['expires_on'])
+                        ? ' (exp. ' . date($en ? 'M j, Y' : 'j. n. Y', (int) strtotime((string) $a['expires_on'])) . ')'
+                        : '';
+                    $qty = rtrim(rtrim(number_format((float) $a['quantity'], 3, $en ? '.' : ',', ''), '0'), '.,');
+                    $lots[] = $a['lot_code'] . $expires . ': ' . $qty . ($unit !== '' ? ' ' . $unit : '');
+                }
+            }
+            $lines = [];
+            if ($serials !== []) {
+                $lines[] = ($en ? 'Serial no.: ' : 'Výr. č.: ') . implode(', ', $serials);
+            }
+            if ($lots !== []) {
+                $lines[] = ($en ? 'Lot: ' : 'Šarže: ') . implode(', ', $lots);
+            }
+            $items[$i]['tracking_lines'] = $lines;
+        }
+        return $items;
+    }
+
+    /**
+     * Popisek jednotky z číselníku v jazyce dokladu (`pdf_unit_label`, u rozpisu balení
+     * `pdf_base_unit_label`). Kód v `unit` a `base_unit` zůstává beze změny.
+     *
+     * @param array<int|string,mixed> $rows
+     * @param array<string,string> $unitLabels {@see UnitLabels::byUnit()}
+     * @return array<int|string,mixed>
+     */
+    private static function withUnitLabels(array $rows, array $unitLabels): array
+    {
+        foreach ($rows as &$row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $row['pdf_unit_label'] = UnitLabels::label($unitLabels, (string) ($row['unit'] ?? ''));
+            if (isset($row['base_unit'])) {
+                $row['pdf_base_unit_label'] = UnitLabels::label($unitLabels, (string) $row['base_unit']);
+            }
+        }
+        unset($row);
+        return $rows;
+    }
+
+    /**
+     * Sloupec Kód (migrace 2385) tiskne kód z importu, jinak snímek kódu karty. Řádek
+     * s kartou, který snímek nemá (uložený před zavedením snímku nebo vložený jinou cestou),
+     * dostane dnešní kód karty.
+     *
+     * @param array<int|string,mixed> $items
+     * @return array<int|string,mixed>
+     */
+    private function withCardCodeFallback(array $items, int $supplierId): array
+    {
+        $missing = [];
+        foreach ($items as $i => $item) {
+            if (is_array($item) && !empty($item['stock_item_id'])
+                && trim((string) ($item['seller_item_code'] ?? '')) === '' && trim((string) ($item['stock_item_code'] ?? '')) === '') {
+                $missing[$i] = (int) $item['stock_item_id'];
+            }
+        }
+        if ($missing === [] || $supplierId <= 0) {
+            return $items;
+        }
+        $ids = array_values(array_unique($missing));
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, sku FROM stock_items WHERE supplier_id = ? AND id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')'
+        );
+        $stmt->execute([$supplierId, ...$ids]);
+        $codes = $stmt->fetchAll(\PDO::FETCH_KEY_PAIR);
+        foreach ($missing as $i => $cardId) {
+            $items[$i]['stock_item_code'] = isset($codes[$cardId]) ? (string) $codes[$cardId] : null;
+        }
+        return $items;
+    }
+
+    /**
+     * Pevný počet desetinných míst množství podle jednotky (2036). Řádek s jednotkou,
+     * která nastavení nemá, dostane null a šablona tiskne dnešní adaptivní formát.
+     *
+     * @param list<array<string,mixed>> $items
+     * @return list<array<string,mixed>>
+     */
+    private function withQuantityDecimals(array $items): array
+    {
+        if ($items === []) {
+            return $items;
+        }
+        $map = (new UnitPrecision($this->db))->decimalsByUnit();
+        foreach ($items as &$item) {
+            $item['quantity_decimals'] = UnitPrecision::printDecimals(
+                $item['quantity'] ?? null,
+                $map[UnitPrecision::key((string) ($item['unit'] ?? ''))] ?? null,
+            );
+        }
+        unset($item);
+        return $items;
     }
 
     /**
@@ -737,6 +1099,31 @@ final class InvoicePdfRenderer
         return $items;
     }
 
+    /**
+     * Řádek „Vystavil" (migrace 2032): jméno zapsané při vystavení, u starších
+     * dokladů a konceptů autor dokladu. Přepíná `supplier.invoice_pdf_show_issued_by`
+     * a čte se živě jako {@see withBaseQuantity()}: je to volba vzhledu, ne údaj dokladu.
+     *
+     * @param array<string,mixed> $invoice
+     */
+    private function issuedByLabel(array $invoice): ?string
+    {
+        $supplierId = (int) ($invoice['supplier_id'] ?? 0);
+        if ($supplierId <= 0) {
+            return null;
+        }
+        $name = trim((string) ($invoice['issued_by_name'] ?? ''));
+        if ($name === '') {
+            $name = trim((string) ($invoice['created_by_name'] ?? ''));
+        }
+        if ($name === '') {
+            return null;
+        }
+        $flag = $this->db->pdo()->prepare('SELECT invoice_pdf_show_issued_by FROM supplier WHERE id = ?');
+        $flag->execute([$supplierId]);
+        return (int) $flag->fetchColumn() === 1 ? $name : null;
+    }
+
     private function getSupplierData(int $supplierId): array
     {
         if ($supplierId <= 0) return [];
@@ -766,6 +1153,8 @@ final class InvoicePdfRenderer
                 // na předem stanovené období. Bez vlastního popisku se tiskl jako „Faktura"
                 // a příjemce z něj nepoznal, o jaký doklad jde.
                 'payment_calendar' => $isVatPayer ? 'Platební kalendář — daňový doklad' : 'Platební kalendář',
+                'rent_calendar' => $isVatPayer ? 'Splátkový kalendář — daňový doklad' : 'Splátkový kalendář',
+                'advance_calendar' => $isVatPayer ? 'Platební kalendář — daňový doklad' : 'Platební kalendář',
             ],
             'en' => [
                 'invoice'      => $isVatPayer ? 'Invoice — Tax document' : 'Invoice',
@@ -774,12 +1163,32 @@ final class InvoicePdfRenderer
                 'cancellation' => 'Cancellation (internal)',
                 'tax_document' => 'Tax document for payment received',
                 'payment_calendar' => $isVatPayer ? 'Payment calendar — Tax document' : 'Payment calendar',
+                'rent_calendar' => $isVatPayer ? 'Rent instalment calendar — Tax document' : 'Rent instalment calendar',
+                'advance_calendar' => $isVatPayer ? 'Payment calendar — Tax document' : 'Payment calendar',
             ],
         ];
+        // § 30 ZDPH: zjednodušený daňový doklad se jako takový označí, jinak by příjemce
+        // nepoznal, proč na dokladu chybí odběratel.
+        if (self::isSimplifiedTaxInvoice($invoice, $supplier)) {
+            return $locale === 'en' ? 'Simplified tax document' : 'Zjednodušený daňový doklad';
+        }
+        // § 45 odst. 2 ZDPH: opravný doklad k zjednodušenému dokladu drobného zákazníka
+        // smí vynechat označení odběratele; titulek vysvětlí proč.
+        if (!empty($invoice['is_simplified']) && ($invoice['invoice_type'] ?? '') === 'credit_note' && $isVatPayer) {
+            return $locale === 'en' ? 'Simplified credit note (tax adjustment)' : 'Zjednodušený opravný daňový doklad';
+        }
         return $labels[$locale][$invoice['invoice_type']] ?? $labels['cs'][$invoice['invoice_type']] ?? '';
     }
 
-    private function docTitle(array $invoice): string
+    private static function isSimplifiedTaxInvoice(array $invoice, array $supplier): bool
+    {
+        return ($invoice['invoice_type'] ?? '') === 'invoice'
+            && !empty($invoice['is_simplified'])
+            && empty($invoice['reverse_charge'])
+            && (bool) ($supplier['is_vat_payer'] ?? true);
+    }
+
+    private function docTitle(array $invoice, array $supplier): string
     {
         $vs = $invoice['varsymbol'] ?? ('DRAFT-' . $invoice['id']);
         $t = match ($invoice['invoice_type']) {
@@ -787,15 +1196,23 @@ final class InvoicePdfRenderer
             'credit_note'  => 'Dobropis',
             'cancellation' => 'Storno',
             'tax_document' => 'Daňový doklad k platbě',
-            'payment_calendar' => 'Platební kalendář',
-            default        => 'Faktura',
+            'payment_calendar', 'advance_calendar' => 'Platební kalendář',
+            'rent_calendar' => 'Splátkový kalendář',
+            default        => self::isSimplifiedTaxInvoice($invoice, $supplier) ? 'Zjednodušený daňový doklad' : 'Faktura',
         };
         return "$t $vs";
     }
 
     private function parentVarsymbol(array $invoice): ?string
     {
-        if (!$invoice['parent_invoice_id']) return null;
+        if (!$invoice['parent_invoice_id']) {
+            // Faktura čerpající víc záloh vazbu dokladu nemá: odkaz nese čísla všech záloh.
+            $numbers = array_filter(array_map(
+                static fn (array $d): string => (string) ($d['varsymbol'] ?? ''),
+                (array) ($invoice['advance_drawdown']['drawdowns'] ?? []),
+            ), static fn (string $vs): bool => $vs !== '');
+            return $numbers === [] ? null : implode(', ', $numbers);
+        }
         $stmt = $this->db->pdo()->prepare('SELECT varsymbol FROM invoices WHERE id = ?');
         $stmt->execute([$invoice['parent_invoice_id']]);
         return $stmt->fetchColumn() ?: null;
@@ -962,7 +1379,8 @@ final class InvoicePdfRenderer
             'credit_note'  => 'Dobropis',
             'cancellation' => 'Storno',
             'tax_document' => 'DanovyDoklad',
-            'payment_calendar' => 'PlatebniKalendar',
+            'payment_calendar', 'advance_calendar' => 'PlatebniKalendar',
+            'rent_calendar' => 'SplatkovyKalendar',
             default        => 'Faktura',
         };
         return "$dir/$type-$vs.pdf";

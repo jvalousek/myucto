@@ -29,7 +29,7 @@ final class PayrollMonthlyChecklistAction
 
     public function __invoke(Request $request, Response $response): Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         if (!$this->requirePermission(
@@ -64,6 +64,7 @@ final class PayrollMonthlyChecklistAction
                 $this->currentSupplierId($request),
                 is_string($environment) ? $environment : '',
                 is_string($period) ? $period : '',
+                $this->userId($request),
             );
         } catch (\InvalidArgumentException $exception) {
             return Json::error(

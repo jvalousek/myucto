@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Service\Accounting\AccountingPeriodProvisioner;
 use MyInvoice\Service\Payroll\Posting\PayrollPostingPreview;
 use PDO;
 
@@ -16,7 +18,7 @@ final class PayrollPostingBatchRepository
         private readonly Connection $db,
         // Zakládá chybějící účetní období stejnou cestou jako ostatní
         // zaúčtovací služby — viz openMissingAccountingPeriod().
-        private readonly \MyInvoice\Repository\AccountingPeriodRepository $accountingPeriods,
+        private readonly AccountingPeriodRepository $accountingPeriods,
     ) {}
 
     /**
@@ -175,6 +177,9 @@ final class PayrollPostingBatchRepository
                 'Konec mzdového období není platné datum.',
             );
         }
+        if ($this->accountingPeriods->findForDateForUpdate($supplierId, $payrollPeriodEnd) === null) {
+            $this->accountingPeriods->assertCanAutomaticallyOpenForPosting($supplierId, $payrollPeriodEnd);
+        }
 
         $lock = $this->db->pdo()->prepare(
             'SELECT locked_until
@@ -219,20 +224,6 @@ final class PayrollPostingBatchRepository
         $statement->execute([$supplierId, $minimumDate, $minimumDate]);
         $row = $statement->fetch(PDO::FETCH_ASSOC);
         if (!is_array($row)) {
-            /*
-             * Chybějící účetní období se ZALOŽÍ, stejně jako u ostatních
-             * zaúčtovacích cest.
-             *
-             * Nová firma žádné období nemá a bankovní zápis, majetek i doklady
-             * si ho doplní samy ({@see AccountingPeriodRepository::ensureOpenPeriodFor()}).
-             * Mzdy jediné místo toho spadly na „není dostupné otevřené účetní
-             * období" na příkazu Schválit — tedy až po zamčení vstupů,
-             * a hláška neřekla ani který rok, ani kde se období zakládá.
-             *
-             * ⚠️ Zakládá se jen rok, který v evidenci VŮBEC NENÍ. Uzavřený rok
-             * se neotevírá — to je rozhodnutí účetní, ne vedlejší účinek
-             * mzdového běhu.
-             */
             $row = $this->openMissingAccountingPeriod($supplierId, $minimum);
         }
         if (!is_array($row)) {
@@ -292,12 +283,18 @@ final class PayrollPostingBatchRepository
         if ($existing->fetchColumn() !== false) {
             return null;
         }
+        $minimumDate = $minimum->format('Y-m-d');
+        if ($this->accountingPeriods->findForDateForUpdate($supplierId, $minimumDate) !== null) {
+            return null;
+        }
+        $this->accountingPeriods->assertCanAutomaticallyOpenForPosting($supplierId, $minimumDate);
 
         $this->accountingPeriods->create(
             $supplierId,
             $year,
             sprintf('%04d-01-01', $year),
             sprintf('%04d-12-31', $year),
+            AccountingPeriodProvisioner::REASON_POSTING,
         );
 
         $reload = $pdo->prepare(
@@ -313,7 +310,6 @@ final class PayrollPostingBatchRepository
               LIMIT 1
               FOR UPDATE'
         );
-        $minimumDate = $minimum->format('Y-m-d');
         $reload->execute([$supplierId, $minimumDate, $minimumDate]);
         $row = $reload->fetch(PDO::FETCH_ASSOC);
 
@@ -461,10 +457,11 @@ final class PayrollPostingBatchRepository
         $statement = $this->db->pdo()->prepare(
             'INSERT INTO payroll_posting_allocations
                 (supplier_id, batch_id, allocation_key, account_code,
-                 signed_minor, description, cost_center)
-             VALUES (?, ?, ?, ?, ?, ?, ?)'
+                 signed_minor, description, cost_center, dimensions)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
         );
         foreach ($allocations as $allocation) {
+            $dimensions = $allocation['dimensions'] ?? [];
             $statement->execute([
                 $supplierId,
                 $batchId,
@@ -473,6 +470,9 @@ final class PayrollPostingBatchRepository
                 $allocation['signed_minor'],
                 $allocation['description'],
                 $allocation['cost_center'] ?? null,
+                $dimensions === []
+                    ? null
+                    : json_encode((object) $dimensions, JSON_THROW_ON_ERROR),
             ]);
         }
     }
@@ -519,7 +519,7 @@ final class PayrollPostingBatchRepository
     {
         $statement = $this->db->pdo()->prepare(
             'SELECT allocation_key, account_code, signed_minor, description,
-                    cost_center
+                    cost_center, dimensions
                FROM payroll_posting_allocations
               WHERE supplier_id = ? AND batch_id = ?
               ORDER BY allocation_key'
@@ -560,8 +560,70 @@ final class PayrollPostingBatchRepository
                     'cost_center',
                 );
             }
+            if (($row['dimensions'] ?? null) !== null) {
+                $allocation['dimensions'] = self::databaseDimensions($row['dimensions']);
+            }
             $result[] = $allocation;
         }
+
+        return $result;
+    }
+
+    /**
+     * Které dvojice typ → hodnota firemní dimenze firma dnes NEMŮŽE použít.
+     *
+     * Hodnota je zmrazená ve snapshotu revize. Mezitím mohla být smazána
+     * (zápis deníku by spadl na FK), převedena pod jiný typ, nebo firma
+     * opustila skupinu firem a hodnota skupiny jí už nepatří.
+     *
+     * @param list<array{type_id:int,value_id:int}> $pairs
+     * @return list<array{type_id:int,value_id:int}>
+     */
+    public function unusableDimensionValues(int $supplierId, array $pairs): array
+    {
+        if ($pairs === []) {
+            return [];
+        }
+        $valueIds = array_values(array_unique(array_column($pairs, 'value_id')));
+        $statement = $this->db->pdo()->prepare(
+            'SELECT value.type_id, value.id
+               FROM dimension_values value
+               JOIN supplier firm ON firm.id = ?
+              WHERE value.id IN (' . implode(',', array_fill(0, count($valueIds), '?')) . ')
+                AND (value.supplier_id = firm.id
+                     OR (value.supplier_group_id IS NOT NULL
+                         AND value.supplier_group_id = firm.supplier_group_id))'
+        );
+        $statement->execute([$supplierId, ...$valueIds]);
+        $usable = [];
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $usable[(int) $row['id']] = (int) $row['type_id'];
+        }
+        $result = [];
+        foreach ($pairs as $pair) {
+            if (($usable[$pair['value_id']] ?? null) !== $pair['type_id']) {
+                $result[] = $pair;
+            }
+        }
+
+        return $result;
+    }
+
+    /** @return array<int,int> typ firemní dimenze → hodnota */
+    private static function databaseDimensions(mixed $value): array
+    {
+        $decoded = is_string($value) ? json_decode($value, true) : null;
+        if (!is_array($decoded) || $decoded === []) {
+            throw new \UnexpectedValueException('Databáze vrátila neplatné dimenze alokace.');
+        }
+        $result = [];
+        foreach ($decoded as $typeId => $valueId) {
+            if (!is_int($typeId) || !is_int($valueId)) {
+                throw new \UnexpectedValueException('Databáze vrátila neplatné dimenze alokace.');
+            }
+            $result[$typeId] = $valueId;
+        }
+        ksort($result, SORT_NUMERIC);
 
         return $result;
     }

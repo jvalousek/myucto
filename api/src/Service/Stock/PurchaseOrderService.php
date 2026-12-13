@@ -80,6 +80,21 @@ final class PurchaseOrderService
             if (!in_array((string) $existing['state'], self::EDITABLE_STATES, true)) {
                 throw new StockException('order_not_editable', 'Upravovat lze jen rozpracovanou objednávku.', 409);
             }
+            // Vynechaný klíč ponechá uloženou hodnotu, explicitní null/"" ji smaže.
+            // Kurz patří k měně: při změně měny bez nového kurzu se uložený nepřenáší.
+            if (array_key_exists('currency_id', $body) && !array_key_exists('exchange_rate', $body)
+                && (int) $body['currency_id'] !== (int) $existing['currency_id']) {
+                $body['exchange_rate'] = null;
+            }
+            foreach (['vendor_id', 'order_date', 'warehouse_id', 'currency_id', 'vendor_reference',
+                'expected_date', 'exchange_rate', 'note', 'internal_note'] as $key) {
+                if (!array_key_exists($key, $body)) {
+                    $body[$key] = $existing[$key];
+                }
+            }
+            if (!array_key_exists('lines', $body)) {
+                $body['lines'] = $this->orders->lines($supplierId, $id);
+            }
             [$header, $lines] = $this->validateBody($supplierId, $body);
             if (!$this->orders->updateHeader($supplierId, $id, $header)) {
                 throw new StockException('order_not_editable', 'Stav objednávky se během úpravy změnil.', 409);
@@ -266,7 +281,7 @@ final class PurchaseOrderService
                     $qtyConfirmed = StockValuation::tToDecimal($qtyT);
                 }
                 $expected = self::dateOrNull($raw['expected_date'] ?? null);
-                $this->orders->setLineConfirmed($supplierId, $lineId, $qtyConfirmed, $expected);
+                $this->orders->setLineConfirmed($supplierId, $lineId, $qtyConfirmed, $expected, array_key_exists('qty_confirmed', $raw));
             }
 
             $set = ['confirmed_at' => '__NOW__', 'confirmed_by' => $userId];
@@ -493,7 +508,8 @@ final class PurchaseOrderService
             $lines[] = [
                 'id' => (int) ($rl['id'] ?? 0),
                 'line_no'       => $lineNo++,
-                'stock_item_id' => $itemId > 0 ? $itemId : null,
+                // Služba se nepřijímá na sklad: zůstane řádkem bez karty s jejím popisem.
+                'stock_item_id' => $itemId > 0 && $items[$itemId]['item_type'] !== 'service' ? $itemId : null,
                 'warehouse_id'  => (int) ($rl['warehouse_id'] ?? 0) > 0 ? (int) $rl['warehouse_id'] : null,
                 'vendor_sku'    => self::trimOrNull($rl['vendor_sku'] ?? null, 80),
                 'description'   => mb_substr($description, 0, 500),
@@ -639,7 +655,7 @@ final class PurchaseOrderService
         }
         $place = implode(',', array_fill(0, count($ids), '?'));
         $stmt  = $this->db->pdo()->prepare(
-            "SELECT id, sku, name, unit FROM stock_items WHERE supplier_id = ? AND id IN ($place)"
+            "SELECT id, sku, name, unit, item_type FROM stock_items WHERE supplier_id = ? AND id IN ($place)"
         );
         $stmt->execute([$supplierId, ...$ids]);
 
@@ -649,6 +665,7 @@ final class PurchaseOrderService
                 'sku'  => (string) $r['sku'],
                 'name' => (string) $r['name'],
                 'unit' => (string) $r['unit'],
+                'item_type' => (string) $r['item_type'],
             ];
         }
 

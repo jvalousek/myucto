@@ -33,10 +33,12 @@ import { useAuthStore } from '@/stores/auth'
 import PayrollPersonSearchSelect from '@/components/payroll/PayrollPersonSearchSelect.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import { btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import { formatDate } from '@/composables/useFormat'
 import DateInput from '@/components/ui/DateInput.vue'
+import { ozuspojRemediation, type SubmissionRemediation } from './payrollRemediation'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -49,15 +51,19 @@ const employments = ref<PayrollEmployment[]>([])
 const environment = defineModel<PayrollRegzelEnvironment>('environment', {
   default: 'production',
 })
+const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
 const personId = ref<number | null>(null)
 const employmentId = ref<number | null>(null)
 const intentFrom = ref('')
 const employeeInformedOn = ref('')
 const acceptedOn = ref<Record<number, string>>({})
 const endOn = ref<Record<number, string>>({})
+const informedOn = ref<Record<number, string>>({})
 const rejectionReason = ref<Record<number, string>>({})
 const previewXml = ref<{ id: number, xml: string } | null>(null)
 const error = ref('')
+// Proklik na místo nápravy (důvod slevy, kód OSSZ, VS účtárny), zná-li ho kód chyby.
+const errorRemediation = ref<SubmissionRemediation | null>(null)
 const success = ref('')
 
 const canWrite = computed(() => auth.canWrite('payroll.submissions'))
@@ -92,6 +98,11 @@ function message(cause: unknown, fallback: string): string {
   return fallback
 }
 
+function remediationOf(cause: unknown, employment: number | null | undefined): SubmissionRemediation | null {
+  const code = isAxiosError(cause) ? cause.response?.data?.error?.code : null
+  return ozuspojRemediation(typeof code === 'string' ? code : null, employment)
+}
+
 async function load(): Promise<void> {
   loading.value = true
   error.value = ''
@@ -118,8 +129,9 @@ async function loadEmployments(id: number): Promise<void> {
   }
 }
 
-async function run(action: () => Promise<unknown>, ok: string): Promise<void> {
+async function run(action: () => Promise<unknown>, ok: string, employment: number | null = null): Promise<void> {
   error.value = ''
+  errorRemediation.value = null
   success.value = ''
   try {
     await action()
@@ -127,6 +139,7 @@ async function run(action: () => Promise<unknown>, ok: string): Promise<void> {
     await load()
   } catch (cause) {
     error.value = message(cause, t('payroll.discountIntents.errors.actionFailed'))
+    errorRemediation.value = remediationOf(cause, employment)
   }
 }
 
@@ -142,6 +155,7 @@ async function create(): Promise<void> {
       employee_informed_on: employeeInformedOn.value || null,
     }),
     t('payroll.discountIntents.created'),
+    employmentId.value,
   )
   creating.value = false
 }
@@ -154,6 +168,7 @@ async function prepare(
   await run(
     () => payrollDiscountIntentsApi.prepare(item.id, environment.value, kind),
     t('payroll.discountIntents.prepared'),
+    item.employment_id,
   )
   busyId.value = null
 }
@@ -164,6 +179,7 @@ async function preview(
 ): Promise<void> {
   busyId.value = item.id
   error.value = ''
+  errorRemediation.value = null
   try {
     const response = await payrollDiscountIntentsApi.preview(
       item.id,
@@ -173,6 +189,7 @@ async function preview(
     previewXml.value = { id: item.id, xml: response.xml }
   } catch (cause) {
     error.value = message(cause, t('payroll.discountIntents.errors.actionFailed'))
+    errorRemediation.value = remediationOf(cause, item.employment_id)
   } finally {
     busyId.value = null
   }
@@ -215,6 +232,19 @@ async function requestEnd(item: PayrollDiscountIntent): Promise<void> {
   busyId.value = null
 }
 
+async function recordInformed(item: PayrollDiscountIntent): Promise<void> {
+  busyId.value = item.id
+  await run(
+    () => payrollDiscountIntentsApi.recordEmployeeInformed(
+      item.id,
+      environment.value,
+      informedOn.value[item.id] ?? '',
+    ),
+    t('payroll.discountIntents.informedRecorded'),
+  )
+  busyId.value = null
+}
+
 async function confirmEnd(item: PayrollDiscountIntent): Promise<void> {
   busyId.value = item.id
   await run(
@@ -238,6 +268,19 @@ async function confirmEnd(item: PayrollDiscountIntent): Promise<void> {
 function blockedReason(missingFieldKey: string, missing: boolean): string | undefined {
   if (!canWrite.value) return t('payroll.discountIntents.hints.readOnly')
   return missing && missingFieldKey !== '' ? t(missingFieldKey) : undefined
+}
+
+/*
+ * Poučení zaměstnance (§ 23d odst. 2) lze doplnit i dodatečně, jinak by
+ * upozornění v mzdovém běhu nešlo odstranit. U záměru převzatého z předchozího
+ * programu se nevede (poučení evidoval ten program), u zrušeného a odmítnutého
+ * nemá smysl.
+ */
+function canRecordInformed(item: PayrollDiscountIntent): boolean {
+  return !item.predecessor_source
+    && !item.employee_informed_on
+    && item.status !== 'cancelled'
+    && item.status !== 'rejected'
 }
 
 function actionsFor(item: PayrollDiscountIntent): ActionItem[] {
@@ -338,6 +381,21 @@ function actionsFor(item: PayrollDiscountIntent): ActionItem[] {
       run: () => void confirmEnd(item),
     },
     {
+      key: 'inform',
+      label: t('payroll.discountIntents.actions.recordInformed'),
+      icon: 'calendar',
+      tier: 'secondary',
+      variant: 'neutral',
+      loading: busy,
+      disabled: !canWrite || !(informedOn.value[item.id] ?? ''),
+      disabledReason: blockedReason(
+        'payroll.discountIntents.hints.informedOnRequired',
+        !(informedOn.value[item.id] ?? ''),
+      ),
+      show: canRecordInformed(item),
+      run: () => void recordInformed(item),
+    },
+    {
       key: 'cancel',
       label: t('payroll.discountIntents.actions.cancel'),
       icon: 'trash',
@@ -386,7 +444,19 @@ onMounted(async () => {
       class="rounded-xl border border-danger-500/30 bg-danger-50 p-4 text-sm text-danger-700"
       role="alert"
     >
-      {{ error }}
+      <p>{{ error }}</p>
+      <RouterLink
+        v-if="errorRemediation"
+        :to="errorRemediation.path"
+        data-test="discount-intents-error-remediation"
+        class="mt-2 whitespace-nowrap"
+        :class="btnOutlineSm('warning')"
+      >
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path :d="ICONS.edit" />
+        </svg>
+        {{ t(errorRemediation.actionKey) }}
+      </RouterLink>
     </div>
 
     <div
@@ -407,7 +477,7 @@ onMounted(async () => {
       {{ t('payroll.discountIntents.transitionalWarning') }}
       <ul class="mt-2 list-disc space-y-1 pl-5">
         <li v-for="item in transitionalItems" :key="item.id">
-          {{ item.employee_name }} — {{ formatDate(item.intent_from) }}
+          {{ item.employee_name }} - {{ formatDate(item.intent_from) }}
         </li>
       </ul>
     </div>
@@ -452,7 +522,7 @@ onMounted(async () => {
             {{ t('payroll.discountIntents.employeeInformedHint') }}
           </span>
         </label>
-        <div class="block text-sm">
+        <div v-if="submissionTestAllowed" class="block text-sm">
           <span class="mb-1 block font-medium text-neutral-700">
             {{ t('payroll.regzel.environment.label') }}
           </span>
@@ -512,7 +582,7 @@ onMounted(async () => {
           </span>
         </div>
 
-        <dl class="mt-3 grid gap-2 sm:grid-cols-4">
+        <dl class="mt-3 grid gap-2 sm:grid-cols-5">
           <div>
             <dt class="text-xs text-neutral-500">{{ t('payroll.discountIntents.intentFrom') }}</dt>
             <dd class="font-medium">{{ formatDate(item.intent_from) }}</dd>
@@ -529,6 +599,12 @@ onMounted(async () => {
             <dt class="text-xs text-neutral-500">{{ t('payroll.discountIntents.dueOn') }}</dt>
             <dd class="font-medium">{{ formatDate(item.notification_due_on) }}</dd>
           </div>
+          <div v-if="!item.predecessor_source">
+            <dt class="text-xs text-neutral-500">{{ t('payroll.discountIntents.employeeInformedOn') }}</dt>
+            <dd class="font-medium" :data-test="`discount-intent-informed-${item.id}`">
+              {{ item.employee_informed_on ? formatDate(item.employee_informed_on) : '—' }}
+            </dd>
+          </div>
         </dl>
 
         <p
@@ -537,6 +613,27 @@ onMounted(async () => {
           :data-test="`discount-intent-not-evidenced-${item.id}`"
         >
           {{ t('payroll.discountIntents.notEvidenced') }}
+        </p>
+        <p
+          v-if="item.predecessor_source"
+          class="mt-2 rounded-lg bg-neutral-50 p-2 text-xs text-neutral-700"
+          :data-test="`discount-intent-predecessor-${item.id}`"
+        >
+          {{ t('payroll.discountIntents.predecessor') }}
+        </p>
+        <p
+          v-else-if="item.registration_after_notification_due"
+          class="mt-2 rounded-lg bg-danger-50 p-2 text-xs text-danger-700"
+          :data-test="`discount-intent-registration-late-${item.id}`"
+        >
+          {{ t('payroll.discountIntents.registrationLate', { date: formatDate(item.registration_submitted_on) }) }}
+        </p>
+        <p
+          v-else-if="item.registration_submitted_on === null && (item.status === 'draft' || item.status === 'submitted')"
+          class="mt-2 rounded-lg bg-warning-50 p-2 text-xs text-warning-800"
+          :data-test="`discount-intent-registration-missing-${item.id}`"
+        >
+          {{ t('payroll.discountIntents.registrationMissing') }}
         </p>
         <p
           v-if="item.rejection_reason"
@@ -566,6 +663,15 @@ onMounted(async () => {
               class="w-full rounded-lg border border-neutral-300 bg-surface p-2 text-sm text-neutral-900"
               :data-test="`discount-intent-reason-${item.id}`"
             >
+          </label>
+          <label v-if="canRecordInformed(item)" class="block text-xs">
+            <span class="mb-1 block font-medium text-neutral-700">
+              {{ t('payroll.discountIntents.informedOnInput') }}
+            </span>
+            <DateInput
+              v-model="informedOn[item.id]"
+              class="w-full rounded-lg border border-neutral-300 bg-surface p-2 text-sm text-neutral-900"
+              :data-test="`discount-intent-informed-on-${item.id}`" />
           </label>
           <label v-if="item.status === 'accepted' && item.intent_to === null" class="block text-xs">
             <span class="mb-1 block font-medium text-neutral-700">

@@ -4,6 +4,8 @@ import { useI18n } from 'vue-i18n'
 import {
   settingsApi,
   type CertificateVaultItem,
+  type CertificateVaultSharingResult,
+  type CertificateVaultSharingStatus,
   type PdfSignatureOutputSetting,
   type PdfSignatureTestResult,
   type PdfSignatureUserDefault,
@@ -23,6 +25,10 @@ import { useAutoSlug } from '@/composables/useAutoSlug'
 import { useAuthStore } from '@/stores/auth'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import CertificateVaultUsage from '@/components/settings/CertificateVaultUsage.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
+import { takeSsoStepUpReturn } from '@/security/oidc'
 
 const { t } = useI18n()
 const toast = useToast()
@@ -54,6 +60,8 @@ const signingProfileCredentialSource = ref<'personal_vault' | 'uploaded_file'>('
 const signingProfileVaultCredentialId = ref<number | null>(null)
 const signingProfileVaultPassword = ref('')
 const signingProfileVaultTotp = ref('')
+const signingProfileVaultPasskeyToken = ref('')
+const signingProfileVaultPasskeyBusy = ref(false)
 const showSigningProfileForm = ref(false)
 const editingSigningProfile = ref<number | null>(null)
 const signingProfileTsaEnabled = ref(false)
@@ -126,15 +134,64 @@ const certificateStepTotp = ref('')
 const certificateStepPasskeyToken = ref('')
 const certificatePasskeyBusy = ref(false)
 const passkeySupported = isWebAuthnAvailable()
+/**
+ * Certifikát se neukládá do každé firmy zvlášť: trezor je osobní a firma
+ * dostává jen povolení. „Uložit i do dalších firem" ho proto povolí ve všech
+ * firmách, kde má uživatel stejné oprávnění; výběr firem dělá server.
+ */
+const certificateShareWithOthers = ref(false)
+const certificateShareOnlyWithoutValid = ref(false)
+const certificateSharingResults = ref<CertificateVaultSharingResult[] | null>(null)
+const certificateSharingId = ref<number | null>(null)
+/**
+ * Starý certifikát, který má nový všude nahradit. Nahrání nového i „Povolit
+ * v dalších firmách" ho pak zapíšou do všech firem (i tam, kde už platný
+ * certifikát je) a přepojí na něj datovou schránku, podpisové profily a mzdy.
+ */
+const certificateReplaceId = ref<number | null>(null)
+const certificateReplaceTarget = computed(() =>
+  certificates.value.find(c => c.id === certificateReplaceId.value) ?? null,
+)
+
+const sharingStatusOrder: CertificateVaultSharingStatus[] = [
+  'replaced',
+  'enabled',
+  'already_enabled',
+  'skipped_has_valid',
+  'skipped_no_permission',
+]
+
+const certificateSharingSummary = computed(() =>
+  sharingStatusOrder
+    .map(status => ({
+      status,
+      count: (certificateSharingResults.value ?? []).filter(row => row.status === status).length,
+    }))
+    .filter(item => item.count > 0),
+)
+
+function sharingStatusClass(status: CertificateVaultSharingStatus): string {
+  switch (status) {
+    case 'enabled':
+    case 'replaced': return 'border-success-500/30 bg-success-50 text-success-700'
+    case 'skipped_no_permission': return 'border-warning-500/30 bg-warning-50 text-warning-800'
+    default: return 'border-neutral-200 bg-neutral-100 text-neutral-600'
+  }
+}
 
 const hasPasskey = computed(() =>
   auth.user?.mfa_methods?.includes('passkey') === true
   || (auth.user?.passkey_count ?? 0) > 0,
 )
 const hasTotp = computed(() => auth.user?.totp_enabled === true)
+const ssoEnforcement = useSsoEnforcement()
+const { passwordAllowed, localFactorsAllowed } = ssoEnforcement
 
 /** Prázdný řetězec = ověření je kompletní; jinak text, co ještě chybí. */
 const certificateStepUpMissing = computed(() => {
+  const enforced = ssoEnforcement.enforcedStepUpMissing(certificateStepPasskeyToken.value,
+    ssoVerified(certificateStepPasskeyToken.value), certificateStepTotp.value, hasTotp.value)
+  if (enforced !== null) return enforced === '' ? '' : t(enforced)
   if (certificateStepPasskeyToken.value) return ''
   if (!certificateStepPassword.value) return t('settings.certificate_vault_step_up_password_missing')
   if (hasTotp.value && !/^\d{6}$/.test(certificateStepTotp.value.trim())) {
@@ -159,7 +216,39 @@ async function load() {
   }
 }
 
-onMounted(load)
+// Ověření přes Microsoft: po návratu se proof vrátí do sekce, odkud uživatel odešel
+// (trezor certifikátů, nebo rozepsaný podpisový profil).
+const SSO_SCOPE = 'electronic-signatures'
+const ssoProof = ref('')
+function ssoVerified(token: string): boolean {
+  return token !== '' && token === ssoProof.value
+}
+const signingProfileSsoContext = computed(() =>
+  `${SSO_SCOPE}:profile:${editingSigningProfile.value ?? 'new'}`,
+)
+
+async function resumeSsoStepUp(returned: { token: string; detail: string }) {
+  if (returned.detail === 'vault') {
+    certificateStepPasskeyToken.value = returned.token
+  } else if (returned.detail.startsWith('profile:')) {
+    const id = returned.detail.slice('profile:'.length)
+    const profile = signingProfiles.value.find(candidate => String(candidate.id) === id)
+    if (profile) startEditSigningProfile(profile)
+    else if (id === 'new') startCreateSigningProfile()
+    else return
+    signingProfileVaultPasskeyToken.value = returned.token
+  } else {
+    return
+  }
+  ssoProof.value = returned.token
+  toast.info(t('sso.step_up_done'))
+}
+
+onMounted(async () => {
+  const ssoReturn = takeSsoStepUpReturn('epo.certificate', SSO_SCOPE)
+  await load()
+  if (ssoReturn) await resumeSsoStepUp(ssoReturn)
+})
 
 function signingProfileUsageLabel(usage: SigningProfileUsage): string {
   return t(`settings.signing_profile_usage_${usage}`)
@@ -330,6 +419,7 @@ function resetSigningProfileDraft() {
   signingProfileVaultCredentialId.value = null
   signingProfileVaultPassword.value = ''
   signingProfileVaultTotp.value = ''
+  signingProfileVaultPasskeyToken.value = ''
   if (signingProfileCertFileInput.value) signingProfileCertFileInput.value.value = ''
   Object.assign(signingProfileDraft, {
     owner_user_id: null,
@@ -402,21 +492,37 @@ async function loadCertificates(silent = true) {
  * heslo (+ TOTP, má-li ho účet zapnutý). Proof je jednorázový, po odeslání
  * se zahazuje.
  */
+async function requestCertificatePasskeyProof(): Promise<string> {
+  const flow = await authApi.passkeyStepUpOptions('epo.certificate')
+  const credential = await getCredential(flow.public_key)
+  return authApi.passkeyStepUpVerify(flow.flow_token, 'epo.certificate', credential)
+}
+
 async function verifyCertificatePasskey() {
   if (!passkeySupported) return
   certificatePasskeyBusy.value = true
   try {
-    const flow = await authApi.passkeyStepUpOptions('epo.certificate')
-    const credential = await getCredential(flow.public_key)
-    certificateStepPasskeyToken.value = await authApi.passkeyStepUpVerify(
-      flow.flow_token,
-      'epo.certificate',
-      credential,
-    )
+    certificateStepPasskeyToken.value = await requestCertificatePasskeyProof()
   } catch (e: any) {
     toast.error(apiErrorMessage(e, t('settings.certificate_vault_passkey_failed')))
   } finally {
     certificatePasskeyBusy.value = false
+  }
+}
+
+/**
+ * Výběr certifikátu z trezoru do podpisového profilu: stejný step-up jako
+ * sekce Certifikáty (backend ověřuje tutéž operaci `epo.certificate`).
+ */
+async function verifySigningProfileVaultPasskey() {
+  if (!passkeySupported) return
+  signingProfileVaultPasskeyBusy.value = true
+  try {
+    signingProfileVaultPasskeyToken.value = await requestCertificatePasskeyProof()
+  } catch (e: any) {
+    toast.error(apiErrorMessage(e, t('settings.certificate_vault_passkey_failed')))
+  } finally {
+    signingProfileVaultPasskeyBusy.value = false
   }
 }
 
@@ -443,29 +549,162 @@ async function uploadCertificate() {
     toast.error(certificateStepUpMissing.value)
     return
   }
+  if (!confirmCertificateReplace()) return
   certificateBusy.value = true
+  certificateSharingResults.value = null
   try {
-    await settingsApi.uploadCertificate({
+    const result = await settingsApi.uploadCertificate({
       file: certificateFile.value,
       label: certificateLabel.value.trim(),
       password: certificatePassword.value,
-      proof: {
-        password: certificateStepPassword.value || undefined,
-        totp_code: certificateStepTotp.value.trim() || undefined,
-        step_up_token: certificateStepPasskeyToken.value || undefined,
-      },
+      proof: await certificateStepUpProof(),
+      shareWithOtherSuppliers: !auth.crossSupplierCopyDisabled && certificateShareWithOthers.value,
+      shareOnlyWithoutValid: !auth.crossSupplierCopyDisabled && certificateShareWithOthers.value && certificateShareOnlyWithoutValid.value,
+      replaceCredentialId: auth.crossSupplierCopyDisabled ? null : certificateReplaceId.value,
     })
     certificateFile.value = null
     certificateLabel.value = ''
     certificatePassword.value = ''
+    certificateReplaceId.value = null
     if (certificateFileInput.value) certificateFileInput.value.value = ''
     resetCertificateStepUp()
+    if (result.supplier_sharing) certificateSharingResults.value = result.supplier_sharing
     await Promise.all([loadCertificates(), loadPersonalCertificates()])
     toast.success(t('settings.certificate_vault_uploaded'))
+    if (result.supplier_sharing_error) {
+      toast.error(t('settings.certificate_vault_replace_failed', { reason: result.supplier_sharing_error }))
+    }
   } catch (e: any) {
     toast.error(apiErrorMessage(e, t('common.error')))
   } finally {
     certificateBusy.value = false
+  }
+}
+
+/** Náhrada přepojí firmy hromadně, proto se jednou výslovně potvrzuje. */
+function confirmCertificateReplace(): boolean {
+  const target = certificateReplaceTarget.value
+  if (target === null) return true
+  return window.confirm(t('settings.certificate_vault_replace_confirm', { name: target.label }))
+}
+
+function replacedSummary(row: CertificateVaultSharingResult): string {
+  const counts = row.replaced
+  if (!counts) return ''
+  return t('settings.certificate_vault_replace_counts', {
+    dataBox: counts.data_box,
+    profiles: counts.signing_profiles,
+    payroll: counts.payroll,
+  })
+}
+
+function certificateStepUpProof() {
+  return ssoEnforcement.reauthProof('epo.certificate', {
+    password: certificateStepPassword.value || undefined,
+    totp_code: certificateStepTotp.value.trim() || undefined,
+    step_up_token: certificateStepPasskeyToken.value || undefined,
+  })
+}
+
+async function shareCertificateWithOtherSuppliers(certificate: CertificateVaultItem) {
+  if (certificateSharingId.value !== null || certificateBusy.value) return
+  if (certificateStepUpMissing.value !== '') {
+    toast.error(certificateStepUpMissing.value)
+    return
+  }
+  if (certificateReplaceId.value === certificate.id) {
+    toast.error(t('settings.certificate_vault_replace_same'))
+    return
+  }
+  if (!confirmCertificateReplace()) return
+  const replacing = certificateReplaceId.value !== null
+  certificateSharingId.value = certificate.id
+  certificateSharingResults.value = null
+  try {
+    certificateSharingResults.value = await settingsApi.shareCertificateWithOtherSuppliers(
+      certificate.id,
+      certificateShareOnlyWithoutValid.value,
+      await certificateStepUpProof(),
+      certificateReplaceId.value,
+    )
+    resetCertificateStepUp()
+    if (replacing) {
+      certificateReplaceId.value = null
+      await loadCertificates()
+    }
+    toast.success(t(replacing ? 'settings.certificate_vault_replace_done' : 'settings.certificate_vault_share_done'))
+  } catch (e: any) {
+    toast.error(apiErrorMessage(e, t('common.error')))
+  } finally {
+    certificateSharingId.value = null
+  }
+}
+
+const certificateDeletingId = ref<number | null>(null)
+
+interface CertificateUsageCounts {
+  linked_profiles_count?: number
+  linked_data_box_count?: number
+  linked_isds_gateway_count?: number
+}
+
+/** Kde certifikát brání smazání, srozumitelně a s cestou, kde ho odpojit. */
+function certificateUsagePlaces(usage: CertificateUsageCounts): string[] {
+  const places: string[] = []
+  if ((usage.linked_profiles_count ?? 0) > 0) {
+    places.push(t('settings.certificate_vault_usage_profiles', { count: usage.linked_profiles_count ?? 0 }))
+  }
+  if ((usage.linked_data_box_count ?? 0) > 0) {
+    places.push(t('settings.certificate_vault_usage_data_box', { count: usage.linked_data_box_count ?? 0 }))
+  }
+  if ((usage.linked_isds_gateway_count ?? 0) > 0) {
+    places.push(t('settings.certificate_vault_usage_isds_gateway'))
+  }
+  return places
+}
+
+function certificateInUseMessage(usage: CertificateUsageCounts): string {
+  return t('settings.certificate_vault_delete_in_use', { places: certificateUsagePlaces(usage).join('; ') })
+}
+
+function certificateDeleteBlocked(certificate: CertificateVaultItem): boolean {
+  return certificateUsagePlaces(certificate).length > 0
+}
+
+async function deleteCertificate(certificate: CertificateVaultItem) {
+  if (certificateDeletingId.value !== null || certificateBusy.value) return
+  if (certificateDeleteBlocked(certificate)) {
+    toast.error(certificateInUseMessage(certificate))
+    return
+  }
+  if (certificateStepUpMissing.value !== '') {
+    toast.error(certificateStepUpMissing.value)
+    return
+  }
+  const payrollSelections = certificate.linked_payroll_selections_count ?? 0
+  let question = t('settings.certificate_vault_delete_confirm', { name: certificate.label })
+  if (payrollSelections > 0) {
+    question += '\n\n' + t('settings.certificate_vault_delete_confirm_payroll', { count: payrollSelections })
+  }
+  if (!window.confirm(question)) return
+  certificateDeletingId.value = certificate.id
+  try {
+    const result = await settingsApi.deleteCertificate(certificate.id, await certificateStepUpProof())
+    resetCertificateStepUp()
+    await Promise.all([loadCertificates(), loadPersonalCertificates()])
+    const removed = result.payroll_selections_removed?.length ?? 0
+    toast.success(removed > 0
+      ? t('settings.certificate_vault_deleted_payroll', { count: removed })
+      : t('settings.certificate_vault_deleted'))
+  } catch (e: any) {
+    // Passkey proof je jednorázový a server ho spotřeboval i při odmítnutí.
+    certificateStepPasskeyToken.value = ''
+    const error = e?.response?.data?.error
+    toast.error(error?.code === 'credential_in_use'
+      ? certificateInUseMessage(error)
+      : apiErrorMessage(e, t('common.error')))
+  } finally {
+    certificateDeletingId.value = null
   }
 }
 
@@ -585,6 +824,8 @@ async function saveSigningProfile() {
     cancelSigningProfileEdit()
     toast.success(t(credentialSaved ? 'settings.signing_profile_saved_with_cert' : 'settings.signing_profile_saved'))
   } catch (e: any) {
+    // Passkey proof je jednorázový; po odmítnutí ho server už nepřijme.
+    signingProfileVaultPasskeyToken.value = ''
     if (editingSigningProfile.value !== null) {
       await loadSigningProfiles(true)
     }
@@ -653,6 +894,16 @@ function validateSigningProfileCredentialSave(): boolean {
       toast.error(t('settings.signing_vault_certificate_required'))
       return false
     }
+    const enforced = ssoEnforcement.enforcedStepUpMissing(signingProfileVaultPasskeyToken.value,
+      ssoVerified(signingProfileVaultPasskeyToken.value), signingProfileVaultTotp.value, hasTotp.value)
+    if (enforced !== null) {
+      if (enforced !== '') toast.error(t(enforced))
+      return enforced === ''
+    }
+    // Passkey proof nahradí heslo i TOTP naráz, stejně jako u sekce Certifikáty.
+    if (signingProfileVaultPasskeyToken.value) {
+      return true
+    }
     if (!signingProfileVaultPassword.value) {
       toast.error(t('settings.signing_vault_password_required'))
       return false
@@ -694,11 +945,15 @@ async function saveSigningProfileCertFor(profileId: number) {
     signingProfileCredential.value = await settingsApi.linkPersonalSigningCertificate(
       profileId,
       signingProfileVaultCredentialId.value as number,
-      signingProfileVaultPassword.value,
-      signingProfileVaultTotp.value,
+      await ssoEnforcement.reauthProof('epo.certificate', {
+        password: signingProfileVaultPassword.value || undefined,
+        totp_code: signingProfileVaultTotp.value.trim() || undefined,
+        step_up_token: signingProfileVaultPasskeyToken.value || undefined,
+      }),
     )
     signingProfileVaultPassword.value = ''
     signingProfileVaultTotp.value = ''
+    signingProfileVaultPasskeyToken.value = ''
     return
   }
   const passphraseProfileId = signingProfileCertPolicy.value === 'passphrase_file'
@@ -933,7 +1188,7 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
         </div>
 
         <div class="mt-4 grid gap-3 sm:grid-cols-2 rounded-lg border border-neutral-200 p-4">
-          <div v-if="hasPasskey" class="sm:col-span-2 flex flex-wrap items-center gap-3">
+          <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(certificateStepPasskeyToken)" class="sm:col-span-2 flex flex-wrap items-center gap-3">
             <div v-if="certificateStepPasskeyToken" class="text-sm font-medium text-success-600">
               ✓ {{ t('settings.certificate_vault_passkey_verified') }}
             </div>
@@ -943,24 +1198,28 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" /></svg>
                 {{ certificatePasskeyBusy ? t('common.loading') : t('settings.certificate_vault_verify_passkey') }}
               </button>
-              <span class="text-xs text-neutral-500">{{ t('settings.certificate_vault_step_up_or_password') }}</span>
+              <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('settings.certificate_vault_step_up_or_password') }}</span>
             </template>
             <p v-else class="text-xs text-warning-700">{{ t('settings.certificate_vault_passkey_unsupported') }}</p>
           </div>
+          <SsoStepUpOption v-if="ssoVerified(certificateStepPasskeyToken) || !certificateStepPasskeyToken"
+            class="sm:col-span-2" operation="epo.certificate" :context="`${SSO_SCOPE}:vault`"
+            :verified="ssoVerified(certificateStepPasskeyToken)" :disabled="certificatePasskeyBusy || certificateBusy"
+            @verified="(proof: string) => { certificateStepPasskeyToken = proof; ssoProof = proof }" />
           <template v-if="!certificateStepPasskeyToken">
-            <label class="text-xs text-neutral-600">
+            <label v-if="passwordAllowed" class="text-xs text-neutral-600">
               {{ t('settings.certificate_vault_step_up_password') }}
               <input v-model="certificateStepPassword" type="password" autocomplete="current-password"
                 class="mt-1 h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm" />
             </label>
-            <label class="text-xs text-neutral-600">
+            <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="text-xs text-neutral-600">
               {{ t('settings.certificate_vault_step_up_totp') }}
               <input v-model="certificateStepTotp" type="text" inputmode="numeric" maxlength="6"
                 autocomplete="one-time-code"
                 class="mt-1 h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm" />
             </label>
           </template>
-          <p class="sm:col-span-2 text-xs text-neutral-500">{{ t('settings.certificate_vault_step_up_hint') }}</p>
+          <p v-if="passwordAllowed" class="sm:col-span-2 text-xs text-neutral-500">{{ t('settings.certificate_vault_step_up_hint') }}</p>
         </div>
 
         <h4 class="mt-5 mb-2 text-xs font-medium uppercase tracking-wide text-neutral-500">
@@ -1005,8 +1264,27 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
                 <span v-if="certificate.linked_profiles_count > 0" class="rounded-full border border-primary-500/30 bg-primary-50 px-2 py-0.5 text-[11px] text-primary-700">
                   {{ t('settings.certificate_vault_linked_profiles', { count: certificate.linked_profiles_count }) }}
                 </span>
+                <button v-if="certificate.valid_now && !auth.crossSupplierCopyDisabled" type="button" :class="[btnOutline('primary'), 'whitespace-nowrap']"
+                  :data-testid="`certificate-share-${certificate.id}`"
+                  :disabled="certificateSharingId !== null || certificateBusy"
+                  @click="shareCertificateWithOtherSuppliers(certificate)">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.copy" /></svg>
+                  {{ certificateSharingId === certificate.id ? t('common.saving') : t('settings.certificate_vault_share_existing') }}
+                </button>
+                <button type="button" :class="[btnOutline('danger'), 'whitespace-nowrap']"
+                  :data-testid="`certificate-delete-${certificate.id}`"
+                  :disabled="certificateDeletingId !== null || certificateBusy || certificateDeleteBlocked(certificate)"
+                  :title="certificateDeleteBlocked(certificate) ? certificateInUseMessage(certificate) : undefined"
+                  @click="deleteCertificate(certificate)">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+                  {{ certificateDeletingId === certificate.id ? t('common.loading') : t('settings.certificate_vault_delete') }}
+                </button>
+                <p v-if="certificateDeleteBlocked(certificate)" class="max-w-xs text-right text-[11px] text-neutral-500">
+                  {{ certificateInUseMessage(certificate) }}
+                </p>
               </div>
             </div>
+            <CertificateVaultUsage :certificate-id="certificate.id" :payroll-module-available="!auth.payrollModuleDisabled" />
           </div>
           <p class="text-xs text-neutral-500">
             {{ t('settings.certificate_vault_grant_hint') }}
@@ -1043,14 +1321,72 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
                 class="mt-1 h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm" />
             </label>
           </div>
+          <div v-if="!auth.crossSupplierCopyDisabled" class="mt-3 space-y-2">
+            <label class="flex items-start gap-2 text-sm">
+              <input v-model="certificateShareWithOthers" type="checkbox" data-testid="certificate-share-others"
+                class="mt-0.5 h-4 w-4 accent-primary-600" />
+              <span>
+                <span class="block text-neutral-700">{{ t('settings.certificate_vault_share_others') }}</span>
+                <span class="block text-xs text-neutral-500">{{ t('settings.certificate_vault_share_others_hint') }}</span>
+              </span>
+            </label>
+            <label class="flex items-start gap-2 text-sm pl-6">
+              <input v-model="certificateShareOnlyWithoutValid" type="checkbox" data-testid="certificate-share-only-without-valid"
+                class="mt-0.5 h-4 w-4 accent-primary-600" />
+              <span>
+                <span class="block text-neutral-700">{{ t('settings.certificate_vault_share_only_without_valid') }}</span>
+                <span class="block text-xs text-neutral-500">{{ t('settings.certificate_vault_share_only_without_valid_hint') }}</span>
+              </span>
+            </label>
+            <label v-if="certificates.length > 0" class="block text-xs text-neutral-600">
+              {{ t('settings.certificate_vault_replace') }}
+              <select v-model="certificateReplaceId" data-testid="certificate-replace"
+                class="mt-1 h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+                <option :value="null">{{ t('settings.certificate_vault_replace_none') }}</option>
+                <option v-for="certificate in certificates" :key="certificate.id" :value="certificate.id">
+                  {{ certificate.label }} · {{ certificateDate(certificate.valid_from) }} – {{ certificateDate(certificate.valid_to) }}
+                </option>
+              </select>
+              <span class="mt-1 block text-neutral-500">{{ t('settings.certificate_vault_replace_hint') }}</span>
+            </label>
+          </div>
           <p v-if="certificateStepUpMissing" class="mt-2 text-xs text-warning-700">{{ certificateStepUpMissing }}</p>
         </div>
 
         <div class="mt-4 flex flex-wrap justify-end">
-          <button type="button" :class="btnFilled('primary')" :disabled="!canUploadCertificate" @click="uploadCertificate">
+          <button type="button" :class="[btnFilled('primary'), 'whitespace-nowrap']" :disabled="!canUploadCertificate"
+            data-testid="certificate-upload" @click="uploadCertificate">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
             {{ certificateBusy ? t('common.saving') : t('settings.certificate_vault_store') }}
           </button>
+        </div>
+
+        <div v-if="certificateSharingResults !== null" class="mt-4 rounded-lg border border-neutral-200 p-4"
+          data-testid="certificate-sharing-results">
+          <h4 class="text-xs font-medium uppercase tracking-wide text-neutral-500">{{ t('settings.certificate_vault_share_result_title') }}</h4>
+          <p v-if="certificateSharingResults.length === 0" class="mt-2 text-xs text-neutral-500">
+            {{ t('settings.certificate_vault_share_result_none') }}
+          </p>
+          <template v-else>
+            <div class="mt-2 flex flex-wrap gap-2">
+              <span v-for="item in certificateSharingSummary" :key="item.status"
+                class="rounded-full border px-2 py-0.5 text-[11px]" :class="sharingStatusClass(item.status)">
+                {{ t(`settings.certificate_vault_share_status_${item.status}`) }}: {{ item.count }}
+              </span>
+            </div>
+            <ul class="mt-3 divide-y divide-neutral-100 text-sm">
+              <li v-for="row in certificateSharingResults" :key="row.supplier_id"
+                class="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                <span class="min-w-0 break-words text-neutral-700">
+                  {{ row.name }}
+                  <span v-if="row.status === 'replaced'" class="block text-[11px] text-neutral-500">{{ replacedSummary(row) }}</span>
+                </span>
+                <span class="rounded-full border px-2 py-0.5 text-[11px] whitespace-nowrap" :class="sharingStatusClass(row.status)">
+                  {{ t(`settings.certificate_vault_share_status_${row.status}`) }}
+                </span>
+              </li>
+            </ul>
+          </template>
         </div>
       </section>
 
@@ -1264,8 +1600,12 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
                       </option>
                     </select>
                   </label>
-                  <div class="grid grid-cols-2 gap-2">
-                    <label class="text-xs text-neutral-700">
+                  <div v-if="signingProfileVaultPasskeyToken" class="flex items-end text-sm font-medium text-success-600"
+                    data-testid="signing-vault-passkey-verified">
+                    ✓ {{ ssoVerified(signingProfileVaultPasskeyToken) ? t('sso.step_up_verified') : t('settings.certificate_vault_passkey_verified') }}
+                  </div>
+                  <div v-else-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="grid grid-cols-2 gap-2">
+                    <label v-if="passwordAllowed" class="text-xs text-neutral-700">
                       {{ t('reports.submissions.current_password') }}
                       <input v-model="signingProfileVaultPassword" type="password" autocomplete="current-password"
                         class="mt-1 h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
@@ -1278,6 +1618,19 @@ async function testPdfOutputSetting(setting: PdfSignatureOutputSetting) {
                     </label>
                   </div>
                 </div>
+                <div v-if="localFactorsAllowed && hasPasskey && !signingProfileVaultPasskeyToken" class="mt-3 flex flex-wrap items-center gap-3">
+                  <button v-if="passkeySupported" type="button" :class="[btnOutline('primary'), 'whitespace-nowrap']"
+                    data-testid="signing-vault-passkey"
+                    :disabled="signingProfileVaultPasskeyBusy || signingProfileSaving" @click="verifySigningProfileVaultPasskey">
+                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" /></svg>
+                    {{ signingProfileVaultPasskeyBusy ? t('common.loading') : t('settings.certificate_vault_verify_passkey') }}
+                  </button>
+                  <span v-if="passkeySupported && passwordAllowed" class="text-xs text-neutral-500">{{ t('settings.certificate_vault_step_up_or_password') }}</span>
+                  <p v-else class="text-xs text-warning-700">{{ t('settings.certificate_vault_passkey_unsupported') }}</p>
+                </div>
+                <SsoStepUpOption v-if="!signingProfileVaultPasskeyToken" class="mt-3" operation="epo.certificate"
+                  :context="signingProfileSsoContext" :disabled="signingProfileVaultPasskeyBusy || signingProfileSaving"
+                  @verified="(proof: string) => { signingProfileVaultPasskeyToken = proof; ssoProof = proof }" />
                 <p v-if="usablePersonalCertificates.length === 0" class="mt-2 text-xs text-warning-700">
                   {{ t('settings.signing_vault_empty_hint') }}
                 </p>

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
+use MyInvoice\Service\Payroll\PayrollEmploymentJmhzActivityFamily;
+
 final class JmhzScenarioSelectorResolver
 {
     private function __construct(
@@ -69,7 +71,7 @@ final class JmhzScenarioSelectorResolver
         }
         $scenarioKey = match (true) {
             $activityCode === 'M' => 'scenario_2',
-            in_array($activityCode, ['K', 'N', 'O', 'P', 'Q', 'R', 'S'], true),
+            PayrollEmploymentJmhzActivityFamily::isCorporateBodyActivity($activityCode),
             preg_match('/^[1-9]$/D', $activityCode) === 1 && $relationshipDetailCode === '3'
                 => 'scenario_3',
             preg_match('/^[1-9]$/D', $activityCode) === 1 && $relationshipDetailCode === '2'
@@ -153,9 +155,11 @@ final class JmhzScenarioSelectorResolver
             }
         }
         sort($attributes, SORT_STRING);
-        $preparationSupported = $scenarioKey === 'scenario_3'
-            && $activityCode === 'S'
-            && $relationshipDetailCode === '1';
+        $preparationSupported = JmhzScenarioFormProfile::preparable(
+            $scenarioKey,
+            $activityCode,
+            $relationshipDetailCode,
+        );
 
         return [
             'supported' => true,
@@ -178,11 +182,29 @@ final class JmhzScenarioSelectorResolver
             'preparation_supported' => $preparationSupported,
             'readiness_issue_code' => $preparationSupported
                 ? null
-                : ($scenarioKey === 'scenario_8'
-                    ? 'deferred_income_evidence_missing'
-                    : "jmhz_{$scenarioKey}_preparation_unsupported"),
+                : self::readinessIssueCode($scenarioKey),
             'readiness_attribute_ids' => $preparationSupported ? [] : $attributes,
         ];
+    }
+
+    /**
+     * Nález připravenosti scénáře, jehož formulář aplikace nevydává.
+     *
+     * Kódy jsou vypsané doslova, ne skládané z klíče scénáře: jen tak je najde
+     * `JmhzCodeCatalogCoverageTest` a vynutí jim druh nápravy i popisek.
+     * Složený kód dřív v UI končil jako „neznámá blokace".
+     */
+    private static function readinessIssueCode(string $scenarioKey): string
+    {
+        return match ($scenarioKey) {
+            'scenario_2' => 'jmhz_scenario_2_preparation_unsupported',
+            'scenario_3' => 'jmhz_scenario_3_preparation_unsupported',
+            'scenario_7' => 'jmhz_scenario_7_preparation_unsupported',
+            'scenario_8' => 'deferred_income_evidence_missing',
+            default => throw new \UnexpectedValueException(
+                "Scénář {$scenarioKey} nemá nález připravenosti.",
+            ),
+        };
     }
 
     /**

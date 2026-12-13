@@ -226,6 +226,132 @@ final class PriceLevelTest extends StockTestCase
         self::assertSame('950.00', $this->resolver->resolve($sid, $dearer, 'CZK', '1', self::TODAY)['unit_price'], 'Bez klienta akce platí dál.');
     }
 
+    // ── přirážka (záporná sleva) ──────────────────────────────────────────
+
+    public function testLevelRuleMarkupRaisesPrice(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-MARKUP');
+        $category = $this->category($sid, 'SKUP-D');
+        $this->db->pdo()->prepare('INSERT INTO stock_item_categories (supplier_id, stock_item_id, category_id) VALUES (?, ?, ?)')
+            ->execute([$sid, $item, $category]);
+        $client = $this->client($sid);
+        $retail = $this->priceLevel($sid, 'BEZNY', 'Běžný', '0');
+        $this->assign($client, $retail);
+        $this->rule($sid, $retail, 'category', $category, 'discount_pct', '-45', null, null);
+
+        $r = $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client);
+        self::assertSame(['1450.00', 'price_level_discount', '-45.000'], [$r['unit_price'], $r['price_source'], $r['discount_pct']]);
+    }
+
+    public function testDefaultMarkupAppliesAndProductZeroOverridesIt(): void
+    {
+        $sid = $this->createSupplier();
+        $plain = $this->pricedItem($sid, 'PL-URG', '999.99');
+        $excluded = $this->pricedItem($sid, 'PL-URG-NO', '999.99');
+        $client = $this->client($sid);
+        $urgent = $this->priceLevel($sid, 'URG', 'Urgentní', '-5');
+        $this->assign($client, $urgent);
+        $this->rule($sid, $urgent, 'product', $excluded, 'discount_pct', '0', null, null);
+
+        $r = $this->resolver->resolveMany($sid, [$plain, $excluded], 'CZK', '1', self::TODAY, $client);
+        self::assertSame(['1049.99', '-5.000'], [$r[$plain]['unit_price'], $r[$plain]['discount_pct']], 'Výchozí přirážka hladiny se použije.');
+        self::assertSame(['999.99', '0.000'], [$r[$excluded]['unit_price'], $r[$excluded]['discount_pct']], 'Nula u produktu vyřadí kartu i z výchozí přirážky.');
+    }
+
+    public function testMarkupRoundsToHaler(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-MARKUP-ROUND', '999.99');
+        $client = $this->client($sid);
+        $level = $this->priceLevel($sid, 'SERVIS', 'Servis', '0');
+        $this->assign($client, $level);
+        $this->rule($sid, $level, 'product', $item, 'discount_pct', '-15', null, null);
+
+        self::assertSame('1149.99', $this->unitPrice($sid, $item, $client), '999,99 × 1,15 = 1 149,9885 → 1 149,99');
+    }
+
+    public function testPromoBelowMarkedUpPriceApplies(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-MARKUP-PROMO');
+        $client = $this->client($sid);
+        $retail = $this->priceLevel($sid, 'BEZNY', 'Běžný', '-45');
+        $this->assign($client, $retail);
+        $this->promo($sid, $item, '1100.00');
+
+        $r = $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client);
+        self::assertSame(['1100.00', 'promo', '1450.00'], [$r['unit_price'], $r['price_source'], $r['base_price']], 'Akce levnější než cena s přirážkou platí.');
+        self::assertSame('1000.00', $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY)['unit_price'], 'Bez hladiny akce dražší než standardní cena neplatí.');
+    }
+
+    public function testCodebookAcceptsMarkupAndRejectsOutOfRange(): void
+    {
+        $sid = $this->createSupplier();
+        $action = $this->container->get(PriceLevelAction::class);
+
+        $created = $action->create($this->request('POST', $sid, ['code' => 'SERVIS', 'name' => 'Servis', 'default_discount_pct' => -35]), new Psr7Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        self::assertSame('-35.000', $this->body($created)['default_discount_pct']);
+
+        foreach (['-999.999', '100', '−45'] as $ok) {
+            $res = $action->create($this->request('POST', $sid, ['code' => 'OK' . md5($ok), 'name' => 'OK', 'default_discount_pct' => $ok]), new Psr7Response());
+            self::assertSame(201, $res->getStatusCode(), 'Hranice / typografické minus: ' . $ok);
+        }
+        foreach ([-1000, '-999.9999', 100.5, '- 5', '--5', '+5', '–5'] as $bad) {
+            $res = $action->create($this->request('POST', $sid, ['code' => 'X' . md5((string) $bad), 'name' => 'X', 'default_discount_pct' => $bad]), new Psr7Response());
+            self::assertSame(400, $res->getStatusCode(), 'Neplatné: ' . $bad);
+        }
+        $zero = $action->create($this->request('POST', $sid, ['code' => 'ZERO', 'name' => 'Nula', 'default_discount_pct' => '-0']), new Psr7Response());
+        self::assertSame('0.000', $this->body($zero)['default_discount_pct'], 'Záporná nula se uloží jako 0.');
+    }
+
+    public function testCustomerPriceStillRejectsMarkup(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-CUST-MARKUP');
+        $client = $this->client($sid);
+        try {
+            $this->container->get(\MyInvoice\Service\Stock\StockItemCustomerPriceService::class)->save($sid, $item, [
+                ['client_id' => $client, 'currency_code' => 'CZK', 'price_type' => 'discount_pct', 'discount_pct' => '-10'],
+            ]);
+            self::fail('Individuální cena zákazníka přirážku nepřijímá.');
+        } catch (StockException $e) {
+            self::assertSame('validation_failed', $e->errorCode);
+        }
+    }
+
+    public function testItemOverviewShowsMarkedUpPrice(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-OVERVIEW-MARKUP');
+        $level = $this->priceLevel($sid, 'BEZNY', 'Běžný', '-5');
+
+        $row = $this->overviewRow($sid, $item, $level);
+        self::assertSame(['1050.00', 'default'], [$row['resulting_price'], $row['source']], 'Výchozí přirážka hladiny na kartě.');
+
+        $this->service->saveItem($sid, $item, [['price_level_id' => $level, 'rule_type' => 'discount_pct', 'discount_pct' => '-45']]);
+        $row = $this->overviewRow($sid, $item, $level);
+        self::assertSame(['1450.00', 'product', '1050.00'], [$row['resulting_price'], $row['source'], $row['inherited_price']]);
+    }
+
+    public function testRuleSetAcceptsMarkupAndRejectsOutOfRange(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-MARKUP-RULES');
+        $level = $this->priceLevel($sid, 'BEZNY', 'Běžný', '0');
+
+        $saved = $this->service->replaceRules($sid, $level, [['match_type' => 'product', 'match_id' => $item, 'rule_type' => 'discount_pct', 'discount_pct' => '-45']]);
+        self::assertSame('-45.000', $saved[0]['discount_pct']);
+
+        try {
+            $this->service->replaceRules($sid, $level, [['match_type' => 'product', 'match_id' => $item, 'rule_type' => 'discount_pct', 'discount_pct' => '-1000.5']]);
+            self::fail('Přirážka nad 999,999 % nesmí projít.');
+        } catch (StockException $e) {
+            self::assertSame('discount_pct', $e->details['field']);
+        }
+    }
+
     public function testQuoteCarriesPriceLevel(): void
     {
         $sid = $this->createSupplier();
@@ -242,9 +368,190 @@ final class PriceLevelTest extends StockTestCase
         self::assertSame(['id' => $gold, 'code' => 'GOLD', 'name' => 'Gold'], $line['price_level']);
         self::assertSame('10.000', $line['discount_pct']);
         self::assertNull($line['customer_price_id']);
+        self::assertSame('1000.00', $line['list_unit_price'], 'Ceníková cena = standardní cena karty před hladinou.');
 
         $plain = $quotes->quote($sid, ['client_id' => null, 'currency' => 'CZK', 'date' => self::TODAY, 'lines' => $lines])['lines'][0];
         self::assertSame(['1000.00', 'standard', null, null], [$plain['unit_price'], $plain['price_source'], $plain['price_level'], $plain['discount_pct']]);
+        self::assertSame('1000.00', $plain['list_unit_price']);
+    }
+
+    public function testQuoteListPriceIsStandardPriceForEverySource(): void
+    {
+        $sid = $this->createSupplier();
+        $quotes = $this->container->get(StockItemQuoteService::class);
+        $quote = function (int $item, ?int $client) use ($sid, $quotes): array {
+            $lines = [['key' => 'a', 'stock_item_id' => $item, 'unit' => null, 'quantity' => '1']];
+            return $quotes->quote($sid, ['client_id' => $client, 'currency' => 'CZK', 'date' => self::TODAY, 'lines' => $lines])['lines'][0];
+        };
+
+        $markup = $this->pricedItem($sid, 'PL-LIST-MARKUP');
+        $client = $this->assignedClient($sid, $this->priceLevel($sid, 'RETAIL', 'Maloobchod', '-5'));
+        self::assertSame(['1050.00', '1000.00'], [$quote($markup, $client)['unit_price'], $quote($markup, $client)['list_unit_price']], 'Přirážka hladiny');
+
+        $fixed = $this->pricedItem($sid, 'PL-LIST-FIXED');
+        $vip = $this->client($sid);
+        $this->customerPrice($sid, $fixed, $vip, '850.00');
+        self::assertSame(['850.00', '1000.00'], [$quote($fixed, $vip)['unit_price'], $quote($fixed, $vip)['list_unit_price']], 'Individuální cena');
+
+        $promo = $this->pricedItem($sid, 'PL-LIST-PROMO');
+        $this->promo($sid, $promo, '799.00');
+        self::assertSame(['799.00', '1000.00'], [$quote($promo, null)['unit_price'], $quote($promo, null)['list_unit_price']], 'Akční cena');
+
+        $noPrice = $this->item($sid, 'PL-LIST-NONE');
+        self::assertNull($quote($noPrice, null)['list_unit_price'], 'Karta bez ceny nemá ani ceníkovou.');
+    }
+
+    // ── hladina zvolená na dokladu (migrace 1880) ──────────────────────────
+
+    public function testDocumentLevelReplacesClientLevelAndWorksWithoutClient(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-DOC');
+        $standard = $this->priceLevel($sid, 'DEALER', 'Dealer', '30');
+        $urgent = $this->priceLevel($sid, 'DEALER-URG', 'Dealer urgentní', '25');
+        $client = $this->assignedClient($sid, $standard);
+
+        self::assertSame('700.00', $this->unitPrice($sid, $item, $client));
+        $r = $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client, $urgent);
+        self::assertSame('750.00', $r['unit_price']);
+        self::assertSame(['id' => $urgent, 'code' => 'DEALER-URG', 'name' => 'Dealer urgentní'], $r['price_level']);
+
+        $walkIn = $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, null, $urgent);
+        self::assertSame('750.00', $walkIn['unit_price'], 'Hladina dokladu platí i bez odběratele.');
+    }
+
+    public function testCustomerPriceBeatsDocumentLevel(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-DOC-CUST');
+        $client = $this->client($sid);
+        $this->customerPrice($sid, $item, $client, '850.00');
+        $level = $this->priceLevel($sid, 'DOC', 'Doklad', '40');
+
+        $r = $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client, $level);
+        self::assertSame('850.00', $r['unit_price']);
+        self::assertSame('customer_fixed', $r['price_source']);
+    }
+
+    public function testInactiveOrForeignDocumentLevelIsIgnoredAndQuoteRejectsIt(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-DOC-BAD');
+        $gold = $this->priceLevel($sid, 'GOLD', 'Gold', '10');
+        $client = $this->assignedClient($sid, $gold);
+        $inactive = $this->priceLevel($sid, 'OLD', 'Stará', '50', false);
+        $foreign = $this->priceLevel($this->createSupplier(), 'X', 'Cizí', '50');
+
+        // Resolver neplatnou hladinu dokladu nepoužije a nespadne zpátky na hladinu odběratele.
+        self::assertSame('1000.00', $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client, $inactive)['unit_price']);
+        self::assertSame('1000.00', $this->resolver->resolve($sid, $item, 'CZK', '1', self::TODAY, $client, $foreign)['unit_price']);
+
+        $quotes = $this->container->get(StockItemQuoteService::class);
+        $lines = [['key' => 'a', 'stock_item_id' => $item, 'unit' => null, 'quantity' => '1']];
+        foreach ([$inactive, $foreign, -1, 'abc'] as $bad) {
+            try {
+                $quotes->quote($sid, ['client_id' => $client, 'price_level_id' => $bad, 'currency' => 'CZK', 'date' => self::TODAY, 'lines' => $lines]);
+                self::fail('Neplatná hladina dokladu musí vrátit chybu: ' . $bad);
+            } catch (StockException $e) {
+                self::assertSame('invalid_price_level', $e->errorCode);
+            }
+        }
+    }
+
+    public function testQuoteUsesDocumentLevel(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'PL-DOC-QUOTE');
+        $client = $this->assignedClient($sid, $this->priceLevel($sid, 'GOLD', 'Gold', '10'));
+        $urgent = $this->priceLevel($sid, 'URG', 'Urgentní', '5');
+        $quotes = $this->container->get(StockItemQuoteService::class);
+        $lines = [['key' => 'a', 'stock_item_id' => $item, 'unit' => null, 'quantity' => '1']];
+
+        $line = $quotes->quote($sid, ['client_id' => $client, 'price_level_id' => $urgent, 'currency' => 'CZK', 'date' => self::TODAY, 'lines' => $lines])['lines'][0];
+        self::assertSame(['950.00', 'price_level_discount'], [$line['unit_price'], $line['price_source']]);
+        self::assertSame($urgent, $line['price_level']['id']);
+
+        $default = $quotes->quote($sid, ['client_id' => $client, 'price_level_id' => null, 'currency' => 'CZK', 'date' => self::TODAY, 'lines' => $lines])['lines'][0];
+        self::assertSame('900.00', $default['unit_price'], 'null = hladina odběratele.');
+    }
+
+    public function testInvoiceStoresDocumentLevelOnlyWhenKeyIsPresent(): void
+    {
+        $sid = $this->createSupplier();
+        $level = $this->priceLevel($sid, 'URG', 'Urgentní', '5');
+        $repo = $this->container->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $data = [
+            'invoice_type' => 'invoice', 'client_id' => $this->client($sid), 'issue_date' => self::TODAY,
+            'tax_date' => self::TODAY, 'due_date' => self::TODAY, 'currency_id' => $this->currencyIdFor($sid),
+            'reverse_charge' => false, 'language' => 'cs',
+        ];
+        $id = $repo->createDraft($data + ['price_level_id' => $level], $this->userId);
+        self::assertSame($level, $repo->find($id)['price_level_id']);
+
+        $repo->updateDraft($id, $data);
+        self::assertSame($level, $repo->find($id)['price_level_id'], 'Cesta bez klíče (import, opakovaná fakturace) hladinu nesmaže.');
+
+        $repo->updateDraft($id, $data + ['price_level_id' => null]);
+        self::assertNull($repo->find($id)['price_level_id']);
+
+        $plain = $repo->createDraft($data, $this->userId);
+        self::assertNull($repo->find($plain)['price_level_id']);
+    }
+
+    public function testCopiedInvoiceKeepsDocumentLevel(): void
+    {
+        $sid = $this->createSupplier();
+        $level = $this->priceLevel($sid, 'URG', 'Urgentní', '5');
+        $repo = $this->container->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $source = $repo->createDraft([
+            'invoice_type' => 'invoice', 'client_id' => $this->client($sid), 'issue_date' => self::TODAY,
+            'tax_date' => self::TODAY, 'due_date' => self::TODAY, 'currency_id' => $this->currencyIdFor($sid),
+            'reverse_charge' => false, 'language' => 'cs', 'price_level_id' => $level,
+        ], $this->userId);
+
+        $copy = $this->container->get(\MyInvoice\Action\Invoice\BulkReissueAction::class)->cloneOne($source, self::TODAY, false, $this->userId);
+        self::assertSame($level, $repo->find($copy)['price_level_id']);
+
+        $proforma = $repo->createDraft([
+            'invoice_type' => 'proforma', 'client_id' => $this->client($sid), 'issue_date' => self::TODAY,
+            'tax_date' => self::TODAY, 'due_date' => self::TODAY, 'currency_id' => $this->currencyIdFor($sid),
+            'reverse_charge' => false, 'language' => 'cs', 'price_level_id' => $level,
+        ], $this->userId);
+        $final = $this->container->get(\MyInvoice\Service\Invoice\FinalFromProformaCreator::class)
+            ->create($proforma, $this->userId, self::TODAY, self::TODAY, 0.0);
+        self::assertSame($level, $repo->find($final)['price_level_id'], 'Finální faktura z proformy převezme hladinu.');
+    }
+
+    public function testInvoiceActionsRejectForeignOrInactiveDocumentLevel(): void
+    {
+        $sid = $this->createSupplier();
+        $inactive = $this->priceLevel($sid, 'OLD', 'Stará', '10', false);
+        $foreign = $this->priceLevel($this->createSupplier(), 'X', 'Cizí', '10');
+        $create = $this->container->get(\MyInvoice\Action\Invoice\CreateInvoiceAction::class);
+        foreach ([$inactive, $foreign] as $bad) {
+            $res = $create($this->request('POST', $sid, ['client_id' => $this->client($sid), 'price_level_id' => $bad]), new Psr7Response());
+            self::assertSame(422, $res->getStatusCode());
+            self::assertSame('invalid_price_level', $this->body($res)['error']['code']);
+        }
+
+        $repo = $this->container->get(\MyInvoice\Repository\InvoiceRepository::class);
+        $invoiceId = $repo->createDraft([
+            'invoice_type' => 'invoice', 'client_id' => $this->client($sid), 'issue_date' => self::TODAY,
+            'tax_date' => self::TODAY, 'due_date' => self::TODAY, 'currency_id' => $this->currencyIdFor($sid),
+            'reverse_charge' => false, 'language' => 'cs',
+        ], $this->userId);
+        $update = $this->container->get(\MyInvoice\Action\Invoice\UpdateInvoiceAction::class);
+        $res = $update($this->request('PUT', $sid, ['price_level_id' => $foreign]), new Psr7Response(), ['id' => (string) $invoiceId]);
+        self::assertSame(422, $res->getStatusCode());
+        self::assertSame('invalid_price_level', $this->body($res)['error']['code']);
+
+        // Hladina, kterou koncept už má a kterou někdo mezitím smazal, uložení neblokuje.
+        $gone = $this->priceLevel($sid, 'GONE', 'Smazaná', '10');
+        $this->db->pdo()->prepare('UPDATE invoices SET price_level_id = ? WHERE id = ?')->execute([$gone, $invoiceId]);
+        $this->db->pdo()->prepare('DELETE FROM stock_price_levels WHERE id = ?')->execute([$gone]);
+        $res = $update($this->request('PUT', $sid, ['price_level_id' => $gone]), new Psr7Response(), ['id' => (string) $invoiceId]);
+        self::assertNotSame('invalid_price_level', $this->body($res)['error']['code'] ?? null);
+        self::assertSame($gone, $repo->find($invoiceId)['price_level_id'], 'Hladina na konceptu zůstala.');
     }
 
     // ── číselník hladin a pravidla ─────────────────────────────────────────
@@ -427,6 +734,17 @@ final class PriceLevelTest extends StockTestCase
     }
 
     // ── pomocníci ───────────────────────────────────────────────────────────
+
+    /** @return array<string,mixed> řádek náhledu karty pro hladinu v CZK */
+    private function overviewRow(int $supplierId, int $itemId, int $levelId): array
+    {
+        foreach ($this->service->itemOverview($supplierId, $itemId) as $row) {
+            if ((int) $row['price_level_id'] === $levelId && $row['currency_code'] === 'CZK') {
+                return $row;
+            }
+        }
+        self::fail('Náhled karty nemá řádek hladiny.');
+    }
 
     private function unitPrice(int $supplierId, int $itemId, int $clientId): ?string
     {

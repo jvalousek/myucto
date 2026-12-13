@@ -108,6 +108,9 @@ function deductibilityClass(d: string): string {
           </div>
         </div>
         <p class="text-xs text-neutral-500">{{ data.depreciation.note }}</p>
+        <ul v-if="data.depreciation.warnings?.length" class="mt-2 space-y-1 text-xs text-warning-700">
+          <li v-for="(w, i) in data.depreciation.warnings" :key="i">{{ w }}</li>
+        </ul>
       </div>
 
       <!-- (b) vyřazený majetek -->
@@ -130,15 +133,20 @@ function deductibilityClass(d: string): string {
               <tr v-for="row in data.disposals" :key="row.asset_id">
                 <td class="px-3 py-2">
                   <RouterLink :to="{ name: 'accounting-asset-detail', params: { id: row.asset_id } }" class="text-primary-600 hover:underline">
-                    {{ row.inventory_number }} — {{ row.name }}
+                    {{ row.inventory_number }} - {{ row.name }}
                   </RouterLink>
                 </td>
                 <td class="px-3 py-2">{{ formatDate(row.disposal_date) }}</td>
                 <td class="px-3 py-2">{{ row.disposal_type }}</td>
-                <td class="px-3 py-2 text-right font-mono">{{ formatMoney(row.tax_residual_value) }}</td>
+                <td class="px-3 py-2 text-right font-mono">
+                  <span v-if="row.tax_residual_value !== null">{{ formatMoney(row.tax_residual_value) }}</span>
+                  <span v-else class="text-warning-600">{{ t('taxReturn.residual_unknown') }}</span>
+                  <div v-if="row.tax_residual_source" class="text-xs text-neutral-500 font-sans">{{ t(`taxReturn.residual_source.${row.tax_residual_source}`) }}</div>
+                </td>
                 <td class="px-3 py-2 text-right font-mono">
                   <span v-if="row.accounting_residual_value !== null">{{ formatMoney(row.accounting_residual_value) }}</span>
                   <span v-else class="text-neutral-400">—</span>
+                  <div v-if="row.accounting_residual_source" class="text-xs text-neutral-500 font-sans">{{ t(`taxReturn.residual_source.${row.accounting_residual_source}`) }}</div>
                 </td>
                 <td class="px-3 py-2" :class="deductibilityClass(row.deductibility)" :title="row.note">
                   {{ deductibilityLabel(row.deductibility) }}
@@ -147,6 +155,33 @@ function deductibilityClass(d: string): string {
             </tbody>
           </table>
         </div>
+      </div>
+
+      <!-- (b2) prodané podíly a cenné papíry, § 24/2/w -->
+      <div v-if="data.securities && data.securities.accounts.length" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-4 mb-4">
+        <h2 class="text-sm font-semibold mb-2">{{ t('taxReturn.po_securities_title') }}</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-sm mb-2">
+          <div>
+            <div class="text-xs text-neutral-500">{{ t('taxReturn.po_securities_shares') }}</div>
+            <div class="font-mono">{{ formatMoney(data.securities.shares_cost) }}</div>
+          </div>
+          <div>
+            <div class="text-xs text-neutral-500">{{ t('taxReturn.po_securities_other') }}</div>
+            <div class="font-mono">{{ formatMoney(data.securities.other_cost) }}</div>
+          </div>
+          <div>
+            <div class="text-xs text-neutral-500">{{ t('taxReturn.po_securities_income') }}</div>
+            <div class="font-mono">{{ formatMoney(data.securities.income) }}</div>
+          </div>
+          <div>
+            <div class="text-xs text-neutral-500">{{ t('taxReturn.po_securities_addback') }}</div>
+            <div class="font-mono" :class="data.securities.addback > 0 ? 'text-warning-600' : ''">{{ formatMoney(data.securities.addback) }}</div>
+          </div>
+        </div>
+        <p v-if="data.securities.review_amount > 0" class="text-sm text-warning-700 mb-1">
+          {{ t('taxReturn.po_securities_review') }}: <span class="font-mono">{{ formatMoney(data.securities.review_amount) }}</span>
+        </p>
+        <p class="text-xs text-neutral-500">{{ t('taxReturn.po_securities_note') }}</p>
       </div>
 
       <!-- (c) informativní zůstatky -->

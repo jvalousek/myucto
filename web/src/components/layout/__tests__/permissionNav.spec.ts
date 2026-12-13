@@ -21,13 +21,14 @@ describe('navigace podle RBAC oprávnění', () => {
   it('nabízí importy podle utilities.import, ne podle superadmin role', () => {
     expect(appLayout).not.toContain("...(isAdmin ? [{ to: '/invoices/import'")
     expect(appLayout).not.toContain("...(isAdmin ? [{ to: '/purchase-invoices/import'")
-    // Import vydaných, import přijatých a průvodce „Přechod z Money S3".
+    // Import vydaných, import přijatých a rozcestník převodů z účetních systémů.
     expect(appLayout.match(/permission: 'utilities\.import' as PermissionKey, access: 'write'/g)).toHaveLength(3)
+    expect(appLayout).toContain("to: '/imports', label: t('nav.accounting_migrations')")
   })
 
   it('nabízí firemní sekci i staff roli a její položky pak filtruje podle práv', () => {
     const companyAt = appLayout.indexOf("key: 'company'")
-    const adminSystemGateAt = appLayout.indexOf('if (isAdmin || isAdminPlus || auth.isDemo) {', companyAt)
+    const adminSystemGateAt = appLayout.indexOf('if (isAdmin || isAdminPlus) {', companyAt)
 
     expect(companyAt).toBeGreaterThan(-1)
     expect(adminSystemGateAt).toBeGreaterThan(companyAt)
@@ -40,6 +41,18 @@ describe('navigace podle RBAC oprávnění', () => {
     expect(appLayout).toContain("to: '/admin/accounting-activation', label: t('nav.accounting_activation'), icon: ICONS.updates, permission: 'accounting.periods.manage' as PermissionKey, access: 'write'")
     expect(appLayout).toContain("to: '/accounting/transition-report', label: t('nav.accounting_transition_report'), icon: ICONS.reports, permission: 'tax_evidence' as PermissionKey")
     expect(appLayout).toContain("if (path === '/crm') return 'dashboard.portfolio'")
+  })
+
+  it('řadí Zprávy za Knihu jízd v klientských i interních Dokumentech', () => {
+    const sections = appLayout.split("key: 'documents',").slice(1)
+    expect(sections).toHaveLength(2)
+    for (const section of sections) {
+      expect(section).toMatch(/to: '\/logbook'[^\n]*dividerBefore: true[^\n]*\n\s*\{ to: '\/documents\/messages'[^\n]*permission: 'documents\.messages'[^\n]*dividerBefore: true/)
+    }
+  })
+
+  it('GoPay je v menu podvojného účetnictví i daňové evidence, jen s komerčními funkcemi', () => {
+    expect(appLayout).toContain("...((isDoubleEntry || isTaxEvidence) && auth.hasCommercialFeatures ? [{ to: '/gopay'")
   })
 
   it('zpřístupní bankovní nastavení podle settings.bank_accounts', () => {
@@ -80,7 +93,7 @@ describe('navigace podle RBAC oprávnění', () => {
     expect(appLayout).toContain('prefersCompactNavigation(tabletNavigationRailPreference.value, forceNavigationRail.value)')
     expect(appLayout).toContain('v-if="compactNavigationFits"')
     expect(appLayout).toContain('<TabletNavigationRail')
-    expect(appLayout).toContain('v-if="!tabletNavigationRail"')
+    expect(appLayout).toContain('<AppMenuToggle v-else-if="!tabletNavigationRail"')
     expect(appLayout).toContain("'nav.tablet_menu_drawer' : 'nav.tablet_menu_rail'")
   })
 
@@ -125,14 +138,14 @@ describe('navigace podle RBAC oprávnění', () => {
   })
 
   it('ukazuje Dodavatele v Systému superadminovi a roli Admin Plus', () => {
-    expect(appLayout).toContain('if (isAdmin || isAdminPlus || auth.isDemo)')
+    expect(appLayout).toContain('if (isAdmin || isAdminPlus)')
     expect(appLayout).toContain("...((isAdmin || isAdminPlus) ? [{ to: '/admin/suppliers'")
     expect(appLayout).toContain("if (item.to.startsWith('/admin/suppliers')) return auth.isSuperadmin || auth.isAdminPlusRole")
   })
 
-  it('ukazuje firemní ceník předdefinovaným správcům firmy', () => {
-    expect(appLayout).toContain('...(auth.isCompanyAdminRole && !isStockEnabled ? [{')
+  it('filtruje firemní ceník samostatným oprávněním místo role správce firmy', () => {
+    expect(appLayout).not.toContain('...(auth.isCompanyAdminRole && !isStockEnabled ? [{')
     expect(appLayout).toContain("to: '/admin/price-list'")
-    expect(appLayout).toContain("permission: 'settings.company.write' as PermissionKey")
+    expect(appLayout).toContain("permission: 'price_list' as PermissionKey")
   })
 })

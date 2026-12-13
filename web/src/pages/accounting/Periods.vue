@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, reactive } from 'vue'
+import { computed, ref, onMounted, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute } from 'vue-router'
 import { accountingApi } from '@/api/accounting'
@@ -11,18 +11,23 @@ import {
   type AccountingClosingSettings,
 } from '@/api/closing'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { useHotkey } from '@/composables/useHotkey'
 import { formatDate } from '@/composables/useFormat'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import DateInput from '@/components/ui/DateInput.vue'
+import EntryFormSettings from '@/components/accounting/EntryFormSettings.vue'
+import AverageEmployeesPanel from '@/components/accounting/AverageEmployeesPanel.vue'
 
 // embedded = vykresleno jako záložka uvnitř ToolsPage.vue (Nástroje); hlavičku dodává obálka.
 defineProps<{ embedded?: boolean }>()
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const auth = useAuthStore()
+const supplierStore = useSupplierStore()
 const toast = useToast()
 
 const periods = ref<ClosingPeriod[]>([])
@@ -43,8 +48,21 @@ async function load() {
  * uživatel se sem dostal z zastaralé hlášky a má vidět seznam.
  */
 const route = useRoute()
+// Proklik z nálezu uzávěrky (období před začátkem účetnictví) míří na existující rok —
+// ten se v seznamu zvýrazní, ať je hned vidět, u kterého řádku je akce Smazat.
+const focusYear = computed(() => {
+  const year = Number(route.query.fiscal_year)
+  return Number.isInteger(year) && year > 0 ? year : null
+})
 onMounted(async () => {
   await load()
+  // Proklik z varování o počtu zaměstnanců (výkazy, DPPO): rovnou otevře nastavení s obdobím.
+  if (route.query.settings === 'employees') {
+    const requestedPeriod = Number(route.query.period_id)
+    settingsPeriodId.value = Number.isInteger(requestedPeriod) && requestedPeriod > 0 ? requestedPeriod : null
+    void openSettings()
+    return
+  }
   const requested = Number(route.query.fiscal_year)
   if (!Number.isInteger(requested) || requested <= 0) return
   if (periods.value.some(p => p.fiscal_year === requested)) return
@@ -56,6 +74,8 @@ useHotkey('escape', () => {
   if (showForm.value) showForm.value = false
   if (statusDialog.period) statusDialog.period = null
   if (showSettings.value) showSettings.value = false
+  if (startDialog.period) startDialog.period = null
+  if (deleteDialog.period) deleteDialog.period = null
 })
 
 const currentYear = new Date().getFullYear()
@@ -93,8 +113,27 @@ function defaultBounds(year: number): { fiscal_year: number, starts_on: string, 
       return { fiscal_year: year, starts_on: iso(start), ends_on: iso(end) }
     }
   }
+  // Bez navazujícího období rozhoduje nastavení firmy „Účetní rok začíná" (1 = kalendářní).
+  const month = supplierStore.currentSupplier?.fiscal_year_start_month ?? 1
+  if (month > 1 && month <= 12) {
+    const mm = String(month).padStart(2, '0')
+    const end = new Date(Date.UTC(year + 1, month - 1, 1))
+    end.setUTCDate(end.getUTCDate() - 1)
+    return { fiscal_year: year, starts_on: `${year}-${mm}-01`, ends_on: end.toISOString().slice(0, 10) }
+  }
   return { fiscal_year: year, starts_on: `${year}-01-01`, ends_on: `${year}-12-31` }
 }
+
+// Označení období = účetní rok firmy, do kterého patří počátek (server to vyžaduje).
+// U zkráceného prvního období hospodářského roku (vznik 1. 3., rok od srpna) je to
+// předchozí kalendářní rok.
+watch(() => form.starts_on, (startsOn) => {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(startsOn ?? '')
+  if (!m) return
+  const startMonth = supplierStore.currentSupplier?.fiscal_year_start_month ?? 1
+  const year = Number(m[1])
+  form.fiscal_year = startMonth > 1 && Number(m[2]) < startMonth ? year - 1 : year
+})
 
 async function save() {
   error.value = ''
@@ -112,14 +151,106 @@ async function save() {
   }
 }
 
-// ── Stavové přechody (F4 R2: schválit / zrušit schválení / znovuotevřít) ────
-type StatusAction = 'approve' | 'unapprove' | 'reopen'
+// ── Začátek prvního období (firma vzniklá v průběhu roku, § 3 ZoÚ) ─────────
+// Server dovolí posunout jen začátek nejstaršího otevřeného období; tlačítko se
+// proto ukazuje jen u něj.
+const firstPeriodId = computed(() => [...periods.value]
+  .sort((a, b) => String(a.starts_on).localeCompare(String(b.starts_on)))[0]?.id ?? null)
+
+function canChangeStart(p: ClosingPeriod): boolean {
+  return auth.canWrite('accounting.periods.manage') && p.id === firstPeriodId.value && p.status === 'open'
+}
+
+const startDialog = reactive({
+  period: null as ClosingPeriod | null,
+  starts_on: '',
+  saving: false,
+  error: '',
+})
+
+function openStartDialog(p: ClosingPeriod) {
+  startDialog.period = p
+  startDialog.starts_on = p.starts_on
+  startDialog.saving = false
+  startDialog.error = ''
+}
+
+function startError(e: any): string {
+  const err = e?.response?.data?.error
+  const key = `accounting.periods.start_errors.${err?.code}`
+  if (err?.code && te(key)) return t(key, { count: err.entries_count ?? 0, date: formatDate(err.first_entry_date ?? '') })
+  return localizedError(e) || t('common.error')
+}
+
+async function submitStartDialog() {
+  const p = startDialog.period
+  if (!p || startDialog.saving) return
+  startDialog.saving = true
+  startDialog.error = ''
+  try {
+    await accountingApi.updatePeriodStart(p.id, startDialog.starts_on, p.row_version)
+    startDialog.period = null
+    toast.success(t('common.saved'))
+    await load()
+  } catch (e: any) {
+    startDialog.error = startError(e)
+    if (e?.response?.data?.error?.code === 'version_conflict') await load()
+  } finally {
+    startDialog.saving = false
+  }
+}
+
+// ── Smazání omylem vzniklého období ─────────────────────────────────────────
+// Server posílá `deletable` jen u prázdného otevřeného období mimo souvislou řadu
+// (typicky rok před začátkem účetnictví založený zaúčtováním dokladu se starým datem).
+function canDelete(p: ClosingPeriod): boolean {
+  return auth.canWrite('accounting.periods.manage') && p.deletable === true
+}
+
+const deleteDialog = reactive({
+  period: null as ClosingPeriod | null,
+  busy: false,
+})
+
+function openDeleteDialog(p: ClosingPeriod) {
+  deleteDialog.period = p
+  deleteDialog.busy = false
+}
+
+function deleteError(e: any): string {
+  const err = e?.response?.data?.error
+  const key = `accounting.periods.delete_errors.${err?.code}`
+  if (err?.code && te(key)) return t(key, { count: err.entries_count ?? 0 })
+  return err?.message || t('common.error')
+}
+
+async function submitDelete() {
+  const p = deleteDialog.period
+  if (!p || deleteDialog.busy) return
+  deleteDialog.busy = true
+  try {
+    await accountingApi.deletePeriod(p.id, p.row_version)
+    toast.success(t('accounting.periods.deleted', { year: p.fiscal_year }))
+  } catch (e: any) {
+    toast.error(deleteError(e))
+  } finally {
+    deleteDialog.period = null
+    deleteDialog.busy = false
+    await load()
+  }
+}
+
+// ── Stavové přechody (F4 R2: schválit / znovuotevřít; schválení je konečné, API vrací approval_is_final) ────
+type StatusAction = 'approve' | 'reopen'
 
 const statusDialog = reactive({
   period: null as ClosingPeriod | null,
   action: 'approve' as StatusAction,
   reason: '',
   saving: false,
+  // Schválení odmítnuté kvůli podkladům kategorizace: dialog zůstane otevřený s hláškou
+  // a odkazem na místo, kde se podklady opraví (nastavení čistého obratu, počet zaměstnanců).
+  blockedMessage: null as string | null,
 })
 
 function openStatusDialog(p: ClosingPeriod, action: StatusAction) {
@@ -127,6 +258,7 @@ function openStatusDialog(p: ClosingPeriod, action: StatusAction) {
   statusDialog.action = action
   statusDialog.reason = ''
   statusDialog.saving = false
+  statusDialog.blockedMessage = null
 }
 
 function localizedError(e: any): string {
@@ -141,13 +273,12 @@ async function submitStatusDialog() {
   const p = statusDialog.period
   if (!p) return
   const needsReason = statusDialog.action !== 'approve'
-  if (needsReason && statusDialog.reason.trim().length < 10) {
+  if (needsReason && !statusDialog.reason.trim()) {
     toast.warning(t('accounting.closing.reopen.reason_required'))
     return
   }
   const target: ClosingPeriodStatus =
     statusDialog.action === 'approve' ? 'approved'
-    : statusDialog.action === 'unapprove' ? 'closed'
     : 'open'
   statusDialog.saving = true
   try {
@@ -160,9 +291,12 @@ async function submitStatusDialog() {
     statusDialog.period = null
     toast.success(t('common.saved'))
   } catch (e: any) {
+    const code = e?.response?.data?.error?.code
     if (e?.response?.status === 409) {
       toast.error(t('accounting.closing.errors.version_conflict'))
       statusDialog.period = null
+    } else if (code === 'statement_notes_not_frozen' || code === 'category_not_frozen') {
+      statusDialog.blockedMessage = localizedError(e) || t('common.error')
     } else {
       toast.error(localizedError(e) || t('common.error'))
     }
@@ -178,6 +312,7 @@ const showSettings = ref(false)
 const settings = ref<AccountingClosingSettings | null>(null)
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
+const settingsPeriodId = ref<number | null>(null)
 
 async function openSettings() {
   showSettings.value = true
@@ -212,6 +347,12 @@ async function saveSettings() {
       statutory_audit: settings.value.statutory_audit ? 1 : 0,
       manual_doc_series: settings.value.manual_doc_series ? 1 : 0,
       fx_reversal_at_open: settings.value.fx_reversal_at_open ? 1 : 0,
+      comparative_from_prior_year: settings.value.comparative_from_prior_year ? 1 : 0,
+      tax_authority_offset: settings.value.tax_authority_offset ? 1 : 0,
+      tax_authority_offset_from_year: settings.value.tax_authority_offset_from_year === null
+        || (settings.value.tax_authority_offset_from_year as unknown) === ''
+        || settings.value.tax_authority_offset_from_year === undefined
+        ? null : Number(settings.value.tax_authority_offset_from_year),
     })
     toast.success(t('common.saved'))
   } catch (e: any) {
@@ -272,7 +413,7 @@ function statusBadge(status: string): string {
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-100">
-            <tr v-for="p in periods" :key="p.id">
+            <tr v-for="p in periods" :key="p.id" :class="{ 'bg-warning-50': focusYear === p.fiscal_year }">
               <td class="px-3 py-2 font-semibold">
                 {{ p.fiscal_year }}
                 <!-- Období, které nezaložila účetní, ale automat (import historie,
@@ -294,19 +435,22 @@ function statusBadge(status: string): string {
                     class="text-xs px-2 py-1 rounded-md border border-primary-200 text-primary-600 hover:bg-primary-50 font-medium">
                     {{ p.status === 'approved' ? t('accounting.closing.detail_link') : t('accounting.closing.wizard_link') }}
                   </RouterLink>
+                  <button v-if="canChangeStart(p)" @click="openStartDialog(p)" data-test="period-change-start"
+                    class="cursor-pointer text-xs px-2 py-1 rounded-md border border-neutral-300 text-neutral-700 hover:bg-neutral-50 font-medium">
+                    {{ t('accounting.periods.change_start') }}
+                  </button>
                   <template v-if="auth.canWrite('accounting.periods.close')">
                     <button v-if="p.status === 'closed'" @click="openStatusDialog(p, 'approve')"
                       class="cursor-pointer text-xs px-2 py-1 rounded-md border border-warning-500/50 text-warning-600 hover:bg-warning-50 font-medium">
                       {{ t('accounting.closing.approve.button') }}
                     </button>
-                    <button v-if="p.status === 'closed'" @click="openStatusDialog(p, 'reopen')"
+                    <button v-if="p.status === 'closed' && !p.expired_reopen_deadline" @click="openStatusDialog(p, 'reopen')"
                       class="cursor-pointer text-xs px-2 py-1 rounded-md border border-warning-300 text-warning-600 hover:bg-warning-50 font-medium">
                       {{ t('accounting.closing.reopen.button') }}
                     </button>
-                    <button v-if="p.status === 'approved'" @click="openStatusDialog(p, 'unapprove')"
-                      class="cursor-pointer text-xs px-2 py-1 rounded-md border border-danger-300 text-danger-500 hover:bg-danger-50 font-medium">
-                      {{ t('accounting.closing.approve.revoke_button') }}
-                    </button>
+                    <span v-if="p.expired_reopen_deadline" class="text-xs text-neutral-500">
+                      {{ t('accounting.closing.reopen.expired', { date: formatDate(p.expired_reopen_deadline) }) }}
+                    </span>
                   </template>
                   <span v-if="p.status === 'approved'" class="text-xs text-neutral-400"
                     :title="t('accounting.closing.approve.locked_hint')">🔒</span>
@@ -315,6 +459,11 @@ function statusBadge(status: string): string {
                     class="text-xs px-2 py-1 rounded-md border border-success-200 text-success-700 hover:bg-success-50 font-medium">
                     {{ t('accounting.closing_package.title') }}
                   </RouterLink>
+                  <button v-if="canDelete(p)" type="button" data-test="period-delete" @click="openDeleteDialog(p)"
+                    class="cursor-pointer inline-flex items-center gap-1 whitespace-nowrap text-xs px-2 py-1 rounded-md border border-danger-200 text-danger-600 hover:bg-danger-50 font-medium">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+                    {{ t('accounting.periods.delete') }}
+                  </button>
                 </div>
               </td>
             </tr>
@@ -323,7 +472,7 @@ function statusBadge(status: string): string {
       </div>
       <!-- Mobile -->
       <div class="md:hidden divide-y divide-neutral-100">
-        <div v-for="p in periods" :key="`m-${p.id}`" class="p-3 space-y-2">
+        <div v-for="p in periods" :key="`m-${p.id}`" class="p-3 space-y-2" :class="{ 'bg-warning-50': focusYear === p.fiscal_year }">
           <div class="flex items-baseline justify-between gap-2">
             <span class="font-semibold text-lg">{{ p.fiscal_year }}</span>
             <span class="text-xs px-2 py-0.5 rounded font-medium" :class="statusBadge(p.status)">{{ statusLabel(p.status) }}</span>
@@ -335,29 +484,41 @@ function statusBadge(status: string): string {
               class="text-xs px-2 py-1 rounded-md border border-primary-200 text-primary-600 hover:bg-primary-50 font-medium">
               {{ p.status === 'approved' ? t('accounting.closing.detail_link') : t('accounting.closing.wizard_link') }}
             </RouterLink>
+            <button v-if="canChangeStart(p)" @click="openStartDialog(p)"
+              class="cursor-pointer text-xs px-2 py-1 rounded-md border border-neutral-300 text-neutral-700 hover:bg-neutral-50 font-medium">
+              {{ t('accounting.periods.change_start') }}
+            </button>
             <template v-if="auth.canWrite('accounting.periods.close')">
               <button v-if="p.status === 'closed'" @click="openStatusDialog(p, 'approve')"
                 class="cursor-pointer text-xs px-2 py-1 rounded-md border border-warning-500/50 text-warning-600 hover:bg-warning-50 font-medium">
                 {{ t('accounting.closing.approve.button') }}
               </button>
-              <button v-if="p.status === 'closed'" @click="openStatusDialog(p, 'reopen')"
+              <button v-if="p.status === 'closed' && !p.expired_reopen_deadline" @click="openStatusDialog(p, 'reopen')"
                 class="cursor-pointer text-xs px-2 py-1 rounded-md border border-warning-300 text-warning-600 hover:bg-warning-50 font-medium">
                 {{ t('accounting.closing.reopen.button') }}
               </button>
-              <button v-if="p.status === 'approved'" @click="openStatusDialog(p, 'unapprove')"
-                class="cursor-pointer text-xs px-2 py-1 rounded-md border border-danger-300 text-danger-500 hover:bg-danger-50 font-medium">
-                {{ t('accounting.closing.approve.revoke_button') }}
-              </button>
+              <span v-if="p.expired_reopen_deadline" class="text-xs text-neutral-500">
+                {{ t('accounting.closing.reopen.expired', { date: formatDate(p.expired_reopen_deadline) }) }}
+              </span>
             </template>
             <RouterLink v-if="auth.can('reports.export')"
               :to="{ name: 'accounting-closing-package', params: { id: p.id } }"
               class="text-xs px-2 py-1 rounded-md border border-success-200 text-success-700 hover:bg-success-50 font-medium">
               {{ t('accounting.closing_package.title') }}
             </RouterLink>
+            <button v-if="canDelete(p)" type="button" @click="openDeleteDialog(p)"
+              class="cursor-pointer inline-flex items-center gap-1 whitespace-nowrap text-xs px-2 py-1 rounded-md border border-danger-200 text-danger-600 hover:bg-danger-50 font-medium">
+              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+              {{ t('accounting.periods.delete') }}
+            </button>
           </div>
         </div>
       </div>
     </div>
+
+    <!-- Forma účetního zápisu (jednoduchý / složený od data); jediný nový prvek, který složená firma vidí. -->
+    <EntryFormSettings v-if="auth.canWrite('accounting.periods.manage')" class="mt-4"
+      :can-change="auth.isCompanyAdminRole" />
 
     <!-- Modal: nové období -->
     <div v-if="showForm" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
@@ -391,17 +552,63 @@ function statusBadge(status: string): string {
       </div>
     </div>
 
-    <!-- Modal: schválení / zrušení schválení / znovuotevření -->
+    <!-- Modal: začátek prvního období -->
+    <div v-if="startDialog.period" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+      <div class="bg-surface rounded-xl shadow-lg max-w-md w-full p-5" data-test="period-start-dialog">
+        <h3 class="text-lg font-semibold mb-3">{{ t('accounting.periods.change_start_title', { year: startDialog.period.fiscal_year }) }}</h3>
+        <p class="text-sm text-neutral-600 mb-3">{{ t('accounting.periods.change_start_hint') }}</p>
+        <div class="grid grid-cols-2 gap-3 mb-3">
+          <div>
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('accounting.periods.starts_on') }}</label>
+            <DateInput v-model="startDialog.starts_on" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('accounting.periods.ends_on') }}</label>
+            <div class="h-10 px-3 flex items-center text-sm text-neutral-500">{{ formatDate(startDialog.period.ends_on) }}</div>
+          </div>
+        </div>
+        <div v-if="startDialog.error" class="text-sm text-danger-500 mb-3">{{ startDialog.error }}</div>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button @click="startDialog.period = null" :class="btnOutline('neutral')">{{ t('common.cancel') }}</button>
+          <button @click="submitStartDialog" :disabled="startDialog.saving || !startDialog.starts_on" :class="btnFilled('primary')" data-test="period-start-save">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
+            {{ t('common.save') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <ConfirmDialog v-if="deleteDialog.period"
+      :title="t('accounting.periods.delete_title', { year: deleteDialog.period.fiscal_year })"
+      :message="t('accounting.periods.delete_text', { year: deleteDialog.period.fiscal_year })"
+      :confirm-label="t('accounting.periods.delete')" variant="danger" :busy="deleteDialog.busy"
+      @confirm="submitDelete" @cancel="deleteDialog.period = null" />
+
+    <!-- Modal: schválení / znovuotevření -->
     <div v-if="statusDialog.period" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
       <div class="bg-surface rounded-xl shadow-lg max-w-md w-full p-5">
         <h3 class="text-lg font-semibold mb-3">
-          {{ t(`accounting.closing.${statusDialog.action === 'reopen' ? 'reopen' : 'approve'}.${statusDialog.action === 'approve' ? 'confirm_title' : statusDialog.action === 'unapprove' ? 'revoke_title' : 'title'}`, { year: statusDialog.period.fiscal_year }) }}
+          {{ t(`accounting.closing.${statusDialog.action === 'reopen' ? 'reopen' : 'approve'}.${statusDialog.action === 'approve' ? 'confirm_title' : 'title'}`, { year: statusDialog.period.fiscal_year }) }}
         </h3>
         <p class="text-sm text-neutral-600 mb-3">
           <template v-if="statusDialog.action === 'approve'">{{ t('accounting.closing.approve.confirm_text_17_7') }}</template>
-          <template v-else-if="statusDialog.action === 'unapprove'">{{ t('accounting.closing.approve.revoke_text') }}</template>
           <template v-else>{{ t('accounting.closing.reopen.text') }}</template>
         </p>
+        <div v-if="statusDialog.blockedMessage" data-test="approve-blocked"
+          class="mb-3 rounded-md border border-warning-200 bg-warning-50 px-3 py-2 text-sm text-warning-800 space-y-2">
+          <p>{{ statusDialog.blockedMessage }}</p>
+          <div class="flex flex-wrap gap-2">
+            <RouterLink :to="{ path: '/admin/settings', query: { tab: 'accounting' }, hash: '#net-turnover' }"
+              :class="btnOutline('primary')" class="whitespace-nowrap" @click="statusDialog.period = null">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.settings" /></svg>
+              {{ t('accounting.closing.approve.fix_net_turnover') }}
+            </RouterLink>
+            <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" @click="statusDialog.period = null; openSettings()">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.user" /></svg>
+              {{ t('accounting.closing.approve.fix_employees') }}
+            </button>
+          </div>
+        </div>
         <div v-if="statusDialog.action !== 'approve'" class="mb-3">
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('accounting.closing.reopen.reason') }}</label>
           <textarea v-model="statusDialog.reason" rows="3"
@@ -428,10 +635,12 @@ function statusBadge(status: string): string {
         <div v-if="settingsLoading" class="text-sm text-neutral-500 py-4">{{ t('common.loading') }}</div>
         <template v-else-if="settings">
           <div class="space-y-2 mb-3">
+            <AverageEmployeesPanel :periods="periods" :initial-period-id="settingsPeriodId"
+              :can-write="auth.canWrite('accounting.periods.manage')" />
             <label class="block text-sm">
-              <span class="font-medium">{{ t('accounting.closing.settings.avg_employees') }}</span>
+              <span class="font-medium">{{ t('accounting.closing.settings.avg_employees') }}:</span>
               <input type="number" min="0" step="1" v-model.number="settings.avg_employees"
-                class="mt-1 w-32 h-9 px-2 border border-neutral-300 rounded-md text-sm" />
+                class="mt-1 ml-2 w-32 h-9 px-2 border border-neutral-300 rounded-md text-sm" />
               <span class="block text-xs text-neutral-500 mt-0.5">{{ t('accounting.closing.settings.avg_employees_hint') }}</span>
             </label>
             <label class="flex items-start gap-2 text-sm cursor-pointer">
@@ -448,6 +657,22 @@ function statusBadge(status: string): string {
               <input type="checkbox" v-model="settings.fx_reversal_at_open" class="mt-0.5" />
               <span>{{ t('accounting.closing.settings.fx_reversal_at_open') }}
                 <span class="block text-xs text-neutral-500">{{ t('accounting.closing.settings.fx_reversal_at_open_hint') }}</span></span>
+            </label>
+            <label class="flex items-start gap-2 text-sm cursor-pointer">
+              <input type="checkbox" v-model="settings.comparative_from_prior_year" class="mt-0.5" data-test="comparative-from-prior-year" />
+              <span>{{ t('accounting.closing.settings.comparative_from_prior_year') }}
+                <span class="block text-xs text-neutral-500">{{ t('accounting.closing.settings.comparative_from_prior_year_hint') }}</span></span>
+            </label>
+            <label class="flex items-start gap-2 text-sm cursor-pointer">
+              <input type="checkbox" v-model="settings.tax_authority_offset" class="mt-0.5" data-test="tax-authority-offset" />
+              <span>{{ t('accounting.closing.settings.tax_authority_offset') }}
+                <span class="block text-xs text-neutral-500">{{ t('accounting.closing.settings.tax_authority_offset_hint') }}</span></span>
+            </label>
+            <label v-if="settings.tax_authority_offset" class="flex flex-wrap items-center gap-2 text-sm pl-6">
+              {{ t('accounting.closing.settings.tax_authority_offset_from_year') }}
+              <input type="number" min="1900" max="2999" step="1" v-model.number="settings.tax_authority_offset_from_year"
+                :placeholder="t('accounting.closing.settings.tax_authority_offset_from_year_placeholder')"
+                class="w-28 h-9 px-2 border border-neutral-300 rounded-md text-sm" data-test="tax-authority-offset-from" />
             </label>
             <div class="text-sm pt-1 border-t border-neutral-100">
               <span class="block">{{ t('accounting.closing.settings.small_asset_accrual') }}

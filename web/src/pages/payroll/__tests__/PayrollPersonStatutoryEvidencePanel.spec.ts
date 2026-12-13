@@ -1,12 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PayrollStatutoryEvidence, PayrollStatutoryEvidenceRow } from '@/api/payroll'
 
 const mocks = vi.hoisted(() => ({
   statutoryEvidence: vi.fn(),
   saveStatutoryEvidence: vi.fn(),
-  employerSettings: vi.fn(),
+  onboardingDefaults: vi.fn(),
   commandRun: vi.fn(),
+  taxDeclarationStart: vi.fn(),
   canWrite: vi.fn(() => true),
   success: vi.fn(),
   error: vi.fn(),
@@ -16,8 +17,19 @@ vi.mock('@/api/payroll', () => ({
   payrollApi: {
     statutoryEvidence: mocks.statutoryEvidence,
     saveStatutoryEvidence: mocks.saveStatutoryEvidence,
-    employerSettings: mocks.employerSettings,
+    onboardingDefaults: mocks.onboardingDefaults,
     commandRun: mocks.commandRun,
+    taxDeclarationStart: mocks.taxDeclarationStart,
+  },
+}))
+
+// Sdělení pojišťovny zaměstnancem (§ 12 písm. b) zákona č. 48/1997 Sb.) má vlastní
+// API a vlastní spec; tady se jen zabrání skutečnému síťovému volání.
+vi.mock('@/api/payrollHealthInsurerNotices', () => ({
+  payrollHealthInsurerNoticesApi: {
+    list: () => Promise.resolve([]),
+    record: vi.fn(),
+    confirmationUrl: () => '/payroll/people/0/health-insurer-notices/0/confirmation',
   },
 }))
 
@@ -47,7 +59,10 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   }),
 }))
 
+import { defineComponent, h } from 'vue'
 import CountrySelect from '@/components/ui/CountrySelect.vue'
+import DateInput from '@/components/ui/DateInput.vue'
+import { providePersonCardSave, type PersonCardSaveRegistry } from '@/pages/payroll/personCardSave'
 import { resetDefaultHealthInsurerCode } from '@/composables/usePayrollDefaultInsurer'
 import PayrollPersonStatutoryEvidencePanel from '@/pages/payroll/PayrollPersonStatutoryEvidencePanel.vue'
 
@@ -120,7 +135,7 @@ function validatorRejection(
   if (section === 'tax_credit_claims') {
     const kind = value('credit_kind')
     if (kind === null
-      || !['taxpayer', 'disability-basic', 'disability-extended', 'ztp-p'].includes(kind)) {
+      || !['taxpayer', 'disability-basic', 'disability-extended', 'ztp-p', 'student', 'student-doctoral'].includes(kind)) {
       return 'Druh slevy musí být z číselníku.'
     }
     const verified = value('evidence_status') === 'verified'
@@ -172,6 +187,35 @@ function validatorRejection(
       return 'Doklad k volbě zaměstnavatele vyžaduje zvoleného zaměstnavatele.'
     }
   }
+  if (section === 'health_minimum_reductions') {
+    const reason = value('reason')
+    if (reason === null || ![
+      'state_insured', 'ztp_or_ztp_p', 'pension_age_without_pension',
+      'sickness_care_or_quarantine', 'osvc_minimum_advance', 'foster_reward_only',
+      'child_under_7_care', 'unverified',
+    ].includes(reason)) {
+      return 'Pole reason musí být z číselníku.'
+    }
+    if (reason === 'unverified' && value('evidence_reference') !== null) {
+      return 'Neověřená evidence redukce minima nesmí nést důkaz.'
+    }
+  }
+  if (section === 'health_other_employer_bases') {
+    const reference = value('employer_reference')
+    if (reference === null || !canonical.test(reference)) {
+      return 'Pole employer_reference musí být kanonická reference.'
+    }
+    const base = value('assessment_base_minor_units')
+    if (base === null || !/^\d+$/.test(base)) {
+      return 'Pole assessment_base_minor_units musí být celé číslo.'
+    }
+    const from = value('employment_from')
+    const to = value('employment_to')
+    if (from === null) return 'Pole employment_from musí být datum.'
+    if (to !== null && to < from) {
+      return 'Konec vztahu u jiného zaměstnavatele předchází jeho začátku.'
+    }
+  }
 
   return null
 }
@@ -190,13 +234,16 @@ function emptyEvidence(overrides: Partial<PayrollStatutoryEvidence> = {}): Payro
       social_discount_claims: [],
       health_coverages: [],
       health_month_evidence: [],
+      health_minimum_reductions: [],
+      health_other_employer_bases: [],
+      social_pension_age: [],
+      social_pensions: [],
     },
     other_employer_bases: [],
     blockers: [
       'tax_declaration_evidence_missing',
       'tax_residence_evidence_missing',
       'social_jurisdiction_evidence_missing',
-      'working_pensioner_discount_evidence_missing',
       'health_coverage_evidence_missing',
     ],
     ...overrides,
@@ -223,6 +270,10 @@ function filledEvidence(): PayrollStatutoryEvidence {
       social_discount_claims: [],
       health_coverages: [],
       health_month_evidence: [],
+      health_minimum_reductions: [],
+      health_other_employer_bases: [],
+      social_pension_age: [],
+      social_pensions: [],
     },
   })
 }
@@ -242,11 +293,21 @@ async function startEditing(canWrite = true) {
   return wrapper
 }
 
+/** Panel se otevírá k aktuálnímu měsíci; měsíční řádky mu musí odpovídat. */
+function currentMonthStart(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`
+}
+
 /** Poslední tělo poslané na server; test si z něj vezme jeden řádek sekce. */
 function savedRow(section: string, index = 0): PayrollStatutoryEvidenceRow {
   const [, payload] = mocks.saveStatutoryEvidence.mock.calls[0]!
   return payload.sections[section][index]
 }
+
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 describe('PayrollPersonStatutoryEvidencePanel', () => {
   beforeEach(() => {
@@ -255,14 +316,14 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     resetDefaultHealthInsurerCode()
     mocks.statutoryEvidence.mockResolvedValue(emptyEvidence())
     mocks.saveStatutoryEvidence.mockResolvedValue(filledEvidence())
-    mocks.employerSettings.mockResolvedValue({ default_health_insurer_code: '205' })
+    mocks.onboardingDefaults.mockResolvedValue({ default_health_insurer_code: '205' })
   })
 
-  it('pojmenuje konkrétně, co chybí, a co se stane, když to zůstane nevyplněné', async () => {
+  it('u prázdné evidence pojmenuje chybějící údaje a odliší neuplatněné slevy a výjimky', async () => {
     const wrapper = await mounted()
 
     const blockers = wrapper.get('[data-test="statutory-evidence-blockers"]')
-    expect(blockers.findAll('li')).toHaveLength(5)
+    expect(blockers.findAll('li')).toHaveLength(4)
     expect(blockers.text()).toContain(
       'payroll.people.statutory_evidence.blocker.tax_declaration_evidence_missing',
     )
@@ -270,6 +331,37 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
       'payroll.people.statutory_evidence.blockers_consequence',
     )
     expect(wrapper.find('[data-test="statutory-evidence-complete"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="current-tax_credit_claims"]').text())
+      .toContain('payroll.people.statutory_evidence.current_none_claimed')
+    expect(wrapper.get('[data-test="history-tax_credit_claims"]').attributes('open'))
+      .toBeUndefined()
+    expect(wrapper.get('[data-test="current-health_minimum_reductions"]').text())
+      .toContain('payroll.people.statutory_evidence.current_no_exemption')
+    expect(wrapper.get('[data-test="history-health_minimum_reductions"]').attributes('open'))
+      .toBeUndefined()
+    // Nápověda vysvětluje, které výjimky existují a co výpočet odvodí sám.
+    expect(wrapper.get('[data-test="section-health_minimum_reductions"]').text())
+      .toContain('payroll.people.statutory_evidence.section_hint.health_minimum_reductions')
+    expect(wrapper.get('[data-test="current-social_discount_claims"]').text())
+      .toContain('payroll.people.statutory_evidence.current_discount_not_claimed')
+    expect(wrapper.get('[data-test="current-social_discount_claims"]').text())
+      .not.toContain('payroll.people.statutory_evidence.current_missing')
+  })
+
+  it('u prohlášení se začátkem v rozporu s § 38k ZDP ukáže upozornění, ne blokátor', async () => {
+    const evidence = filledEvidence()
+    evidence.derived = {
+      taxpayer_credit: true,
+      tax_declaration_checks: [{ id: 5, legal_from: '2026-02-01', basis: 'following_month', warning: 'earlier_than_allowed' }],
+    }
+    mocks.statutoryEvidence.mockResolvedValue(evidence)
+    const wrapper = await startEditing()
+
+    expect(wrapper.get('[data-test="declaration-check-0"]').text())
+      .toContain('payroll.people.statutory_evidence.declaration_check.earlier_than_allowed')
+    expect(wrapper.find('[data-test="issues-tax_declarations-0"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="section-tax_declarations"]').text())
+      .toContain('payroll.people.statutory_evidence.section_hint.tax_declarations')
   })
 
   it('má jediné společné Uložit, žádné tlačítko na jednotlivý záznam', async () => {
@@ -320,8 +412,11 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     expect(wrapper.find('[data-test="statutory-evidence-save"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="section-tax_declarations"]').element
       .contains(document.activeElement)).toBe(true)
-    // V editaci už tlačítko u sekce nepřekáží — režim je zapnutý pro celý panel.
+    // V editaci už tlačítko u sekce nepřekáží…
     expect(wrapper.find('[data-test="edit-tax_declarations"]').exists()).toBe(false)
+    // …a ostatní sekce zůstávají zamčené: „Upravit" otevírá jen tu jednu.
+    expect(wrapper.find('[data-test="add-first-tax_residences"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="inline-bar-tax_residences"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -329,8 +424,7 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     mocks.statutoryEvidence.mockResolvedValue(filledEvidence())
     const wrapper = await mounted()
 
-    await wrapper.get('[data-test="edit-tax_residences"]').trigger('click')
-    await wrapper.get('[data-test="add-tax_residences"]').trigger('click')
+    await wrapper.get('[data-test="add-first-tax_residences"]').trigger('click')
 
     expect(wrapper.findAll('[data-test="statutory-evidence-save"]')).toHaveLength(1)
     expect(wrapper.findAll('[data-test^="save-"]')).toHaveLength(0)
@@ -341,6 +435,8 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     expect(mocks.saveStatutoryEvidence).toHaveBeenCalledTimes(1)
     expect(savedRow('tax_residences')).toMatchObject({ residence: 'czech-resident' })
     expect(mocks.success).toHaveBeenCalled()
+    // UI-24: karta osoby po uložení přepočítá bannery chybějících údajů.
+    expect(wrapper.emitted('saved')).toHaveLength(1)
   })
 
   it('otevřená sekce s uzavřenou historií dál drží pravidlo o nové verzi', async () => {
@@ -381,6 +477,7 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
       'social_discount_claims',
       'health_coverages',
       'health_month_evidence',
+      'health_minimum_reductions',
     ]) {
       await wrapper.get(`[data-test="add-${section}"]`).trigger('click')
     }
@@ -466,8 +563,17 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
    * proto nesmí platit přes celou sekci, jinak by souběh nešlo uložit.
    */
   it('dvě slevy různého druhu můžou platit současně', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      sections: {
+        ...emptyEvidence().sections,
+        tax_credit_claims: [{
+          id: 8, row_version: 1, credit_kind: 'taxpayer', evidence_status: 'verified',
+          evidence_reference: null, evidence_note: null,
+          effective_from: currentMonthStart(), effective_to: null,
+        }],
+      },
+    }))
     const wrapper = await startEditing()
-    await wrapper.get('[data-test="add-tax_credit_claims"]').trigger('click')
     await wrapper.get('[data-test="add-tax_credit_claims"]').trigger('click')
 
     // Táž dvojice ve stejném druhu je chyba — tu pravidlo dál hlídá.
@@ -485,13 +591,15 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     expect(savedRow('tax_credit_claims', 1)).toMatchObject({ credit_kind: 'ztp-p' })
   })
 
-  it('nevyplněné slevy nehlásí chybějící údaj — neuplatnit žádnou je běžný stav', async () => {
+  it('podepsané prohlášení ukáže slevu na poplatníka i bez řádku nároku (UI-14)', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      derived: { taxpayer_credit: true },
+    }))
     const wrapper = await mounted()
 
-    expect(wrapper.get('[data-test="current-tax_credit_claims"]').text())
-      .toContain('payroll.people.statutory_evidence.current_none_claimed')
-    expect(wrapper.get('[data-test="history-tax_credit_claims"]').attributes('open'))
-      .toBeUndefined()
+    const current = wrapper.get('[data-test="current-tax_credit_claims"]').text()
+    expect(current).toContain('payroll.people.statutory_evidence.derived_taxpayer_credit')
+    expect(current).not.toContain('payroll.people.statutory_evidence.current_none_claimed')
   })
 
   it('pojišťovnu vezme přednostně z historie osoby, ne z nastavení zaměstnavatele', async () => {
@@ -697,6 +805,98 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     expect(payload.sections.health_coverages).toEqual([])
   })
 
+  /*
+   * Formulář dřív předvyplnil „Platí od" prvním neuzavřeným měsícem a den
+   * podpisu ho nezměnil. Měsíc teď odvodí server (§ 38k ZDP) a formulář ho
+   * dosadí a vysvětlí; pravidlo se ve frontendu neopisuje.
+   */
+  function dateInput(wrapper: Awaited<ReturnType<typeof startEditing>>, testId: string) {
+    const found = wrapper.findAllComponents(DateInput)
+      .find(component => component.find(`[data-test="${testId}"]`).exists())
+    expect(found, testId).toBeDefined()
+    return found!
+  }
+
+  it('den podpisu prohlášení určí „Platí od" podle odpovědi serveru a vysvětlí proč', async () => {
+    mocks.taxDeclarationStart.mockResolvedValue({
+      signed_on: '2027-01-10',
+      tax_year: 2026,
+      legal_from: '2026-12-01',
+      basis: 'employment_start',
+      entry: '2026-12-15',
+      open_from: '2026-12-01',
+      frozen: false,
+      frozen_through: null,
+    })
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-tax_declarations"]').trigger('click')
+    await wrapper.get('[data-test="tax_declarations-0-status"]').setValue('signed')
+    expect(mocks.taxDeclarationStart).not.toHaveBeenCalled()
+
+    dateInput(wrapper, 'tax_declarations-0-signed_on').vm.$emit('change', '2027-01-10')
+    await flushPromises()
+
+    expect(mocks.taxDeclarationStart).toHaveBeenCalledWith(17, '2027-01-10')
+    expect(dateInput(wrapper, 'tax_declarations-0-effective_from').props('modelValue')).toBe('2026-12-01')
+    const explanation = wrapper.get('[data-test="declaration-start-0"]').text()
+    expect(explanation).toContain('payroll.people.statutory_evidence.declaration_start.employment_start')
+    expect(wrapper.find('[data-test="declaration-start-frozen-0"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="declaration-closed-period-0"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="statutory-evidence-save"]').trigger('click')
+    await flushPromises()
+    expect(savedRow('tax_declarations')).toMatchObject({
+      status: 'signed',
+      signed_on: '2027-01-10',
+      effective_from: '2026-12-01',
+    })
+  })
+
+  it('zákonný měsíc uzavřený schválenou mzdou předvyplní první otevřený a ruční přepis do uzavřeného období upozorní na opravu běhu', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({ frozen_through: '2027-01-31' }))
+    mocks.taxDeclarationStart.mockResolvedValue({
+      signed_on: '2027-01-10',
+      tax_year: 2026,
+      legal_from: '2026-12-01',
+      basis: 'employment_start',
+      entry: '2026-12-15',
+      open_from: '2027-02-01',
+      frozen: true,
+      frozen_through: '2027-01-31',
+    })
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-tax_declarations"]').trigger('click')
+    await wrapper.get('[data-test="tax_declarations-0-status"]').setValue('signed')
+    dateInput(wrapper, 'tax_declarations-0-signed_on').vm.$emit('change', '2027-01-10')
+    await flushPromises()
+
+    expect(dateInput(wrapper, 'tax_declarations-0-effective_from').props('modelValue')).toBe('2027-02-01')
+    expect(wrapper.get('[data-test="declaration-start-frozen-0"]').text())
+      .toContain('payroll.people.statutory_evidence.declaration_start.frozen')
+    expect(wrapper.find('[data-test="declaration-closed-period-0"]').exists()).toBe(false)
+
+    // Účetní začátek ručně přepíše do uzavřeného prosince.
+    dateInput(wrapper, 'tax_declarations-0-effective_from').vm.$emit('update:modelValue', '2026-12-01')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="declaration-closed-period-0"]').text())
+      .toContain('payroll.people.statutory_evidence.declaration_start.closed_period')
+  })
+
+  it('selhání dotazu na začátek prohlášení nechá „Platí od" beze změny', async () => {
+    mocks.taxDeclarationStart.mockRejectedValue(new Error('network'))
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-tax_declarations"]').trigger('click')
+    await wrapper.get('[data-test="tax_declarations-0-status"]').setValue('signed')
+    const before = dateInput(wrapper, 'tax_declarations-0-effective_from').props('modelValue')
+
+    dateInput(wrapper, 'tax_declarations-0-signed_on').vm.$emit('change', '2027-01-10')
+    await flushPromises()
+
+    expect(dateInput(wrapper, 'tax_declarations-0-effective_from').props('modelValue')).toBe(before)
+    expect(wrapper.find('[data-test="declaration-start-0"]').exists()).toBe(false)
+  })
+
   it('nabídka důvodů se řídí zvoleným stavem, ne jen názvem pole', async () => {
     const wrapper = await startEditing()
     await wrapper.get('[data-test="add-tax_declarations"]').trigger('click')
@@ -774,6 +974,26 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
       wrapper.get('[data-test="tax_declarations-0-effective_to"]').attributes('disabled'),
     ).toBeUndefined()
     expect(wrapper.find('[data-test="statutory-evidence-frozen"]').exists()).toBe(true)
+  })
+
+  it('rezidenci zadanou jen na měsíc brigády neoznačí jako nezadanou', async () => {
+    const evidence = filledEvidence()
+    evidence.sections.tax_residences = [{
+      id: 23,
+      row_version: 1,
+      residence: 'czech-resident',
+      country_code: 'CZ',
+      effective_from: '2026-02-01',
+      effective_to: '2026-02-28',
+      evidence_reference: null,
+      evidence_note: null,
+    }]
+    mocks.statutoryEvidence.mockResolvedValue(evidence)
+    const wrapper = await mounted()
+
+    const current = wrapper.get('[data-test="current-tax_residences"]').text()
+    expect(current).toContain('payroll.people.statutory_evidence.current_ended')
+    expect(current).not.toContain('payroll.people.statutory_evidence.current_missing')
   })
 
   it('ukáže nahoře, co u sekce teď platí a od kdy', async () => {
@@ -905,6 +1125,457 @@ describe('PayrollPersonStatutoryEvidencePanel', () => {
     await flushPromises()
     await mounted()
 
-    expect(mocks.employerSettings).toHaveBeenCalledTimes(1)
+    expect(mocks.onboardingDefaults).toHaveBeenCalledTimes(1)
+  })
+
+  /**
+   * Výjimky z minima ZP (§ 3 odst. 8 a 9 z. 592/1992) dřív na kartě osoby
+   * vůbec nebyly, mzda pak dorovnávala pojistné do minima, které se nedluží.
+   */
+  it('výjimku z minima zdravotního pojištění jde zadat s přesným dnem, důvodem a dokladem', async () => {
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-health_minimum_reductions"]').trigger('click')
+
+    const reasons = wrapper.get('[data-test="health_minimum_reductions-0-reason"]')
+      .findAll('option').map(option => option.attributes('value'))
+    expect(reasons).toContain('state_insured')
+    expect(reasons).toContain('ztp_or_ztp_p')
+    expect(reasons).toContain('osvc_minimum_advance')
+
+    await wrapper.get('[data-test="health_minimum_reductions-0-reason"]').setValue('ztp_or_ztp_p')
+    // Výjimka začíná uprostřed měsíce. Minimum se krátí po dnech, takže to
+    // formulář nesmí hlásit jako chybu „jen celé měsíce".
+    await wrapper.get('[data-test="health_minimum_reductions-0-effective_from"]').setValue('2026-08-10')
+    await flushPromises()
+    expect(wrapper.find('[data-test="issues-health_minimum_reductions-0"]').exists()).toBe(false)
+    expect(
+      wrapper.get('[data-test="health_minimum_reductions-0-evidence_reference-reason"]')
+        .findAll('option').map(option => option.attributes('value')),
+    ).toEqual(['', 'minimum:ztp-card', 'custom'])
+    await wrapper.get('[data-test="health_minimum_reductions-0-evidence_reference-reason"]')
+      .setValue('minimum:ztp-card')
+
+    await wrapper.get('[data-test="statutory-evidence-save"]').trigger('click')
+    await flushPromises()
+
+    const row = savedRow('health_minimum_reductions')
+    expect(row).toMatchObject({
+      reason: 'ztp_or_ztp_p',
+      evidence_reference: 'minimum:ztp-card',
+      effective_from: '2026-08-10',
+      effective_to: null,
+    })
+    expect(validatorRejection('health_minimum_reductions', row)).toBeNull()
+  })
+
+  it('neověřenou výjimku ukáže jako blokující stav', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      blockers: ['health_minimum_reduction_unverified'],
+      sections: {
+        ...emptyEvidence().sections,
+        health_minimum_reductions: [{
+          id: 3, row_version: 1, reason: 'unverified', evidence_reference: null,
+          evidence_note: null, effective_from: '2026-08-01', effective_to: null,
+        }],
+      },
+    }))
+    const wrapper = await mounted()
+
+    expect(wrapper.get('[data-test="statutory-evidence-blockers"]').text())
+      .toContain('payroll.people.statutory_evidence.blocker.health_minimum_reduction_unverified')
+    expect(wrapper.get('[data-test="history-health_minimum_reductions"]').attributes('open'))
+      .toBeDefined()
+  })
+
+  it('základ u jiného zaměstnavatele zadá v korunách, uloží v haléřích a hned ho nabídne jako plátce doplatku', async () => {
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-health_other_employer_bases"]').trigger('click')
+
+    const issues = wrapper.get('[data-test="issues-health_other_employer_bases-0"]').text()
+    expect(issues).toContain('payroll.people.statutory_evidence.issue.reference_required')
+    expect(issues).toContain('payroll.people.statutory_evidence.issue.amount_required')
+
+    await wrapper.get('[data-test="health_other_employer_bases-0-employer_reference"]')
+      .setValue('zamestnavatel:firma-b')
+    await wrapper.get('[data-test="health_other_employer_bases-0-assessment_base_minor_units"]')
+      .setValue('15 000,50')
+    expect(wrapper.find('[data-test="issues-health_other_employer_bases-0"]').exists()).toBe(false)
+
+    // Volba plátce doplatku vidí základ zapsaný ve stejné úpravě.
+    await wrapper.get('[data-test="add-health_month_evidence"]').trigger('click')
+    const employers = wrapper.get('[data-test="health_month_evidence-0-selected_top_up_employer_reference"]')
+      .findAll('option').map(option => option.attributes('value'))
+    expect(employers).toContain('zamestnavatel:firma-b')
+    await wrapper.get('[data-test="health_month_evidence-0-selected_top_up_employer_reference"]')
+      .setValue('zamestnavatel:firma-b')
+
+    await wrapper.get('[data-test="statutory-evidence-save"]').trigger('click')
+    await flushPromises()
+
+    const base = savedRow('health_other_employer_bases')
+    expect(base).toMatchObject({
+      employer_reference: 'zamestnavatel:firma-b',
+      assessment_base_minor_units: '1500050',
+      period_start: currentMonthStart(),
+      employment_from: currentMonthStart(),
+    })
+    expect(validatorRejection('health_other_employer_bases', base)).toBeNull()
+    expect(savedRow('health_month_evidence')).toMatchObject({
+      selected_top_up_employer_reference: 'zamestnavatel:firma-b',
+    })
+  })
+
+  it('neplatnou částku pojmenuje a uložení zablokuje, místo tiché nuly', async () => {
+    const wrapper = await startEditing()
+    await wrapper.get('[data-test="add-health_other_employer_bases"]').trigger('click')
+    await wrapper.get('[data-test="health_other_employer_bases-0-employer_reference"]')
+      .setValue('zamestnavatel:firma-b')
+    await wrapper.get('[data-test="health_other_employer_bases-0-assessment_base_minor_units"]')
+      .setValue('15,000,5')
+
+    expect(wrapper.get('[data-test="issues-health_other_employer_bases-0"]').text())
+      .toContain('payroll.people.statutory_evidence.issue.amount_invalid')
+    // Rozepsaný text zůstane, ať je vidět, co opravit.
+    expect(
+      (wrapper.get('[data-test="health_other_employer_bases-0-assessment_base_minor_units"]')
+        .element as HTMLInputElement).value,
+    ).toBe('15,000,5')
+
+    await wrapper.get('[data-test="statutory-evidence-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.saveStatutoryEvidence).not.toHaveBeenCalled()
+  })
+
+  it('uložený základ ukáže v přehledu s částkou', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      sections: {
+        ...emptyEvidence().sections,
+        health_other_employer_bases: [{
+          id: 4, row_version: 1, period_start: currentMonthStart(),
+          employer_reference: 'zamestnavatel:firma-b', assessment_base_minor_units: 1_500_000,
+          employment_from: '2026-01-01', employment_to: null, evidence_reference: null,
+          evidence_note: null,
+        }],
+      },
+    }))
+    const wrapper = await mounted()
+
+    const current = wrapper.get('[data-test="current-health_other_employer_bases"]').text()
+    expect(current).toContain('zamestnavatel:firma-b')
+    expect(current).toMatch(/15\s000/)
+  })
+})
+
+/**
+ * Hlášení účetní (1. 10. 2026): po kliknutí na „Upravit" u prázdné sekce se
+ * „jakoby nic nestalo", a kdo přidal záznam, viděl pod ním jen další „Přidat
+ * záznam" a změnu neuložil, protože Uložit bylo jen ve společné liště dole.
+ */
+describe('PayrollPersonStatutoryEvidencePanel — přidání a uložení v sekci', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.canWrite.mockReturnValue(true)
+    resetDefaultHealthInsurerCode()
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence())
+    mocks.saveStatutoryEvidence.mockResolvedValue(filledEvidence())
+    mocks.onboardingDefaults.mockResolvedValue({ default_health_insurer_code: '205' })
+    // happy-dom scroll neumí; doskok ho volá a v prohlížeči ho má.
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  function mountOnCard(onRegistry: (registry: PersonCardSaveRegistry) => void) {
+    const Card = defineComponent({
+      setup() {
+        onRegistry(providePersonCardSave())
+        return () => h(PayrollPersonStatutoryEvidencePanel, { personId: 17, canWrite: true })
+      },
+    })
+    return mount(Card, { attachTo: document.body })
+  }
+
+  it('prázdná sekce nabízí rovnou Přidat záznam a otevře formulář jen v ní', async () => {
+    const wrapper = await mounted(true, true)
+
+    expect(wrapper.find('[data-test="edit-health_coverages"]').exists()).toBe(false)
+    const add = wrapper.get('[data-test="add-first-health_coverages"]')
+    // Chybějící údaj: hlavní akce, plné tlačítko.
+    expect(add.classes()).toContain('bg-primary-600')
+
+    await add.trigger('click')
+    await flushPromises()
+
+    const insurer = wrapper.get('[data-test="health_coverages-0-insurer_code"]')
+    expect(insurer.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(insurer.element)
+    expect(wrapper.get('[data-test="section-health_coverages"]').attributes('data-editing'))
+      .toBe('true')
+    // Ostatní sekce zůstávají zavřené.
+    expect(wrapper.find('[data-test="add-first-tax_declarations"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="inline-bar-tax_declarations"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('nový záznam prázdné sekce platí od měsíce nástupu', async () => {
+    const wrapper = mount(PayrollPersonStatutoryEvidencePanel, {
+      props: { personId: 17, canWrite: true, employmentStartOn: '2026-03-15' },
+    })
+    await flushPromises()
+    await wrapper.get('[data-test="add-first-health_coverages"]').trigger('click')
+    await wrapper.get('[data-test="inline-save-health_coverages"]').trigger('click')
+    await flushPromises()
+
+    expect(savedRow('health_coverages')).toMatchObject({ effective_from: '2026-03-01' })
+  })
+
+  it('doskok z varování otevře nový záznam a kurzor postaví do pojišťovny', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wrapper = await mounted(true, true)
+
+    const revealed = await (wrapper.vm as unknown as {
+      revealSection: (key: string) => Promise<boolean>
+    }).revealSection('health_coverages')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(450)
+
+    expect(revealed).toBe(true)
+    const insurer = wrapper.get('[data-test="health_coverages-0-insurer_code"]')
+    expect(insurer.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(insurer.element)
+    expect(wrapper.find('[data-test="inline-bar-health_coverages"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('doskok před dokončením načtení počká na data', async () => {
+    let resolve: (value: PayrollStatutoryEvidence) => void = () => {}
+    mocks.statutoryEvidence.mockReturnValue(new Promise((done) => { resolve = done }))
+    const wrapper = mount(PayrollPersonStatutoryEvidencePanel, {
+      props: { personId: 17, canWrite: true },
+      attachTo: document.body,
+    })
+    await (wrapper.vm as unknown as {
+      revealSection: (key: string) => Promise<boolean>
+    }).revealSection('health_coverages')
+    resolve(emptyEvidence())
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="health_coverages-0-insurer_code"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('rozpracovaný záznam má Uložit přímo pod sebou a další přidání až po uložení', async () => {
+    const wrapper = await mounted()
+    await wrapper.get('[data-test="add-first-tax_declarations"]').trigger('click')
+
+    expect(wrapper.find('[data-test="add-tax_declarations"]').exists()).toBe(false)
+    const save = wrapper.get('[data-test="inline-save-tax_declarations"]')
+    // Předvyplněný záznam je hned platný, Uložit je hlavní krok.
+    expect(save.classes()).toContain('bg-primary-600')
+
+    await save.trigger('click')
+    await flushPromises()
+
+    expect(mocks.saveStatutoryEvidence).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="inline-bar-tax_declarations"]').exists()).toBe(false)
+    // Po uložení je vidět, co se uložilo, a nabídne se další záznam.
+    expect(wrapper.get('[data-test="history-tax_declarations"]').attributes('open')).toBeDefined()
+    expect(wrapper.get('[data-test="add-tax_declarations"]').text())
+      .toContain('payroll.people.statutory_evidence.add_another')
+  })
+
+  it('neúplný záznam nechá Uložit jen obrysové a pojmenuje, co chybí', async () => {
+    const wrapper = await mounted()
+    await wrapper.get('[data-test="add-first-health_other_employer_bases"]').trigger('click')
+
+    const save = wrapper.get('[data-test="inline-save-health_other_employer_bases"]')
+    expect(save.classes()).not.toContain('bg-primary-600')
+    expect(wrapper.get('[data-test="inline-bar-health_other_employer_bases"]').text())
+      .toContain('payroll.people.statutory_evidence.inline_unsaved_incomplete')
+  })
+
+  it('Zahodit vrátí jen tu sekci a zavře její úpravy', async () => {
+    const wrapper = await mounted()
+    await wrapper.get('[data-test="add-first-tax_declarations"]').trigger('click')
+    await wrapper.get('[data-test="add-first-tax_residences"]').trigger('click')
+
+    await wrapper.get('[data-test="inline-discard-tax_declarations"]').trigger('click')
+
+    expect(wrapper.find('[data-test="tax_declarations-0-status"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="inline-bar-tax_declarations"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="inline-save-tax_residences"]').exists()).toBe(true)
+  })
+
+  it('na kartě volá Uložit pod sekcí totéž společné uložení jako lišta dole', async () => {
+    let registry: PersonCardSaveRegistry | null = null
+    const wrapper = mountOnCard((value) => { registry = value })
+    await flushPromises()
+    const saveAll = vi.spyOn(registry!, 'saveAll')
+
+    await wrapper.get('[data-test="add-first-health_coverages"]').trigger('click')
+    // Lišta karty jmenuje konkrétní blok, ne celou evidenci.
+    expect(registry!.dirtySections.value.map(section => section.label()))
+      .toEqual(['payroll.people.statutory_evidence.section.health_coverages'])
+    // Na kartě panel vlastní Uložit dole nekreslí.
+    expect(wrapper.find('[data-test="statutory-evidence-save"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="inline-save-health_coverages"]').trigger('click')
+    await flushPromises()
+
+    expect(saveAll).toHaveBeenCalledTimes(1)
+    expect(mocks.saveStatutoryEvidence).toHaveBeenCalledTimes(1)
+    expect(registry!.hasChanges.value).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('zastavené uložení ohlásí karta stejně, ať ho spustí kterákoli lišta', async () => {
+    mocks.saveStatutoryEvidence.mockRejectedValue(new Error('x'))
+    const onStopped = vi.fn()
+    const Card = defineComponent({
+      setup() {
+        providePersonCardSave({ onStopped })
+        return () => h(PayrollPersonStatutoryEvidencePanel, { personId: 17, canWrite: true })
+      },
+    })
+    const wrapper = mount(Card)
+    await flushPromises()
+    await wrapper.get('[data-test="add-first-tax_declarations"]').trigger('click')
+    await wrapper.get('[data-test="inline-save-tax_declarations"]').trigger('click')
+    await flushPromises()
+
+    expect(onStopped).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="inline-error-tax_declarations"]').exists()).toBe(true)
+  })
+
+  it('bloky seskupí pod nadpisy Daň, Sociální a Zdravotní pojištění', async () => {
+    const wrapper = await mounted()
+
+    expect(wrapper.get('[data-test="group-tax"]').find('[data-test="section-tax_residences"]').exists())
+      .toBe(true)
+    expect(wrapper.get('[data-test="group-social"]').find('[data-test="section-social_jurisdictions"]').exists())
+      .toBe(true)
+    expect(wrapper.get('[data-test="group-health"]').find('[data-test="section-health_coverages"]').exists())
+      .toBe(true)
+    expect(wrapper.find('[data-test="group-other"]').exists()).toBe(false)
+  })
+})
+
+describe('PayrollPersonStatutoryEvidencePanel — výchozí záznamy jedním potvrzením', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.canWrite.mockReturnValue(true)
+    resetDefaultHealthInsurerCode()
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence())
+    mocks.onboardingDefaults.mockResolvedValue({ default_health_insurer_code: '205' })
+  })
+
+  it('u chybějící evidence nabídne doplnění pro tuto osobu od měsíce nástupu', async () => {
+    const wrapper = mount(PayrollPersonStatutoryEvidencePanel, {
+      props: { personId: 17, canWrite: true, employmentStartOn: '2020-03-15' },
+      global: { stubs: { PayrollStatutoryBulkDefaultsDialog: { name: 'PayrollStatutoryBulkDefaultsDialog', props: ['effectiveOn', 'employeeIds'], template: '<div data-test="defaults-dialog" />' } } },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-test="statutory-evidence-defaults"]').trigger('click')
+    const dialog = wrapper.getComponent({ name: 'PayrollStatutoryBulkDefaultsDialog' })
+    expect(dialog.props('employeeIds')).toEqual([17])
+    expect(dialog.props('effectiveOn')).toBe('2020-03-01')
+  })
+
+  /* Q8-48: u budoucího nástupu hlásila evidence k dnešku chybějící údaje. */
+  it('u budoucího nástupu vyhodnocuje evidenci k datu nástupu', async () => {
+    const future = new Date()
+    future.setMonth(future.getMonth() + 3)
+    const start = `${future.getFullYear()}-${String(future.getMonth() + 1).padStart(2, '0')}-15`
+    mount(PayrollPersonStatutoryEvidencePanel, {
+      props: { personId: 17, canWrite: true, employmentStartOn: start },
+    })
+    await flushPromises()
+    expect(mocks.statutoryEvidence.mock.calls[0]?.[1]).toBe(start)
+  })
+
+  it('bez oprávnění k zápisu doplnění nenabízí', async () => {
+    const wrapper = mount(PayrollPersonStatutoryEvidencePanel, { props: { personId: 17, canWrite: false } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="statutory-evidence-defaults"]').exists()).toBe(false)
+  })
+})
+
+/**
+ * Důchodové údaje: zdroj kódu D a odečtených dob v ELDP i JMHZ. Den dosažení
+ * věku se jen NABÍZÍ z data narození, zapisuje ho účetní.
+ */
+describe('PayrollPersonStatutoryEvidencePanel — důchodové údaje', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.canWrite.mockReturnValue(true)
+    resetDefaultHealthInsurerCode()
+    mocks.saveStatutoryEvidence.mockResolvedValue(filledEvidence())
+    mocks.onboardingDefaults.mockResolvedValue({ default_health_insurer_code: '205' })
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  it('nabídnutý den dosažení důchodového věku předvyplní nový záznam', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      derived: { taxpayer_credit: false, pension_age_suggestion: '2027-11-30' },
+    }))
+    const wrapper = await mounted()
+
+    expect(wrapper.get('[data-test="pension-age-suggestion"]').text())
+      .toContain('payroll.people.statutory_evidence.pension_age_suggestion')
+    await wrapper.get('[data-test="add-first-social_pension_age"]').trigger('click')
+    // Jediný záznam bez konce platnosti.
+    expect(wrapper.find('[data-test="social_pension_age-0-effective_to"]').exists()).toBe(false)
+    await wrapper.get('[data-test="inline-save-social_pension_age"]').trigger('click')
+    await flushPromises()
+
+    expect(savedRow('social_pension_age')).toMatchObject({
+      effective_from: '2027-11-30',
+      effective_to: null,
+      basis: 'statutory_table',
+    })
+  })
+
+  it('bez jednoznačného výpočtu den nepředvyplní a uložení zablokuje', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      derived: { taxpayer_credit: false, pension_age_suggestion: null },
+    }))
+    const wrapper = await mounted()
+
+    expect(wrapper.get('[data-test="pension-age-suggestion"]').text())
+      .toContain('payroll.people.statutory_evidence.pension_age_no_suggestion')
+    await wrapper.get('[data-test="add-first-social_pension_age"]').trigger('click')
+    await wrapper.get('[data-test="inline-save-social_pension_age"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.saveStatutoryEvidence).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="issues-social_pension_age-0"]').text())
+      .toContain('payroll.people.statutory_evidence.issue.period_required')
+  })
+
+  it('předčasnost se nabízí jen u starobního důchodu a zmrazení důchod nezamyká', async () => {
+    mocks.statutoryEvidence.mockResolvedValue(emptyEvidence({
+      frozen_through: '2026-06-30',
+      sections: {
+        ...emptyEvidence().sections,
+        social_pensions: [{
+          id: 9, row_version: 1, pension_type_code: '1', early_retirement: 1,
+          reduced_retirement_age: 0, evidence_reference: null, evidence_note: null,
+          effective_from: '2026-02-01', effective_to: null,
+        }],
+      },
+    }))
+    const wrapper = await mounted()
+    await wrapper.get('[data-test="edit-social_pensions"]').trigger('click')
+
+    const from = wrapper.get('[data-test="social_pensions-0-effective_from"]')
+    expect(from.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="change-from-social_pensions"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="social_pensions-0-early_retirement"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="social_pensions-0-pension_type_code"]').setValue('2')
+    expect(wrapper.find('[data-test="social_pensions-0-early_retirement"]').exists()).toBe(false)
+    await wrapper.get('[data-test="inline-save-social_pensions"]').trigger('click')
+    await flushPromises()
+
+    expect(savedRow('social_pensions')).toMatchObject({ pension_type_code: '2', early_retirement: '0' })
   })
 })

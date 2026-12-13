@@ -7,6 +7,23 @@ export type DeductionAgreementKind =
   | 'contribution'
   | 'damage'
   | 'other'
+  | 'imported'
+
+/**
+ * Právní titul srážky: dohoda o srážkách ze mzdy (§ 146 písm. b) ZP), nebo
+ * srážka ze zákona bez dohody podle § 147 odst. 1 písm. c) až e) ZP
+ * (záloha na mzdu k vrácení, nevyúčtovaná záloha, náhrada mzdy bez nároku).
+ * U srážky ze zákona je `delivered_on` den zahájení srážek a je povinný.
+ */
+export type DeductionLegalBasis =
+  | 'agreement'
+  | 'zp_147_1_c'
+  | 'zp_147_1_d'
+  | 'zp_147_1_e'
+
+export const deductionLegalBases: DeductionLegalBasis[] = [
+  'agreement', 'zp_147_1_c', 'zp_147_1_d', 'zp_147_1_e',
+]
 
 export type DeductionAgreementStatus =
   | 'draft'
@@ -28,8 +45,29 @@ export type DeductionAgreementCommand =
   | 'reopen'
 
 export const deductionAgreementKinds: DeductionAgreementKind[] = [
-  'advance', 'meal', 'contribution', 'damage', 'other',
+  'advance', 'meal', 'contribution', 'damage', 'other', 'imported',
 ]
+
+/**
+ * Atributy JMHZ pro srážky ve prospěch zaměstnavatele (pokyny MPSV k MH,
+ * kap. 2.4.15): 10350 dohoda podle OZ, 10351 náhrada škody, 10352 závodní
+ * stravování (§ 236 ZP), 10353 jiný závazek podle § 146 písm. b) ZP.
+ */
+export type DeductionJmhzTarget = '10350' | '10351' | '10352' | '10353'
+
+export const deductionJmhzTargets: DeductionJmhzTarget[] = ['10350', '10351', '10352', '10353']
+
+/** Návrh zařazení podle titulu srážky (stejný jako na serveru); rozhoduje účetní. */
+export function defaultDeductionJmhzTarget(kind: DeductionAgreementKind): DeductionJmhzTarget | null {
+  switch (kind) {
+    case 'advance': return '10350'
+    case 'damage': return '10351'
+    case 'meal': return '10352'
+    case 'contribution':
+    case 'other': return '10353'
+    default: return null
+  }
+}
 
 /** Pásmo 1–9 patří zákonným a exekučním srážkám (backend to vynucuje). */
 export const deductionPriorityFloor = 10
@@ -42,6 +80,14 @@ export interface DeductionAgreementSummary {
   agreement_reference: string
   title: string
   deduction_kind: DeductionAgreementKind
+  legal_basis: DeductionLegalBasis
+  /**
+   * Věřitelem je zaměstnavatel (JMHZ 10349). `null` = nerozhodnuto; u zaměstnance
+   * s podporou zaměstnávání OZP taková srážka zastaví měsíční hlášení.
+   */
+  creditor_is_employer?: boolean | null
+  /** Atribut JMHZ srážky ve prospěch zaměstnavatele. */
+  jmhz_target?: DeductionJmhzTarget | null
   status: DeductionAgreementStatus
   priority_no: number
   requested_minor: number
@@ -49,6 +95,8 @@ export interface DeductionAgreementSummary {
   basis_amount_minor: number | null
   total_limit_minor: number | null
   withheld_total_minor: number
+  /** Sraženo předchozím mzdovým programem; čerpá limit mimo ledger. */
+  taken_over_withheld_minor?: number
   remaining_limit_minor: number | null
   valid_from: string
   valid_to: string | null
@@ -113,11 +161,15 @@ export interface DeductionAgreementPayload {
   agreement_reference?: string | null
   title: string
   deduction_kind: DeductionAgreementKind
+  legal_basis?: DeductionLegalBasis
+  creditor_is_employer?: boolean | null
+  jmhz_target?: DeductionJmhzTarget | null
   priority_no: number
   requested_minor?: number
   basis_points?: number | null
   basis_amount_minor?: number | null
   total_limit_minor?: number | null
+  taken_over_withheld_minor?: number
   valid_from: string
   valid_to?: string | null
   delivered_on?: string | null

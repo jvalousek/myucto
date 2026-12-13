@@ -8,6 +8,7 @@ use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\Payroll\PayrollImportedJmhzProtocolRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
+use MyInvoice\Repository\Submission\SubmissionInboxRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
@@ -16,6 +17,7 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\PayrollProductionGateException;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionAttemptDeletionService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptanceReader;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchOutcome;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchService;
@@ -61,6 +63,8 @@ final class PayrollJmhzTransportAction
         // po hlášení podaném přímo na portálu ČSSZ, takže bez něj by rok
         // v nabídce chyběl a protokol by se nedal najít.
         private readonly PayrollImportedJmhzProtocolRepository $protocols,
+        private readonly PayrollSubmissionManualAcceptanceReader $manualAcceptances,
+        private readonly SubmissionInboxRepository $inbox,
     ) {}
 
     /** @param array{submissionId:string} $args */
@@ -73,6 +77,9 @@ final class PayrollJmhzTransportAction
         $idempotencyKey = trim($request->getHeaderLine('Idempotency-Key'));
         if ($idempotencyKey === '') {
             return $this->invalid($response, 'Hlavička Idempotency-Key je povinná.');
+        }
+        if (($missing = $this->missingSendEnvironment($request, $response)) !== null) {
+            return $missing;
         }
         // Datovou větu klient NEPOSÍLÁ. Odesílá se výhradně ZMRAZENÝ artefakt
         // z archivu — jediný dokument, který prošel XSD i katalogem kontrol a
@@ -177,11 +184,35 @@ final class PayrollJmhzTransportAction
             $period,
         );
 
+        // Tlačítko smazání rozhoduje server stejným pravidlem jako samotné
+        // smazání, aby UI nenabízelo smazat ostré podání.
+        $attempts = array_map(
+            fn (array $attempt): array => $attempt + [
+                'can_delete' => $this->deletion->blockedReason($attempt) === null,
+            ],
+            $page['items'],
+        );
+
+        // Ruční potvrzení přijetí ke každému zobrazenému podání — štítek karty
+        // ho musí odlišit od přijetí podle protokolu.
+        $submissionIds = array_values(array_unique(array_merge(
+            array_map(static fn (array $row): int => (int) $row['submission_id'], $attempts),
+            array_map(static fn (array $row): int => (int) $row['submission_id'], $dispatchedSubmissions),
+        )));
+        $manualAcceptances = array_values(
+            $this->manualAcceptances->summaries($supplierId, $environment, $submissionIds),
+        );
+        $inboxProtocols = RequestAuthorization::allows($request, 'settings.signing', AccessLevel::READ)
+            ? $this->inbox->jmhzProtocolMessages($supplierId, $environment, $submissionIds)
+            : [];
+
         return $this->noStore(Json::ok($response, [
             'environment' => $environment,
-            'attempts' => $page['items'],
+            'attempts' => $attempts,
             'ready_submissions' => $readySubmissions,
             'dispatched_submissions' => $dispatchedSubmissions,
+            'manual_acceptances' => $manualAcceptances,
+            'inbox_protocols' => $inboxProtocols,
             'total' => $page['total'],
             'years' => $this->availableYears($supplierId, $environment),
             'limit' => $limit,
@@ -222,7 +253,7 @@ final class PayrollJmhzTransportAction
             return $denied;
         }
         $variableSymbol = $this->queryVariableSymbol($request);
-        if ($variableSymbol === null) {
+        if ($variableSymbol === null && array_key_exists('variable_symbol', $request->getQueryParams())) {
             return $this->invalid(
                 $response,
                 'Variabilní symbol zaměstnavatele musí mít nejvýše deset číslic.',
@@ -250,7 +281,7 @@ final class PayrollJmhzTransportAction
             return $denied;
         }
         $variableSymbol = $this->queryVariableSymbol($request);
-        if ($variableSymbol === null) {
+        if ($variableSymbol === null && array_key_exists('variable_symbol', $request->getQueryParams())) {
             return $this->invalid(
                 $response,
                 'Variabilní symbol zaměstnavatele musí mít nejvýše deset číslic.',
@@ -441,6 +472,9 @@ final class PayrollJmhzTransportAction
             'settled' => $outcome->isSettled(),
             'report' => $outcome->report === null ? null : [
                 'status' => $outcome->report->status->name,
+                // Jediná chyba „shodné podání už existuje": originál je u ČSSZ,
+                // nejde o zamítnutí, po kterém se posílá nové podání.
+                'original_at_cssz' => $outcome->report->originalAlreadyAtCssz(),
                 // Chyby se posílají vysvětlené: samotná hláška z protokolu
                 // říká, co je špatně, ale ne u koho a ve kterém údaji.
                 'errors' => $this->explainer->explain($outcome->report),
@@ -483,7 +517,7 @@ final class PayrollJmhzTransportAction
         $body = $request->getParsedBody();
         $value = is_array($body) ? ($body['environment'] ?? null) : null;
         if (!is_string($value)) {
-            $value = $request->getQueryParams()['environment'] ?? 'test';
+            $value = $request->getQueryParams()['environment'] ?? 'production';
         }
 
         return in_array($value, ['test', 'production'], true) ? $value : null;
@@ -519,7 +553,7 @@ final class PayrollJmhzTransportAction
     ): ?Response {
         // Odeslání úředního podání jménem firmy se nikdy nespouští přes token:
         // token se dá odcizit a na rozdíl od relace u něj není druhý faktor.
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

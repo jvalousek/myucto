@@ -4,12 +4,23 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Invoice;
 
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
+use MyInvoice\Service\NumberSeries\NumberSeriesKinds;
+use MyInvoice\Service\NumberSeries\NumberSeriesSelection;
+use MyInvoice\Service\Stock\InvoiceItemTracking;
+use MyInvoice\Service\Stock\IssuedInvoiceStockGuard;
+use MyInvoice\Service\Stock\StockException;
+use MyInvoice\Service\Stock\StockPriceLevelService;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
+use MyInvoice\Http\SessionOnlyAccountingAct;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Http\TenantReferenceGuard;
+use MyInvoice\Infrastructure\Database\AfterCommit;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Http\EntityTagInput;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\Cash\CashSettlementService;
@@ -20,10 +31,14 @@ use MyInvoice\Service\Accounting\UnbalancedEntryException;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Currency\CnbRateDeviationChecker;
 use MyInvoice\Service\Currency\ExchangeRateApplier;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Service\Invoice\DocumentItemsPayload;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
+use MyInvoice\Service\Codebook\UnitPrecision;
 use MyInvoice\Service\Invoice\InvoiceDefaults;
 use MyInvoice\Service\Invoice\InvoiceNoteAlias;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Invoice\VarsymbolGenerator;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Oss\OssDocumentCoherence;
@@ -33,9 +48,11 @@ use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Report\VatClassificationDefaulter;
 use MyInvoice\Service\Stats\StatsRecomputer;
 use MyInvoice\Service\Validation\InvoiceValidation;
+use MyInvoice\Service\Vat\FiledVatPeriodLookup;
 use MyInvoice\Support\ExchangeRateDate;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
+use MyInvoice\Support\Sql\AdvanceDrawSql;
 
 final class UpdateInvoiceAction
 {
@@ -65,6 +82,19 @@ final class UpdateInvoiceAction
         private readonly OssItemDeriver $ossDeriver,
         private readonly OssItemPlanner $ossPlanner,
         private readonly CashSettlementService $cashSettlement,
+        private readonly StockPriceLevelService $priceLevels,
+        private readonly \MyInvoice\Repository\ClientRepository $clients,
+        private readonly IssuedInvoiceStockGuard $stockGuard,
+        private readonly InvoiceItemTracking $itemTracking,
+        private readonly UnitPrecision $unitPrecision,
+        private readonly FiledVatPeriodLookup $filedPeriods,
+        private readonly NumberSeriesSelection $numberSeries,
+        private readonly \MyInvoice\Service\Accounting\Dimension\DraftItemDimensionRealign $itemDimensions,
+        private readonly \MyInvoice\Service\Invoice\InvoiceIssueTaxGate $taxGate,
+        private readonly \MyInvoice\Service\Accounting\DocumentPaymentLinks $paymentLinks,
+        private readonly \MyInvoice\Service\Invoice\CreditNoteLimit $creditNoteLimit,
+        private readonly \MyInvoice\Service\Invoice\RecyclingFeeLines $recyclingFees,
+        private readonly \MyInvoice\Service\Renumber\PaymentLineTexts $paymentTexts,
     ) {}
 
     /**
@@ -78,9 +108,12 @@ final class UpdateInvoiceAction
     private const FINANCIAL_FIELDS = [
         'client_id', 'currency_id', 'revenue_category_id',
         'issue_date', 'tax_date', 'due_date', 'varsymbol',
-        'invoice_type', 'payment_method', 'discount_percent', 'advance_paid_amount',
+        'invoice_type', 'payment_method', 'rounding_mode', 'discount_percent', 'advance_paid_amount',
         'reverse_charge', 'prices_include_vat', 'vat_classification_code', 'income_tax_exempt',
         'is_simplified',
+        // „Netisknout odběratele" (migrace 2037) mění tištěný daňový doklad, takže v uzavřeném
+        // období neprojde jako poznámková úprava.
+        'hide_customer_on_pdf',
         // Volba hotovostního vyrovnání (migrace 1327) zakládá/ruší ZAÚČTOVANÝ pokladní
         // doklad, takže je to účetní pole jako každé jiné — notes_only ji nesmí pustit.
         'cash_register_id',
@@ -89,54 +122,125 @@ final class UpdateInvoiceAction
     public function __invoke(Request $request, Response $response, array $args): Response
     {
         $id = (int) ($args['id'] ?? 0);
-        $existing = $this->repo->find($id);
+        $existing = $this->repo->find($id, includeImportedCzk: true);
         if (!SupplierGuard::owns($request, $existing)) {
             return Json::error($response, 'not_found', 'Faktura nenalezena.', 404);
         }
 
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $isForce = $request->getQueryParams()['force'] ?? null;
-        $isAdmin = RequestAuthorization::isCompanyAdmin($request);
+        $canEditIssued = RequestAuthorization::canEditIssuedInvoice($request);
+
+        // Splátka sedí na řádek vytištěného kalendáře, opravuje se dobropisem.
+        if (!empty($existing['calendar_id'])) {
+            return Json::error($response, 'calendar_instalment_locked', 'Doklad splátky kalendáře nejde upravit. Opravte ho dobropisem.', 409);
+        }
 
         $body = (array) ($request->getParsedBody() ?? []);
+        if ($error = EntityTagInput::rejectInvalid($request, $response, $body)) {
+            return $error;
+        }
+        if ((isset($body['currency_id']) && (int) $body['currency_id'] !== (int) $existing['currency_id'])
+            || (isset($body['currency']) && (string) $body['currency'] !== (string) $existing['currency'])) {
+            $billingReport = (new \MyInvoice\Repository\WorkReportRepository($this->db))->findByInvoice($id, (int) $existing['supplier_id']);
+            if (($billingReport['billing_snapshot'] ?? null) !== null) {
+                return Json::error($response, 'billing_currency_mismatch', 'Nejprve zrušte cenové ujednání výkazu; jeho měna musí odpovídat faktuře.', 400);
+            }
+        }
+
+        // effective_tax_date je generovaný sloupec (COALESCE(tax_date, issue_date)) a z těla se
+        // neukládá. invoiceRefDate() ho bere přednostně, takže podvržená hodnota by zámek
+        // období i kontrolu podaného DPH období vyhodnotila nad jiným datem, než se uloží.
+        unset($body['effective_tax_date']);
 
         // Generický `note` → `note_below_items` (issue #38). Musí být hned tady, ještě nad
         // guardy: force_mode="notes_only" i auditní diff čtou už konkrétní klíč.
         $body = InvoiceNoteAlias::normalize($body);
+        $dateErrors = InvoiceValidation::headerDates($body, (string) $existing['invoice_type']);
+        if ($dateErrors !== []) {
+            return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $dateErrors]);
+        }
+
+        // Textový řádek (InvoiceItemKind::TEXT) hned v kanonickém tvaru: jen popis a sazba.
+        // Derivace OSS, klasifikace DPH, sklad ani kontrola soudržnosti ho pak neuvidí jako
+        // plnění (OSS klíč je vyplněný, karta prázdná).
+        if (isset($body['items']) && is_array($body['items'])) {
+            $body['items'] = InvoiceItemKind::normalizeItems($body['items']);
+            // Příznak „cenu zadá člověk" patří jen konceptu: u vystavené faktury by obešel
+            // kontrolu kladné částky ({@see \MyInvoice\Service\Validation\InvoiceAmountPolicy}).
+            if ($existing['status'] !== 'draft') {
+                $body['items'] = array_map(static function (mixed $item): mixed {
+                    if (is_array($item)) {
+                        unset($item['manual_price']);
+                    }
+                    return $item;
+                }, $body['items']);
+            }
+            // Záloha odpočtového řádku (čerpání víc záloh) ještě před validací: faktura krytá
+            // zálohami nemusí mít kladnou částku k úhradě (InvoiceAmountPolicy::advanceLinkId).
+            $body['items'] = $this->repo->carryAdvanceLinks($id, $body['items']);
+        }
+
+        // Částečný PUT (#113): vynechaný klíč = uložená hodnota, ne default nového dokladu.
+        // Musí předcházet guardům (zámek, notes_only, BOLA) i resolveru defaultů.
+        $body = self::mergeStoredHeader($body, $existing);
+        // Pozastávka (migrace 2409): částečný PUT (např. jen splatnost pozastávky po dokončení
+        // díla) doplní zbylé údaje z uloženého dokladu.
+        $body = InvoiceRetention::mergeStored($body, $existing);
+        $importedCzk = ($existing['import_total_with_vat_czk'] ?? null) !== null;
+        if ($importedCzk) {
+            if (self::financialFieldsChanged($body, $existing) !== []
+                || (isset($body['currency']) && (string) $body['currency'] !== (string) $existing['currency'])) {
+                return Json::error($response, 'document_locked',
+                    'Účetní údaje převzatého dokladu jsou uložené podle zdroje. Opravte je opravným dokladem.', 409);
+            }
+            unset($body['items']);
+        }
 
         // Zámek dokladu (Epic F6, H1) — PŘED status guardem (klient dostane 403
         // document_locked, ne 409 not_editable): kontrola staré I nové refDate —
         // klient nesmí datem do uzavřeného období „utéct" ani ho tam přesunout.
         $lock = $this->locks->forInvoice($existing);
+        // Vynucená úprava vystaveného dokladu přes API token se schopností (#355): přísněji
+        // než správce v relaci. Uzavřené období token nepřebije nikdy, ani jako správce.
+        $tokenForce = $existing['status'] !== 'draft'
+            && $isForce
+            && !RequestAuthorization::isSessionAuth($request)
+            && RequestAuthorization::tokenAllowsIssuedInvoiceEdit($request);
+        if ($tokenForce && self::lockedForToken($lock)) {
+            return Json::error($response, 'period_closed', 'Doklad spadá do uzavřeného nebo zamčeného účetního období; přes API token ho nelze upravit.', 409);
+        }
         if ($deny = $this->denyIfLocked($request, $response, $lock, 'invoice', $id)) {
             return $deny;
         }
-        $newRefDate = DocumentLockService::invoiceRefDate($body) ?? DocumentLockService::invoiceRefDate($existing);
-        if ($newRefDate !== null) {
-            $newLock = $this->locks->forDate((int) $existing['supplier_id'], $newRefDate);
-            if ($deny = $this->denyIfLocked($request, $response, $newLock, 'invoice', $id)) {
+        if ($existing['status'] !== 'draft') {
+            // Vynucená úprava vystaveného dokladu (u zaúčtovaného přeúčtuje deník) jen z relace,
+            // nebo přes API token s výslovně povolenou schopností.
+            if ($isForce && !$tokenForce
+                && ($deny = SessionOnlyAccountingAct::deny($request, $response, 'Vynucená úprava vystaveného dokladu'))) {
                 return $deny;
             }
-        }
-
-        if ($existing['status'] !== 'draft') {
-            // Pouze admin smí upravovat vystavenou fakturu, a to jen s explicit ?force=1.
-            if (!$isAdmin || !$isForce) {
+            // Vystavenou fakturu upraví jen správce nebo role s právem invoices.edit_issued,
+            // a to jen s explicitním ?force=1.
+            if (!$canEditIssued || !$isForce) {
                 return Json::error($response, 'not_editable', 'Vystavenou fakturu nelze editovat.', 409);
             }
             // Cancellation/credit_note jsou implicitně chráněné (auditní stopa)
             if (in_array($existing['invoice_type'], ['cancellation'], true)) {
                 return Json::error($response, 'not_editable', 'Storno doklad nelze editovat.', 409);
             }
+            if ($tokenForce && ($deny = $this->denyTokenForce($response, $body, $existing))) {
+                return $deny;
+            }
         }
 
-        // Vyprázdnění položek dokladu, který nějaké má → 422 ({@see DocumentItemsPayload}).
+        // Vyprázdnění položek mimo koncept → 422 ({@see DocumentItemsPayload}).
         // 422, ne 400: tělo je tvarem v pořádku (`items` JE pole), odmítá se až to, co
         // požadavek znamená proti STAVU tohohle dokladu — táž třída jako `force_mode_required`
         // níž. 400 `validation_failed` je tu vyhrazené pro schéma pole po poli (mapa `fields`).
         // Musí to být PŘED přečíslováním při změně typu: to už sahá na čítač řady, takže
         // pozdější odmítnutí by po sobě nechalo spálené číslo.
-        if (DocumentItemsPayload::emptiesExisting($body, (array) ($existing['items'] ?? []))) {
+        if (DocumentItemsPayload::emptiesExisting($body, (array) ($existing['items'] ?? []), (string) $existing['status'])) {
             return Json::error(
                 $response,
                 DocumentItemsPayload::EMPTY_ERROR_CODE,
@@ -145,42 +249,56 @@ final class UpdateInvoiceAction
             );
         }
 
-        // B11 (audit 2026-07): force-edit dokladu s AKTIVNÍM zaúčtovaným zápisem v UZAVŘENÉM
-        // období rozejde doklad × deník (zápis v closed období nelze přepsat). Vynucená volba:
-        //   reconcile  → doklad se opraví a zápis se stornuje + přeúčtuje do běžného období
-        //   notes_only → povolena jen neúčetní pole (poznámky/projekt/jazyk)
-        $forceMode = null;
-        if ($isAdmin && $isForce && $lock->inClosedPeriod && $lock->posted) {
-            $forceMode = trim((string) ($request->getQueryParams()['force_mode'] ?? $body['force_mode'] ?? ''));
-            if (!in_array($forceMode, ['reconcile', 'notes_only'], true)) {
-                return Json::error(
-                    $response,
-                    'force_mode_required',
-                    'Doklad má aktivní zaúčtovaný zápis v uzavřeném období. Zvolte force_mode: '
-                        . '"reconcile" (doklad se opraví, původní zápis se stornuje a doklad se přeúčtuje do '
-                        . 'aktuálního otevřeného období — čísla uzavřeného roku zůstanou nedotčena), nebo '
-                        . '"notes_only" (povolí změnu jen neúčetních polí: poznámky, projekt, jazyk).',
-                    422,
-                );
-            }
-            if ($forceMode === 'notes_only') {
-                $changed = self::financialFieldsChanged($body, $existing);
-                if ($changed !== []) {
-                    return Json::error(
-                        $response,
-                        'financial_change_not_allowed',
-                        'force_mode="notes_only" povoluje jen neúčetní pole. Účetní/částková/DPH pole ke změně: '
-                            . implode(', ', $changed) . '. Pro opravu účetních polí použijte force_mode="reconcile".',
-                        422,
-                    );
-                }
+        // Vybraná sériová čísla / šarže řádků (2016) — před přečíslováním, ať odmítnutí
+        // nespálí číslo řady. Bez klíče `items` zůstane uložený výběr (replay níž).
+        if (DocumentItemsPayload::replaces($body) && is_array($body['items'])) {
+            try {
+                $body['items'] = $this->itemTracking->normalizeItems((int) $existing['supplier_id'], $body['items']);
+            } catch (StockException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
             }
         }
-        $repostOpenForceEdit = $isAdmin
-            && (bool) $isForce
-            && $lock->posted
-            && !$lock->inClosedPeriod
-            && self::financialFieldsChanged($body, $existing) !== [];
+
+        // Desetinná místa množství podle měrné jednotky (2036), jen u NOVÝCH a ZMĚNĚNÝCH
+        // řádků: vynechaný klíč `items` nechá uložené řádky, jak jsou, a řádek poslaný
+        // beze změny množství a jednotky ({@see UnitPrecision::unchangedIndexes()}) se
+        // nekontroluje, jinak by doklad uložený před nastavením jednotky nešel uložit
+        // (a u vystaveného by ho IssuedInvoiceStockGuard nedovolil ani opravit).
+        // Před přečíslováním, ať odmítnutí nespálí číslo řady.
+        if (DocumentItemsPayload::replaces($body) && is_array($body['items'])) {
+            $tooPrecise = $this->unitPrecision->check($body['items'], 'quantity', (array) ($existing['items'] ?? []));
+            if ($tooPrecise !== []) {
+                return Json::error($response, 'validation_failed', UnitPrecision::ERROR_MESSAGE, 400, ['items' => $tooPrecise]);
+            }
+        }
+
+        // Skladová část vystaveného dokladu, který už pohnul skladem, je pevná
+        // ({@see IssuedInvoiceStockGuard}): výdej běží jen při vystavení, úprava by se
+        // se skladem rozešla. Před přečíslováním, ať odmítnutí nespálí číslo řady.
+        if ($existing['status'] !== 'draft' && DocumentItemsPayload::replaces($body)) {
+            $lockedBy = $this->stockGuard->lockedBy(
+                (int) $existing['supplier_id'],
+                $id,
+                (array) ($existing['items'] ?? []),
+                (array) $body['items'],
+            );
+            if ($lockedBy !== []) {
+                return Json::error($response, 'stock_items_locked', IssuedInvoiceStockGuard::message($lockedBy), 409);
+            }
+            // Totéž platí pro výběr kusů: výdejka vydala konkrétní kusy a úprava ji znovu
+            // nevystaví, takže by doklad a sklad tvrdily každý jiné sériové číslo (a dobropis
+            // by vracel kus, který neodešel). Oprava jde dobropisem.
+            if (InvoiceItemTracking::signature((array) $body['items']) !== InvoiceItemTracking::signature((array) ($existing['items'] ?? []))
+                && $this->stockGuard->postedDocuments((int) $existing['supplier_id'], $id) !== []) {
+                return Json::error(
+                    $response,
+                    'tracking_locked',
+                    'Faktura už vydala konkrétní kusy ze skladu. Sériová čísla ani šarže u vystavené faktury nejde změnit, '
+                        . 'opravte ji dobropisem a novou fakturou.',
+                    409,
+                );
+            }
+        }
 
         // parent_invoice_id se nikdy nemění při update (vazba dobropisu na původní doklad).
         $body['parent_invoice_id'] = $existing['parent_invoice_id'];
@@ -188,12 +306,12 @@ final class UpdateInvoiceAction
         $validTypes    = ['invoice', 'proforma', 'credit_note'];
         // Kalendář (§ 31) smí měnit typ jen DRAFT: vlastní číselnou řadu nemá, takže
         // přečíslování vystaveného dokladu na kalendář by spadlo na generátoru varsymbolu.
-        $draftTypes    = [...$validTypes, 'payment_calendar'];
+        $draftTypes    = [...$validTypes, 'payment_calendar', 'rent_calendar', 'advance_calendar'];
         $requestedType = (string) ($body['invoice_type'] ?? '');
         $isIssued      = $existing['status'] !== 'draft';
         $existingType  = (string) $existing['invoice_type'];
 
-        // Změna TYPU u VYSTAVENÉ faktury (force-edit, admin) = přečíslování.
+        // Změna TYPU u VYSTAVENÉ faktury (force-edit: správce nebo právo invoices.edit_issued) = přečíslování.
         // Každý typ má vlastní číselnou řadu, takže staré číslo uvolníme z původní
         // řady (releaseIfLatest — dekrement counteru, je-li poslední) a přidělíme nové
         // v řadě cílového typu (next()). Typické užití: vystavená zálohová faktura
@@ -215,10 +333,15 @@ final class UpdateInvoiceAction
             if ($existingType === 'proforma') {
                 $link = $this->db->pdo()->prepare(
                     "SELECT 1 FROM invoices
-                      WHERE parent_invoice_id = ? AND invoice_type IN ('invoice', 'tax_document')
-                        AND status <> 'cancelled' LIMIT 1"
+                      WHERE supplier_id = ? AND parent_invoice_id = ? AND invoice_type = 'tax_document'
+                        AND status <> 'cancelled'
+                     UNION ALL
+                     SELECT 1 FROM (" . AdvanceDrawSql::finalIds('?', '?') . ") fx
+                       JOIN invoices i ON i.id = fx.id
+                      WHERE i.status <> 'cancelled'
+                     LIMIT 1"
                 );
-                $link->execute([$id]);
+                $link->execute([$supplierId, $id, $supplierId, $id, $id, $supplierId]);
                 if ($link->fetchColumn() !== false) {
                     return Json::error(
                         $response,
@@ -249,10 +372,21 @@ final class UpdateInvoiceAction
 
             $body['invoice_type'] = $requestedType;
             $renumber = ['from' => $oldVs, 'to' => null, 'from_type' => $existingType, 'to_type' => $requestedType];
+            // Řada se bere podle typu A příznaku zjednodušeného dokladu (vlastní řada
+            // zjednodušených dokladů, migrace 2037): staré číslo se vrací do řady, ze které
+            // přišlo, nové se bere z řady, do které doklad po změně patří.
+            $newSimplified = array_key_exists('is_simplified', $body)
+                ? filter_var($body['is_simplified'], FILTER_VALIDATE_BOOLEAN)
+                : !empty($existing['is_simplified']);
             $renumberScope = [
                 'supplier_id' => $supplierId,
                 'old'         => [$oldDate, $oldClient, $oldCategory],
                 'new'         => [$newDate, $newClient, $newCategory],
+                'old_series'  => VarsymbolGenerator::seriesTypeFor($existing),
+                'new_series'  => VarsymbolGenerator::seriesTypeFor([
+                    'invoice_type'  => $requestedType,
+                    'is_simplified' => $newSimplified,
+                ]),
             ];
         } else {
             // Bez přečíslování: typ je u vystavené faktury immutable (číslo + auditní stopa),
@@ -265,6 +399,16 @@ final class UpdateInvoiceAction
             if ($isIssued) {
                 unset($body['varsymbol']);
             }
+        }
+        // Zjednodušený doklad (§ 30 ZDPH) bez odběratele → systémový koncový zákazník firmy.
+        // Příznak se bere z těla, jinak z uloženého dokladu (částečný update ho nemusí poslat).
+        $simplified = array_key_exists('is_simplified', $body)
+            ? filter_var($body['is_simplified'], FILTER_VALIDATE_BOOLEAN)
+            : !empty($existing['is_simplified']);
+        $walkInClient = null;
+        if (array_key_exists('client_id', $body) && empty($body['client_id']) && $simplified) {
+            $walkInClient = $this->clients->prepareWalkInCustomer(SupplierGuard::currentId($request));
+            $body['client_id'] = (int) $walkInClient['id'];
         }
         // BOLA guard (security report 2026-08, R2 #1) — cizí klíče z TĚLA requestu musí
         // patřit volajícímu. Nutně PŘED defaults->resolve(): resolve() sice vynucuje
@@ -280,11 +424,48 @@ final class UpdateInvoiceAction
             return Json::error($response, 'invalid_reference', TenantReferenceGuard::message($badRefs), 400);
         }
 
-        try {
-            $body = $this->defaults->resolve($body);
-        } catch (\InvalidArgumentException $e) {
-            return Json::error($response, 'integrity_violation', $e->getMessage(), 400);
+        // Cenová hladina dokladu (1880): stejné pravidlo jako hladina na kartě odběratele,
+        // musí patřit firmě a být aktivní; null / 0 / '' = hladina odběratele.
+        // Nezměněná hodnota projde i tehdy, když hladinu mezitím někdo deaktivoval nebo
+        // smazal; jinak by koncept nešel uložit, dokud uživatel hladinu ručně nezruší.
+        $currentLevelId = isset($existing['price_level_id']) ? (int) $existing['price_level_id'] : null;
+        $unchangedLevel = array_key_exists('price_level_id', $body) && $currentLevelId !== null
+            && is_numeric($body['price_level_id']) && (int) $body['price_level_id'] === $currentLevelId;
+        if (array_key_exists('price_level_id', $body) && !$unchangedLevel) {
+            try {
+                $body['price_level_id'] = $this->priceLevels->assignableLevelId(
+                    SupplierGuard::currentId($request),
+                    $body['price_level_id'],
+                    $currentLevelId,
+                );
+            } catch (StockException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+            }
         }
+
+        try {
+            $body = $this->defaults->resolve($body, resolvedClient: $walkInClient);
+        } catch (\InvalidArgumentException $e) {
+            $code = $e instanceof \MyInvoice\Service\Invoice\UnknownCurrencyException ? $e::ERROR_CODE : 'integrity_violation';
+            return Json::error($response, $code, $e->getMessage(), 400);
+        }
+
+        // Řádky recyklačního příspěvku — TOTÉŽ místo jako u POST ({@see CreateInvoiceAction}).
+        // Kurz uloženého dokladu platí, dokud se nemění měna ani ho tělo nepřepisuje.
+        $feeWarnings = [];
+        if (DocumentItemsPayload::replaces($body)) {
+            $rateBody = $body;
+            if (!isset($rateBody['exchange_rate']) && (int) ($body['currency_id'] ?? 0) === (int) $existing['currency_id']) {
+                $rateBody['exchange_rate'] = $existing['exchange_rate'] ?? null;
+            }
+            [$rateBody, $feeWarnings] = $this->recyclingFees->completeBody(
+                SupplierGuard::currentId($request),
+                $rateBody,
+                $this->repo->currencyCode($body['currency_id'] ?? null),
+            );
+            $body['items'] = $rateBody['items'];
+        }
+        unset($body['recycling_fees_auto']);
 
         // Derivace OSS pro API klienty — TOTÉŽ místo v pořadí jako u POST (viz
         // {@see DerivesMissingOssColumns}): před validací, protože kontrola „zahraniční
@@ -295,24 +476,186 @@ final class UpdateInvoiceAction
         // takže payload bez `oss_*` klíčů vyrobil z OSS řádku tuzemský. Že to nespadlo na
         // validaci, není záruka — guard „zahraniční sazba jen v OSS" stojí na
         // `vat_rates.country`, a ten je u zákazníkovy „PL-23" sazby vyplněný jako CZ.
-        $ossNotes = $this->deriveMissingOssColumns($body, SupplierGuard::currentId($request));
+        $ossNotes = $this->deriveMissingOssColumns(
+            $body,
+            SupplierGuard::currentId($request),
+            $walkInClient !== null && (int) $walkInClient['id'] === 0
+                ? \MyInvoice\Service\Oss\OssClientContext::fromArray($walkInClient)
+                : null,
+        );
+
+        $newRefDate = DocumentLockService::invoiceRefDate($body) ?? DocumentLockService::invoiceRefDate($existing);
+        if ($newRefDate !== null) {
+            $newLock = $this->locks->forDate((int) $existing['supplier_id'], $newRefDate);
+            if ($tokenForce && self::lockedForToken($newLock)) {
+                return Json::error($response, 'period_closed', 'Nové datum spadá do uzavřeného nebo zamčeného účetního období; přes API token ho nelze použít.', 409);
+            }
+            if ($deny = $this->denyIfLocked($request, $response, $newLock, 'invoice', $id)) {
+                return $deny;
+            }
+        }
+
+        // B11 (audit 2026-07): force-edit dokladu s AKTIVNÍM zaúčtovaným zápisem v UZAVŘENÉM
+        // období rozejde doklad × deník (zápis v closed období nelze přepsat). Sem dojde jen
+        // správce, uzavřené období ostatním odmítne už denyIfLocked(). Vynucená volba:
+        //   reconcile  → doklad se opraví a zápis se stornuje + přeúčtuje do běžného období
+        //   notes_only → povolena jen neúčetní pole (poznámky/projekt/jazyk)
+        $forceMode = null;
+        if ($canEditIssued && $isForce && $lock->inClosedPeriod && $lock->posted) {
+            $forceMode = trim((string) ($request->getQueryParams()['force_mode'] ?? $body['force_mode'] ?? ''));
+            if (!in_array($forceMode, ['reconcile', 'notes_only'], true)) {
+                return Json::error(
+                    $response,
+                    'force_mode_required',
+                    'Doklad má aktivní zaúčtovaný zápis v uzavřeném období. Zvolte force_mode: '
+                        . '"reconcile" (doklad se opraví, původní zápis se stornuje a doklad se přeúčtuje do '
+                        . 'aktuálního otevřeného období — čísla uzavřeného roku zůstanou nedotčena), nebo '
+                        . '"notes_only" (povolí změnu jen neúčetních polí: poznámky, projekt, jazyk).',
+                    422,
+                );
+            }
+            if ($forceMode === 'notes_only') {
+                $changed = self::financialFieldsChanged($body, $existing);
+                if ($changed !== []) {
+                    return Json::error(
+                        $response,
+                        'financial_change_not_allowed',
+                        'force_mode="notes_only" povoluje jen neúčetní pole. Účetní/částková/DPH pole ke změně: '
+                            . implode(', ', $changed) . '. Pro opravu účetních polí použijte force_mode="reconcile".',
+                        422,
+                    );
+                }
+            }
+        }
+        $repostOpenForceEdit = $canEditIssued
+            && (bool) $isForce
+            && $lock->posted
+            && !$lock->inClosedPeriod
+            && self::financialFieldsChanged($body, $existing) !== [];
+        // Finanční změna zaúčtovaného dokladu přeúčtuje deník. Role s právem upravit vystavenou
+        // fakturu, ale bez práva zaúčtovat, ji neprovede; neúčetní změny projdou. Před
+        // přečíslováním a zápisem, ať odmítnutí nic nezmění.
+        if (($repostOpenForceEdit || $forceMode === 'reconcile')
+            && !RequestAuthorization::canRepostIssuedInvoice($request)) {
+            return Json::error(
+                $response,
+                'journal_post_forbidden',
+                'Změna částek, DPH nebo položek zaúčtované faktury přeúčtuje deník. K tomu je potřeba '
+                    . 'i oprávnění „Zaúčtovat doklad“; bez něj lze měnit jen neúčetní údaje (texty, poznámky, splatnost).',
+                403,
+            );
+        }
+
+        // Podané DPH období (přiznání, KH, u OSS dokladu i OSS) mění jen správce: delegovaná role
+        // s právem upravit vystavenou fakturu v něm nezmění částky, data ani položky, a to ani
+        // přesunem data do podaného období. Oprava podaného období jde opravným nebo dodatečným
+        // tvrzením. Stejná brána jako import vystaveného dokladu a hromadná změna OSS.
+        // API token (i s plným zápisem, #371) podané období nepřebije nikdy, ani jako správce.
+        $viaToken = !RequestAuthorization::mayOverridePeriodProtection($request);
+        if ($existing['status'] !== 'draft'
+            && $isForce
+            && ($viaToken || !RequestAuthorization::canChangeFiledVatPeriod($request))
+            && self::financialFieldsChanged($body, $existing) !== []
+            && ($filed = $this->filedPeriodOf($existing, $body, $viaToken && $this->entersSummaryReport($existing, $body))) !== null) {
+            if ($viaToken) {
+                return Json::error(
+                    $response,
+                    'period_filed',
+                    'Období faktury už bylo podáno (' . $filed . '). Přes API token v něm nelze měnit částky, data ani položky; '
+                        . 'opravu řešte opravným daňovým dokladem nebo v aplikaci.',
+                    409,
+                );
+            }
+            return Json::error(
+                $response,
+                'period_filed',
+                'Období faktury už bylo podáno (' . $filed . '). Částky, data ani položky v něm může změnit '
+                    . 'jen správce firmy; opravu podaného období řešte opravným nebo dodatečným tvrzením.',
+                409,
+            );
+        }
+
+        if ($walkInClient !== null && (int) $body['client_id'] === 0) {
+            $body['client_id'] = $this->clients->findOrCreateWalkInCustomer(SupplierGuard::currentId($request), prepared: $walkInClient);
+        }
 
         // Tuzemsko se bere ze země DODAVATELE, ne z natvrdo zapsané 'CZ' — táž definice,
         // se kterou pracuje derivace OSS ({@see OssItemDeriver::domesticCountry()}).
         // Dvě různá tuzemska by u dodavatele identifikovaného mimo ČR znamenala, že
         // validace zakáže sazbu, kterou import a výkazy považují za domácí.
+        $allowRefund = $this->repo->refundInvoicesEnabled(SupplierGuard::currentId($request));
         $errors = InvoiceValidation::invoice(
             $body,
             $this->repo->vatRateMap(),
             $this->repo->vatRateCountryMap(),
             $this->ossDeriver->domesticCountry(SupplierGuard::currentId($request)),
+            $allowRefund,
+            $allowRefund ? $this->repo->currencyCode($body['currency_id'] ?? $existing['currency_id'] ?? null) : null,
         );
         if (!empty($errors)) {
             return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $errors]);
         }
 
         // Auto-default VAT klasifikace pokud user nezadal (s multi-tenant scope)
-        $this->applyVatClassificationDefaults($body, \MyInvoice\Http\SupplierGuard::currentId($request));
+        $this->applyVatClassificationDefaults($body, \MyInvoice\Http\SupplierGuard::currentId($request), (array) ($existing['items'] ?? []));
+
+        if (($violation = $this->retentionViolation($body, $existing)) !== null) {
+            return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => ['retention_amount' => [$violation]]]);
+        }
+
+        // § 30 ZDPH: vystavený zjednodušený doklad musí po úpravě splňovat totéž co při
+        // vystavení (limit 10 000 Kč s daní, ne v přenesené povinnosti, ne ř. 20/25).
+        // Jinak by úprava správcem obešla kontrolu, kterou IssueInvoiceAction hlídá.
+        // Před přečíslováním, ať odmítnutí nespálí číslo řady.
+        if ($existing['status'] !== 'draft'
+            && ($reason = $this->simplifiedRejection($body, $existing)) !== null
+        ) {
+            return Json::error($response, 'simplified_document_not_allowed', $reason, 422);
+        }
+        // Drobný zákazník bez adresy (#310): vystavený doklad nesmí úpravou přestat být
+        // zjednodušeným ani přejít na takovou kartu jako běžná faktura. Limit hlídá
+        // simplifiedRejection() výše, proto se tu částka neposílá. U dobropisu brána
+        // ověří vazbu na zjednodušený původní doklad (§ 45 odst. 2 ZDPH).
+        if ($existing['status'] !== 'draft') {
+            $rejected = $this->taxGate->simplifiedOnlyClientRejection([
+                'id'            => (int) $existing['id'],
+                'parent_invoice_id' => $existing['parent_invoice_id'] ?? null,
+                'client_id'     => (int) ($body['client_id'] ?? $existing['client_id']),
+                'supplier_id'   => (int) $existing['supplier_id'],
+                'invoice_type'  => (string) ($body['invoice_type'] ?? $existing['invoice_type']),
+                'is_simplified' => array_key_exists('is_simplified', $body)
+                    ? filter_var($body['is_simplified'], FILTER_VALIDATE_BOOLEAN)
+                    : !empty($existing['is_simplified']),
+                'issue_date'    => (string) ($body['issue_date'] ?? $existing['issue_date']),
+                'tax_date'      => $body['tax_date'] ?? $existing['tax_date'] ?? null,
+                'corrective_delivered_on' => $existing['corrective_delivered_on'] ?? null,
+                'total_with_vat' => 0,
+            ]);
+            if ($rejected !== null) {
+                return Json::error($response, $rejected['code'], $rejected['message'], $rejected['status']);
+            }
+        }
+        // Vystavený dobropis nesmí úpravou přerůst opravovaný doklad ({@see CreditNoteLimit}).
+        // Částka se kontroluje jen když ji úprava zvyšuje a množství karet jen když ho zvyšuje:
+        // poznámka u dobropisu k dokladu, který dobropisy přesáhly už dřív, se uložit dá.
+        if ($isIssued && !empty($existing['parent_invoice_id'])
+            && (string) ($body['invoice_type'] ?? $existingType) === 'credit_note') {
+            $amount = (float) $this->previewTotals($body, $existing)['with_vat'];
+            $before = $existingType === 'credit_note'
+                ? (float) $existing['total_with_vat'] - (float) ($existing['rounding'] ?? 0)
+                : 0.0;
+            $raises = $amount < $before - \MyInvoice\Service\Invoice\CreditNoteLimit::TOLERANCE;
+            $replaces = DocumentItemsPayload::replaces($body);
+            if (($raises || $replaces) && ($rejected = $this->creditNoteLimit->rejection(
+                (int) $existing['supplier_id'],
+                $id,
+                $amount,
+                $replaces ? (array) $body['items'] : [], // bez položek v těle se množství nemění
+                $raises,
+            )) !== null) {
+                return Json::error($response, $rejected['code'], $rejected['message'], $rejected['status']);
+            }
+        }
 
         // SOUDRŽNOST DOKLADU (§ H1) — táž kontrola jako u importu a u založení dokladu,
         // z téhož SSOT ({@see OssDocumentCoherence}). Počítá se při KAŽDÉM uložení, takže
@@ -332,6 +675,17 @@ final class UpdateInvoiceAction
         // Přečíslování při změně typu: nové číslo se přidělí ve stejné transakci, která
         // ho zapíše na doklad, a staré se uvolní až po úspěšném zápisu. Odmítnutí
         // zápisu vrátí rollback vše do původního stavu.
+        // Volba řady z číselníku jde měnit jen na konceptu; vystavený doklad má řadu danou číslem.
+        $seriesKind = NumberSeriesKinds::issuedKind((string) ($body['invoice_type'] ?? $existingType));
+        if ($isIssued) {
+            unset($body['number_series_id']);
+        } else {
+            try {
+                $this->numberSeries->fromBody((int) ($existing['supplier_id'] ?? 0), $body, $seriesKind);
+            } catch (NumberSeriesException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
+        }
         $pdo = $this->db->pdo();
         $renumberTx = false;
         $abortRenumber = static function (): void {};
@@ -345,26 +699,44 @@ final class UpdateInvoiceAction
             }
             [$newDate, $newClient, $newCategory] = $renumberScope['new'];
             try {
-                $newVs = $this->varsymbol->next($renumberScope['supplier_id'], $requestedType, $newDate, $newClient, $newCategory);
-            } catch (\InvalidArgumentException | \RuntimeException $e) {
+                // Cílová řada = výchozí řada nového druhu v číselníku; řada vybraná pro původní
+                // typ k novému druhu nepatří.
+                [$newVs, $newSeriesId] = $this->varsymbol->nextForInvoice($renumberScope['supplier_id'], [
+                    'invoice_type'        => $renumber['to_type'],
+                    'is_simplified'       => $renumberScope['new_series'] === VarsymbolGenerator::SIMPLIFIED,
+                    'client_id'           => $newClient,
+                    'revenue_category_id' => $newCategory,
+                ], $newDate);
+            } catch (\MyInvoice\Service\NumberSeries\NumberSeriesException $e) {
                 if ($renumberTx && $pdo->inTransaction()) $pdo->rollBack();
-                return Json::error($response, 'varsymbol_failed', $e->getMessage(), 500);
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            } catch (\InvalidArgumentException | \RuntimeException $e) {
+                if (TransactionFailure::rollbackIfAborted($pdo, $e)) throw $e;
+                if ($renumberTx && $pdo->inTransaction()) $pdo->rollBack();
+                return Json::internalError($response, 'varsymbol_failed', $e->getMessage(), 500);
             }
             $body['varsymbol'] = $newVs;
             $renumber['to'] = $newVs;
-            $abortRenumber = function () use ($pdo, $renumberTx, $renumberScope, $requestedType, $newVs, $newDate, $newClient, $newCategory): void {
+            $abortRenumber = function () use ($pdo, $renumberTx, $renumberScope, $newVs, $newDate, $newClient, $newCategory, $newSeriesId): void {
                 if ($renumberTx) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
                     return;
                 }
-                $this->varsymbol->releaseIfLatest($renumberScope['supplier_id'], $requestedType, $newVs, $newDate, $newClient, $newCategory);
+                $this->varsymbol->releaseIfLatest($renumberScope['supplier_id'], $renumberScope['new_series'], $newVs, $newDate, $newClient, $newCategory, $newSeriesId);
             };
         }
         try {
             // Optimistický zámek (L1): pro klienta UPDATE podmíněný booked_at IS NULL —
             // účetní mohla doklad zaúčtovat mezi guard-checkem a zápisem.
             $requireUnbooked = RequestAuthorization::isClientType($request);
-            if (!$this->repo->updateDraft($id, $body, $requireUnbooked)) {
+            // Kolize čísla, které poslal volající, je očekávaná (→ 409 níž). Přečíslování
+            // generátorem zůstává ERROR — tam by kolize znamenala skutečný souběh.
+            $expectedDuplicates = trim((string) ($body['varsymbol'] ?? '')) !== '' ? ['uq_inv_supplier_varsymbol'] : [];
+            $updated = \MyInvoice\Infrastructure\Database\DbErrorLogger::expectingDuplicates(
+                $expectedDuplicates,
+                fn () => $this->repo->updateDraft($id, $body, $requireUnbooked),
+            );
+            if (!$updated) {
                 $abortRenumber();
                 return Json::error(
                     $response,
@@ -386,13 +758,32 @@ final class UpdateInvoiceAction
         if ($renumber !== null) {
             [$oldDate, $oldClient, $oldCategory] = $renumberScope['old'];
             if ($renumberScope['supplier_id'] > 0 && $renumber['from'] !== '') {
-                $this->varsymbol->releaseIfLatest($renumberScope['supplier_id'], $existingType, $renumber['from'], $oldDate, $oldClient, $oldCategory);
+                $this->varsymbol->releaseIfLatest($renumberScope['supplier_id'], $renumberScope['old_series'], $renumber['from'], $oldDate, $oldClient, $oldCategory,
+                    isset($existing['number_series_id']) ? (int) $existing['number_series_id'] : null);
+            }
+            $this->varsymbol->recordSeries($id, $existing, $newSeriesId);
+            // Uhrazená záloha převedená na fakturu: text řádků hromadné úhrady nese staré číslo.
+            if ($renumberScope['supplier_id'] > 0) {
+                $this->paymentTexts->rewrite($renumberScope['supplier_id'], 'invoice', [
+                    ['id' => $id, 'old' => (string) $renumber['from'], 'new' => (string) $renumber['to']],
+                ]);
             }
             if ($renumberTx) $pdo->commit();
         }
+        if (!$isIssued) {
+            $this->numberSeries->apply('invoices', (int) ($existing['supplier_id'] ?? 0), $id, $body, $seriesKind);
+        }
         try {
             if (DocumentItemsPayload::replaces($body)) {
+                // Dimenze položek konceptu drží pořadí řádku; po vložení či odebrání řádku je
+                // vrátí k položkám podle `id` z těla (klient API, MCP).
+                $dimensionsBefore = !$isIssued ? $this->itemDimensions->snapshot('invoice', $id) : [];
                 $this->repo->replaceItems($id, (array) $body['items']);
+                if (!$isIssued) {
+                    $this->itemDimensions->realign((int) ($existing['supplier_id'] ?? 0), 'invoice', $id, $dimensionsBefore, (array) $body['items']);
+                }
+            } elseif (($replay = self::storedItemsToReplay($body, $existing)) !== null) {
+                $this->repo->replaceItems($id, InvoiceItemTracking::fromStored($replay));
             }
         } catch (\InvalidArgumentException $e) {
             // Neplatná vazba řádku na kartu majetku (1177) — hlavička je už uložená, ale položky
@@ -409,7 +800,12 @@ final class UpdateInvoiceAction
             );
         }
         $this->paymentSchedule->saveFromPayload(\MyInvoice\Http\SupplierGuard::currentId($request), $id, $body);
-        $this->calc->recompute($id);
+        if (InvoiceRetention::inputPresent($body)) {
+            $this->repo->saveRetention($id, InvoiceRetention::input($body));
+        }
+        if (!$importedCzk) {
+            $this->calc->recompute($id);
+        }
 
         // Exchange rate logika:
         //   1. User manuálně nastavil kurz v payloadu → uložit (ruční override má prioritu)
@@ -429,7 +825,7 @@ final class UpdateInvoiceAction
         $userRate = $body['exchange_rate'] ?? null;
         $userRateProvided = $userRate !== null && $userRate !== '' && is_numeric($userRate) && (float) $userRate > 0;
 
-        if ($userRateProvided) {
+        if (!$importedCzk && $userRateProvided) {
             // Manuální override z UI. `rate_date` musí být rozhodný den dokladu (DUZP
             // s fallbackem na vystavení, SSOT ExchangeRateDate) — ne slepě issue_date.
             // Jinak by doklad s DUZP tvrdil, že kurz platí ke dni vystavení, a kontrola
@@ -439,15 +835,14 @@ final class UpdateInvoiceAction
                 (float) $userRate,
                 ExchangeRateDate::forInvoice($body) ?? (string) $body['issue_date'],
             );
-        } elseif ($wasDraft && ($currencyChanged || $issueDateChanged || $taxDateChanged)) {
+        } elseif (!$importedCzk && $wasDraft && ($currencyChanged || $issueDateChanged || $taxDateChanged)) {
             $rateMeta = $this->rateApplier->applyToInvoice($id);
-        } else {
+        } elseif (!$importedCzk) {
             $this->rateApplier->ensureRate($id);
         }
 
-        // Force update vystavené faktury → revenue cache musí přijmout nové total/currency
-        $this->stats->recomputeForInvoiceId($id);
-
+        // Force update vystavené faktury → revenue cache musí přijmout nové total/currency.
+        // Cache je odvozená: přepočet až po commitu, v náhledu zápisu vůbec.
         // Přesun faktury na jiného klienta/projekt: recomputeForInvoiceId čte vazbu z už
         // zapsaného řádku, takže přepočte jen nového. Původnímu by v client_revenue_cache
         // zůstal nafouknutý invoice_count/revenue → dopočítej i jeho.
@@ -457,31 +852,41 @@ final class UpdateInvoiceAction
             && $prevClientId !== (int) $body['client_id'];
         $movedProject  = $prevProjectId > 0 && array_key_exists('project_id', $body)
             && $prevProjectId !== (int) $body['project_id'];
-        if ($movedClient || $movedProject) {
-            $this->stats->recomputeForIds(
-                $movedClient ? $prevClientId : null,
-                $movedProject ? $prevProjectId : null,
-            );
+        if ($request->getAttribute(\MyInvoice\Action\Accounting\DraftPostingPreviewAction::ATTR) !== true) {
+            AfterCommit::run($this->db->pdo(), 'stats.invoice.' . $id, function () use ($id): void {
+                $this->stats->recomputeForInvoiceId($id);
+            });
+            if ($movedClient || $movedProject) {
+                $previousClient = $movedClient ? $prevClientId : null;
+                $previousProject = $movedProject ? $prevProjectId : null;
+                AfterCommit::run($this->db->pdo(), 'stats.invoice_moved.' . $id, function () use ($previousClient, $previousProject): void {
+                    $this->stats->recomputeForIds($previousClient, $previousProject);
+                });
+            }
         }
 
         // Force-edit vystavené faktury: přepiš snapshoty z opravených live dat, aby se
         // změny v údajích odběratele/dodavatele/banky promítly do nově generovaného PDF.
         // UI to uživateli avizuje („Změny přepíšou snapshoty"). U draftu se snapshoty
         // nepoužívají (renderer bere live data), takže rebuild řešíme jen pro vystavené.
-        if ($existing['status'] !== 'draft') {
+        if (!$importedCzk && $existing['status'] !== 'draft') {
             $this->pdf->rebuildSnapshots($id);
         }
 
         // Invalidate cached PDF — data faktury se změnila, starý soubor je nepoužitelný.
         // Cache freshness check v rendereru zohledňuje jen mtime šablon/CSS, ne dat,
         // takže bez explicit invalidate by se starý PDF dál servíroval.
-        $this->pdf->invalidate($id, 'invalidate_update');
+        // Náhled zápisu v editoru ukládá v transakci, která se odvolá: soubor PDF
+        // mimo databázi se mu proto zahazovat nesmí.
+        if ($request->getAttribute(\MyInvoice\Action\Accounting\DraftPostingPreviewAction::ATTR) !== true) {
+            $this->pdf->invalidate($id, 'invalidate_update');
+        }
 
         // Hotovostní vyrovnání (migrace 1327): forma úhrady „Hotově" + zvolená pokladna →
         // příjmový pokladní doklad; odebraná volba ten dřívější zruší. Na draftu se volba
         // jen uloží (inkasovat se dá až vystavený doklad). Měkká brána — chyba pokladny
         // NESMÍ shodit uložení faktury, jen se ohlásí warningem.
-        $settlement = $this->cashSettlement->maybeSettle(
+        $settlement = $importedCzk ? ['status' => CashSettlementService::NOOP] : $this->cashSettlement->maybeSettle(
             SupplierGuard::currentId($request),
             'invoice',
             $id,
@@ -507,6 +912,17 @@ final class UpdateInvoiceAction
         if ($forceMode !== null) {
             $payload = ($payload ?? []) + ['force_mode' => $forceMode];
         }
+        if ($tokenForce) {
+            $token = (array) $request->getAttribute(AuthMiddleware::ATTR_API_TOKEN, []);
+            $payload = ($payload ?? []) + [
+                'via_api_token' => true,
+                'api_token' => [
+                    'id'     => (int) ($token['id'] ?? 0),
+                    'name'   => (string) ($token['name'] ?? ''),
+                    'prefix' => (string) ($token['prefix'] ?? ''),
+                ],
+            ];
+        }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $action = ($existing['status'] !== 'draft') ? 'invoice.force_updated' : 'invoice.updated';
@@ -515,7 +931,7 @@ final class UpdateInvoiceAction
         // B11 reconcile: po opravě dokladu stornuj původní zápis a přeúčtuj opravený doklad
         // do aktuálního otevřeného období (deník začne sedět na nový doklad; PostingService
         // sám zaloguje accounting.reversed/posted).
-        if ($forceMode === 'reconcile') {
+        if (!$importedCzk && $forceMode === 'reconcile') {
             try {
                 $reconcile = $this->journalSync->reconcileForceEdit(
                     (int) $existing['supplier_id'],
@@ -535,7 +951,7 @@ final class UpdateInvoiceAction
             if ($reconcile !== null) {
                 $invoice['_reconcile'] = $reconcile;
             }
-        } elseif ($repostOpenForceEdit) {
+        } elseif (!$importedCzk && $repostOpenForceEdit) {
             try {
                 $repostedEntryId = $this->journalSync->repostForceEdit(
                     (int) $existing['supplier_id'],
@@ -611,11 +1027,119 @@ final class UpdateInvoiceAction
                 $warnings[] = 'oss_derived_notes';
                 $invoice['_warning_meta']['oss_derived_notes'] = ['items' => $ossNotes];
             }
+            array_push($warnings, ...$feeWarnings);
             if ($warnings !== []) {
                 $invoice['_warnings'] = $warnings;
             }
         }
+        if (!RequestAuthorization::isClientType($request)) {
+            $invoice['tags'] = $this->repo->tagsForInvoices(SupplierGuard::currentId($request), [$id])[$id] ?? [];
+        }
         return Json::ok($response, $invoice);
+    }
+
+    /**
+     * Sloupce hlavičky, které `InvoiceRepository::updateDraft()` zapisuje bezpodmínečně
+     * (a `InvoiceDefaults::resolve()` jinak doplní defaulty nového dokladu). Sloupce
+     * zapisované jen při přítomnosti klíče (varsymbol, payment_method, rounding_mode,
+     * branding_profile_id, price_level_id, is_simplified …) tu nejsou, ty se zachovávají samy.
+     */
+    private const MERGED_HEADER_FIELDS = [
+        'client_id', 'project_id', 'issue_date', 'tax_date', 'due_date', 'currency_id',
+        'reverse_charge', 'prices_include_vat', 'language',
+        'note_above_items', 'note_below_items', 'supplier_order_number',
+        'advance_paid_amount', 'discount_percent', 'vat_classification_code',
+        'revenue_category', 'revenue_category_id',
+        'income_tax_exempt', 'income_tax_exempt_reason', 'auto_send_reminders',
+    ];
+
+    /**
+     * @param  array<string,mixed> $body
+     * @param  array<string,mixed> $existing
+     * @return array<string,mixed>
+     */
+    private static function mergeStoredHeader(array $body, array $existing): array
+    {
+        // Nové datum vystavení bez due_date posune splatnost o uloženou lhůtu.
+        if (!array_key_exists('due_date', $body) && !empty($body['issue_date'])
+            && !empty($existing['issue_date']) && !empty($existing['due_date'])) {
+            $newIssue = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $body['issue_date']);
+            $oldIssue = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $existing['issue_date']);
+            $oldDue   = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $existing['due_date']);
+            if ($newIssue !== false && $oldIssue !== false && $oldDue !== false) {
+                $days = (int) $oldIssue->diff($oldDue)->format('%r%a');
+                $body['due_date'] = $newIssue->modify(sprintf('%+d days', $days))->format('Y-m-d');
+            }
+        }
+        $skip = [];
+        // Zakázka patří klientovi — při změně klienta se uložená nepřebírá.
+        if (array_key_exists('client_id', $body) && (int) $body['client_id'] !== (int) ($existing['client_id'] ?? 0)) {
+            $skip[] = 'project_id';
+        }
+        // Měna poslaná kódem bez `currency_id` je změna měny: uložené ID by kód přebilo
+        // (InvoiceDefaults ho čte, jen když ID chybí) a změna by se tiše neprovedla.
+        if (array_key_exists('currency', $body) && !array_key_exists('currency_id', $body)) {
+            $skip[] = 'currency_id';
+        }
+        // Kategorie tržby (legacy text + id) je jedna hodnota: poslaná půlka ruší i druhou.
+        if (array_key_exists('revenue_category', $body) || array_key_exists('revenue_category_id', $body)) {
+            $skip[] = 'revenue_category';
+            $skip[] = 'revenue_category_id';
+        }
+        // Klasifikace DPH je odvozená z položek, RC, klienta a DUZP: změní-li se vstup
+        // a kód v těle není, dopočítá se znovu (applyVatClassificationDefaults).
+        if (self::vatClassificationInputsChanged($body, $existing)) {
+            $skip[] = 'vat_classification_code';
+        }
+        foreach (self::MERGED_HEADER_FIELDS as $col) {
+            if (!array_key_exists($col, $body) && array_key_exists($col, $existing) && !in_array($col, $skip, true)) {
+                $body[$col] = $existing[$col];
+            }
+        }
+        return $body;
+    }
+
+    /**
+     * @param  array<string,mixed> $body
+     * @param  array<string,mixed> $existing
+     */
+    private static function vatClassificationInputsChanged(array $body, array $existing): bool
+    {
+        if (DocumentItemsPayload::replaces($body)
+            && DocumentItemsPayload::changed((array) ($existing['items'] ?? []), (array) $body['items'])) {
+            return true;
+        }
+        if (array_key_exists('reverse_charge', $body) && !empty($body['reverse_charge']) !== !empty($existing['reverse_charge'])) {
+            return true;
+        }
+        if (array_key_exists('client_id', $body) && (int) $body['client_id'] !== (int) ($existing['client_id'] ?? 0)) {
+            return true;
+        }
+        return array_key_exists('tax_date', $body)
+            && (string) ($body['tax_date'] ?? '') !== (string) ($existing['tax_date'] ?? '');
+    }
+
+    /**
+     * Částečný PUT bez položek, který mění slevu v hlavičce: slevové řádky se generují jen
+     * v `replaceItems()`, takže se uložené položky přehrají znovu s novou slevou.
+     *
+     * @param  array<string,mixed> $body
+     * @param  array<string,mixed> $existing
+     * @return list<array<string,mixed>>|null
+     */
+    private static function storedItemsToReplay(array $body, array $existing): ?array
+    {
+        if (DocumentItemsPayload::replaces($body)) {
+            return null;
+        }
+        if (round((float) ($body['discount_percent'] ?? 0), 2) === round((float) ($existing['discount_percent'] ?? 0), 2)) {
+            return null;
+        }
+        $items = array_values(array_filter(
+            (array) ($existing['items'] ?? []),
+            static fn ($it): bool => is_array($it) && ($it['item_kind'] ?? 'standard') !== 'discount',
+        ));
+        return $items !== [] ? $items : null;
     }
 
     /**
@@ -632,17 +1156,29 @@ final class UpdateInvoiceAction
         // s editovatelnými sloupci v InvoiceRepository::updateDraft().
         $columns = [
             'client_id', 'currency_id', 'project_id', 'revenue_category_id', 'branding_profile_id',
-            'issue_date', 'tax_date', 'due_date', 'varsymbol',
-            'invoice_type', 'payment_method', 'supplier_order_number', 'note_above_items', 'note_below_items',
+            'issue_date', 'tax_date', 'due_date', 'varsymbol', 'payment_variable_symbol',
+            'invoice_type', 'payment_method', 'rounding_mode', 'supplier_order_number', 'note_above_items', 'note_below_items',
             'discount_percent', 'advance_paid_amount', 'reverse_charge',
             'prices_include_vat', 'vat_classification_code', 'income_tax_exempt', 'language',
-            'is_simplified',
+            'is_simplified', 'hide_customer_on_pdf', 'price_level_id',
+            'exchange_rate', 'exchange_rate_date',
+            'retention_mode', 'retention_percent', 'retention_amount', 'retention_due_date', 'retention_note',
         ];
 
         $changed = [];
         foreach ($columns as $col) {
+            $o = $old[$col] ?? null;
+            $n = $new[$col] ?? null;
+            if ($col === 'exchange_rate') {
+                // DECIMAL vs float: porovnej numericky, ať „25.000000" ≠ „25" nehlásí falešnou změnu.
+                if (($o === null || $o === '') !== ($n === null || $n === '')
+                    || (is_numeric($o) && is_numeric($n) && abs((float) $o - (float) $n) > 1e-9)) {
+                    $changed[] = $col;
+                }
+                continue;
+            }
             // String cast sjednotí int/float/null/bool porovnání napříč PDO casty.
-            if ((string) ($old[$col] ?? '') !== (string) ($new[$col] ?? '')) {
+            if ((string) ($o ?? '') !== (string) ($n ?? '')) {
                 $changed[] = preg_replace('/_id$/', '', $col); // client_id → client
             }
         }
@@ -650,6 +1186,119 @@ final class UpdateInvoiceAction
             $changed[] = 'items';
         }
         return $changed;
+    }
+
+    /**
+     * Popis podaného výkazu, který pokrývá původní nebo nové datum plnění faktury, nebo `null`
+     * ({@see FiledVatPeriodLookup}). OSS přiznání se počítá jen u faktury s OSS položkou.
+     *
+     * @param array<string,mixed> $existing
+     * @param array<string,mixed> $body tělo po sloučení s uloženou hlavičkou
+     */
+    private function filedPeriodOf(array $existing, array $body, bool $includeSummaryReport = false): ?string
+    {
+        $items = [...(array) ($existing['items'] ?? []), ...(DocumentItemsPayload::replaces($body) ? (array) $body['items'] : [])];
+        $includeOss = array_filter($items, static fn ($item): bool => !empty($item['oss_applicable'])) !== [];
+        $supplierId = (int) $existing['supplier_id'];
+        $dates = array_unique(array_filter([
+            DocumentLockService::invoiceRefDate($existing),
+            DocumentLockService::invoiceRefDate($body),
+        ]));
+        foreach ($dates as $refDate) {
+            if (($filed = $this->filedPeriods->describe($supplierId, $refDate, $includeOss, $includeSummaryReport)) !== null) {
+                return $filed;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Vstupuje faktura před úpravou nebo po ní do souhrnného hlášení? Stejné pravidlo
+     * jako sestavení SH ({@see \MyInvoice\Service\Report\SouhrnneHlaseniBuilder::entersSummaryReport()}):
+     * kód plnění řádku (položka, jinak hlavička, u RC bez kódu „22") a země odběratele.
+     */
+    private function entersSummaryReport(array $existing, array $body): bool
+    {
+        $countries = $this->db->pdo()->prepare(
+            'SELECT co.iso2, COALESCE(co.is_eu, 0) FROM clients c LEFT JOIN countries co ON co.id = c.country_id
+              WHERE c.id = ? AND c.supplier_id = ?'
+        );
+        $states = [
+            [$existing, (array) ($existing['items'] ?? [])],
+            [$body + $existing, DocumentItemsPayload::replaces($body) ? (array) $body['items'] : (array) ($existing['items'] ?? [])],
+        ];
+        foreach ($states as [$doc, $items]) {
+            $countries->execute([(int) ($doc['client_id'] ?? 0), (int) $existing['supplier_id']]);
+            $row = $countries->fetch(\PDO::FETCH_NUM);
+            $iso2 = $row !== false && $row[0] !== null ? (string) $row[0] : null;
+            $isEu = $row !== false && (int) $row[1] === 1;
+            $header = ($doc['vat_classification_code'] ?? '') !== '' ? (string) $doc['vat_classification_code']
+                : (($existing['vat_classification_code'] ?? '') !== '' ? (string) $existing['vat_classification_code'] : null);
+            $fallback = !empty($doc['reverse_charge']) ? '22' : null;
+            foreach ($items === [] ? [[]] : $items as $item) {
+                $code = is_array($item) && ($item['vat_classification_code'] ?? '') !== ''
+                    ? (string) $item['vat_classification_code']
+                    : ($header ?? $fallback);
+                if (\MyInvoice\Service\Report\SouhrnneHlaseniBuilder::entersSummaryReport($code, $iso2, $isEu)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Uzavřené, uzavírané i k datu zamčené období token nepřebije (#355).
+     */
+    private static function lockedForToken(\MyInvoice\Service\Accounting\DocumentLock $lock): bool
+    {
+        return $lock->inClosedPeriod || $lock->inClosingPeriod || $lock->dateLocked;
+    }
+
+    /**
+     * Zámky vynucené úpravy přes API token (#355), všechny před jakýmkoli zápisem:
+     * token doklad nepřečísluje a nesahá na fakturu s úhradou nebo zápočtem.
+     */
+    private function denyTokenForce(Response $response, array $body, array $existing): ?Response
+    {
+        if (array_key_exists('cash_register_id', $body)
+            && (int) ($body['cash_register_id'] ?? 0) !== (int) ($existing['cash_register_id'] ?? 0)) {
+            return Json::error(
+                $response,
+                'token_force_cash_register_forbidden',
+                'Přes API token nelze u vystavené faktury nastavit, změnit ani zrušit inkaso do pokladny; '
+                    . 'pokladní doklad je úhrada.',
+                422,
+            );
+        }
+        $typeChanged = array_key_exists('invoice_type', $body)
+            && (string) $body['invoice_type'] !== '' && (string) $body['invoice_type'] !== (string) $existing['invoice_type'];
+        $numberChanged = array_key_exists('varsymbol', $body)
+            && (string) $body['varsymbol'] !== (string) ($existing['varsymbol'] ?? '');
+        if ($typeChanged || $numberChanged) {
+            return Json::error(
+                $response,
+                'token_force_renumber_forbidden',
+                'Přes API token nelze u vystavené faktury měnit typ dokladu ani číslo (variabilní symbol).',
+                422,
+            );
+        }
+        $supplierId = (int) $existing['supplier_id'];
+        if ((string) $existing['status'] === 'paid'
+            || (float) ($existing['advance_paid_amount'] ?? 0) != 0.0
+            || $this->paymentLinks->existsForDocuments($supplierId, 'invoice', [(int) $existing['id']])) {
+            return Json::error(
+                $response,
+                'invoice_has_payments',
+                'Faktura už má evidovanou úhradu, zálohu, zápočet nebo platební doklad. Přes API token ji nelze upravit; '
+                    . 'opravte ji dobropisem.',
+                409,
+            );
+        }
+
+        return null;
     }
 
     /**
@@ -688,10 +1337,139 @@ final class UpdateInvoiceAction
     }
 
     /**
+     * Důvod, proč doklad v podobě PO úpravě nemůže být zjednodušeným daňovým dokladem;
+     * `null` = může, nebo zjednodušený není. Částka se počítá z položek, které se uloží
+     * (z těla, jinak uložené), stejným výpočtem jako {@see InvoiceCalculator::recompute()},
+     * protože součty se přepočítají až po zápisu.
+     *
+     * @param array<string,mixed> $body     tělo po sloučení s uloženou hlavičkou a defaulty
+     * @param array<string,mixed> $existing
+     */
+    private function simplifiedRejection(array $body, array $existing): ?string
+    {
+        $simplified = array_key_exists('is_simplified', $body)
+            ? filter_var($body['is_simplified'], FILTER_VALIDATE_BOOLEAN)
+            : !empty($existing['is_simplified']);
+        if (!$simplified) {
+            return null;
+        }
+
+        $totals = $this->previewTotals($body, $existing);
+        $reverseCharge = !empty($body['reverse_charge']);
+        $type = (string) ($body['invoice_type'] ?? $existing['invoice_type'] ?? 'invoice');
+        $currencyId = $body['currency_id'] ?? $existing['currency_id'] ?? null;
+        $currency = $this->repo->currencyCode($currencyId);
+        $withVat = $totals['with_vat'] + \MyInvoice\Service\Invoice\InvoiceRounding::adjustment(
+            $totals['with_vat'] - (float) ($body['advance_paid_amount'] ?? 0),
+            (string) ($body['rounding_mode'] ?? $existing['rounding_mode'] ?? 'auto'),
+            (string) $currency,
+            (string) ($body['payment_method'] ?? $existing['payment_method'] ?? ''),
+            $type,
+        );
+
+        $userRate = $body['exchange_rate'] ?? null;
+        $rate = is_numeric($userRate) && (float) $userRate > 0
+            ? (float) $userRate
+            : ((int) $currencyId === (int) $existing['currency_id'] ? ($existing['exchange_rate'] ?? null) : null);
+        $rejected = $this->taxGate->simplifiedRejection([
+            'is_simplified' => true,
+            'supplier_id' => (int) $existing['supplier_id'],
+            'invoice_type' => $type,
+            'corrective_delivered_on' => $existing['corrective_delivered_on'] ?? null,
+            'total_with_vat' => $withVat,
+            'reverse_charge' => $reverseCharge,
+            'currency' => $currency,
+            'exchange_rate' => $rate,
+        ] + $body + $existing);
+
+        return $rejected['message'] ?? null;
+    }
+
+    /**
+     * Součty dokladu v podobě PO úpravě, před zaokrouhlením na celé koruny. Z položek, které
+     * se uloží (z těla, jinak uložené), stejným výpočtem jako {@see InvoiceCalculator::recompute()},
+     * protože součty se přepočítají až po zápisu.
+     *
+     * @param array<string,mixed> $body     tělo po sloučení s uloženou hlavičkou a defaulty
+     * @param array<string,mixed> $existing
+     * @return array<string,mixed>
+     */
+    private function previewTotals(array $body, array $existing): array
+    {
+        $rates = $this->repo->vatRateMap();
+        $source = DocumentItemsPayload::replaces($body) ? (array) $body['items'] : (array) ($existing['items'] ?? []);
+        $source = array_values(array_filter(
+            $source,
+            static fn ($item): bool => is_array($item)
+                && \MyInvoice\Service\Invoice\InvoiceItemKind::of($item) !== \MyInvoice\Service\Invoice\InvoiceItemKind::DISCOUNT,
+        ));
+        // applyVatClassificationDefaults běží i nad lokální kopií uložených položek,
+        // takže preview seskupí řádky stejně jako replaceItems při header-only PUTu.
+        $previewBody = $body;
+        $previewBody['items'] = $source;
+        $this->applyVatClassificationDefaults($previewBody, (int) $existing['supplier_id'], (array) ($existing['items'] ?? []));
+        $source = (array) $previewBody['items'];
+        $items = [];
+        foreach ($source as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $item = TimeBilling::normalizeInvoiceItem(InvoiceItemKind::normalize($item));
+            $rateId = (int) ($item['vat_rate_id'] ?? 0);
+            $item['vat_rate_snapshot'] = $rateId > 0 && isset($rates[$rateId])
+                ? $rates[$rateId]
+                : (float) ($item['vat_rate_snapshot'] ?? 0);
+            $item['quantity'] = (float) ($item['quantity'] ?? 0);
+            $item['unit_price_without_vat'] = (float) ($item['unit_price_without_vat'] ?? 0);
+            $items[] = $item;
+        }
+        $discountPercent = (float) ($body['discount_percent'] ?? $existing['discount_percent'] ?? 0);
+        $items = array_merge($items, $this->repo->previewHeaderDiscountItems($items, $discountPercent));
+
+        return \MyInvoice\Service\Invoice\InvoiceMath::compute($items, !empty($body['reverse_charge']), !empty($body['prices_include_vat']))['totals'];
+    }
+
+    /**
+     * Pozastávka po úpravě proti částce k úhradě spočtené z položek, které se uloží
+     * ({@see previewTotals()}), ještě před zápisem. Koncept bez kladné částky projde,
+     * vystavení ji zkontroluje znovu.
+     *
+     * @param array<string,mixed> $body     tělo po sloučení s uloženou hlavičkou
+     * @param array<string,mixed> $existing
+     */
+    private function retentionViolation(array $body, array $existing): ?string
+    {
+        $input = InvoiceRetention::input(InvoiceRetention::inputPresent($body) ? $body : $existing);
+        $type = (string) ($body['invoice_type'] ?? $existing['invoice_type'] ?? 'invoice');
+        if ($input['mode'] === null || !InvoiceRetention::supportsType($type)) {
+            return null;
+        }
+        $withVat = (float) $this->previewTotals($body, $existing)['with_vat'];
+        $toPay = $withVat - (float) ($body['advance_paid_amount'] ?? $existing['advance_paid_amount'] ?? 0);
+        if ($toPay <= 0) {
+            return null;
+        }
+
+        return InvoiceRetention::amountViolation(
+            InvoiceRetention::computeAmount($input['mode'], $input['percent'], $input['amount'], $withVat),
+            $toPay,
+        );
+    }
+
+    /**
      * Auto-default vat_classification_code (sale direction) podle vat_rate na řádcích a header.
      */
-    private function applyVatClassificationDefaults(array &$body, int $supplierId): void
+    private function applyVatClassificationDefaults(array &$body, int $supplierId, array $storedItems = []): void
     {
+        // Částečný PUT bez položek a bez kódu (mergeStoredHeader ho nepřevzal, protože se
+        // změnil vstup klasifikace) — hlavička se dopočítá z uložených položek.
+        $headerItems = !empty($body['items']) ? InvoiceItemKind::amountLines((array) $body['items']) : [];
+        if ($headerItems === [] && !array_key_exists('vat_classification_code', $body)) {
+            $headerItems = array_values(array_filter(
+                $storedItems,
+                static fn ($it): bool => is_array($it) && InvoiceItemKind::of($it) === InvoiceItemKind::STANDARD,
+            ));
+        }
         $vatRates = $this->repo->vatRateMap();
         $reverseCharge = !empty($body['reverse_charge']);
         // Country-aware RC: tuzemský odběratel → §92a (ř.25), zahraniční EU → dodání do JČS (ř.20).
@@ -700,8 +1478,14 @@ final class UpdateInvoiceAction
             && $this->repo->clientIsEuForeign((int) $body['client_id']);
 
         if (!empty($body['items']) && is_array($body['items'])) {
-            foreach ($body['items'] as &$item) {
-                if (!empty($item['vat_classification_code'])) continue;
+            // Víceúčelový poukaz klasifikaci nenese (MultiPurposeVoucher), stejně jako při založení.
+            $annotated = \MyInvoice\Service\Invoice\MultiPurposeVoucher::annotate($this->db->pdo(), $supplierId, $body['items']);
+            foreach ($body['items'] as $key => &$item) {
+                if (is_array($annotated[$key] ?? null) && \MyInvoice\Service\Invoice\MultiPurposeVoucher::isLine($annotated[$key])) {
+                    $item['vat_classification_code'] = null;
+                    continue;
+                }
+                if (!empty($item['vat_classification_code']) || InvoiceItemKind::isText($item)) continue;
                 $rateId = (int) ($item['vat_rate_id'] ?? 0);
                 $rate = (float) ($vatRates[$rateId] ?? 0);
                 $taxDate = $body['tax_date'] ?? $body['issue_date'] ?? null;
@@ -712,14 +1496,17 @@ final class UpdateInvoiceAction
             unset($item);
         }
 
-        if (empty($body['vat_classification_code']) && !empty($body['items'])) {
+        // O kódu hlavičky rozhodují jen plnění; doklad jen z poukazů zůstane bez kódu.
+        $headerSupplies = \MyInvoice\Service\Invoice\MultiPurposeVoucher::withoutLines($this->db->pdo(), $supplierId, $headerItems);
+        if (empty($body['vat_classification_code']) && $headerItems !== [] && $headerSupplies !== []) {
+            $headerItems = $headerSupplies;
             $itemsWithTotals = array_map(function ($it) use ($vatRates) {
                 $rateId = (int) ($it['vat_rate_id'] ?? 0);
                 $rate = (float) ($vatRates[$rateId] ?? 0);
                 $qty = (float) ($it['quantity'] ?? 1);
                 $price = (float) ($it['unit_price_without_vat'] ?? 0);
                 return ['vat_rate' => $rate, 'total_with_vat' => $qty * $price * (1 + $rate / 100), 'unit' => (string) ($it['unit'] ?? '')];
-            }, (array) $body['items']);
+            }, $headerItems);
             $body['vat_classification_code'] = $this->vatDefaulter->suggestHeaderForInvoice(
                 $itemsWithTotals,
                 (bool) ($body['reverse_charge'] ?? false),

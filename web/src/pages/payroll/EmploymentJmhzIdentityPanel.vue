@@ -3,13 +3,16 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   payrollApi,
+  type PayrollJmhzIdentityReveal,
   type PayrollJmhzIdentityStatus,
   type PayrollRegzelEnvironment,
 } from '@/api/payroll'
 import { apiErrorMessage } from '@/api/errors'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import { btnFilled, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import { todayIso } from './employmentLifecycleUi'
+import { formatDate } from '@/composables/useFormat'
 import DateInput from '@/components/ui/DateInput.vue'
 
 const props = defineProps<{
@@ -18,6 +21,8 @@ const props = defineProps<{
   endDate: string | null
   canWriteEmployment: boolean
   canWritePerson: boolean
+  // Oprávnění chodí propem stejně jako `canWrite*` — panel o store nic neví.
+  canReadSensitive?: boolean
 }>()
 
 const { t } = useI18n()
@@ -29,7 +34,8 @@ const initialDate = computed(() => {
   return today
 })
 
-const environment = ref<PayrollRegzelEnvironment>('test')
+const environment = ref<PayrollRegzelEnvironment>('production')
+const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
 const onDate = ref(initialDate.value)
 const validFrom = ref(props.startDate ?? initialDate.value)
 const personIdentifier = ref('')
@@ -44,6 +50,18 @@ const status = ref<PayrollJmhzIdentityStatus | null>(null)
  */
 const correctingPerson = ref(false)
 const correctingEmployment = ref(false)
+/*
+ * Maska odpoví jen na „je to vyplněné". Porovnat číslo s protokolem ČSSZ šlo
+ * dřív jedině přes „Opravit", tedy za cenu přepsání správné hodnoty.
+ *
+ * Server vydává obě čísla najednou (jeden důvod, jeden zápis do auditu), ale
+ * ukazuje se zvlášť to, co si účetní vyžádala — odkrýt druhé číslo jen proto,
+ * že přišlo v téže odpovědi, není nic, o co požádala.
+ */
+const revealed = ref<PayrollJmhzIdentityReveal | null>(null)
+const revealing = ref(false)
+const showPerson = ref(false)
+const showEmployment = ref(false)
 const loaded = ref(false)
 const loading = ref(false)
 const saving = ref(false)
@@ -55,6 +73,24 @@ const complete = computed(() => status.value !== null
   && status.value.person_external_identifier !== null
   && status.value.employment_external_identifier !== null)
 const canWrite = computed(() => props.canWriteEmployment && props.canWritePerson)
+/*
+ * Chybějící číslo neznamená vždy „opište ho": když přihláška teprve čeká ve
+ * frontě nebo na protokol ČSSZ, číslo ještě nikdo nepřidělil a není co opsat.
+ */
+const pendingRegistration = computed(() => status.value?.pending_registration ?? null)
+const pendingRegistrationText = computed(() => {
+  const pending = pendingRegistration.value
+  if (pending === null) return ''
+  if (pending.state === 'queued') {
+    return t('payroll.people.jmhz_identity.pending_queued', { id: pending.submission_id })
+  }
+  return pending.submitted_on === null
+    ? t('payroll.people.jmhz_identity.pending_awaiting_undated', { id: pending.submission_id })
+    : t('payroll.people.jmhz_identity.pending_awaiting', {
+      id: pending.submission_id,
+      date: formatDate(pending.submitted_on),
+    })
+})
 const personEditable = computed(() => status.value !== null
   && (status.value.person_external_identifier === null || correctingPerson.value))
 const employmentEditable = computed(() => status.value !== null
@@ -83,6 +119,59 @@ function startEmploymentCorrection(): void {
   employmentIdentifier.value = ''
   evidenceConfirmed.value = false
   success.value = ''
+}
+
+/*
+ * Odkrytá hodnota platí k prostředí a dni, ke kterému se načetl stav. Jakmile
+ * se kterýkoli z nich pohne, ukazovalo by se číslo z jiného období.
+ */
+function forgetReveal(): void {
+  revealed.value = null
+  showPerson.value = false
+  showEmployment.value = false
+}
+
+const personValue = computed(() => {
+  const plain = revealed.value?.person_external_identifier
+  const masked = status.value?.person_external_identifier
+  if (!masked) return ''
+  return showPerson.value && plain && plain.id === masked.id
+    ? plain.value
+    : masked.value_masked
+})
+const employmentValue = computed(() => {
+  const plain = revealed.value?.employment_external_identifier
+  const masked = status.value?.employment_external_identifier
+  if (!masked) return ''
+  return showEmployment.value && plain && plain.id === masked.id
+    ? plain.value
+    : masked.value_masked
+})
+
+async function toggleReveal(target: 'person' | 'employment'): Promise<void> {
+  const shown = target === 'person' ? showPerson : showEmployment
+  if (shown.value) {
+    shown.value = false
+    if (!showPerson.value && !showEmployment.value) revealed.value = null
+    return
+  }
+  if (revealing.value) return
+  revealing.value = true
+  error.value = ''
+  try {
+    if (revealed.value === null) {
+      revealed.value = await payrollApi.revealJmhzIdentity(
+        props.employmentId,
+        environment.value,
+        onDate.value,
+      )
+    }
+    shown.value = true
+  } catch (cause) {
+    error.value = apiErrorMessage(cause, t('payroll.people.jmhz_identity.reveal_failed'))
+  } finally {
+    revealing.value = false
+  }
 }
 
 function cancelCorrection(): void {
@@ -117,6 +206,7 @@ const saveDisabledReason = computed(() => {
 async function load(): Promise<void> {
   loaded.value = true
   status.value = null
+  forgetReveal()
   error.value = ''
   success.value = ''
   if (props.startDate === null) {
@@ -184,11 +274,13 @@ function openPanel(event: Event): void {
 
 watch(environment, () => {
   cancelCorrection()
+  forgetReveal()
   validFrom.value = props.startDate ?? initialDate.value
   if (loaded.value) void load()
 })
 watch(onDate, () => {
   evidenceConfirmed.value = false
+  forgetReveal()
   if (skipNextDateReload) {
     skipNextDateReload = false
     return
@@ -247,7 +339,9 @@ watch(() => [props.startDate, props.endDate], () => {
       >
         {{ complete
           ? t('payroll.people.jmhz_identity.complete')
-          : t('payroll.people.jmhz_identity.incomplete') }}
+          : pendingRegistration
+            ? t(`payroll.people.jmhz_identity.pending_badge.${pendingRegistration.state}`)
+            : t('payroll.people.jmhz_identity.incomplete') }}
       </span>
     </summary>
 
@@ -257,7 +351,7 @@ watch(() => [props.startDate, props.endDate], () => {
       </p>
 
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div class="text-xs text-neutral-600">
+        <div v-if="submissionTestAllowed" class="text-xs text-neutral-600">
           {{ t('payroll.people.jmhz_identity.environment') }}
           <div class="mt-1">
             <EnvironmentSwitch
@@ -299,6 +393,14 @@ watch(() => [props.startDate, props.endDate], () => {
       </p>
 
       <template v-if="status && !loading">
+        <p
+          v-if="pendingRegistration"
+          class="rounded-lg border border-info-500/30 bg-info-50 p-3 text-sm text-info-700"
+          role="status"
+          data-test="jmhz-identity-pending-registration"
+        >
+          {{ pendingRegistrationText }}
+        </p>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div
             class="scroll-mt-24 rounded-lg border border-neutral-200 bg-neutral-50 p-3"
@@ -308,24 +410,40 @@ watch(() => [props.startDate, props.endDate], () => {
               {{ t('payroll.people.jmhz_identity.person_identifier') }}
             </p>
             <p v-if="status.person_external_identifier" class="mt-1 font-mono text-sm text-neutral-900">
-              {{ status.person_external_identifier.value_masked }}
+              {{ personValue }}
             </p>
             <p v-else class="mt-1 text-sm font-medium text-warning-700">
               {{ t('payroll.people.jmhz_identity.missing') }}
             </p>
-            <button
-              v-if="status.person_external_identifier && canWrite && !correctingPerson"
-              type="button"
-              :class="btnOutlineSm('neutral')"
-              class="mt-2"
-              data-test="jmhz-identity-correct-person"
-              @click="startPersonCorrection"
-            >
-              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path :d="ICONS.edit" />
-              </svg>
-              {{ t('payroll.people.jmhz_identity.correct') }}
-            </button>
+            <div v-if="status.person_external_identifier" class="mt-2 flex flex-wrap gap-2">
+              <button
+                v-if="canReadSensitive === true"
+                type="button"
+                :class="btnOutlineSm('neutral')"
+                :disabled="revealing"
+                data-test="jmhz-identity-reveal-person"
+                @click="toggleReveal('person')"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.eye" />
+                </svg>
+                {{ showPerson
+                  ? t('payroll.people.jmhz_identity.hide')
+                  : t('payroll.people.jmhz_identity.reveal') }}
+              </button>
+              <button
+                v-if="canWrite && !correctingPerson"
+                type="button"
+                :class="btnOutlineSm('neutral')"
+                data-test="jmhz-identity-correct-person"
+                @click="startPersonCorrection"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.edit" />
+                </svg>
+                {{ t('payroll.people.jmhz_identity.correct') }}
+              </button>
+            </div>
           </div>
           <div
             class="scroll-mt-24 rounded-lg border border-neutral-200 bg-neutral-50 p-3"
@@ -335,24 +453,40 @@ watch(() => [props.startDate, props.endDate], () => {
               {{ t('payroll.people.jmhz_identity.employment_identifier') }}
             </p>
             <p v-if="status.employment_external_identifier" class="mt-1 font-mono text-sm text-neutral-900">
-              {{ status.employment_external_identifier.value_masked }}
+              {{ employmentValue }}
             </p>
             <p v-else class="mt-1 text-sm font-medium text-warning-700">
               {{ t('payroll.people.jmhz_identity.missing') }}
             </p>
-            <button
-              v-if="status.employment_external_identifier && canWrite && !correctingEmployment"
-              type="button"
-              :class="btnOutlineSm('neutral')"
-              class="mt-2"
-              data-test="jmhz-identity-correct-employment"
-              @click="startEmploymentCorrection"
-            >
-              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path :d="ICONS.edit" />
-              </svg>
-              {{ t('payroll.people.jmhz_identity.correct') }}
-            </button>
+            <div v-if="status.employment_external_identifier" class="mt-2 flex flex-wrap gap-2">
+              <button
+                v-if="canReadSensitive === true"
+                type="button"
+                :class="btnOutlineSm('neutral')"
+                :disabled="revealing"
+                data-test="jmhz-identity-reveal-employment"
+                @click="toggleReveal('employment')"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.eye" />
+                </svg>
+                {{ showEmployment
+                  ? t('payroll.people.jmhz_identity.hide')
+                  : t('payroll.people.jmhz_identity.reveal') }}
+              </button>
+              <button
+                v-if="canWrite && !correctingEmployment"
+                type="button"
+                :class="btnOutlineSm('neutral')"
+                data-test="jmhz-identity-correct-employment"
+                @click="startEmploymentCorrection"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.edit" />
+                </svg>
+                {{ t('payroll.people.jmhz_identity.correct') }}
+              </button>
+            </div>
           </div>
         </div>
 

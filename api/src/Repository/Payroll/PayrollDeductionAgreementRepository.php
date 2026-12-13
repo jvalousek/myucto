@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Payroll\Net\DeductionAgreementCommand;
 use MyInvoice\Service\Payroll\Net\DeductionAgreementStatus;
 use MyInvoice\Service\Payroll\Net\DeductionAgreementTerms;
@@ -26,9 +27,11 @@ final class PayrollDeductionAgreementRepository
 
     private const COLUMNS = 'agreement.id, agreement.supplier_id, agreement.employee_id,
         agreement.agreement_reference, agreement.title, agreement.deduction_kind,
+        agreement.legal_basis, agreement.creditor_is_employer, agreement.jmhz_target,
         agreement.status, agreement.priority_no, agreement.requested_minor,
         agreement.basis_points, agreement.basis_amount_minor,
         agreement.total_limit_minor, agreement.withheld_total_minor,
+        agreement.taken_over_withheld_minor,
         agreement.valid_from, agreement.valid_to, agreement.delivered_on,
         agreement.recipient_reference,
         agreement.note, agreement.row_version, agreement.version_no,
@@ -218,11 +221,12 @@ final class PayrollDeductionAgreementRepository
                 $stmt = $this->db->pdo()->prepare(
                     'INSERT INTO payroll_deduction_agreements
                         (supplier_id, employee_id, agreement_reference, title,
-                         deduction_kind, status, priority_no, requested_minor,
+                         deduction_kind, legal_basis, creditor_is_employer, jmhz_target,
+                         status, priority_no, requested_minor,
                          basis_points, basis_amount_minor, total_limit_minor,
                          valid_from, valid_to, delivered_on, recipient_reference,
-                         note, version_no, created_by, updated_by)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
+                         note, taken_over_withheld_minor, version_no, created_by, updated_by)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
                 );
                 $stmt->execute([
                     $supplierId,
@@ -230,6 +234,9 @@ final class PayrollDeductionAgreementRepository
                     $terms->agreementReference,
                     $terms->title,
                     $terms->deductionKind,
+                    $terms->legalBasis,
+                    $terms->creditorIsEmployer === null ? null : (int) $terms->creditorIsEmployer,
+                    $terms->jmhzTarget,
                     $status->value,
                     $terms->priorityNo,
                     $terms->requestedMinor,
@@ -241,6 +248,7 @@ final class PayrollDeductionAgreementRepository
                     $terms->deliveredOn,
                     $terms->recipientReference,
                     $terms->note,
+                    $terms->takenOverWithheldMinor ?? 0,
                     $userId,
                     $userId,
                 ]);
@@ -296,6 +304,7 @@ final class PayrollDeductionAgreementRepository
                 : (string) $current['delivered_on'];
             if ($withheld > 0
                 && ($terms->deductionKind !== (string) $current['deduction_kind']
+                    || $terms->legalBasis !== (string) ($current['legal_basis'] ?? 'agreement')
                     || $terms->validFrom !== (string) $current['valid_from'])
             ) {
                 throw new \DomainException(
@@ -315,7 +324,8 @@ final class PayrollDeductionAgreementRepository
                     . 'plátci mzdy už měnit nelze.',
                 );
             }
-            if ($terms->totalLimitMinor !== null && $terms->totalLimitMinor < $withheld) {
+            $takenOver = $terms->takenOverWithheldMinor ?? (int) $current['taken_over_withheld_minor'];
+            if ($terms->totalLimitMinor !== null && $terms->totalLimitMinor < $withheld + $takenOver) {
                 throw new \DomainException(
                     'Limit dohody nesmí klesnout pod již sražené částky.',
                 );
@@ -328,11 +338,13 @@ final class PayrollDeductionAgreementRepository
             // a idempotenci schvalování — update ji záměrně nemění.
             $stmt = $this->db->pdo()->prepare(
                 'UPDATE payroll_deduction_agreements
-                    SET title = ?, deduction_kind = ?,
+                    SET title = ?, deduction_kind = ?, legal_basis = ?,
+                        creditor_is_employer = IF(?, ?, creditor_is_employer),
+                        jmhz_target = IF(?, ?, jmhz_target),
                         priority_no = ?, requested_minor = ?, basis_points = ?,
                         basis_amount_minor = ?, total_limit_minor = ?,
                         valid_from = ?, valid_to = ?, delivered_on = ?,
-                        recipient_reference = ?,
+                        recipient_reference = ?, taken_over_withheld_minor = ?,
                         note = ?, row_version = row_version + 1,
                         version_no = version_no + 1, updated_by = ?
                   WHERE supplier_id = ? AND id = ? AND row_version = ?'
@@ -340,6 +352,11 @@ final class PayrollDeductionAgreementRepository
             $stmt->execute([
                 $terms->title,
                 $terms->deductionKind,
+                $terms->legalBasis,
+                (int) $terms->jmhzClassificationProvided,
+                $terms->creditorIsEmployer === null ? null : (int) $terms->creditorIsEmployer,
+                (int) $terms->jmhzClassificationProvided,
+                $terms->jmhzTarget,
                 $terms->priorityNo,
                 $terms->requestedMinor,
                 $terms->basisPoints,
@@ -349,6 +366,7 @@ final class PayrollDeductionAgreementRepository
                 $terms->validTo,
                 $terms->deliveredOn,
                 $terms->recipientReference,
+                $takenOver,
                 $terms->note,
                 $userId,
                 $supplierId,
@@ -464,7 +482,8 @@ final class PayrollDeductionAgreementRepository
     public function versions(int $supplierId, int $agreementId): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id, version_no, change_kind, title, deduction_kind, status,
+            'SELECT id, version_no, change_kind, title, deduction_kind, legal_basis,
+                    creditor_is_employer, jmhz_target, status,
                     priority_no, requested_minor, basis_points, basis_amount_minor,
                     total_limit_minor, withheld_total_minor, valid_from, valid_to,
                     delivered_on, recipient_reference, note, effective_from, reason,
@@ -489,6 +508,9 @@ final class PayrollDeductionAgreementRepository
                 ] as $field) {
                     $row[$field] = $row[$field] === null ? null : (int) $row[$field];
                 }
+                $row['creditor_is_employer'] = $row['creditor_is_employer'] === null
+                    ? null
+                    : (bool) (int) $row['creditor_is_employer'];
 
                 return $row;
             },
@@ -580,14 +602,15 @@ final class PayrollDeductionAgreementRepository
         $stmt = $this->db->pdo()->prepare(
             'INSERT INTO payroll_deduction_agreement_versions
                 (supplier_id, agreement_id, employee_id, version_no, change_kind,
-                 title, deduction_kind, status, priority_no, requested_minor,
+                 title, deduction_kind, legal_basis, creditor_is_employer, jmhz_target,
+                 status, priority_no, requested_minor,
                  basis_points, basis_amount_minor, total_limit_minor,
-                 withheld_total_minor, valid_from, valid_to, delivered_on,
+                 withheld_total_minor, taken_over_withheld_minor, valid_from, valid_to, delivered_on,
                  recipient_reference, note, effective_from, reason, actor_user_id)
              SELECT supplier_id, id, employee_id, version_no, ?, title,
-                    deduction_kind, status, priority_no, requested_minor,
+                    deduction_kind, legal_basis, creditor_is_employer, jmhz_target, status, priority_no, requested_minor,
                     basis_points, basis_amount_minor, total_limit_minor,
-                    withheld_total_minor, valid_from, valid_to, delivered_on,
+                    withheld_total_minor, taken_over_withheld_minor, valid_from, valid_to, delivered_on,
                     recipient_reference, note, ?, ?, ?
                FROM payroll_deduction_agreements
               WHERE supplier_id = ? AND id = ?'
@@ -613,16 +636,19 @@ final class PayrollDeductionAgreementRepository
     {
         foreach ([
             'id', 'supplier_id', 'employee_id', 'priority_no', 'requested_minor',
-            'withheld_total_minor', 'row_version', 'version_no',
+            'withheld_total_minor', 'taken_over_withheld_minor', 'row_version', 'version_no',
         ] as $field) {
             $row[$field] = (int) $row[$field];
         }
         foreach (['basis_points', 'basis_amount_minor', 'total_limit_minor'] as $field) {
             $row[$field] = $row[$field] === null ? null : (int) $row[$field];
         }
+        $row['creditor_is_employer'] = ($row['creditor_is_employer'] ?? null) === null
+            ? null
+            : (bool) (int) $row['creditor_is_employer'];
         $row['remaining_limit_minor'] = $row['total_limit_minor'] === null
             ? null
-            : max(0, $row['total_limit_minor'] - $row['withheld_total_minor']);
+            : max(0, $row['total_limit_minor'] - $row['withheld_total_minor'] - $row['taken_over_withheld_minor']);
         $row['enters_payroll_run'] = DeductionAgreementStatus::from(
             (string) $row['status'],
         )->entersPayrollRun();
@@ -661,6 +687,9 @@ final class PayrollDeductionAgreementRepository
 
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($nested && $pdo->inTransaction()) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . self::SAVEPOINT);
                 $pdo->exec('RELEASE SAVEPOINT ' . self::SAVEPOINT);

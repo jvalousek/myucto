@@ -16,10 +16,13 @@ use MyInvoice\Service\Accounting\Closing\ClosingException;
 use MyInvoice\Service\Accounting\Closing\ClosingService;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Accounting\Reports\EntityCategoryService;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Slim\Psr7\Factory\ServerRequestFactory;
 use Slim\Psr7\Response as Psr7Response;
+use Symfony\Component\Clock\MockClock;
 
 /**
  * Integrační testy stavového automatu období a zámků (Epic F4, §6.2 I11–I15):
@@ -42,6 +45,8 @@ final class PeriodGuardTest extends TestCase
     private PostingService $posting;
     private JournalEntryRepository $journal;
 
+    private EntityCategoryService $categories;
+    private MockClock $clock;
     private int $supplierId = 0;
     private int $userId = 0;
     private int $periodId = 0;
@@ -54,13 +59,16 @@ final class PeriodGuardTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
+            $this->clock = new MockClock('2026-11-25T12:00:00Z');
+            $container->set(ClockInterface::class, $this->clock);
             $this->db      = $container->get(Connection::class);
             $this->action  = $container->get(AccountingPeriodAction::class);
             $this->periods = $container->get(AccountingPeriodRepository::class);
             $this->closing = $container->get(ClosingService::class);
             $this->posting = $container->get(PostingService::class);
             $this->journal = $container->get(JournalEntryRepository::class);
+            $this->categories = $container->get(EntityCategoryService::class);
             $seeder        = $container->get(ChartOfAccountsSeeder::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI nedostupné: ' . $e->getMessage());
@@ -165,6 +173,40 @@ final class PeriodGuardTest extends TestCase
     }
 
     /**
+     * Zmražení automatických sekcí přílohy k závěrce při uzavření knih mohlo selhat
+     * (varování kroku close_books). Schválení ho stejně jako u kategorie ÚJ zopakuje,
+     * a když ani teď nejde, schválení odmítne. Po nápravě podkladů projde a příloha
+     * nese vyhodnocenou kategorii.
+     */
+    public function testApprovalRetriesStatementNotesFreezeAndBlocksWhenItFails(): void
+    {
+        $this->setStatusRaw('closed');
+        // Kategorie ÚJ je zmražená z uzavření knih, příloha ne.
+        $this->categories->freeze($this->supplierId, $this->periodId);
+        $pdo = $this->db->pdo();
+        $versions = $pdo->query("SELECT id, valid_from FROM statement_versions WHERE statement_type = 'balance_sheet' AND framework = 'cz_500'")
+            ->fetchAll(\PDO::FETCH_KEY_PAIR);
+        $pdo->exec("UPDATE statement_versions SET valid_from = '2999-01-01' WHERE statement_type = 'balance_sheet' AND framework = 'cz_500'");
+
+        $res = $this->postStatus(['status' => 'approved', 'row_version' => $this->rv(), 'confirm' => true]);
+
+        self::assertSame(422, $res['status'], (string) json_encode($res['body'], JSON_UNESCAPED_UNICODE));
+        self::assertSame('statement_notes_not_frozen', $res['body']['error']['code']);
+        self::assertSame('closed', $this->periods->findById($this->supplierId, $this->periodId)['status']);
+
+        $restore = $pdo->prepare('UPDATE statement_versions SET valid_from = ? WHERE id = ?');
+        foreach ($versions as $id => $validFrom) {
+            $restore->execute([$validFrom, $id]);
+        }
+        $res = $this->postStatus(['status' => 'approved', 'row_version' => $this->rv(), 'confirm' => true]);
+
+        self::assertSame(200, $res['status'], (string) json_encode($res['body'], JSON_UNESCAPED_UNICODE));
+        $stored = $pdo->prepare("SELECT content FROM statement_notes WHERE supplier_id = ? AND fiscal_year = ? AND section_key = 'entity_category'");
+        $stored->execute([$this->supplierId, self::YEAR]);
+        self::assertNotFalse($stored->fetchColumn(), 'Schválení dozmrazí sekci s kategorií.');
+    }
+
+    /**
      * EP-5: VRATNÁ interní kontrola ('reviewed') je oddělená od NEVRATNÉHO zákonného
      * schválení. Přechod, který dřív „rušil schválení" (approved→closed), ruší nově
      * jen interní kontrolu (reviewed→closed) a schválená data se ho netýkají.
@@ -255,8 +297,8 @@ final class PeriodGuardTest extends TestCase
         // reason je povinný i po revertu
         $this->closing->revertStep($this->supplierId, $this->periodId, 'close_books', $this->rv(), $this->meta());
         $this->setStatusRaw('closed'); // revert vrátil closing; guard testujeme z closed
-        $res = $this->postStatus(['status' => 'open', 'row_version' => $this->rv(), 'reason' => 'krátký']);
-        self::assertSame(422, $res['status'], 'reason < 10 znaků → validation_failed.');
+        $res = $this->postStatus(['status' => 'open', 'row_version' => $this->rv(), 'reason' => ' ']);
+        self::assertSame(422, $res['status'], 'Prázdný důvod musí být odmítnut.');
         self::assertSame('validation_failed', $res['body']['error']['code']);
 
         // po revertu (closing zápis smazán) reopen projde + audit s reason
@@ -273,6 +315,58 @@ final class PeriodGuardTest extends TestCase
         $payload = $stmt->fetchColumn();
         self::assertNotFalse($payload, 'Reopen je auditovaný (accounting.period_reopened).');
         self::assertStringContainsString('oprava zaúčtování prosinec', (string) $payload, 'Audit nese reason (§17/7).');
+    }
+
+    public function testReopenDeadlineUsesTheActualFollowingPeriodAndIncludesItsLastDay(): void
+    {
+        $this->periods->create($this->supplierId, 2099, '2099-01-01', '2099-06-30');
+        $this->setStatusRaw('closed');
+        $this->clock->modify('2099-06-30T21:59:59Z');
+        $reason = 'Oprava chybného stavu v závěrce';
+
+        $onDeadline = $this->postStatus(['status' => 'open', 'row_version' => $this->rv(), 'reason' => $reason]);
+        self::assertSame(200, $onDeadline['status']);
+
+        $this->setStatusRaw('closed');
+        $this->clock->sleep(1);
+        $afterDeadline = $this->postStatus(['status' => 'open', 'row_version' => $this->rv(), 'reason' => $reason]);
+        self::assertSame(422, $afterDeadline['status']);
+        self::assertSame('reopen_deadline_passed', $afterDeadline['body']['error']['code']);
+        self::assertSame('closed', $this->periods->findById($this->supplierId, $this->periodId)['status']);
+    }
+
+    public function testWizardCannotRevertClosingAfterTheDeadlineWithoutAnOpenedFollowingPeriod(): void
+    {
+        $this->seedRevenue();
+        $this->runChainToClosed();
+        self::assertNull($this->periods->nextPeriod($this->supplierId, self::ENDS_ON));
+        $this->clock->modify('2099-12-31T23:00:00Z');
+        $version = $this->rv();
+
+        $state = $this->closing->state($this->supplierId, $this->periodId);
+        self::assertFalse($state['can_revert_close_books']);
+        try {
+            $this->closing->revertStep($this->supplierId, $this->periodId, 'close_books', $version, $this->meta());
+            self::fail('Vrácení by po lhůtě znovu otevřelo uzavřené knihy.');
+        } catch (ClosingException $e) {
+            self::assertSame('reopen_deadline_passed', $e->errorCode);
+        }
+        self::assertSame($version, $this->rv());
+        self::assertSame('closed', $this->periods->findById($this->supplierId, $this->periodId)['status']);
+        self::assertNotNull($this->journal->findBySource($this->supplierId, 'closing', $this->periodId));
+    }
+
+    public function testFiscalYearUsesTheEndOfTheProjectedFollowingFiscalYear(): void
+    {
+        $this->db->pdo()->prepare('UPDATE accounting_periods SET starts_on = ?, ends_on = ? WHERE id = ?')
+            ->execute(['2098-07-01', '2099-06-30', $this->periodId]);
+        $this->setStatusRaw('closed');
+        $this->clock->modify('2100-06-30T21:59:59Z');
+
+        self::assertNull($this->closing->state($this->supplierId, $this->periodId)['expired_reopen_deadline']);
+
+        $this->clock->sleep(1);
+        self::assertSame('2100-06-30', $this->closing->state($this->supplierId, $this->periodId)['expired_reopen_deadline']);
     }
 
     // ── I13: optimistická konkurence (R4) ────────────────────────────────────

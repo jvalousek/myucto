@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use DragonOfMercy\PhpPdf\PdfEditor;
-use MyInvoice\Bootstrap;
 use MyInvoice\Repository\Payroll\PayrollHealthNotificationRepository;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
@@ -23,7 +22,9 @@ use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Smalot\PdfParser\Parser;
+use Symfony\Component\Clock\MockClock;
 
 /**
  * Životní cyklus podání přehledu o platbě zdravotní pojišťovně: povinnost →
@@ -35,6 +36,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
     use IsolatedSupplierTrait;
 
     private Connection $db;
+    private \DI\Container $container;
     private PayrollSubmissionRepository $repository;
     private HealthInsuranceSubmissionService $service;
     private HealthInsuranceSchemaCatalog $schemas;
@@ -47,7 +49,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         if (!$db instanceof Connection) {
             throw new \RuntimeException('Databázové spojení není dostupné.');
@@ -66,6 +68,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
                 $this->markTestSkipped("Chybí tabulka {$table}.");
             }
         }
+        $this->container = $container;
         $service = $container->get(HealthInsuranceSubmissionService::class);
         $submissions = $container->get(PayrollSubmissionService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -152,7 +155,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
              ON DUPLICATE KEY UPDATE payroll_contact_phone = VALUES(payroll_contact_phone)',
         )->execute([$this->supplierId, $officeId]);
 
-        $identification = (new PayrollHealthNotificationRepository($this->db))
+        $identification = (new PayrollHealthNotificationRepository($this->db, null))
             ->findEmployerIdentification($this->supplierId);
 
         self::assertIsArray($identification);
@@ -172,12 +175,32 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
               WHERE id = ?',
         )->execute([$this->supplierId]);
 
-        $identification = (new PayrollHealthNotificationRepository($this->db))
+        $identification = (new PayrollHealthNotificationRepository($this->db, null))
             ->findEmployerIdentification($this->supplierId);
 
         self::assertIsArray($identification);
         self::assertSame('Zkušební', $identification['street']);
         self::assertSame('12', $identification['house_number']);
+    }
+
+    public function testHouseNumberOnlyInAddressLineIsSplitOff(): void
+    {
+        // Firma bez čísla v samostatných polích: přehled pojišťovně dřív padal na
+        // chybějícím čísle popisném, ačkoli je v adresním řádku.
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE supplier
+                SET street = "Zkušební 3070", street_number_pop = NULL,
+                    street_number_orient = NULL
+              WHERE id = ?',
+        )->execute([$this->supplierId]);
+
+        $identification = (new PayrollHealthNotificationRepository($this->db, null))
+            ->findEmployerIdentification($this->supplierId);
+
+        self::assertIsArray($identification);
+        self::assertSame('Zkušební', $identification['street']);
+        self::assertSame('3070', $identification['house_number']);
     }
 
     public function testCapabilityNamesWhatIsPinnedAndWhatIsNot(): void
@@ -200,11 +223,14 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         );
         self::assertSame(25, $capability['change_codes']['total']);
         // Mapování druh → kód dokládá anotace připnutého XSD, ale jen tam,
-        // kde schéma určuje jediný kód; opravy a přestup zůstávají otevřené.
+        // kde schéma určuje jediný kód; opravy zůstávají otevřené. Přestup
+        // má kód podle směru (odcházející „O", přijímající „P").
         self::assertSame(
             [
                 'employment_start',
                 'employment_end',
+                'single_day_employment',
+                'insurer_change',
                 'maternity_leave_start',
                 'parental_leave_start',
                 'maternity_or_parental_leave_end',
@@ -719,6 +745,86 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         }
     }
 
+    /**
+     * E-přepážka ČPZP odmítne přehled za budoucí období (klíč `invalidDates`),
+     * běžný měsíc povolí. Přehled za červen 2026 tedy v květnu nevznikne ani
+     * jako soubor ke stažení, v červnu už ano.
+     */
+    public function testPaymentOverviewForFutureMonthIsRefusedButCurrentMonthPasses(): void
+    {
+        try {
+            $this->serviceAt('2026-05-20 12:00:00')->paymentOverviewDownload(
+                $this->supplierId,
+                $this->revisionId,
+                '111',
+            );
+            self::fail('Přehled za budoucí měsíc nesmí vzniknout.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_period_in_future', $e->errorCode);
+        }
+        try {
+            $this->serviceAt('2026-05-20 12:00:00')->preparePaymentOverview(
+                $this->supplierId,
+                'production',
+                $this->revisionId,
+                '111',
+            );
+            self::fail('Přehled za budoucí měsíc nesmí vzniknout.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_period_in_future', $e->errorCode);
+        }
+
+        $download = $this->serviceAt('2026-06-10 12:00:00')
+            ->paymentOverviewDownload($this->supplierId, $this->revisionId, '111');
+        self::assertSame('text_pdf', $download['format']);
+        self::assertStringStartsWith('%PDF-', $download['bytes']);
+    }
+
+    /**
+     * Po konci přechodného období (31. 12. 2026) VZP nedostane PDF tiskopis,
+     * ale jednotnou datovou větu. Dřív tu příprava i stažení končily
+     * chybou `zp_isds_attachment_undocumented`.
+     */
+    public function testVzpOverviewAfterTheTransitionPeriodIsTheSharedXml(): void
+    {
+        $service = $this->serviceAt('2027-01-15 12:00:00');
+        $download = $service->paymentOverviewDownload(
+            $this->supplierId,
+            $this->revisionId,
+            '111',
+        );
+        self::assertSame('xml', $download['format']);
+        self::assertStringContainsString(
+            '<kodZdravotniPojistovny>111</kodZdravotniPojistovny>',
+            $download['bytes'],
+        );
+
+        $prepared = $service->preparePaymentOverview(
+            $this->supplierId,
+            'production',
+            $this->revisionId,
+            '111',
+        );
+        self::assertTrue($prepared['created']);
+        $catalogVersion = $this->db->pdo()->prepare(
+            'SELECT catalog_version FROM payroll_submission_artifacts
+              WHERE supplier_id = ? AND id = ?',
+        );
+        $catalogVersion->execute([$this->supplierId, $prepared['artifact_id']]);
+        self::assertStringEndsWith('xml', (string) $catalogVersion->fetchColumn());
+    }
+
+    private function serviceAt(string $now): HealthInsuranceSubmissionService
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $container->set(Connection::class, $this->db);
+        $container->set(ClockInterface::class, new MockClock($now));
+        $service = $container->get(HealthInsuranceSubmissionService::class);
+        self::assertInstanceOf(HealthInsuranceSubmissionService::class, $service);
+
+        return $service;
+    }
+
     public function testPreparingTheSameOverviewTwiceReplaysInsteadOfDuplicating(): void
     {
         $first = $this->service->preparePaymentOverview(
@@ -854,6 +960,63 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         self::assertFalse($replayed['created']);
     }
 
+    /**
+     * Opravný přehled má lhůtu 8 dnů ode dne ZJIŠTĚNÍ chyby (§ 25 odst. 4
+     * z. 592/1992 Sb.), ne 20. den po mzdovém období. Dřív dostal lhůtu
+     * řádného přehledu (20. 7. u červnové mzdy) — u opravy zjištěné v září
+     * tedy termín, který už dva měsíce uplynul.
+     */
+    public function testCorrectiveOverviewDeadlineRunsFromTheCorrectionRequest(): void
+    {
+        $regular = $this->service->preparePaymentOverview(
+            $this->supplierId,
+            'production',
+            $this->revisionId,
+            '111',
+        );
+        self::assertSame('2026-07-20', $regular['deadline']['due_on']);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_submissions
+                SET status = "accepted", submitted_at = UTC_TIMESTAMP(),
+                    decided_at = UTC_TIMESTAMP(), row_version = row_version + 1
+              WHERE supplier_id = ? AND id = ?'
+        )->execute([$this->supplierId, $regular['submission_id']]);
+        $runId = (int) $this->db->pdo()->query(
+            'SELECT run_id FROM payroll_run_revisions WHERE id = ' . $this->revisionId,
+        )->fetchColumn();
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_run_events
+                (supplier_id, run_id, event_type, from_status, to_status,
+                 reason, metadata_json, created_at)
+             VALUES (?, ?, "request_correction", "approved", "correction_pending",
+                     "Syntetická oprava", "{}", "2026-09-10 10:00:00")',
+        )->execute([$this->supplierId, $runId]);
+
+        $correctionRevisionId = $this->correctionRevision();
+        $this->revisionId = $correctionRevisionId;
+        $employeeId = (int) $this->db->pdo()->query(
+            'SELECT employee_id FROM payroll_employments WHERE id = ' . $this->employmentId,
+        )->fetchColumn();
+        $this->storeResult($employeeId);
+
+        $correction = $this->service->preparePaymentOverview(
+            $this->supplierId,
+            'production',
+            $correctionRevisionId,
+            '111',
+        );
+
+        $submission = $this->repository->findSubmission(
+            $this->supplierId,
+            $correction['submission_id'],
+        );
+        self::assertIsArray($submission);
+        self::assertSame('correction', $submission['submission_kind']);
+        // 10. 9. + 8 dnů = pátek 18. 9. 2026.
+        self::assertSame('2026-09-18', $correction['deadline']['due_on']);
+        self::assertSame('2026-09-10', $correction['deadline']['earliest_submission_on']);
+    }
+
     public function testInsurerWithoutAnOverviewIsRefused(): void
     {
         $this->expectException(\OutOfBoundsException::class);
@@ -880,10 +1043,19 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         }
     }
 
-    public function testMissingBusinessIdStopsTheSubmissionWithAnActionableReason(): void
+    /**
+     * Bez IČO a bez čísla plátce u pojišťovny podání nevznikne a hláška řekne,
+     * že místo IČO stačí zvláštní číslo plátce od VZP.
+     */
+    public function testMissingBusinessIdWithoutPayerNumberStopsTheSubmissionWithAnActionableReason(): void
     {
         $this->db->pdo()->prepare(
             'UPDATE supplier SET ic = "" WHERE id = ?',
+        )->execute([$this->supplierId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_institution_accounts
+                SET variable_symbol = NULL, row_version = row_version + 1
+              WHERE supplier_id = ?',
         )->execute([$this->supplierId]);
 
         try {
@@ -893,10 +1065,64 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
                 $this->revisionId,
                 '111',
             );
-            self::fail('Bez IČO nelze sestavit číslo plátce.');
+            self::fail('Bez IČO a bez čísla plátce nelze číslo plátce sestavit.');
         } catch (HealthNotificationException $e) {
             self::assertSame('zp_payer_business_id_missing', $e->errorCode);
+            self::assertStringContainsString('NNNNNNNN99', $e->getMessage());
+            self::assertStringContainsString('VZP', $e->getMessage());
         }
+    }
+
+    /**
+     * PREHLED-ZP-ICP-4: zaměstnavatel bez IČO (nebo s víc než 99 účtárnami)
+     * má zvláštní číslo plátce NNNNNNNN99 přidělené VZP. Zadá se do VS účtu
+     * pojišťovny a podání musí projít, ne skončit chybou o chybějícím IČO.
+     */
+    public function testEmployerWithoutBusinessIdUsesTheSpecialPayerNumberFromTheAccount(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE supplier SET ic = "" WHERE id = ?',
+        )->execute([$this->supplierId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_institution_accounts
+                SET variable_symbol = "7654321099", row_version = row_version + 1
+              WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+
+        $result = $this->service->preparePaymentOverview(
+            $this->supplierId,
+            'production',
+            $this->revisionId,
+            '111',
+        );
+        $xml = $this->submissions->artifactBytes(
+            $this->supplierId,
+            (int) $result['artifact_id'],
+        );
+
+        self::assertStringContainsString(
+            '<identifikacniCisloPlatce>7654321099</identifikacniCisloPlatce>',
+            $xml,
+        );
+    }
+
+    public function testBulkNotificationOfEmployerWithoutBusinessIdUsesTheSpecialPayerNumber(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE supplier SET ic = "" WHERE id = ?',
+        )->execute([$this->supplierId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_institution_accounts
+                SET variable_symbol = "7654321099", row_version = row_version + 1
+              WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+
+        $artifact = $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+
+        self::assertStringContainsString(
+            '<identifikacniCisloPlatce>7654321099</identifikacniCisloPlatce>',
+            $artifact['bytes'],
+        );
     }
 
     public function testMissingInsurerPayerNumberStopsTheSubmission(): void
@@ -1039,6 +1265,201 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         self::assertSame($first['artifact_sha256'], $second['artifact_sha256']);
     }
 
+    /**
+     * HOZ za březen odešel s přihláškou P k 1. 3. Účetní pak opraví datum
+     * nástupu na 2. 3. Nové HOZ by pojišťovně poslalo druhou přihlášku;
+     * správně je oprava kódem Y, kterou aplikace nevyrábí, proto se příprava
+     * zastaví s výzvou podat opravu ručně.
+     */
+    public function testCorrectedStartDateAfterDeliveredBulkNotificationRequiresManualCorrectionY(): void
+    {
+        $this->deliverMarchBulkNotification();
+        $this->db->pdo()->prepare('UPDATE payroll_employments SET start_date = "2026-03-02" WHERE id = ?')
+            ->execute([$this->employmentId]);
+
+        try {
+            $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111');
+            self::fail('Oprava data nástupu nesmí vyrobit druhou přihlášku P.');
+        } catch (HealthNotificationException $exception) {
+            self::assertSame('zp_bulk_notification_correction_required', $exception->errorCode);
+            self::assertStringContainsString('Nováková Jana', $exception->getMessage());
+            self::assertStringContainsString('oprava kódem Y', $exception->getMessage());
+        }
+    }
+
+    /**
+     * Opravené číslo pojištěnce po odeslaném HOZ. Poučení VZP, ZP MV i anotace
+     * XSD rev. 08: řádek „X“ s chybným číslem, jménem a původním datem změny,
+     * pak řádek „P“ se správným číslem. Bez potvrzení se nová přihláška
+     * neodešle; s potvrzením aplikace sestaví právě tyto dva řádky.
+     */
+    public function testCorrectedInsuranceNumberAfterDeliveredBulkNotificationBuildsCorrectionX(): void
+    {
+        $this->deliverMarchBulkNotification();
+        $this->db->pdo()->prepare(
+            'DELETE FROM payroll_person_identifiers WHERE supplier_id = ? AND employee_id = ? AND identifier_type = "birth_number"',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($this->db->pdo(), $this->employeeId, 'birth_number', '9052224313');
+
+        try {
+            $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111');
+            self::fail('Opravené číslo pojištěnce nesmí bez potvrzení odejít jako nová přihláška P.');
+        } catch (HealthNotificationException $exception) {
+            self::assertSame('zp_bulk_notification_correction_x_available', $exception->errorCode);
+        }
+
+        $result = $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111', null, true);
+        $xml = (string) preg_replace('/>\s+</', '><', $this->submissions->artifactBytes($this->supplierId, (int) $result['artifact_id']));
+
+        self::assertSame(2, $result['changes_count']);
+        self::assertSame($this->schemas->isBundleAvailable(), $result['schema_validated']);
+        self::assertStringContainsString(
+            '<kodzmeny>X</kodzmeny><datumZmeny>2026-03-01</datumZmeny><cisloPojistence>9052224321</cisloPojistence>'
+                . '<jmeno>Jana</jmeno><prijmeni>Nováková</prijmeni>',
+            $xml,
+        );
+        self::assertStringContainsString(
+            '<kodzmeny>P</kodzmeny><datumZmeny>2026-03-01</datumZmeny><cisloPojistence>9052224313</cisloPojistence>',
+            $xml,
+        );
+        self::assertLessThan(strpos($xml, '<kodzmeny>P</kodzmeny>'), strpos($xml, '<kodzmeny>X</kodzmeny>'));
+    }
+
+    /** Nezměněné HOZ po odeslání dál jen zopakuje to, co odešlo. */
+    public function testUnchangedBulkNotificationAfterDeliveryStillReplays(): void
+    {
+        $first = $this->deliverMarchBulkNotification();
+        $again = $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111');
+
+        self::assertSame($first, $again['submission_id']);
+    }
+
+    /**
+     * Nástup zakládá povinnost oznámit ho pojišťovně (`employment:{id}`), ale
+     * podává se jen hromadným oznámením za měsíc. Po odeslání HOZ zůstávala
+     * individuální povinnost otevřená a hlídač termínů ji hlásil po termínu
+     * vedle hromadného, které ji pokrylo.
+     */
+    public function testDeliveredBulkNotificationCoversTheIndividualDuty(): void
+    {
+        $registered = $this->service->registerPeriodObligations($this->supplierId, 'production', '2026-03');
+        self::assertSame(1, $registered['total']);
+        $obligationId = (int) $registered['items'][0]['obligation_id'];
+        $statement = $this->db->pdo()->prepare(
+            'SELECT source_event_type, source_event_reference, period_start
+               FROM payroll_obligations WHERE supplier_id = ? AND id = ?',
+        );
+        $statement->execute([$this->supplierId, $obligationId]);
+        $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        $reference = (string) $rows[0]['source_event_reference'];
+
+        $clock = $this->createStub(ClockInterface::class);
+        $clock->method('now')->willReturn(new \DateTimeImmutable('2026-03-20 09:00:00', new \DateTimeZone('Europe/Prague')));
+        $overview = new \MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService(
+            new \MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository($this->db),
+            new \MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessmentService($clock),
+            new \MyInvoice\Repository\Payroll\PayrollRegistrationChangeProposalRepository($this->db),
+            $this->container->get(\MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService::class),
+            new \MyInvoice\Service\Payroll\Deadline\PayrollTaxStatementDeadlinePolicy(),
+            new \MyInvoice\Repository\Payroll\PayrollSicknessCaseRepository($this->db),
+            new \MyInvoice\Service\Payroll\Submission\Sickness\SicknessDeadlinePolicy(
+                $this->container->get(\MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider::class),
+            ),
+            $clock,
+            healthNotifications: $this->service,
+        );
+        $individual = fn (): array => array_values(array_filter(
+            $overview->overview($this->supplierId, 'production')['items'],
+            static fn (array $item): bool => $item['reference'] === 'payroll_obligation:' . $obligationId,
+        ));
+
+        self::assertSame([], $this->service->bulkNotifiedAmong($this->supplierId, 'production', $rows));
+        self::assertCount(1, $individual(), 'Bez hromadného oznámení je povinnost otevřená.');
+
+        // Připravené, ale neodeslané HOZ povinnost nesplnilo.
+        $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111');
+        self::assertSame([], $this->service->bulkNotifiedAmong($this->supplierId, 'production', $rows));
+
+        $this->deliverMarchBulkNotification();
+        self::assertSame(
+            [$reference => true],
+            $this->service->bulkNotifiedAmong($this->supplierId, 'production', $rows),
+        );
+        self::assertSame([], $individual(), 'Odeslané HOZ povinnost pokrylo.');
+        // Na jiném prostředí hromadné oznámení neodešlo.
+        self::assertSame([], $this->service->bulkNotifiedAmong($this->supplierId, 'test', $rows));
+    }
+
+    /**
+     * Položka checklistu „Oznámení pojišťovně o nástupu" má za doklad
+     * individuální povinnost ve stavu odesláno. Ta vlastní podání nemá, takže
+     * karta vztahu i Termíny ji po odeslání hromadného oznámení dál hlásily
+     * jako nesplněnou, zatímco přehled podání už mlčel.
+     */
+    public function testDeliveredBulkNotificationCompletesTheChecklistItem(): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employment_checklist_items
+                (supplier_id, employment_id, phase, item_key, status, due_date)
+             VALUES (?, ?, "onboarding", "health_insurance_registration", "pending", "2026-03-09")',
+        )->execute([$this->supplierId, $this->employmentId]);
+        $itemId = (int) $this->db->pdo()->lastInsertId();
+        $this->service->registerPeriodObligations($this->supplierId, 'production', '2026-03');
+
+        $employments = $this->container->get(\MyInvoice\Repository\Payroll\PayrollEmploymentRepository::class);
+        $cardItem = function () use ($employments, $itemId): array {
+            foreach ($employments->listForEmployee($this->supplierId, $this->employeeId) as $employment) {
+                foreach ($employment['checklist'] as $item) {
+                    if ((int) $item['id'] === $itemId) {
+                        return $item;
+                    }
+                }
+            }
+            self::fail('Položka checklistu na kartě chybí.');
+        };
+        $clock = $this->createStub(ClockInterface::class);
+        $clock->method('now')->willReturn(new \DateTimeImmutable('2026-03-20 09:00:00', new \DateTimeZone('Europe/Prague')));
+        $overview = new \MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService(
+            new \MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository($this->db),
+            new \MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessmentService($clock),
+            new \MyInvoice\Repository\Payroll\PayrollRegistrationChangeProposalRepository($this->db),
+            $this->container->get(\MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService::class),
+            new \MyInvoice\Service\Payroll\Deadline\PayrollTaxStatementDeadlinePolicy(),
+            new \MyInvoice\Repository\Payroll\PayrollSicknessCaseRepository($this->db),
+            new \MyInvoice\Service\Payroll\Submission\Sickness\SicknessDeadlinePolicy(
+                $this->container->get(\MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider::class),
+            ),
+            $clock,
+            checklistCoverage: new \MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage(
+                $this->db,
+                fn () => $this->service,
+            ),
+        );
+        $overviewItem = fn (): array => array_values(array_filter(
+            $overview->overview($this->supplierId, 'production')['items'],
+            static fn (array $item): bool => $item['reference'] === 'payroll_checklist_item:' . $itemId,
+        ));
+
+        self::assertSame('pending', $cardItem()['effective_status']);
+        self::assertCount(1, $overviewItem());
+
+        $this->deliverMarchBulkNotification();
+
+        $item = $cardItem();
+        self::assertSame('completed', $item['effective_status']);
+        self::assertSame('evidence', $item['effective_reason']);
+        self::assertSame([], $overviewItem());
+    }
+
+    private function deliverMarchBulkNotification(): int
+    {
+        $result = $this->service->prepareBulkNotification($this->supplierId, 'production', '2026-03', '111');
+        $this->db->pdo()->prepare('UPDATE payroll_submissions SET status = "submitted", submitted_at = NOW() WHERE id = ?')
+            ->execute([$result['submission_id']]);
+
+        return (int) $result['submission_id'];
+    }
+
     public function testBulkNotificationDownloadRebuildsFromSourceWithoutPreparing(): void
     {
         $artifact = $this->service->bulkNotificationDownload(
@@ -1073,6 +1494,233 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         }
     }
 
+    /**
+     * Zaměstnání, které vzniklo a zaniklo týž den, jde pojišťovně jedinou
+     * větou „Q". Dřív z něj vznikla přihláška „P" a odhláška „O".
+     */
+    public function testSingleDayEmploymentIsReportedWithCodeQ(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments SET end_date = start_date
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $this->employmentId]);
+
+        $artifact = $this->service->bulkNotificationDownload(
+            $this->supplierId,
+            '2026-03',
+            '111',
+        );
+
+        self::assertStringContainsString('<kodzmeny>Q</kodzmeny>', $artifact['bytes']);
+        self::assertStringNotContainsString('<kodzmeny>P</kodzmeny>', $artifact['bytes']);
+        self::assertStringNotContainsString('<kodzmeny>O</kodzmeny>', $artifact['bytes']);
+        self::assertSame(1, substr_count($artifact['bytes'], '<zmenaZamestance>'));
+    }
+
+    /**
+     * Občan EU bez přiděleného čísla pojištěnce se poprvé přihlašuje kódem
+     * „E" a číslem pojištěnce ve tvaru pohlaví + datum narození.
+     */
+    public function testFirstRegistrationOfEuCitizenUsesCodeEAndBirthDateNumber(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "SK", sex = "male",
+                    birth_date = "1980-07-05"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($pdo, $this->employeeId, 'ecp', '1234567890');
+
+        $artifact = $this->service->bulkNotificationDownload(
+            $this->supplierId,
+            '2026-03',
+            '111',
+        );
+
+        self::assertStringContainsString('<kodzmeny>E</kodzmeny>', $artifact['bytes']);
+        self::assertStringContainsString(
+            '<cisloPojistence>M05071980</cisloPojistence>',
+            $artifact['bytes'],
+        );
+    }
+
+    /**
+     * První přihlášení bez pohlaví na kartě osoby se nevymýšlí; hláška řekne
+     * u koho a kde údaj doplnit.
+     */
+    public function testFirstRegistrationWithoutSexNamesThePersonAndWhereToFixIt(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "SK", sex = NULL,
+                    birth_date = "1980-07-05"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        try {
+            $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+            self::fail('Bez pohlaví se číslo pojištěnce prvního přihlášení nevymýšlí.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_first_registration_identity_missing', $e->errorCode);
+            self::assertStringContainsString('Jana Nováková', $e->getMessage());
+            self::assertStringContainsString(
+                '/payroll/people?person=' . $this->employeeId,
+                $e->getMessage(),
+            );
+        }
+    }
+
+    /** Cizinec ze třetí země bez čísla pojištěnce se přihlašuje kódem „C". */
+    public function testFirstRegistrationOfThirdCountryNationalUsesCodeC(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "UA", sex = "female",
+                    birth_date = "1982-10-12"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        $artifact = $this->service->bulkNotificationDownload(
+            $this->supplierId,
+            '2026-03',
+            '111',
+        );
+
+        self::assertStringContainsString('<kodzmeny>C</kodzmeny>', $artifact['bytes']);
+        self::assertStringContainsString(
+            '<cisloPojistence>Z12101982</cisloPojistence>',
+            $artifact['bytes'],
+        );
+    }
+
+    /**
+     * HOZ-AD-6 / HOZ-LEG-5: trvalý pobyt zaměstnance sděluje zaměstnavatel ze
+     * zákona (§ 10 zákona č. 48/1997 Sb.), i když ho schéma činí volitelným.
+     */
+    public function testBulkNotificationCarriesTheResidenceAddressOfTheEmployee(): void
+    {
+        $this->residenceAddress('Krátká 3', '602 00', 'Brno');
+
+        $artifact = $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+
+        self::assertStringContainsString('<ulice>Krátká 3</ulice>', $artifact['bytes']);
+        self::assertStringContainsString('<obec>Brno</obec>', $artifact['bytes']);
+        self::assertStringContainsString('<psc>60200</psc>', $artifact['bytes']);
+    }
+
+    public function testBulkNotificationWithoutResidenceAddressStillGoesOutWithoutIt(): void
+    {
+        $artifact = $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+
+        self::assertStringNotContainsString('<adresa>', $artifact['bytes']);
+        self::assertStringContainsString('<kodzmeny>P</kodzmeny>', $artifact['bytes']);
+    }
+
+    public function testResidenceAddressAbroadIsNotSentIntoTheCzechAddressElement(): void
+    {
+        $this->residenceAddress('Hauptstrasse 1', '10115', 'Berlin', 'DE');
+
+        $artifact = $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+
+        self::assertStringNotContainsString('<adresa>', $artifact['bytes']);
+    }
+
+    public function testInvalidResidenceAddressNamesThePersonAndWhereToFixIt(): void
+    {
+        $this->residenceAddress('Krátká 3', 'bez PSČ', 'Brno');
+
+        try {
+            $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '111');
+            self::fail('Adresa s neplatným PSČ se nesmí poslat.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_postal_code_invalid', $e->errorCode);
+            self::assertStringContainsString('Jana Nováková', $e->getMessage());
+            self::assertStringContainsString('/payroll/people?person=' . $this->employeeId, $e->getMessage());
+        }
+    }
+
+    /**
+     * HOZ-KZ-5: u ZP MV ČR (211) se kódy E a C nepoužívají; zaměstnanec musí
+     * být předem zaregistrovaný a nástup se hlásí kódem P nebo A.
+     */
+    public function testZpMvNeverGetsFirstRegistrationCodesAndAsksForRegistration(): void
+    {
+        $this->moveToInsurer211();
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "SK", sex = "male", birth_date = "1980-07-05"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        try {
+            $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '211');
+            self::fail('Pro ZP MV ČR nelze nástup cizince bez čísla pojištěnce ohlásit kódem E.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_mv_registration_required', $e->errorCode);
+            self::assertStringContainsString('ZP MV ČR', $e->getMessage());
+        }
+    }
+
+    public function testZpMvStartOfRegisteredEuCitizenUsesCodeA(): void
+    {
+        $this->moveToInsurer211();
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "SK", sex = "male", birth_date = "1980-07-05"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($pdo, $this->employeeId, 'health_insurance_number', '1234567891');
+
+        $artifact = $this->service->bulkNotificationDownload($this->supplierId, '2026-03', '211');
+
+        self::assertStringContainsString('<kodzmeny>A</kodzmeny>', $artifact['bytes']);
+        self::assertStringContainsString('<kodZdravotniPojistovny>211</kodZdravotniPojistovny>', $artifact['bytes']);
+    }
+
+    private function residenceAddress(
+        string $streetLine,
+        string $postalCode,
+        string $city,
+        string $country = 'CZ',
+    ): void {
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_person_addresses
+                (supplier_id, employee_id, address_type, street_line, city,
+                 postal_code, country_code, effective_from)
+             VALUES (?, ?, "residence", ?, ?, ?, ?, "2020-01-01")',
+        )->execute([$this->supplierId, $this->employeeId, $streetLine, $city, $postalCode, $country]);
+    }
+
+    private function moveToInsurer211(): void
+    {
+        $this->healthInsurerAccount($this->db->pdo(), '211');
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_person_health_coverage_history
+                SET insurer_code = "211"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+    }
+
     public function testBulkNotificationFailsClosedWithoutIdentityFirstAndLastName(): void
     {
         $this->db->pdo()->prepare(
@@ -1090,6 +1738,60 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
             self::fail('Bez historické identity nelze sestavit větu HOZ.');
         } catch (HealthNotificationException $e) {
             self::assertSame('zp_change_identity_missing', $e->errorCode);
+        }
+    }
+
+    /**
+     * UI-18: karta osoby ukládá RČ v kanonickém tvaru RRMMDD/XXXX. HOZ ho
+     * dřív poslal do `cisloPojistence` i s lomítkem a sestavení padlo na 422
+     * „Číslo pojištěnce musí mít devět nebo deset číslic" — bez jména.
+     */
+    public function testBirthNumberStoredWithSlashBecomesDigitsOnlyInsuranceNumber(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($pdo, $this->employeeId, 'birth_number', '905222/4321');
+
+        $artifact = $this->service->bulkNotificationDownload(
+            $this->supplierId,
+            '2026-03',
+            '111',
+        );
+
+        self::assertStringContainsString(
+            '<cisloPojistence>9052224321</cisloPojistence>',
+            $artifact['bytes'],
+        );
+    }
+
+    /** Vadné číslo pojištěnce jmenuje zaměstnance a kartu, kde ho opravit. */
+    public function testInvalidInsuranceNumberNamesThePersonAndWhereToFixIt(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($pdo, $this->employeeId, 'health_insurance_number', '12345');
+
+        try {
+            $this->service->prepareBulkNotification(
+                $this->supplierId,
+                'production',
+                '2026-03',
+                '111',
+            );
+            self::fail('Pětimístné číslo pojištěnce nesmí projít.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_insurance_number_invalid', $e->errorCode);
+            self::assertStringContainsString('Jana Nováková', $e->getMessage());
+            self::assertStringContainsString(
+                '/payroll/people?person=' . $this->employeeId,
+                $e->getMessage(),
+            );
         }
     }
 
@@ -1113,7 +1815,476 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         }
     }
 
+    // --- ZP-01: účast pro HOZ podle pravidel zdravotního pojištění -------
+
+    /**
+     * Zaměstnání malého rozsahu je pro zdravotní pojištění zaměstnáním bez
+     * ohledu na výši příjmu (§ 5 písm. a) z. 48/1997 Sb.). Dřív se účast
+     * brala z pravidel ČSSZ a ZMR pod rozhodným příjmem se pojišťovně nehlásilo.
+     */
+    public function testSmallScaleEmploymentBelowSocialThresholdIsReportedToTheInsurer(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = $this->employee($pdo, 'Syntetická osoba ZMR');
+        $this->coverage($pdo, $employeeId);
+        $employmentId = $this->employmentOf(
+            $pdo,
+            $employeeId,
+            'ZP-ZMR',
+            'small_scale_employment',
+            '2026-07-01',
+            null,
+            300_000,
+        );
+
+        $starts = $this->periodItems('2026-07', $employmentId, 'employment_start');
+
+        self::assertCount(1, $starts);
+        self::assertSame('2026-07-01', $starts[0]['occurred_on']);
+        self::assertSame('2026-07-09', $starts[0]['deadline']['due_on']);
+    }
+
+    /** Jednatel se sjednanou odměnou pod rozhodným příjmem je pro ZP zaměstnancem. */
+    public function testStatutoryBodyWithAgreedRewardBelowThresholdIsReported(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = $this->employee($pdo, 'Syntetický jednatel');
+        $this->coverage($pdo, $employeeId);
+        $withReward = $this->employmentOf(
+            $pdo,
+            $employeeId,
+            'ZP-JED',
+            'statutory_body',
+            '2026-07-01',
+            null,
+            300_000,
+        );
+        $otherId = $this->employee($pdo, 'Syntetický jednatel bez odměny');
+        $this->coverage($pdo, $otherId);
+        $withoutReward = $this->employmentOf(
+            $pdo,
+            $otherId,
+            'ZP-JED-0',
+            'statutory_body',
+            '2026-07-01',
+            null,
+            null,
+        );
+
+        self::assertCount(1, $this->periodItems('2026-07', $withReward, 'employment_start'));
+        // Bez sjednané odměny se zaměstnancem pro ZP netvrdí.
+        self::assertSame([], $this->periodItems('2026-07', $withoutReward, 'employment_start'));
+    }
+
+    /**
+     * DPP: účast rozhoduje úhrn měsíce, který zná až mzdový běh. Dohoda, kterou
+     * schválený běh za červenec pojistil, se hlásí do 20. dne následujícího
+     * měsíce; dřív DPP nevznikla povinnost nikdy.
+     */
+    public function testAgreementInsuredByApprovedRunIsReportedByTheTwentiethOfNextMonth(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = $this->employee($pdo, 'Syntetická osoba DPP');
+        $this->coverage($pdo, $employeeId);
+        $employmentId = $this->employmentOf(
+            $pdo,
+            $employeeId,
+            'ZP-DPP',
+            'dpp',
+            '2026-07-10',
+        );
+        self::assertSame(
+            [],
+            $this->periodItems('2026-07', $employmentId, 'employment_start'),
+            'Bez schváleného běhu se účast DPP nepředpokládá.',
+        );
+
+        $this->approvedHealthRun('2026-07-01', $employeeId, $employmentId, 'participates');
+        $starts = $this->periodItems('2026-07', $employmentId, 'employment_start');
+
+        self::assertCount(1, $starts);
+        self::assertSame('2026-07-10', $starts[0]['occurred_on']);
+        self::assertSame('2026-08-20', $starts[0]['deadline']['due_on']);
+    }
+
+    /**
+     * Dohoda, která se pojistila až v pozdějším měsíci, se přihlašuje k prvnímu
+     * dni toho měsíce, ne ke dni sjednání: v měsících předtím zaměstnáním pro ZP
+     * nebyla.
+     */
+    public function testAgreementInsuredOnlyLaterIsReportedFromTheFirstInsuredMonth(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = $this->employee($pdo, 'Syntetická osoba DPP později');
+        $this->coverage($pdo, $employeeId);
+        $employmentId = $this->employmentOf(
+            $pdo,
+            $employeeId,
+            'ZP-DPP-2',
+            'dpp',
+            '2026-05-04',
+        );
+        $this->approvedHealthRun('2026-05-01', $employeeId, $employmentId, 'does_not_participate');
+        $this->approvedHealthRun('2026-07-01', $employeeId, $employmentId, 'participates');
+
+        self::assertSame([], $this->periodItems('2026-05', $employmentId, 'employment_start'));
+        $starts = $this->periodItems('2026-07', $employmentId, 'employment_start');
+        self::assertCount(1, $starts);
+        self::assertSame('2026-07-01', $starts[0]['occurred_on']);
+    }
+
+    // --- ZP-02: dávný nástup nesmí zablokovat období ----------------------
+
+    public function testEmploymentStartedBefore1997DoesNotBlockThePeriod(): void
+    {
+        $pdo = $this->db->pdo();
+        $employeeId = $this->employee($pdo, 'Syntetická osoba od 1995');
+        $this->coverage($pdo, $employeeId);
+        $employmentId = $this->employmentOf(
+            $pdo,
+            $employeeId,
+            'ZP-1995',
+            'employment',
+            '1995-03-01',
+            '2026-07-31',
+        );
+
+        $result = $this->service->dutiesForPeriod(
+            $this->supplierId,
+            'production',
+            '2026-07',
+        );
+
+        self::assertSame([], $result['unresolved_employments']);
+        $own = array_values(array_filter(
+            $result['items'],
+            static fn (array $item): bool => $item['employment_id'] === $employmentId,
+        ));
+        self::assertSame(['employment_end'], array_column($own, 'kind'));
+
+        $registered = $this->service->registerPeriodObligations(
+            $this->supplierId,
+            'production',
+            '2026-07',
+        );
+        self::assertSame(1, $registered['total']);
+    }
+
+    // --- ZP-05: kódy M a U -------------------------------------------------
+
+    /**
+     * Vztah skončil v době rodičovské dovolené: vedle odhlášky „O" se ke dni
+     * skončení hlásí i ukončení rodičovské „U".
+     */
+    public function testEmploymentEndingDuringParentalLeaveAlsoReportsLeaveEnd(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_employments SET end_date = "2026-08-31"
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $this->employmentId]);
+        $this->absence('parental', '2026-05-01', '2027-12-31');
+
+        $kinds = array_column(
+            $this->periodItems('2026-08', $this->employmentId),
+            'occurred_on',
+            'kind',
+        );
+
+        self::assertSame('2026-08-31', $kinds['employment_end'] ?? null);
+        self::assertSame('2026-08-31', $kinds['maternity_or_parental_leave_end'] ?? null);
+    }
+
+    /**
+     * Rodičovská hned po mateřské je jeden řetěz nepřítomnosti: přechod
+     * nehlásí „U" ani „M". Hlásí se jen začátek a konec celého řetězu.
+     */
+    public function testParentalLeaveRightAfterMaternityIsOneChain(): void
+    {
+        $this->absence('ppm', '2026-03-02', '2026-07-20');
+        $this->absence('parental', '2026-07-21', '2027-12-31');
+
+        $july = array_column($this->periodItems('2026-07', $this->employmentId), 'kind');
+        self::assertNotContains('maternity_leave_start', $july);
+        self::assertNotContains('parental_leave_start', $july);
+        self::assertNotContains('maternity_or_parental_leave_end', $july);
+
+        $march = array_column($this->periodItems('2026-03', $this->employmentId), 'kind');
+        self::assertContains('maternity_leave_start', $march);
+    }
+
+    /** Přerušená řada (aspoň den mezi absencemi) jsou dva řetězy: „U" i „M". */
+    public function testInterruptedLeaveStillReportsEndAndNewStart(): void
+    {
+        $this->absence('ppm', '2026-03-02', '2026-07-20');
+        $this->absence('parental', '2026-07-23', '2027-12-31');
+
+        $july = array_column(
+            $this->periodItems('2026-07', $this->employmentId),
+            'occurred_on',
+            'kind',
+        );
+        self::assertSame('2026-07-20', $july['maternity_or_parental_leave_end'] ?? null);
+        self::assertSame('2026-07-23', $july['parental_leave_start'] ?? null);
+    }
+
+    // --- ZP-06: číslo pojištěnce cizince ----------------------------------
+
+    /** EČP je evidenční číslo ČSSZ, do věty HOZ se jako číslo pojištěnce neposílá. */
+    public function testEcpIsNeverSentAsInsuranceNumber(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'UPDATE payroll_person_identity_history
+                SET citizenship_country_code = "UA", sex = "female",
+                    birth_date = "1982-10-12"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'DELETE FROM payroll_person_identifiers
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $this->insertIdentifier($pdo, $this->employeeId, 'ecp', '1234567890');
+        $pdo->prepare(
+            'UPDATE payroll_employments SET end_date = "2026-07-31"
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $this->employmentId]);
+
+        try {
+            $this->service->bulkNotificationDownload($this->supplierId, '2026-07', '111');
+            self::fail('EČP se do cisloPojistence posílat nesmí.');
+        } catch (HealthNotificationException $e) {
+            self::assertSame('zp_change_insurance_number_missing', $e->errorCode);
+            self::assertStringContainsString('EČP', $e->getMessage());
+            self::assertStringContainsString(
+                '/payroll/people?person=' . $this->employeeId,
+                $e->getMessage(),
+            );
+        }
+    }
+
+    /** Číslo přidělené pojišťovnou má přednost před rodným číslem. */
+    public function testInsurerAssignedNumberIsPreferredOverBirthNumber(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->insertIdentifier($pdo, $this->employeeId, 'health_insurance_number', '1234567891');
+
+        $artifact = $this->service->bulkNotificationDownload(
+            $this->supplierId,
+            '2026-03',
+            '111',
+        );
+
+        self::assertStringContainsString(
+            '<cisloPojistence>1234567891</cisloPojistence>',
+            $artifact['bytes'],
+        );
+        self::assertStringNotContainsString('9052224321', $artifact['bytes']);
+    }
+
+    // --- ZP-07: přestup u souběžných vztahů --------------------------------
+
+    public function testInsurerChangeOfPersonWithTwoEmploymentsIsReportedOnce(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->employmentOf(
+            $pdo,
+            $this->employeeId,
+            'ZP-1B',
+            'employment',
+            '2026-04-01',
+        );
+        $pdo->prepare(
+            'UPDATE payroll_person_health_coverage_history
+                SET effective_to = "2026-06-30"
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'INSERT INTO payroll_person_health_coverage_history
+                (supplier_id, employee_id, jurisdiction, insurer_status,
+                 insurer_code, insurer_evidence_reference, effective_from)
+             VALUES (?, ?, "czech_regime_verified", "verified", "205",
+                     "synteticky-doklad-2", "2026-07-01")',
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        $result = $this->service->dutiesForPeriod(
+            $this->supplierId,
+            'production',
+            '2026-07',
+            ['kind' => 'insurer_change'],
+        );
+
+        self::assertSame(2, $result['total']);
+        self::assertEqualsCanonicalizing(
+            ['111:outgoing', '205:incoming'],
+            array_map(
+                static fn (array $item): string =>
+                    $item['insurer_code'] . ':' . $item['insurer_direction'],
+                $result['items'],
+            ),
+        );
+    }
+
     // --- fixtures --------------------------------------------------------
+
+    /**
+     * Položky přehledu povinností za období pro jeden vztah.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function periodItems(string $period, int $employmentId, ?string $kind = null): array
+    {
+        $result = $this->service->dutiesForPeriod(
+            $this->supplierId,
+            'production',
+            $period,
+            [],
+            HealthInsuranceSubmissionService::PERIOD_MAX_LIMIT,
+        );
+        self::assertSame([], $result['unresolved_employments']);
+
+        return array_values(array_filter(
+            $result['items'],
+            static fn (array $item): bool => $item['employment_id'] === $employmentId
+                && ($kind === null || $item['kind'] === $kind),
+        ));
+    }
+
+    private function employmentOf(
+        PDO $pdo,
+        int $employeeId,
+        string $code,
+        string $relationType,
+        string $startDate,
+        ?string $endDate = null,
+        ?int $monthlyGrossMinor = null,
+    ): int {
+        $pdo->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status,
+                 is_primary, start_date, end_date, monthly_gross_minor)
+             VALUES (?, ?, ?, ?, "active", 0, ?, ?, ?)',
+        )->execute([
+            $this->supplierId,
+            $employeeId,
+            $code,
+            $relationType,
+            $startDate,
+            $endDate,
+            $monthlyGrossMinor,
+        ]);
+
+        return (int) $pdo->lastInsertId();
+    }
+
+    private function absence(string $type, string $from, string $to): void
+    {
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_absences
+                (supplier_id, employment_id, absence_type, date_from, date_to, status, row_version)
+             VALUES (?, ?, ?, ?, ?, 'approved', 1)",
+        )->execute([$this->supplierId, $this->employmentId, $type, $from, $to]);
+    }
+
+    /**
+     * Schválený běh období se zdravotním výsledkem, ve kterém má vztah danou
+     * účast. Obsah výsledku je jen to, co čte oznamovací povinnost.
+     */
+    private function approvedHealthRun(
+        string $periodStart,
+        int $employeeId,
+        int $employmentId,
+        string $participation,
+    ): void {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_runs
+                (supplier_id, period_start, payment_date, status,
+                 current_revision_no)
+             VALUES (?, ?, ?, "approved", 1)',
+        )->execute([$this->supplierId, $periodStart, $periodStart]);
+        $runId = (int) $pdo->lastInsertId();
+        $input = '{"schema_version":"payroll-run-input.v2"}';
+        $result = '{"schema_version":"payroll-run-result.v2"}';
+        $pdo->prepare(
+            'INSERT INTO payroll_run_revisions
+                (supplier_id, run_id, revision_no, revision_kind, status,
+                 schema_version, ruleset_manifest_hash, input_snapshot_json,
+                 input_snapshot_hash, result_snapshot_json,
+                 result_snapshot_hash, idempotency_key_hash, approved_at)
+             VALUES (?, ?, 1, "regular", "approved",
+                     "payroll-run-input.v2", ?, ?, ?, ?, ?, ?, NOW())',
+        )->execute([
+            $this->supplierId,
+            $runId,
+            str_repeat('a', 64),
+            $input,
+            hash('sha256', $input),
+            $result,
+            hash('sha256', $result),
+            hash('sha256', "synthetic-zp-run:{$this->supplierId}:{$runId}", true),
+        ]);
+        $revisionId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_run_persons
+                (supplier_id, revision_id, employee_id, status)
+             VALUES (?, ?, ?, "calculated")',
+        )->execute([$this->supplierId, $revisionId, $employeeId]);
+        $pdo->prepare(
+            'INSERT INTO payroll_run_employments
+                (supplier_id, revision_id, period_start, employee_id,
+                 employment_id, input_json, input_hash)
+             VALUES (?, ?, ?, ?, ?, "{}", ?)',
+        )->execute([
+            $this->supplierId,
+            $revisionId,
+            $periodStart,
+            $employeeId,
+            $employmentId,
+            hash('sha256', '{}'),
+        ]);
+        $calculationDate = (new \DateTimeImmutable($periodStart))
+            ->modify('last day of this month')
+            ->format('Y-m-d');
+        (new PayrollStatutoryResultRepository($this->db))->store(
+            $this->supplierId,
+            $revisionId,
+            'health_insurance',
+            'payroll-health-result.v1',
+            'calculated',
+            'cz-health-2026',
+            str_repeat('b', 64),
+            ['schema_version' => 'payroll-run-input.v2'],
+            [
+                'calculation_date' => $calculationDate,
+                'status' => 'calculated',
+                'insurer_liabilities' => [],
+                'issues' => [],
+                'ruleset_id' => 'cz-health-2026',
+                'ruleset_hash' => str_repeat('b', 64),
+            ],
+            [[
+                'employee_id' => $employeeId,
+                'result_status' => 'calculated',
+                'input_snapshot' => ['employee' => ['id' => $employeeId]],
+                'result_snapshot' => [
+                    'person_id' => "employee:{$employeeId}",
+                    'status' => 'calculated',
+                ],
+                'relationships' => [[
+                    'employment_id' => $employmentId,
+                    'input_snapshot' => ['relationship_id' => "employment:{$employmentId}"],
+                    'result_snapshot' => [
+                        'relationship_id' => "employment:{$employmentId}",
+                        'kind' => 'dpp',
+                        'participation' => ['status' => $participation],
+                    ],
+                    'result_status' => 'calculated',
+                ]],
+            ]],
+            null,
+        );
+    }
 
     private function insertLegacyObligation(
         string $dueOn,
@@ -1295,7 +2466,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         )->execute([$this->supplierId, $employeeId]);
     }
 
-    private function healthInsurerAccount(PDO $pdo): void
+    private function healthInsurerAccount(PDO $pdo, string $insurerCode = '111'): void
     {
         $actorId = (int) $pdo->query('SELECT id FROM users ORDER BY id LIMIT 1')
             ->fetchColumn();
@@ -1305,8 +2476,8 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         $pdo->prepare(
             'INSERT INTO payroll_institutions
                 (supplier_id, institution_type, institution_code)
-             VALUES (?, "health_insurer", "111")',
-        )->execute([$this->supplierId]);
+             VALUES (?, "health_insurer", ?)',
+        )->execute([$this->supplierId, $insurerCode]);
         $institutionId = (int) $pdo->lastInsertId();
         $pdo->prepare(
             'INSERT INTO payroll_institution_accounts
@@ -1322,7 +2493,7 @@ final class PayrollHealthInsuranceSubmissionTest extends TestCase
         )->execute([
             $this->supplierId,
             $institutionId,
-            hash('sha256', 'synthetic-vzp-account', true),
+            hash('sha256', 'synthetic-vzp-account-' . $insurerCode, true),
             $actorId,
             $actorId,
             $actorId,

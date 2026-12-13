@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   updatePersonPayoutRule: vi.fn(),
   deactivatePersonPayoutRule: vi.fn(),
   applyPersonPayoutRuleDefaults: vi.fn(),
+  revealPersonSensitive: vi.fn(),
   countries: vi.fn(),
   success: vi.fn(),
   error: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock('@/api/payroll', () => ({
     updatePersonPayoutRule: mocks.updatePersonPayoutRule,
     deactivatePersonPayoutRule: mocks.deactivatePersonPayoutRule,
     applyPersonPayoutRuleDefaults: mocks.applyPersonPayoutRuleDefaults,
+    revealPersonSensitive: mocks.revealPersonSensitive,
   },
 }))
 
@@ -177,11 +179,12 @@ function payoutRulesResponse(rules: PayrollPayoutRule[] = [payoutRule()]): Payro
   }
 }
 
-async function mountedPanel() {
+async function mountedPanel(canReadSensitive = false) {
   const wrapper = mount(PayrollPersonProfilePanel, {
     props: {
       personId: 17,
       canWrite: true,
+      canReadSensitive,
     },
   })
   await flushPromises()
@@ -235,6 +238,83 @@ describe('PayrollPersonProfilePanel', () => {
       row_version: 3,
     })
     mocks.applyPersonPayoutRuleDefaults.mockResolvedValue(payoutRulesResponse())
+    mocks.revealPersonSensitive.mockResolvedValue({
+      employee_id: 17,
+      identifiers: [{ id: 4, identifier_type: 'birth_number', value: '9001011234' }],
+      contacts: [{ id: 3, contact_type: 'email', value: 'test@example.cz' }],
+      accounts: [{ id: 5, label: 'Výplata', bank_account: '1000000005/0100' }],
+      dependants: [],
+      addresses: [],
+    })
+  })
+
+  it('hotově → na účet: nový účet, pravidlo i ověření jedním uložením', async () => {
+    mocks.personProfile.mockResolvedValue({
+      ...profile(),
+      payout_method: 'cash',
+      cash_allocation_basis_points: 10000,
+      accounts: [],
+    })
+    mocks.personPayoutRules.mockResolvedValue(payoutRulesResponse([
+      payoutRule({ destination_kind: 'cash', destination_reference: null, destination_verified: null }),
+    ]))
+    const created = { ...profile().accounts[0], id: 9, verification_source: null, verified_on: null, verified_by: null, row_version: 1 }
+    mocks.savePersonProfile.mockResolvedValue({ ...profile(), accounts: [created] })
+    mocks.verifyPersonAccount.mockResolvedValue({ ...created, verification_source: 'employee_confirmation', verified_on: '2026-09-26', row_version: 2 })
+    mocks.updatePersonPayoutRule.mockResolvedValue({ rule: { ...payoutRule(), destination_reference: 'account:9', row_version: 3 } })
+    const wrapper = await mountedPanel()
+    await openPayout(wrapper)
+
+    const addAccount = wrapper.findAll('button').find(item =>
+      item.text().includes('payroll.people.profile.add_account'))
+    await addAccount!.trigger('click')
+    await wrapper.get('[data-test="bank-account-plaintext"]').setValue('1000000005/0100')
+    await wrapper.get('[data-test="verify-on-save"]').setValue(true)
+    const method = wrapper.findAllComponents({ name: 'SearchableSelect' })
+      .find(component => component.attributes('data-test') === 'payout-method')
+    method!.vm.$emit('update:modelValue', 'bank')
+    await flushPromises()
+
+    expect(wrapper.get<HTMLInputElement>('[data-test="cash-allocation"]').element.value).toBe('0')
+    expect(wrapper.get<HTMLInputElement>('[data-test="account-allocation"]').element.value).toBe('100')
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(mocks.savePersonProfile).toHaveBeenCalledWith(17, expect.objectContaining({
+      payout_method: 'bank',
+      cash_allocation_basis_points: 0,
+    }))
+    expect(mocks.verifyPersonAccount).toHaveBeenCalledWith(17, 9, expect.objectContaining({ row_version: 1 }))
+    expect(mocks.updatePersonPayoutRule).toHaveBeenCalledWith(17, 11, expect.objectContaining({
+      destination_kind: 'bank',
+      destination_reference: 'account:9',
+    }))
+    expect(mocks.error).not.toHaveBeenCalled()
+  })
+
+  it('po neúspěšné kontrole hotové karty zachová rozepsanou adresu a nabídne opravu nebo koncept', async () => {
+    mocks.personProfile.mockResolvedValue({ ...profile(), profile_status: 'ready' })
+    mocks.savePersonProfile.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { data: { error: { profile_missing_sections: ['contacts'] } } },
+    })
+    const wrapper = await mountedPanel()
+    const street = wrapper.get('[data-panel-anchor="addresses"]').findAll('label')
+      .find(label => label.text().includes('payroll.people.profile.street'))!.get('input')
+    await street.setValue('Zkušební 12')
+    await wrapper.get('[data-test="save-profile"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="profile-missing-sections"]').text())
+      .toContain('payroll.people.profile.ready_check_contact')
+    expect((street.element as HTMLInputElement).value).toBe('Zkušební 12')
+    await wrapper.get('[data-test="save-profile-incomplete"]').trigger('click')
+    await flushPromises()
+    expect(mocks.savePersonProfile).toHaveBeenLastCalledWith(17, expect.objectContaining({
+      profile_status: 'setup',
+      addresses: [expect.objectContaining({ street_line: 'Zkušební 12' })],
+    }))
   })
 
   it('zobrazuje pouze maskované citlivé hodnoty', async () => {
@@ -247,6 +327,102 @@ describe('PayrollPersonProfilePanel', () => {
     await openPayout(wrapper)
     expect(wrapper.text()).toContain('••••••0005/0100')
     expect(wrapper.get<HTMLInputElement>('[data-test="bank-account-plaintext"]').element.value).toBe('')
+  })
+
+  it('otevře výplatu z přehledu osoby bez založení účtu nebo odkrytí údajů', async () => {
+    const wrapper = await mountedPanel()
+
+    await wrapper.vm.focusPayout()
+    expect(wrapper.get('[data-test="profile-account-value"]').text()).toBe('••••••0005/0100')
+    expect(wrapper.findAll('[data-test="profile-account-value"]')).toHaveLength(1)
+    expect(mocks.revealPersonSensitive).not.toHaveBeenCalled()
+    expect(mocks.savePersonProfile).not.toHaveBeenCalled()
+  })
+
+  /**
+   * Celé číslo účtu se dřív nedalo přečíst jinak než přepsáním — tedy změnou
+   * toho, co si uživatel jen chtěl ověřit.
+   */
+  it('odkryje po kliknutí na Zobrazit plné číslo účtu', async () => {
+    const wrapper = await mountedPanel(true)
+    await openPayout(wrapper)
+    expect(wrapper.get('[data-test="profile-account-value"]').text()).toBe('••••••0005/0100')
+
+    await wrapper.get('[data-test="profile-account-reveal"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.revealPersonSensitive).toHaveBeenCalledWith(17)
+    expect(wrapper.get('[data-test="profile-account-value"]').text()).toBe('1000000005/0100')
+
+    await wrapper.get('[data-test="profile-account-reveal"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="profile-account-value"]').text()).toBe('••••••0005/0100')
+  })
+
+  /**
+   * UI-7: štítek sekce „Údaje pro registraci zaměstnance" bere stav ze
+   * serverového seznamu (tatáž kontrola jako příprava registrace). Dřív stačil
+   * vyplněný titul a svítilo „Doplněno", přestože chybělo občanství.
+   */
+  it('štítek registračních údajů říká, co chybí, a po doplnění se přepne', async () => {
+    const value = profile()
+    value.identity_history[0]!.title_prefix = 'Ing.'
+    value.identity_history[0]!.registration_missing = ['identity.citizenship_country_code']
+    mocks.personProfile.mockResolvedValue(value)
+    const wrapper = await mountedPanel()
+
+    const status = wrapper.get('[data-test="registration-identity-status"]')
+    expect(status.text()).toBe('payroll.people.profile.registration_identity_missing')
+
+    const citizenship = wrapper
+      .get('[data-test="identity-citizenship-country"]')
+      .get('input[role="combobox"]')
+    await citizenship.setValue('Česko')
+    await citizenship.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="registration-identity-status"]').text())
+      .toBe('payroll.people.profile.registration_identity_filled')
+  })
+
+  /**
+   * UI-10: bez uloženého rodného příjmení se pole jmenuje „Rodné příjmení"
+   * (ne „Nové rodné příjmení") a nabídne příjmení; s ním jde, dokud ho
+   * uživatel nepřepíše.
+   */
+  it('rodné příjmení se předvyplní příjmením a jde s ním', async () => {
+    const value = profile()
+    value.identity_history[0]!.birth_surname_masked = null
+    mocks.personProfile.mockResolvedValue(value)
+    const wrapper = await mountedPanel()
+
+    const birthSurname = wrapper.get('[data-test="identity-birth-surname"]')
+    expect((birthSurname.element as HTMLInputElement).value).toBe('Zaměstnanec')
+    expect(birthSurname.element.closest('label')!.textContent)
+      .toContain('payroll.people.profile.birth_surname')
+    expect(wrapper.find('[data-test="identity-birth-surname-prefilled"]').exists()).toBe(true)
+
+    const lastName = wrapper.get('[data-a1-field="identity.last_name"]')
+    await lastName.setValue('Nováková')
+    expect((birthSurname.element as HTMLInputElement).value).toBe('Nováková')
+
+    await birthSurname.setValue('Dvořáková')
+    await lastName.setValue('Svobodová')
+    expect((birthSurname.element as HTMLInputElement).value).toBe('Dvořáková')
+
+    mocks.savePersonProfile.mockResolvedValue(profile())
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.savePersonProfile.mock.calls[0]![1].identity_history[0].birth_surname)
+      .toBe('Dvořáková')
+  })
+
+  it('bez oprávnění na citlivé údaje tlačítko Zobrazit nenabídne', async () => {
+    const wrapper = await mountedPanel()
+    await openPayout(wrapper)
+
+    expect(wrapper.find('[data-test="profile-account-reveal"]').exists()).toBe(false)
   })
 
   it('nezobrazuje uživateli technickou row_version', async () => {
@@ -492,6 +668,21 @@ describe('PayrollPersonProfilePanel', () => {
     await flushPromises()
 
     expect(mocks.applyPersonPayoutRuleDefaults).toHaveBeenCalledWith(17)
+  })
+
+  it('výchozí pravidlo nenabízí nad neuloženou kartou, ale řekne proč', async () => {
+    mocks.personPayoutRules.mockResolvedValue(payoutRulesResponse([]))
+    const wrapper = await mountedPanel()
+    await openPayout(wrapper)
+
+    await wrapper.get('[data-test="cash-allocation"]').setValue('25')
+    await flushPromises()
+
+    const apply = wrapper.get<HTMLButtonElement>('[data-test="apply-payout-defaults"]')
+    expect(apply.element.disabled).toBe(true)
+    expect(wrapper.find('[data-test="payout-defaults-save-first"]').exists()).toBe(true)
+    await apply.trigger('click')
+    expect(mocks.applyPersonPayoutRuleDefaults).not.toHaveBeenCalled()
   })
 
   it('nedává pravidlům vlastní Uložit — ukládá se jedním tlačítkem panelu', async () => {

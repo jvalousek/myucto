@@ -47,6 +47,10 @@ final class ExplicitDiBindingArityTest extends TestCase
         // zůstanou zelené.
         \MyInvoice\Service\Submission\SubmissionCredentialService::class,
         \MyInvoice\Service\Submission\Channel\Isds\Gateway\IsdsGatewayRegistrationService::class,
+        // Volitelný limit souběžných relací a licenční brána tokenů se zápisem.
+        // Bez vyplnění by parametry licence v provozu tiše nic neomezovaly.
+        \MyInvoice\Service\Auth\SessionManager::class,
+        \MyInvoice\Service\Auth\ApiTokenService::class,
     ];
 
     /**
@@ -72,7 +76,7 @@ final class ExplicitDiBindingArityTest extends TestCase
             self::markTestSkipped('cfg.php neexistuje — test vyžaduje DI kontejner.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
         } catch (\Throwable $e) {
             self::markTestSkipped('DI nedostupné: ' . $e->getMessage());
         }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Unit\Payroll;
 
 use MyInvoice\Service\Payroll\CzIscoCodebook;
+use MyInvoice\Service\Payroll\Import\Jmhz\JmhzDerivedRegistrations;
 use MyInvoice\Service\Payroll\PayrollEmploymentValidator;
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzEvidenceCatalog;
 use MyInvoice\Service\Payroll\PayrollPersonCreateValidator;
@@ -62,6 +63,52 @@ final class PayrollPersonCreateValidatorTest extends TestCase
         self::assertSame('40.00', $result['employment']['terms']['weekly_hours']);
     }
 
+    /**
+     * Jméno, příjmení a rodné příjmení jdou do měsíčního hlášení a registrace
+     * ČSSZ, jejichž XSD připouští jen latinku, pomlčku, čárku, tečku, apostrof
+     * a mezeru. Číslice dřív prošla založením a spadla až na XSD podání.
+     *
+     * @return iterable<string,array{string,string}>
+     */
+    public static function namesRejectedBySubmission(): iterable
+    {
+        yield 'příjmení s číslicí' => ['last_name', 'Osoba2'];
+        yield 'jméno se závorkou' => ['first_name', 'Jan (ml.)'];
+        yield 'rodné příjmení s lomítkem' => ['birth_surname', 'Nová/Stará'];
+    }
+
+    #[DataProvider('namesRejectedBySubmission')]
+    public function testNameOutsideSubmissionPatternIsRejected(string $field, string $value): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('nepřipouští');
+        self::validator()->validate([$field => $value] + self::baseInput());
+    }
+
+    public function testNameWithDiacriticsAndApostropheIsAccepted(): void
+    {
+        $result = self::validator()->validate([
+            'first_name' => 'Žofie-Anna',
+            'last_name' => "D'Arcy Šťastná",
+        ] + self::baseInput());
+
+        self::assertSame("D'Arcy Šťastná", $result['last_name']);
+    }
+
+    /**
+     * Osoba z hlášení, které nese jen OIČ, vzniká se zástupným jménem s pořadovým
+     * číslem; účetní ho přepíše. Číslice v zástupném příjmení založení nezastaví.
+     */
+    public function testPlaceholderNameFromJmhzImportIsAccepted(): void
+    {
+        $result = self::validator()->validate([
+            'first_name' => JmhzDerivedRegistrations::PLACEHOLDER_FIRST_NAME,
+            'last_name' => JmhzDerivedRegistrations::PLACEHOLDER_LAST_NAME . ' 2',
+        ] + self::baseInput());
+
+        self::assertSame(JmhzDerivedRegistrations::PLACEHOLDER_LAST_NAME . ' 2', $result['last_name']);
+    }
+
     private static function validator(): PayrollPersonCreateValidator
     {
         return new PayrollPersonCreateValidator(new PayrollEmploymentValidator(
@@ -105,6 +152,16 @@ final class PayrollPersonCreateValidatorTest extends TestCase
         $result = self::validator()->validate(['weekly_hours' => ''] + self::baseInput());
 
         self::assertSame('40.00', $result['employment']['terms']['weekly_hours']);
+    }
+
+    public function testAgreementSupportsExplicitlyUnspecifiedWeeklyHoursWithoutChangingLegacyOmission(): void
+    {
+        $input = ['relation_type' => 'dpp', 'fixed_term_end_on' => '2026-12-31'] + self::baseInput();
+        $validator = self::validator();
+        $terms = $validator->validate(['weekly_hours' => null] + $input)['employment']['terms'];
+        self::assertNull($terms['weekly_hours']);
+        self::assertSame('2026-12-31', $terms['fixed_term_end_on']);
+        self::assertSame('40.00', $validator->validate($input)['employment']['terms']['weekly_hours']);
     }
 
     /**
@@ -196,6 +253,22 @@ final class PayrollPersonCreateValidatorTest extends TestCase
 
         self::assertSame('900412/1236', $result['birth_number']);
         self::assertArrayNotHasKey('birth_number', $result['employee']);
+    }
+
+    /**
+     * Osoba založená s rodným číslem dostane i datum narození z něj (import
+     * docházky agentury s DPP zakládal osoby s `birth_date = NULL`). Zadané
+     * datum má přednost.
+     */
+    public function testBirthDateIsDerivedFromBirthNumberWhenMissing(): void
+    {
+        $derived = self::validator()->validate(['birth_number' => '9004121236'] + self::baseInput());
+        self::assertSame('1990-04-12', $derived['employee']['birth_date']);
+
+        $female = self::validator()->validate(['birth_number' => '0155120009'] + self::baseInput());
+        self::assertSame('2001-05-12', $female['employee']['birth_date']);
+
+        self::assertNull(self::validator()->validate(self::baseInput())['employee']['birth_date']);
     }
 
     public function testBirthNumberStaysOptional(): void

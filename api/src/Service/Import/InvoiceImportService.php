@@ -5,11 +5,18 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Import;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\ProjectRepository;
+use MyInvoice\Repository\RevenueClassificationRuleRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\Accounting\AccountingPeriodProvisioner;
+use MyInvoice\Service\Accounting\DocumentAutoPoster;
+use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
+use MyInvoice\Service\Accounting\Revenue\RevenueRuleMatcher;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
+use MyInvoice\Service\Invoice\IssuedInvoiceOriginalPdfStore;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Invoice\SnapshotBuilder;
 use MyInvoice\Service\Invoice\VarsymbolGenerator;
@@ -20,6 +27,7 @@ use MyInvoice\Service\Oss\OssItemDecision;
 use MyInvoice\Service\Oss\OssItemDeriver;
 use MyInvoice\Service\Oss\OssItemPlanner;
 use MyInvoice\Service\Oss\OssRateCodebook;
+use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceReceiver;
 use MyInvoice\Service\Vat\VatRateResolver;
 use ZipArchive;
 
@@ -34,13 +42,15 @@ use ZipArchive;
  *       b) napříč balíkem má klient >1 odlišných emailů → per-(client, email) projekt s názvem
  *          "{company_name} – {email}", projekt se přiřadí podle emailu faktury.
  *       c) jinak project_id = NULL.
+ *   - Číslo dokladu: doklad se ukládá pod číslem ze souboru, odlišný VS jde do
+ *     `payment_variable_symbol` ({@see VariableSymbolNormalizer::importedPaymentOverride()}).
  *   - Duplicity: pokud (supplier_id, varsymbol) existuje u dokladu TÉHOŽ druhu → skip
  *     s reportem. Existuje-li u dokladu JINÉHO druhu (opravný daňový doklad nese symbol
  *     opravované faktury), jde o kolizi, ne o duplicitu — symbol se odvodí z čísla dokladu
  *     a náhrada jde do reportu ({@see processOne()}).
  *   - Doklad bez jediné položky se NEZAKLÁDÁ (odmítne se) — vznikl by doklad na nulu.
- *   - Status: pokud je due_date starší než 30 dní od dnešního data → 'paid'
- *     (paid_at = tax_date|issue_date), jinak 'issued' (paid_at = NULL).
+ *   - V podvojném účetnictví rozhoduje o úhradě skutečná platba. Mimo účetní období
+ *     firmy se stav starších dokladů odhaduje podle splatnosti.
  *   - Snapshoty: vyrobí čerstvé z aktuálního supplier/client/bank.
  *
  * ── Sazba, klasifikace a OSS na řádku ───────────────────────────────────────────────
@@ -121,12 +131,18 @@ final class InvoiceImportService
         'tax_document'     => 'daňový doklad k přijaté platbě',
         'cancellation'     => 'storno',
         'penalty'          => 'penalizační faktura',
-        'payment_calendar' => 'splátkový kalendář',
+        'payment_calendar' => 'kalendář',
+        'rent_calendar' => 'splátkový kalendář',
+        'advance_calendar' => 'platební kalendář',
     ];
 
-    /** Bezpečnostní limity proti zip-bomb / DoS. */
-    private const MAX_ZIP_ENTRIES = 500;
-    private const MAX_TOTAL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MiB
+    /**
+     * Bezpečnostní limity proti zip-bomb / DoS. Počet položek zahrnuje i PDF, které se
+     * přeskakují (export z Fakturoidu nese ke každému ISDOC i PDF), součet velikostí jen
+     * načítané XML/ISDOC.
+     */
+    private const MAX_ZIP_ENTRIES = 20000;
+    private const MAX_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
     private const MAX_SINGLE_ENTRY_BYTES = 10 * 1024 * 1024;       // 10 MiB
 
     /**
@@ -137,6 +153,11 @@ final class InvoiceImportService
      * @var array<string, list<array{rate_type:string, rate_percent:float}>>
      */
     private array $domesticScaleRates = [];
+
+    private ?RevenueRuleMatcher $revenueRules = null;
+
+    /** @var array<string,bool> „firma|účet" => účet pravidla výnosů je platný */
+    private array $revenueRuleAccountValid = [];
 
     public function __construct(
         private readonly Connection $db,
@@ -158,6 +179,13 @@ final class InvoiceImportService
         private readonly TaxConstantsRepository $taxConstants,
         private readonly StatsRecomputer $stats,
         private readonly AccountingPeriodProvisioner $periodProvisioner,
+        private readonly PurchaseInvoiceReceiver $purchaseReceiver,
+        private readonly ImportedIssuedAccounting $issuedAccounting,
+        private readonly DocumentAutoPoster $autoPoster,
+        private readonly ImportedClientIdentity $clientIdentity,
+        private readonly ImportedAdvancePairing $advancePairing,
+        private readonly ClientBankAccountRepository $clientBankAccounts,
+        private readonly IssuedInvoiceOriginalPdfStore $originalPdfs,
     ) {}
 
     /**
@@ -237,6 +265,10 @@ final class InvoiceImportService
      *        rozparsovaného dokladu před zpracováním pro kanál, který nese údaj jinak než
      *        obecný import (Shoptet: číslo objednávky není číslo zakázky). Import dál
      *        běží celou stejnou cestou, takže sazby, OSS i kontrola duplicit platí beze změny.
+     * @param 'auto'|'strict' $issuedMode Režim převzetí VYDANÝCH dokladů
+     *        ({@see IssuedImportMode}): `auto` dorovná doklad (dopočet daně, odběratel
+     *        podle IČO), `strict` ho převezme přesně podle souboru a neshody nahlásí.
+     *        Přijatých dokladů se netýká.
      * @return array{summary:array<string,int>, results:list<array<string,mixed>>, cancelled:bool, not_processed:int}
      */
     public function importBundle(
@@ -248,8 +280,10 @@ final class InvoiceImportService
         ?\Closure $shouldCancel = null,
         string $purchaseStatus = 'draft',
         ?\Closure $transform = null,
+        string $issuedMode = IssuedImportMode::AUTO,
     ): array
     {
+        $strict = IssuedImportMode::normalize($issuedMode) === IssuedImportMode::STRICT;
         if (!in_array($kind, ['auto', 'issued', 'purchase'], true)) {
             throw new \InvalidArgumentException("Neznámý kind '{$kind}', použij auto|issued|purchase.");
         }
@@ -262,6 +296,14 @@ final class InvoiceImportService
 
         // 1. Rozbalení ZIPů na ploché soubory.
         $flat = [];
+        $flatBytes = 0;
+        $append = static function (array $entry) use (&$flat, &$flatBytes): void {
+            $flatBytes += strlen($entry['content']) + strlen($entry['pdf'] ?? '');
+            if ($flatBytes > self::MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                throw new \RuntimeException('Celková velikost importu po rozbalení překračuje povolený limit.');
+            }
+            $flat[] = $entry;
+        };
         foreach ($files as $f) {
             // ISDOCX balíček (ZIP s .isdoc + PDF + manifest) → vytáhni vnitřní .isdoc.
             // Musí předcházet obecnému isZip(): jinak by se rozbalil jako bundle a
@@ -271,7 +313,7 @@ final class InvoiceImportService
             if ($this->isIsdocx($f['name'], $f['content'])) {
                 $pkg = (new IsdocxExtractor())->unwrap($f['content']);
                 if ($pkg !== null) {
-                    $flat[] = [
+                    $append([
                         'name'     => $f['name'] . '/' . $pkg['isdoc_name'],
                         'content'  => $pkg['isdoc'],
                         'pdf'      => $pkg['pdf'],
@@ -281,19 +323,19 @@ final class InvoiceImportService
                         'source'        => $f['content'],
                         'source_name'   => basename($f['name']),
                         'source_format' => 'isdocx',
-                    ];
+                    ]);
                 } else {
                     // Nepodařilo se rozbalit → necháme na parseRaw čitelnou chybu.
-                    $flat[] = $f;
+                    $append($f);
                 }
                 continue;
             }
             if ($this->isZip($f['name'], $f['content'])) {
                 foreach ($this->unzip($f['content']) as $sub) {
-                    $flat[] = ['name' => $f['name'] . '/' . $sub['name'], 'content' => $sub['content']];
+                    $append(['name' => $f['name'] . '/' . $sub['name'], 'content' => $sub['content']]);
                 }
             } else {
-                $flat[] = $f;
+                $append($f);
             }
         }
 
@@ -302,8 +344,23 @@ final class InvoiceImportService
         //    (z ISDOCX balíčku, nebo přímo nahrané PDF/A-3 s embedded ISDOC), aby ho
         //    processPurchase() mohl zaarchivovat k vytvořené přijaté faktuře (issue #149).
         $parsed = [];
+        // Čitelné PDF bez ISDOC se stejným jménem jako soubor s doklady (vyúčtování.xml +
+        // vyúčtování.pdf) je originál toho dokladu: připojí se k vydané faktuře, místo aby
+        // se hlásilo jako nečitelný soubor ({@see self::attachOriginalPdf()}).
+        $dataFiles = [];
+        foreach ($flat as $f) {
+            if (!$this->isPdf($f['name'], $f['content'])) {
+                $dataFiles[self::companionKey($f['name'])] = true;
+            }
+        }
+        $companionPdfs = [];
         foreach ($flat as $f) {
             $r = $this->parseRaw($f['name'], $f['content']);
+            if (isset($r['error']) && isset($dataFiles[self::companionKey($f['name'])])
+                && $this->isPdf($f['name'], $f['content']) && str_starts_with($f['content'], '%PDF')) {
+                $companionPdfs[self::companionKey($f['name'])] = ['bytes' => $f['content'], 'name' => basename($f['name'])];
+                continue;
+            }
             $entry = ['file' => $f['name']] + $r;
             // Zdrojový artefakt: ISDOCX nese originál .isdocx z rozbalení (flat entry) —
             // přebije `source` z parseRaw (ten viděl jen vnitřní .isdoc XML).
@@ -329,19 +386,8 @@ final class InvoiceImportService
         //    první doklad — jinak by se odmítl každý řádek se sazbou vyšší než 0 %.
         $this->assertRateCodebookAvailable($parsed, $supplierId, $tenantIc, $kind);
 
-        // 3b. Účetní období musí pokrývat data importovaných dokladů.
-        //
-        // Import sám do deníku NEÚČTUJE — doklady vznikají nezaúčtované a na chybějící
-        // období narazí uživatel až ve chvíli, kdy u dokladu klikne „Zaúčtovat". U migrace
-        // z jiného systému to znamená narazit na to měsíce po importu, u jednoho dokladu
-        // z tisíce a bez souvislosti s tím, co dělal: doklady jsou roky staré, kdežto
-        // účetnictví má firma aktivované od letoška. Rozsah dávky je jediné místo, kde se
-        // to dá vyřešit dopředu a JEDNOU za běh místo u každého dokladu zvlášť.
-        //
-        // Zakládá se jen období, které NEEXISTUJE, a jen v podvojném účetnictví — obojí
-        // hlídá provisioner, který je společný s účtováním a údržbovým CLI. Neúspěch
-        // jednoho roku běh nezastaví; na ten zbytek narazí uživatel u „Zaúčtovat"
-        // s hláškou, která ho pošle na Uzávěrku.
+        // 3b. Účetní období se doplní jednou pro celý rozsah dávky. Podmínka
+        // pro automatické zaúčtování vydaného dokladu zohledňuje i začátek účetnictví.
         $span = ImportDateSpan::of($parsed);
         if ($span !== null) {
             $this->periodProvisioner->ensureOpenPeriodsForRange(
@@ -352,6 +398,8 @@ final class InvoiceImportService
                 $userId ?: null,
             );
         }
+
+        $issuedPeriod = null;
 
         // 4. Cross-batch analýza emailů (jen pro issued cesta).
         $emailMap = $this->buildEmailMap($parsed);
@@ -407,8 +455,17 @@ final class InvoiceImportService
 
         foreach ($parsed as $entry) {
             if ($cancelled) break;
+            if (isset($entry['error']) && ($entry['code'] ?? null) === 'payroll_posting') {
+                // Zaúčtování mezd není chyba souboru: vyčlení se k vlastnímu importu.
+                $results[] = ['file' => $entry['file'], 'status' => 'skipped', 'reason' => $entry['error'], 'code' => 'payroll_posting'];
+                $skipped++;
+                $processedDocs++;
+                $report();
+                continue;
+            }
             if (isset($entry['error'])) {
-                $results[] = ['file' => $entry['file'], 'status' => 'failed', 'reason' => $entry['error']];
+                $results[] = ['file' => $entry['file'], 'status' => 'failed', 'reason' => $entry['error']]
+                    + (isset($entry['code']) ? ['code' => $entry['code']] : []);
                 $failed++;
                 $processedDocs++;
                 $report();
@@ -449,7 +506,12 @@ final class InvoiceImportService
                     $route = $this->detectRoute($inv, $tenantIc, $kind);
 
                     if ($route === 'issued') {
-                        $r = $this->processOne($inv, $supplierId, $userId, $emailMap);
+                        $issuedPeriod ??= $this->issuedAccounting->periodLookup($supplierId);
+                        $r = $this->processOne($inv, $supplierId, $userId, $emailMap, $issuedPeriod, $strict);
+                        $companion = $companionPdfs[self::companionKey($entry['file'])] ?? null;
+                        if ($companion !== null) {
+                            $r = $this->attachOriginalPdf($r, $supplierId, $companion, count($entry['invoices']));
+                        }
                     } elseif ($route === 'purchase') {
                         // Zdrojový artefakt: úsek JEN tohoto dokladu, má-li ho parser
                         // (Pohoda export nese celou agendu v jednom souboru). Teprve
@@ -808,6 +870,12 @@ final class InvoiceImportService
         return rtrim(rtrim(number_format($percent, 2, ',', ' '), '0'), ',');
     }
 
+    /** Částka na dvě desetinná místa, absolutně (dobropis i faktura zní v hlášce stejně). */
+    private static function fmtAmount(float $value): string
+    {
+        return number_format(abs($value), 2, ',', ' ');
+    }
+
     /**
      * Per-soubor detekce: kam (issued / purchase / reject) faktura patří.
      * `$kind='auto'` — směr ze souboru, jinak porovnání tenant IČO s supplier/customer.
@@ -925,6 +993,11 @@ final class InvoiceImportService
         string $purchaseStatus = 'draft',
     ): array {
         try {
+            // Schvalování manažerem střediska (F6) se tu vědomě NEuplatňuje: dávkový
+            // import ISDOC / Pohoda XML je převzetí hotových dokladů z jiného systému
+            // (výchozí `received` volí účetní s právem importu) a doklad při založení
+            // nenese dimenze dokladu. Kdo chce doklady schvalovat, importuje je jako
+            // koncepty (`purchase_status=draft`) a ke schválení je pošle jejich přijetí.
             $r = $this->purchaseMapper->map($inv, $supplierId, $userId, $purchaseStatus);
             $duplicate = !empty($r['duplicate']);
             // Čitelné PDF (z ISDOCX balíčku nebo nahraného PDF/A-3 s embedded ISDOC)
@@ -949,11 +1022,26 @@ final class InvoiceImportService
                     $sourceFormat,
                 );
             }
+            // Doklad založený rovnou jako přijatý přeskočil přechod draft → received, takže
+            // háčky přijetí (automatické zaúčtování, kartové vypořádání, drobný majetek)
+            // musí spustit import. Duplicita je už přijatá z dřívějška, až po archivaci
+            // proto, aby zaúčtování i háčky viděly úplný doklad.
+            // Pravděpodobná duplicita s jiným datem vystavení zůstala konceptem (mapper), háčky
+            // přijetí proto neběží.
+            if ($purchaseStatus === 'received' && !$duplicate && empty($r['likely_duplicate'])) {
+                $this->purchaseReceiver->afterReceived(
+                    $supplierId,
+                    (int) $r['purchase_invoice_id'],
+                    $userId > 0 ? $userId : null,
+                );
+            }
             return [
                 'status' => 'created',
                 'reason' => $duplicate
                     ? 'přijatá faktura již existuje'
-                    : (!empty($r['vendor_created']) ? 'vytvořen vendor + draft přijaté faktury' : 'draft přijaté faktury (vendor reuse)'),
+                    : (!empty($r['likely_duplicate'])
+                        ? 'koncept přijaté faktury - možná duplicita (stejné číslo od dodavatele s jiným datem vystavení)'
+                        : (!empty($r['vendor_created']) ? 'vytvořen vendor + draft přijaté faktury' : 'draft přijaté faktury (vendor reuse)')),
                 'purchase_invoice_id' => $r['purchase_invoice_id'],
                 'vendor_id'           => $r['vendor_id'],
                 'duplicate'           => $duplicate,
@@ -989,6 +1077,18 @@ final class InvoiceImportService
                 $sourceFormat = 'isdoc';
             }
             $content = self::stripBom($content);
+            // Export z mzdového programu PAMICA faktury nenese. Zaúčtování mezd (interní
+            // doklad a ostatní závazky typu `commitment`) by parser Pohody vzal jako přijaté
+            // faktury, proto se soubor vyčlení a rozhraní nabídne jeho vlastní import.
+            if (PamicaPosting\PamicaPostingFormat::isPamicaDataPack($content)) {
+                $posting = PamicaPosting\PamicaPostingFormat::isPayrollPosting($content);
+                return [
+                    'error' => $posting
+                        ? 'Soubor je zaúčtování mezd z PAMICY, ne faktury. Načtěte ho jako zaúčtování mezd (Převody → PAMICA, nebo náhled v tomto importu).'
+                        : 'Soubor je export z mzdového programu PAMICA, faktury neobsahuje.',
+                    'code' => $posting ? 'payroll_posting' : 'pamica_export',
+                ];
+            }
             $isIsdoc = self::looksLikeIsdoc($name, $content);
             $parsed = $isIsdoc
                 ? $this->isdoc->parse($content)
@@ -1048,10 +1148,12 @@ final class InvoiceImportService
     /**
      * @param array<string,mixed> $inv
      * @param array<string, array<string,bool>> $emailMap
+     * @param (\Closure(string): ?array<string,mixed>)|null $issuedPeriod null = dohledá se pro firmu
      * @return array<string,mixed>
      */
-    private function processOne(array $inv, int $supplierId, int $userId, array $emailMap): array
+    private function processOne(array $inv, int $supplierId, int $userId, array $emailMap, ?\Closure $issuedPeriod = null, bool $strict = false): array
     {
+        $issuedPeriod ??= $this->issuedAccounting->periodLookup($supplierId);
         $varsymbol = (string) $inv['varsymbol'];
 
         // Charset whitelist — varsymbol importovaný z ISDOC/Pohoda XML protéká do
@@ -1078,6 +1180,25 @@ final class InvoiceImportService
         $vsOriginal = trim((string) ($inv['varsymbol_original'] ?? ''));
         $docNumber = trim((string) ($inv['document_number'] ?? ''));
         $notes = [];
+
+        // Číslo dokladu a platební VS jsou dvě věci (#249). Pohoda nese číslo v `inv:number`
+        // a VS v `inv:symVar`; parser vrací ve `varsymbol` VS a číslo jen jako náhradu. Doklad
+        // se proto uloží pod SVÝM ČÍSLEM a odlišný VS (daňový doklad k proformě nese VS
+        // proformy) jde do `payment_variable_symbol`. ISDOC má číslo ve `varsymbol` už teď,
+        // VS nese v platebních údajích.
+        //
+        // `$legacyVarsymbol` je symbol, pod kterým tentýž doklad uložil import před touto
+        // změnou — podle něj se pozná duplicita při opakovaném nahrání starého souboru.
+        $legacyVarsymbol = null;
+        $sourceVs = (string) ($inv['payment']['variable_symbol'] ?? '');
+        if ($vsSource === 'symVar' && $docNumber !== '' && $docNumber !== $varsymbol
+            && PohodaXmlParser::isAcceptableVarsymbol($docNumber)
+        ) {
+            $legacyVarsymbol = $varsymbol;
+            $sourceVs = $varsymbol;
+            $varsymbol = $docNumber;
+        }
+        $paymentVs = VariableSymbolNormalizer::importedPaymentOverride($varsymbol, $sourceVs);
         if ($vsSubstituted) {
             // Riziko kolize nese KAŽDÁ náhrada, ne jen sanitizovaný tvar: číslo dokladu
             // z jednoho systému se běžně shoduje s variabilním symbolem z jiného.
@@ -1094,7 +1215,7 @@ final class InvoiceImportService
         // Symbol tak, jak ho nesl SOUBOR (po případné náhradě GUIDu, ale PŘED náhradou
         // kvůli kolizi druhů dokladu níž). Pod ním se hledá opravovaný doklad —
         // viz {@see resolveCorrectedInvoiceId()}.
-        $fileVarsymbol = $varsymbol;
+        $fileVarsymbol = $legacyVarsymbol ?? $varsymbol;
 
         // Doklad BEZ JEDINÉ POLOŽKY se nezakládá — a to u KAŽDÉHO druhu vydaného dokladu.
         //
@@ -1132,10 +1253,43 @@ final class InvoiceImportService
             ];
         }
 
+        // Odkaz na doklad ve zdrojovém systému (`inv:extId`). Týž odkaz = týž doklad poslaný
+        // znovu, i když mezitím dostal jiné číslo; přeskočí se jako duplicita.
+        $extId = self::importExtId($inv);
+        if ($extId !== null) {
+            $byExt = $this->findInvoiceByExtId($supplierId, $extId[0], $extId[1]);
+            if ($byExt !== null) {
+                return [
+                    'status' => 'skipped',
+                    'reason' => sprintf(
+                        'Doklad s odkazem „%s" ze zdrojového systému už je naimportovaný (#%d).',
+                        $extId[0],
+                        $byExt['id'],
+                    ),
+                    'invoice_id' => $byExt['id'],
+                    'client_id' => $byExt['client_id'] ?? 0,
+                    'project_id' => $byExt['project_id'] ?? 0,
+                    'notes' => $notes,
+                    'warnings' => [],
+                    'varsymbol_substituted' => $vsSubstituted,
+                    'document_number' => $docNumber !== '' ? $docNumber : null,
+                ];
+            }
+        }
+
         // Duplicita vs. KOLIZE po náhradě (§ D9). U dokladu s dosazeným VS není shoda
         // důkazem duplicity — pod stejným symbolem může být uložený úplně jiný doklad,
         // a ten by se tichým „již existuje" schoval mezi stovky legitimních přeskočení.
         $existing = $this->findInvoiceByVarsymbol($supplierId, $varsymbol);
+        if ($existing === null && $legacyVarsymbol !== null) {
+            // Týž doklad naimportovaný dřív pod VS (viz výš). Jen doklad TÉHOŽ druhu —
+            // pod VS ze souboru může ležet i opravovaná faktura dobropisu.
+            $legacy = $this->findInvoiceByVarsymbol($supplierId, $legacyVarsymbol);
+            if ($legacy !== null && $legacy['invoice_type'] === $invoiceType) {
+                $existing = $legacy;
+                $varsymbol = $legacyVarsymbol;
+            }
+        }
 
         // KOLIZE DRUHŮ DOKLADU (§ D). Opravný daňový doklad běžně nese TÝŽ variabilní symbol
         // jako opravovaná faktura, aby vratka došla na stejný symbol. To NENÍ duplicita —
@@ -1224,6 +1378,19 @@ final class InvoiceImportService
                     $existing['id'],
                 )
                 : "Faktura s varsymbolem $varsymbol již existuje (#{$existing['id']}).";
+            // Pod stejným číslem leží doklad z JINÉHO exportu (jiný odkaz ze zdrojového
+            // systému): soubor může být opravou dokladu, kterou import tiše nepřepíše.
+            $existingExt = trim((string) ($existing['import_ext_ref'] ?? ''));
+            $extChanged = $extId !== null && $existingExt !== '' && $existingExt !== $extId[0];
+            if ($extChanged) {
+                $reason .= sprintf(
+                    ' Pozor: doklad v souboru má jiný odkaz ze zdrojového systému („%s") než uložený doklad („%s"), '
+                        . 'může jít o opravu dokladu pod stejným číslem. Import uložený doklad nemění: porovnejte je, '
+                        . 'a jde-li o opravu, uložený doklad opravte nebo stornujte a soubor naimportujte znovu.',
+                    $extId[0],
+                    $existingExt,
+                );
+            }
 
             return [
                 'status' => 'skipped',
@@ -1238,7 +1405,7 @@ final class InvoiceImportService
                 // Poznámka o náhradě se dřív v téhle větvi zahodila, takže se uživatel
                 // u přeskočeného dokladu o dosazeném symbolu vůbec nedozvěděl.
                 'notes' => $notes,
-                'warnings' => $vsSubstituted ? [$reason] : [],
+                'warnings' => $vsSubstituted || $extChanged ? [$reason] : [],
                 'varsymbol_substituted' => $vsSubstituted,
                 'document_number' => $docNumber !== '' ? $docNumber : null,
             ];
@@ -1262,9 +1429,18 @@ final class InvoiceImportService
         $taxDate   = $dates['tax_date'];
         $dueDate   = $dates['due_date'];
 
-        // Client
-        $clientResult = $this->clientResolver->resolve($inv['client'] ?? [], $supplierId);
+        // Odběratel. Nejdřív kontrola údajů z dokladu ({@see ImportedClientIdentity}): vlastní
+        // firma podle IČO (oba režimy) a země z prefixu DIČ (přísný režim). Upravený odběratel
+        // jde dál do dohledání karty i do derivace sazeb, aby obě viděla totéž.
+        $identity = $this->clientIdentity->review(is_array($inv['client'] ?? null) ? $inv['client'] : [], $supplierId, $strict);
+        $inv['client'] = $identity['client'];
+        $notes = array_merge($notes, $identity['notes']);
+        // Párovací klíč záloh (číslo zákazníka) pomůže najít kartu odběratele bez IČO,
+        // na kterou jdou jeho zálohy ({@see ClientResolver}).
+        $pairingKey = self::pairingKey($inv);
+        $clientResult = $this->clientResolver->resolve($inv['client'], $supplierId, $strict, $pairingKey);
         $clientId = $clientResult['id'];
+        $clientWarnings = array_merge($identity['warnings'], $clientResult['warnings'] ?? []);
 
         // Vazba opravného dokladu na opravovaný. U dobropisu s ODVOZENÝM symbolem je to
         // jediné, co ho s originálem spojuje: symbol ze souboru už nenese a číslo dokladu
@@ -1287,20 +1463,17 @@ final class InvoiceImportService
         // Currency
         $currencyId = $this->currencyId($supplierId, (string) ($inv['currency'] ?? 'CZK'));
 
-        // Status: due_date starší než 30 dní → paid, jinak sent.
-        // Logika: importované doklady už klient prokazatelně dostal (jinak by je
-        // nezaznamenali v původním systému), takže status='sent' je správnější
-        // než 'issued'. Staré splatné → 'paid' (předpoklad zaplaceno).
-        // sent_at = issue_date — nemáme přesnější údaj z původního systému,
-        // den vystavení je nejlepší aproximace okamžiku odeslání.
+        // Importovaný doklad už klient dostal, takže výchozí stav je 'sent' k datu vystavení.
+        // Uhrazený je jen tehdy, když úhradu nese evidence: platba, zápočet, nebo záloha,
+        // která pokryje celou částku. Stáří splatnosti o úhradě nic neříká, odhad podle ní
+        // vyřadil skutečně neuhrazené doklady z pohledávek, upomínek i zápočtů.
         //
         // Daňový doklad k přijaté platbě dokumentuje úplatu, která už přišla. Je proto
         // zaplacený bez ohledu na splatnost a paid_at = den přijetí úplaty (DUZP), stejně
-        // jako když ho aplikace vystaví k platbě zálohy. Podle splatnosti by čerstvý DDPP
-        // skončil jako `sent` a visel v pohledávkách a po splatnosti.
-        $threshold = (new \DateTimeImmutable('today'))->modify('-30 days');
-        $isPaid = ImportedIssuedDocumentPolicy::isPaidByNature($invoiceType)
-            || new \DateTimeImmutable($dueDate) < $threshold;
+        // jako když ho aplikace vystaví k platbě zálohy; k úhradě na něm nic nezbývá
+        // ({@see ImportedIssuedDocumentPolicy::settleTaxDocument()}).
+        $inAccounting = $issuedPeriod($taxDate ?? $issueDate) !== null;
+        $isPaid = ImportedIssuedDocumentPolicy::isPaidByNature($invoiceType);
         $status = $isPaid ? 'paid' : 'sent';
         $paidAt = $isPaid ? ($taxDate ?? $issueDate) : null;
         $sentAt = $issueDate . ' 12:00:00';
@@ -1321,10 +1494,12 @@ final class InvoiceImportService
             // udělala tuzemské plnění.
             $inv['client'] ?? null,
             (string) ($inv['invoice_type'] ?? 'invoice') === 'credit_note',
+            $strict,
+            (string) ($inv['vat_classification_ids'] ?? ''),
         );
         $header = $this->headerReport($inv);
         $notes = array_merge($notes, $header['notes'], $plan['notes']);
-        $warnings = array_merge($header['warnings'], $plan['warnings']);
+        $warnings = array_merge($clientWarnings, $header['warnings'], $plan['warnings']);
         if ($plan['errors'] !== []) {
             return [
                 'status'   => 'failed',
@@ -1343,16 +1518,19 @@ final class InvoiceImportService
         // Insert invoice
         $pdo = $this->db->pdo();
         $sql = 'INSERT INTO invoices
-            (supplier_id, varsymbol, invoice_type, parent_invoice_id, client_id, project_id,
+            (supplier_id, varsymbol, payment_variable_symbol, advance_pairing_symbol, invoice_type, parent_invoice_id, client_id, project_id,
              issue_date, tax_date, due_date, currency_id, exchange_rate, exchange_rate_date,
-             reverse_charge, language,
+             reverse_charge, language, note_above_items,
              total_without_vat, total_vat, total_with_vat,
-             status, sent_at, paid_at, revenue_category_id, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)';
+             status, sent_at, paid_at, revenue_category_id, created_by, import_ext_ref, import_ext_system, payment_method)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)';
 
         $pdo->prepare($sql)->execute([
             $supplierId,
             $varsymbol,
+            $paymentVs,
+            // Párovací symbol záloh jen tam, kde se liší od VS dokladu; jinak páruje VS sám.
+            $pairingKey !== null && $pairingKey !== ($paymentVs ?? $varsymbol) ? $pairingKey : null,
             $invoiceType,
             $parentInvoiceId,
             $clientId,
@@ -1365,6 +1543,7 @@ final class InvoiceImportService
             $inv['exchange_rate'] !== null ? $issueDate : null,
             $reverseCharge ? 1 : 0,
             'cs',
+            self::noteAbove($inv),
             // Hlavička vzniká jako KONCEPT a stav dostane až po přepočtu a posouzení
             // dokladu níž. Import neběží v transakci: doklad, u kterého běh spadne mezi
             // zápisem a posouzením, tak zůstane konceptem, ne vystavenou tržbou.
@@ -1373,11 +1552,14 @@ final class InvoiceImportService
             null,
             $revenueCategoryId,
             $userId,
+            $extId[0] ?? null,
+            $extId[1] ?? null,
+            \MyInvoice\Support\PaymentMethods::normalize($inv['payment_method'] ?? null),
         ]);
         $invoiceId = (int) $pdo->lastInsertId();
 
         // Items
-        $this->insertItems($invoiceId, $plan['rows']);
+        $this->insertItems($invoiceId, $plan['rows'], $supplierId);
 
         // Recompute totals (z položek)
         $this->calculator->recompute($invoiceId);
@@ -1386,16 +1568,64 @@ final class InvoiceImportService
         // a importem dokladů Shoptetu ({@see ImportedIssuedDocumentPolicy}).
         $totalStmt = $pdo->prepare('SELECT total_with_vat FROM invoices WHERE id = ?');
         $totalStmt->execute([$invoiceId]);
-        $assessment = ImportedIssuedDocumentPolicy::assess($inv, (float) $totalStmt->fetchColumn());
+        $linesTotal = (float) $totalStmt->fetchColumn();
+
+        // Zdaněné zálohy ze souboru: spárovat s úhradami záloh odběratele a načerpat je
+        // ({@see ImportedAdvancePairing}). Jen úplná shoda; jinak koncept s rozpisem.
+        $advancesDrawn = false;
+        $keepDraft = false;
+        $pairingFailed = false;
+        if (ImportedAdvancePairing::applies($inv)) {
+            $pairing = $this->advancePairing->pair($supplierId, $invoiceId, $inv, $linesTotal);
+            $notes = array_merge($notes, $pairing['notes']);
+            $warnings = array_merge($warnings, $pairing['warnings']);
+            if ($pairing['paired']) {
+                $advancesDrawn = true;
+                $keepDraft = !$pairing['issue'];
+                $totalStmt->execute([$invoiceId]);
+                $linesTotal = (float) $totalStmt->fetchColumn();
+            } else {
+                $pairingFailed = $pairing['warnings'] !== [];
+            }
+        }
+
+        $assessment = ImportedIssuedDocumentPolicy::assess($inv, $linesTotal, $advancesDrawn);
+        ImportedIssuedDocumentPolicy::applyPayableRounding($pdo, $invoiceId, $inv, $linesTotal, $advancesDrawn);
         $notes = array_merge($notes, $assessment['notes']);
+        if ($keepDraft) {
+            $status = 'draft';
+            $sentAt = null;
+            $paidAt = null;
+        }
         if ($assessment['review'] !== []) {
-            $warnings = array_merge($warnings, $assessment['review']);
+            // Nespárované zdaněné zálohy už vysvětlilo párování i s cestou k nápravě,
+            // obecná hláška o odpočtu zdaněné zálohy by radila něco jiného.
+            $warnings = array_merge($warnings, $pairingFailed ? [] : $assessment['review']);
             $status = 'draft';
             $sentAt = null;
             $paidAt = null;
         }
         if (ImportedIssuedDocumentPolicy::isPaidByNature($invoiceType)) {
             ImportedIssuedDocumentPolicy::settleTaxDocument($pdo, $invoiceId);
+        }
+        // Odpočet nezdaněné zálohy (proformy): doklad zaplacený zálohou nesmí zůstat
+        // v pohledávkách v plné výši. Tržba i DPH zůstávají z řádků.
+        if ($advancesDrawn && $assessment['review'] === [] && !$keepDraft) {
+            $left = $pdo->prepare('SELECT amount_to_pay FROM invoices WHERE id = ?');
+            $left->execute([$invoiceId]);
+            if (abs((float) $left->fetchColumn()) <= ImportedIssuedDocumentPolicy::CENT_TOLERANCE) {
+                $status = 'paid';
+                $paidAt = $taxDate ?? $issueDate;
+                $notes[] = 'Doklad je uhrazený odečtenými zálohami, k úhradě nezbývá nic.';
+            }
+        }
+        if ($assessment['review'] === [] && !$advancesDrawn) {
+            $leftToPay = ImportedIssuedDocumentPolicy::settleAdvanceDeduction($pdo, $invoiceId, $inv);
+            if ($leftToPay !== null && $leftToPay <= ImportedIssuedDocumentPolicy::TOTAL_TOLERANCE) {
+                $status = 'paid';
+                $paidAt = $taxDate ?? $issueDate;
+                $notes[] = 'Doklad je uhrazený odečtenou zálohou, k úhradě nezbývá nic.';
+            }
         }
 
         // Snapshoty z aktuálního supplier/client/bank; plátcovství DPH firmy k datu
@@ -1420,6 +1650,20 @@ final class InvoiceImportService
             $paidAt,
             $invoiceId,
         ]);
+
+        $notes = array_merge($notes, $this->saveRefundAccount($inv, $clientId, $supplierId));
+
+        if ($inAccounting && $status !== 'draft') {
+            try {
+                $postingError = $this->autoPoster->maybeAutoPost($supplierId, 'invoice', $invoiceId, $userId ?: null);
+            } catch (\Throwable $e) {
+                error_log('InvoiceImportService: automatické zaúčtování selhalo: ' . $e->getMessage());
+                $postingError = 'Při automatickém zaúčtování došlo k interní chybě.';
+            }
+            if ($postingError !== null) {
+                $warnings[] = 'Doklad se nepodařilo automaticky zaúčtovat. ' . $postingError;
+            }
+        }
 
         return [
             'status' => 'created',
@@ -1446,6 +1690,37 @@ final class InvoiceImportService
         ];
     }
 
+    /** Klíč souboru bez přípony (adresář + jméno), podle kterého se k dokladu najde jeho PDF. */
+    private static function companionKey(string $name): string
+    {
+        return mb_strtolower(dirname($name) . '/' . pathinfo(basename($name), PATHINFO_FILENAME));
+    }
+
+    /**
+     * Připojí k právě založené vydané faktuře originál PDF se stejným jménem jako soubor
+     * s dokladem. Jen u souboru s jediným dokladem: u víc dokladů nejde poznat, ke kterému
+     * PDF patří. Výsledek jde do poznámek řádku reportu.
+     *
+     * @param array<string,mixed> $r
+     * @param array{bytes:string, name:string} $pdf
+     * @return array<string,mixed>
+     */
+    private function attachOriginalPdf(array $r, int $supplierId, array $pdf, int $documentsInFile): array
+    {
+        $notes = (array) ($r['notes'] ?? []);
+        if (($r['status'] ?? '') !== 'created' || (int) ($r['invoice_id'] ?? 0) <= 0) {
+            $notes[] = sprintf('PDF „%s" jsme nepřipojili, doklad se nezaložil.', $pdf['name']);
+        } elseif ($documentsInFile !== 1) {
+            $notes[] = sprintf('PDF „%s" jsme nepřipojili: soubor nese víc dokladů a nejde poznat, ke kterému patří.', $pdf['name']);
+        } elseif ($this->originalPdfs->store((int) $r['invoice_id'], $supplierId, $pdf['bytes'], $pdf['name']) !== null) {
+            $notes[] = sprintf('K dokladu jsme připojili originál PDF „%s".', $pdf['name']);
+        } else {
+            $notes[] = sprintf('PDF „%s" se nepodařilo uložit jako originál dokladu.', $pdf['name']);
+        }
+        $r['notes'] = $notes;
+        return $r;
+    }
+
     /**
      * Doklad daného variabilního symbolu u dodavatele — i s jeho DRUHEM.
      *
@@ -1458,7 +1733,7 @@ final class InvoiceImportService
     private function findInvoiceByVarsymbol(int $supplierId, string $varsymbol): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT id, invoice_type, client_id, project_id FROM invoices WHERE supplier_id = ? AND varsymbol = ? LIMIT 1'
+            'SELECT id, invoice_type, client_id, project_id, import_ext_ref FROM invoices WHERE supplier_id = ? AND varsymbol = ? LIMIT 1'
         );
         $stmt->execute([$supplierId, $varsymbol]);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
@@ -1472,7 +1747,98 @@ final class InvoiceImportService
                 // pořád důvod přepočítat cache ({@see importBundle()}).
                 'client_id'    => (int) ($row['client_id'] ?? 0),
                 'project_id'   => (int) ($row['project_id'] ?? 0),
+                'import_ext_ref' => $row['import_ext_ref'] !== null ? (string) $row['import_ext_ref'] : null,
             ];
+    }
+
+    /**
+     * Vydaný doklad firmy s odkazem `$extId` ze zdrojového systému (`inv:extId`). Systém se
+     * porovnává jen tam, kde ho nesou oba.
+     *
+     * @return array{id:int, client_id:int, project_id:int}|null
+     */
+    private function findInvoiceByExtId(int $supplierId, string $extId, ?string $system): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, client_id, project_id FROM invoices
+              WHERE supplier_id = ? AND import_ext_ref = ?
+                AND (? IS NULL OR import_ext_system IS NULL OR import_ext_system = ?)
+              ORDER BY id LIMIT 1'
+        );
+        $stmt->execute([$supplierId, $extId, $system, $system]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? null : [
+            'id'         => (int) $row['id'],
+            'client_id'  => (int) ($row['client_id'] ?? 0),
+            'project_id' => (int) ($row['project_id'] ?? 0),
+        ];
+    }
+
+    /**
+     * Odkaz na doklad ve zdrojovém systému ze souboru, oříznutý na délku sloupců; null, když
+     * ho soubor nenese nebo je delší (zkrácený by mohl splynout s jiným).
+     *
+     * @param array<string,mixed> $inv
+     * @return array{0:string, 1:?string}|null
+     */
+    private static function importExtId(array $inv): ?array
+    {
+        $ext = $inv['ext_id'] ?? null;
+        $ids = is_array($ext) ? trim((string) ($ext['ids'] ?? '')) : '';
+        if ($ids === '' || mb_strlen($ids) > 64) {
+            return null;
+        }
+        $system = trim((string) ($ext['system'] ?? ''));
+        return [$ids, $system !== '' ? mb_substr($system, 0, 64) : null];
+    }
+
+    /** @param array<string,mixed> $inv */
+    private static function pairingKey(array $inv): ?string
+    {
+        $key = trim((string) ($inv['pairing_key'] ?? ''));
+        return $key !== '' && PohodaXmlParser::isAcceptableVarsymbol($key) ? $key : null;
+    }
+
+    /**
+     * Text nad položkami ze souboru (`inv:text`). U dokladu s řádky dopočtenými
+     * z rekapitulace je týž text už popisem řádků, podruhé se neukládá.
+     *
+     * @param array<string,mixed> $inv
+     */
+    private static function noteAbove(array $inv): ?string
+    {
+        $note = trim((string) ($inv['note_above'] ?? ''));
+        if ($note === '' || ($inv['items_source'] ?? 'detail') !== 'detail') {
+            return null;
+        }
+        return mb_substr($note, 0, 2000);
+    }
+
+    /**
+     * Účet odběratele ze souboru (`inv:paymentAccount`, účet pro vrácení přeplatku) do jeho
+     * bankovních účtů. Nečitelné číslo import nezastaví, jen ho nepřevezme.
+     *
+     * @param array<string,mixed> $inv
+     * @return list<string>
+     */
+    private function saveRefundAccount(array $inv, int $clientId, int $supplierId): array
+    {
+        $account = $inv['payment_account'] ?? null;
+        if (!is_array($account) || trim((string) ($account['account_number'] ?? '')) === '' || $clientId <= 0) {
+            return [];
+        }
+        $number = trim((string) $account['account_number']);
+        $bank = trim((string) ($account['bank_code'] ?? ''));
+        try {
+            $this->clientBankAccounts->addManual($clientId, $supplierId, [
+                'account_number' => $number,
+                'bank_code' => $bank !== '' ? $bank : null,
+            ]);
+        } catch (\Throwable) {
+            return [sprintf('Účet odběratele „%s" ze souboru jsme nepřevzali, číslo účtu není platné.', $number . ($bank !== '' ? '/' . $bank : ''))];
+        }
+        return [];
     }
 
     private static function invoiceTypeLabel(string $type): string
@@ -1521,12 +1887,12 @@ final class InvoiceImportService
 
         $stmt = $this->db->pdo()->prepare(
             "SELECT id FROM invoices
-              WHERE supplier_id = ? AND client_id = ? AND varsymbol = ?
+              WHERE supplier_id = ? AND client_id = ? AND (varsymbol = ? OR payment_variable_symbol = ?)
                 AND invoice_type IN ('invoice', 'tax_document')
            ORDER BY id LIMIT 1"
         );
         foreach ($refs as $ref) {
-            $stmt->execute([$supplierId, $clientId, $ref]);
+            $stmt->execute([$supplierId, $clientId, $ref, $ref]);
             $id = $stmt->fetchColumn();
             if ($id !== false) {
                 return (int) $id;
@@ -1788,6 +2154,8 @@ final class InvoiceImportService
         bool $reverseCharge,
         ?array $documentClient = null,
         bool $isCreditNote = false,
+        bool $strict = false,
+        string $sourceClassification = '',
     ): array {
         $plan = [
             'rows' => [], 'notes' => [], 'warnings' => [], 'errors' => [],
@@ -1810,7 +2178,12 @@ final class InvoiceImportService
             // je z invariantu proti úniku cizí daně vyňatá (bez daně není co unikat),
             // takže by zahraniční plnění prošlo druhou cestou: tiše, bez varování
             // a bez daně vůbec.
-            $rate = $this->itemRate($item, $client, $domestic, $taxDate);
+            // Sazba a daň položky si v souboru odporují (sazba 21 %, daň 0). Přísný režim
+            // převezme doklad tak, jak ho vede původní evidence: bez daně a bez dopočtu.
+            $vatContradiction = !$reverseCharge && self::itemVatContradiction($item);
+            $rate = $strict && $vatContradiction
+                ? 0.0
+                : $this->itemRate($item, $client, $domestic, $taxDate);
             if ($rate === null) {
                 self::addOnce($plan['errors'], $seen, $label,
                     $this->unresolvedRateMessage($item, $client, $domestic, $taxDate));
@@ -1826,7 +2199,7 @@ final class InvoiceImportService
                 'duration_minutes' => $item['duration_minutes'] ?? null,
                 'unit_price_without_vat' => $unitPrice,
             ]);
-            if (($item['vat_rate'] ?? null) === null) {
+            if (($item['vat_rate'] ?? null) === null && !($strict && $vatContradiction)) {
                 // Dosazená sazba do reportu patří: soubor procento neuvedl, takže je to
                 // jediné číslo na dokladu, které nepochází ze zdrojového systému.
                 self::addOnce($plan['notes'], $seen, $label, sprintf(
@@ -1895,6 +2268,11 @@ final class InvoiceImportService
             foreach ($report['warnings'] as $warning) {
                 self::addOnce($plan['warnings'], $seen, $label, $warning);
             }
+            if ($vatContradiction) {
+                self::addOnce($plan['warnings'], $seen, $label, $this->vatContradictionMessage(
+                    $item, $rate, $strict, $code, $client, $sourceClassification,
+                ));
+            }
 
             if (!$match->found()) {
                 // Tvrdá chyba CELÉHO dokladu, ne jen položky: doklad s vynechaným
@@ -1925,6 +2303,7 @@ final class InvoiceImportService
 
             $plan['rows'][] = [
                 'description'             => (string) ($item['description'] ?? ''),
+                'seller_item_code'        => InvoiceRepository::sellerItemCode($item['seller_item_code'] ?? null),
                 'quantity'                => $quantity,
                 'duration_minutes'        => $item['duration_minutes']
                     ?? TimeBilling::inferDurationMinutes($quantity, $unit),
@@ -2041,6 +2420,101 @@ final class InvoiceImportService
         }
 
         return null;
+    }
+
+    /**
+     * Položka nese SAZBU (procento nebo sazbovou úroveň), ale její daň je v souboru nulová
+     * při nenulovém základu. Typicky dodání do jiného členského státu, kterému zdrojový
+     * systém nechal výchozí sazbu: doklad je vystavený bez daně, sazba je jen zbytek
+     * nastavení položky.
+     *
+     * Rozpor se pozná jen u souboru, který základ i daň řádku uvádí (Pohoda XML
+     * `typ:price` / `typ:priceVAT`); bez nich se nehlásí nic. Doklad v režimu přenesené
+     * daňové povinnosti volající vynechává — tam je nulová daň u sazby 21 % správně.
+     *
+     * @param array<string,mixed> $item
+     */
+    private static function itemVatContradiction(array $item): bool
+    {
+        $base = $item['stated_base'] ?? null;
+        $vat = $item['stated_vat'] ?? null;
+        if (!is_numeric($base) || !is_numeric($vat) || abs((float) $base) < 0.005 || abs((float) $vat) >= 0.005) {
+            return false;
+        }
+        $rate = $item['vat_rate'] ?? null;
+        if ($rate !== null) {
+            return (float) $rate > OssItemDeriver::EPSILON;
+        }
+
+        return self::rateLevel($item) !== null;
+    }
+
+    /**
+     * Hláška k položce, jejíž sazba a daň si v souboru odporují. V automatickém režimu
+     * říká, že se daň dopočítala; v přísném, že doklad zůstal bez daně, a k tomu, jak se
+     * plnění zařadilo do výkazů (nebo že to z dokladu jednoznačně určit nejde).
+     *
+     * @param array<string,mixed> $item
+     */
+    private function vatContradictionMessage(
+        array $item,
+        float $rate,
+        bool $strict,
+        ?string $code,
+        OssClientContext $client,
+        string $sourceClassification,
+    ): string {
+        $base = (float) $item['stated_base'];
+        $declared = ($item['vat_rate'] ?? null) !== null
+            ? self::fmtPercent((float) $item['vat_rate']) . ' %'
+            : '„' . self::rateLevelLabel($item) . '"';
+
+        if (!$strict) {
+            return sprintf(
+                'Položka nese v souboru sazbu %s, ale daň %s je nulová. Daň jsme dopočítali ze sazby (%s); '
+                    . 'v režimu „Převzít přesně" by se položka převzala bez daně, jak ji vede původní evidence.',
+                $declared,
+                self::fmtAmount($base),
+                self::fmtAmount(round($base * $rate / 100, 2)),
+            );
+        }
+
+        $source = $sourceClassification !== ''
+            ? sprintf(' Členění DPH v souboru: „%s".', $sourceClassification)
+            : '';
+        $country = $client->countryIso2;
+        $classification = match ($code) {
+            '20'  => 'dodání zboží do jiného členského státu (ř. 20 přiznání a souhrnné hlášení)',
+            '22'  => 'poskytnutí služby do jiného členského státu (ř. 21 přiznání a souhrnné hlášení)',
+            '26'  => 'vývoz zboží do třetí země (ř. 22 přiznání)',
+            '26s' => 'služba s místem plnění mimo tuzemsko (ř. 26 přiznání)',
+            default => null,
+        };
+        $outcome = $classification !== null
+            ? sprintf(
+                'Plnění jsme zařadili jako %s podle země odběratele %s a měrné jednotky položky; '
+                    . 'zboží od služby doklad sám nerozlišuje, ověřte zařazení na dokladu.',
+                $classification,
+                (string) $country,
+            )
+            : sprintf(
+                'Zařazení plnění bez daně do přiznání nelze z dokladu jednoznačně určit (%s). '
+                    . 'Doplňte na dokladu klasifikaci DPH, jinak se řádek do přiznání nedostane.',
+                $country === null
+                    ? 'země odběratele chybí'
+                    : ($client->isEu && !$client->hasVatId()
+                        ? 'odběratel z ' . $country . ' nemá DIČ'
+                        : 'odběratel z ' . $country),
+            );
+
+        return sprintf(
+            'Položka nese v souboru sazbu %s, ale daň je nulová (základ %s). Převzali jsme ji přesně podle '
+                . 'souboru bez daně, daň jsme nedopočítávali. %s%s',
+            $declared,
+            self::fmtAmount($base),
+            $outcome,
+            $source,
+        );
     }
 
     /**
@@ -2258,11 +2732,18 @@ final class InvoiceImportService
      * OSS sloupců: mezi migracemi 0137 a 1293 je řada verzí, takže instance s OSS
      * schématem a bez příznaku je běžný, ne teoretický stav.
      *
+     * Účet položky určí pravidla výnosů ({@see RevenueRuleMatcher}) podle kódu položky,
+     * textu a sazby. Uloží se jako účet položky, takže ho účetní vidí a opraví v editoru
+     * a zaúčtování ani Doúčtovat doklady ho znovu nevyhodnocují. Pravidlo, jehož účet
+     * mezitím z rozvrhu zmizel, se přeskočí.
+     *
      * @param list<array<string,mixed>> $rows z {@see planItems()}
      */
-    private function insertItems(int $invoiceId, array $rows): void
+    private function insertItems(int $invoiceId, array $rows, int $supplierId): void
     {
         if (empty($rows)) return;
+
+        $revenueAccounts = $this->revenueRuleAccounts($supplierId, array_values($rows));
 
         // Názvy sloupců jsou zároveň klíči `OssItemDecision::toItemColumns()`, takže se
         // seznam a dosazované hodnoty nemohou rozejít pořadím.
@@ -2277,9 +2758,10 @@ final class InvoiceImportService
             'INSERT INTO invoice_items
                 (invoice_id, description, quantity, duration_minutes, unit, unit_price_without_vat,
                  vat_rate_id, vat_rate_snapshot,
-                 total_without_vat, total_vat, total_with_vat, order_index, vat_classification_code'
+                 total_without_vat, total_vat, total_with_vat, order_index, vat_classification_code,
+                 seller_item_code, revenue_account_code'
             . ($ossColumns !== [] ? ', ' . implode(', ', $ossColumns) : '')
-            . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?'
+            . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?'
             . str_repeat(', ?', count($ossColumns))
             . ')'
         );
@@ -2297,12 +2779,46 @@ final class InvoiceImportService
                 $row['vat_rate_snapshot'],
                 $i,
                 $row['vat_classification_code'],
+                $row['seller_item_code'] ?? null,
+                $revenueAccounts[$i] ?? null,
             ];
             foreach ($ossColumns as $column) {
                 $params[] = $row['oss'][$column];
             }
             $stmt->execute($params);
         }
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows
+     * @return array<int,string> index řádku => účet z pravidla
+     */
+    private function revenueRuleAccounts(int $supplierId, array $rows): array
+    {
+        $matches = ($this->revenueRules ??= new RevenueRuleMatcher($this->db))->match($supplierId, $rows);
+        if ($matches === []) {
+            return [];
+        }
+        $defaults = new ProductPostingDefaults($this->db);
+        $out = [];
+        $hits = [];
+        foreach ($matches as $i => $hit) {
+            $account = $hit['account'];
+            if (!array_key_exists($supplierId . '|' . $account, $this->revenueRuleAccountValid)) {
+                try {
+                    $defaults->validateIssuedItemAccount($supplierId, $account);
+                    $this->revenueRuleAccountValid[$supplierId . '|' . $account] = true;
+                } catch (\InvalidArgumentException) {
+                    $this->revenueRuleAccountValid[$supplierId . '|' . $account] = false;
+                }
+            }
+            if ($this->revenueRuleAccountValid[$supplierId . '|' . $account]) {
+                $out[(int) $i] = $account;
+                $hits[$hit['rule_id']] = ($hits[$hit['rule_id']] ?? 0) + 1;
+            }
+        }
+        (new RevenueClassificationRuleRepository($this->db))->recordHits($supplierId, $hits);
+        return $out;
     }
 
     private function currencyId(int $supplierId, string $code): int

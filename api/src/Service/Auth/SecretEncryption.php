@@ -112,7 +112,7 @@ final class SecretEncryption
         }
         $key = $this->keyRing()[$keyId] ?? null;
         if ($key === null) {
-            throw new \RuntimeException('Encryption key is unavailable');
+            throw new EncryptionKeyUnavailableException('Encryption key is unavailable');
         }
         $nonce = substr($blob, 0, self::NONCE_LEN);
         $tag = substr($blob, -16);
@@ -130,6 +130,60 @@ final class SecretEncryption
             throw new \RuntimeException('Decryption failed');
         }
         return $pt;
+    }
+
+    /**
+     * Přebalí kontextově šifrovanou hodnotu na aktuální klíč.
+     *
+     * Vrací `null`, když už hodnota aktuálním klíčem zašifrovaná je; volající
+     * pak nic nepřepisuje, takže opakované spuštění rotace je bez účinku.
+     * Nový ciphertext se před vrácením zpětně dešifruje a porovná s původním
+     * plaintextem; volající tak nikdy nedostane hodnotu, kterou by pak nešlo
+     * přečíst.
+     */
+    public function rewrapFor(string $stored, string $context): ?string
+    {
+        $keyId = $this->keyIdOf($stored);
+        if ($keyId === null) {
+            throw new \RuntimeException('Only context-bound ciphertext can be rewrapped.');
+        }
+        if (hash_equals($this->currentKeyId(), $keyId)) {
+            return null;
+        }
+        $plaintext = $this->decryptFor($stored, $context);
+        $rewrapped = $this->encryptFor($plaintext, $context);
+        if (!hash_equals($plaintext, $this->decryptFor($rewrapped, $context))) {
+            throw new \RuntimeException('Rewrapped ciphertext verification failed.');
+        }
+
+        return $rewrapped;
+    }
+
+    /** Identifikátor aktuálního klíče (prvních 16 hex sha256 klíče, ne klíč). */
+    public function currentKeyId(): string
+    {
+        return $this->keyId($this->key());
+    }
+
+    /** Identifikátor klíče z `enc:v2:` hodnoty; `null` u jiného formátu. */
+    public function keyIdOf(string $stored): ?string
+    {
+        if (!str_starts_with($stored, self::CONTEXT_PREFIX)) {
+            return null;
+        }
+        $encoded = substr($stored, strlen(self::CONTEXT_PREFIX));
+        $separator = strpos($encoded, ':');
+        if ($separator === false || $separator === 0) {
+            return null;
+        }
+
+        return substr($encoded, 0, $separator);
+    }
+
+    /** Je klíč s tímhle identifikátorem v konfiguraci (aktuální nebo předchozí)? */
+    public function hasKeyId(string $keyId): bool
+    {
+        return isset($this->keyRing()[$keyId]);
     }
 
     /** @internal Pomáhá testům / migracím rozpoznat encrypted vs legacy plaintext */
@@ -164,6 +218,9 @@ final class SecretEncryption
         if ($pepper === '') {
             return 'Ani secret_encryption_key, ani app.pepper nejsou nastaveny.';
         }
+        if (PepperPolicy::isPlaceholder($pepper)) {
+            return 'secret_encryption_key chybí a app.pepper má zástupnou hodnotu ze vzorové konfigurace; tajemství jsou šifrovaná veřejně známým klíčem.';
+        }
 
         return 'secret_encryption_key chybí, používá se HKDF fallback z app.pepper (méně bezpečné).';
     }
@@ -174,15 +231,19 @@ final class SecretEncryption
         if ($b64 !== '') {
             $key = base64_decode($b64, true);
             if ($key === false || strlen($key) !== 32) {
-                throw new \RuntimeException('cfg.app.secret_encryption_key musí být base64 klíč o délce 32B po dekódování.');
+                throw new EncryptionKeyUnavailableException('cfg.app.secret_encryption_key musí být base64 klíč o délce 32B po dekódování.');
             }
             return $key;
         }
         // Fallback: HKDF z pepperu — méně bezpečné než dedikovaný klíč, ale funkční
         $pepper = (string) $this->config->get('app.pepper', '');
         if ($pepper === '') {
-            throw new \RuntimeException('Ani secret_encryption_key, ani app.pepper nejsou nastaveny.');
+            throw new EncryptionKeyUnavailableException('Ani secret_encryption_key, ani app.pepper nejsou nastaveny.');
         }
+        // Zástupná hodnota ze vzorové konfigurace je veřejná a klíč z ní nic nechrání.
+        // Produkce s ní nenastartuje ({@see PepperPolicy::productionProblem()}); ve vývoji
+        // se tu záměrně neodmítá, aby lokální instalace neztratila už uložená tajemství.
+        // Stav hlásí status() výše.
         return hash_hkdf('sha256', $pepper, 32, 'totp-secret');
     }
 

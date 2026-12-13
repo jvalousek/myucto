@@ -6,10 +6,12 @@ namespace MyInvoice\Action\Payroll;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Repository\Payroll\PayrollOfficeRegistrationConflictException;
 use MyInvoice\Repository\Payroll\PayrollOfficeRegistrationRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
+use MyInvoice\Service\Payroll\Submission\CsszEmployerVariableSymbol;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -48,8 +50,35 @@ final class PayrollOfficeRegistrationAction
         if (!$dateIsValid || !preg_match('/^\\d{10}$/', $symbol) || mb_strlen($source) > 500) {
             return Json::error($response, 'validation_failed', 'Registrace vyžaduje datum účinnosti a desetimístný variabilní symbol ČSSZ.', 422);
         }
+        // Kontrolní číslici a kód okresu hlídá stejné pravidlo jako příprava
+        // podání ČSSZ. Jen u nového nebo měněného symbolu: verze se stejným VS
+        // jako dosud nic nemění a zástupné symboly starších instalací ji
+        // blokovat nesmí.
+        $newest = $this->registrations->list($this->currentSupplierId($request), (int) $args['officeId'])[0] ?? null;
+        $reason = ($newest['social_security_variable_symbol'] ?? null) === $symbol
+            ? null
+            : CsszEmployerVariableSymbol::invalidReason($symbol);
+        if ($reason !== null) {
+            return Json::error(
+                $response,
+                'payroll_office_variable_symbol_invalid',
+                "Variabilní symbol ČSSZ {$symbol} není platný: {$reason}. ČSSZ by podání "
+                    . 'odmítla. Opište symbol přesně z oznámení ČSSZ.',
+                422,
+                ['field' => 'social_security_variable_symbol', 'reason' => $reason],
+            );
+        }
         try {
             $registration = $this->registrations->add($this->currentSupplierId($request), (int) $args['officeId'], $date, $symbol, $source, $this->userId($request));
+        } catch (PayrollOfficeRegistrationConflictException $exception) {
+            return Json::error(
+                $response,
+                'office_registration_effective_from_conflict',
+                'Datum účinnosti musí navazovat za poslední uloženou verzi (účinná od '
+                    . $exception->latestEffectiveFrom . ').',
+                409,
+                ['latest_effective_from' => $exception->latestEffectiveFrom],
+            );
         } catch (\PDOException $exception) {
             if (!in_array((string) $exception->getCode(), ['23000', '45000'], true)) {
                 throw $exception;
@@ -104,7 +133,7 @@ final class PayrollOfficeRegistrationAction
     private function guard(Request $request, Response $response, AccessLevel $level): ?Response
     {
         $error = null;
-        if (!RequestAuthorization::isSessionAuth($request)) return Json::sessionRequired($response);
+        if (!RequestAuthorization::actsAsSession($request)) return Json::sessionRequired($response);
         if (!$this->requirePermission($request, $response, 'payroll.settings', $level, $error)) return $error;
         if (!$this->requirePayrollEnabled($request, $response, $this->access, $error)) return $error;
         return null;

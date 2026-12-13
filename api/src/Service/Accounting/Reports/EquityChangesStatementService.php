@@ -11,10 +11,6 @@ use PDO;
 /**
  * Přehled o změnách vlastního kapitálu — § 18 odst. 2 ZoÚ, § 44 vyhl. 500/2002 Sb.
  *
- * Spolu s přehledem o peněžních tocích je součástí závěrky u velké a střední účetní
- * jednotky a u každé s povinným auditem. Systém ho neuměl, takže balíček závěrky hlásil
- * „hotovo" u závěrky, které tahle část chyběla.
- *
  * ── Co výkaz ukazuje ────────────────────────────────────────────────────────
  * Za každou složku vlastního kapitálu počáteční stav, zvýšení, snížení a konečný stav.
  * Vyhláška nepředepisuje pevné řádky jako u rozvahy — vykazují se položky, které účetní
@@ -38,6 +34,7 @@ final class EquityChangesStatementService
     public function __construct(
         private readonly Connection $db,
         private readonly AccountingPeriodRepository $periods,
+        private readonly StatementSupplementPolicy $supplements,
     ) {}
 
     /**
@@ -50,6 +47,7 @@ final class EquityChangesStatementService
      */
     public function build(int $supplierId, int $periodId): array
     {
+        $this->supplements->assert500Supplement($supplierId, $periodId);
         $period = $this->periods->findById($supplierId, $periodId);
         if ($period === null) {
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
@@ -150,12 +148,13 @@ final class EquityChangesStatementService
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT a.account_code, MIN(a.name) AS name,
-                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.amount ELSE -l.amount END), 2) AS amount
+                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END), 2) AS amount
                FROM journal_entry_lines l
                JOIN journal_entries e   ON e.id = l.entry_id
                JOIN chart_of_accounts a ON a.id = l.account_id
               WHERE l.supplier_id = :supplier_id AND e.posted_at IS NOT NULL
-                AND e.reversed_by IS NULL
+                -- Stornovaný zápis i jeho storno se počítají oba jako v hlavní knize
+                -- (vyruší se); filtr jen na nestornované by nechal storno bez originálu.
                 AND e.entry_date <= :as_of
                 -- Zápis datovaný přesně na PRVNÍ den období se nesmí započítat
                 -- zároveň do počátečního stavu i mezi pohyby. Do počátečního stavu
@@ -197,13 +196,12 @@ final class EquityChangesStatementService
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT a.account_code, MIN(a.name) AS name,
-                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.amount ELSE 0 END), 2) AS increase,
-                    ROUND(SUM(CASE WHEN l.side = 'debit'  THEN l.amount ELSE 0 END), 2) AS decrease
+                    ROUND(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE 0 END), 2) AS increase,
+                    ROUND(SUM(CASE WHEN l.side = 'debit'  THEN l.signed_amount ELSE 0 END), 2) AS decrease
                FROM journal_entry_lines l
                JOIN journal_entries e   ON e.id = l.entry_id
                JOIN chart_of_accounts a ON a.id = l.account_id
               WHERE l.supplier_id = ? AND e.posted_at IS NOT NULL
-                AND e.reversed_by IS NULL
                 AND e.entry_date BETWEEN ? AND ?
                 AND e.source_type NOT IN ('opening', 'closing')
                 AND a.account_type = 'equity'

@@ -10,12 +10,14 @@ use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Config\RuntimePaths;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Repository\PaymentOrderRepository;
 use MyInvoice\Repository\SupplierPaymentQrSettingsRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Import\LlmGatewayInterface;
 use MyInvoice\Service\Import\IsdocParser;
 use MyInvoice\Service\Import\PdfIsdocExtractor;
 use MyInvoice\Service\Payment\BankAccountParser;
+use MyInvoice\Service\Payment\VatRegistryAccountCheck;
 use MyInvoice\Service\Pdf\PdfImageExtractor;
 use MyInvoice\Service\Qr\PaymentQrDueDate;
 use MyInvoice\Service\Qr\QrPaymentGenerator;
@@ -55,6 +57,9 @@ final class PaymentQrAction
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly SupplierPaymentQrSettingsRepository $paymentQrSettings,
+        private readonly VatRegistryAccountCheck $vatRegistry,
+        private readonly PaymentOrderRepository $orders,
+        private readonly ?\MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService $approvals = null,
     ) {}
 
     /** GET — QR z uloženého účtu, jinak needs_account / fallback obrázek. */
@@ -66,7 +71,7 @@ final class PaymentQrAction
         }
 
         if ($this->hasStoredAccount($invoice)) {
-            return Json::ok($response, $this->buildQrPayload($invoice));
+            return Json::ok($response, $this->reviewQr($request, $invoice, $this->buildQrPayload($invoice)));
         }
 
         $hasPdf = ((string) ($invoice['pdf_path'] ?? '')) !== '';
@@ -81,7 +86,7 @@ final class PaymentQrAction
         // Fallback: zkus z PDF vytáhnout obrázek QR kódu (heuristika).
         $imageUri = $this->tryQrImage($invoice);
         if ($imageUri !== null) {
-            return Json::ok($response, $this->imageFallbackPayload($invoice, $imageUri));
+            return Json::ok($response, $this->reviewQr($request, $invoice, $this->imageFallbackPayload($invoice, $imageUri)));
         }
 
         return Json::ok($response, $this->needsAccountPayload($invoice, canExtract: false));
@@ -104,7 +109,7 @@ final class PaymentQrAction
         )) return $denied;
 
         if ($this->hasStoredAccount($invoice)) {
-            return Json::ok($response, $this->buildQrPayload($invoice));
+            return Json::ok($response, $this->reviewQr($request, $invoice, $this->buildQrPayload($invoice)));
         }
 
         $pdf = $this->readPdfBytes($invoice);
@@ -136,10 +141,18 @@ final class PaymentQrAction
 
         if ($found !== null && $this->bankParser->hasAccount($found['account_number'] ?? null, $found['bank_code'] ?? null, $found['iban'] ?? null)) {
             $found['source'] = $source;
+            // Vytěžení VS nenašlo → uložený VS zůstává. BIC patří k účtu, takže uložený
+            // se převezme jen k témuž účtu.
+            $found['variable_symbol'] ??= $invoice['payment_variable_symbol'] ?? null;
+            if ($this->sameAccount($found, $invoice)) {
+                $found['bic'] ??= $invoice['payment_bic'] ?? null;
+            }
             $this->repo->updatePaymentAccount($id, $found, $supplierId);
+            $this->refreshApproval($request, $invoice, $supplierId, $id);
         } else {
-            // Nenalezeno → označ checked, ať se lazy extrakce už nespouští.
-            $this->repo->updatePaymentAccount($id, ['checked' => true], $supplierId);
+            // Nenalezeno → jen označ checked, ať se lazy extrakce už nespouští; rozpracované
+            // údaje účtu (číslo bez kódu banky, VS) se nemažou.
+            $this->repo->markPaymentAccountChecked($id, $supplierId);
         }
 
         $fresh = $this->repo->find($id, $supplierId);
@@ -147,12 +160,12 @@ final class PaymentQrAction
             return Json::error($response, 'not_found', 'Přijatá faktura nenalezena.', 404);
         }
         if ($this->hasStoredAccount($fresh)) {
-            return Json::ok($response, $this->buildQrPayload($fresh));
+            return Json::ok($response, $this->reviewQr($request, $fresh, $this->buildQrPayload($fresh)));
         }
 
         $imageUri = $this->tryQrImage($fresh);
         if ($imageUri !== null) {
-            return Json::ok($response, $this->imageFallbackPayload($fresh, $imageUri));
+            return Json::ok($response, $this->reviewQr($request, $fresh, $this->imageFallbackPayload($fresh, $imageUri)));
         }
         return Json::ok($response, $this->needsAccountPayload($fresh, canExtract: false));
     }
@@ -173,27 +186,42 @@ final class PaymentQrAction
             $id,
         )) return $denied;
 
+        // Vynechaný klíč = ponech uloženou hodnotu, null/'' = vymaž (issue #113).
         $body = (array) ($request->getParsedBody() ?? []);
-        $payment = [
-            'account_number'  => $this->cleanInput($body['account_number'] ?? null, 34),
-            'bank_code'       => $this->cleanInput($body['bank_code'] ?? null, 10),
-            'iban'            => $this->normalizeIban($body['iban'] ?? null),
-            'bic'             => $this->cleanInput($body['bic'] ?? null, 11),
-            'variable_symbol' => $this->cleanInput($body['variable_symbol'] ?? null, 20),
-            'source'          => 'manual',
-        ];
-        $this->repo->updatePaymentAccount($id, $payment, $supplierId);
+        $value = static fn (string $key): mixed => array_key_exists($key, $body)
+            ? $body[$key]
+            : ($invoice['payment_' . $key] ?? null);
+        $keys = ['account_number', 'bank_code', 'iban', 'bic', 'variable_symbol'];
+        if (array_intersect($keys, array_keys($body)) !== []) {
+            $payment = [
+                'account_number'  => $this->cleanInput($value('account_number'), 34),
+                'bank_code'       => $this->cleanInput($value('bank_code'), 10),
+                'iban'            => $this->normalizeIban($value('iban')),
+                'bic'             => $this->cleanInput($value('bic'), 11),
+                'variable_symbol' => $this->cleanInput($value('variable_symbol'), 20),
+                'source'          => 'manual',
+            ];
+            $this->repo->updatePaymentAccount($id, $payment, $supplierId);
+            $this->refreshApproval($request, $invoice, $supplierId, $id);
+        }
 
         $fresh = $this->repo->find($id, $supplierId);
         if ($fresh === null) {
             return Json::error($response, 'not_found', 'Přijatá faktura nenalezena.', 404);
         }
         return Json::ok($response, $this->hasStoredAccount($fresh)
-            ? $this->buildQrPayload($fresh)
+            ? $this->reviewQr($request, $fresh, $this->buildQrPayload($fresh))
             : $this->needsAccountPayload($fresh, canExtract: false));
     }
 
     // ── interní ──────────────────────────────────────────────────────────────
+
+    private function refreshApproval(Request $request, array $invoice, int $supplierId, int $id): void
+    {
+        if (($invoice['status'] ?? null) !== 'draft') return;
+        $user = (array) $request->getAttribute(\MyInvoice\Middleware\AuthMiddleware::ATTR_USER, []);
+        $this->approvals?->onDraftChanged($supplierId, $id, isset($user['id']) ? (int) $user['id'] : null);
+    }
 
     /**
      * @return array{0:?Response,1:array<string,mixed>,2:int}
@@ -219,6 +247,35 @@ final class PaymentQrAction
             $invoice['payment_bank_code'] ?? null,
             $invoice['payment_iban'] ?? null,
         );
+    }
+
+    private function reviewQr(Request $request, array $invoice, array $payload): array
+    {
+        if ($payload['qr_data_uri'] === null) {
+            return $payload;
+        }
+        if ($this->orders->hasOpenVatSplit((int) $invoice['id'], (int) $invoice['supplier_id'])) {
+            $payload['qr_data_uri'] = null;
+            $payload['ok'] = false;
+            $payload['vat_split_ordered'] = true;
+            return $payload;
+        }
+        $check = $this->vatRegistry->checkInvoice($invoice);
+        $status = $check['account_verified'];
+        if (!VatRegistryAccountCheck::requiresConfirmation($status)) {
+            return $payload;
+        }
+
+        $fingerprint = hash('sha256', json_encode([
+            $invoice['supplier_id'], $invoice['id'], $check['dic'], $status, $payload,
+        ], JSON_THROW_ON_ERROR));
+        if ($request->getMethod() === 'GET' && ($request->getQueryParams()['vat_confirmation'] ?? null) === $fingerprint) {
+            return $payload;
+        }
+        $payload['qr_data_uri'] = null;
+        $payload['ok'] = false;
+        $payload['vat_risk'] = ['status' => $status, 'fingerprint' => $fingerprint];
+        return $payload;
     }
 
     /**
@@ -414,6 +471,21 @@ final class PaymentQrAction
             return dirname($uploads) . '/purchase-invoices';
         }
         return RuntimePaths::storage('purchase-invoices');
+    }
+
+    /** Nalezený účet = uložený (IBAN, nebo číslo + kód banky). */
+    private function sameAccount(array $found, array $invoice): bool
+    {
+        $norm = static fn (mixed $v): string => strtoupper((string) preg_replace('/[\s-]+/', '', (string) ($v ?? '')));
+        $iban = $norm($found['iban'] ?? null);
+        if ($iban !== '' && $iban === $norm($invoice['payment_iban'] ?? null)) {
+            return true;
+        }
+        $number = ltrim($norm($found['account_number'] ?? null), '0');
+        $bank = $norm($found['bank_code'] ?? null);
+        return $number !== '' && $bank !== ''
+            && $number === ltrim($norm($invoice['payment_account_number'] ?? null), '0')
+            && $bank === $norm($invoice['payment_bank_code'] ?? null);
     }
 
     private function cleanInput(mixed $v, int $maxLen): ?string

@@ -11,6 +11,20 @@ use PHPUnit\Framework\TestCase;
 
 final class SicknessCompensationCalculatorTest extends TestCase
 {
+    public function testHourlyMinimumChangeDistributesRoundedTotalByExactEntitlements(): void
+    {
+        $segments = [];
+        foreach ([8 => 13440, 9 => 14340] as $day => $average) {
+            $segments[] = ['shift_id' => null, 'local_date' => sprintf('2026-06-%02d', $day),
+                'planned_minutes' => 480, 'eligible_minutes' => 480, 'average_hourly_minor' => $average,
+                'hourly_minimum_proof' => ['minimum_hourly_minor' => $average]];
+        }
+        $result = $this->calculator()->calculate('2026-06-08', 13440, $segments);
+        self::assertSame(120100, $result->compensationMinor);
+        self::assertSame([58105, 61995], array_column($result->segments, 'compensation_minor'));
+        self::assertSame(14340, $result->segments[1]['hourly_minimum_proof']['minimum_hourly_minor']);
+    }
+
     public function testCompensationIsRoundedUpToWholeCrowns(): void
     {
         $result = $this->calculator()->calculate(
@@ -64,6 +78,34 @@ final class SicknessCompensationCalculatorTest extends TestCase
             $result->compensationMinor,
             array_sum(array_column($result->segments, 'compensation_minor')),
         );
+    }
+
+    /**
+     * Okno § 192 ZP přes konec čtvrtletí (30. 3. až 2. 4.): dny v dubnu berou průměr
+     * 2. čtvrtletí, který jim volající dal (§ 354 odst. 1 ZP). Shodně to vykázala
+     * podaná hlášení PAMICA (G5, sada eq_b2b).
+     */
+    public function testSegmentsInNextQuarterUseTheirOwnAverage(): void
+    {
+        $segments = [];
+        foreach (['2026-03-30', '2026-03-31', '2026-04-01', '2026-04-02'] as $date) {
+            $segments[] = [
+                'shift_id' => null,
+                'local_date' => $date,
+                'planned_minutes' => 480,
+                'eligible_minutes' => 480,
+            ] + ($date >= '2026-04-01' ? ['average_hourly_minor' => 27_571] : []);
+        }
+
+        $result = $this->calculator()->calculate('2026-03-30', 36_028, $segments);
+
+        $byMonth = [];
+        foreach ($result->segments as $segment) {
+            $month = substr((string) $segment['local_date'], 0, 7);
+            $byMonth[$month] = ($byMonth[$month] ?? 0) + (int) $segment['compensation_minor'];
+        }
+        self::assertSame(['2026-03' => 289_900, '2026-04' => 238_300], $byMonth);
+        self::assertSame(27_571, $result->segments[3]['hourly_average_minor']);
     }
 
     /**

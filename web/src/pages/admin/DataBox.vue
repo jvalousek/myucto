@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
 /**
  * Firma → Datová schránka.
  *
@@ -13,9 +14,13 @@
  *    (§ 17 odst. 3 zák. 300/2008 Sb.) a rozjede lhůty, takže se zapíná
  *    vědomě, s vysvětlením, a ne přepínačem bez kontextu.
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import type { IsdsStoredAccess } from '@/api/isdsAccess'
 import { isAxiosError } from 'axios'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
+import { pageLocation, replacePageLocation } from '@/workspace/pageLocation'
 import {
   dataBoxApi,
   type AcceptanceState,
@@ -27,12 +32,15 @@ import {
   type DeliveryBasis,
   type DispatchState,
   type GatewaySessionState,
-  type GatewayStart,
   type IsdsGatewayCapability,
   type IsdsMobileCredentialProfile,
+  type InboxBrowseResult,
+  type InboxCategory,
+  type InboxClassification,
   type InboxMessage,
   type InboxPollState,
   type OutboxAttempt,
+  type InboxPollResult,
   type OutboxSubmission,
   type ReceiptBatchResult,
   type ReceiptCandidate,
@@ -45,7 +53,9 @@ import { apiErrorMessage } from '@/api/errors'
 import { formatUtcDateTime } from '@/composables/useFormat'
 import { useAutoSlug } from '@/composables/useAutoSlug'
 import { useToast } from '@/composables/useToast'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
 import { useSupplierStore } from '@/stores/supplier'
+import { useAuthStore } from '@/stores/auth'
 import { ICONS, btnFilled, btnOutline, btnOutlineSm } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
@@ -53,10 +63,32 @@ import PaginationBar from '@/components/ui/PaginationBar.vue'
 import PeriodFilterBar from '@/components/ui/PeriodFilterBar.vue'
 import { pickDefaultYear } from '@/utils/periodDefaultYear'
 import DateInput from '@/components/ui/DateInput.vue'
+import FilterBar, { type FilterChip } from '@/components/ui/FilterBar.vue'
+import Modal from '@/components/ui/Modal.vue'
+import SortableTh from '@/components/ui/SortableTh.vue'
+import InboxCategoryManager from '@/components/submission/InboxCategoryManager.vue'
+import InboxCategoryNav from '@/components/submission/InboxCategoryNav.vue'
+import IsdsSendMethods from '@/components/submission/IsdsSendMethods.vue'
+import IsdsSavedAccessPicker from '@/components/submission/IsdsSavedAccessPicker.vue'
+import { useIsdsSavedAccess } from '@/components/submission/useIsdsSavedAccess'
+import { inboxCategoryLabel, inboxCategoryTone } from '@/utils/databoxInboxCategories'
+import {
+  INBOX_QUERY_KEYS,
+  activeInboxFilterCount,
+  defaultSortOrder,
+  emptyInboxFilters,
+  inboxFiltersToApiParams,
+  inboxFiltersToQuery,
+  parseInboxFilters,
+  toggleInboxSort,
+  type InboxFilters,
+  type InboxSort,
+} from '@/utils/databoxInboxFilters'
 
 const { t } = useI18n()
 const toast = useToast()
 const supplierStore = useSupplierStore()
+const auth = useAuthStore()
 
 type Tab = 'access' | 'outbox' | 'inbox' | 'notices' | 'recipients'
 const tab = ref<Tab>('access')
@@ -111,8 +143,25 @@ const outboxPage = computed(() => Math.floor(outboxOffset.value / outboxPageSize
 const outboxYear = ref<number | null>(null)
 const outboxMonth = ref<number | null>(null)
 const outboxYears = ref<number[]>([])
-const inboxYear = ref<number | null>(null)
-const inboxMonth = ref<number | null>(null)
+/*
+ * Filtry příchozích zpráv žijí v URL (`?tab=inbox&category=3&read=unread`),
+ * aby šel výběr poslat odkazem a přežil obnovení stránky. Odkaz s filtry má
+ * přednost před předvolbou roku — „Vše" z odkazu se nepřepíše letoškem.
+ */
+const route = useRoute()
+const router = useRouter()
+if (route.query.environment === 'test' && auth.submissionTestEnvironmentAllowed) environment.value = 'test'
+const inboxFromUrl = route.query.tab === 'inbox'
+const inboxFilters = ref<InboxFilters>(inboxFromUrl ? parseInboxFilters(route.query) : emptyInboxFilters())
+const inboxSearchDraft = ref(inboxFilters.value.q)
+const inboxYear = computed<number | null>({
+  get: () => inboxFilters.value.year,
+  set: value => { inboxFilters.value.year = value },
+})
+const inboxMonth = computed<number | null>({
+  get: () => inboxFilters.value.month,
+  set: value => { inboxFilters.value.month = value },
+})
 const inboxYears = ref<number[]>([])
 
 /**
@@ -135,7 +184,7 @@ function ensureDefaultYears(): boolean {
     changed = true
   }
   const inboxDefault = pickDefaultYear(inboxYears.value)
-  if (inboxYear.value === null && inboxDefault !== null) {
+  if (!inboxFromUrl && inboxYear.value === null && inboxDefault !== null) {
     inboxYear.value = inboxDefault
     changed = true
   }
@@ -151,18 +200,227 @@ async function applyOutboxPeriod(next: { year?: number | null; month?: number | 
 }
 
 async function applyInboxPeriod(next: { year?: number | null; month?: number | null }) {
-  if (next.year !== undefined) inboxYear.value = next.year
-  if (next.month !== undefined) inboxMonth.value = next.month
-  inboxOffset.value = 0
-  await loadAll()
+  await applyInboxFilters({
+    ...(next.year !== undefined ? { year: next.year } : {}),
+    ...(next.month !== undefined ? { month: next.month } : {}),
+  })
 }
 const inbox = ref<InboxMessage[]>([])
 const inboxVisibility = ref<'active' | 'hidden'>('active')
 // Schránka roste každý měsíc a mazat se z ní nesmí, takže se listuje.
 const inboxPageSize = 25
 const inboxTotal = ref(0)
-const inboxOffset = ref(0)
-const inboxPage = computed(() => Math.floor(inboxOffset.value / inboxPageSize) + 1)
+const inboxPage = computed(() => inboxFilters.value.page)
+const inboxCategories = ref<InboxCategory[]>([])
+const inboxFacets = ref<NonNullable<InboxBrowseResult['facets']> | null>(null)
+const inboxSenders = ref<NonNullable<InboxBrowseResult['senders']>>([])
+const inboxLoading = ref(false)
+const categoryManagerOpen = ref(false)
+const readBusyId = ref<number | null>(null)
+const assignTarget = ref<InboxMessage | null>(null)
+const assignCategoryId = ref<number | ''>('')
+const assignToSender = ref(false)
+const assignBusy = ref(false)
+/** Kategorie umí jen server s migrací 1982 — starší vrací holý seznam. */
+const inboxSupportsCategories = computed(() => inboxFacets.value !== null)
+const inboxCategoriesById = computed(() => new Map(inboxCategories.value.map(category => [category.id, category])))
+const inboxActiveFilterCount = computed(() => activeInboxFilterCount(inboxFilters.value))
+const inboxSort = computed(() => ({ key: inboxFilters.value.sort, dir: inboxFilters.value.order }))
+const inboxClassificationOptions: InboxClassification[] = [
+  'delivery_receipt', 'cssz_protocol', 'health_insurer_response', 'tax_office_response', 'unclassified',
+]
+
+function inboxBrowseParams() {
+  return inboxFiltersToApiParams(inboxFilters.value, inboxPageSize, inboxVisibility.value)
+}
+
+function applyInboxResult(result: InboxBrowseResult) {
+  inbox.value = result.items
+  inboxTotal.value = result.total ?? result.items.length
+  inboxYears.value = result.years ?? []
+  pollState.value = result.state
+  inboxCategories.value = result.categories ?? []
+  inboxFacets.value = result.facets ?? null
+  inboxSenders.value = result.senders ?? []
+}
+
+/** Filtry do URL — ostatní parametry stránky (např. `outbox`) zůstávají. */
+function syncInboxQuery() {
+  const rest = Object.fromEntries(
+    Object.entries(route.query).filter(([key]) => !(INBOX_QUERY_KEYS as readonly string[]).includes(key)),
+  )
+  void router.replace({ query: { ...rest, tab: 'inbox', ...inboxFiltersToQuery(inboxFilters.value) } })
+}
+
+async function reloadInbox() {
+  inboxLoading.value = true
+  try {
+    applyInboxResult(await dataBoxApi.browseInbox(environment.value, inboxBrowseParams()))
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    inboxLoading.value = false
+  }
+}
+
+/*
+ * Odchod na jinou záložku odstraní filtry zpráv z URL — jinak by obnovení
+ * stránky vrátilo uživatele zpátky do příchozích zpráv. Návrat je zapíše znovu.
+ */
+watch(tab, next => {
+  if (next === 'inbox') {
+    if (route.query.tab !== 'inbox') syncInboxQuery()
+    return
+  }
+  if (route.query.tab !== 'inbox') return
+  const rest = Object.fromEntries(
+    Object.entries(route.query).filter(([key]) => key !== 'tab' && !(INBOX_QUERY_KEYS as readonly string[]).includes(key)),
+  )
+  void router.replace({ query: rest })
+})
+
+/** Každá změna filtru vrací na první stránku — jiný výběr má jiný počet stránek. */
+async function applyInboxFilters(next: Partial<InboxFilters>) {
+  inboxFilters.value = { ...inboxFilters.value, page: 1, ...next }
+  syncInboxQuery()
+  await reloadInbox()
+}
+
+async function submitInboxSearch() {
+  if (inboxSearchDraft.value.trim() === inboxFilters.value.q.trim()) return
+  await applyInboxFilters({ q: inboxSearchDraft.value.trim() })
+}
+
+async function clearInboxFilter(key: string) {
+  const reset: Partial<InboxFilters> = {}
+  if (key === 'q') { reset.q = ''; inboxSearchDraft.value = '' }
+  if (key === 'sender') reset.sender = null
+  if (key === 'type') reset.type = null
+  if (key === 'direction') reset.direction = null
+  if (key === 'read') reset.read = null
+  if (key === 'attachments') reset.attachments = false
+  await applyInboxFilters(reset)
+}
+
+async function clearAllInboxFilters() {
+  inboxSearchDraft.value = ''
+  await applyInboxFilters({ q: '', sender: null, type: null, direction: null, read: null, attachments: false })
+}
+
+async function toggleInboxSortColumn(key: string) {
+  await applyInboxFilters(toggleInboxSort(inboxFilters.value, key as InboxSort))
+}
+
+function eventValue(event: Event): string {
+  return (event.target as HTMLInputElement | HTMLSelectElement).value
+}
+
+async function onInboxSortSelect(event: Event) {
+  const sort = eventValue(event) as InboxSort
+  await applyInboxFilters({ sort, order: defaultSortOrder(sort) })
+}
+
+async function onInboxSelect(key: 'sender' | 'type' | 'direction' | 'read', event: Event) {
+  const value = eventValue(event)
+  await applyInboxFilters({ [key]: value === '' ? null : value } as Partial<InboxFilters>)
+}
+
+const inboxFilterChips = computed<FilterChip[]>(() => {
+  const f = inboxFilters.value
+  const chips: FilterChip[] = []
+  if (f.q.trim() !== '') chips.push({ key: 'q', label: t('databox.inboxBrowse.search'), value: f.q })
+  if (f.sender !== null) {
+    const sender = inboxSenders.value.find(row => row.box_id === f.sender)
+    chips.push({ key: 'sender', label: t('databox.inboxBrowse.filters.sender'), value: sender?.name ?? f.sender })
+  }
+  if (f.type !== null) chips.push({ key: 'type', label: t('databox.inboxBrowse.filters.type'), value: t(`databox.classification.${f.type}`) })
+  if (f.direction !== null) {
+    chips.push({ key: 'direction', label: t('databox.inboxBrowse.filters.direction'), value: t(`databox.inboxBrowse.filters.${f.direction}`) })
+  }
+  if (f.read !== null) {
+    chips.push({
+      key: 'read',
+      label: t('databox.inboxBrowse.filters.read'),
+      value: f.read === 'unread' ? t('databox.inboxBrowse.filters.unread') : t('databox.inboxBrowse.filters.readOnly'),
+    })
+  }
+  if (f.attachments) chips.push({ key: 'attachments', value: t('databox.inboxBrowse.filters.attachments') })
+  return chips
+})
+
+function inboxMessageCategory(message: InboxMessage): InboxCategory | null {
+  if (message.category_id === null || message.category_id === undefined) return null
+  return inboxCategoriesById.value.get(message.category_id)
+    ?? {
+      id: message.category_id,
+      code: message.category_code ?? null,
+      name: message.category_name ?? null,
+      sort_order: 0,
+      is_system: (message.category_code ?? null) !== null,
+    }
+}
+
+function isInboxUnread(message: InboxMessage): boolean {
+  return inboxSupportsCategories.value && !message.read_at
+}
+
+async function setInboxRead(message: InboxMessage, read: boolean) {
+  readBusyId.value = message.id
+  try {
+    const item = await dataBoxApi.markInboxRead(message.id, read)
+    inbox.value = inbox.value.map(row => (row.id === item.id ? { ...row, read_at: item.read_at, read_by: item.read_by } : row))
+    await reloadInbox()
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    readBusyId.value = null
+  }
+}
+
+const inboxMarkingAllRead = ref(false)
+
+async function markAllInboxRead() {
+  inboxMarkingAllRead.value = true
+  try {
+    const count = await dataBoxApi.markAllInboxRead({ ...inboxBrowseParams(), environment: environment.value })
+    toast.success(t('databox.inboxBrowse.markedAllRead', { count }))
+    await reloadInbox()
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    inboxMarkingAllRead.value = false
+  }
+}
+
+/** Otevření zprávy ji označí jako přečtenou; navigaci to nesmí zdržet ani zastavit. */
+function openInboxMessage(message: InboxMessage) {
+  if (inboxSupportsCategories.value && !message.read_at) {
+    void dataBoxApi.markInboxRead(message.id, true).catch(() => undefined)
+  }
+}
+
+function startAssign(message: InboxMessage) {
+  assignTarget.value = message
+  assignCategoryId.value = message.category_id ?? ''
+  assignToSender.value = false
+}
+
+async function saveAssign() {
+  const target = assignTarget.value
+  if (!target || assignCategoryId.value === '') return
+  assignBusy.value = true
+  try {
+    const applyToSender = assignToSender.value && !!target.sender_box_id
+    await dataBoxApi.assignInboxCategory(target.id, assignCategoryId.value, applyToSender)
+    toast.success(t(applyToSender ? 'databox.inboxBrowse.assign.savedWithRule' : 'databox.inboxBrowse.assign.saved'))
+    assignTarget.value = null
+    await reloadInbox()
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    assignBusy.value = false
+  }
+}
 const pollState = ref<InboxPollState | null>(null)
 const inboxStorageItems = ref<DataBoxInboxStorageSetting[]>([])
 const inboxArchiveFolders = ref<DataBoxArchiveFolder[]>([])
@@ -247,8 +505,22 @@ const inboxArchiveFolderOptions = computed(() => {
 // ── Jednorázové ruční načtení inboxu ────────────────────────────────────────
 // Tohle není plánovač ani trvalé povolení. Volba přihlášení je na kartě stále
 // viditelná; uživatel potvrdí právní účinek a spustí právě jeden síťový dotaz.
-type InboxAuthMethod = 'mobile_key' | 'password' | 'sms' | 'certificate'
+type InboxAuthMethod = 'mobile_key' | 'password' | 'saved' | 'sms' | 'certificate'
+
+function inboxMethods(hasSavedAccess: boolean): InboxAuthMethod[] {
+  return hasSavedAccess
+    ? ['mobile_key', 'password', 'saved', 'sms', 'certificate']
+    : ['mobile_key', 'password', 'sms', 'certificate']
+}
+
+function inboxMethodText(method: InboxAuthMethod, type: 'title' | 'description') {
+  return t(method === 'saved' ? `databox.savedAccess.${type}` : `databox.inbox.auth.${method}.${type}`)
+}
+
 const inboxAuthMethod = ref<InboxAuthMethod>('mobile_key')
+const inboxAccess = useIsdsSavedAccess(() => environment.value, 'receive', () => tab.value === 'inbox')
+const canUseInboxSavedAccess = inboxAccess.canUseSelected
+const inboxAuthMethods = computed(() => inboxMethods(inboxAccess.state.choices.length > 0 || inboxAuthMethod.value === 'saved'))
 const inboxAcknowledged = ref(false)
 const inboxUsername = ref('')
 const inboxPassword = ref('')
@@ -356,24 +628,45 @@ function acceptanceTone(state: AcceptanceState): string {
   }
 }
 
+/** Dodáním splněná povinnost: úřad se nevyjádří a nikdo na něj nečeká. */
+function settledByDelivery(row: OutboxSubmission): boolean {
+  return row.settles_on_delivery === true
+    && row.dispatch_state === 'delivered'
+    && row.acceptance_state === 'unknown'
+}
+
+function outboxAcceptanceLabel(row: OutboxSubmission): string {
+  if (settledByDelivery(row)) return t('databox.acceptance.settled_by_delivery')
+  if (row.settles_on_delivery === true && row.acceptance_state === 'unknown') {
+    return t('databox.acceptance.no_authority_result')
+  }
+  return t(`databox.acceptance.${row.acceptance_state}`)
+}
+
+function outboxAcceptanceTone(row: OutboxSubmission): string {
+  return acceptanceTone(settledByDelivery(row) ? 'accepted' : row.acceptance_state)
+}
+
+function scrollToReceiptsBatch() {
+  document.querySelector('[data-test="outbox-receipts-batch"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
 /**
  * Právě jedna plná primární akce podle stavu — zbytek outline.
  *
- * U datovky závisí na tom, jestli je zapnutá odesílací brána. Je-li, primární
- * akcí je „připravit v datové schránce" — zprávu pořád odesílá člověk, ale
- * aplikace mu ji připraví jako koncept a stačí ji schválit. Není-li (nebo
- * o tom nevíme), zůstává primární „označit jako odesláno": nabízet jako hlavní
- * krok tlačítko, které skončí překážkou, by uživatele posílalo do zdi.
+ * U datovky je primární „Odeslat": rozbalí společný výběr cest odeslání
+ * (brána, Mobilní klíč, jméno a heslo, SMS kód, certifikát) — tentýž, jaký
+ * nabízí daňová a mzdová podání. Ruční zápis odeslání zůstává vedle jako
+ * outline.
  */
-function primaryAction(row: OutboxSubmission): 'gateway' | 'confirm' | 'resolve' | 'markSent' | 'uploadReceipt' | null {
+function primaryAction(row: OutboxSubmission): 'send' | 'confirm' | 'resolve' | 'uploadReceipt' | null {
   if (row.dispatch_state === 'send_uncertain' || row.dispatch_state === 'sending') return 'resolve'
-  if (canUseGateway(row)) return 'gateway'
   // `failed` nabízí totéž co `ready`: neúspěšný pokus není konec cesty. Chyby,
   // na kterých odesílání padá, nastávají před zpracováním u úřadu, takže tam nic
   // neleží a zpráva je pořád platná. Bez toho zůstala připravená zpráva viset
   // bez jediného tlačítka.
   if (row.dispatch_state === 'ready' || row.dispatch_state === 'failed') {
-    return row.channel === 'isds' ? 'markSent' : 'confirm'
+    return row.channel === 'isds' ? 'send' : 'confirm'
   }
   if (row.dispatch_state === 'sent' && row.channel === 'isds' && !row.receipt_document_id) return 'uploadReceipt'
   return null
@@ -386,6 +679,7 @@ function needsManualSteps(row: OutboxSubmission): boolean {
 }
 
 async function loadAll() {
+  const authScope = inboxAccess.scope.value
   loading.value = true
   try {
     const storagePromise = typeof dataBoxApi.inboxStorage === 'function'
@@ -406,15 +700,7 @@ async function loadAll() {
         outboxYear.value,
         outboxMonth.value,
       ),
-      dataBoxApi.inbox(
-        environment.value,
-        undefined,
-        inboxVisibility.value,
-        inboxPageSize,
-        inboxOffset.value,
-        inboxYear.value,
-        inboxMonth.value,
-      ),
+      dataBoxApi.browseInbox(environment.value, inboxBrowseParams()),
       // Nespárovaná doručenka nesmí zmizet z očí — načítá se vždycky, ne až
       // na vyžádání.
       dataBoxApi.unmatchedReceipts(environment.value).catch(() => [] as InboxMessage[]),
@@ -435,27 +721,34 @@ async function loadAll() {
       certCredentialId.value = linked
       certSource.value = 'vault'
     }
+    // Firma bez uloženého přístupu: certifikát povolený z trezoru se rovnou
+    // předvybere, ať se u každé z desítek firem nemusí vybírat znovu.
+    const hasCredential = creds.some(c => c.environment === environment.value)
+    if (!hasCredential && certCredentialId.value === null) {
+      const preferred = shared.find(c => c.valid_now && !c.expired) ?? shared.find(c => !c.expired) ?? null
+      if (preferred) {
+        certCredentialId.value = preferred.id
+        certSource.value = 'vault'
+      }
+    }
     recipients.value = recips
     outbox.value = out.items
     outboxTotal.value = out.total
     outboxYears.value = out.years ?? []
-    inbox.value = inb.items
-    inboxTotal.value = inb.total ?? inb.items.length
-    inboxYears.value = inb.years ?? []
-    pollState.value = inb.state
+    applyInboxResult(inb)
     unmatchedReceipts.value = unmatched
-    savedMobileCredential.value = mobileProfile
     inboxStorageItems.value = storage.items
     inboxArchiveFolders.value = storage.folders
     selectedInboxArchiveFolderId.value = storage.items.find(item => item.environment === environment.value)?.base_folder_id ?? ''
     // Uložený přístup je jeden na firmu, uživatele a prostředí, takže se
     // předvyplní všude, kde se do schránky přihlašuje. Nechat pole prázdné
     // jen v dávce doručenek by vypadalo, že tam uložený přístup neplatí.
-    if (mobileProfile.saved && mobileProfile.username) {
-      if (inboxUsername.value === '') {
+    if (authScope === inboxAccess.scope.value) savedMobileCredential.value = mobileProfile
+    if (authScope === inboxAccess.scope.value && mobileProfile.saved && mobileProfile.username) {
+      if (inboxAuthMethod.value === 'mobile_key' && inboxUsername.value === '') {
         inboxUsername.value = mobileProfile.username
       }
-      if (receiptsUsername.value === '') {
+      if (receiptsAuthMethod.value === 'mobile_key' && receiptsUsername.value === '') {
         receiptsUsername.value = mobileProfile.username
       }
     }
@@ -502,25 +795,81 @@ function canManageInboxPrivacy(message: InboxMessage): boolean {
  */
 function canReprocess(message: InboxMessage): boolean {
   return message.local_content_state === 'available'
+    && !message.matched_payroll_submission_id
     && message.document_id !== null
     && message.classification !== 'unclassified'
+    && message.classification !== 'delivery_receipt'
+    && message.direction !== 'sent'
+}
+
+/** Výzvu k odstranění vad posílá úřad nám; naše vlastní odeslaná zpráva jí být nemůže. */
+function canRecordNotice(message: InboxMessage): boolean {
+  return message.direction !== 'sent' && message.classification !== 'delivery_receipt'
+}
+
+/**
+ * Spárovaná zpráva vede na své podání: daňové na detail v Daních, ostatní na
+ * řádek v Odchozích podáních. Bez odkazu vypadala doručenka jako nezpracovaná.
+ */
+function matchedTaxSubmissionLink(message: InboxMessage) {
+  if (message.matched_outbox_artifact_kind !== 'tax_submission' || !message.matched_outbox_artifact_id) return null
+  return { name: 'reports-submissions', query: { submission_id: String(message.matched_outbox_artifact_id) } }
+}
+
+function matchedJmhzLink(message: InboxMessage) {
+  if (!message.matched_payroll_submission_id || !message.matched_payroll_period_start
+      || !auth.canRead('payroll.submissions')) return null
+  return {
+    name: 'payroll-submissions-tab',
+    params: { tab: 'transport' },
+    query: {
+      submission: String(message.matched_payroll_submission_id),
+      period: message.matched_payroll_period_start.slice(0, 7),
+      environment: environment.value,
+    },
+  }
+}
+
+async function showMatchedOutbox(message: InboxMessage) {
+  if (message.matched_outbox_id === null) return
+  focusOutboxId.value = message.matched_outbox_id
+  tab.value = 'outbox'
+  await nextTick()
+  document.querySelector('[data-test="outbox-focused"]')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 async function reprocessInboxMessage(message: InboxMessage) {
   reprocessBusyId.value = message.id
   try {
     const { result } = await dataBoxApi.reprocessInboxMessage(message.id, environment.value)
-    if (result.status === 'processed') {
+    if (result.code === 'inbox_payroll_vrep_linked') {
+      toast.success(t('databox.inbox.matchedJmhz'))
+    } else if (result.status === 'processed') {
       toast.success(t('databox.inbox.reprocessed'))
     } else if (result.code === 'jmhz_isds_protocol_already_processed') {
       // Není to chyba k řešení: doklad je v evidenci a přepsat se nesmí.
       toast.info(t('databox.inbox.reprocessAlreadyDone'))
     } else if (result.status === 'manual_review') {
-      toast.error(t('databox.inbox.reprocessManual', { code: result.code ?? '' }))
+      switch (result.code) {
+        case 'jmhz_isds_response_unmatched':
+          toast.info(t('databox.inbox.reprocessJmhzUnmatched'))
+          break
+        case 'jmhz_isds_response_ambiguous':
+        case 'jmhz_isds_cross_channel_ambiguous':
+          toast.info(t('databox.inbox.reprocessJmhzAmbiguous'))
+          break
+        case 'jmhz_isds_protocol_attachment_missing':
+        case 'jmhz_isds_protocol_ambiguous':
+        case 'jmhz_isds_protocol_untrusted':
+          toast.info(t('databox.inbox.reprocessJmhzAttachment'))
+          break
+        default:
+          toast.error(t('databox.inbox.reprocessManual', { code: result.code ?? '' }))
+      }
     } else {
       toast.info(t('databox.inbox.reprocessNotApplicable'))
     }
-    await loadAll()
+    await reloadInbox()
   } catch (e) {
     toast.error(apiErrorMessage(e))
   } finally {
@@ -532,8 +881,7 @@ async function setInboxVisibility(visibility: 'active' | 'hidden') {
   if (inboxVisibility.value === visibility) return
   inboxVisibility.value = visibility
   // Jiný pohled má vlastní počet zpráv; zůstat na páté stránce by ukázalo prázdno.
-  inboxOffset.value = 0
-  await loadAll()
+  await applyInboxFilters({})
 }
 
 async function goToOutboxPage(nextPage: number) {
@@ -544,10 +892,11 @@ async function goToOutboxPage(nextPage: number) {
 }
 
 async function goToInboxPage(nextPage: number) {
-  const offset = Math.max(0, (nextPage - 1) * inboxPageSize)
-  if (offset === inboxOffset.value) return
-  inboxOffset.value = offset
-  await loadAll()
+  const page = Math.max(1, nextPage)
+  if (page === inboxFilters.value.page) return
+  inboxFilters.value = { ...inboxFilters.value, page }
+  syncInboxQuery()
+  await reloadInbox()
 }
 
 async function hideInboxMessage(message: InboxMessage) {
@@ -853,10 +1202,15 @@ async function confirmSend(row: OutboxSubmission) {
   }
 }
 
-async function resolveUncertain(row: OutboxSubmission) {
+async function resolveUncertain(row: OutboxSubmission, access?: IsdsStoredAccess) {
+  const isCurrent = access ? resolveAccess.captureScope() : () => true
   busyId.value = row.id
   try {
-    const updated = await dataBoxApi.resolve(row.id, environment.value)
+    const updated = access
+      ? await dataBoxApi.resolve(row.id, environment.value, access)
+      : await dataBoxApi.resolve(row.id, environment.value)
+    if (!isCurrent()) return
+    if (updated.dispatch_state !== 'send_uncertain' && updated.dispatch_state !== 'sending') resolveRowId.value = null
     if (updated.dispatch_state === 'sent') {
       toast.success(t('databox.outbox.resolvedSent'))
     } else if (updated.dispatch_state === 'failed') {
@@ -866,7 +1220,7 @@ async function resolveUncertain(row: OutboxSubmission) {
     }
     await loadAll()
   } catch (e) {
-    toast.error(apiErrorMessage(e))
+    if (isCurrent()) toast.error(apiErrorMessage(e))
   } finally {
     busyId.value = null
   }
@@ -910,7 +1264,7 @@ function canDeleteSubmission(row: OutboxSubmission): boolean {
 function sourceObligationLink(row: OutboxSubmission): string | null {
   if (row.source_obligation?.pending !== true) return null
   return row.source_obligation.kind === 'payroll_submission'
-    ? '/payroll/submissions/queue'
+    ? (!auth.payrollModuleDisabled ? '/payroll/submissions/queue' : null)
     : '/reports/submissions'
 }
 
@@ -968,6 +1322,7 @@ function clearMobileStatusTimer() {
 }
 
 function resetInboxAuth() {
+  inboxAccess.reset()
   clearMobileStatusTimer()
   mobileFlowToken.value = ''
   mobileStatus.value = ''
@@ -994,11 +1349,13 @@ async function forgetMobileCredential() {
   }
 }
 
-async function finishInboxPoll(result: { stored: number; failed: number; error?: string | null }) {
+async function finishInboxPoll(result: InboxPollResult) {
+  const attached = result.receipts?.attached ?? 0
+  const receipts = attached > 0 ? ` ${t('databox.outbox.receiptsBatch.done', { attached })}` : ''
   if (result.failed > 0 || result.error) {
-    toast.warning(t('databox.inbox.polledWithErrors', { stored: result.stored, failed: result.failed }))
+    toast.warning(t('databox.inbox.polledWithErrors', { stored: result.stored, failed: result.failed }) + receipts)
   } else {
-    toast.success(t('databox.inbox.polled', { count: result.stored }))
+    toast.success(t('databox.inbox.polled', { count: result.stored }) + receipts)
   }
   inboxAcknowledged.value = false
   resetInboxAuth()
@@ -1026,183 +1383,82 @@ async function downloadArtifact(row: OutboxSubmission) {
   }
 }
 
-// ── Odeslání datovkou Mobilním klíčem ────────────────────────────────────────
-// Až doteď u ISDS zbývalo jen „označte si to jako odeslané" a člověk musel do
-// datovky sám. Přímý transport ale odesílat umí — jen výhradně v relaci, kterou
-// účetní právě potvrdila v mobilu. Potvrzení se dá vyzvednout JEN JEDNOU, takže
-// odeslání proběhne v témže volání, které to potvrzení vyzvedne.
-/*
- * Odeslání jménem a heslem. Heslo se nikam neukládá — projde jedním
- * requestem do ISDS a zmizí s ním, proto se u každé zprávy zadává znovu.
- */
-const passwordOutboxFor = ref<number | null>(null)
-const passwordOutboxUsername = ref('')
-const passwordOutboxPassword = ref('')
+// ── Odeslání datovkou ──────────────────────────────────────────────────────
+// Rozbaluje společný výběr cest odeslání (IsdsSendMethods). Ten samý nabízí
+// i daňová a mzdová podání, takže se způsoby odeslání nerozejdou.
+const sendOpenFor = ref<number | null>(null)
 
-function openPasswordOutbox(row: OutboxSubmission) {
-  passwordOutboxFor.value = row.id
-  passwordOutboxUsername.value = ''
-  passwordOutboxPassword.value = ''
+function toggleSend(row: OutboxSubmission) {
+  sendOpenFor.value = sendOpenFor.value === row.id ? null : row.id
 }
 
-function closePasswordOutbox() {
-  passwordOutboxFor.value = null
-  passwordOutboxUsername.value = ''
-  passwordOutboxPassword.value = ''
-}
-
-async function submitPasswordOutbox(row: OutboxSubmission) {
-  if (busyId.value === row.id) return
-  if (passwordOutboxUsername.value.trim() === '' || passwordOutboxPassword.value === '') return
-  busyId.value = row.id
-  try {
-    const result = await dataBoxApi.passwordSend(
-      row.id,
-      environment.value,
-      passwordOutboxUsername.value.trim(),
-      passwordOutboxPassword.value,
-    )
-    toast[result.dispatched ? 'success' : 'warning'](
-      result.dispatched
-        ? t('databox.outbox.passwordSend.sent')
-        : t('databox.outbox.passwordSend.notSent'),
-    )
-    closePasswordOutbox()
-    await loadAll()
-  } catch (error) {
-    toast.error(apiErrorMessage(error, t('databox.outbox.passwordSend.failed')))
-  } finally {
-    busyId.value = null
-  }
-}
-
-/*
- * Certifikátem odesílá stroj, ne člověk — proto se to potvrzuje. Potvrzení
- * je vědomý krok, který jde doložit, ne formalita navíc.
- */
-async function sendWithCertificate(row: OutboxSubmission) {
-  if (busyId.value === row.id) return
-  if (!window.confirm(t('databox.outbox.certificateSend.confirm', { subject: row.subject }))) return
-  busyId.value = row.id
-  try {
-    const result = await dataBoxApi.certificateSend(row.id, environment.value)
-    toast[result.dispatched ? 'success' : 'warning'](
-      result.dispatched
-        ? t('databox.outbox.certificateSend.sent')
-        : t('databox.outbox.certificateSend.notSent'),
-    )
-    await loadAll()
-  } catch (error) {
-    toast.error(apiErrorMessage(error, t('databox.outbox.certificateSend.failed')))
-  } finally {
-    busyId.value = null
-  }
-}
-
-const mobileOutboxFor = ref<number | null>(null)
-const mobileOutboxUsername = ref('')
-const mobileOutboxCode = ref('')
-const mobileOutboxUseSaved = ref(false)
-/*
- * Zapamatované přihlášení je JEDNO, společné pro příchozí i odchozí: ukládá se
- * na firmu, uživatele a prostředí, nedělí se podle směru zprávy. Odchozím
- * podáním tenhle přepínač dosud chyběl, takže si účetní musela kód pokaždé
- * vypsat znovu, i když ho u příchozích už uložený měla.
- */
-const rememberMobileOutboxCredential = ref(false)
-const mobileOutboxFlow = ref('')
-const mobileOutboxStatus = ref('')
-let mobileOutboxTimer: ReturnType<typeof setTimeout> | null = null
-
-function clearMobileOutboxTimer() {
-  if (mobileOutboxTimer !== null) clearTimeout(mobileOutboxTimer)
-  mobileOutboxTimer = null
-}
-
-function openMobileOutbox(row: OutboxSubmission) {
-  clearMobileOutboxTimer()
-  mobileOutboxFor.value = row.id
-  mobileOutboxFlow.value = ''
-  mobileOutboxStatus.value = ''
-  mobileOutboxCode.value = ''
-  mobileOutboxUseSaved.value = savedMobileCredential.value?.saved === true
-  rememberMobileOutboxCredential.value = false
-  mobileOutboxUsername.value = savedMobileCredential.value?.username ?? ''
-}
-
-function closeMobileOutbox() {
-  clearMobileOutboxTimer()
-  mobileOutboxFor.value = null
-  mobileOutboxFlow.value = ''
-  mobileOutboxStatus.value = ''
-  mobileOutboxCode.value = ''
-}
-
-async function startMobileOutbox(row: OutboxSubmission) {
-  const useSaved = mobileOutboxUseSaved.value && mobileOutboxCode.value === ''
-  if (!useSaved && (mobileOutboxUsername.value.trim() === '' || mobileOutboxCode.value === '')) {
-    toast.error(t('databox.outbox.mobileKey.credentialsRequired'))
-    return
-  }
-  busyId.value = row.id
-  try {
-    const start = await dataBoxApi.startMobileKeyOutbox(
-      row.id,
-      environment.value,
-      useSaved ? '' : mobileOutboxUsername.value.trim(),
-      useSaved ? '' : mobileOutboxCode.value,
-      useSaved,
-    )
-    if (!useSaved && rememberMobileOutboxCredential.value) {
-      // Zapisuje se do téhož trezoru, ze kterého čtou i příchozí zprávy.
-      savedMobileCredential.value = await dataBoxApi.saveMobileKeyProfile(
-        environment.value,
-        mobileOutboxUsername.value.trim(),
-        mobileOutboxCode.value,
-      )
-    }
-    mobileOutboxFlow.value = start.flow_token
-    mobileOutboxStatus.value = start.description
-    // Kód se v paměti nedrží déle, než je potřeba k jeho odeslání.
-    mobileOutboxCode.value = ''
-    rememberMobileOutboxCredential.value = false
-    void pollMobileOutbox(row)
-  } catch (e) {
-    toast.error(apiErrorMessage(e))
-  } finally {
-    busyId.value = null
-  }
-}
-
-async function pollMobileOutbox(row: OutboxSubmission) {
-  if (mobileOutboxFlow.value === '') return
-  try {
-    const status = await dataBoxApi.mobileKeyOutboxConfirm(row.id, mobileOutboxFlow.value, environment.value)
-    mobileOutboxStatus.value = status.description
-    if (status.result) {
-      closeMobileOutbox()
-      if (status.result.dispatched) {
-        toast.success(t('databox.outbox.mobileKey.sent'))
-      } else {
-        toast.warning(t('databox.outbox.mobileKey.notDispatched'))
-      }
-      await loadAll()
-      return
-    }
-    mobileOutboxTimer = setTimeout(() => { void pollMobileOutbox(row) }, 2000)
-  } catch (e) {
-    // Vypršelá nebo zamítnutá relace se NEOBNOVUJE sama: nová relace by nebyla
-    // ta, kterou člověk schválil. Uživatel musí potvrdit znovu vědomě.
-    clearMobileOutboxTimer()
-    mobileOutboxFlow.value = ''
-    toast.error(apiErrorMessage(e))
-  }
+async function onOutboxSent(dispatched: boolean) {
+  if (!dispatched) return
+  sendOpenFor.value = null
+  toast.success(t('databox.outbox.sent'))
+  await loadAll()
 }
 
 // ── Hromadné stažení dodejek ────────────────────────────────────────────────
 // Vlastní stav, ne sdílený s vyzvedáváním schránky: obojí se dá rozdělat
 // najednou a sdílený formulář by jedno druhému přepsal rozepsané přihlášení.
 const receiptsAuthMethod = ref<InboxAuthMethod>('mobile_key')
+const receiptsAccess = useIsdsSavedAccess(
+  () => environment.value,
+  'receipts',
+  () => tab.value === 'outbox' && receiptsAwaiting.value.length > 0,
+)
+const canUseReceiptsSavedAccess = receiptsAccess.canUseSelected
+const receiptsAuthMethods = computed(() => inboxMethods(receiptsAccess.state.choices.length > 0 || receiptsAuthMethod.value === 'saved'))
+const receiptRowId = ref<number | null>(null)
+const receiptRowAccess = useIsdsSavedAccess(
+  () => environment.value, 'receipts', () => tab.value === 'outbox' && receiptRowId.value !== null,
+)
+const canUseReceiptRowAccess = receiptRowAccess.canUseSelected
+const resolveRowId = ref<number | null>(null)
+const resolveAccess = useIsdsSavedAccess(
+  () => environment.value, 'send', () => tab.value === 'outbox' && resolveRowId.value !== null,
+)
+const canUseResolveAccess = resolveAccess.canUseSelected
+
+function toggleReceiptRow(id: number) {
+  receiptRowAccess.reset()
+  receiptRowId.value = receiptRowId.value === id ? null : id
+}
+
+function toggleResolve(row: OutboxSubmission) {
+  if (!row.isds_sender_box_id) {
+    void resolveUncertain(row)
+    return
+  }
+  resolveAccess.reset()
+  resolveRowId.value = resolveRowId.value === row.id ? null : row.id
+}
+
+function resolveWithSavedAccess(row: OutboxSubmission) {
+  const selected = resolveAccess.selected.value
+  if (!canUseResolveAccess.value || !selected || selected.box_id !== row.isds_sender_box_id) return
+  void resolveUncertain(row, { access_id: selected.id, authorized: true })
+}
+
+async function fetchReceiptWithSavedAccess(row: OutboxSubmission) {
+  const selected = receiptRowAccess.selected.value
+  if (!canUseReceiptRowAccess.value || !selected || (row.isds_sender_box_id && row.isds_sender_box_id !== selected.box_id)) return
+  const isCurrent = receiptRowAccess.captureScope()
+  busyId.value = row.id
+  try {
+    const result = await dataBoxApi.downloadReceipt(row.id, environment.value, { access_id: selected.id, authorized: true })
+    if (!isCurrent()) return
+    toast.success(result.message)
+    receiptRowId.value = null
+    await loadAll()
+  } catch (error) {
+    if (isCurrent()) toast.error(apiErrorMessage(error))
+  } finally {
+    busyId.value = null
+  }
+}
+
 const receiptsUsername = ref('')
 const receiptsPassword = ref('')
 const receiptsCommunicationCode = ref('')
@@ -1220,6 +1476,7 @@ function clearReceiptsTimer() {
 }
 
 function resetReceiptsAuth() {
+  receiptsAccess.reset()
   clearReceiptsTimer()
   receiptsFlowToken.value = ''
   receiptsSmsFlowToken.value = ''
@@ -1273,6 +1530,9 @@ async function pollReceiptsMobileKey() {
 }
 
 async function downloadReceiptsBatch() {
+  if (receiptsBusy.value) return
+  const useSavedAccess = receiptsAuthMethod.value === 'saved'
+  const isCurrent = receiptsAccess.captureScope()
   receiptsBusy.value = true
   receiptsResult.value = null
   try {
@@ -1285,20 +1545,20 @@ async function downloadReceiptsBatch() {
       await loadAll()
       return
     }
-    if (receiptsUsername.value.trim() === '') {
+    if (!useSavedAccess && receiptsUsername.value.trim() === '') {
       toast.error(t('databox.inbox.usernameRequired'))
       return
     }
-    if (receiptsAuthMethod.value === 'password') {
-      if (receiptsPassword.value === '') {
+    if (receiptsAuthMethod.value === 'password' || useSavedAccess) {
+      if (!useSavedAccess && receiptsPassword.value === '') {
         toast.error(t('databox.inbox.passwordRequired'))
         return
       }
-      finishReceiptsBatch(await dataBoxApi.downloadReceiptsBatchWithPassword(
-        environment.value,
-        receiptsUsername.value,
-        receiptsPassword.value,
-      ))
+      const access = await receiptsAccess.credentials(useSavedAccess, receiptsUsername.value, receiptsPassword.value)
+      if (!access || !isCurrent()) return
+      const result = await dataBoxApi.downloadReceiptsBatchWithPassword(environment.value, access)
+      if (!isCurrent()) return
+      finishReceiptsBatch(result)
       await loadAll()
       return
     }
@@ -1351,6 +1611,8 @@ async function downloadReceiptsBatch() {
   } catch (e) {
     toast.error(apiErrorMessage(e))
   } finally {
+    receiptsPassword.value = ''
+    receiptsAccess.state.confirmed = false
     receiptsBusy.value = false
   }
 }
@@ -1373,6 +1635,9 @@ async function pollMobileKeyStatus() {
 }
 
 async function pollInbox() {
+  if (saving.value) return
+  const useSavedAccess = inboxAuthMethod.value === 'saved'
+  const isCurrent = inboxAccess.captureScope()
   if (!inboxAcknowledged.value) {
     toast.error(t('databox.polling.ackRequired'))
     return
@@ -1387,20 +1652,19 @@ async function pollInbox() {
       await finishInboxPoll(await dataBoxApi.pollInbox(environment.value))
       return
     }
-    if (inboxUsername.value.trim() === '') {
+    if (!useSavedAccess && inboxUsername.value.trim() === '') {
       toast.error(t('databox.inbox.usernameRequired'))
       return
     }
-    if (inboxAuthMethod.value === 'password') {
-      if (inboxPassword.value === '') {
+    if (inboxAuthMethod.value === 'password' || useSavedAccess) {
+      if (!useSavedAccess && inboxPassword.value === '') {
         toast.error(t('databox.inbox.passwordRequired'))
         return
       }
-      await finishInboxPoll(await dataBoxApi.pollInboxWithPassword(
-        environment.value,
-        inboxUsername.value,
-        inboxPassword.value,
-      ))
+      const access = await inboxAccess.credentials(useSavedAccess, inboxUsername.value, inboxPassword.value)
+      if (!access || !isCurrent()) return
+      const result = await dataBoxApi.pollInboxWithPassword(environment.value, access)
+      if (isCurrent()) await finishInboxPoll(result)
       return
     }
     if (inboxAuthMethod.value === 'sms') {
@@ -1453,19 +1717,38 @@ async function pollInbox() {
   } catch (e) {
     toast.error(apiErrorMessage(e))
   } finally {
+    inboxPassword.value = ''
+    inboxAccess.state.confirmed = false
     saving.value = false
   }
 }
 
-async function changeEnvironment() {
+watch(inboxAuthMethod, next => {
+  resetInboxAuth()
+  inboxAcknowledged.value = false
+  rememberMobileCredential.value = false
+  inboxUsername.value = next === 'mobile_key' ? savedMobileCredential.value?.username ?? '' : ''
+}, { flush: 'sync' })
+
+watch(receiptsAuthMethod, next => {
+  resetReceiptsAuth()
+  receiptsUsername.value = next === 'mobile_key' ? savedMobileCredential.value?.username ?? '' : ''
+}, { flush: 'sync' })
+
+watch(inboxAccess.scope, () => {
   resetInboxAuth()
   resetReceiptsAuth()
+  savedMobileCredential.value = null
+  inboxAuthMethod.value = 'mobile_key'
+  receiptsAuthMethod.value = 'mobile_key'
+  inboxUsername.value = ''
   receiptsUsername.value = ''
   receiptsResult.value = null
-  inboxUsername.value = ''
-  savedMobileCredential.value = null
   rememberMobileCredential.value = false
   inboxAcknowledged.value = false
+}, { flush: 'sync' })
+
+async function changeEnvironment() {
   await loadAll()
 }
 
@@ -1518,14 +1801,19 @@ async function deleteRecipient(row: SubmissionRecipient) {
  * a ruční cesta zůstává beze změny.
  */
 const gatewayCapabilities = ref<IsdsGatewayCapability[] | null>(null)
-const gatewayBusyId = ref<number | null>(null)
 const gatewayNotice = ref<{ state: GatewaySessionState; message: string; messageId: string | null } | null>(null)
-const gatewayPreflight = ref<{ outboxId: number; start: GatewayStart } | null>(null)
 
 const gatewayAvailable = computed(() =>
   (gatewayCapabilities.value ?? []).some(r => r.environment === environment.value && r.available),
 )
 
+const tabIcons = {
+  access: 'key',
+  outbox: 'paperPlane',
+  inbox: 'inbox',
+  notices: 'bell',
+  recipients: 'user',
+} as const
 const tabs: Tab[] = ['access', 'outbox', 'inbox', 'notices', 'recipients']
 
 async function loadGatewayRegistrations() {
@@ -1563,30 +1851,6 @@ function resetRecipientForm() {
   recipientEditingDefault.value = false
 }
 
-/** Nabízí se jen tam, kde má smysl: připravené podání datovkou a zapnutá brána. */
-function canUseGateway(row: OutboxSubmission): boolean {
-  return gatewayAvailable.value && row.channel === 'isds' && row.dispatch_state === 'ready'
-}
-
-async function startGateway(row: OutboxSubmission) {
-  gatewayBusyId.value = row.id
-  try {
-    const start = await dataBoxApi.gatewayStart(row.id)
-    gatewayPreflight.value = { outboxId: row.id, start }
-  } catch (e) {
-    toast.error(apiErrorMessage(e))
-  } finally {
-    gatewayBusyId.value = null
-  }
-}
-
-function continueGateway() {
-  if (!gatewayPreflight.value) return
-  // Plná navigace, ne router: cíl je v perimetru ISDS a musí se z něj dát
-  // vrátit zpátky na naši návratovou adresu.
-  window.location.assign(gatewayPreflight.value.start.redirect_url)
-}
-
 /**
  * Návrat z ISDS. Volá se pro obě fáze; která to je, ví server ze stavu relace.
  *
@@ -1594,15 +1858,15 @@ function continueGateway() {
  * a obnovení stránky s ním v adrese by skončilo `SESSION_NOT_FOUND`.
  */
 async function handleGatewayReturn(): Promise<boolean> {
-  const params = new URLSearchParams(window.location.search)
+  const url = pageLocation(route)
+  const params = url.searchParams
   const appToken = params.get('appToken') ?? ''
   const sessionId = params.get('sessionId') ?? ''
   if (appToken === '' || sessionId === '') return false
 
   params.delete('appToken')
   params.delete('sessionId')
-  const query = params.toString()
-  window.history.replaceState({}, '', window.location.pathname + (query === '' ? '' : '?' + query))
+  replacePageLocation(router, url)
 
   tab.value = 'outbox'
   try {
@@ -1612,14 +1876,14 @@ async function handleGatewayReturn(): Promise<boolean> {
     } catch (exception) {
       // Mzdová role nespravuje globální certifikát brány. Vrací-li obecný
       // callback jen 403, dokončí vlastní relaci pod payroll.submissions.
-      if (!isAxiosError(exception) || exception.response?.status !== 403) throw exception
+      if (auth.payrollModuleDisabled || !isAxiosError(exception) || exception.response?.status !== 403) throw exception
       result = await dataBoxApi.gatewayCompletePayroll(appToken, sessionId)
     }
     if (result.redirect_url) {
       // Koncept leží v datové schránce. Uživatel ho jde zkontrolovat
       // a schválit — teprve tím zpráva odejde.
       gatewayNotice.value = { state: result.state, message: result.message, messageId: null }
-      window.location.assign(result.redirect_url)
+      navigateFullPage(result.redirect_url)
 
       return true
     }
@@ -1643,8 +1907,8 @@ async function handleGatewayReturn(): Promise<boolean> {
 }
 
 onMounted(async () => {
-  const params = new URLSearchParams(window.location.search)
-  const requestedTab = params.get('tab')
+  const params = pageLocation(route).searchParams
+  const requestedTab = params.get('tab') ?? (inboxFromUrl ? 'inbox' : null)
   if (requestedTab && ['access', 'outbox', 'inbox', 'notices', 'recipients'].includes(requestedTab)) {
     tab.value = requestedTab as Tab
   }
@@ -1657,10 +1921,45 @@ onMounted(async () => {
   // Při odchodu na schvalovací obrazovku se stránka stejně opouští — načítat
   // zbytek by bylo zbytečné volání navíc.
   if (!returning || gatewayNotice.value?.state !== 'awaiting_approval') await loadAll()
+  // Odkaz na konkrétní podání (z daní nebo mezd) vede k jeho odeslání, ne
+  // jen k řádku v seznamu.
+  const focused = outbox.value.find(row => row.id === focusOutboxId.value)
+  if (focused && primaryAction(focused) === 'send') sendOpenFor.value = focused.id
+  // Bez výslovné záložky v adrese se otevřou Odchozí podání, když v nich něco
+  // čeká na odeslání nebo na doručenku — to je důvod, proč sem účetní jde.
+  if (!requestedTab && !returning && outboxNeedsAttention.value) tab.value = 'outbox'
 })
+
+const outboxNeedsAttention = computed(() => outbox.value.some(row =>
+  ['ready', 'sending', 'send_uncertain'].includes(String(row.dispatch_state))
+  || (String(row.dispatch_state) === 'sent' && row.receipt_document_id === null),
+))
 
 onUnmounted(clearMobileStatusTimer)
 onUnmounted(clearReceiptsTimer)
+
+/*
+ * Tichá obnova po změně v jiném okně: mzdové nebo daňové podání odeslané
+ * jinde přidá zprávu do odchozích, doručenka do příchozích. Obnovují se jen
+ * seznamy, ne přístup ani nastavení, takže rozepsané přihlášení zůstane.
+ * Během odesílání a jiných akcí se čeká, ať se řádek nepřepíše pod rukama.
+ */
+async function refreshLists() {
+  const [out, inb, unmatched] = await Promise.all([
+    dataBoxApi.outbox(environment.value, outboxPageSize, outboxOffset.value, outboxYear.value, outboxMonth.value),
+    dataBoxApi.browseInbox(environment.value, inboxBrowseParams()),
+    dataBoxApi.unmatchedReceipts(environment.value).catch(() => [] as InboxMessage[]),
+  ])
+  outbox.value = out.items
+  outboxTotal.value = out.total
+  outboxYears.value = out.years ?? []
+  applyInboxResult(inb)
+  unmatchedReceipts.value = unmatched
+  await loadNotices()
+}
+
+useWindowRefresh(refreshLists, () => !loading.value && !saving.value && !inboxLoading.value
+  && !receiptsBusy.value && !assignBusy.value && busyId.value === null && sendOpenFor.value === null)
 </script>
 
 <template>
@@ -1701,12 +2000,13 @@ onUnmounted(clearReceiptsTimer)
         v-for="key in tabs"
         :key="key"
         type="button"
-        class="cursor-pointer whitespace-nowrap px-3 py-2 text-sm font-medium border-b-2 -mb-px"
+        class="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap px-3 py-2 text-sm font-medium border-b-2 -mb-px"
         :class="tab === key
           ? 'border-primary-600 text-primary-700 dark:text-primary-300'
           : 'border-transparent text-neutral-500 hover:text-neutral-700'"
         @click="tab = key"
       >
+        <TabIcon :name="tabIcons[key]" />
         {{ t(`databox.tabs.${key}`) }}
         <span
           v-if="key === 'notices' && noticesNeedingAttention > 0"
@@ -1832,6 +2132,13 @@ onUnmounted(clearReceiptsTimer)
               <span>{{ t('databox.access.certificateFromFile') }}</span>
             </label>
           </div>
+          <p
+            v-if="sharedCertificates.length === 0"
+            class="mt-2 text-xs text-warning-700"
+            data-test="databox-shared-certificate-unavailable"
+          >
+            {{ t('databox.access.sharedCertificateEmpty') }}
+          </p>
         </fieldset>
 
         <div v-if="certSource === 'vault'" class="mt-3 grid gap-3 sm:grid-cols-2">
@@ -1848,11 +2155,8 @@ onUnmounted(clearReceiptsTimer)
               </option>
             </select>
           </label>
-          <p v-if="sharedCertificates.length === 0" class="text-sm text-neutral-500 sm:col-span-2">
-            {{ t('databox.access.sharedCertificateEmpty') }}
-          </p>
           <div
-            v-else-if="selectedSharedCertificate"
+            v-if="selectedSharedCertificate"
             class="text-xs text-neutral-500 sm:col-span-2"
             data-test="databox-shared-certificate-detail"
           >
@@ -1894,7 +2198,7 @@ onUnmounted(clearReceiptsTimer)
       </div>
 
       <!-- Jedno společné Uložit pro celou sekci -->
-      <div class="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 py-3">
+      <div class="sticky bottom-[var(--app-footer-height,0px)] flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 py-3">
         <button type="button" :class="btnFilled('primary')" :disabled="saving" @click="saveCredential">
           <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
@@ -1974,7 +2278,10 @@ onUnmounted(clearReceiptsTimer)
         class="rounded-lg border border-neutral-200 bg-surface p-4"
       >
         <h2 class="font-medium">{{ t('databox.receipts.title', { count: unmatchedReceipts.length }) }}</h2>
-        <p class="mb-3 text-sm text-neutral-500">{{ t('databox.receipts.intro') }}</p>
+        <details class="text-sm" data-test="databox-explain">
+          <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+          <p class="mt-1 text-sm text-neutral-500">{{ t('databox.receipts.intro') }}</p>
+        </details>
         <div v-for="m in unmatchedReceipts" :key="m.id" class="border-t border-neutral-100 py-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="min-w-0">
@@ -2020,6 +2327,19 @@ onUnmounted(clearReceiptsTimer)
       </div>
 
       <div class="flex flex-wrap gap-2">
+        <button
+          v-if="receiptsAwaiting.length"
+          type="button"
+          class="whitespace-nowrap"
+          :class="btnFilled('primary')"
+          data-test="outbox-receipts-batch-jump"
+          @click="scrollToReceiptsBatch"
+        >
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" />
+          </svg>
+          {{ t('databox.outbox.receiptsBatch.title') }} ({{ receiptsAwaiting.length }})
+        </button>
         <button type="button" :class="btnOutline('neutral')" :disabled="saving" @click="openReceiptPicker(null)">
           <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" />
@@ -2051,38 +2371,6 @@ onUnmounted(clearReceiptsTimer)
         <button type="button" :class="[btnOutlineSm('neutral'), 'mt-2']" @click="gatewayNotice = null">
           {{ t('common.close') }}
         </button>
-      </div>
-
-      <!-- Přihlašovací instrukce musí uživatel vidět ještě PŘED odchodem do
-           ISDS. Server je vrací podle doložené politiky registrace; klient je
-           nesmí zahodit ani sám slibovat konkrétní metodu přihlášení. -->
-      <div
-        v-if="gatewayPreflight"
-        class="rounded-lg border border-primary-500/40 bg-primary-50 p-4 text-sm text-primary-900"
-        data-test="gateway-preflight"
-      >
-        <div class="font-medium">{{ t('databox.gateway.preflightTitle') }}</div>
-        <p class="mt-1">{{ gatewayPreflight.start.login_guidance }}</p>
-        <p class="mt-2 text-xs">
-          {{ t('databox.gateway.credentialsStayInIsds') }}
-        </p>
-        <p v-if="!gatewayPreflight.start.login_policy_documented" class="mt-2 text-xs text-warning-800 dark:text-warning-200">
-          {{ t('databox.gateway.methodsByIsds') }}
-        </p>
-        <p class="mt-2 text-xs">
-          {{ t('databox.gateway.expiresAt', { value: gatewayPreflight.start.expires_at }) }}
-        </p>
-        <div class="mt-3 flex flex-wrap gap-2">
-          <button type="button" :class="btnFilled('primary')" @click="continueGateway">
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.send" />
-            </svg>
-            {{ t('databox.gateway.continueToIsds') }}
-          </button>
-          <button type="button" :class="btnOutline('neutral')" @click="gatewayPreflight = null">
-            {{ t('common.cancel') }}
-          </button>
-        </div>
       </div>
 
       <EmptyState v-if="!loading && outbox.length === 0" icon="send" :title="t('databox.outbox.empty')" />
@@ -2121,15 +2409,22 @@ onUnmounted(clearReceiptsTimer)
             <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="dispatchTone(row.dispatch_state)">
               {{ t(`databox.dispatch.${row.dispatch_state}`) }}
             </span>
-            <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="acceptanceTone(row.acceptance_state)">
-              {{ t(`databox.acceptance.${row.acceptance_state}`) }}
+            <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="outboxAcceptanceTone(row)" data-test="outbox-acceptance">
+              {{ outboxAcceptanceLabel(row) }}
             </span>
           </div>
         </div>
 
         <!-- Věta, podle které se dá jednat -->
         <p
-          v-if="row.dispatch_state === 'delivered' && row.acceptance_state === 'unknown'"
+          v-if="settledByDelivery(row)"
+          class="mt-3 rounded-md bg-neutral-50 p-2 text-sm text-neutral-600"
+          data-test="outbox-settled-by-delivery"
+        >
+          {{ t('databox.outbox.settledByDelivery') }}
+        </p>
+        <p
+          v-else-if="row.dispatch_state === 'delivered' && row.acceptance_state === 'unknown'"
           class="mt-3 rounded-md bg-neutral-50 p-2 text-sm text-neutral-600"
         >
           {{ t('databox.outbox.deliveredNotProcessed') }}
@@ -2216,7 +2511,7 @@ onUnmounted(clearReceiptsTimer)
           <span v-if="row.receipt_matched_by">
             ({{ t(`databox.receipts.matchedBy.${row.receipt_matched_by}`) }})
           </span>
-          — {{ t('databox.outbox.receiptUnverified') }}
+          - {{ t('databox.outbox.receiptUnverified') }}
         </p>
         <p v-else-if="row.dispatch_mode === 'manual'" class="mt-3 text-sm text-neutral-500">
           {{ t('databox.outbox.manualDispatch') }}
@@ -2229,115 +2524,16 @@ onUnmounted(clearReceiptsTimer)
           {{ t('databox.outbox.validationFailed') }}
         </p>
 
-        <!--
-          Odeslání Mobilním klíčem. Kód je „komunikační kód" z portálu ISDS,
-          tedy samostatný kód pro přístup aplikace — NENÍ to heslo do datovky.
-        -->
-        <!-- Přihlášení jménem a heslem pro jedno odeslání. -->
         <div
-          v-if="passwordOutboxFor === row.id"
+          v-if="sendOpenFor === row.id && primaryAction(row) === 'send'"
           class="mt-3 rounded-md border border-primary-200 bg-primary-50/40 p-3"
-          data-test="outbox-password-form"
+          data-test="outbox-send-methods"
         >
-          <p class="text-sm text-neutral-700">{{ t('databox.outbox.passwordSend.intro') }}</p>
-          <p
-            v-if="environment === 'test'"
-            class="mt-2 rounded-md border border-warning-200 bg-warning-50 p-2 text-xs text-warning-800"
-          >
-            {{ t('databox.outbox.mobileKey.testEnvironmentWarning') }}
-          </p>
-          <div class="mt-3 grid gap-3 sm:grid-cols-2">
-            <label class="block">
-              <span class="text-sm font-medium">{{ t('databox.outbox.passwordSend.username') }}</span>
-              <input v-model="passwordOutboxUsername" type="text" maxlength="128" autocomplete="off" class="form-input mt-1 w-full" />
-            </label>
-            <label class="block">
-              <span class="text-sm font-medium">{{ t('databox.outbox.passwordSend.password') }}</span>
-              <input v-model="passwordOutboxPassword" type="password" maxlength="512" autocomplete="off" class="form-input mt-1 w-full" />
-            </label>
-          </div>
-          <div class="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              :class="btnFilled('primary')"
-              :disabled="busyId === row.id || passwordOutboxUsername.trim() === '' || passwordOutboxPassword === ''"
-              data-test="outbox-password-submit"
-              @click="submitPasswordOutbox(row)"
-            >
-              {{ t('databox.outbox.passwordSend.submit') }}
-            </button>
-            <button type="button" :class="btnOutline('neutral')" :disabled="busyId === row.id" @click="closePasswordOutbox">
-              {{ t('common.cancel') }}
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-if="mobileOutboxFor === row.id"
-          class="mt-3 rounded-md border border-primary-200 bg-primary-50/40 p-3"
-          data-test="outbox-mobile-key-form"
-        >
-          <p class="text-sm text-neutral-700">{{ t('databox.outbox.mobileKey.intro') }}</p>
-          <!--
-            Testovací ISDS má vlastní účty. Bez tohohle upozornění vypadalo
-            odmítnutí ostrého přihlášení jako překlep v kódu a účetní ho
-            přepisovala dokola.
-          -->
-          <p
-            v-if="environment === 'test'"
-            class="mt-2 rounded-md border border-warning-200 bg-warning-50 p-2 text-xs text-warning-800"
-            data-test="outbox-mobile-key-test-warning"
-          >
-            {{ t('databox.outbox.mobileKey.testEnvironmentWarning') }}
-          </p>
-          <div v-if="mobileOutboxFlow === ''" class="mt-3 grid gap-3 sm:grid-cols-2">
-            <label class="block">
-              <span class="text-sm font-medium">{{ t('databox.outbox.mobileKey.username') }}</span>
-              <input v-model="mobileOutboxUsername" type="text" maxlength="128" autocomplete="off" class="form-input mt-1 w-full" />
-            </label>
-            <label class="block">
-              <span class="text-sm font-medium">{{ t('databox.outbox.mobileKey.code') }}</span>
-              <input v-model="mobileOutboxCode" type="password" maxlength="512" autocomplete="off" class="form-input mt-1 w-full" />
-              <span class="mt-1 block text-xs text-neutral-500">{{ t('databox.outbox.mobileKey.codeHint') }}</span>
-            </label>
-          </div>
-          <label
-            v-if="mobileOutboxFlow === '' && savedMobileCredential?.saved"
-            class="mt-3 flex items-center gap-2 text-sm"
-          >
-            <input v-model="mobileOutboxUseSaved" type="checkbox" />
-            {{ t('databox.outbox.mobileKey.useSaved') }}
-          </label>
-          <!-- Totéž zapamatování jako u příchozích zpráv: jeden trezor na firmu,
-               uživatele a prostředí, ne zvlášť pro každý směr. -->
-          <label
-            v-if="mobileOutboxFlow === '' && !mobileOutboxUseSaved"
-            class="mt-3 flex items-center gap-2 text-sm"
-          >
-            <input
-              v-model="rememberMobileOutboxCredential"
-              type="checkbox"
-              data-test="outbox-remember-credential"
-            >
-            <span>{{ t('databox.inbox.rememberMobileCredential') }}</span>
-          </label>
-          <p v-if="mobileOutboxStatus" class="mt-3 text-sm text-neutral-700" data-test="outbox-mobile-key-status">
-            {{ mobileOutboxStatus }}
-          </p>
-          <div class="mt-3 flex flex-wrap gap-2">
-            <button
-              v-if="mobileOutboxFlow === ''"
-              type="button"
-              :class="btnFilled('primary')"
-              :disabled="busyId === row.id"
-              @click="startMobileOutbox(row)"
-            >
-              {{ t('databox.outbox.mobileKey.request') }}
-            </button>
-            <button type="button" :class="btnOutline('neutral')" @click="closeMobileOutbox()">
-              {{ t('common.cancel') }}
-            </button>
-          </div>
+          <IsdsSendMethods
+            :outbox-id="row.id"
+            :environment="environment"
+            @sent="onOutboxSent"
+          />
         </div>
 
         <!-- „Odeslal jsem to" — ID zprávy je přesný identifikátor, ne formalita. -->
@@ -2371,81 +2567,28 @@ onUnmounted(clearReceiptsTimer)
         </div>
 
         <div class="mt-3 flex flex-wrap gap-2">
-          <!-- Připraví koncept v datové schránce. NEODESÍLÁ — odeslání je
-               právní úkon a potvrzuje ho uživatel přímo v ISDS. -->
           <button
-            v-if="primaryAction(row) === 'gateway'"
+            v-if="primaryAction(row) === 'send'"
             type="button"
+            class="whitespace-nowrap"
             :class="btnFilled('primary')"
-            :disabled="gatewayBusyId === row.id || busyId === row.id"
-            @click="startGateway(row)"
+            :disabled="busyId === row.id"
+            :aria-expanded="sendOpenFor === row.id"
+            data-test="outbox-send"
+            @click="toggleSend(row)"
           >
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.send" />
+              <path stroke-linecap="round" stroke-linejoin="round" :d="sendOpenFor === row.id ? ICONS.x : ICONS.send" />
             </svg>
-            {{ t('databox.gateway.prepare') }}
+            {{ sendOpenFor === row.id ? t('databox.outbox.sendHide') : t('databox.outbox.send') }}
           </button>
           <button
-            v-if="canUseGateway(row) && markSentFor !== row.id"
+            v-if="primaryAction(row) === 'send' && markSentFor !== row.id"
             type="button"
+            class="whitespace-nowrap"
             :class="btnOutline('neutral')"
             :disabled="busyId === row.id"
-            @click="startMarkSent(row)"
-          >
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
-            </svg>
-            {{ t('databox.outbox.markSent') }}
-          </button>
-          <!--
-            Odeslat smí každá metoda, kterou umí i čtení. Dřív tu stál jen
-            Mobilní klíč, i když ISDS relaci naváže stejně jménem a heslem —
-            účetní bez Mobilního klíče zprávu připravila a odeslat nemohla.
-          -->
-          <button
-            v-if="primaryAction(row) === 'markSent' && passwordOutboxFor !== row.id && mobileOutboxFor !== row.id"
-            type="button"
-            :class="btnOutline('primary')"
-            :disabled="busyId === row.id"
-            data-test="outbox-password-send"
-            @click="openPasswordOutbox(row)"
-          >
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" />
-            </svg>
-            {{ t('databox.outbox.passwordSend.action') }}
-          </button>
-          <button
-            v-if="primaryAction(row) === 'markSent' && currentCredential?.auth_mode === 'certificate'"
-            type="button"
-            :class="btnOutline('primary')"
-            :disabled="busyId === row.id"
-            data-test="outbox-certificate-send"
-            @click="sendWithCertificate(row)"
-          >
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.badgeCheck" />
-            </svg>
-            {{ t('databox.outbox.certificateSend.action') }}
-          </button>
-          <button
-            v-if="primaryAction(row) === 'markSent' && mobileOutboxFor !== row.id"
-            type="button"
-            :class="btnFilled('primary')"
-            :disabled="busyId === row.id"
-            data-test="outbox-mobile-key"
-            @click="openMobileOutbox(row)"
-          >
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
-            </svg>
-            {{ t('databox.outbox.mobileKey.action') }}
-          </button>
-          <button
-            v-if="primaryAction(row) === 'markSent' && markSentFor !== row.id"
-            type="button"
-            :class="btnFilled('primary')"
-            :disabled="busyId === row.id"
+            data-test="outbox-mark-sent"
             @click="startMarkSent(row)"
           >
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -2478,6 +2621,19 @@ onUnmounted(clearReceiptsTimer)
             {{ t('databox.outbox.uploadReceipt') }}
           </button>
           <button
+            v-if="receiptsAwaiting.some(item => item.id === row.id) && receiptsAccess.state.choices.some(
+              choice => !row.isds_sender_box_id || choice.box_id === row.isds_sender_box_id
+            )"
+            type="button"
+            :class="btnOutline('neutral')"
+            :disabled="busyId === row.id"
+            data-test="outbox-saved-receipt"
+            @click="toggleReceiptRow(row.id)"
+          >
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            {{ t('databox.savedAccess.downloadReceipt') }}
+          </button>
+          <button
             v-if="primaryAction(row) === 'confirm'"
             type="button"
             :class="btnFilled('success')"
@@ -2494,7 +2650,7 @@ onUnmounted(clearReceiptsTimer)
             type="button"
             :class="btnFilled('warning')"
             :disabled="busyId === row.id"
-            @click="resolveUncertain(row)"
+            @click="toggleResolve(row)"
           >
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.search" />
@@ -2537,6 +2693,24 @@ onUnmounted(clearReceiptsTimer)
           </button>
         </div>
 
+        <div v-if="resolveRowId === row.id" class="mt-3 rounded-md border border-neutral-200 p-3">
+          <IsdsSavedAccessPicker :access="resolveAccess" :box-id="row.isds_sender_box_id" :disabled="busyId === row.id" />
+          <p v-if="!resolveAccess.state.choices.some(choice => choice.box_id === row.isds_sender_box_id)" class="mt-2 text-sm text-neutral-600">
+            {{ t('databox.savedAccess.resolveBox', { box: row.isds_sender_box_id }) }}
+          </p>
+          <button type="button" :class="[btnFilled('warning'), 'mt-3']" :disabled="busyId === row.id || !canUseResolveAccess" data-test="outbox-resolve-saved-submit" @click="resolveWithSavedAccess(row)">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.search" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            {{ t('databox.outbox.resolve') }}
+          </button>
+        </div>
+        <div v-if="receiptRowId === row.id" class="mt-3 rounded-md border border-neutral-200 p-3">
+          <IsdsSavedAccessPicker :access="receiptRowAccess" :box-id="row.isds_sender_box_id" :disabled="busyId === row.id" />
+          <button type="button" :class="[btnFilled('primary'), 'mt-3']" :disabled="busyId === row.id || !canUseReceiptRowAccess" data-test="outbox-receipt-saved-submit" @click="fetchReceiptWithSavedAccess(row)">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            {{ t('databox.savedAccess.downloadReceipt') }}
+          </button>
+        </div>
+
         <div v-if="expanded === row.id" class="mt-3 overflow-x-auto">
           <table class="w-full text-sm">
             <thead>
@@ -2570,22 +2744,25 @@ onUnmounted(clearReceiptsTimer)
         data-test="outbox-receipts-batch"
       >
         <h2 class="font-medium text-neutral-900">{{ t('databox.outbox.receiptsBatch.title') }}</h2>
-        <p class="mt-1 text-sm text-neutral-500">{{ t('databox.outbox.receiptsBatch.intro') }}</p>
+        <details class="text-sm" data-test="databox-explain">
+          <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+          <p class="mt-1 text-sm text-neutral-500">{{ t('databox.outbox.receiptsBatch.intro') }}</p>
+        </details>
         <p class="mt-2 text-sm font-medium text-neutral-700" data-test="outbox-receipts-batch-count">
           {{ t('databox.outbox.receiptsBatch.waiting', { count: receiptsAwaiting.length }) }}
         </p>
 
         <div class="mt-4 grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
           <label
-            v-for="method in (['mobile_key', 'password', 'sms', 'certificate'] as InboxAuthMethod[])"
+            v-for="method in receiptsAuthMethods"
             :key="method"
             class="flex min-w-0 cursor-pointer gap-3 rounded-lg border p-3"
             :class="receiptsAuthMethod === method ? 'border-primary-500 bg-primary-50' : 'border-neutral-200 bg-surface'"
           >
-            <input v-model="receiptsAuthMethod" type="radio" :value="method" class="mt-0.5" />
+            <input v-model="receiptsAuthMethod" type="radio" :value="method" class="mt-0.5" :disabled="receiptsBusy" />
             <span class="min-w-0 break-words">
-              <span class="block text-sm font-medium text-neutral-900">{{ t(`databox.inbox.auth.${method}.title`) }}</span>
-              <span class="mt-1 block text-xs text-neutral-500">{{ t(`databox.inbox.auth.${method}.description`) }}</span>
+              <span class="block text-sm font-medium text-neutral-900">{{ inboxMethodText(method, 'title') }}</span>
+              <span class="mt-1 block text-xs text-neutral-500">{{ inboxMethodText(method, 'description') }}</span>
               <span v-if="method === 'certificate' && !currentCredential" class="mt-1 block text-xs text-warning-700 dark:text-warning-300">
                 {{ t('databox.inbox.certificateMissing') }}
               </span>
@@ -2600,8 +2777,14 @@ onUnmounted(clearReceiptsTimer)
           {{ t('databox.outbox.mobileKey.testEnvironmentWarning') }}
         </p>
 
+        <IsdsSavedAccessPicker
+          v-if="receiptsAuthMethod === 'saved'"
+          class="mt-4"
+          :access="receiptsAccess"
+          :disabled="receiptsBusy"
+        />
         <div
-          v-if="receiptsAuthMethod !== 'certificate' && !(receiptsAuthMethod === 'sms' && receiptsSmsFlowToken)"
+          v-else-if="receiptsAuthMethod !== 'certificate' && !(receiptsAuthMethod === 'sms' && receiptsSmsFlowToken)"
           class="mt-4 grid gap-3 sm:grid-cols-2"
         >
           <label class="block">
@@ -2632,6 +2815,11 @@ onUnmounted(clearReceiptsTimer)
             <span class="mt-1 block text-xs text-neutral-500">{{ t('databox.inbox.communicationCodeHint') }}</span>
           </label>
         </div>
+
+        <label v-if="receiptsAuthMethod === 'password'" class="mt-3 flex items-center gap-2 text-sm">
+          <input v-model="receiptsAccess.state.remember" type="checkbox" :disabled="receiptsBusy" data-test="isds-remember-access">
+          <span>{{ t('databox.savedAccess.remember') }}</span>
+        </label>
 
         <!-- Uložený přístup je jeden trezor na firmu, uživatele a prostředí.
              Dávka ho jen používá; zapomenout ho jde tam, kde se ukládá. -->
@@ -2672,7 +2860,7 @@ onUnmounted(clearReceiptsTimer)
           <button
             type="button"
             :class="btnFilled('primary')"
-            :disabled="receiptsBusy || receiptsFlowToken !== '' || (receiptsAuthMethod === 'certificate' && !currentCredential)"
+            :disabled="receiptsBusy || receiptsFlowToken !== '' || (receiptsAuthMethod === 'certificate' && !currentCredential) || (receiptsAuthMethod === 'saved' && !canUseReceiptsSavedAccess)"
             data-test="outbox-receipts-batch-submit"
             @click="downloadReceiptsBatch"
           >
@@ -2737,37 +2925,6 @@ onUnmounted(clearReceiptsTimer)
 
     <!-- ─────────────── Příchozí ─────────────── -->
     <section v-else-if="tab === 'inbox'" class="space-y-4">
-      <PeriodFilterBar
-        :year="inboxYear"
-        :month="inboxMonth"
-        :years="inboxYears"
-        :total="inboxTotal"
-        @update:year="applyInboxPeriod({ year: $event })"
-        @update:month="applyInboxPeriod({ month: $event })"
-      />
-      <div class="min-w-0 rounded-lg border border-neutral-200 bg-surface p-4 shadow-sm">
-        <h2 class="font-medium text-neutral-900">{{ t('databox.inbox.archive.title') }}</h2>
-        <p class="mt-1 text-sm text-neutral-500">{{ t('databox.inbox.archive.description') }}</p>
-        <div class="mt-4 flex flex-wrap items-end gap-3">
-          <label class="min-w-[16rem] flex-1">
-            <span class="mb-1 block text-sm font-medium">{{ t('databox.inbox.archive.folder') }}</span>
-            <select v-model="selectedInboxArchiveFolderId" class="form-select w-full" data-test="inbox-archive-folder">
-              <option value="">{{ t('databox.inbox.archive.root') }}</option>
-              <option v-for="folder in inboxArchiveFolderOptions" :key="folder.id" :value="folder.id">
-                {{ folder.label }}
-              </option>
-            </select>
-          </label>
-          <button type="button" :class="btnOutline('primary')" :disabled="saving" data-test="inbox-archive-save" @click="saveInboxArchiveFolder">
-            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
-            </svg>
-            {{ t('databox.inbox.archive.save') }}
-          </button>
-        </div>
-        <p class="mt-2 text-xs text-neutral-500">{{ t('databox.inbox.archive.pathHint') }}</p>
-      </div>
-
       <!-- Prázdno vs. porucha musí být rozlišitelné na první pohled -->
       <div
         v-if="pollState && pollState.consecutive_failures > 0"
@@ -2782,66 +2939,21 @@ onUnmounted(clearReceiptsTimer)
         {{ t('databox.inbox.lastOkAt', { at: formatUtcDateTime(pollState.last_ok_at) }) }}
       </div>
 
-      <div class="flex flex-wrap gap-2">
-        <button type="button" :class="btnOutline('neutral')" :disabled="saving" @click="refreshDelivery">
-          {{ t('databox.delivery.refresh') }}
-        </button>
-      </div>
-      <p class="text-sm text-neutral-500">{{ t('databox.delivery.explain') }}</p>
-      <p class="text-sm text-neutral-500">
-        {{ t('databox.inbox.manualOnly') }}
-      </p>
-
-      <div class="rounded-lg border border-neutral-200 bg-surface p-4 shadow-sm">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0">
-            <h2 class="font-medium text-neutral-900">{{ t('databox.inbox.privacy.title') }}</h2>
-            <p class="mt-1 max-w-4xl text-sm text-neutral-500">{{ t('databox.inbox.privacy.description') }}</p>
-          </div>
-          <div class="flex flex-wrap gap-2" data-test="inbox-visibility">
-            <button
-              type="button"
-              :class="inboxVisibility === 'active' ? btnFilled('primary') : btnOutline('neutral')"
-              :disabled="loading"
-              data-test="inbox-visibility-active"
-              @click="setInboxVisibility('active')"
-            >
-              <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" />
-              </svg>
-              {{ t('databox.inbox.privacy.active') }}
-            </button>
-            <button
-              type="button"
-              :class="inboxVisibility === 'hidden' ? btnFilled('primary') : btnOutline('neutral')"
-              :disabled="loading"
-              data-test="inbox-visibility-hidden"
-              @click="setInboxVisibility('hidden')"
-            >
-              <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
-              </svg>
-              {{ t('databox.inbox.privacy.hiddenList') }}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div class="min-w-0 rounded-lg border border-neutral-200 bg-surface p-4 shadow-sm">
-        <h2 class="font-medium text-neutral-900">{{ t('databox.inbox.authTitle') }}</h2>
+      <details :open="Boolean(smsFlowToken || mobileFlowToken)" class="min-w-0 rounded-lg border border-neutral-200 bg-surface px-4 py-3 shadow-sm" data-test="inbox-fetch-details">
+        <summary class="cursor-pointer font-medium text-neutral-900">{{ t('databox.inbox.openFetch') }}</summary>
         <p class="mt-1 text-sm text-neutral-500">{{ t('databox.inbox.authIntro') }}</p>
 
         <div class="mt-4 grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
           <label
-            v-for="method in (['mobile_key', 'password', 'sms', 'certificate'] as InboxAuthMethod[])"
+            v-for="method in inboxAuthMethods"
             :key="method"
             class="flex min-w-0 cursor-pointer gap-3 rounded-lg border p-3"
             :class="inboxAuthMethod === method ? 'border-primary-500 bg-primary-50' : 'border-neutral-200 bg-surface'"
           >
-            <input v-model="inboxAuthMethod" type="radio" :value="method" class="mt-0.5" />
+            <input v-model="inboxAuthMethod" type="radio" :value="method" class="mt-0.5" :disabled="saving" />
             <span class="min-w-0 break-words">
-              <span class="block text-sm font-medium text-neutral-900">{{ t(`databox.inbox.auth.${method}.title`) }}</span>
-              <span class="mt-1 block text-xs text-neutral-500">{{ t(`databox.inbox.auth.${method}.description`) }}</span>
+              <span class="block text-sm font-medium text-neutral-900">{{ inboxMethodText(method, 'title') }}</span>
+              <span class="mt-1 block text-xs text-neutral-500">{{ inboxMethodText(method, 'description') }}</span>
               <span v-if="method === 'certificate' && !currentCredential" class="mt-1 block text-xs text-warning-700 dark:text-warning-300">
                 {{ t('databox.inbox.certificateMissing') }}
               </span>
@@ -2849,8 +2961,14 @@ onUnmounted(clearReceiptsTimer)
           </label>
         </div>
 
+        <IsdsSavedAccessPicker
+          v-if="inboxAuthMethod === 'saved'"
+          class="mt-4"
+          :access="inboxAccess"
+          :disabled="saving"
+        />
         <div
-          v-if="inboxAuthMethod !== 'certificate' && !(inboxAuthMethod === 'sms' && smsFlowToken)"
+          v-else-if="inboxAuthMethod !== 'certificate' && !(inboxAuthMethod === 'sms' && smsFlowToken)"
           class="mt-4 grid gap-3 sm:grid-cols-2"
         >
           <label class="block">
@@ -2873,6 +2991,11 @@ onUnmounted(clearReceiptsTimer)
             <span class="mt-1 block text-xs text-neutral-500">{{ t('databox.inbox.communicationCodeHint') }}</span>
           </label>
         </div>
+
+        <label v-if="inboxAuthMethod === 'password'" class="mt-3 flex items-center gap-2 text-sm">
+          <input v-model="inboxAccess.state.remember" type="checkbox" :disabled="saving" data-test="isds-remember-access">
+          <span>{{ t('databox.savedAccess.remember') }}</span>
+        </label>
 
         <div v-if="inboxAuthMethod === 'mobile_key'" class="mt-3 flex flex-wrap items-center gap-3 text-sm">
           <label v-if="!savedMobileCredential?.saved || mobileCommunicationCode" class="flex items-center gap-2">
@@ -2915,7 +3038,7 @@ onUnmounted(clearReceiptsTimer)
         </div>
 
         <label class="mt-4 flex gap-3 rounded-lg border border-warning-500/50 bg-warning-50 p-3 text-sm text-warning-900 dark:text-warning-100">
-          <input v-model="inboxAcknowledged" type="checkbox" class="mt-0.5" />
+          <input v-model="inboxAcknowledged" type="checkbox" class="mt-0.5" :disabled="saving" data-test="inbox-poll-acknowledge" />
           <span>{{ t('databox.polling.acknowledge') }}</span>
         </label>
 
@@ -2923,7 +3046,8 @@ onUnmounted(clearReceiptsTimer)
           <button
             type="button"
             :class="btnFilled('primary')"
-            :disabled="saving || mobileFlowToken !== '' || (inboxAuthMethod === 'certificate' && !currentCredential)"
+            :disabled="saving || mobileFlowToken !== '' || (inboxAuthMethod === 'certificate' && !currentCredential) || (inboxAuthMethod === 'saved' && !canUseInboxSavedAccess)"
+            data-test="inbox-poll-submit"
             @click="pollInbox"
           >
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -2936,315 +3060,769 @@ onUnmounted(clearReceiptsTimer)
                 : t('databox.inbox.fetchOnce') }}
           </button>
         </div>
-      </div>
+      </details>
 
-      <EmptyState v-if="!loading && inbox.length === 0" icon="inbox" :title="t('databox.inbox.empty')" />
+      <!--
+        Přehled zpráv: kategorie vlevo (na mobilu řada odznaků nad seznamem),
+        filtry, hledání a řazení nad seznamem. Stav filtrů je v URL.
+      -->
+      <div class="grid gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]" data-test="inbox-browser">
+        <aside v-if="inboxSupportsCategories" class="min-w-0">
+          <InboxCategoryNav
+            :categories="inboxCategories"
+            :counts="inboxFacets?.categories ?? []"
+            :selected="inboxFilters.category"
+            :can-manage="true"
+            @select="applyInboxFilters({ category: $event })"
+            @manage="categoryManagerOpen = true"
+          />
+        </aside>
 
-      <div v-if="inbox.length" class="space-y-3 md:hidden" data-test="inbox-mobile-list">
-        <article
-          v-for="m in inbox"
-          :key="m.id"
-          class="rounded-lg border border-neutral-200 bg-surface p-4"
-          data-test="inbox-mobile-card"
-        >
-          <div class="flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <h3 class="break-words font-medium">{{ m.subject ?? '—' }}</h3>
-              <p class="mt-1 break-words text-sm text-neutral-500">
-                {{ m.sender_name ?? m.sender_box_id ?? '—' }}
-              </p>
-            </div>
-            <span
-              class="shrink-0 rounded-full px-2 py-0.5 text-xs"
-              :class="m.classification === 'unclassified'
-                ? 'bg-neutral-100 text-neutral-600'
-                : 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'"
+        <div class="min-w-0 space-y-3" :class="inboxSupportsCategories ? '' : 'lg:col-span-2'">
+          <PeriodFilterBar
+            :year="inboxYear"
+            :month="inboxMonth"
+            :years="inboxYears"
+            :total="inboxTotal"
+            @update:year="applyInboxPeriod({ year: $event })"
+            @update:month="applyInboxPeriod({ month: $event })"
+          />
+
+          <FilterBar
+            :active-count="inboxActiveFilterCount"
+            :chips="inboxFilterChips"
+            @clear="clearInboxFilter"
+            @clear-all="clearAllInboxFilters"
+          >
+            <template #primary>
+              <form class="relative min-w-56 flex-1" role="search" @submit.prevent="submitInboxSearch">
+                <svg
+                  class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400"
+                  fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"
+                >
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.search" />
+                </svg>
+                <input
+                  v-model="inboxSearchDraft"
+                  type="search"
+                  maxlength="200"
+                  :placeholder="t('databox.inboxBrowse.searchPlaceholder')"
+                  :aria-label="t('databox.inboxBrowse.search')"
+                  class="h-9 w-full rounded-md border border-neutral-300 bg-surface pl-9 pr-3 text-sm"
+                  data-test="inbox-search"
+                  @search="submitInboxSearch"
+                  @blur="submitInboxSearch"
+                />
+              </form>
+            </template>
+
+            <template v-if="inboxSupportsCategories">
+              <select
+                :value="inboxFilters.sender ?? ''"
+                class="h-9 max-w-[16rem] rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+                :aria-label="t('databox.inboxBrowse.filters.sender')"
+                data-test="inbox-filter-sender"
+                @change="onInboxSelect('sender', $event)"
+              >
+                <option value="">{{ t('databox.inboxBrowse.filters.anySender') }}</option>
+                <option v-for="sender in inboxSenders" :key="sender.box_id" :value="sender.box_id">
+                  {{ sender.name ?? sender.box_id }} ({{ sender.count }})
+                </option>
+              </select>
+              <select
+                :value="inboxFilters.type ?? ''"
+                class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+                :aria-label="t('databox.inboxBrowse.filters.type')"
+                data-test="inbox-filter-type"
+                @change="onInboxSelect('type', $event)"
+              >
+                <option value="">{{ t('databox.inboxBrowse.filters.anyType') }}</option>
+                <option v-for="type in inboxClassificationOptions" :key="type" :value="type">
+                  {{ t(`databox.classification.${type}`) }} ({{ inboxFacets?.classifications[type] ?? 0 }})
+                </option>
+              </select>
+              <select
+                :value="inboxFilters.direction ?? ''"
+                class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+                :aria-label="t('databox.inboxBrowse.filters.direction')"
+                data-test="inbox-filter-direction"
+                @change="onInboxSelect('direction', $event)"
+              >
+                <option value="">{{ t('databox.inboxBrowse.filters.anyDirection') }}</option>
+                <option value="received">{{ t('databox.inboxBrowse.filters.received') }} ({{ inboxFacets?.directions.received ?? 0 }})</option>
+                <option value="sent">{{ t('databox.inboxBrowse.filters.sent') }} ({{ inboxFacets?.directions.sent ?? 0 }})</option>
+              </select>
+              <select
+                :value="inboxFilters.read ?? ''"
+                class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+                :aria-label="t('databox.inboxBrowse.filters.read')"
+                data-test="inbox-filter-read"
+                @change="onInboxSelect('read', $event)"
+              >
+                <option value="">{{ t('databox.inboxBrowse.filters.anyRead') }}</option>
+                <option value="unread">{{ t('databox.inboxBrowse.filters.unread') }} ({{ inboxFacets?.unread ?? 0 }})</option>
+                <option value="read">{{ t('databox.inboxBrowse.filters.readOnly') }}</option>
+              </select>
+              <label class="inline-flex h-9 items-center gap-2 whitespace-nowrap text-sm">
+                <input
+                  type="checkbox"
+                  :checked="inboxFilters.attachments"
+                  data-test="inbox-filter-attachments"
+                  @change="applyInboxFilters({ attachments: ($event.target as HTMLInputElement).checked })"
+                />
+                {{ t('databox.inboxBrowse.filters.attachments') }}
+              </label>
+              <label class="inline-flex items-center gap-2 whitespace-nowrap text-sm md:hidden">
+                <span class="text-neutral-500">{{ t('databox.inboxBrowse.filters.sort') }}</span>
+                <select
+                  :value="inboxFilters.sort"
+                  class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+                  data-test="inbox-sort"
+                  @change="onInboxSortSelect"
+                >
+                  <option v-for="key in (['delivered', 'sender', 'subject', 'category'] as InboxSort[])" :key="key" :value="key">
+                    {{ t(`databox.inboxBrowse.sort.${key}`) }}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :title="t(`databox.inboxBrowse.order.${inboxFilters.order}`)"
+                  @click="toggleInboxSortColumn(inboxFilters.sort)"
+                >
+                  {{ inboxFilters.order === 'asc' ? '▲' : '▼' }}
+                </button>
+              </label>
+            </template>
+
+            <template #actions>
+              <div class="flex flex-wrap gap-2" data-test="inbox-visibility">
+                <button
+                  type="button"
+                  :class="[inboxVisibility === 'active' ? btnFilled('primary') : btnOutline('neutral'), 'whitespace-nowrap']"
+                  :disabled="loading"
+                  data-test="inbox-visibility-active"
+                  @click="setInboxVisibility('active')"
+                >
+                  <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" />
+                  </svg>
+                  {{ t('databox.inbox.privacy.active') }}
+                </button>
+                <button
+                  type="button"
+                  :class="[inboxVisibility === 'hidden' ? btnFilled('primary') : btnOutline('neutral'), 'whitespace-nowrap']"
+                  :disabled="loading"
+                  data-test="inbox-visibility-hidden"
+                  @click="setInboxVisibility('hidden')"
+                >
+                  <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+                  </svg>
+                  {{ t('databox.inbox.privacy.hiddenList') }}
+                </button>
+                <button
+                  type="button"
+                  :class="[btnOutline('success'), 'whitespace-nowrap']"
+                  :disabled="loading || inboxMarkingAllRead || !(inboxFacets?.unread ?? 0)"
+                  data-test="inbox-mark-all-read"
+                  @click="markAllInboxRead"
+                >
+                  <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
+                  </svg>
+                  {{ t('databox.inboxBrowse.markAllRead') }}
+                </button>
+              </div>
+            </template>
+          </FilterBar>
+
+          <EmptyState
+            v-if="!loading && !inboxLoading && inbox.length === 0"
+            icon="inbox"
+            :title="inboxFilterChips.length > 0 || inboxFilters.category !== null
+              ? t('databox.inboxBrowse.noResults')
+              : t('databox.inbox.empty')"
+          />
+
+          <div v-if="inbox.length" class="space-y-3 md:hidden" data-test="inbox-mobile-list">
+            <article
+              v-for="m in inbox"
+              :key="m.id"
+              class="rounded-lg border bg-surface p-4"
+              :class="isInboxUnread(m) ? 'border-primary-300' : 'border-neutral-200'"
+              data-test="inbox-mobile-card"
             >
-              {{ t(`databox.classification.${m.classification}`) }}
-            </span>
-          </div>
-
-          <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
-            <div>
-              <dt class="text-xs uppercase text-neutral-400">{{ t('databox.inbox.deliveredAt') }}</dt>
-              <dd class="mt-1 break-words">{{ m.delivered_at ?? '—' }}</dd>
-            </div>
-            <div>
-              <dt class="text-xs uppercase text-neutral-400">{{ t('databox.inbox.messageId') }}</dt>
-              <dd class="mt-1 break-all font-mono text-xs" data-test="inbox-mobile-message-id">{{ m.external_message_id }}</dd>
-            </div>
-            <div>
-              <dt class="text-xs uppercase text-neutral-400">{{ t('databox.delivery.column') }}</dt>
-              <dd v-if="m.classification === 'delivery_receipt'" class="mt-1 text-xs text-neutral-500">
-                {{ t('databox.delivery.notApplicable') }}
-              </dd>
-              <dd v-else class="mt-1">
-                <span class="rounded-full px-2 py-0.5 text-xs" :class="deliveryTone(m.delivery_basis)">
-                  {{ t(`databox.delivery.basis.${m.delivery_basis ?? 'unknown'}`) }}
-                </span>
-                <div v-if="m.delivered_on" class="mt-1 text-xs text-neutral-600">
-                  {{ t('databox.delivery.deliveredOn', { date: m.delivered_on }) }}
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <h3 class="break-words" :class="isInboxUnread(m) ? 'font-semibold' : 'font-medium'">
+                    <span
+                      v-if="isInboxUnread(m)"
+                      class="mr-1 inline-block h-2 w-2 rounded-full bg-primary-600 align-middle"
+                      :title="t('databox.inboxBrowse.unread')"
+                    />
+                    {{ m.subject ?? '—' }}
+                  </h3>
+                  <p class="mt-1 break-words text-sm text-neutral-500">
+                    {{ m.sender_name ?? m.sender_box_id ?? '—' }}
+                  </p>
                 </div>
-                <div v-else-if="m.fiction_due_on" class="mt-1 text-xs text-neutral-500">
-                  {{ t('databox.delivery.fictionDueOn', { date: m.fiction_due_on }) }}
-                </div>
-                <div v-if="m.delivery_note" class="mt-1 break-words text-xs text-neutral-500">
-                  {{ m.delivery_note }}
-                </div>
-              </dd>
-            </div>
-          </dl>
-
-          <div class="mt-4 flex flex-wrap gap-2">
-            <RouterLink
-              v-if="m.document_id"
-              :to="{ name: 'document-detail', params: { id: m.document_id } }"
-              :class="btnOutlineSm('primary')"
-              data-test="inbox-mobile-open-message"
-            >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" />
-              </svg>
-              {{ t('databox.inbox.openMessage') }}
-            </RouterLink>
-            <span
-              v-else-if="m.local_content_state === 'purged'"
-              class="inline-flex h-7 items-center rounded-full bg-neutral-100 px-2 text-xs text-neutral-600"
-            >
-              {{ t('databox.inbox.privacy.contentPurged') }}
-            </span>
-            <span
-              v-else-if="m.local_content_state === 'purging'"
-              class="inline-flex h-7 items-center rounded-full bg-warning-50 px-2 text-xs text-warning-700 dark:bg-warning-900/30 dark:text-warning-200"
-            >
-              {{ t('databox.inbox.privacy.contentPurging') }}
-            </span>
-            <button type="button" :class="btnOutlineSm('neutral')" @click="startNoticeFromMessage(m)">
-              {{ t('databox.notices.recordFromMessage') }}
-            </button>
-            <button
-              v-if="canReprocess(m)"
-              type="button"
-              :class="btnOutlineSm('neutral')"
-              :disabled="reprocessBusyId === m.id"
-              :title="t('databox.inbox.reprocessHint')"
-              data-test="inbox-reprocess"
-              @click="reprocessInboxMessage(m)"
-            >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
-              </svg>
-              {{ t(reprocessBusyId === m.id
-                ? 'databox.inbox.reprocessing'
-                : 'databox.inbox.reprocess') }}
-            </button>
-            <button
-              v-if="canManageInboxPrivacy(m) && inboxVisibility === 'active'"
-              type="button"
-              :class="btnOutlineSm('neutral')"
-              :disabled="privacyBusyId === m.id"
-              data-test="inbox-hide"
-              @click="hideInboxMessage(m)"
-            >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
-              </svg>
-              {{ t('databox.inbox.privacy.hide') }}
-            </button>
-            <button
-              v-if="canManageInboxPrivacy(m) && inboxVisibility === 'hidden'"
-              type="button"
-              :class="btnOutlineSm('neutral')"
-              :disabled="privacyBusyId === m.id"
-              data-test="inbox-restore"
-              @click="restoreInboxMessage(m)"
-            >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
-              </svg>
-              {{ t('databox.inbox.privacy.restore') }}
-            </button>
-            <button
-              v-if="canManageInboxPrivacy(m) && m.local_content_state !== 'purged'"
-              type="button"
-              :class="btnOutlineSm('danger')"
-              :disabled="privacyBusyId === m.id"
-              data-test="inbox-purge-content"
-              @click="purgeInboxLocalContent(m)"
-            >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" />
-              </svg>
-              {{ t(m.local_content_state === 'purging'
-                ? 'databox.inbox.privacy.purgeRetry'
-                : 'databox.inbox.privacy.purge') }}
-            </button>
-          </div>
-        </article>
-      </div>
-
-      <div class="hidden overflow-x-auto md:block">
-        <table v-if="inbox.length" class="w-full text-sm">
-          <thead>
-            <tr class="text-left text-xs uppercase text-neutral-400">
-              <th class="py-2 pr-3">{{ t('databox.inbox.subject') }}</th>
-              <th class="py-2 pr-3">{{ t('databox.inbox.sender') }}</th>
-              <th class="py-2 pr-3">{{ t('databox.inbox.classification') }}</th>
-              <th class="py-2 pr-3">{{ t('databox.inbox.deliveredAt') }}</th>
-              <th class="py-2 pr-3">{{ t('databox.inbox.messageId') }}</th>
-              <th class="py-2 pr-3">{{ t('databox.delivery.column') }}</th>
-              <th class="py-2 pr-3"></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="m in inbox" :key="m.id" class="border-t border-neutral-100 align-top">
-              <td class="py-2 pr-3">{{ m.subject ?? '—' }}</td>
-              <td class="py-2 pr-3">{{ m.sender_name ?? m.sender_box_id ?? '—' }}</td>
-              <td class="py-2 pr-3">
                 <span
-                  class="rounded-full px-2 py-0.5 text-xs"
+                  class="shrink-0 rounded-full px-2 py-0.5 text-xs"
                   :class="m.classification === 'unclassified'
                     ? 'bg-neutral-100 text-neutral-600'
                     : 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'"
                 >
                   {{ t(`databox.classification.${m.classification}`) }}
                 </span>
-              </td>
-              <td class="py-2 pr-3">{{ m.delivered_at ?? '—' }}</td>
-              <td class="py-2 pr-3 font-mono text-xs break-all" data-test="inbox-desktop-message-id">{{ m.external_message_id }}</td>
-              <!--
-                Rozhodný den doručení. Odznak nikdy neříká jen „doručeno" —
-                u fikce i u běžící lhůty musí být poznat, čím je to podložené,
-                protože od toho dne běží navazující lhůty.
-              -->
-              <td v-if="m.classification === 'delivery_receipt'" class="py-2 pr-3 text-xs text-neutral-500">
-                <!--
-                  Doručenka popisuje NAŠE odeslané podání, ne zprávu doručovanou
-                  nám. Fikce doručení se na ni nevztahuje, takže tu odznak
-                  „doručení neznáme" nemá co dělat — nebylo by co znát.
-                -->
-                {{ t('databox.delivery.notApplicable') }}
-              </td>
-              <td v-else class="py-2 pr-3">
-                <span class="rounded-full px-2 py-0.5 text-xs" :class="deliveryTone(m.delivery_basis)">
-                  {{ t(`databox.delivery.basis.${m.delivery_basis ?? 'unknown'}`) }}
+              </div>
+
+              <div v-if="inboxMessageCategory(m)" class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  class="rounded-full px-2 py-0.5"
+                  :class="inboxCategoryTone(inboxMessageCategory(m)?.code)"
+                  :title="m.category_source ? t(`databox.inboxBrowse.categorySource.${m.category_source}`) : undefined"
+                  data-test="inbox-category-badge"
+                >{{ inboxCategoryLabel(inboxMessageCategory(m), t) }}</span>
+                <span v-if="m.attachment_count" class="text-neutral-500">{{ t('databox.inboxBrowse.attachments', { count: m.attachment_count }) }}</span>
+                <span v-if="m.sender_ref_number" class="break-all text-neutral-500">{{ t('databox.inboxBrowse.refNumber', { ref: m.sender_ref_number }) }}</span>
+                <span v-if="m.sender_ident" class="break-all text-neutral-500">{{ t('databox.inboxBrowse.fileMark', { mark: m.sender_ident }) }}</span>
+              </div>
+
+              <div v-if="!auth.payrollModuleDisabled && m.matched_payroll_submission_id" class="mt-2 text-xs text-success-700" data-test="inbox-matched-jmhz">
+                <RouterLink v-if="matchedJmhzLink(m)" :to="matchedJmhzLink(m)!" class="text-primary-700 hover:underline">
+                  {{ t('databox.inbox.matchedJmhz') }}
+                </RouterLink>
+                <span v-else>{{ t('databox.inbox.matchedJmhz') }}</span>
+              </div>
+              <div v-else-if="m.matched_outbox_id !== null" class="mt-2 text-xs" data-test="inbox-matched-outbox">
+                <span class="text-success-700">{{ t('databox.inbox.matchedTo') }}</span>
+                <RouterLink
+                  v-if="matchedTaxSubmissionLink(m)"
+                  :to="matchedTaxSubmissionLink(m)!"
+                  class="ml-1 break-words text-primary-700 hover:underline"
+                >{{ m.matched_outbox_subject || t('databox.inbox.matchedSubmission') }}</RouterLink>
+                <button
+                  v-else
+                  type="button"
+                  class="ml-1 cursor-pointer break-words text-left text-primary-700 hover:underline"
+                  @click="showMatchedOutbox(m)"
+                >{{ m.matched_outbox_subject || t('databox.inbox.matchedSubmission') }}</button>
+              </div>
+
+              <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+                <div>
+                  <dt class="text-xs uppercase text-neutral-400">{{ t('databox.inbox.deliveredAt') }}</dt>
+                  <dd class="mt-1 break-words">{{ m.delivered_at ?? '—' }}</dd>
+                </div>
+                <div>
+                  <dt class="text-xs uppercase text-neutral-400">{{ t('databox.inbox.messageId') }}</dt>
+                  <dd class="mt-1 break-all font-mono text-xs" data-test="inbox-mobile-message-id">{{ m.external_message_id }}</dd>
+                </div>
+                <div>
+                  <dt class="text-xs uppercase text-neutral-400">{{ t('databox.delivery.column') }}</dt>
+                  <dd v-if="m.classification === 'delivery_receipt'" class="mt-1 text-xs text-neutral-500">
+                    {{ t('databox.delivery.notApplicable') }}
+                  </dd>
+                  <dd v-else class="mt-1">
+                    <span class="rounded-full px-2 py-0.5 text-xs" :class="deliveryTone(m.delivery_basis)">
+                      {{ t(`databox.delivery.basis.${m.delivery_basis ?? 'unknown'}`) }}
+                    </span>
+                    <div v-if="m.delivered_on" class="mt-1 text-xs text-neutral-600">
+                      {{ t('databox.delivery.deliveredOn', { date: m.delivered_on }) }}
+                    </div>
+                    <div v-else-if="m.fiction_due_on" class="mt-1 text-xs text-neutral-500">
+                      {{ t('databox.delivery.fictionDueOn', { date: m.fiction_due_on }) }}
+                    </div>
+                    <div v-if="m.delivery_note" class="mt-1 break-words text-xs text-neutral-500">
+                      {{ m.delivery_note }}
+                    </div>
+                  </dd>
+                </div>
+              </dl>
+
+              <div class="mt-4 flex flex-wrap gap-2">
+                <RouterLink
+                  v-if="m.document_id"
+                  :to="{ name: 'document-detail', params: { id: m.document_id } }"
+                  :class="btnOutlineSm('primary')"
+                  data-test="inbox-mobile-open-message"
+                  @click="openInboxMessage(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" />
+                  </svg>
+                  {{ t('databox.inbox.openMessage') }}
+                </RouterLink>
+                <span
+                  v-else-if="m.local_content_state === 'purged'"
+                  class="inline-flex h-7 items-center rounded-full bg-neutral-100 px-2 text-xs text-neutral-600"
+                >
+                  {{ t('databox.inbox.privacy.contentPurged') }}
                 </span>
-                <div v-if="m.delivered_on" class="mt-1 text-xs text-neutral-600">
-                  {{ t('databox.delivery.deliveredOn', { date: m.delivered_on }) }}
-                </div>
-                <div v-else-if="m.fiction_due_on" class="mt-1 text-xs text-neutral-500">
-                  {{ t('databox.delivery.fictionDueOn', { date: m.fiction_due_on }) }}
-                </div>
-                <div v-if="m.delivery_note" class="mt-1 max-w-md text-xs text-neutral-500">
-                  {{ m.delivery_note }}
-                </div>
-              </td>
-              <td class="py-2 pr-3">
-                <div class="flex flex-wrap gap-2">
-                  <RouterLink
-                    v-if="m.document_id"
-                    :to="{ name: 'document-detail', params: { id: m.document_id } }"
-                    :class="btnOutlineSm('primary')"
-                  >
-                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" />
-                    </svg>
-                    {{ t('databox.inbox.openMessage') }}
-                  </RouterLink>
-                  <span
-                    v-else-if="m.local_content_state === 'purged'"
-                    class="inline-flex h-7 items-center rounded-full bg-neutral-100 px-2 text-xs text-neutral-600"
-                  >
-                    {{ t('databox.inbox.privacy.contentPurged') }}
-                  </span>
-                  <span
-                    v-else-if="m.local_content_state === 'purging'"
-                    class="inline-flex h-7 items-center rounded-full bg-warning-50 px-2 text-xs text-warning-700 dark:bg-warning-900/30 dark:text-warning-200"
-                  >
-                    {{ t('databox.inbox.privacy.contentPurging') }}
-                  </span>
-                  <button type="button" :class="btnOutlineSm('neutral')" @click="startNoticeFromMessage(m)">
-                    {{ t('databox.notices.recordFromMessage') }}
-                  </button>
-                  <button
-                    v-if="canReprocess(m)"
-                    type="button"
-                    :class="btnOutlineSm('neutral')"
-                    :disabled="reprocessBusyId === m.id"
-                    :title="t('databox.inbox.reprocessHint')"
-                    data-test="inbox-reprocess"
-                    @click="reprocessInboxMessage(m)"
-                  >
-                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
-                    </svg>
-                    {{ t(reprocessBusyId === m.id
-                      ? 'databox.inbox.reprocessing'
-                      : 'databox.inbox.reprocess') }}
-                  </button>
-                  <button
-                    v-if="canManageInboxPrivacy(m) && inboxVisibility === 'active'"
-                    type="button"
-                    :class="btnOutlineSm('neutral')"
-                    :disabled="privacyBusyId === m.id"
-                    data-test="inbox-hide"
-                    @click="hideInboxMessage(m)"
-                  >
-                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
-                    </svg>
-                    {{ t('databox.inbox.privacy.hide') }}
-                  </button>
-                  <button
-                    v-if="canManageInboxPrivacy(m) && inboxVisibility === 'hidden'"
-                    type="button"
-                    :class="btnOutlineSm('neutral')"
-                    :disabled="privacyBusyId === m.id"
-                    data-test="inbox-restore"
-                    @click="restoreInboxMessage(m)"
-                  >
-                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
-                    </svg>
-                    {{ t('databox.inbox.privacy.restore') }}
-                  </button>
-                  <button
-                    v-if="canManageInboxPrivacy(m) && m.local_content_state !== 'purged'"
-                    type="button"
-                    :class="btnOutlineSm('danger')"
-                    :disabled="privacyBusyId === m.id"
-                    data-test="inbox-purge-content"
-                    @click="purgeInboxLocalContent(m)"
-                  >
-                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" />
-                    </svg>
-                    {{ t(m.local_content_state === 'purging'
-                      ? 'databox.inbox.privacy.purgeRetry'
-                      : 'databox.inbox.privacy.purge') }}
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+                <span
+                  v-else-if="m.local_content_state === 'purging'"
+                  class="inline-flex h-7 items-center rounded-full bg-warning-50 px-2 text-xs text-warning-700 dark:bg-warning-900/30 dark:text-warning-200"
+                >
+                  {{ t('databox.inbox.privacy.contentPurging') }}
+                </span>
+                <button
+                  v-if="inboxSupportsCategories"
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  data-test="inbox-reassign"
+                  @click="startAssign(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.tag" />
+                  </svg>
+                  {{ t('databox.inboxBrowse.reassign') }}
+                </button>
+                <button
+                  v-if="inboxSupportsCategories"
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :disabled="readBusyId === m.id"
+                  data-test="inbox-toggle-read"
+                  @click="setInboxRead(m, !m.read_at)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="m.read_at ? ICONS.eyeOff : ICONS.eye" />
+                  </svg>
+                  {{ m.read_at ? t('databox.inboxBrowse.markUnread') : t('databox.inboxBrowse.markRead') }}
+                </button>
+                <button v-if="canRecordNotice(m)" type="button" :class="btnOutlineSm('warning')" @click="startNoticeFromMessage(m)">
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.bell" />
+                  </svg>
+                  {{ t('databox.notices.recordFromMessage') }}
+                </button>
+                <button
+                  v-if="canReprocess(m)"
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :disabled="reprocessBusyId === m.id"
+                  :title="t('databox.inbox.reprocessHint')"
+                  data-test="inbox-reprocess"
+                  @click="reprocessInboxMessage(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
+                  </svg>
+                  {{ t(reprocessBusyId === m.id
+                    ? 'databox.inbox.reprocessing'
+                    : 'databox.inbox.reprocess') }}
+                </button>
+                <button
+                  v-if="canManageInboxPrivacy(m) && inboxVisibility === 'active'"
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :disabled="privacyBusyId === m.id"
+                  data-test="inbox-hide"
+                  @click="hideInboxMessage(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+                  </svg>
+                  {{ t('databox.inbox.privacy.hide') }}
+                </button>
+                <button
+                  v-if="canManageInboxPrivacy(m) && inboxVisibility === 'hidden'"
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :disabled="privacyBusyId === m.id"
+                  data-test="inbox-restore"
+                  @click="restoreInboxMessage(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
+                  </svg>
+                  {{ t('databox.inbox.privacy.restore') }}
+                </button>
+                <button
+                  v-if="canManageInboxPrivacy(m) && m.local_content_state !== 'purged'"
+                  type="button"
+                  :class="btnOutlineSm('danger')"
+                  :disabled="privacyBusyId === m.id"
+                  data-test="inbox-purge-content"
+                  @click="purgeInboxLocalContent(m)"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" />
+                  </svg>
+                  {{ t(m.local_content_state === 'purging'
+                    ? 'databox.inbox.privacy.purgeRetry'
+                    : 'databox.inbox.privacy.purge') }}
+                </button>
+              </div>
+            </article>
+          </div>
+
+          <div class="hidden overflow-x-auto md:block">
+            <table v-if="inbox.length" class="w-full text-sm">
+              <thead>
+                <tr class="text-left text-xs uppercase text-neutral-400">
+                  <SortableTh :label="t('databox.inbox.subject')" sort-key="subject" :sort="inboxSort" @toggle="toggleInboxSortColumn" />
+                  <SortableTh :label="t('databox.inbox.sender')" sort-key="sender" :sort="inboxSort" @toggle="toggleInboxSortColumn" />
+                  <SortableTh
+                    v-if="inboxSupportsCategories"
+                    :label="t('databox.inboxBrowse.category')"
+                    sort-key="category"
+                    :sort="inboxSort"
+                    @toggle="toggleInboxSortColumn"
+                  />
+                  <th class="px-3 py-2">{{ t('databox.inbox.classification') }}</th>
+                  <SortableTh :label="t('databox.inbox.deliveredAt')" sort-key="delivered" :sort="inboxSort" @toggle="toggleInboxSortColumn" />
+                  <th class="px-3 py-2">{{ t('databox.delivery.column') }}</th>
+                  <th class="px-3 py-2"></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="m in inbox"
+                  :key="m.id"
+                  class="border-t border-neutral-100 align-top"
+                  :class="isInboxUnread(m) ? 'bg-primary-50/40 dark:bg-primary-900/10' : ''"
+                  data-test="inbox-desktop-row"
+                >
+                  <td class="px-3 py-2">
+                    <div class="break-words" :class="isInboxUnread(m) ? 'font-semibold' : ''">
+                      <span
+                        v-if="isInboxUnread(m)"
+                        class="mr-1 inline-block h-2 w-2 rounded-full bg-primary-600 align-middle"
+                        :title="t('databox.inboxBrowse.unread')"
+                      />
+                      {{ m.subject ?? '—' }}
+                    </div>
+                    <div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-neutral-500">
+                      <span class="break-all font-mono" data-test="inbox-desktop-message-id">{{ m.external_message_id }}</span>
+                      <span v-if="m.attachment_count">{{ t('databox.inboxBrowse.attachments', { count: m.attachment_count }) }}</span>
+                      <span v-if="m.sender_ref_number" class="break-all">{{ t('databox.inboxBrowse.refNumber', { ref: m.sender_ref_number }) }}</span>
+                      <span v-if="m.recipient_ref_number" class="break-all">{{ t('databox.inboxBrowse.recipientRefNumber', { ref: m.recipient_ref_number }) }}</span>
+                      <span v-if="m.sender_ident" class="break-all">{{ t('databox.inboxBrowse.fileMark', { mark: m.sender_ident }) }}</span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2">
+                    <button
+                      v-if="inboxSupportsCategories && m.sender_box_id"
+                      type="button"
+                      class="cursor-pointer text-left hover:text-primary-700 hover:underline"
+                      @click="applyInboxFilters({ sender: m.sender_box_id })"
+                    >{{ m.sender_name ?? m.sender_box_id }}</button>
+                    <span v-else>{{ m.sender_name ?? m.sender_box_id ?? '—' }}</span>
+                  </td>
+                  <td v-if="inboxSupportsCategories" class="px-3 py-2">
+                    <span
+                      v-if="inboxMessageCategory(m)"
+                      class="whitespace-nowrap rounded-full px-2 py-0.5 text-xs"
+                      :class="inboxCategoryTone(inboxMessageCategory(m)?.code)"
+                      :title="m.category_source ? t(`databox.inboxBrowse.categorySource.${m.category_source}`) : undefined"
+                      data-test="inbox-category-badge"
+                    >{{ inboxCategoryLabel(inboxMessageCategory(m), t) }}</span>
+                  </td>
+                  <td class="px-3 py-2">
+                    <span
+                      class="rounded-full px-2 py-0.5 text-xs"
+                      :class="m.classification === 'unclassified'
+                        ? 'bg-neutral-100 text-neutral-600'
+                        : 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'"
+                    >
+                      {{ t(`databox.classification.${m.classification}`) }}
+                    </span>
+                    <div v-if="!auth.payrollModuleDisabled && m.matched_payroll_submission_id" class="mt-1 text-xs text-success-700" data-test="inbox-matched-jmhz">
+                      <RouterLink v-if="matchedJmhzLink(m)" :to="matchedJmhzLink(m)!" class="text-primary-700 hover:underline">
+                        {{ t('databox.inbox.matchedJmhz') }}
+                      </RouterLink>
+                      <span v-else>{{ t('databox.inbox.matchedJmhz') }}</span>
+                    </div>
+                    <div v-else-if="m.matched_outbox_id !== null" class="mt-1 max-w-[14rem] text-xs" data-test="inbox-matched-outbox">
+                      <span class="text-success-700">{{ t('databox.inbox.matchedTo') }}</span>
+                      <RouterLink
+                        v-if="matchedTaxSubmissionLink(m)"
+                        :to="matchedTaxSubmissionLink(m)!"
+                        class="block break-words text-primary-700 hover:underline"
+                      >{{ m.matched_outbox_subject || t('databox.inbox.matchedSubmission') }}</RouterLink>
+                      <button
+                        v-else
+                        type="button"
+                        class="block cursor-pointer break-words text-left text-primary-700 hover:underline"
+                        @click="showMatchedOutbox(m)"
+                      >{{ m.matched_outbox_subject || t('databox.inbox.matchedSubmission') }}</button>
+                    </div>
+                  </td>
+                  <td class="whitespace-nowrap px-3 py-2">{{ m.delivered_at ?? '—' }}</td>
+                  <!--
+                    Rozhodný den doručení. Odznak nikdy neříká jen „doručeno" —
+                    u fikce i u běžící lhůty musí být poznat, čím je to podložené,
+                    protože od toho dne běží navazující lhůty.
+                  -->
+                  <td v-if="m.classification === 'delivery_receipt'" class="px-3 py-2 text-xs text-neutral-500">
+                    <!--
+                      Doručenka popisuje NAŠE odeslané podání, ne zprávu doručovanou
+                      nám. Fikce doručení se na ni nevztahuje, takže tu odznak
+                      „doručení neznáme" nemá co dělat — nebylo by co znát.
+                    -->
+                    {{ t('databox.delivery.notApplicable') }}
+                  </td>
+                  <td v-else class="px-3 py-2">
+                    <span class="rounded-full px-2 py-0.5 text-xs" :class="deliveryTone(m.delivery_basis)">
+                      {{ t(`databox.delivery.basis.${m.delivery_basis ?? 'unknown'}`) }}
+                    </span>
+                    <div v-if="m.delivered_on" class="mt-1 text-xs text-neutral-600">
+                      {{ t('databox.delivery.deliveredOn', { date: m.delivered_on }) }}
+                    </div>
+                    <div v-else-if="m.fiction_due_on" class="mt-1 text-xs text-neutral-500">
+                      {{ t('databox.delivery.fictionDueOn', { date: m.fiction_due_on }) }}
+                    </div>
+                    <div v-if="m.delivery_note" class="mt-1 max-w-md text-xs text-neutral-500">
+                      {{ m.delivery_note }}
+                    </div>
+                  </td>
+                  <td class="px-3 py-2">
+                    <div class="flex flex-wrap gap-2">
+                      <RouterLink
+                        v-if="m.document_id"
+                        :to="{ name: 'document-detail', params: { id: m.document_id } }"
+                        :class="btnOutlineSm('primary')"
+                        data-test="inbox-desktop-open-message"
+                        @click="openInboxMessage(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.doc" />
+                        </svg>
+                        {{ t('databox.inbox.openMessage') }}
+                      </RouterLink>
+                      <span
+                        v-else-if="m.local_content_state === 'purged'"
+                        class="inline-flex h-7 items-center rounded-full bg-neutral-100 px-2 text-xs text-neutral-600"
+                      >
+                        {{ t('databox.inbox.privacy.contentPurged') }}
+                      </span>
+                      <span
+                        v-else-if="m.local_content_state === 'purging'"
+                        class="inline-flex h-7 items-center rounded-full bg-warning-50 px-2 text-xs text-warning-700 dark:bg-warning-900/30 dark:text-warning-200"
+                      >
+                        {{ t('databox.inbox.privacy.contentPurging') }}
+                      </span>
+                      <button
+                        v-if="inboxSupportsCategories"
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        data-test="inbox-reassign"
+                        @click="startAssign(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.tag" />
+                        </svg>
+                        {{ t('databox.inboxBrowse.reassign') }}
+                      </button>
+                      <button
+                        v-if="inboxSupportsCategories"
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="readBusyId === m.id"
+                        data-test="inbox-toggle-read"
+                        @click="setInboxRead(m, !m.read_at)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="m.read_at ? ICONS.eyeOff : ICONS.eye" />
+                        </svg>
+                        {{ m.read_at ? t('databox.inboxBrowse.markUnread') : t('databox.inboxBrowse.markRead') }}
+                      </button>
+                      <button v-if="canRecordNotice(m)" type="button" :class="btnOutlineSm('warning')" @click="startNoticeFromMessage(m)">
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.bell" />
+                        </svg>
+                        {{ t('databox.notices.recordFromMessage') }}
+                      </button>
+                      <button
+                        v-if="canReprocess(m)"
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="reprocessBusyId === m.id"
+                        :title="t('databox.inbox.reprocessHint')"
+                        data-test="inbox-reprocess"
+                        @click="reprocessInboxMessage(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
+                        </svg>
+                        {{ t(reprocessBusyId === m.id
+                          ? 'databox.inbox.reprocessing'
+                          : 'databox.inbox.reprocess') }}
+                      </button>
+                      <button
+                        v-if="canManageInboxPrivacy(m) && inboxVisibility === 'active'"
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="privacyBusyId === m.id"
+                        data-test="inbox-hide"
+                        @click="hideInboxMessage(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.archive" />
+                        </svg>
+                        {{ t('databox.inbox.privacy.hide') }}
+                      </button>
+                      <button
+                        v-if="canManageInboxPrivacy(m) && inboxVisibility === 'hidden'"
+                        type="button"
+                        :class="btnOutlineSm('neutral')"
+                        :disabled="privacyBusyId === m.id"
+                        data-test="inbox-restore"
+                        @click="restoreInboxMessage(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" />
+                        </svg>
+                        {{ t('databox.inbox.privacy.restore') }}
+                      </button>
+                      <button
+                        v-if="canManageInboxPrivacy(m) && m.local_content_state !== 'purged'"
+                        type="button"
+                        :class="btnOutlineSm('danger')"
+                        :disabled="privacyBusyId === m.id"
+                        data-test="inbox-purge-content"
+                        @click="purgeInboxLocalContent(m)"
+                      >
+                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" />
+                        </svg>
+                        {{ t(m.local_content_state === 'purging'
+                          ? 'databox.inbox.privacy.purgeRetry'
+                          : 'databox.inbox.privacy.purge') }}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <PaginationBar
+            v-if="inboxTotal > inboxPageSize"
+            data-test="inbox-pagination"
+            :page="inboxPage"
+            :per-page="inboxPageSize"
+            :total="inboxTotal"
+            @update:page="goToInboxPage"
+          />
+        </div>
       </div>
 
-      <PaginationBar
-        v-if="inboxTotal > inboxPageSize"
-        data-test="inbox-pagination"
-        :page="inboxPage"
-        :per-page="inboxPageSize"
-        :total="inboxTotal"
-        @update:page="goToInboxPage"
+      <div class="flex flex-wrap gap-2">
+        <button type="button" :class="btnOutline('neutral')" :disabled="saving" @click="refreshDelivery">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" />
+          </svg>
+          {{ t('databox.delivery.refresh') }}
+        </button>
+      </div>
+      <details class="text-sm" data-test="databox-explain">
+        <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+        <p class="mt-1 text-sm text-neutral-500">{{ t('databox.delivery.explain') }}</p>
+      </details>
+      <p class="text-sm text-neutral-500">
+        {{ t('databox.inbox.manualOnly') }}
+      </p>
+
+      <div class="rounded-lg border border-neutral-200 bg-surface p-4 shadow-sm">
+        <h2 class="font-medium text-neutral-900">{{ t('databox.inbox.privacy.title') }}</h2>
+        <details class="text-sm" data-test="databox-explain">
+          <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+          <p class="mt-1 max-w-4xl text-sm text-neutral-500">{{ t('databox.inbox.privacy.description') }}</p>
+        </details>
+      </div>
+
+      <div class="min-w-0 rounded-lg border border-neutral-200 bg-surface p-4 shadow-sm">
+        <h2 class="font-medium text-neutral-900">{{ t('databox.inbox.archive.title') }}</h2>
+        <details class="text-sm" data-test="databox-explain">
+          <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+          <p class="mt-1 text-sm text-neutral-500">{{ t('databox.inbox.archive.description') }}</p>
+        </details>
+        <div class="mt-4 flex flex-wrap items-end gap-3">
+          <label class="min-w-[16rem] flex-1">
+            <span class="mb-1 block text-sm font-medium">{{ t('databox.inbox.archive.folder') }}</span>
+            <select v-model="selectedInboxArchiveFolderId" class="form-select w-full" data-test="inbox-archive-folder">
+              <option value="">{{ t('databox.inbox.archive.root') }}</option>
+              <option v-for="folder in inboxArchiveFolderOptions" :key="folder.id" :value="folder.id">
+                {{ folder.label }}
+              </option>
+            </select>
+          </label>
+          <button type="button" :class="btnOutline('primary')" :disabled="saving" data-test="inbox-archive-save" @click="saveInboxArchiveFolder">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
+            </svg>
+            {{ t('databox.inbox.archive.save') }}
+          </button>
+        </div>
+        <p class="mt-2 text-xs text-neutral-500">{{ t('databox.inbox.archive.pathHint') }}</p>
+      </div>
+
+      <InboxCategoryManager
+        v-if="categoryManagerOpen"
+        :senders="inboxSenders"
+        @close="categoryManagerOpen = false"
+        @changed="reloadInbox"
       />
+
+      <Modal
+        v-if="assignTarget"
+        :title="t('databox.inboxBrowse.assign.title')"
+        width-class="max-w-lg"
+        @close="assignTarget = null"
+      >
+        <div class="space-y-4" data-test="inbox-assign-modal">
+          <p class="break-words text-sm text-neutral-600">
+            {{ t('databox.inboxBrowse.assign.message', { subject: assignTarget.subject ?? '—' }) }}
+          </p>
+          <label class="block">
+            <span class="mb-1 block text-sm font-medium">{{ t('databox.inboxBrowse.assign.category') }}</span>
+            <select v-model="assignCategoryId" class="form-select w-full" data-test="inbox-assign-category">
+              <option v-for="category in inboxCategories" :key="category.id" :value="category.id">
+                {{ inboxCategoryLabel(category, t) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="assignTarget.sender_box_id" class="flex items-start gap-2 text-sm">
+            <input v-model="assignToSender" type="checkbox" class="mt-0.5" data-test="inbox-assign-sender" />
+            <span>{{ t('databox.inboxBrowse.assign.applyToSender', { sender: assignTarget.sender_name ?? assignTarget.sender_box_id }) }}</span>
+          </label>
+        </div>
+        <template #footer>
+          <div class="flex flex-wrap justify-end gap-2">
+            <button type="button" :class="[btnOutline('neutral'), 'whitespace-nowrap']" @click="assignTarget = null">
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" />
+              </svg>
+              {{ t('databox.inboxBrowse.assign.cancel') }}
+            </button>
+            <button
+              type="button"
+              :class="[btnFilled('primary'), 'whitespace-nowrap']"
+              :disabled="assignBusy || assignCategoryId === ''"
+              data-test="inbox-assign-save"
+              @click="saveAssign"
+            >
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.tag" />
+              </svg>
+              {{ t('databox.inboxBrowse.assign.save') }}
+            </button>
+          </div>
+        </template>
+      </Modal>
     </section>
 
     <!-- ─────────────── Výzvy k odstranění vad (§ 74 DŘ) ─────────────── -->
     <section v-else-if="tab === 'notices'" class="space-y-4">
       <div class="rounded-lg border border-neutral-200 bg-surface p-4 text-sm">
         <h2 class="mb-1 font-medium">{{ t('databox.notices.title') }}</h2>
-        <p class="text-neutral-500">{{ t('databox.notices.intro') }}</p>
+        <details class="text-sm" data-test="databox-explain">
+          <summary class="cursor-pointer select-none text-xs font-medium text-neutral-500">{{ t('databox.explain_toggle') }}</summary>
+          <p class="mt-1 text-neutral-500">{{ t('databox.notices.intro') }}</p>
+        </details>
       </div>
 
       <!-- Prázdno není „nic nepřišlo" a tahle věta to musí říct nahlas. -->
@@ -3490,7 +4068,7 @@ onUnmounted(clearReceiptsTimer)
         </div>
       </div>
 
-      <div class="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 py-3">
+      <div class="sticky bottom-[var(--app-footer-height,0px)] flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface/95 py-3">
         <button type="button" :class="btnFilled('primary')" :disabled="saving" @click="saveRecipient">
           <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />

@@ -12,6 +12,8 @@ import { authApi, type RecoveryCodeStatus } from '@/api/auth'
 import { getCredential, isWebAuthnAvailable, webAuthnErrorKey } from '@/security/webauthn'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
+import { takeSsoStepUpProof } from '@/security/oidc'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -55,8 +57,8 @@ async function stepUp(): Promise<string> {
   return authApi.passkeyStepUpVerify(flow.flow_token, OPERATION, credential)
 }
 
-async function generate() {
-  if (busy.value || !canGenerate.value) return
+async function generate(ssoProof = '') {
+  if (busy.value || (!ssoProof && !canGenerate.value)) return
   if (status.value && status.value.remaining > 0
       && !window.confirm(t('recovery_codes.regenerate_confirm'))) {
     return
@@ -64,7 +66,7 @@ async function generate() {
   busy.value = true
   error.value = ''
   try {
-    const result = await authApi.generateRecoveryCodes(await stepUp())
+    const result = await authApi.generateRecoveryCodes(ssoProof || await stepUp())
     codes.value = result.codes
     status.value = result
     totpCode.value = ''
@@ -119,7 +121,12 @@ function dismiss() {
   void loadStatus()
 }
 
-onMounted(() => void loadStatus())
+onMounted(async () => {
+  // Po návratu z ověření přes Microsoft se sada vygeneruje rovnou.
+  const proof = takeSsoStepUpProof(OPERATION)
+  await loadStatus()
+  if (proof) await generate(proof)
+})
 </script>
 
 <template>
@@ -160,6 +167,17 @@ onMounted(() => void loadStatus())
       </p>
       <p v-else class="text-sm text-warning-700">{{ t('recovery_codes.none_yet') }}</p>
 
+      <!-- Docházející sada: kdo se přihlašuje kódy, protože klíč nefunguje, je
+           o jeden špatný den od zásahu správce. -->
+      <p v-if="status && status.total > 0 && (status.low || status.remaining === 0)"
+         class="rounded-md border border-warning-300 bg-warning-50 px-3 py-2 text-sm text-warning-800"
+         data-test="recovery-codes-low-warning">
+        {{ t('recovery_codes.low_warning') }}
+      </p>
+      <p v-if="auth.recoveryLoginPending" class="text-sm text-warning-700" data-test="recovery-codes-after-factor">
+        {{ t('recovery_codes.after_new_factor') }}
+      </p>
+
       <div v-if="totpUsable && !passkeyUsable">
         <label :for="totpInputId" class="block text-sm font-medium text-neutral-700 mb-1">
           {{ t('recovery_codes.totp_label') }}
@@ -169,11 +187,14 @@ onMounted(() => void loadStatus())
                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono" />
       </div>
 
-      <button type="button" @click="generate"
+      <button type="button" @click="generate()"
               :disabled="busy || !canGenerate || (totpUsable && !passkeyUsable && !totpCodeValid)"
               class="h-10 px-4 bg-primary-600 hover:bg-primary-700 disabled:bg-neutral-300 text-white rounded-md font-medium">
         {{ status && status.total > 0 ? t('recovery_codes.regenerate') : t('recovery_codes.generate') }}
       </button>
+
+      <SsoStepUpOption v-if="canGenerate" :operation="OPERATION" :disabled="busy"
+        @verified="(proof: string) => generate(proof)" />
 
       <p v-if="!canGenerate" class="text-xs text-warning-700">{{ t('recovery_codes.needs_factor') }}</p>
       <p v-else class="text-xs text-neutral-500">{{ t('recovery_codes.step_up_hint') }}</p>

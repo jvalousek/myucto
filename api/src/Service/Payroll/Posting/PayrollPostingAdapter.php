@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Posting;
 
 use MyInvoice\Repository\Payroll\PayrollPostingBatchRepository;
+use MyInvoice\Service\Accounting\EntryForm\EntryFormService;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Payroll\PayrollPeriodOwnedException;
 use MyInvoice\Service\Payroll\PayrollPeriodOwnershipService;
@@ -17,6 +18,7 @@ final class PayrollPostingAdapter
         private readonly PostingService $posting,
         private readonly PayrollPeriodOwnershipService $periodOwnership,
         private readonly PayrollPostingLineBuilder $lineBuilder,
+        private readonly EntryFormService $entryForms,
     ) {}
 
     /**
@@ -120,6 +122,8 @@ final class PayrollPostingAdapter
                 );
             }
 
+            $this->assertDimensionValuesUsable($supplierId, $preview);
+
             $userId = $meta['user_id'] ?? null;
             try {
                 $this->periodOwnership->claimPayroll(
@@ -163,6 +167,32 @@ final class PayrollPostingAdapter
                 ];
             }
 
+            // Jednoduchá (párová) forma k datu zápisu: tytéž částky po dvojicích
+            // předkontací (souhrnně za firmu a středisko). Dávka i její otisky se
+            // počítají dál ze složených řádků, takže revize nemění target ani delta hash.
+            //
+            // Firma, která zvolila zaúčtování po zaměstnancích (zmrazeno ve
+            // snapshotu), dostane tytéž částky rozdělené po osobách: ve formě
+            // single vlastní dvojice každé osoby, ve složené formě řádky po
+            // osobách. Součty po účtech, stranách a střediscích se nemění.
+            $employees = PayrollPostingLineBuilder::postsByEmployee($snapshot)
+                ? PayrollPostingEmployees::fromSnapshot($snapshot)
+                : null;
+            $journalLines = $preview->lines;
+            if ($this->entryForms->formAt($supplierId, $entryDate, true)->isSingle()) {
+                $journalLines = $this->lineBuilder->singleEntryLines(
+                    $preview->targetAllocations,
+                    $previous['allocations'] ?? [],
+                    $employees,
+                ) ?? $preview->lines;
+            } elseif ($employees !== null) {
+                $journalLines = $this->lineBuilder->employeeDeltaLines(
+                    $preview->targetAllocations,
+                    $previous['allocations'] ?? [],
+                    $employees,
+                );
+            }
+
             $journalEntryId = $this->posting->postDocument(
                 $supplierId,
                 'payroll',
@@ -173,11 +203,23 @@ final class PayrollPostingAdapter
                         'side' => $line['side'],
                         'amount' => self::decimal($line['amount_minor']),
                     ];
+                    if (isset($line['pair_group'])) {
+                        $mapped['pair_group'] = $line['pair_group'];
+                    }
                     if (isset($line['cost_center'])) {
                         $mapped['cost_center'] = $line['cost_center'];
                     }
+                    if (isset($line['line_text'])) {
+                        $mapped['line_text'] = $line['line_text'];
+                    }
+                    // Firemní dimenze řádku (typ → hodnota) jdou do deníku
+                    // stejnou cestou jako u ručního zápisu: PostingService je
+                    // předá DimensionStamperu jako výslovné dimenze řádku.
+                    if (isset($line['dimensions']) && $line['dimensions'] !== []) {
+                        $mapped['dimensions'] = $line['dimensions'];
+                    }
                     return $mapped;
-                }, $preview->lines),
+                }, $journalLines),
                 [
                     'entry_date' => $entryDate,
                     'document_date' => $documentDate,
@@ -185,13 +227,13 @@ final class PayrollPostingAdapter
                         'MZ-%04d%02d-R%d',
                         $year,
                         $month,
-                        $revisionId,
+                        $context['revision_no'],
                     ),
                     'description' => sprintf(
                         'Mzdový předpis %02d/%04d — revize %d',
                         $month,
                         $year,
-                        $revisionId,
+                        $context['revision_no'],
                     ),
                     'posted' => true,
                     'posted_by' => $userId,
@@ -214,6 +256,38 @@ final class PayrollPostingAdapter
                 'preview' => $preview,
             ];
         });
+    }
+
+    /**
+     * Firemní dimenze řádků jsou zmrazené ve snapshotu revize. Než se zapíšou
+     * do deníku, musí hodnota pořád existovat pod svým typem a patřit firmě
+     * nebo její skupině — jinak by zápis spadl na FK, nebo by firma, která
+     * skupinu opustila, účtovala na cizí hodnotu skupiny.
+     */
+    private function assertDimensionValuesUsable(int $supplierId, PayrollPostingPreview $preview): void
+    {
+        $pairs = [];
+        foreach ($preview->lines as $line) {
+            foreach ($line['dimensions'] ?? [] as $typeId => $valueId) {
+                $pairs["{$typeId}:{$valueId}"] = ['type_id' => (int) $typeId, 'value_id' => (int) $valueId];
+            }
+        }
+        if ($pairs === []) {
+            return;
+        }
+        $unusable = $this->batches->unusableDimensionValues($supplierId, array_values($pairs));
+        if ($unusable === []) {
+            return;
+        }
+        throw new \DomainException(sprintf(
+            'Mzdové dimenze revize odkazují na firemní dimenzi, kterou firma už nemůže použít '
+            . '(smazaná hodnota, jiný typ nebo hodnota skupiny, do které firma nepatří): %s. '
+            . 'Opravte vazbu mzdové dimenze a revizi přepočítejte opravnou revizí.',
+            implode(', ', array_map(
+                static fn (array $pair): string => "typ {$pair['type_id']} / hodnota {$pair['value_id']}",
+                $unusable,
+            )),
+        ));
     }
 
     /**

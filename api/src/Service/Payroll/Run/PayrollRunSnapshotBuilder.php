@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Run;
 
+use MyInvoice\Service\Payroll\Time\PayrollWorkedTimeEvidence;
+use MyInvoice\Service\Payroll\PayrollHourlyEntitlementContextLoader;
+use MyInvoice\Service\Payroll\PayrollHourlyEntitlementLedger;
+use MyInvoice\Service\Payroll\PayrollHourlyMonthlyParts;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollEmploymentLifecycleSql;
 use MyInvoice\Repository\Payroll\PayrollEmployerPolicyDeletionRepository;
@@ -15,15 +19,26 @@ use MyInvoice\Repository\Payroll\PayrollStatutoryAccumulatorRepository;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Payroll\Garnishment\EnforcementCaseSource;
 use MyInvoice\Service\Payroll\Garnishment\EnforcementPersonMonthEvidence;
+use MyInvoice\Service\Payroll\Employment\PayrollRelationType;
+use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
+use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
+use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetYearCoverage;
+use MyInvoice\Service\Payroll\HealthInsurance\PayrollExpectedHealthParticipation;
+use MyInvoice\Service\Payroll\SocialInsurance\PayrollExpectedParticipation;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationSubmissionService;
+use MyInvoice\Service\Payroll\SocialInsurance\SocialPartTimeDiscountAgeCondition;
 use MyInvoice\Service\Payroll\RiskySavings\PayrollRiskySavingsPolicy;
 use MyInvoice\Service\Payroll\RiskySavings\PayrollRiskySavingsRules;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzCodebookUnavailableException;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzCodebookValueException;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzExternalCodebookCatalog;
 use MyInvoice\Service\Payroll\Submission\Ozuspoj\OzuspojClaimDeadlinePolicy;
+use MyInvoice\Service\Payroll\Time\Juvenile\PayrollJuvenileWorkTimeService;
 use MyInvoice\Service\Payroll\Time\Overtime\PayrollOvertimeLimitService;
+use MyInvoice\Service\Payroll\Time\PayrollAgreementAnnualHours;
+use MyInvoice\Service\Payroll\Time\PayrollAgreementWeeklyAverage;
 use MyInvoice\Service\Payroll\Time\PayrollJmhzWorkMonthSummaryBuilder;
 use PDO;
 
@@ -56,11 +71,16 @@ final class PayrollRunSnapshotBuilder
         $this->riskySavingsPolicy = new PayrollRiskySavingsPolicy();
     }
 
+    /**
+     * @param array<int,list<array{code:string,message:string,remediation:string}>> $hourlyMaterializationBlockers
+     *     vztahy, které hodinový materializer v tomtéž příkazu vyřadil kvůli kolizi
+     */
     public function build(
         int $supplierId,
         string $periodStart,
         string $paymentDate,
         ?int $officeId = null,
+        array $hourlyMaterializationBlockers = [],
     ): PayrollRunInputSnapshot {
         if ($supplierId <= 0) {
             throw new \InvalidArgumentException('Firma mzdového běhu není platná.');
@@ -87,6 +107,7 @@ final class PayrollRunSnapshotBuilder
             );
         }
         $periodEnd = $period->modify('last day of this month')->format('Y-m-d');
+        $this->assertRulesetCoverage($periodStart);
         $statutoryPeriod = ($this->periods ?? new PayrollStatutoryPeriodResolver())
             ->resolve($periodStart, $paymentDate);
         $manifest = $this->rulesets->canonicalManifest();
@@ -118,6 +139,15 @@ final class PayrollRunSnapshotBuilder
                 '/payroll/people',
             );
         }
+        foreach ($this->inputsOnUnstartedEmploymentValidations(
+            $supplierId,
+            $periodStart,
+            $periodEnd,
+            $officeId,
+            $employments,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
 
         // Zmrazená množina ID — od tohohle bodu se podklady načítají MNOŽINOVĚ.
         // Dřív tady běžel dotaz na osobu a na vztah, takže běh nad ~300 osobami
@@ -142,12 +172,54 @@ final class PayrollRunSnapshotBuilder
         ) as $validation) {
             $validations[] = $validation;
         }
+        // Roční limit dohod o provedení práce (§ 75 ZP) včetně hodin převzatých
+        // z předchozího programu. Varování, ne závora — a jako u přesčasů se
+        // do kanonického snapshotu nepíše.
+        foreach ((new PayrollAgreementAnnualHours($this->db))->validations(
+            $supplierId,
+            $employments,
+            $periodStart,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
+        // Průměrný týdenní rozsah DPČ (§ 76 odst. 2 ZP), stejně mimo snapshot.
+        foreach ((new PayrollAgreementWeeklyAverage($this->db))->validations(
+            $supplierId,
+            $employments,
+            $periodStart,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
+        // Pracovní doba mladistvých (§ 79a, § 88, § 90, § 245 ZP) nad skutečnými
+        // záznamy. Varování bez výjimky, mzdu neovlivňuje, mimo snapshot.
+        foreach ((new PayrollJuvenileWorkTimeService($this->db, $this->rulesets))->validations(
+            $supplierId,
+            $employments,
+            $periodStart,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
 
         $personRegistrationGaps = $this->personRegistrationGaps(
             $supplierId,
             $employmentIds,
         );
 
+        $hourlyTerms = $this->batch->hourlyRemunerationTerms(
+            $supplierId, $employmentIds, $periodStart, $periodEnd,
+        );
+
+        // Běžný měsíční otisk zůstává beze změny; starší nároky potřebují vlastní podklad.
+        $settlementIds = array_values(array_diff((new PayrollHourlyEntitlementLedger($this->db))->employmentIdsWithOutstanding($supplierId, $employmentIds, $periodStart, includeCurrentClaims: true), array_keys($hourlyTerms)));
+        $settlementTerms = $this->batch->remunerationTerms($supplierId, $settlementIds, $periodStart, $periodEnd);
+        foreach ($settlementIds as $id) $settlementTerms[$id] ??= [];
+        $evidenceTerms = $hourlyTerms + $settlementTerms;
+        $workedTimeEvidence = (new PayrollWorkedTimeEvidence($this->db))->loadMany($supplierId, array_keys($evidenceTerms), $periodStart);
+        $hourlyContexts = $evidenceTerms === [] ? [] : (new PayrollHourlyEntitlementContextLoader($this->db))->forMany(
+            $supplierId, $periodStart, $employments, $evidenceTerms, $workedTimeEvidence,
+        );
+        $monthlyParts = (new PayrollHourlyMonthlyParts($this->db))->forMany($supplierId, $periodStart, $employments, $hourlyTerms, false, \MyInvoice\Service\Payroll\PayrollHourlyWagePreview::minimumFundIds($hourlyContexts));
+        foreach ($monthlyParts as $id => $part) $hourlyContexts[$id]['monthly_fund_source'] = $part['source'];
         $timeMonthRows = $this->batch->timeMonths(
             $supplierId,
             $employmentIds,
@@ -158,7 +230,34 @@ final class PayrollRunSnapshotBuilder
             $employmentIds,
             $periodStart,
         );
+        $pendingRecurringCounts = $this->batch->pendingRecurringCounts(
+            $supplierId,
+            $employmentIds,
+            $periodStart,
+            $periodEnd,
+        );
         $inputRows = $this->batch->inputs($supplierId, $employmentIds, $periodStart);
+        // Haléře ve výdělku hlášení JMHZ se dřív ukázaly až po schválení mzdy.
+        foreach (PayrollRunWholeCrownInputs::validations($employments, $inputRows, $periodStart) as $validation) {
+            $validations[] = $validation;
+        }
+        foreach (PayrollRunQuickOvertimeHours::validations($employments, $inputRows, $timeMonthRows, $periodStart) as $validation) {
+            $validations[] = $validation;
+        }
+        foreach (PayrollRunAttendanceOvertimeWage::validations($employments, $inputRows, $timeMonthRows, $periodStart) as $validation) {
+            $validations[] = $validation;
+        }
+        foreach (PayrollRunRecurringBaseWage::validations(
+            $employments,
+            $this->batch->recurringBaseWageTerms($supplierId, $employmentIds, $periodStart, $periodEnd),
+            $periodStart,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
+        $hourlyFrozen = $this->batch->hourlyFrozenClaims($supplierId, array_keys($evidenceTerms), $periodStart);
+        $hourlyPreviews = $evidenceTerms === [] ? [] : (new \MyInvoice\Service\Payroll\PayrollHourlyWagePreview($this->db))->fromSources(
+            $supplierId, $periodStart, $employments, $evidenceTerms, $hourlyTerms, $workedTimeEvidence, $hourlyContexts, $monthlyParts);
+        $hourlyAverageCheck = (new \MyInvoice\Service\Payroll\PayrollHourlyAverageInputGuard($this->db))->invalidInputs($supplierId, $periodStart, $inputRows, $hourlyContexts);
         $dimensionRows = $this->batch->employmentDimensions(
             $supplierId,
             $employmentIds,
@@ -170,11 +269,21 @@ final class PayrollRunSnapshotBuilder
             $periodStart,
             $periodEnd,
         );
-        $discountIntentRows = $this->batch->discountIntents(
+        $undecidedAbsenceCounts = $this->batch->undecidedAbsenceCounts(
             $supplierId,
             $employmentIds,
             $periodStart,
             $periodEnd,
+        );
+        $discountIntentRecords = $this->batch->discountIntentRecords(
+            $supplierId,
+            $employmentIds,
+            $periodStart,
+            $periodEnd,
+        );
+        $discountIntentRows = array_map(
+            PayrollRunSnapshotBatchLoader::snapshotDiscountIntent(...),
+            $discountIntentRecords,
         );
         $enforcementEvidence = $this->enforcement === null
             ? []
@@ -200,6 +309,10 @@ final class PayrollRunSnapshotBuilder
             $employeeIds,
             $periodEnd,
         );
+        $deferredIncomes = $this->deferredIncomes($supplierId, $periodStart);
+        foreach (self::inputsAfterEmploymentEndValidations($employments, $deferredIncomes, $periodStart) as $validation) {
+            $validations[] = $validation;
+        }
         $payoutRuleRows = $this->batch->payoutRules($supplierId, $employeeIds);
         $payoutAccountRows = $this->batch->payoutAccounts(
             $supplierId,
@@ -214,6 +327,44 @@ final class PayrollRunSnapshotBuilder
         foreach ($employments as $row) {
             $employmentId = (int) $row['employment_id'];
             $employeeId = (int) $row['employee_id'];
+            if (array_key_exists($employmentId, $evidenceTerms)) {
+                $preview = $hourlyPreviews[$employmentId] ?? null;
+                $settlementOnly = !isset($hourlyTerms[$employmentId]);
+                // Vztah jen s vypořádáním dřívějších nároků už hodinově odměňovaný není.
+                $hourlyLink = $settlementOnly
+                    ? '/payroll/quick-inputs?period=' . substr($periodStart, 0, 7) . '&employment=' . $employmentId
+                    : "/payroll/people?person={$employeeId}&employment={$employmentId}&panel=employment_terms";
+                foreach ($hourlyMaterializationBlockers[$employmentId] ?? [] as $blocker) {
+                    $validations[] = new PayrollRunValidation('blocker', $blocker['code'], 'employment', $employmentId,
+                        $blocker['message'], $blocker['remediation']);
+                }
+                if ($preview === null) {
+                    $validations[] = new PayrollRunValidation('blocker', 'hourly_calculation_missing', 'employment', $employmentId,
+                        $settlementOnly
+                            ? 'Vypořádání dříve vzniklých nároků na náhradní volno nelze sestavit. Zkontrolujte evidenci jejich čerpání.'
+                            : 'Hodinový výpočet nelze sestavit. Zkontrolujte účinné podmínky a podklady pracovní doby.',
+                        $hourlyLink);
+                } else {
+                    foreach ($preview['blockers'] as $blocker) {
+                        $validations[] = new PayrollRunValidation('blocker', (string) $blocker['code'], 'employment', $employmentId,
+                            (string) $blocker['message'], self::hourlyBlockerLink((string) $blocker['code'], $periodStart, $employmentId, $hourlyLink, (array) ($blocker['context'] ?? [])));
+                    }
+                    if ($preview['complete'] && !isset($hourlyMaterializationBlockers[$employmentId])) {
+                        $latest = [];
+                        foreach ($hourlyFrozen['latest'][$employmentId] ?? [] as $claim) $latest[$claim['purpose']] = $claim;
+                        foreach ($preview['claims'] as $claim) {
+                            $frozen = $latest[$claim['purpose']] ?? null;
+                            if (!is_array($frozen) || $frozen['evidence_hash'] !== $preview['evidence_hash']
+                                || ($frozen['full_claim']['payable_minor'] ?? null) !== ($claim['payable_minor'] ?? null)
+                                || ($frozen['full_claim']['worked_duration_units'] ?? null) !== ($claim['worked_duration_units'] ?? null)) {
+                                $validations[] = new PayrollRunValidation('blocker', 'hourly_claims_not_materialized', 'employment', $employmentId,
+                                    'Úplný hodinový výpočet ještě není zmrazený. Zamkněte nebo obnovte podklady mzdového běhu.');
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if ($row['term_id'] === null) {
                 $validations[] = new PayrollRunValidation(
                     'blocker',
@@ -297,15 +448,25 @@ final class PayrollRunSnapshotBuilder
              * ale vztah, u kterého se docházka opravdu nevede (dohoda bez
              * evidence), tím běh nezastaví.
              */
-            if ($timeMonth === null) {
+            $deferredIncome = $deferredIncomes[$employmentId] ?? null;
+            // Odložený příjem se vyplácí po skončení vztahu, kdy žádná pracovní
+            // doba neexistuje; formulář JMHZ pro něj průběh zaměstnání nemá.
+            if ($deferredIncome !== null) {
+                // Bez kontroly pracovní doby, viz výše.
+            } elseif ($timeMonth === null) {
                 $validations[] = new PayrollRunValidation(
                     'warning',
                     'time_month_missing',
                     'employment',
                     $employmentId,
-                    'Pracovní vztah nemá za období založenou a schválenou pracovní dobu. '
-                    . 'Zamknutím vstupů se stav zmrazí a měsíční hlášení ČSSZ by ji '
-                    . 'už nevidělo — schvalte ji nejdřív.',
+                    // Jméno vpředu (Q15-11): 187 stejných vět bez osoby nešlo
+                    // v kontrolách běhu přiřadit.
+                    sprintf(
+                        '%s: pracovní vztah nemá za období založenou a schválenou pracovní dobu. '
+                        . 'Doplňte a schvalte docházku před výpočtem mezd, aby se uložila do podkladů pro JMHZ. '
+                        . 'Po výpočtu můžete před schválením běhu použít Obnovit podklady a přepočítat.',
+                        (string) $row['full_name'],
+                    ),
                     "/payroll/time?employment={$employmentId}&period=" . substr($periodStart, 0, 7),
                 );
             } elseif ($timeMonth['status'] !== 'approved') {
@@ -314,8 +475,12 @@ final class PayrollRunSnapshotBuilder
                     'time_month_not_approved',
                     'employment',
                     $employmentId,
-                    'Docházka pracovního vztahu není schválena. Zamknutím vstupů se '
-                    . 'stav zmrazí a měsíční hlášení ČSSZ by ji už nevidělo.',
+                    sprintf(
+                        '%s: pracovní vztah nemá schválenou docházku. Zamknutím vstupů se '
+                        . 'stav zmrazí a měsíční hlášení ČSSZ by ji už nevidělo. Schvalte '
+                        . 'docházku v Mzdy → Docházka (odkaz otevře tento vztah a měsíc).',
+                        (string) $row['full_name'],
+                    ),
                     "/payroll/time?employment={$employmentId}&period=" . substr($periodStart, 0, 7),
                 );
             }
@@ -335,8 +500,66 @@ final class PayrollRunSnapshotBuilder
                     '/payroll/components?tab=inputs&status=draft&period=' . substr($periodStart, 0, 7),
                 );
             }
-            $inputs = $this->inputs($inputRows[$employmentId] ?? []);
+            /*
+             * Nerozhodnutá nepřítomnost blokuje bez ohledu na druh mzdy.
+             *
+             * Snímek nese jen schválené nepřítomnosti. U měsíční mzdy to dřív
+             * zachytil jen předpis mzdy (krácení bez rozhodnutí spočítat nejde,
+             * PayrollWageProrationService::pendingDecisionReason), u hodinové
+             * mzdy nic: neschválená DPN přes celý měsíc z běhu tiše vypadla
+             * a mzda vyšla, jako by nebyla. Stejné pravidlo drží i schválení
+             * pracovního měsíce (PayrollJmhzWorkMonthSummaryBuilder `absence_not_final`).
+             */
+            if (($undecidedAbsenceCounts[$employmentId] ?? 0) > 0) {
+                $validations[] = new PayrollRunValidation(
+                    'blocker',
+                    'absence_pending_decision',
+                    'employment',
+                    $employmentId,
+                    sprintf(
+                        '%s: v období je nerozhodnutá nepřítomnost (žádost bez schválení nebo rozpracovaná oprava). '
+                        . 'Rozhodněte ji, jinak by se mzda po rozhodnutí změnila.',
+                        (string) $row['full_name'],
+                    ),
+                    "/payroll/absences?employment={$employmentId}&period=" . substr($periodStart, 0, 7),
+                );
+            }
+            $inputs = $this->inputs($inputRows[$employmentId] ?? [], $hourlyFrozen['inputs']);
+            foreach ($hourlyFrozen['invalid'][$employmentId] ?? [] as $invalidClaim) {
+                $validations[] = new PayrollRunValidation('blocker', 'hourly_claim_provenance_invalid', 'employment', $employmentId,
+                    'Hodinový nárok nemá platný zmrazený podklad. Obnovte podklady mzdového běhu.');
+            }
+            foreach ($inputRows[$employmentId] ?? [] as $inputRow) {
+                if (str_contains((string) ($inputRow['benefit_allocation_json'] ?? ''), 'limit_awaits_publication')) {
+                    $validations[] = new PayrollRunValidation(
+                        'warning',
+                        'meal_allowance_exemption_deferred',
+                        'employment',
+                        $employmentId,
+                        sprintf(
+                            '%s: příspěvek na stravování je celý zdaněný a pojištěný jako mzda, protože'
+                            . ' limit osvobození za směnu (stravné MPSV) pro rok %s ještě nebyl vyhlášen.'
+                            . ' Po vyhlášení osvobozenou část dorovnejte opravou vstupu.',
+                            (string) $row['full_name'],
+                            substr($periodStart, 0, 4),
+                        ),
+                        "/payroll/components?tab=inputs&period=" . substr($periodStart, 0, 7),
+                    );
+                }
+                if (($inputRow['source_kind'] ?? null) === 'time' && str_starts_with((string) ($inputRow['external_id'] ?? ''), 'hourly-wage:') && !isset($hourlyFrozen['inputs'][(int) $inputRow['id']])) {
+                    $validations[] = new PayrollRunValidation('blocker', 'hourly_claim_provenance_invalid', 'employment', $employmentId,
+                        'Hodinový mzdový vstup nemá doloženou vazbu na výpočet. Obnovte podklady mzdového běhu.');
+                }
+            }
+            foreach ($hourlyAverageCheck['invalid'][$employmentId] ?? [] as $invalidInputId) {
+                // Průměr se opravuje v Absence a dovolená → Průměrný výdělek, ne
+                // v podmínkách vztahu; odkaz předvyplní vztah a čtvrtletí měsíce.
+                $validations[] = new PayrollRunValidation('blocker', 'hourly_average_minimum_evidence_missing', 'employment', $employmentId,
+                    'Náhrada nebo pohotovost nemá doložený průměr alespoň v účinném hodinovém minimu. Opravte průměr a znovu vytvořte podklad.',
+                    self::hourlyAverageMinimumLink($periodStart, $employmentId));
+            }
             $riskySavingsEvidence = $this->riskySavingsEvidence($row);
+            $riskySavingsPath = self::riskySavingsPath($employeeId, $employmentId);
             if ($riskySavingsEvidence !== null) {
                 foreach ($this->riskySavingsPolicy->issues(
                     $riskySavingsEvidence,
@@ -348,7 +571,7 @@ final class PayrollRunSnapshotBuilder
                         'employment',
                         $employmentId,
                         $this->riskySavingsValidationMessage($issue),
-                        '/payroll/components',
+                        $riskySavingsPath,
                     );
                 }
                 foreach ($this->riskySavingsPolicy->warnings(
@@ -361,32 +584,90 @@ final class PayrollRunSnapshotBuilder
                         'employment',
                         $employmentId,
                         $this->riskySavingsValidationMessage($warning),
-                        '/payroll/components',
+                        $riskySavingsPath,
                     );
                 }
             }
             $absences = $this->absences($absenceRows[$employmentId] ?? []);
-            if ($inputs === []) {
-                // JEDINÉ místo v modulu, které si žádá ruční override. Vztah bez
-                // složky je většinou chyba zadání (zapomenutá mzda), takže ho
-                // musí odklepnout člověk přes
-                // {@see \MyInvoice\Service\Payroll\Run\PayrollRunValidationOverrideService}.
-                // Když měsíc bez vstupu vysvětluje schválená nepřítomnost bez
-                // náhrady od zaměstnavatele (celé neplacené volno, PPM, nemoc za
-                // oknem náhrady), rozhodla už evidence absencí: varování zůstává
-                // vidět, ale potvrzovat ho znovu by byl krok navíc bez informace.
-                // Pravidlo je totéž, podle kterého výpočet takový vztah pustí.
+            // Odložený příjem bez zúčtovaného příjmu (roční zúčtování po
+            // skončení, typ 4) vstup mít nemá; výzva k nule by tu jen mátla.
+            $deferredWithoutIncome = $deferredIncome !== null && in_array(
+                $deferredIncome['deferred_type'],
+                \MyInvoice\Repository\Payroll\PayrollDeferredIncomeRepository::TYPES_WITHOUT_INCOME,
+                true,
+            );
+            // Hodinová mzda vznikne jako vstup až zamčením podkladů. Před zahájením
+            // běhu proto vztah s úplným náhledem a nenulovým nárokem „bez vstupu"
+            // není; nezmrazený nárok po zamčení hlídá `hourly_claims_not_materialized`.
+            $hourlyPreview = $hourlyPreviews[$employmentId] ?? null;
+            $hourlyWagePending = is_array($hourlyPreview)
+                && ($hourlyPreview['complete'] ?? false) === true
+                && ($hourlyPreview['settlement_only'] ?? true) === false
+                && (int) ($hourlyPreview['payable_total_minor'] ?? 0) > 0;
+            $pendingRecurring = $pendingRecurringCounts[$employmentId] ?? 0;
+            $hourlyEvidenceMissing = isset($hourlyTerms[$employmentId]) && !($hourlyPreview['complete'] ?? false);
+            // Neschválené vstupy už hlásí `draft_inputs_present`; vztah, kterému
+            // chybí jen jejich schválení, „bez vstupu" není a druhá hláška by
+            // tentýž problém jen opakovala.
+            if ($inputs === [] && $draftCount === 0 && !$deferredWithoutIncome && !$hourlyWagePending
+                && (!$hourlyEvidenceMissing || $pendingRecurring > 0)
+            ) {
+                // Vztah bez složky je většinou chyba zadání (zapomenutá mzda).
+                // Výjimku (override) tu NEnabízíme: když měsíc bez vstupu
+                // nevysvětluje schválená nepřítomnost, zastaví vztah zákonný
+                // výpočet (`payroll_component_missing`) podle téhož pravidla
+                // {@see PayrollRunStatutoryInputAssembler::monthWithoutInputsExplained()}
+                // a schválená výjimka by se po přepočtu vrátila jako blokátor.
+                // Dřív ji šlo „schválit u všech", běh přesto neprošel a výjimka
+                // jen klamala. Náprava je vstup, ne podpis — proto proklik.
                 $validations[] = new PayrollRunValidation(
                     'warning',
                     'employment_without_inputs',
                     'employment',
                     $employmentId,
+                    $pendingRecurring > 0
+                        // Pravidelná složka (typicky převzatá měsíční mzda) se do
+                        // běhu dostane až jako schválený vstup. Výjimka tu nic
+                        // nevyřeší — výpočet by vztah stejně zastavil — takže
+                        // proklik vede rovnou na hromadné vytvoření vstupů.
+                        ? sprintf(
+                            '%s: pravidelná mzdová složka za období ještě nemá vytvořený a schválený vstup. '
+                            . 'V Rychlém zadání mezd použijte „Vytvořit a schválit vstupy z pravidelných složek" '
+                            . 'a pak obnovte podklady běhu.',
+                            (string) $row['full_name'],
+                        )
+                        // Trvající vztah bez příjmu (typicky dohoda, na které
+                        // se v měsíci nepracovalo) se hlásí nulovým formulářem
+                        // JMHZ; vznikne z výslovně zadané nuly, ne z mlčení.
+                        : sprintf(
+                            '%s: pracovní vztah nemá v období žádnou schválenou mzdovou složku. '
+                            . 'Pokud vztah trvá a příjem v měsíci opravdu nevznikl, zadejte u základní '
+                            . 'složky 0 Kč — za vztah se podá nulové hlášení JMHZ.',
+                            (string) $row['full_name'],
+                        ),
+                    $pendingRecurring > 0
+                        ? '/payroll/quick-inputs?period=' . substr($periodStart, 0, 7)
+                        : '/payroll/quick-inputs?period=' . substr($periodStart, 0, 7)
+                            . '&employment=' . $employmentId,
+                    false,
+                );
+            } elseif ($pendingRecurring > 0) {
+                // Vztah má jiné vstupy (náhradu, příplatek), ale pravidelná složka
+                // — typicky měsíční mzda — za měsíc vstup nemá: předpis skončil
+                // v ručním posouzení. Bez téhle kontroly se mzda tiše nevyplatila.
+                $validations[] = new PayrollRunValidation(
+                    'warning',
+                    'recurring_component_without_input',
+                    'employment',
+                    $employmentId,
                     sprintf(
-                        '%s: pracovní vztah nemá v období žádnou schválenou mzdovou složku.',
+                        '%s: pravidelná mzdová složka (typicky měsíční mzda) za období nemá vstup, '
+                        . 'protože její částku nešlo automaticky určit. V Rychlém zadání mezd zadejte '
+                        . 'částku ručně nebo odstraňte příčinu z hlášení předpisu a obnovte podklady běhu.',
                         (string) $row['full_name'],
                     ),
-                    '/payroll/components',
-                    !PayrollRunStatutoryInputAssembler::monthWithoutInputsExplained($absences),
+                    '/payroll/quick-inputs?period=' . substr($periodStart, 0, 7) . '&employment=' . $employmentId,
+                    true,
                 );
             }
             foreach ($this->discountValidations(
@@ -395,6 +676,7 @@ final class PayrollRunSnapshotBuilder
                 $employmentId,
                 $employeeId,
                 $periodStart,
+                $discountIntentRecords[$employmentId] ?? null,
             ) as $validation) {
                 $validations[] = $validation;
             }
@@ -436,6 +718,12 @@ final class PayrollRunSnapshotBuilder
                     'row_version' => (int) $row['term_row_version'],
                     'effective_from' => (string) $row['effective_from'],
                     'effective_to' => $row['effective_to'],
+                    ...(($row['remuneration_type'] ?? 'monthly') === 'hourly' ? [
+                        'remuneration_type' => 'hourly',
+                        'hourly_rate_minor' => (int) $row['hourly_rate_minor'],
+                        'remuneration_basis_kind' => $row['remuneration_basis_kind'],
+                        'remuneration_basis' => $row['remuneration_basis'],
+                    ] : []),
                     'weekly_hours' => $row['weekly_hours'] === null
                         ? null
                         : (string) $row['weekly_hours'],
@@ -448,6 +736,10 @@ final class PayrollRunSnapshotBuilder
                         $row['jmhz_workplace_municipality_code'],
                     'jmhz_workplace_country_code' =>
                         $row['jmhz_workplace_country_code'],
+                    // Plná adresa místa výkonu a státní zástupce (JMHZ 2027,
+                    // migrace 2213); bez zadaných údajů klíče chybí a snímek
+                    // zůstává stejný jako dřív.
+                    ...self::jmhz2027TermFacts($row),
                     'jmhz_external_codebook_overlay_key' =>
                         $row['jmhz_external_codebook_overlay_key'],
                     'jmhz_external_codebook_manifest_sha256' =>
@@ -464,6 +756,14 @@ final class PayrollRunSnapshotBuilder
                         (string) $row['jmhz_functional_benefits_status'],
                     'jmhz_temporary_assignment_status' =>
                         (string) $row['jmhz_temporary_assignment_status'],
+                    // Uživatel dočasného přidělení (JMHZ 10252, 10492–10494).
+                    'jmhz_assignment_user_kind' => $row['jmhz_assignment_user_kind'] ?? null,
+                    'jmhz_assignment_user_ico' => $row['jmhz_assignment_user_ico'] ?? null,
+                    'jmhz_assignment_user_country_code' =>
+                        $row['jmhz_assignment_user_country_code'] ?? null,
+                    'jmhz_assignment_user_foreign_id' =>
+                        $row['jmhz_assignment_user_foreign_id'] ?? null,
+                    'jmhz_assignment_user_name' => $row['jmhz_assignment_user_name'] ?? null,
                     'jmhz_orchard_discount_eligible' =>
                         (bool) $row['jmhz_orchard_discount_eligible'],
                     'jmhz_specific_legal_fact_applies' =>
@@ -477,17 +777,24 @@ final class PayrollRunSnapshotBuilder
                     'health_insurance_participation' =>
                         (string) $row['health_insurance_participation'],
                     'tax_regime' => (string) $row['tax_regime'],
-                    'other_withholding_eligibility' =>
-                        (string) $row['other_withholding_eligibility'],
+                    // `other_withholding_eligibility` (migrace 1403) do nových
+                    // revizí nepatří: srážku § 6 odst. 4 ZDP určuje výpočet
+                    // z druhu vztahu a úhrnu příjmů. Starší revize klíč nesou dál.
                     'tax_declaration_signed' => $this->taxDeclarationSigned(
                         $statutoryEvidence[$employeeId] ?? null,
                         $row,
                     ),
+                    // Den podpisu prohlášení (JMHZ 10575); bez něj klíč chybí
+                    // a snímek zůstává stejný jako dřív.
+                    ...self::taxDeclarationSignedOn($statutoryEvidence[$employeeId] ?? null),
                     'risky_work' => (bool) $row['risky_work'],
                     'social_employer_rate_category' =>
                         (string) $row['social_employer_rate_category'],
                     'social_employer_rate_category_evidence' =>
                         $row['social_employer_rate_category_evidence'],
+                    // Kategorizace rizika JMHZ 10274 u písm. b) (6/7).
+                    'jmhz_risk_categorization_code' =>
+                        $row['jmhz_risk_categorization_code'] ?? null,
                     'social_part_time_discount_reason' =>
                         (string) $row['social_part_time_discount_reason'],
                     'social_part_time_discount_evidence' =>
@@ -501,10 +808,27 @@ final class PayrollRunSnapshotBuilder
                     // a NA JAKÉ OBDOBÍ platí.
                     'social_part_time_discount_intent' =>
                         $discountIntentRows[$employmentId] ?? null,
+                    // Výsledek věkové podmínky důvodu slevy (§ 7a odst. 1
+                    // písm. a, d, g). Do snímku jde jen odvozený výrok, ne
+                    // datum narození - snímek se ukládá nešifrovaně.
+                    'social_part_time_discount_age_condition' =>
+                        $this->discountAgeCondition($row, $periodStart, $periodEnd),
+                    // Zaměstnavatel na chráněném trhu práce (REGZEL ID 10211):
+                    // zaměstnanci s postižením u něj sleva nenáleží (§ 7a odst. 3
+                    // písm. d). Bez profilu REGZEL se bere „ne" jako jinde v mzdách.
+                    'employer_protected_labor_market' =>
+                        (int) ($row['employer_protected_labor_market'] ?? 0) === 1,
                     'foreign_legislation_country_code' =>
                         $row['foreign_legislation_country_code'],
                     'a1_certificate_until' => $row['a1_certificate_until'],
                 ];
+                // Člen družstva nebo SVJ (§ 5 písm. a) body 4 a 5 zákona
+                // č. 48/1997 Sb.) je zaměstnancem pro ZP jen v měsíci se
+                // započitatelným příjmem. Klíč jde do snímku jen u takového
+                // vztahu, ostatním zůstává snímek i otisk vstupu beze změny.
+                if ((int) ($row['health_association_member'] ?? 0) === 1) {
+                    $termSnapshot['health_association_member'] = true;
+                }
             }
             $people[$employeeId]['employments'][] = [
                 'employment' => [
@@ -526,8 +850,26 @@ final class PayrollRunSnapshotBuilder
                     'is_primary' => $row['term_is_primary'] === null
                         ? null
                         : (bool) $row['term_is_primary'],
+                    // Člen orgánu, který je zároveň společníkem (odměna za výkon
+                    // funkce proti 366). Klíč jen u takového vztahu, ostatním
+                    // zůstává snímek i otisk vstupu beze změny.
+                    ...((int) ($row['statutory_partner'] ?? 0) === 1
+                        && (string) $row['relation_type'] === 'statutory_body'
+                        ? ['statutory_partner' => true]
+                        : []),
                 ],
                 'term' => $termSnapshot,
+                ...(!isset($hourlyFrozen['latest'][$employmentId]) ? [] : ['hourly_wage_claims' => $hourlyFrozen['latest'][$employmentId]]),
+                ...(!isset($hourlyAverageCheck['source'][$employmentId]) ? [] : ['hourly_average_input_sources' => $hourlyAverageCheck['source'][$employmentId]]),
+                ...(($hourlyTerms[$employmentId] ?? []) === [] ? [] : [
+                    'hourly_remuneration_terms' => $hourlyTerms[$employmentId],
+                    'hourly_entitlement_context' => $hourlyContexts[$employmentId] ?? null,
+                ]),
+                ...(!array_key_exists($employmentId, $settlementTerms) ? [] : [
+                    'hourly_settlement_only' => true,
+                    'hourly_settlement_terms' => $settlementTerms[$employmentId],
+                    'hourly_entitlement_context' => $hourlyContexts[$employmentId] ?? null,
+                ]),
                 'ordinary_evidence_profile' => $row['term_id'] === null
                     ? null
                     : [
@@ -544,10 +886,26 @@ final class PayrollRunSnapshotBuilder
                     ],
                 'average_earning' => $this->averageEarningSnapshot($row),
                 'time_month' => $timeMonth,
+                ...(!array_key_exists($employmentId, $evidenceTerms) ? [] : [
+                    'worked_time_evidence' => $workedTimeEvidence[$employmentId] ?? null,
+                ]),
                 'absences' => $absences,
                 'inputs' => $inputs,
                 'risky_savings_evidence' => $riskySavingsEvidence,
-                'dimensions' => $this->dimensions($dimensionRows[$employmentId] ?? []),
+                'dimensions' => $this->dimensions($dimensionRows[$employmentId] ?? [], $employmentId),
+                // Potvrzený odložený příjem (JMHZ 10548) za tento měsíc; jen
+                // tam, kde ho účetní potvrdila, ostatní vstup se nemění.
+                ...($deferredIncome === null ? [] : ['deferred_income' => $deferredIncome]),
+                // Jiný příjem povinného v době poskytování odstupného (§ 299
+                // odst. 4 věta druhá o. s. ř.) zadaný v kartě Skončení vztahu;
+                // jen tam, kde je vyplněný, ostatní vstup se nemění.
+                ...(($row['severance_other_income_from'] ?? null) === null ? [] : [
+                    'severance_garnishment' => [
+                        'other_income_from' => (string) $row['severance_other_income_from'],
+                        'other_payer_applies_protected_amount' =>
+                            (bool) $row['severance_other_payer_applies_protected_amount'],
+                    ],
+                ]),
             ];
         }
         ksort($people, SORT_NUMERIC);
@@ -561,6 +919,20 @@ final class PayrollRunSnapshotBuilder
         }
         unset($person);
 
+        foreach ($this->receivedEnforcementValidations(
+            $supplierId,
+            array_keys($people),
+            $paymentDate,
+        ) as $validation) {
+            $validations[] = $validation;
+        }
+        foreach (self::exhaustedCurrentMaintenanceValidations(
+            $enforcementEvidence,
+            array_keys($people),
+        ) as $validation) {
+            $validations[] = $validation;
+        }
+
         // Nepodepsané prohlášení poplatníka je rozhodnutý stav, ne mezera —
         // assembler ho proto neblokuje. Má ale daňový dopad (bez slevy na
         // poplatníka a zvýhodnění, u DPP a zaměstnání malého rozsahu pod
@@ -568,28 +940,121 @@ final class PayrollRunSnapshotBuilder
         // kliknutí. Jedno souhrnné varování za firmu, ne řádek na osobu:
         // u 200 lidí by jednotlivá varování přehlušila skutečné problémy.
         // Validace do `$data` nevstupují, takže `input_hash` se nemění.
-        $unsignedDeclarations = 0;
-        foreach (array_keys($people) as $personId) {
-            $declaration = $statutoryEvidence[$personId]['income_tax']['declaration'] ?? null;
-            if (is_array($declaration) && ($declaration['status'] ?? null) === 'not-signed') {
-                $unsignedDeclarations++;
+        //
+        // Jednatel a společník (osoba jen se vztahy orgánu společnosti) se
+        // nepočítají: prohlášení u nich obvykle vědomě nepodepisují, protože
+        // ho uplatňují u jiného plátce, a záloha bez slevy je běžný stav, ne
+        // přehlédnutí. Daňový dopad je stejný jako u kohokoliv jiného (včetně
+        // srážky pod rozhodnou částkou), mění se jen to, co běh hlásí.
+        // Osoba, která má vedle funkce i jiný vztah, se počítá dál.
+        // Id osob nese souhrn kvůli trvalému skrytí po osobách.
+        //
+        // Osoba bez záznamu o prohlášení se počítá jako nepodepsaná (zákonný
+        // výchozí stav, PayrollRunStatutoryInputAssembler::taxDeclarationIssue()),
+        // proto patří do téhož souhrnu. U nepodepsaných se výpočet neptá ani
+        // na rezidenci; chybějící připomene vlastní souhrn, protože ji bude
+        // potřebovat potvrzení o příjmech i pozdější podpis prohlášení.
+        $unsignedDeclarations = [];
+        $unsignedWithoutResidence = [];
+        $withoutHealthCoverage = [];
+        $withoutSocialJurisdiction = [];
+        $withoutOpeningBalances = [];
+        foreach ($people as $personId => $person) {
+            foreach (['social_insurance', 'income_tax'] as $accumulatorKind) {
+                $accumulator = $person['statutory_accumulators'][$accumulatorKind] ?? null;
+                if (is_array($accumulator)
+                    && ($accumulator['status'] ?? null) === 'unverified'
+                    && ($accumulator['issue_code'] ?? null) === 'annual_accumulator_missing'
+                ) {
+                    $withoutOpeningBalances[(int) $personId] = (int) $personId;
+                }
             }
+            $personEvidence = $statutoryEvidence[$personId] ?? null;
+            if (is_array($personEvidence)
+                && $person['employments'] !== []
+                && !is_array($personEvidence['social']['jurisdiction'] ?? null)
+            ) {
+                $withoutSocialJurisdiction[] = (int) $personId;
+            }
+            if (is_array($personEvidence)
+                && $person['employments'] !== []
+                && !is_array($personEvidence['health']['coverage'] ?? null)
+            ) {
+                $withoutHealthCoverage[] = (int) $personId;
+            }
+            $declaration = $personEvidence['income_tax']['declaration'] ?? null;
+            $unsigned = is_array($declaration)
+                ? ($declaration['status'] ?? null) === 'not-signed'
+                : is_array($personEvidence)
+                    && PayrollRunStatutoryInputAssembler::taxDeclarationIssue(
+                        $personEvidence,
+                        $person['employments'],
+                    ) === null;
+            if (!$unsigned) {
+                continue;
+            }
+            $residence = $personEvidence['income_tax']['residence'] ?? null;
+            if (!is_array($residence) || ($residence['residence'] ?? null) === 'unverified') {
+                $unsignedWithoutResidence[] = (int) $personId;
+            }
+            if (self::onlyCompanyBodyRelations($person['employments'])) {
+                continue;
+            }
+            $unsignedDeclarations[] = (int) $personId;
         }
-        if ($unsignedDeclarations > 0) {
+        if ($unsignedDeclarations !== []) {
             $validations[] = new PayrollRunValidation(
                 'warning',
                 'tax_declaration_not_signed_summary',
                 'run',
                 null,
-                sprintf(
-                    'Počet osob s nepodepsaným prohlášením poplatníka k dani: %d. Záloha'
-                    . ' se jim počítá bez slevy na poplatníka a bez daňového zvýhodnění;'
-                    . ' u dohody o provedení práce a zaměstnání malého rozsahu s příjmem'
-                    . ' pod rozhodnou částkou se daň sráží zvláštní sazbou (§ 6 odst. 4 ZDP).'
-                    . ' Ověřte, že to odpovídá skutečnosti.',
-                    $unsignedDeclarations,
-                ),
+                self::unsignedDeclarationsMessage(count($unsignedDeclarations)),
                 '/payroll/people',
+                subjectIds: $unsignedDeclarations,
+            );
+        }
+        if ($unsignedWithoutResidence !== []) {
+            $validations[] = new PayrollRunValidation(
+                'warning',
+                'tax_residence_missing_unsigned_summary',
+                'run',
+                null,
+                self::unsignedWithoutResidenceMessage(count($unsignedWithoutResidence)),
+                '/payroll/people?bulk=statutory_defaults',
+                subjectIds: $unsignedWithoutResidence,
+            );
+        }
+        if ($withoutOpeningBalances !== []) {
+            $validations[] = new PayrollRunValidation(
+                'warning',
+                'annual_accumulator_missing_summary',
+                'run',
+                null,
+                self::withoutOpeningBalancesMessage(count($withoutOpeningBalances)),
+                '/payroll/imports?tab=registration',
+                subjectIds: array_values($withoutOpeningBalances),
+            );
+        }
+        if ($withoutSocialJurisdiction !== []) {
+            $validations[] = new PayrollRunValidation(
+                'warning',
+                'social_jurisdiction_missing_summary',
+                'run',
+                null,
+                self::withoutSocialJurisdictionMessage(count($withoutSocialJurisdiction)),
+                '/payroll/people?bulk=statutory_defaults',
+                subjectIds: $withoutSocialJurisdiction,
+            );
+        }
+        if ($withoutHealthCoverage !== []) {
+            $validations[] = new PayrollRunValidation(
+                'warning',
+                'health_coverage_missing_summary',
+                'run',
+                null,
+                self::withoutHealthCoverageMessage(count($withoutHealthCoverage)),
+                '/payroll/people?bulk=health_insurer',
+                subjectIds: $withoutHealthCoverage,
             );
         }
 
@@ -619,6 +1084,135 @@ final class PayrollRunSnapshotBuilder
     }
 
     /**
+     * Mzdový rok bez legislativní sady se nespočítá a účetní se to má dozvědět
+     * srozumitelně a hned při založení běhu, ne jako technickou chybu
+     * „Expected exactly one inspectable social_insurance ruleset" z hloubi
+     * výpočtu. Rozhoduje totéž pravidlo jako podporované roky
+     * ({@see PayrollRulesetYearCoverage::CALCULATION_CRITICAL_DOMAINS}); sada
+     * přidaná v administraci rok zpřístupní bez nové verze aplikace.
+     *
+     * @throws \DomainException rok nepokrývá některá výpočtově kritická doména
+     */
+    public function assertRulesetCoverage(string $periodStart): void
+    {
+        $period = \DateTimeImmutable::createFromFormat('!Y-m-d', $periodStart);
+        if ($period === false || $period->format('Y-m-d') !== $periodStart) {
+            throw new \InvalidArgumentException('Mzdové období není platné.');
+        }
+        $periodEnd = $period->modify('last day of this month')->format('Y-m-d');
+        $missing = [];
+        foreach (PayrollRulesetYearCoverage::CALCULATION_CRITICAL_DOMAINS as $domain) {
+            if (!PayrollRulesetYearCoverage::coversDate($this->rulesets, $domain, $periodStart)
+                || !PayrollRulesetYearCoverage::coversDate($this->rulesets, $domain, $periodEnd)
+            ) {
+                $missing[] = self::RULESET_DOMAIN_LABELS[$domain->value] ?? $domain->value;
+            }
+        }
+        if ($missing === []) {
+            return;
+        }
+        throw new \DomainException(sprintf(
+            'Mzdy za %s zatím nejde spočítat: aplikace pro rok %s nemá legislativní sadu (%s). '
+                . 'Sazby a částky pro nový rok se do aplikace doplňují aktualizací po jejich vyhlášení '
+                . 've Sbírce zákonů; dostupné sady najdete v Mzdy → Legislativní pravidla mezd. '
+                . 'Měsíce předchozího roku zpracujete beze změny.',
+            $period->format('m/Y'),
+            $period->format('Y'),
+            implode(', ', $missing),
+        ));
+    }
+
+    /** @var array<string,string> */
+    private const RELATION_LABELS = [
+        'employment' => 'pracovní poměr',
+        'small_scale_employment' => 'zaměstnání malého rozsahu',
+        'dpp' => 'DPP',
+        'dpc' => 'DPČ',
+        'partner_dependent' => 'příjem společníka',
+        'statutory_body' => 'statutární orgán',
+    ];
+
+    private const RULESET_DOMAIN_LABELS = [
+        'income_tax' => 'daň z příjmů',
+        'social_insurance' => 'sociální pojištění',
+        'health_insurance' => 'zdravotní pojištění',
+        'employment_thresholds' => 'minimální mzda a rozhodné příjmy',
+        'compensation_averages' => 'náhrady a průměrný výdělek',
+    ];
+
+    /**
+     * Věta souhrnného varování o nepodepsaných prohlášeních. Veřejná, protože
+     * po skrytí části osob ji se sníženým počtem skládá i
+     * {@see PayrollWarningSuppressionSet}.
+     */
+    public static function unsignedDeclarationsMessage(int $count): string
+    {
+        return sprintf(
+            'Počet osob s nepodepsaným prohlášením poplatníka k dani: %d. Osoba'
+            . ' bez záznamu o prohlášení se počítá jako nepodepsaná. Záloha'
+            . ' se jim počítá bez slevy na poplatníka a bez daňového zvýhodnění;'
+            . ' u dohody o provedení práce a zaměstnání malého rozsahu s příjmem'
+            . ' pod rozhodnou částkou se daň počítá zvlášť sazbou 15 %% (§ 6 odst. 4 ZDP;'
+            . ' do roku 2026 srážková daň, od roku 2027 samostatný základ zálohy).'
+            . ' Ověřte, že to odpovídá skutečnosti.',
+            $count,
+        );
+    }
+
+    public static function unsignedWithoutResidenceMessage(int $count): string
+    {
+        return sprintf(
+            'Počet osob bez podepsaného prohlášení a bez ověřené daňové rezidence: %d.'
+            . ' Výpočet daně ji u nich nepotřebuje (bez prohlášení se slevy'
+            . ' neuplatní a daň se počítá stejně u rezidenta i nerezidenta).'
+            . ' Doplňte ji před vystavením potvrzení o zdanitelných příjmech'
+            . ' nebo před podpisem prohlášení, hromadně v Mzdy → Zaměstnanci'
+            . ' → Další funkce → Doplnit výchozí zákonné údaje.',
+            $count,
+        );
+    }
+
+    public static function withoutOpeningBalancesMessage(int $count): string
+    {
+        return sprintf(
+            'Počet osob bez počátečních ročních úhrnů (pojistné a daň za dřívější'
+            . ' měsíce roku): %d. Měsíční záloha i srážková daň se počítají za měsíc,'
+            . ' takže výpočet pokračuje od nuly; sociální pojištění zastaví jen u'
+            . ' příjmu, který mohl dosáhnout ročního maximálního vyměřovacího základu.'
+            . ' Úhrny potřebuje roční zúčtování a potvrzení o příjmech: naimportujte'
+            . ' je hromadně v Mzdy → Importy → JMHZ (počáteční stavy), u nového'
+            . ' zaměstnance bez dřívější mzdy stačí na kartě vztahu uložit nulový stav.',
+            $count,
+        );
+    }
+
+    public static function withoutSocialJurisdictionMessage(int $count): string
+    {
+        return sprintf(
+            'Počet osob bez příslušnosti k sociálnímu pojištění v zákonné evidenci: %d.'
+            . ' U dohody, která v měsíci nezaloží účast na pojištění (bez příjmu nebo'
+            . ' pod rozhodnou částkou), pojistné nevzniká a výpočet pokračuje; kde'
+            . ' účast vznikne, výpočet osobu zastaví. Příslušnost potřebuje i měsíční'
+            . ' hlášení JMHZ. Doplňte ji hromadně v Mzdy → Zaměstnanci → Další funkce'
+            . ' → Doplnit výchozí zákonné údaje.',
+            $count,
+        );
+    }
+
+    public static function withoutHealthCoverageMessage(int $count): string
+    {
+        return sprintf(
+            'Počet osob bez zdravotní pojišťovny v zákonné evidenci: %d. U dohody'
+            . ' bez účasti na zdravotním pojištění (příjem pod rozhodnou částkou)'
+            . ' pojistné nevzniká a výpočet pokračuje; kde účast vznikne, výpočet'
+            . ' osobu zastaví. Pojišťovnu doplňte hromadně v Mzdy → Zaměstnanci'
+            . ' → Další funkce → Zdravotní pojišťovny hromadně. Registrace u ČSSZ'
+            . ' kód pojišťovny vyžaduje; není-li znám, uvede se 999 (ostatní).',
+            $count,
+        );
+    }
+
+    /**
      * Aktuální stav podkladů, které snímek zmrazuje — bez stavby celého snímku.
      *
      * Pro detekci zastaralé otevřené revize ({@see PayrollRunSourceDriftDetector}).
@@ -631,8 +1225,12 @@ final class PayrollRunSnapshotBuilder
      * @param list<int> $employeeIds osoby zmrazeného snímku
      * @return array{
      *   eligible_employment_ids:list<int>,
+     *   employment_facts:array<int,array<string,mixed>>,
      *   inputs:array<int,list<array<string,mixed>>>,
      *   absences:array<int,list<array<string,mixed>>>,
+     *   worked_time_evidence:array<int,array<string,mixed>>,
+     *   manual_time_month_state:array<int,array<string,mixed>>,
+     *   hourly_remuneration_terms:array<int,list<array<string,mixed>>>,
      *   statutory_evidence:array<int,mixed>|null
      * }
      */
@@ -652,7 +1250,8 @@ final class PayrollRunSnapshotBuilder
 
         $eligible = [];
         $eligibleEmployees = [];
-        foreach ($this->employmentRows($supplierId, $periodStart, $periodEnd, $officeId) as $row) {
+        $eligibleRows = $this->employmentRows($supplierId, $periodStart, $periodEnd, $officeId);
+        foreach ($eligibleRows as $row) {
             $eligible[] = (int) $row['employment_id'];
             $eligibleEmployees[] = (int) $row['employee_id'];
         }
@@ -682,12 +1281,179 @@ final class PayrollRunSnapshotBuilder
             );
         }
 
+        $hourlyTerms = $this->batch->hourlyRemunerationTerms($supplierId, $allEmployments, $periodStart, $periodEnd);
+        $settlementIds = array_values(array_diff((new PayrollHourlyEntitlementLedger($this->db))->employmentIdsWithOutstanding($supplierId, $allEmployments, $periodStart, includeCurrentClaims: true), array_keys($hourlyTerms)));
+        $settlementTerms = $this->batch->remunerationTerms($supplierId, $settlementIds, $periodStart, $periodEnd);
+        foreach ($settlementIds as $id) $settlementTerms[$id] ??= [];
+        $evidenceTerms = $hourlyTerms + $settlementTerms;
+        $hourlyFrozen = $this->batch->hourlyFrozenClaims($supplierId, array_keys($evidenceTerms), $periodStart);
+        foreach ($allEmployments as $employmentId) $inputs[$employmentId] = $this->inputs($inputRows[$employmentId] ?? [], $hourlyFrozen['inputs']);
+        $workedTime = new PayrollWorkedTimeEvidence($this->db);
+        $hourlySources = $workedTime->loadMany($supplierId, array_keys($evidenceTerms), $periodStart);
+        $hourlyContexts = $evidenceTerms === [] ? [] : (new PayrollHourlyEntitlementContextLoader($this->db))->forMany(
+            $supplierId, $periodStart, $eligibleRows, $evidenceTerms, $hourlySources,
+        );
+        $monthlyParts = (new PayrollHourlyMonthlyParts($this->db))->forMany($supplierId, $periodStart, $eligibleRows, $hourlyTerms, false, \MyInvoice\Service\Payroll\PayrollHourlyWagePreview::minimumFundIds($hourlyContexts));
+        foreach ($monthlyParts as $id => $part) $hourlyContexts[$id]['monthly_fund_source'] = $part['source'];
+        $hourlyAverageCheck = (new \MyInvoice\Service\Payroll\PayrollHourlyAverageInputGuard($this->db))->invalidInputs($supplierId, $periodStart, $inputRows, $hourlyContexts);
+        $employmentFacts = [];
+        $averageEarnings = [];
+        foreach ($eligibleRows as $row) {
+            $employmentFacts[(int) $row['employment_id']] = self::employmentDriftFactsFromRow($row);
+            $averageEarnings[(int) $row['employment_id']] = $this->averageEarningSnapshot($row);
+        }
         return [
             'eligible_employment_ids' => $eligible,
+            'employment_facts' => $employmentFacts,
+            'worked_time_evidence' => $hourlySources,
+            'hourly_entitlement_context' => $hourlyContexts,
+            'hourly_average_input_sources' => $hourlyAverageCheck['source'],
+            'hourly_wage_claims' => $hourlyFrozen['latest'],
+            'manual_time_month_state' => $workedTime->manualHistoryStates(
+                $supplierId, array_values(array_diff($allEmployments, array_keys($hourlyTerms))), $periodStart,
+            ),
+            'hourly_remuneration_terms' => $hourlyTerms,
+            'hourly_settlement_terms' => $settlementTerms,
             'inputs' => $inputs,
             'absences' => $absences,
             'statutory_evidence' => $statutoryEvidence,
+            'average_earnings' => $averageEarnings,
         ];
+    }
+
+    /**
+     * Údaje vztahu, které snímek nese a které účetní mění běžnou prací (hlavní
+     * vztah, místo výkonu, účtárna, úvazek, druh činnosti, mzda). Jméno osoby
+     * záměrně ne: výpočet nemění a oprava překlepu nemá zastavit schválení.
+     *
+     * Dřív je detektor zastaralé revize nesledoval: po změně podmínek přepočet
+     * počítal ze starého snímku a jako „beze změny" se tvářil i seznam běhů,
+     * takže pomohlo jen ruční „Obnovit podklady". Hodnoty jdou z TÉHOŽ řádku
+     * `employmentRows()`, ze kterého je `build()` zapisuje do snímku; druhá
+     * strana ({@see self::employmentDriftFactsFromSnapshot()}) je čte ze
+     * zmrazeného snímku a obě prochází stejnou normalizací.
+     *
+     * @param array<string,mixed> $row
+     * @return array<string,mixed>
+     */
+    public static function employmentDriftFactsFromRow(array $row): array
+    {
+        $hasTerm = $row['term_id'] !== null;
+
+        return self::normalizeDriftFacts([
+            'office_id' => $row['office_id'],
+            'relation_type' => $row['relation_type'],
+            'status' => $row['employment_status'],
+            'start_date' => $row['start_date'],
+            'actual_start_date' => $row['actual_start_date'],
+            'end_date' => $row['end_date'],
+            'monthly_gross_minor' => $row['monthly_gross_minor'],
+            'is_primary' => $row['term_is_primary'],
+            'term_id' => $row['term_id'],
+            ...array_combine(
+                array_map(static fn (string $key): string => 'term.' . $key, self::DRIFT_TERM_KEYS),
+                array_map(static fn (string $key): mixed => $hasTerm ? ($row[$key] ?? null) : null, self::DRIFT_TERM_KEYS),
+            ),
+        ]);
+    }
+
+    /**
+     * Protějšek {@see self::employmentDriftFactsFromRow()} ze zmrazeného snímku.
+     * Klíč, který starší snímek nenese, se vynechá, aby revize ze starší verze
+     * nehlásila změnu jen proto, že ho tehdy snímek nezapisoval.
+     *
+     * @param array<string,mixed> $entry vztah ze snímku (`people[].employments[]`)
+     * @return array<string,mixed>
+     */
+    public static function employmentDriftFactsFromSnapshot(array $entry): array
+    {
+        $employment = is_array($entry['employment'] ?? null) ? $entry['employment'] : [];
+        $term = is_array($entry['term'] ?? null) ? $entry['term'] : null;
+        $facts = [];
+        foreach ([
+            'office_id' => [$employment, 'office_id'],
+            'relation_type' => [$employment, 'relation_type'],
+            'status' => [$employment, 'status'],
+            'start_date' => [$employment, 'start_date'],
+            'actual_start_date' => [$employment, 'actual_start_date'],
+            'end_date' => [$employment, 'end_date'],
+            'monthly_gross_minor' => [$employment, 'monthly_gross_minor'],
+            'is_primary' => [$employment, 'is_primary'],
+        ] as $key => [$source, $field]) {
+            if (array_key_exists($field, $source)) {
+                $facts[$key] = $source[$field];
+            }
+        }
+        $facts['term_id'] = $term['id'] ?? null;
+        foreach (self::DRIFT_TERM_KEYS as $key) {
+            if ($term === null) {
+                $facts['term.' . $key] = null;
+            } elseif (array_key_exists($key, $term)) {
+                $facts['term.' . $key] = $term[$key];
+            }
+        }
+
+        return self::normalizeDriftFacts($facts);
+    }
+
+    /**
+     * Sloupce podmínek, které snímek přebírá beze změny pod stejným klíčem.
+     *
+     * @var list<string>
+     */
+    private const DRIFT_TERM_KEYS = [
+        'weekly_hours',
+        'workload_basis_points',
+        'activity_code',
+        'jmhz_relationship_detail_code',
+        'work_place',
+        'jmhz_workplace_municipality_code',
+        'jmhz_workplace_country_code',
+        'social_insurance_participation',
+        'health_insurance_participation',
+        'tax_regime',
+        'risky_work',
+        'social_employer_rate_category',
+    ];
+
+    /**
+     * Jednotné typy pro porovnání: čísla jako int, příznaky jako bool, zbytek
+     * jako text. PDO vrací z řádku texty, snímek nese už přetypované hodnoty.
+     *
+     * @param array<string,mixed> $facts
+     * @return array<string,mixed>
+     */
+    private static function normalizeDriftFacts(array $facts): array
+    {
+        $normalized = [];
+        foreach ($facts as $key => $value) {
+            $normalized[$key] = match (true) {
+                $value === null => null,
+                in_array($key, ['is_primary', 'term.risky_work'], true) => (bool) $value,
+                in_array($key, ['office_id', 'monthly_gross_minor', 'term_id', 'term.workload_basis_points'], true) => (int) $value,
+                $key === 'term.weekly_hours' => number_format((float) $value, 2, '.', ''),
+                default => (string) $value,
+            };
+        }
+        ksort($normalized);
+
+        return $normalized;
+    }
+
+    /** @param list<array<string,mixed>> $employments */
+    private static function onlyCompanyBodyRelations(array $employments): bool
+    {
+        if ($employments === []) {
+            return false;
+        }
+        foreach ($employments as $employment) {
+            $type = PayrollRelationType::tryFrom((string) ($employment['employment']['relation_type'] ?? ''));
+            if ($type === null || !$type->isCompanyBody()) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -701,8 +1467,8 @@ final class PayrollRunSnapshotBuilder
      * odstranit jinak než novou verzí smluvních podmínek.
      *
      * Sloupec zůstává záložním zdrojem jen tam, kde evidence není k dispozici
-     * (volitelná závislost, osoba bez evidence). Chybějící evidenci ohlásí
-     * assembler vlastním blokátorem `tax_declaration_evidence_missing`.
+     * (volitelná závislost). Osoba s evidencí bez záznamu o prohlášení je
+     * nepodepsaná, stejně jako ve výpočtu.
      *
      * @param array<string,mixed> $row
      */
@@ -712,12 +1478,73 @@ final class PayrollRunSnapshotBuilder
             $incomeTax = $evidence['income_tax'] ?? null;
             $declaration = is_array($incomeTax) ? ($incomeTax['declaration'] ?? null) : null;
             $status = is_array($declaration) ? ($declaration['status'] ?? null) : null;
-            if (is_string($status)) {
-                return $status === 'signed';
-            }
+
+            // Bez účinného záznamu v evidenci prohlášení podepsané není
+            // (migrace 1643, § 38k ZDP); výpočet i hlášení tak říkají totéž.
+            return $status === 'signed';
         }
 
         return (bool) $row['tax_declaration_signed'];
+    }
+
+    /**
+     * Adresa místa výkonu (10550 až 10554) jde do snímku celá, jakmile je
+     * zadaná aspoň jedna její část: chybějící číslo popisné je pak doložené
+     * „nemá" (kontrakt JMHZ 2027), ne neznámé. Státní zástupce (10587) jen
+     * s odpovědí.
+     *
+     * @param array<string,mixed> $row
+     * @return array<string,string|bool|null>
+     */
+    private static function jmhz2027TermFacts(array $row): array
+    {
+        $address = [];
+        foreach ([
+            'jmhz_workplace_address_point_code',
+            'jmhz_workplace_street',
+            'jmhz_workplace_house_number',
+            'jmhz_workplace_orientation_number',
+            'jmhz_workplace_postal_code',
+        ] as $key) {
+            $value = $row[$key] ?? null;
+            $address[$key] = $value === null || $value === '' ? null : (string) $value;
+        }
+        $facts = array_filter($address, static fn (?string $value): bool => $value !== null) === []
+            ? []
+            : $address;
+        $prosecutor = $row['jmhz_state_prosecutor'] ?? null;
+        if ($prosecutor !== null) {
+            $facts['jmhz_state_prosecutor'] = (bool) $prosecutor;
+        }
+
+        return $facts;
+    }
+
+    /** @return array{tax_declaration_signed_on?:string} */
+    private static function taxDeclarationSignedOn(mixed $evidence): array
+    {
+        $incomeTax = is_array($evidence) ? ($evidence['income_tax'] ?? null) : null;
+        $declaration = is_array($incomeTax) ? ($incomeTax['declaration'] ?? null) : null;
+        $signedOn = is_array($declaration) && ($declaration['status'] ?? null) === 'signed'
+            ? ($declaration['signed_on'] ?? null)
+            : null;
+
+        return is_string($signedOn) ? ['tax_declaration_signed_on' => $signedOn] : [];
+    }
+
+    /**
+     * Potvrzení odloženého příjmu (JMHZ scénář 8) za měsíc po vztazích.
+     *
+     * Bez sondy na existenci tabulky: tu zakládá migrace 1917 a snapshot běhu
+     * nesmí stát víc dotazů podle toho, jestli je schéma v cache
+     * (PayrollRunSnapshotBatchLoadTest).
+     *
+     * @return array<int,array{deferred_type:string,note:?string,row_version:int}>
+     */
+    private function deferredIncomes(int $supplierId, string $periodStart): array
+    {
+        return (new \MyInvoice\Repository\Payroll\PayrollDeferredIncomeRepository($this->db))
+            ->forPeriod($supplierId, $periodStart);
     }
 
     /**
@@ -838,7 +1665,7 @@ final class PayrollRunSnapshotBuilder
             $periodEnd,
             $starts,
         ) as $assessment) {
-            foreach ($this->overtimeLimits->validations($assessment) as $validation) {
+            foreach ($this->overtimeLimits->validations($assessment, $periodStart) as $validation) {
                 $validations[] = $validation;
             }
         }
@@ -934,8 +1761,16 @@ final class PayrollRunSnapshotBuilder
             || $rowVersion <= 0
             || !is_bool($automaticPosting)
         ) {
-            throw new \UnexpectedValueException(
-                'Účinná zaměstnavatelská politika nemá platná data pro mzdový snapshot.',
+            throw new PayrollRunSnapshotFixableException(
+                'employer_policy_invalid',
+                sprintf(
+                    'Zaměstnavatelská mzdová politika účinná za období %s nemá úplná data. '
+                        . 'Otevřete Mzdy → Nastavení mezd → Politiky a připravenost, politiku '
+                        . 'zkontrolujte (včetně volby automatického účtování) a uložte ji znovu. '
+                        . 'Pokud se hláška opakuje, předejte ji správci aplikace.',
+                    self::formatPeriod($periodStart),
+                ),
+                '/payroll/settings?tab=policies',
             );
         }
 
@@ -944,6 +1779,19 @@ final class PayrollRunSnapshotBuilder
             'row_version' => $rowVersion,
             'automatic_posting_enabled' => $automaticPosting,
         ];
+    }
+
+    /**
+     * Rovnou na záložku Rizikové spoření zúženou na vztah. Bez `tab` stránka
+     * otevře Mzdové vstupy, kde se evidence rizikové práce opravit nedá.
+     */
+    private static function riskySavingsPath(int $employeeId, int $employmentId): string
+    {
+        return '/payroll/components?' . http_build_query([
+            'tab' => 'risky_savings',
+            'person' => $employeeId,
+            'employment' => $employmentId,
+        ]);
     }
 
     private static function formatPeriod(string $periodStart): string
@@ -981,8 +1829,240 @@ final class PayrollRunSnapshotBuilder
         return sprintf(' (nejstarší uložená platí až od %s)', $earliest);
     }
 
+    /**
+     * Mzdové vstupy vztahů, které do mzdového běhu nepatří.
+     *
+     * Vztah s nepotvrzeným nástupem (plánovaný, nebo založený až po období),
+     * archivovaný či s nástupem po období do běhu nevstoupí
+     * ({@see PayrollEmploymentLifecycleSql::payrollPeriodMembershipSql()}).
+     * Jeho nezrušené vstupy za období se ale tím neztratí, jen se nevyplatí:
+     * u brigádnice zadané před potvrzením nástupu tak z výplat tiše vypadla
+     * celá měsíční mzda a kontrola běhu o tom nevěděla, protože hlídala jen
+     * vztahy, které v běhu jsou. Doplněk množiny se proto počítá stejným
+     * pravidlem členství, ne vlastní kopií.
+     *
+     * Dotaz začíná vstupy období (`idx_payroll_input_period_status`) a teprve
+     * seskupené vztahy spojuje s jejich stavem, takže na velikosti historie
+     * vstupů nezávisí.
+     *
+     * @return list<PayrollRunValidation>
+     */
+    public function inputsOnUnstartedEmploymentValidations(
+        int $supplierId,
+        string $periodStart,
+        string $periodEnd,
+        ?int $officeId,
+        array $periodEmployments = [],
+    ): array {
+        $officeSql = $officeId === null ? '1 = 1' : 'employment.office_id = ?';
+        $stmt = $this->db->pdo()->prepare(
+            'WITH period_inputs AS (
+                    SELECT input.employment_id,
+                           COUNT(*) AS input_count,
+                           SUM(input.amount_minor) AS amount_minor
+                      FROM payroll_inputs input
+                     WHERE input.supplier_id = ?
+                       AND input.period_start = ?
+                       AND input.status IN ("draft", "approved", "locked")
+                     GROUP BY input.employment_id
+                 ),
+                 effective_employment AS (
+                    SELECT employment.*,
+                           ' . PayrollEmploymentLifecycleSql::effectiveStatusAtPlaceholder() . '
+                               AS effective_status,
+                           period_inputs.input_count,
+                           period_inputs.amount_minor AS input_amount_minor
+                      FROM period_inputs
+                      JOIN payroll_employments employment
+                        ON employment.supplier_id = ?
+                       AND employment.id = period_inputs.employment_id
+                 )
+             SELECT employment.id AS employment_id,
+                    employment.employee_id,
+                    employment.effective_status,
+                    COALESCE(employment.actual_start_date, employment.start_date) AS start_date,
+                    employment.input_count,
+                    employment.input_amount_minor,
+                    ' . \MyInvoice\Repository\Payroll\PayrollPeopleRepository::fullNameExpression('employee') . ' AS full_name,
+                    EXISTS (
+                        SELECT 1
+                          FROM payroll_employment_terms term
+                         WHERE term.supplier_id = employment.supplier_id
+                           AND term.employment_id = employment.id
+                           AND term.effective_from <= ?
+                           AND (term.effective_to IS NULL OR term.effective_to >= ?)
+                    ) AS has_term
+               FROM effective_employment employment
+               JOIN payroll_employees employee
+                 ON employee.supplier_id = employment.supplier_id
+                AND employee.id = employment.employee_id
+              WHERE NOT (' . PayrollEmploymentLifecycleSql::payrollPeriodMembershipSql() . ')
+                AND ' . $officeSql . '
+              ORDER BY employment.employee_id, employment.id'
+        );
+        $stmt->execute([
+            $supplierId,
+            $periodStart,
+            $periodEnd,
+            $supplierId,
+            $periodEnd,
+            $periodStart,
+            ...PayrollEmploymentLifecycleSql::payrollPeriodMembershipParams($periodStart, $periodEnd),
+            ...($officeId === null ? [] : [$officeId]),
+        ]);
+
+        $validations = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $employmentId = (int) $row['employment_id'];
+            $employeeId = (int) $row['employee_id'];
+            $status = $row['effective_status'] === null ? null : (string) $row['effective_status'];
+            $startDate = $row['start_date'] === null ? null : (string) $row['start_date'];
+            $reasons = [];
+            if ($status === null || $status === 'planned') {
+                $reasons[] = 'nástup není potvrzený';
+            } elseif ($status === 'archived') {
+                $reasons[] = 'vztah je archivovaný';
+            } elseif ($status === 'no_show') {
+                $reasons[] = 'vztah je označený jako nenastoupení';
+            }
+            if ($startDate !== null && $startDate > $periodEnd) {
+                $reasons[] = sprintf('nástup je evidovaný až od %s', $startDate);
+            }
+            if ((int) $row['has_term'] === 0) {
+                $reasons[] = 'za období nemá účinné podmínky (zkontrolujte účinnost verze podmínek)';
+            }
+            if ($reasons === []) {
+                $reasons[] = 'vztah do období nepatří';
+            }
+            $alternatives = self::validEmploymentsOfPerson($periodEmployments, $employeeId, $employmentId, $periodStart);
+            $validations[] = new PayrollRunValidation(
+                'blocker',
+                'inputs_on_unstarted_employment',
+                'employment',
+                $employmentId,
+                sprintf(
+                    '%s: pracovní vztah má za období %d nezrušených mzdových vstupů (%s Kč), '
+                    . 'ale do mzdového běhu nevstoupí, protože %s. Bez opravy se vstupy nevyplatí. %s',
+                    (string) $row['full_name'],
+                    (int) $row['input_count'],
+                    number_format(((int) $row['input_amount_minor']) / 100, 2, ',', ' '),
+                    implode(', ', $reasons),
+                    $alternatives === null
+                        ? 'Patří-li vstupy k tomuto vztahu, potvrďte na kartě vztahu nástup (Potvrdit nástup), '
+                            . 'případně opravte účinnost podmínek, a pak obnovte podklady běhu. Jsou-li zadané '
+                            . 'omylem, v měsíčních vstupech je zrušte.'
+                        : sprintf(
+                            'Osoba má v období platný vztah %s: patří-li vstupy k němu, v měsíčních vstupech '
+                                . 'je přesuňte (Upravit, Pracovní vztah), jsou-li zadané omylem, zrušte je. '
+                                . 'Patří-li k tomuto vztahu, potvrďte na kartě nástup nebo opravte účinnost '
+                                . 'podmínek. Pak obnovte podklady běhu.',
+                            $alternatives,
+                        ),
+                ),
+                $alternatives === null
+                    ? "/payroll/people?person={$employeeId}&employment={$employmentId}&panel=employment_terms"
+                    : '/payroll/components?tab=inputs&period=' . substr($periodStart, 0, 7) . '&employment=' . $employmentId,
+            );
+        }
+
+        return $validations;
+    }
+
+    /**
+     * Vztahy ukončené před začátkem období, které do běhu vstoupily jen kvůli
+     * mzdovému vstupu za období.
+     *
+     * Pravidlo členství ({@see PayrollEmploymentLifecycleSql::payrollPeriodMembershipSql()})
+     * pouští skončený vztah do běhu, má-li za období nezrušený vstup, protože
+     * doplatek po skončení je legitimní. Bez potvrzeného odloženého příjmu je
+     * to ale skoro vždy vstup zadaný na špatný vztah (dohoda z ledna s vstupem
+     * za únor) a výpočet pak skončí obecnou výzvou k potvrzení odloženého
+     * příjmu, ze které nebylo poznat, o který vstup jde. Kontrola proto jmenuje
+     * měsíc vstupu, den konce a vede rovnou na vstupy vztahu.
+     *
+     * @param list<array<string,mixed>> $employments řádky {@see self::employmentRows()}
+     * @param array<int,mixed> $deferredIncomes potvrzené odložené příjmy období po vztazích
+     * @return list<PayrollRunValidation>
+     */
+    public static function inputsAfterEmploymentEndValidations(
+        array $employments,
+        array $deferredIncomes,
+        string $periodStart,
+    ): array {
+        $validations = [];
+        $period = substr($periodStart, 0, 7);
+        foreach ($employments as $row) {
+            $employmentId = (int) $row['employment_id'];
+            $endDate = $row['end_date'] ?? null;
+            if (!is_string($endDate) || $endDate >= $periodStart || isset($deferredIncomes[$employmentId])) {
+                continue;
+            }
+            $end = new \DateTimeImmutable($endDate);
+            $alternatives = self::validEmploymentsOfPerson(
+                $employments,
+                (int) ($row['employee_id'] ?? 0),
+                $employmentId,
+                $periodStart,
+            );
+            $validations[] = new PayrollRunValidation(
+                'blocker',
+                'input_after_employment_end',
+                'employment',
+                $employmentId,
+                sprintf(
+                    '%s: vstup za %s je na vztahu ukončeném %s. Jde-li o doplatek po skončení, '
+                    . 'potvrďte na kartě vztahu odložený příjem; jinak vstup zrušte nebo ho %s.',
+                    (string) ($row['full_name'] ?? ''),
+                    substr($periodStart, 5, 2) . '/' . substr($periodStart, 0, 4),
+                    $end->format('j. n. Y'),
+                    $alternatives === null
+                        ? 'zadejte na trvající vztah'
+                        : 'přesuňte (Upravit, Pracovní vztah) na platný vztah téže osoby ' . $alternatives,
+                ),
+                '/payroll/components?tab=inputs&period=' . $period . '&employment=' . $employmentId,
+            );
+        }
+
+        return $validations;
+    }
+
+    /**
+     * Vztahy téže osoby, které v období platí: kam se dá přesunout vstup
+     * zadaný na vztah mimo jeho trvání.
+     *
+     * @param list<array<string,mixed>> $employments řádky {@see self::employmentRows()}
+     */
+    public static function validEmploymentsOfPerson(
+        array $employments,
+        int $employeeId,
+        int $excludeEmploymentId,
+        string $periodStart,
+    ): ?string {
+        if ($employeeId <= 0) {
+            return null;
+        }
+        $labels = [];
+        foreach ($employments as $row) {
+            $endDate = $row['end_date'] ?? null;
+            if ((int) ($row['employee_id'] ?? 0) !== $employeeId
+                || (int) ($row['employment_id'] ?? 0) === $excludeEmploymentId
+                || (is_string($endDate) && $endDate !== '' && $endDate < $periodStart)
+            ) {
+                continue;
+            }
+            $start = $row['actual_start_date'] ?? $row['start_date'] ?? null;
+            $relation = self::RELATION_LABELS[(string) ($row['relation_type'] ?? '')] ?? (string) ($row['relation_type'] ?? '');
+            $code = trim((string) ($row['employment_code'] ?? ''));
+            $labels[] = trim($relation . ($code === '' ? '' : ' ' . $code))
+                . (is_string($start) && $start !== '' ? ' od ' . (new \DateTimeImmutable($start))->format('j. n. Y') : '')
+                . (is_string($endDate) && $endDate !== '' ? ' do ' . (new \DateTimeImmutable($endDate))->format('j. n. Y') : '');
+        }
+
+        return $labels === [] ? null : implode(', ', $labels);
+    }
+
     /** @return list<array<string,mixed>> */
-    private function employmentRows(
+    public function employmentRows(
         int $supplierId,
         string $periodStart,
         string $periodEnd,
@@ -1002,15 +2082,23 @@ final class PayrollRunSnapshotBuilder
                     employment.office_id,
                     employment.code AS employment_code,
                     employment.relation_type,
+                    employment.statutory_partner,
                     employment.effective_status AS employment_status,
                     employment.start_date,
                     employment.actual_start_date,
                     employment.end_date,
-                    COALESCE(term.monthly_gross_minor, employment.monthly_gross_minor)
-                      AS monthly_gross_minor,
+                    CASE WHEN term.remuneration_type = "hourly" THEN NULL
+                         ELSE COALESCE(term.monthly_gross_minor, employment.monthly_gross_minor)
+                    END AS monthly_gross_minor,
                     employee.full_name,
+                    employee.birth_date AS employee_birth_date,
+                    (SELECT regzel_profile.protected_labor_market
+                       FROM payroll_regzel_employer_profiles regzel_profile
+                      WHERE regzel_profile.supplier_id = employment.supplier_id)
+                      AS employer_protected_labor_market,
                     employee.is_active AS employee_active,
                     profile.profile_status,
+                    term.remuneration_type, term.hourly_rate_minor, term.remuneration_basis_kind, term.remuneration_basis,
                     term.id AS term_id,
                     term.row_version AS term_row_version,
                     term.effective_from,
@@ -1022,25 +2110,37 @@ final class PayrollRunSnapshotBuilder
                     term.work_place,
                     term.jmhz_workplace_municipality_code,
                     term.jmhz_workplace_country_code,
+                    term.jmhz_workplace_address_point_code,
+                    term.jmhz_workplace_street,
+                    term.jmhz_workplace_house_number,
+                    term.jmhz_workplace_orientation_number,
+                    term.jmhz_workplace_postal_code,
+                    term.jmhz_state_prosecutor,
                     term.jmhz_external_codebook_overlay_key,
                     term.jmhz_external_codebook_manifest_sha256,
                     term.jmhz_apz_contribution_status,
                     term.jmhz_apz_instrument_code,
                     term.jmhz_functional_benefits_status,
                     term.jmhz_temporary_assignment_status,
+                    term.jmhz_assignment_user_kind,
+                    term.jmhz_assignment_user_ico,
+                    term.jmhz_assignment_user_country_code,
+                    term.jmhz_assignment_user_foreign_id,
+                    term.jmhz_assignment_user_name,
                     term.jmhz_orchard_discount_eligible,
                     term.jmhz_specific_legal_fact_applies,
                     term.jmhz_ozp_employment_support_applies,
                     term.jmhz_deep_mining_work_applies,
                     term.social_insurance_participation,
                     term.health_insurance_participation,
+                    term.health_association_member,
                     term.tax_regime,
-                    term.other_withholding_eligibility,
                     term.tax_declaration_signed,
                     term.is_primary AS term_is_primary,
                     term.risky_work,
                     term.social_employer_rate_category,
                     term.social_employer_rate_category_evidence,
+                    term.jmhz_risk_categorization_code,
                     term.social_part_time_discount_reason,
                     term.social_part_time_discount_evidence,
                     term.social_part_time_discount_notified_on,
@@ -1096,7 +2196,10 @@ final class PayrollRunSnapshotBuilder
                     risky_savings.status AS risky_savings_status,
                     risky_savings.row_version AS risky_savings_row_version,
                     risky_savings.approved_at AS risky_savings_approved_at,
-                    risky_savings.approved_by AS risky_savings_approved_by
+                    risky_savings.approved_by AS risky_savings_approved_by,
+                    termination.other_income_from AS severance_other_income_from,
+                    termination.other_payer_applies_protected_amount
+                        AS severance_other_payer_applies_protected_amount
                FROM effective_employment employment
                JOIN payroll_employees employee
                  ON employee.supplier_id = employment.supplier_id
@@ -1174,27 +2277,10 @@ final class PayrollRunSnapshotBuilder
                     risky_savings.supplier_id
                 AND risky_savings_account.id =
                     risky_savings.institution_account_id
-              WHERE employment.effective_status IS NOT NULL
-                AND employment.effective_status NOT IN ("archived", "no_show")
-                AND COALESCE(
-                    employment.actual_start_date,
-                    employment.start_date,
-                    "1900-01-01"
-                ) <= ?
-                AND (
-                    employment.end_date IS NULL
-                    OR employment.end_date >= ?
-                    OR EXISTS (
-                        SELECT 1
-                          FROM payroll_inputs post_termination_input
-                         WHERE post_termination_input.supplier_id =
-                               employment.supplier_id
-                           AND post_termination_input.employment_id =
-                               employment.id
-                           AND post_termination_input.period_start = ?
-                           AND post_termination_input.status <> "cancelled"
-                    )
-                )
+          LEFT JOIN payroll_employment_terminations termination
+                 ON termination.supplier_id = employment.supplier_id
+                AND termination.employment_id = employment.id
+              WHERE ' . PayrollEmploymentLifecycleSql::payrollPeriodMembershipSql() . '
                 AND ' . $officeSql . '
               ORDER BY employment.employee_id, employment.id'
         );
@@ -1214,9 +2300,7 @@ final class PayrollRunSnapshotBuilder
             $periodStart,
             $periodStart,
             $periodStart,
-            $periodEnd,
-            $periodStart,
-            $periodStart,
+            ...PayrollEmploymentLifecycleSql::payrollPeriodMembershipParams($periodStart, $periodEnd),
             ...($officeId === null ? [] : [$officeId]),
         ]);
         return array_values($stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -1229,6 +2313,8 @@ final class PayrollRunSnapshotBuilder
      * oba: položka nástupního checklistu je pořád „nevyřízeno" **a** k vztahu
      * neexistuje evidovaná povinnost podání. Přihláška se totiž mohla podat
      * mimo aplikaci — pak ji obsluha odklikne v checklistu a varování zmizí.
+     * Položku z doby před začátkem vedení mezd v MyÚčtu vyřídil předchozí
+     * program ({@see PayrollPredecessorObligationScope}) a nehlásí se.
      *
      * Vztah, který položku checklistu vůbec nemá (převzatá legacy projekce,
      * data z doby před životním cyklem), se ZÁMĚRNĚ nehlásí. O takovém vztahu
@@ -1256,6 +2342,7 @@ final class PayrollRunSnapshotBuilder
                          AND item.phase = \'onboarding\'
                          AND item.item_key = \'social_jmhz_registration\'
                          AND item.status = \'pending\'
+                         AND NOT ' . PayrollPredecessorObligationScope::sql('item') . '
                     ) AS social_pending,
                     EXISTS (
                       SELECT 1 FROM payroll_employment_checklist_items item
@@ -1264,14 +2351,14 @@ final class PayrollRunSnapshotBuilder
                          AND item.phase = \'onboarding\'
                          AND item.item_key = \'health_insurance_registration\'
                          AND item.status = \'pending\'
+                         AND NOT ' . PayrollPredecessorObligationScope::sql('item') . '
                     ) AS health_pending,
                     EXISTS (
                       SELECT 1 FROM payroll_obligations obligation
                        WHERE obligation.supplier_id = employment.supplier_id
-                         AND obligation.source_event_type
-                               = \'payroll_employment_registration\'
+                         AND obligation.source_event_type = ?
                          AND obligation.source_event_reference
-                               = CONCAT(\'payroll_employment:\', employment.id)
+                               = CONCAT(?, employment.id)
                          AND obligation.status <> \'cancelled\'
                     ) AS social_submitted,
                     EXISTS (
@@ -1291,7 +2378,12 @@ final class PayrollRunSnapshotBuilder
                 AND employment.is_legacy_projection = 0
                 AND employment.id IN (' . $placeholders . ')'
         );
-        $statement->execute([$supplierId, ...$employmentIds]);
+        $statement->execute([
+            PayrollRegistrationSubmissionService::SOURCE_EVENT_TYPE,
+            PayrollRegistrationSubmissionService::EMPLOYMENT_REFERENCE_PREFIX,
+            $supplierId,
+            ...$employmentIds,
+        ]);
         $gaps = [];
         foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $gaps[(int) $row['employment_id']] = [
@@ -1310,13 +2402,15 @@ final class PayrollRunSnapshotBuilder
      * ne blokátor. Přihláška se mohla podat mimo aplikaci a mzda se musí dát
      * spočítat i tak; jen ne mlčky.
      *
-     * Koho se to týká, rozhoduje ÚČAST NA POJIŠTĚNÍ, ne druh vztahu sám:
-     * `included` se hlásí vždy, `excluded` a `foreign` (cizinec pod cizí
-     * legislativou s A1) nikdy. `automatic` znamená „rozhodne výpočet podle
-     * prahu příjmu" — u dohod se proto mlčí, protože DPP pod rozhodným
-     * příjmem se u ČSSZ nehlásí a hlásit ji „pro jistotu" by bylo varování
-     * u každé brigády. Totéž pravidlo drží
-     * {@see \MyInvoice\Repository\Payroll\PayrollHealthNotificationRepository}.
+     * Registraci u ČSSZ (REGZEC) dluží od 2026 každá DPP a DPČ bez ohledu
+     * na účast na pojištění (evidence zaměstnanců podle zákona č. 323/2025
+     * Sb.). U ostatních vztahů rozhoduje ÚČAST NA POJIŠTĚNÍ: `included` se
+     * hlásí vždy, `excluded` a `foreign` nikdy, `automatic` podle druhu vztahu
+     * a sjednaného příjmu. Pravidlo drží
+     * {@see PayrollExpectedParticipation::registrationExpected()}. Zdravotní pojištění má vlastní
+     * pravidlo účasti ({@see PayrollExpectedHealthParticipation}) — totéž, ze
+     * kterého vzniká oznámení pojišťovně: zaměstnání malého rozsahu a jednatel
+     * s odměnou pod rozhodným příjmem jsou zaměstnanci pro ZP, i když pro ČSSZ ne.
      *
      * @param array<string,mixed> $row
      * @param array{social:bool,health:bool}|null $gap
@@ -1346,9 +2440,11 @@ final class PayrollRunSnapshotBuilder
         }
         $relationType = (string) $row['relation_type'];
         $validations = [];
-        if ($gap['social'] && $this->participatesInLevy(
+        if ($gap['social'] && $this->owesSocialRegistration(
             $row['social_insurance_participation'],
             $relationType,
+            $row,
+            $periodEnd,
         )) {
             $validations[] = new PayrollRunValidation(
                 'warning',
@@ -1356,20 +2452,25 @@ final class PayrollRunSnapshotBuilder
                 'employment',
                 $employmentId,
                 sprintf(
-                    '%s: k pracovnímu vztahu chybí přihláška u ČSSZ '
-                    . '(nemocenské pojištění). Podejte ji v Mzdy → Podání → '
-                    . 'Registrace zaměstnance, nebo — byla-li podána mimo '
-                    . 'aplikaci — odškrtněte v checklistu vztahu položku '
-                    . '„Registrace ČSSZ / JMHZ".',
+                    '%s: Chybí registrace u ČSSZ. Podejte ji v Mzdy → Podání a hlášení. '
+                    . 'U DPP a DPČ se registrace podává i bez účasti na pojištění. '
+                    . 'Pokud jste ji podali jinde, na kartě pracovního vztahu označte „Registrace ČSSZ / JMHZ“ jako splněnou.',
                     (string) $row['full_name'],
                 ),
                 "/payroll/people?person={$employeeId}&employment={$employmentId}&panel=employment_checklist&field=social_jmhz_registration",
-                true,
+                $this->participatesInSocialInsurance(
+                    $row['social_insurance_participation'],
+                    $relationType,
+                    $row,
+                    $periodEnd,
+                ),
             );
         }
-        if ($gap['health'] && $this->participatesInLevy(
+        if ($gap['health'] && $this->participatesInHealthInsurance(
             $row['health_insurance_participation'],
             $relationType,
+            $row,
+            $periodEnd,
         )) {
             $validations[] = new PayrollRunValidation(
                 'warning',
@@ -1377,11 +2478,8 @@ final class PayrollRunSnapshotBuilder
                 'employment',
                 $employmentId,
                 sprintf(
-                    '%s: k pracovnímu vztahu chybí oznámení nástupu zdravotní '
-                    . 'pojišťovně. Podejte je v Mzdy → Podání → Zdravotní '
-                    . 'pojišťovny, nebo — bylo-li podáno mimo aplikaci — '
-                    . 'odškrtněte v checklistu vztahu položku „Registrace '
-                    . 'zdravotní pojišťovny".',
+                    '%s: Chybí oznámení nástupu zdravotní pojišťovně. Podejte ho v Mzdy → Podání a hlášení → Zdravotní pojišťovny. '
+                    . 'Pokud jste ho oznámili jinde, na kartě pracovního vztahu označte „Registrace zdravotní pojišťovny“ jako splněnou.',
                     (string) $row['full_name'],
                 ),
                 "/payroll/people?person={$employeeId}&employment={$employmentId}&panel=employment_checklist&field=health_insurance_registration",
@@ -1392,19 +2490,107 @@ final class PayrollRunSnapshotBuilder
         return $validations;
     }
 
-    private function participatesInLevy(
+    /**
+     * Stejné pravidlo jako oznámení nástupu zdravotní pojišťovně:
+     * {@see PayrollExpectedHealthParticipation}. Výsledek běhu se tu ještě
+     * nezná, takže DPP mlčí a DPČ se hlásí jen podle sjednané odměny.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function participatesInHealthInsurance(
         mixed $participation,
         string $relationType,
+        array $row,
+        string $periodEnd,
     ): bool {
-        $value = is_string($participation) ? $participation : 'automatic';
-        if ($value === 'included') {
-            return true;
-        }
-        if ($value === 'excluded' || $value === 'foreign') {
-            return false;
-        }
+        return PayrollExpectedHealthParticipation::expected(
+            is_string($participation) ? $participation : null,
+            $relationType,
+            ($row['monthly_gross_minor'] ?? null) === null ? null : (int) $row['monthly_gross_minor'],
+            PayrollExpectedHealthParticipation::dpcThreshold($this->rulesets, $periodEnd),
+            associationMember: (int) ($row['health_association_member'] ?? 0) === 1,
+            activityCode: is_string($row['activity_code'] ?? null) ? $row['activity_code'] : null,
+        );
+    }
 
-        return $relationType === 'employment';
+    /**
+     * Registrace u ČSSZ: {@see PayrollExpectedParticipation::registrationExpected()}.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function owesSocialRegistration(
+        mixed $participation,
+        string $relationType,
+        array $row,
+        string $periodEnd,
+    ): bool {
+        return PayrollExpectedParticipation::registrationExpected(
+            is_string($participation) ? $participation : null,
+            $relationType,
+            ($row['monthly_gross_minor'] ?? null) === null ? null : (int) $row['monthly_gross_minor'],
+            PayrollExpectedParticipation::smallScaleThreshold($this->rulesets, $periodEnd),
+            $periodEnd,
+        );
+    }
+
+    /**
+     * Dohoda bez účasti na pojištění registraci dluží také, ale výpočet ani
+     * pojistné na ní nezávisí: varování ji připomene, schválení nezastaví.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function participatesInSocialInsurance(
+        mixed $participation,
+        string $relationType,
+        array $row,
+        string $periodEnd,
+    ): bool {
+        return PayrollExpectedParticipation::expected(
+            is_string($participation) ? $participation : null,
+            $relationType,
+            ($row['monthly_gross_minor'] ?? null) === null ? null : (int) $row['monthly_gross_minor'],
+            PayrollExpectedParticipation::smallScaleThreshold($this->rulesets, $periodEnd),
+        );
+    }
+
+    /**
+     * Blokace hodin a doložení příplatků se opravují v panelu hodin Rychlého
+     * měsíčního vstupu, ne v podmínkách vztahu.
+     */
+    public static function hourlyAverageMinimumLink(string $periodStart, int $employmentId): string
+    {
+        return PayrollHourlyAverageEarningLink::path(
+            $employmentId,
+            (int) substr($periodStart, 0, 4),
+            intdiv((int) substr($periodStart, 5, 2) - 1, 3) + 1,
+            $periodStart,
+        );
+    }
+
+    /** @param array<string,mixed> $context */
+    private static function hourlyBlockerLink(string $code, string $periodStart, int $employmentId, string $fallback, array $context = []): string
+    {
+        // Chybějící průměrný výdělek se zakládá v Absence a dovolená → Průměrný
+        // výdělek; odkaz předvyplní vztah i čtvrtletí, za které průměr chybí.
+        if ($code === 'hourly_average_earning_missing') {
+            return PayrollHourlyAverageEarningLink::path(
+                $employmentId,
+                (int) ($context['applicable_year'] ?? substr($periodStart, 0, 4)),
+                (int) ($context['applicable_quarter'] ?? (intdiv((int) substr($periodStart, 5, 2) - 1, 3) + 1)),
+                $periodStart,
+            );
+        }
+        return str_starts_with($code, 'hourly_time_')
+            || in_array($code, ['hourly_premium_evidence_missing', 'hourly_premium_partition_missing'], true)
+            ? '/payroll/quick-inputs?period=' . substr($periodStart, 0, 7) . '&employment=' . $employmentId . '&hours=1'
+            : $fallback;
+    }
+
+    /** @param array<string,mixed> $data */
+    public static function officeRegistrationHash(array $data): string
+    {
+        unset($data['sha256']);
+        return hash('sha256', CanonicalJson::encode($data));
     }
 
     /** @return array<string,mixed>|null */
@@ -1431,8 +2617,33 @@ final class PayrollRunSnapshotBuilder
             'office_code' => (string) $row['code'],
             'office_name' => (string) $row['name'],
         ];
-        $data['sha256'] = hash('sha256', CanonicalJson::encode($data));
+        $data['sha256'] = self::officeRegistrationHash($data);
         return $data;
+    }
+
+    /**
+     * Věková podmínka důvodu slevy (§ 7a odst. 1 písm. a, d, g) pro tenhle
+     * vztah a měsíc - viz {@see SocialPartTimeDiscountAgeCondition}.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function discountAgeCondition(
+        array $row,
+        string $periodStart,
+        string $periodEnd,
+    ): string {
+        $from = $row['actual_start_date'] ?? $row['start_date'] ?? null;
+        $to = $row['end_date'] ?? null;
+        $birthDate = $row['employee_birth_date'] ?? null;
+
+        return SocialPartTimeDiscountAgeCondition::forMonth(
+            $row['social_part_time_discount_reason'] ?? null,
+            is_string($birthDate) && $birthDate !== '' ? $birthDate : null,
+            $periodStart,
+            $periodEnd,
+            is_string($from) && $from !== '' ? $from : null,
+            is_string($to) && $to !== '' ? $to : null,
+        );
     }
 
     /**
@@ -1440,18 +2651,29 @@ final class PayrollRunSnapshotBuilder
      * `$data` — kanonický snapshot a tím i `input_hash` proto zůstávají beze
      * změny a přepočet starší revize dá bit po bitu tentýž vstup jako předtím.
      *
-     * Dvě věci, o kterých se uživatel jinak nedozví:
+     * Tři věci, o kterých se uživatel jinak nedozví:
      *
      * 1. **Chybějící přijatý záměr.** Sleva se bez něj podle § 7a odst. 5
      *    neuplatní. Ve výsledku běhu je to jen „nedoložený nárok"; odsud se
      *    dozví, KTERÉ podání chybí.
      * 2. **Přechodné pravidlo pro 01–03/2026.** Kontroly 164, 290 a 333 vážou
-     *    slevu za tahle období na 30. 6. 2026 a všechny tři jsou v evaluátoru
-     *    `NotEvaluable`, protože potřebují datum přijetí podání od ČSSZ.
-     *    Uživatel tedy z kontrol nedostane varování žádné.
+     *    slevu za tahle období na 30. 6. 2026. Evaluátor hranici z hotového
+     *    XML nevyhodnotí: 164 potřebuje datum přijetí podání od ČSSZ, 290 hlásí
+     *    jen podání po splatnosti a 333 má od katalogu 1.4.2.11 v pravidle
+     *    povinnost příznaku primárního vztahu. Uživatel tedy z kontrol
+     *    varování o téhle hranici nedostane.
+     *
+     * 3. **Neevidované poučení zaměstnance.** § 23d odst. 2 ukládá zaměstnavateli
+     *    informovat zaměstnance písemně PŘED prvním uplatněním slevy; porušení
+     *    je přestupek (§ 25d odst. 1 písm. j). Datum poučení je u záměru
+     *    nepovinné, takže bez tohoto upozornění by chybějící poučení nikdo
+     *    nezaznamenal. U záměru převzatého z předchozího programu se nehlásí:
+     *    poučení tehdy evidoval ten program a MyÚčto o něm nemá co vědět.
      *
      * @param array<string,mixed> $row
      * @param array<string,mixed>|null $intent
+     * @param array<string,mixed>|null $information `intent_from`,
+     *     `employee_informed_on` a `predecessor_source` téhož záměru
      * @return list<PayrollRunValidation>
      */
     private function discountValidations(
@@ -1460,6 +2682,7 @@ final class PayrollRunSnapshotBuilder
         int $employmentId,
         int $employeeId,
         string $periodStart,
+        ?array $information = null,
     ): array {
         $reason = $row['social_part_time_discount_reason'] ?? 'none';
         if (!is_string($reason) || $reason === 'none') {
@@ -1473,8 +2696,53 @@ final class PayrollRunSnapshotBuilder
                 'employment',
                 $employmentId,
                 'Sleva na pojistném za kratší úvazek je zadaná, ale za období není doložený přijatý záměr (OZUSPOJ). Podle § 7a odst. 5 se bez něj sleva neuplatní.',
-                '/payroll/submissions',
+                '/payroll/submissions/discount_intents?period=' . substr($periodStart, 0, 7),
                 true,
+            );
+        }
+        if ($intent !== null && $information !== null
+            && ($information['predecessor_source'] ?? null) === null
+        ) {
+            $informedOn = $information['employee_informed_on'] ?? null;
+            $intentFrom = (string) ($information['intent_from'] ?? '');
+            $firstMonthEnd = preg_match('/^\d{4}-\d{2}-\d{2}$/D', $intentFrom) === 1
+                ? date('Y-m-t', (int) strtotime($intentFrom))
+                : null;
+            $missing = !is_string($informedOn) || $informedOn === '';
+            if ($firstMonthEnd !== null
+                && ($missing || (string) $informedOn > $firstMonthEnd)
+            ) {
+                $validations[] = new PayrollRunValidation(
+                    'warning',
+                    'part_time_discount_employee_not_informed',
+                    'employment',
+                    $employmentId,
+                    $missing
+                        ? 'U záměru uplatňovat slevu na pojistném není zapsané písemné poučení zaměstnance. Zaměstnavatel ho musí informovat před prvním uplatněním slevy (§ 23d odst. 2 zákona č. 589/1992 Sb.), jinak se dopouští přestupku (§ 25d odst. 1 písm. j).'
+                        : 'Zaměstnanec byl o uplatňování slevy na pojistném poučen až po prvním měsíci jejího uplatnění. Zaměstnavatel ho musí informovat písemně před prvním uplatněním slevy (§ 23d odst. 2 zákona č. 589/1992 Sb.).',
+                    '/payroll/submissions/discount_intents?period=' . substr($periodStart, 0, 7),
+                    false,
+                );
+            }
+        }
+        $ageCondition = $this->discountAgeCondition(
+            $row,
+            $periodStart,
+            date('Y-m-t', (int) strtotime($periodStart)),
+        );
+        if ($ageCondition === SocialPartTimeDiscountAgeCondition::NOT_MET
+            || $ageCondition === SocialPartTimeDiscountAgeCondition::UNKNOWN
+        ) {
+            $validations[] = new PayrollRunValidation(
+                'warning',
+                'part_time_discount_age_condition',
+                'employment',
+                $employmentId,
+                $ageCondition === SocialPartTimeDiscountAgeCondition::UNKNOWN
+                    ? 'Důvod slevy na pojistném má věkovou hranici (§ 7a odst. 1 písm. a, d nebo g), ale zaměstnanec nemá vyplněné datum narození, takže ji nejde ověřit. Sleva se proto neuplatnila.'
+                    : 'Zaměstnanec za tenhle měsíc nesplňuje věkovou podmínku zvoleného důvodu slevy na pojistném (§ 7a odst. 1 písm. a, d nebo g; podle § 7b odst. 4 musí platit po celou dobu zaměstnání v měsíci). Sleva se neuplatnila.',
+                "/payroll/people?person={$employeeId}&employment={$employmentId}&panel=employment_terms&field=social_part_time_discount_reason",
+                false,
             );
         }
         if ((new OzuspojClaimDeadlinePolicy())->isTransitionalQ12026($periodStart)) {
@@ -1516,6 +2784,132 @@ final class PayrollRunSnapshotBuilder
             'ruleset_hash' => strtolower((string) $row['average_earning_ruleset_hash']),
             'input_hash' => strtolower((string) $row['average_earning_input_hash']),
         ];
+    }
+
+    /**
+     * Doručený, ale nepřevedený exekuční případ zastaví schválení běhu.
+     *
+     * Srážet se má ode dne doručení plátci mzdy (§ 282 odst. 3 o. s. ř.), jenže
+     * případ ve stavu `received` do výpočtu nevstupuje — evidence pohledávek
+     * bere jen případy, které účetní převedla dál. Bez tohohle varování se
+     * zaměstnanci vyplatila celá mzda a nikdo se to nedozvěděl.
+     *
+     * Je to varování s POVINNÝM potvrzením, ne blokátor: příkaz může přijít
+     * den před výplatou, kdy podklady k ověření ještě nejsou, a běh se musí dát
+     * vědomě dokončit s tím, že se srážka dorovná příští měsíc. Tiše už ale ne.
+     * Do `$data` nevstupuje, takže `input_hash` se nemění.
+     *
+     * @param list<int> $employeeIds
+     * @return list<PayrollRunValidation>
+     */
+    private function receivedEnforcementValidations(
+        int $supplierId,
+        array $employeeIds,
+        string $paymentDate,
+    ): array {
+        if (!$this->enforcement instanceof PayrollEnforcementRepository || $employeeIds === []) {
+            return [];
+        }
+        $validations = [];
+        foreach ($this->enforcement->receivedCaseIdsForMany(
+            $supplierId,
+            $employeeIds,
+            $paymentDate,
+        ) as $employeeId => $caseIds) {
+            foreach ($caseIds as $caseId) {
+                $validations[] = new PayrollRunValidation(
+                    'warning',
+                    'enforcement_case_received',
+                    'employee',
+                    $employeeId,
+                    'Exekuční případ je zaevidovaný jako doručený, ale ještě se'
+                    . ' nesráží. Srážet se má ode dne doručení plátci mzdy (§ 282'
+                    . ' odst. 3 o. s. ř.) — doplňte a ověřte podklady a převeďte'
+                    . ' případ do srážení, jinak se v tomto běhu nesrazí nic.',
+                    "/payroll/enforcement?person={$employeeId}&case={$caseId}",
+                    true,
+                );
+            }
+        }
+
+        return $validations;
+    }
+
+    /**
+     * Běžné výživné s vyčerpanou evidovanou částkou zastaví schválení běhu.
+     *
+     * Běžné výživné je opětující se dávka: sráží se každý měsíc, dokud soud
+     * výkon rozhodnutí nezastaví (§ 280 odst. 3 a § 290 odst. 2 o. s. ř.).
+     * Evidence pohledávek ale vede u každé pohledávky jen jednu částku
+     * a umořuje ji sraženými částkami, takže po jejím vyčerpání se na běžné
+     * výživné v dalších měsících nesrazilo nic a nikdo se to nedozvěděl.
+     * Plátce mzdy přitom oprávněnému za neprovedené srážky ručí (§ 292
+     * o. s. ř.).
+     *
+         * Zda výživné trvá, nebo srážky skončily, z evidence poznat nejde, proto
+     * se nic neodhaduje: varování s POVINNÝM potvrzením, stejně jako
+     * u doručeného a nepřevedeného případu. Varování říká, co udělat: založit
+     * na další měsíční dávku nový případ (do aktivního případu pohledávku
+     * přidat nejde, čerpanou pohledávku nejde zvýšit a částka za víc měsíců
+     * naráz by se srazila celá hned) a vyčerpaný případ označit za uhrazený,
+     * čímž z evidence vypadne a varování skončí. Má-li příkaz vedle vyčerpané
+     * dávky i dávku se zůstatkem, varování nevzniká. Za oddlužení se exekuce
+     * neprovádí a souběh s přednostní pohledávkou řeší výpočet sám.
+     * Do `$data` nevstupuje, takže `input_hash` se nemění.
+     *
+     * @param array<int,array<string,mixed>> $evidenceByEmployee
+     * @param list<int> $employeeIds
+     * @return list<PayrollRunValidation>
+     */
+    private static function exhaustedCurrentMaintenanceValidations(
+        array $evidenceByEmployee,
+        array $employeeIds,
+    ): array {
+        $validations = [];
+        foreach ($employeeIds as $employeeId) {
+            $evidence = $evidenceByEmployee[$employeeId] ?? null;
+            if (!is_array($evidence)
+                || (($evidence['insolvency']['mode'] ?? 'none') !== 'none')
+            ) {
+                continue;
+            }
+            // Po příkazech: další dávka přidaná k témuž příkazu varování
+            // ukončí, vyčerpaná lednová dávka vedle ní už nevadí.
+            $liveByOrder = [];
+            foreach (is_array($evidence['claims'] ?? null) ? $evidence['claims'] : [] as $claim) {
+                if (!is_array($claim)
+                    || ($claim['category'] ?? null) !== 'current_maintenance'
+                    || ($claim['legal_basis'] ?? null) !== 'statutory'
+                    || ($claim['active'] ?? false) !== true
+                ) {
+                    continue;
+                }
+                $order = is_string($claim['enforcement_order_id'] ?? null) && trim($claim['enforcement_order_id']) !== ''
+                    ? 'order:' . $claim['enforcement_order_id']
+                    : 'claim:' . (string) ($claim['id'] ?? '');
+                $liveByOrder[$order] = ($liveByOrder[$order] ?? false)
+                    || (int) ($claim['outstanding_minor_units'] ?? 0) > 0;
+            }
+            if (in_array(false, $liveByOrder, true)) {
+                $validations[] = new PayrollRunValidation(
+                    'warning',
+                    'enforcement_current_maintenance_exhausted',
+                    'employee',
+                    $employeeId,
+                    'U běžného výživného je evidovaná částka vyčerpaná, v tomto běhu se na ně nesrazí'
+                    . ' nic. Běžné výživné se sráží každý měsíc, dokud soud výkon rozhodnutí nezastaví'
+                    . ' (§ 280 odst. 3 a § 290 odst. 2 o. s. ř.). Trvá-li, založte na další měsíční'
+                    . ' dávku nový případ s pohledávkou „běžné výživné“ a aktivujte ho; do aktivního'
+                    . ' případu pohledávku přidat ani zvýšit nejde. Částku za víc měsíců naráz'
+                    . ' nezapisujte, srazila by se celá hned. Vyčerpaný případ po úhradě označte za'
+                    . ' uhrazený.',
+                    "/payroll/enforcement?person={$employeeId}",
+                    true,
+                );
+            }
+        }
+
+        return $validations;
     }
 
     /**
@@ -1582,9 +2976,16 @@ final class PayrollRunSnapshotBuilder
             'issue_code' => 'annual_accumulator_missing',
             'state' => null,
         ];
-        $kinds = ['social_insurance', 'income_tax'];
-        // Oba druhy kumulace jednou dávkou: druh se liší jedinou hodnotou ve
-        // WHERE, takže volání po jednom platilo dvakrát tytéž tři dotazy.
+        /*
+         * Zdravotní pojištění je ve snímku, ale NENÍ podmínkou výpočtu: nemá
+         * roční strop ani roční slevu, takže z jeho kumulace do měsíce nic
+         * nevstupuje. Assembler ho proto nečte a osoba bez openingu ZP na něm
+         * běh neshodí — jinak by chybějící počáteční stav ZP zablokoval každou
+         * firmu, která mzdy vedla už před jeho zavedením.
+         */
+        $kinds = ['social_insurance', 'health_insurance', 'income_tax'];
+        // Všechny druhy kumulace jednou dávkou: druh se liší jedinou hodnotou ve
+        // WHERE, takže volání po jednom platilo tytéž tři dotazy znovu.
         $states = $this->statutoryAccumulators?->statesBeforePeriodByKind(
             $supplierId,
             $employeeIds,
@@ -1618,7 +3019,8 @@ final class PayrollRunSnapshotBuilder
      * @return array{
      *   name:string,
      *   identification_number:string,
-     *   accounting_accounts:array<string,string>
+     *   accounting_accounts:array<string,string>,
+     *   posting_granularity?:'employee'
      * }
      */
     private function employerSnapshot(int $supplierId): array
@@ -1636,8 +3038,11 @@ final class PayrollRunSnapshotBuilder
             || !is_string($row['ic'] ?? null)
             || trim($row['ic']) === ''
         ) {
-            throw new \DomainException(
-                'Firma nemá úplnou identitu zaměstnavatele pro výplatní pásky.',
+            throw new PayrollRunSnapshotFixableException(
+                'employer_identity_incomplete',
+                'Firma nemá úplnou identitu zaměstnavatele pro výplatní pásky: chybí '
+                    . 'název firmy nebo IČO. Doplňte je v Nastavení firmy a kontrolu spusťte znovu.',
+                '/admin/settings',
             );
         }
         $settings = ($this->employerSettings
@@ -1645,29 +3050,54 @@ final class PayrollRunSnapshotBuilder
             ->get($supplierId);
         $accounts = $settings['accounts'] ?? null;
         if (!is_array($accounts) || array_is_list($accounts)) {
-            throw new \DomainException(
-                'Firma nemá úplné účetní předkontace pro výplatní pásky.',
+            throw new PayrollRunSnapshotFixableException(
+                'employer_accounts_incomplete',
+                'Firma nemá úplné účetní předkontace pro výplatní pásky. Otevřete Mzdy → '
+                    . 'Nastavení mezd → Automatické účtování, předkontace doplňte a uložte.',
+                '/payroll/settings?tab=accounting',
             );
         }
         $accountSnapshot = [];
         foreach ($accounts as $key => $account) {
+            // Nenastavená nepovinná předkontace se do snapshotu nezmrazí —
+            // zaúčtování ji pak nevidí a účtuje přesně jako dřív (viz
+            // PayrollAccountingDefaults::NULLABLE_ACCOUNTS a SNAPSHOT_GATED_ACCOUNTS).
+            if (is_string($key) && $account === ''
+                && PayrollAccountingDefaults::isNullable($key)
+            ) {
+                continue;
+            }
             if (!is_string($key)
                 || !is_string($account)
                 || preg_match('/^[0-9]{3}[.A-Z0-9]{0,13}$/D', $account) !== 1
             ) {
-                throw new \DomainException(
-                    'Firma nemá platné účetní předkontace pro výplatní pásky.',
+                throw new PayrollRunSnapshotFixableException(
+                    'employer_accounts_invalid',
+                    sprintf(
+                        'Firma nemá platné účetní předkontace pro výplatní pásky: %s není '
+                            . 'platné číslo účtu. Otevřete Mzdy → Nastavení mezd → Automatické '
+                            . 'účtování a předkontaci opravte.',
+                        is_string($account) && $account !== '' ? '„' . $account . '“' : 'jedna z nich',
+                    ),
+                    '/payroll/settings?tab=accounting',
                 );
             }
             $accountSnapshot[$key] = $account;
         }
         ksort($accountSnapshot, SORT_STRING);
 
-        return [
+        $employer = [
             'name' => trim($row['name']),
             'identification_number' => trim($row['ic']),
             'accounting_accounts' => $accountSnapshot,
         ];
+        // Zaúčtování po zaměstnancích se zmrazí jen tam, kde ho firma zvolila;
+        // ostatním zůstává snímek i otisk vstupu beze změny.
+        if (($settings['posting_granularity'] ?? 'summary') === 'employee') {
+            $employer['posting_granularity'] = 'employee';
+        }
+
+        return $employer;
     }
 
     /**
@@ -1761,6 +3191,29 @@ final class PayrollRunSnapshotBuilder
                         PayrollJmhzWorkMonthSummaryBuilder::compensatoryTimeOffFields(),
                     );
                 }
+                if (in_array(
+                    $derivationVersion,
+                    PayrollJmhzWorkMonthSummaryBuilder::VERSIONS_WITH_HOLIDAYS,
+                    true,
+                )) {
+                    $conditionalFields = array_merge(
+                        $conditionalFields,
+                        PayrollJmhzWorkMonthSummaryBuilder::holidayFields(),
+                    );
+                }
+                if (in_array(
+                    $derivationVersion,
+                    PayrollJmhzWorkMonthSummaryBuilder::VERSIONS_WITH_UNPAID_HOLIDAYS,
+                    true,
+                )) {
+                    $conditionalFields = array_merge(
+                        $conditionalFields,
+                        PayrollJmhzWorkMonthSummaryBuilder::unpaidHolidayFields(),
+                    );
+                }
+                if (in_array($derivationVersion, PayrollJmhzWorkMonthSummaryBuilder::VERSIONS_WITH_HOLIDAY_TIME_OFF, true)) {
+                    $conditionalFields = array_merge($conditionalFields, PayrollJmhzWorkMonthSummaryBuilder::holidayTimeOffFields());
+                }
                 foreach ($conditionalFields as $field) {
                     $values[$field] = $row[$field] === null ? null : (int) $row[$field];
                 }
@@ -1834,7 +3287,7 @@ final class PayrollRunSnapshotBuilder
      * @param list<array<string,mixed>> $rows
      * @return list<array<string,mixed>>
      */
-    private function inputs(array $rows): array
+    private function inputs(array $rows, array $hourlyClaims = []): array
     {
         $result = [];
         foreach ($rows as $row) {
@@ -1857,6 +3310,7 @@ final class PayrollRunSnapshotBuilder
                 'component_snapshot_hash' =>
                     strtolower((string) $row['component_snapshot_hash']),
                 'component' => $component,
+                ...(!isset($hourlyClaims[(int) $row['id']]) ? [] : ['hourly_calculation' => $hourlyClaims[(int) $row['id']]]),
             ];
             // Rozpad zákonného koše osvobození (§ 6 odst. 9 ZDP) zmrazený při
             // schválení vstupu. Revize spočtené před migrací 1480 klíče nemají —
@@ -1889,19 +3343,97 @@ final class PayrollRunSnapshotBuilder
      * @param list<array<string,mixed>> $rows
      * @return list<array<string,mixed>>
      */
-    private function dimensions(array $rows): array
+    private function dimensions(array $rows, int $employmentId = 0): array
     {
         $result = [];
+        /** @var array<string,array{count:int,total:int}> $shares typ → součet podílů */
+        $shares = [];
         foreach ($rows as $row) {
             $account = $row['default_account_code'];
-            $result[] = [
+            $dimension = [
                 'type' => (string) $row['dimension_type'],
                 'code' => (string) $row['code'],
                 'name' => (string) $row['name'],
                 'default_account_code' => $account === null ? null : (string) $account,
             ];
+            // Podíl a vazba na firemní dimenzi vstupují jen tam, kde jsou
+            // nastavené. Vztah se 100 % a bez vazby tak má otisk shodný
+            // s dosavadním snapshotem a zaúčtuje se bajtově stejně.
+            $shareBp = self::shareBasisPoints($row['share_percent'] ?? null, $employmentId, $dimension['code']);
+            if ($shareBp !== 10_000) {
+                $dimension['share_bp'] = $shareBp;
+            }
+            $typeId = $row['company_dimension_type_id'] ?? null;
+            $valueId = $row['company_dimension_value_id'] ?? null;
+            if ($typeId !== null && $valueId !== null) {
+                $dimension['dimension_type_id'] = (int) $typeId;
+                $dimension['dimension_value_id'] = (int) $valueId;
+            }
+            $shares[$dimension['type']] ??= ['count' => 0, 'total' => 0];
+            $shares[$dimension['type']]['count']++;
+            $shares[$dimension['type']]['total'] += $shareBp;
+            $result[] = $dimension;
+        }
+        // Rozpad, ze kterého k začátku období vypadla část (deaktivovaná nebo
+        // neúčinná dimenze), se nesmí zmrazit: účetní můstek by ho odmítl až po
+        // schválení běhu. Zastaví se tady, kdy se dá ještě opravit.
+        foreach ($shares as $type => $share) {
+            if ($share['total'] !== 10_000) {
+                throw new PayrollRunSnapshotFixableException(
+                    'employment_dimension_split_invalid',
+                    sprintf(
+                        'Procentní rozpad mzdových dimenzí typu %s u pracovního vztahu %d dává k začátku '
+                        . 'období %s %% místo 100 %%. Upravte rozpad na kartě pracovního vztahu.',
+                        $type,
+                        $employmentId,
+                        number_format($share['total'] / 100, 2, ',', ' '),
+                    ),
+                    self::dimensionSplitPath($employmentId),
+                );
+            }
         }
         return $result;
+    }
+
+    /**
+     * Podíl v setinách procenta (10 000 = 100 %); chybějící sloupec = 100 %.
+     *
+     * Neplatný podíl opraví účetní v rozpadu na kartě vztahu, proto je to
+     * opravitelný nález s odkazem, ne interní chyba (dřív končil jako 500).
+     */
+    private static function shareBasisPoints(mixed $share, int $employmentId = 0, string $dimensionCode = ''): int
+    {
+        if ($share === null) {
+            return 10_000;
+        }
+        $text = is_string($share) ? $share : (string) $share;
+        $bp = preg_match('/^(\d{1,3})(?:\.(\d{1,2}))?$/', $text, $match) === 1
+            ? (int) $match[1] * 100 + (int) str_pad($match[2] ?? '0', 2, '0')
+            : null;
+        if ($bp === null || $bp <= 0 || $bp > 10_000) {
+            throw new PayrollRunSnapshotFixableException(
+                'employment_dimension_share_invalid',
+                sprintf(
+                    'Podíl %s %% u mzdové dimenze %s pracovního vztahu %d %s. Na kartě pracovního '
+                        . 'vztahu v rozpadu dimenzí zadejte podíl větší než 0 a nejvýš 100 %% '
+                        . 's nejvýš dvěma desetinnými místy.',
+                    $text,
+                    $dimensionCode !== '' ? $dimensionCode : '(bez kódu)',
+                    $employmentId,
+                    $bp === null ? 'není platné procento' : 'je mimo rozsah 0–100 %',
+                ),
+                self::dimensionSplitPath($employmentId),
+            );
+        }
+
+        return $bp;
+    }
+
+    private static function dimensionSplitPath(int $employmentId): string
+    {
+        return $employmentId > 0
+            ? '/payroll/people?' . http_build_query(['employment' => $employmentId, 'panel' => 'employment_terms'])
+            : '/payroll/people';
     }
 
     /**
@@ -1920,6 +3452,34 @@ final class PayrollRunSnapshotBuilder
                 ...(($row['absence_type'] ?? null) === 'ppm' ? [
                     'expected_childbirth_date' => $row['expected_childbirth_date'] ?? null,
                     'childbirth_date' => $row['childbirth_date'] ?? null,
+                ] : []),
+                /*
+                 * Nemoc nese okno náhrady mzdy a potvrzení nároku na nemocenské
+                 * ze schváleného výpočtu náhrady; bez výpočtu klíče chybí
+                 * a vyloučené dny § 18 odst. 7 se nerozhodnou. Ošetřování nese
+                 * příznak osamělého zaměstnance (podpůrčí doba 16 dnů). Jen
+                 * u těchto druhů, stejně jako dny porodu, ať se nemění otisk
+                 * ostatních.
+                 */
+                ...(in_array($row['absence_type'] ?? null, ['dpn', 'quarantine'], true)
+                    && ($row['compensation_window_from'] ?? null) !== null ? [
+                        'compensation_window_from' => (string) $row['compensation_window_from'],
+                        'compensation_window_to' => (string) $row['compensation_window_to'],
+                        'insurance_eligibility_confirmed' => (int) $row['insurance_eligibility_confirmed'] === 1,
+                    ] : []),
+                ...(($row['absence_type'] ?? null) === 'ocr' ? [
+                    'lone_carer' => (int) ($row['lone_carer'] ?? 0) === 1,
+                ] : []),
+                /*
+                 * Placená překážka nese druh a sazbu náhrady: z nich běh pozná,
+                 * že vyměřovací základ snížila překážka na straně zaměstnavatele,
+                 * a doplatek do minima ZP pak hradí zaměstnavatel (§ 3 odst. 10
+                 * zákona č. 592/1992 Sb.). Jen u překážky s druhem, ať se nemění
+                 * otisk ostatních ani starších překážek.
+                 */
+                ...(($row['obstacle_kind'] ?? null) !== null ? [
+                    'obstacle_kind' => (string) $row['obstacle_kind'],
+                    'compensation_rate_basis_points' => (int) $row['compensation_rate_basis_points'],
                 ] : []),
                 'id' => (int) $row['id'],
                 'absence_type' => (string) $row['absence_type'],
@@ -1960,6 +3520,8 @@ final class PayrollRunSnapshotBuilder
                     ? null
                     : (int) $row['total_limit_minor'],
                 'withheld_total_minor' => (int) $row['withheld_total_minor'],
+                // Část limitu sražená předchozím mzdovým programem (mimo ledger).
+                'taken_over_withheld_minor' => (int) ($row['taken_over_withheld_minor'] ?? 0),
                 'valid_from' => (string) $row['valid_from'],
                 'valid_to' => $row['valid_to'],
                 // Den doručení dohody plátci mzdy (§ 2045 odst. 2 OZ). Ve
@@ -1969,6 +3531,20 @@ final class PayrollRunSnapshotBuilder
                 // zaevidovaná dřív, než se datum ukládalo.
                 'delivered_on' => $row['delivered_on'] ?? null,
                 'row_version' => (int) $row['row_version'],
+                // Srážka ze zákona (§ 147 odst. 1 písm. c) až e) ZP), ne dohoda.
+                // Jen tam, kde to platí — snímky dohod zůstávají bajtově stejné.
+                ...((($row['legal_basis'] ?? 'agreement') === 'agreement')
+                    ? []
+                    : ['legal_basis' => (string) $row['legal_basis']]),
+                // Věřitel a zařazení srážky pro JMHZ 10349 až 10353 (IN24/IN28).
+                // Jen u rozhodnuté dohody, nerozhodnuté a starší snímky zůstávají
+                // bajtově stejné; nerozhodnutou pozná JmhzOrdinaryEvidenceBuilder.
+                ...(($row['creditor_is_employer'] ?? null) === null ? [] : [
+                    'creditor_is_employer' => (int) $row['creditor_is_employer'] === 1,
+                    ...(($row['jmhz_target'] ?? null) === null
+                        ? []
+                        : ['jmhz_target' => (string) $row['jmhz_target']]),
+                ]),
             ],
             $rows,
         );

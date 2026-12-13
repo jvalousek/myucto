@@ -16,12 +16,15 @@ const TRANSLATED = new Set([
   'diagnostics.cron_inactive.feature_off',
   'diagnostics.cron_inactive.not_in_use_by_script.cron-epo-status',
   'diagnostics.schema_findings.table_leftover',
+  'diagnostics.checks.cnb_rates.fix',
+  'diagnostics.checks.account_roles.findings.payroll.social_insurance_credit',
 ])
 
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     locale: ref('cs-CZ'),
-    t: (key: string) => key,
+    t: (key: string, params?: Record<string, unknown>) =>
+      typeof params?.command === 'string' ? `${key}|${params.command}` : key,
     te: (key: string) => TRANSLATED.has(key),
   }),
 }))
@@ -113,6 +116,22 @@ describe('EnvironmentCheckList', () => {
     expect(affected[0].classes()).not.toContain('text-danger-600')
   })
 
+  it('samostatně ukáže úlohu, jejíž poslední běh skončil chybou', () => {
+    const wrapper = mount(EnvironmentCheckList, {
+      props: {
+        checks: [check({
+          id: 'cron_health',
+          status: 'fail',
+          actual: 'cron-backup',
+          meta: { failing: ['cron-bank-connections'] },
+        })],
+      },
+    })
+
+    expect(wrapper.findAll('dt').map((dt) => dt.text())).toContain('diagnostics.checks.cron_health.failing_label:')
+    expect(wrapper.findAll('dd').map((dd) => dd.text())).toContain('cron-bank-connections')
+  })
+
   it('u neaktivní úlohy ukáže konkrétní důvod, jinak obecný', () => {
     const wrapper = mount(EnvironmentCheckList, {
       props: {
@@ -152,6 +171,26 @@ describe('EnvironmentCheckList', () => {
     expect(wrapper.text()).toContain('bank_statement_owners')
   })
 
+  it('nález role účtu popíše vlastním textem kontroly, ne slovníkem struktury databáze', () => {
+    const wrapper = mount(EnvironmentCheckList, {
+      props: {
+        checks: [check({
+          id: 'account_roles',
+          status: 'warn',
+          actual: '1',
+          meta: {
+            findings: [{ severity: 'warn', code: 'payroll.social_insurance_credit', object: 'Firma · 336.100 „Zdravotní pojišťovny"', expected: '', actual: '336.100' }],
+            total: 1,
+          },
+        })],
+      },
+    })
+
+    const finding = wrapper.findAll('span').filter((s) => s.text() === 'diagnostics.checks.account_roles.findings.payroll.social_insurance_credit')
+    expect(finding).toHaveLength(1)
+    expect(finding[0].classes()).toContain('text-warning-800')
+  })
+
   it('bezpečný reason code konfigurace přeloží přes slovník kontroly', () => {
     const wrapper = mount(EnvironmentCheckList, {
       props: {
@@ -161,6 +200,25 @@ describe('EnvironmentCheckList', () => {
 
     expect(wrapper.find('dd').text()).toBe(
       'diagnostics.checks.app_url.values.app_url_invalid_origin',
+    )
+  })
+
+  it('dosadí do textu nápravy hodnotu z meta (příkaz pro doplnění kurzů)', () => {
+    const wrapper = mount(EnvironmentCheckList, {
+      props: {
+        checks: [
+          check({
+            id: 'cnb_rates',
+            status: 'warn',
+            actual: '3: EUR 2. 1. 2025 - 6. 1. 2025',
+            meta: { command: 'php api/bin/backfill-cnb-rates.php --from=2025 --to=2025 --apply', missing: { EUR: [] } },
+          }),
+        ],
+      },
+    })
+
+    expect(wrapper.text()).toContain(
+      'diagnostics.checks.cnb_rates.fix|php api/bin/backfill-cnb-rates.php --from=2025 --to=2025 --apply',
     )
   })
 })

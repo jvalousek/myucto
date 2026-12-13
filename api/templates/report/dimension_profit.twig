@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<style>
+body { font-family: montserrat, dejavusans, sans-serif; font-size: 8pt; color: #15131d; }
+h1 { font-size: 15pt; margin-bottom: 2mm; }
+h2 { font-size: 11pt; margin-top: 7mm; }
+.meta { color: #555; margin-bottom: 5mm; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: right; color: #555; border-bottom: 0.5pt solid #999; padding: 1.5mm; }
+th:first-child, th:nth-child(2), th:nth-child(3) { text-align: left; }
+.companies th:not(:first-child) { text-align: right; }
+td { border-bottom: 0.2pt solid #ddd; padding: 1.3mm 1.5mm; vertical-align: top; }
+.num { text-align: right; }
+.total td { font-weight: bold; border-top: 0.5pt solid #333; }
+.positive { color: #16703f; }
+.negative { color: #b42318; }
+.estimate th:nth-child(3) { text-align: right; }
+.estimate td { color: #444; }
+.badge { font-size: 7pt; font-weight: bold; color: #92400e; background-color: #fef3c7; padding: 0.5mm 1.5mm; }
+</style>
+</head>
+<body>
+<h1>Výsledovka po dimenzi: {{ type.name }}</h1>
+<div class="meta">{{ from|cz_date }} – {{ to|cz_date }} · {{ entity.name|default('') }}{% if supplier_ids|length > 1 %} · {{ supplier_ids|length }} firem skupiny{% endif %}</div>
+<table>
+<thead><tr><th>Kód</th><th>{{ type.name }}</th><th>Odpovědná osoba</th><th>Výnosy</th><th>Náklady</th><th>Zisk / ztráta</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td>{{ row.code }}</td>
+<td style="padding-left:{{ 1.5 + row.depth * 3 }}mm">{{ row.name }}</td>
+<td>{{ row.responsible_user_name|default('') }}</td>
+<td class="num">{{ row.total.revenue|cz_money }}</td>
+<td class="num">{{ row.total.cost|cz_money }}</td>
+<td class="num {{ row.total.result > 0 ? 'positive' : (row.total.result < 0 ? 'negative' : '') }}">{{ row.total.result|cz_money }}</td>
+</tr>
+{% endfor %}
+{% if not restricted %}<tr><td></td><td>Bez hodnoty</td><td></td><td class="num">{{ unassigned.revenue|cz_money }}</td><td class="num">{{ unassigned.cost|cz_money }}</td><td class="num">{{ unassigned.result|cz_money }}</td></tr>{% endif %}
+<tr class="total"><td></td><td>Celkem</td><td></td><td class="num">{{ totals.revenue|cz_money }}</td><td class="num">{{ totals.cost|cz_money }}</td><td class="num {{ totals.result > 0 ? 'positive' : (totals.result < 0 ? 'negative' : '') }}">{{ totals.result|cz_money }}</td></tr>
+</tbody>
+</table>
+{% if estimate is defined and estimate.applicable|default(false) %}
+{% set laterFrom = estimate.posted_later_from|default(null) %}
+{% set hasOther = estimate.has_other|default(false) %}
+<h2>Odhad do konce roku <span class="badge">ODHAD, NEZAÚČTOVÁNO</span></h2>
+<div class="meta">Nic z odhadu není v účetnictví. Časové rozlišení přebírá náhled uzávěrky podle dimenzí zdrojových dokladů, odpisy plán odpisů podle dimenzí karty majetku. Daň z příjmů se po hodnotách nerozpočítává.</div>
+<table class="estimate">
+<thead><tr><th>Kód</th><th>{{ type.name }}</th><th>Zisk / ztráta</th>{% if laterFrom %}<th>Zaúčtováno od {{ laterFrom|cz_date }}</th>{% endif %}<th>Časové rozlišení</th><th>Odpisy</th>{% if hasOther %}<th>Ostatní uzávěrka</th>{% endif %}<th>Odhad VH</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr>
+<td>{{ row.code }}</td>
+<td style="padding-left:{{ 1.5 + row.depth * 3 }}mm">{{ row.name }}</td>
+<td class="num">{{ row.total.result|cz_money }}</td>
+{% if laterFrom %}<td class="num">{{ row.estimate.total.posted_later|cz_money }}</td>{% endif %}
+<td class="num">{{ row.estimate.total.accruals|cz_money }}</td>
+<td class="num">{{ row.estimate.total.depreciation|cz_money }}</td>
+{% if hasOther %}<td class="num">{{ row.estimate.total.other|cz_money }}</td>{% endif %}
+<td class="num {{ row.estimate.total.result > 0 ? 'positive' : (row.estimate.total.result < 0 ? 'negative' : '') }}">{{ row.estimate.total.result|cz_money }}</td>
+</tr>
+{% endfor %}
+{% if not restricted %}<tr><td></td><td>Bez hodnoty</td><td class="num">{{ unassigned.result|cz_money }}</td>{% if laterFrom %}<td class="num">{{ unassigned_estimate.posted_later|cz_money }}</td>{% endif %}<td class="num">{{ unassigned_estimate.accruals|cz_money }}</td><td class="num">{{ unassigned_estimate.depreciation|cz_money }}</td>{% if hasOther %}<td class="num">{{ unassigned_estimate.other|cz_money }}</td>{% endif %}<td class="num">{{ unassigned_estimate.result|cz_money }}</td></tr>{% endif %}
+<tr class="total"><td></td><td>Celkem</td><td class="num">{{ totals.result|cz_money }}</td>{% if laterFrom %}<td class="num">{{ totals_estimate.posted_later|cz_money }}</td>{% endif %}<td class="num">{{ totals_estimate.accruals|cz_money }}</td><td class="num">{{ totals_estimate.depreciation|cz_money }}</td>{% if hasOther %}<td class="num">{{ totals_estimate.other|cz_money }}</td>{% endif %}<td class="num {{ totals_estimate.result > 0 ? 'positive' : (totals_estimate.result < 0 ? 'negative' : '') }}">{{ totals_estimate.result|cz_money }}</td></tr>
+</tbody>
+</table>
+{% endif %}
+{% if companies is defined and companies %}
+<h2>Rozpad po firmách</h2>
+<table class="companies">
+<thead><tr><th>Firma</th><th>Výnosy</th><th>Náklady</th><th>Zisk / ztráta</th></tr></thead>
+<tbody>
+{% for company in companies %}
+{% if company.revenue != 0 or company.cost != 0 %}
+<tr><td>{{ company.name }}</td><td class="num">{{ company.revenue|cz_money }}</td><td class="num">{{ company.cost|cz_money }}</td><td class="num {{ company.result > 0 ? 'positive' : (company.result < 0 ? 'negative' : '') }}">{{ company.result|cz_money }}</td></tr>
+{% endif %}
+{% endfor %}
+<tr class="total"><td>Celkem</td><td class="num">{{ totals.revenue|cz_money }}</td><td class="num">{{ totals.cost|cz_money }}</td><td class="num {{ totals.result > 0 ? 'positive' : (totals.result < 0 ? 'negative' : '') }}">{{ totals.result|cz_money }}</td></tr>
+</tbody>
+</table>
+{% endif %}
+{% if matrix is defined and matrix %}
+<h2>Rozpad po účtech</h2>
+<table>
+<thead><tr><th>Účet</th><th>Název</th><th>Hodnota dimenze</th><th>Částka</th></tr></thead>
+<tbody>
+{% for account in matrix.rows %}
+{% for amount in account.cells %}
+{% if amount != 0 %}
+<tr><td>{{ account.code }}</td><td>{{ account.name }}</td><td>{% set column = matrix.columns[loop.index0] %}{{ column.value_id is null ? 'Bez hodnoty' : column.code ~ ' ' ~ column.name }}</td><td class="num">{{ amount|cz_money }}</td></tr>
+{% endif %}
+{% endfor %}
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</body>
+</html>

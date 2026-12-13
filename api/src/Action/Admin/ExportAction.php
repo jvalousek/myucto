@@ -14,6 +14,7 @@ use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Export\CsvWriter;
+use MyInvoice\Service\Export\ExportFilename;
 use MyInvoice\Service\Export\ExportPeriod;
 use MyInvoice\Service\Export\ExportPeriodResolver;
 use MyInvoice\Service\Export\IsdocExporter;
@@ -21,6 +22,7 @@ use MyInvoice\Service\Export\MergedInvoicePdfExporter;
 use MyInvoice\Service\Export\MoneyS3XmlExporter;
 use MyInvoice\Service\Export\PohodaXmlExporter;
 use MyInvoice\Service\Export\StereoXmlExporter;
+use MyInvoice\Service\Signing\Pdf\PdfSigningService;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -55,6 +57,7 @@ final class ExportAction
         private readonly ExportPeriodResolver $periodResolver,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly PdfSigningService $pdfSigning,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
@@ -101,7 +104,7 @@ final class ExportAction
                 'pdf-zip' => $mergePdf
                     ? $this->buildMergedPdf($ids, $sid, $period, $type, $userId, $signPdf, !DemoReadOnlyMiddleware::enabled($request))
                     : $this->buildPdfZip($ids, $period, $type, $userId),
-                'isdoc'   => $this->buildIsdoc($ids, $period),
+                'isdoc'   => $this->buildIsdoc($ids, $period, $userId),
                 'pohoda'  => $this->buildPohoda($ids, $sid, $period),
                 'stereo'  => $this->buildStereo($ids, $period),
                 'csv'     => $this->buildCsv($sid, $period, $dateBy, $type),
@@ -115,7 +118,7 @@ final class ExportAction
         } catch (\DomainException $e) {
             return Json::error($response, 'signature_unavailable', $e->getMessage(), 422);
         } catch (\Throwable $e) {
-            return Json::error($response, 'export_failed', $e->getMessage(), 500);
+            return Json::internalError($response, 'export_failed', $e->getMessage(), 500);
         }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
@@ -137,8 +140,15 @@ final class ExportAction
         $response->getBody()->write($content);
         return $response
             ->withHeader('Content-Type', $mime)
-            ->withHeader('Content-Disposition', 'attachment; filename="' . $filename . '"')
+            ->withHeader('Content-Disposition', self::attachmentDisposition($filename))
             ->withHeader('Content-Length', (string) strlen($content));
+    }
+
+    /** Content-Disposition podle RFC 6266: ASCII `filename` jako záloha a přesný název ve `filename*` (UTF-8). */
+    private static function attachmentDisposition(string $filename): string
+    {
+        $ascii = ExportFilename::sanitize($filename, 'export');
+        return 'attachment; filename="' . $ascii . '"; filename*=UTF-8\'\'' . rawurlencode($filename);
     }
 
     /** @return int[] */
@@ -249,9 +259,18 @@ final class ExportAction
      * @param int[] $ids
      * @return array{0:string,1:string,2:string}
      */
-    private function buildIsdoc(array $ids, ExportPeriod $period): array
+    private function buildIsdoc(array $ids, ExportPeriod $period, ?int $userId): array
     {
-        $r = $this->isdoc->export($ids, $period->label);
+        $r = $this->isdoc->export(
+            $ids,
+            $period->label,
+            fn (string $xml, array $invoice): string => $this->pdfSigning->signIsdocIfEnabled(
+                $xml,
+                ['id' => (int) ($invoice['supplier_id'] ?? 0)],
+                (int) $invoice['id'],
+                $userId,
+            ),
+        );
         return [$r['filename'], $r['content'], $r['mime']];
     }
 

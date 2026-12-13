@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Bank;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use PDO;
 
 final class MatchedInvoicePaymentRepair
@@ -33,13 +34,18 @@ final class MatchedInvoicePaymentRepair
             $repaired = false;
             if ($tx !== false) {
                 $query = $pdo->prepare(
-                    "SELECT i.id, i.amount_to_pay, i.exchange_rate, cur.code AS currency
+                    "SELECT i.id, i.amount_to_pay, i.exchange_rate, i.import_amount_to_pay_czk, cur.code AS currency
                        FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
                       WHERE i.id = ? AND i.supplier_id = ?
                         AND i.invoice_type IN ('invoice', 'proforma')
                         AND NOT EXISTS (SELECT 1 FROM invoices fin WHERE fin.parent_invoice_id = i.id
                             AND i.invoice_type = 'proforma' AND fin.invoice_type = 'invoice'
                             AND fin.status IN ('issued', 'sent', 'reminded', 'paid'))
+                        -- Finál čerpající proformu odpočtovým řádkem (faktura s víc zálohami).
+                        AND NOT EXISTS (SELECT 1 FROM invoice_items dii JOIN invoices fin ON fin.id = dii.invoice_id
+                                         WHERE dii.advance_invoice_id = i.id AND i.invoice_type = 'proforma'
+                                           AND fin.supplier_id = i.supplier_id AND fin.invoice_type = 'invoice'
+                                           AND fin.status IN ('issued', 'sent', 'reminded', 'paid'))
                         AND i.status IN ('issued', 'sent', 'reminded') AND i.paid_total = 0
                         AND i.amount_to_pay > 0
                         AND NOT EXISTS (SELECT 1 FROM invoice_payments ip WHERE ip.invoice_id = i.id)
@@ -56,7 +62,7 @@ final class MatchedInvoicePaymentRepair
                     $sameCurrency = $currency !== '' && $currency === strtoupper((string) $invoice['currency']);
                     $full = $sameCurrency
                         ? abs($amount - $due) <= InvoicePaymentService::TOLERANCE
-                        : FxPaymentSettlement::isFullCzkSettlement($amount, $due, (string) $invoice['currency'], (float) $invoice['exchange_rate'], $currency);
+                        : FxPaymentSettlement::isFullCzkSettlement($amount, $due, (string) $invoice['currency'], IssuedCzkAmounts::settlementRate($invoice), $currency);
                     if ($full) {
                         $this->payments->recordPayment((int) $invoice['id'], $sameCurrency ? min($amount, $due) : $due, (string) $tx['posted_at'], [
                             'source' => 'bank',

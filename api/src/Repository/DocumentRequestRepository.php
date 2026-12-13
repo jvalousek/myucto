@@ -151,6 +151,17 @@ final class DocumentRequestRepository
         return $stmt->rowCount();
     }
 
+    public function reopenBySubmission(int $submissionId, int $supplierId): int
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE document_requests
+                SET status = 'requested', submission_id = NULL
+              WHERE submission_id = ? AND supplier_id = ? AND status = 'uploaded' AND purchase_invoice_id IS NULL"
+        );
+        $stmt->execute([$submissionId, $supplierId]);
+        return $stmt->rowCount();
+    }
+
     public function resolve(int $id, int $supplierId, ?int $resolvedBy): bool
     {
         $stmt = $this->db->pdo()->prepare(
@@ -221,7 +232,14 @@ final class DocumentRequestRepository
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    /** @return string[] e-maily portálových uživatelů (role client) přiřazených k firmě */
+    /**
+     * E-maily portálových uživatelů (role client) přiřazených k firmě.
+     *
+     * Urgence požadavků jde záměrně jen klientům: interní role s `documents.submit`
+     * požadavky vidí v aplikaci, ale e-mailem je neurguje (adresát urgence je klient firmy).
+     *
+     * @return string[]
+     */
     public function clientRecipientEmails(int $supplierId): array
     {
         $stmt = $this->db->pdo()->prepare(

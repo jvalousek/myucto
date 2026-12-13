@@ -7,7 +7,9 @@ namespace MyInvoice\Action\Report;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Repository\EpoSigningCredentialRepository;
+use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
@@ -16,6 +18,7 @@ use MyInvoice\Service\Epo\EpoSigningCredentialService;
 use MyInvoice\Service\Epo\EpoStepUpService;
 use MyInvoice\Service\Epo\EpoSubmissionException;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Http\Message\UploadedFileInterface;
@@ -29,6 +32,8 @@ final class EpoDirectSubmissionAction
         private readonly EpoStepUpService $stepUp,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly TaxSubmissionRepository $submissionRepository,
+        private readonly Config $config,
     ) {}
 
     public function credentials(Request $request, Response $response): Response
@@ -39,6 +44,7 @@ final class EpoDirectSubmissionAction
         return Json::ok($response, $this->credentialService->listOwnedForSupplier(
             $this->userId($request),
             SupplierGuard::currentId($request),
+            RequestAuthorization::usesClientTaxSubmissionScope($request),
         ));
     }
 
@@ -75,6 +81,7 @@ final class EpoDirectSubmissionAction
                 (string) ($body['label'] ?? ''),
                 $bytes,
                 (string) ($body['pfx_password'] ?? ''),
+                RequestAuthorization::usesClientTaxSubmissionScope($request),
             );
             $this->audit(
                 $request,
@@ -102,13 +109,23 @@ final class EpoDirectSubmissionAction
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $body = (array) ($request->getParsedBody() ?? []);
+        // Vynechaný klíč nesmí potichu odebrat přístup; kontrola před step-upem, ať se nespálí ověření.
+        if (!array_key_exists('enabled', $body)) {
+            return Json::error(
+                $response,
+                'validation_failed',
+                'Chybí pole enabled.',
+                400,
+                ['fields' => ['enabled' => 'required']],
+            );
+        }
+        $enabled = filter_var($body['enabled'], FILTER_VALIDATE_BOOL);
+        $credentialId = (int) ($args['credentialId'] ?? 0);
+        if (!CrossSupplierCopyPolicy::allows($this->config)) {
+            return Json::error($response, 'forbidden', 'Certifikáty se na této instalaci ukládají přímo do jednotlivých firem.', 403);
+        }
         try {
             $this->stepUp->verify($request, $userId, $body, 'credential_supplier_access');
-            $enabled = filter_var(
-                $body['enabled'] ?? false,
-                FILTER_VALIDATE_BOOL,
-            );
-            $credentialId = (int) ($args['credentialId'] ?? 0);
             if (!$enabled && $this->credentials->linkedSupplierProfileCount(
                 $credentialId,
                 $userId,
@@ -143,7 +160,11 @@ final class EpoDirectSubmissionAction
                 'epo_signing_credential',
             );
             return Json::ok($response, [
-                'credentials' => $this->credentialService->listOwnedForSupplier($userId, $supplierId),
+                'credentials' => $this->credentialService->listOwnedForSupplier(
+                    $userId,
+                    $supplierId,
+                    RequestAuthorization::usesClientTaxSubmissionScope($request),
+                ),
             ]);
         } catch (EpoSubmissionException $e) {
             return $this->error($response, $e);
@@ -158,38 +179,31 @@ final class EpoDirectSubmissionAction
         if (($denied = $this->guard($request, $response)) !== null) {
             return $denied;
         }
+        if (!RequestAuthorization::canManageTaxSubmissionEvidence($request)) {
+            return Json::error($response, 'forbidden', 'Nemáte oprávnění.', 403);
+        }
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $body = (array) ($request->getParsedBody() ?? []);
         try {
             $this->stepUp->verify($request, $userId, $body, 'credential_delete');
             $credentialId = (int) ($args['credentialId'] ?? 0);
-            $linkedProfiles = $this->credentials->linkedProfileCount($credentialId, $userId);
-            if ($linkedProfiles > 0) {
-                throw new EpoSubmissionException(
-                    'credential_in_use',
-                    'Certifikát používá podpisový profil. Nejdříve jej od profilu odpojte.',
-                    409,
-                    ['linked_profiles_count' => $linkedProfiles],
-                );
-            }
-            if (!$this->credentials->deleteOwned($credentialId, $userId)) {
-                throw new EpoSubmissionException(
-                    'credential_not_found',
-                    'Certifikát nebyl nalezen.',
-                    404,
-                );
-            }
+            $deleted = $this->credentialService->deleteOwned($credentialId, $userId, $supplierId);
             $this->audit(
                 $request,
                 'report.epo_credential_deleted',
                 $userId,
                 $supplierId,
                 $credentialId,
-                [],
+                $deleted['payroll_selections_removed'] === []
+                    ? []
+                    : ['payroll_selections_removed' => $deleted['payroll_selections_removed']],
                 'epo_signing_credential',
             );
-            return Json::ok($response, ['deleted' => true]);
+            return Json::ok($response, [
+                'deleted' => true,
+                'payroll_selections_removed' => $deleted['payroll_selections_removed'],
+            ]);
         } catch (EpoSubmissionException $e) {
             return $this->error($response, $e);
         }
@@ -221,6 +235,9 @@ final class EpoDirectSubmissionAction
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $submissionId = (int) ($args['id'] ?? 0);
+        if (($denied = $this->deniedSubmission($request, $response, $submissionId, $supplierId)) !== null) {
+            return $denied;
+        }
         $body = (array) ($request->getParsedBody() ?? []);
         try {
             $this->stepUp->verify($request, $userId, $body, 'direct_submission');
@@ -229,6 +246,7 @@ final class EpoDirectSubmissionAction
                 $supplierId,
                 $userId,
                 (int) ($body['attempt_id'] ?? 0),
+                ($body['supersede_handoff'] ?? false) === true,
             );
             $this->audit(
                 $request,
@@ -238,6 +256,7 @@ final class EpoDirectSubmissionAction
                 $submissionId,
                 [
                     'attempt_id' => $result['attempt_id'] ?? null,
+                    'supersede_handoff' => ($body['supersede_handoff'] ?? false) === true,
                     'status' => $result['status'] ?? null,
                     'reference' => $result['reference'] ?? null,
                     'environment' => $result['environment'] ?? null,
@@ -275,6 +294,9 @@ final class EpoDirectSubmissionAction
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $submissionId = (int) ($args['id'] ?? 0);
+        if (($denied = $this->deniedSubmission($request, $response, $submissionId, $supplierId)) !== null) {
+            return $denied;
+        }
         $attemptId = (int) ($args['attemptId'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
         try {
@@ -341,6 +363,9 @@ final class EpoDirectSubmissionAction
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $submissionId = (int) ($args['id'] ?? 0);
+        if (($denied = $this->deniedSubmission($request, $response, $submissionId, $supplierId)) !== null) {
+            return $denied;
+        }
         $attemptId = (int) ($args['attemptId'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
         try {
@@ -368,9 +393,15 @@ final class EpoDirectSubmissionAction
         if (($denied = $this->guard($request, $response)) !== null) {
             return $denied;
         }
+        if (!RequestAuthorization::canManageTaxSubmissionEvidence($request)) {
+            return Json::error($response, 'forbidden', 'Nemáte oprávnění.', 403);
+        }
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $submissionId = (int) ($args['id'] ?? 0);
+        if (($denied = $this->deniedSubmission($request, $response, $submissionId, $supplierId)) !== null) {
+            return $denied;
+        }
         $attemptId = (int) ($args['attemptId'] ?? 0);
         $body = (array) ($request->getParsedBody() ?? []);
         try {
@@ -421,6 +452,9 @@ final class EpoDirectSubmissionAction
         $userId = $this->userId($request);
         $supplierId = SupplierGuard::currentId($request);
         $submissionId = (int) ($args['id'] ?? 0);
+        if (($denied = $this->deniedSubmission($request, $response, $submissionId, $supplierId)) !== null) {
+            return $denied;
+        }
         $body = (array) ($request->getParsedBody() ?? []);
         try {
             if ($stepUpPurpose !== null) {
@@ -455,6 +489,17 @@ final class EpoDirectSubmissionAction
         }
     }
 
+    private function deniedSubmission(Request $request, Response $response, int $id, int $supplierId): ?Response
+    {
+        $submission = $this->submissionRepository->find($id, $supplierId);
+        if ($submission === null) {
+            return Json::error($response, 'not_found', 'Podání nebylo nalezeno.', 404);
+        }
+        return RequestAuthorization::canAccessTaxSubmission($request, $submission)
+            ? null
+            : Json::error($response, 'forbidden', 'Nemáte oprávnění.', 403);
+    }
+
     private function guard(Request $request, Response $response): ?Response
     {
         if (!RequestAuthorization::allows($request, 'reports.submit', AccessLevel::WRITE)) {
@@ -463,7 +508,7 @@ final class EpoDirectSubmissionAction
         if ($this->userId($request) <= 0) {
             return Json::error($response, 'unauthenticated', 'Nepřihlášený uživatel.', 401);
         }
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Přímé EPO operace lze provádět jen z webového rozhraní.');
         }
         return null;

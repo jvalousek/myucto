@@ -39,7 +39,7 @@ final class Section74bServiceTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db      = $c->get(Connection::class);
             $this->service = $c->get(Section74bService::class);
         } catch (\Throwable $e) {
@@ -90,6 +90,7 @@ final class Section74bServiceTest extends TestCase
         bool $reverseCharge = false,
         string $vatDeduction = 'full',
         float $vatDeductionPercent = 100.0,
+        ?string $taxDate = null,
     ): int {
         $base = round($withVat - $vat, 2);
         $stmt = $this->db->pdo()->prepare(
@@ -101,7 +102,7 @@ final class Section74bServiceTest extends TestCase
              VALUES (?, ?, ?, "invoice", ?, ?, ?, ?, ?, ?, "{}", ?, ?, ?, ?, "received", "40", ?, ?, ?)'
         );
         $stmt->execute([
-            $this->supplierId, $this->vendorId, $number, $dueDate, $dueDate, $dueDate, $dueDate,
+            $this->supplierId, $this->vendorId, $number, $dueDate, $taxDate ?? $dueDate, $dueDate, $dueDate,
             $this->currencyId, $reverseCharge ? 1 : 0, $base, $vat, $withVat, $advance,
             $vatDeduction, $vatDeductionPercent, $this->userId,
         ]);
@@ -162,6 +163,31 @@ final class Section74bServiceTest extends TestCase
         self::assertSame(2100.0, $rows7[$id]['target_reduction']);
     }
 
+    // ── od 1. 1. 2027 lhůta tři měsíce (§ 74b odst. 3 ZDPH ve znění zák. č. 180/2026 Sb.) ──
+    public function testAgingBoundaryFrom2027IsThirdFollowingMonth(): void
+    {
+        $id = $this->seed('PF-2027', '2027-01-15', 2100.0, 12100.0, taxDate: '2027-01-01');
+        // 2027-03 (M+2) — poslední den lhůty (30. 4. 2027) ještě nenastal.
+        self::assertArrayNotHasKey($id, $this->previewRows(2027, 3),
+            'Před posledním dnem 3. měsíce po splatnosti se §74b neuplatní.');
+        // 2027-04 (M+3) — korekce vzniká, za staré lhůty by to bylo až 2027-07.
+        $rows = $this->previewRows(2027, 4);
+        self::assertArrayHasKey($id, $rows, 'Od 2027 vzniká korekce ve 3. měsíci po splatnosti.');
+        self::assertSame('reduction', $rows[$id]['movement']);
+        self::assertSame(2100.0, $rows[$id]['target_reduction']);
+    }
+
+    public function testTransitionKeepsSixMonthsFor2026TaxPoint(): void
+    {
+        $september = $this->seed('PF-2026-09', '2026-09-15', 2100.0, 12100.0);
+        self::assertArrayNotHasKey($september, $this->previewRows(2027, 2));
+        self::assertSame(2100.0, $this->previewRows(2027, 3)[$september]['target_reduction']);
+
+        $december = $this->seed('PF-2026-12', '2027-01-15', 2100.0, 12100.0, taxDate: '2026-12-31');
+        self::assertArrayNotHasKey($december, $this->previewRows(2027, 6));
+        self::assertSame(2100.0, $this->previewRows(2027, 7)[$december]['target_reduction']);
+    }
+
     // ── částečná úhrada → poměrné snížení ─────────────────────────────────────
     public function testPartialPaymentProportionalReduction(): void
     {
@@ -174,15 +200,62 @@ final class Section74bServiceTest extends TestCase
         self::assertSame(1050.0, $rows[$id]['target_reduction']);
     }
 
-    // ── zápočet = úhrada (advance_paid_amount) ────────────────────────────────
-    public function testOffsetTreatedAsPayment(): void
+    public function testConfirmedMutualOffsetReducesOnlyUnpaidPart(): void
     {
-        // Zápočtem uhrazeno 9 075 (75 %) → neuhrazeno 25 % → snížení 525.
-        $id = $this->seed('PF-OFFSET', '2025-01-15', 2100.0, 12100.0, advance: 9075.0);
+        $id = $this->seed('PF-OFFSET', '2025-01-15', 2100.0, 12100.0);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO offset_agreements (supplier_id, partner_id, document_no, agreement_date, status, total_amount)
+             VALUES (?, ?, 'TEST-74B-OFFSET', '2025-08-31', 'confirmed', 9075)"
+        )->execute([$this->supplierId, $this->vendorId]);
+        $agreementId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO offset_agreement_items (supplier_id, agreement_id, doc_type, doc_id, amount)
+             VALUES (?, ?, 'purchase_invoice', ?, 9075)"
+        )->execute([$this->supplierId, $agreementId, $id]);
+
         $rows = $this->previewRows(2025, 8);
         self::assertArrayHasKey($id, $rows);
         self::assertSame(0.25, $rows[$id]['unpaid_ratio']);
         self::assertSame(525.0, $rows[$id]['target_reduction']);
+    }
+
+    public function testFullAccountOffsetBeforeDeadlineDoesNotReduceDeduction(): void
+    {
+        $id = $this->seed('PF-ACCOUNT-OFFSET', '2026-03-06', 34.54, 199.0, taxDate: '2026-02-20');
+        $this->accountOffset($id, '2026-07-19', 199.0);
+
+        self::assertArrayNotHasKey($id, $this->previewRows(2026, 11));
+    }
+
+    public function testFutureAccountOffsetDoesNotSettleHistoricPeriodEvenWithPaidStatus(): void
+    {
+        $id = $this->seed('PF-LATE-OFFSET', '2026-03-06', 34.54, 199.0);
+        $this->accountOffset($id, '2026-11-01', 199.0);
+        $this->db->pdo()->prepare("UPDATE purchase_invoices SET status = 'paid', paid_at = '2026-11-01' WHERE id = ?")
+            ->execute([$id]);
+
+        $october = $this->previewRows(2026, 10);
+        self::assertSame(34.54, $october[$id]['target_reduction'] ?? null);
+        $this->service->recordAging($this->supplierId, 2026, 10, $this->userId, [$id]);
+
+        $november = $this->previewRows(2026, 11);
+        self::assertSame('restoration', $november[$id]['movement']);
+        self::assertSame(-34.54, $november[$id]['delta']);
+    }
+
+    private function accountOffset(int $invoiceId, string $date, float $amount): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO chart_of_accounts (supplier_id, account_code, name, account_type)
+             VALUES (?, '365.999874', 'Testovací účet zápočtu', 'liability')"
+        )->execute([$this->supplierId]);
+        $accountId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO invoice_settlements (supplier_id, doc_type, doc_id, account_id, amount, settled_on)
+             VALUES (?, 'purchase_invoice', ?, ?, ?, ?)"
+        )->execute([$this->supplierId, $invoiceId, $accountId, $amount, $date]);
     }
 
     // ── částečný nárok na odpočet (§75/§76) → korekce jen z uplatněné části ────
@@ -213,7 +286,7 @@ final class Section74bServiceTest extends TestCase
         $rows8 = $this->previewRows(2025, 8);
         self::assertSame('reduction', $rows8[$id]['movement']);
         self::assertSame(2100.0, $rows8[$id]['delta']);
-        $this->service->recordAging($this->supplierId, 2025, 8, $this->userId);
+        $this->service->recordAging($this->supplierId, 2025, 8, $this->userId, [$id]);
 
         // Splátka 50 % → obnova 1 050.
         $this->db->pdo()->prepare('UPDATE purchase_invoices SET advance_paid_amount = 6050 WHERE id = ?')->execute([$id]);
@@ -239,7 +312,7 @@ final class Section74bServiceTest extends TestCase
     public function testRestorationAfterFullPayment(): void
     {
         $id = $this->seed('PF-RESTORE', '2025-01-15', 2100.0, 12100.0);
-        $this->service->recordAging($this->supplierId, 2025, 8, $this->userId);
+        $this->service->recordAging($this->supplierId, 2025, 8, $this->userId, [$id]);
 
         $this->db->pdo()->prepare('UPDATE purchase_invoices SET advance_paid_amount = 12100, paid_at = "2025-09-10" WHERE id = ?')
             ->execute([$id]);

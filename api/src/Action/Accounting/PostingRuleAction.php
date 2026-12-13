@@ -10,6 +10,8 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\PostingRuleChartAlignmentService;
+use MyInvoice\Service\Accounting\PostingRuleLineScope;
+use MyInvoice\Service\Accounting\Vat\VatPostingAccounts;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -46,6 +48,11 @@ final class PostingRuleAction
         $supplierId = $this->currentSupplierId($request);
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
         $map = $this->rules->effectiveMap($supplierId);
+        foreach ($map as $key => $rule) {
+            $scope = PostingRuleLineScope::forRule((string) $key, $rule['debit_account_code'] ?? null, $rule['credit_account_code'] ?? null);
+            $map[$key]['line_purchase'] = $scope['purchase'];
+            $map[$key]['line_sale'] = $scope['sale'];
+        }
         // Objekt keyed rule_key → pravidlo (JSON object). Prázdné → {}.
         return Json::ok($response, (object) $map);
     }
@@ -59,11 +66,30 @@ final class PostingRuleAction
         if ($ruleKey === '') {
             return Json::error($response, 'validation_failed', 'Chybí rule_key.', 422);
         }
+        $rateRule = VatPostingAccounts::parseRateRule($ruleKey);
+        if ($rateRule === null && preg_match('/^invoice\.vat\.(input|output)\./i', $ruleKey) === 1) {
+            return Json::error($response, 'validation_failed', 'Neplatný klíč sazby DPH.', 422);
+        }
 
         $body = (array) ($request->getParsedBody() ?? []);
-        $debit = $this->nullableString($body['debit_account_code'] ?? null);
-        $credit = $this->nullableString($body['credit_account_code'] ?? null);
-        if ($debit === null && $credit === null) {
+        // Chybějící strana = beze změny vůči efektivnímu pravidlu, explicitní null = vyprázdnit.
+        $existing = $this->rules->resolve($supplierId, $ruleKey);
+        $debit = array_key_exists('debit_account_code', $body)
+            ? $this->nullableString($body['debit_account_code'])
+            : $this->nullableString($existing['debit_account_code'] ?? null);
+        $credit = array_key_exists('credit_account_code', $body)
+            ? $this->nullableString($body['credit_account_code'])
+            : $this->nullableString($existing['credit_account_code'] ?? null);
+        if ($rateRule !== null) {
+            $error = VatPostingAccounts::validationError(
+                $this->accounts->listForTenant($supplierId, true),
+                $this->rules->effectiveMap($supplierId),
+                $rateRule[0], $debit, $credit,
+            );
+            if ($error !== null) {
+                return Json::error($response, 'validation_failed', $error, 422);
+            }
+        } elseif ($debit === null && $credit === null) {
             return Json::error($response, 'validation_failed', 'Zadej alespoň debit_account_code nebo credit_account_code.', 422);
         }
 
@@ -76,7 +102,6 @@ final class PostingRuleAction
         }
 
         // Popis: převezmi z existujícího efektivního pravidla, jinak fallback na rule_key.
-        $existing = $this->rules->resolve($supplierId, $ruleKey);
         $description = $this->nullableString($body['description'] ?? null)
             ?? ($existing['description'] ?? $ruleKey);
 

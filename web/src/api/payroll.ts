@@ -4,6 +4,12 @@ import { downloadApiFile } from '@/utils/downloadFile'
 // certifikátu je rozhodnutí stejné třídy jako správa klíče samotného, takže
 // kódování důkazu se nesmí rozejít se zbytkem aplikace.
 import { stepUpProofBody, type EpoStepUpProof } from './epoSubmissions'
+import type {
+  TakeoverEstimatedStart,
+  TakeoverGap,
+  TakeoverLayerDifference,
+  TakeoverLayerOneSided,
+} from './payrollTakeover'
 
 /** Stránka seznamu. Bez hodnot platí serverový výchozí strop, ne „všechno". */
 export interface PayrollPageParams {
@@ -78,6 +84,16 @@ export interface PayrollCapabilitiesResponse {
    */
   onboarding?: {
     has_settled_payroll: boolean
+    can_move_start_earlier?: boolean
+  }
+  /**
+   * Na kterém měsíci firma pracuje (`RRRR-MM`): první měsíc od začátku vedení
+   * mezd bez schválené mzdy a poslední zpracovaný. Výchozí období mzdových
+   * obrazovek; `null` u firmy bez začátku vedení mezd. Volitelné kvůli starší odpovědi.
+   */
+  periods?: {
+    first_open: string | null
+    last_processed: string | null
   }
 }
 
@@ -103,12 +119,14 @@ export type PayrollChecklistStatus = 'pending' | 'completed' | 'not_applicable'
  * Důvod, proč objekt nejde smazat. `message` je věta pro uživatele, podle které
  * se dá jednat — ukazuje se místo zašedlého tlačítka bez vysvětlení.
  * `employment_code` je vyplněný, když osobu blokuje konkrétní pracovní vztah.
+ * `period` (první den měsíce) je období, kterého se blokátor vztahu týká.
  */
 export interface PayrollDeleteBlocker {
   code: string
   message: string
   employment_id: number | null
   employment_code: string | null
+  period?: string | null
 }
 
 /** Počty toho, co zmizí spolu s objektem. Klíče se překládají přes i18n. */
@@ -188,9 +206,36 @@ export interface PayrollPersonEmploymentRef {
   is_primary: boolean
 }
 
+export type PayrollAgreementAnnualHoursStatus = 'ok' | 'approaching' | 'exceeded' | 'manual_review_required'
+
+/** Roční součet hodin na DPP (SSOT na serveru: PayrollAgreementAnnualHours). */
+export interface PayrollAgreementAnnualHours {
+  total_duration_units?: number | null
+  remaining_duration_units?: number | null
+  year: number
+  total_minutes: number | null
+  takeover_minutes: number
+  limit_minutes: number
+  warning_minutes: number
+  remaining_minutes: number | null
+  status: PayrollAgreementAnnualHoursStatus
+}
+
 export interface PayrollPersonListItem {
   id: number
   full_name: string
+  /** Jméno a příjmení z platné historie identit; starší osoba je mít nemusí. */
+  first_name?: string | null
+  last_name?: string | null
+  birth_date?: string | null
+  /** Nejdřívější nástup a poslední konec vztahů bez archivovaných; `null` konce = trvá. */
+  start_date?: string | null
+  end_date?: string | null
+  /** Pracovní pozice z podmínek hlavního vztahu (CZ-ISCO) a její název z číselníku. */
+  cz_isco_code?: string | null
+  position_label?: string | null
+  /** Jen na žádost (`include_contacts`) a jen uživateli s `payroll.person.read_sensitive`. */
+  contacts?: { email: string | null; phone: string | null }
   is_active: boolean
   profile_status: string
   legacy_taxpayer_type: string
@@ -213,6 +258,11 @@ export interface PayrollPersonListItem {
    */
   data_gaps: PayrollPersonDataGap[]
   data_gap_counts: PayrollPersonDataGapCounts
+  /**
+   * Hodiny na DPP v aktuálním roce proti limitu 300 h (§ 75 ZP). `null` nebo
+   * chybí, když osoba dohodu o provedení práce nemá.
+   */
+  dpp_annual_hours?: PayrollAgreementAnnualHours | null
   can_delete: boolean
   delete_blocker: PayrollDeleteBlocker | null
   delete_cascade: PayrollDeleteCascade
@@ -233,11 +283,18 @@ export interface PayrollEmployment {
   office_name: string | null
   code: string
   relation_type: PayrollRelationType
+  /** Jen u výkonu funkce: člen orgánu je zároveň společníkem (523/366). Starší server klíč nemá. */
+  statutory_partner?: boolean
   meal_entitlement_basis: PayrollMealEntitlementBasis
   status: PayrollEmploymentStatus
   is_primary: boolean
   start_date: string | null
   actual_start_date: string | null
+  /**
+   * Nástup je jen dolní odhad z nejstaršího hlášení JMHZ — vztah mohl trvat dřív.
+   * Volitelné kvůli starší odpovědi bez klíče.
+   */
+  start_estimated?: boolean
   end_date: string | null
   archived_at: string | null
   is_legacy_projection: boolean
@@ -260,8 +317,27 @@ export interface PayrollEmployment {
    */
   health_insurer: PayrollEmploymentHealthInsurer | null
   terms: PayrollEmploymentTerms[]
+  /**
+   * Poslední zúčtované mzdové období vztahu (první den měsíce). Karta podle
+   * něj předem pozná, zda jde platnou verzi podmínek opravit na místě
+   * a od kdy nejdřív smí začít nová verze. Volitelné kvůli starší odpovědi.
+   */
+  settled_through?: string | null
+  /**
+   * Uzavřené mzdové běhy, do jejichž období vztah patří, ale v jejich revizi
+   * chybí (založení nebo posun nástupu až po schválení měsíce). Schválený běh
+   * se sám nezmění, pomůže jen jeho oprava. Volitelné kvůli starší odpovědi.
+   */
+  locked_run_gaps?: PayrollLockedRunGap[]
   checklist: PayrollEmploymentChecklistItem[]
   timeline: PayrollEmploymentEvent[]
+}
+
+export interface PayrollLockedRunGap {
+  run_id: number
+  /** Období běhu `RRRR-MM`. */
+  period: string
+  status: PayrollRunStatus
 }
 
 export interface PayrollEmploymentHealthInsurer {
@@ -276,7 +352,14 @@ export interface PayrollEmploymentTaxDeclaration {
   effective_to: string | null
 }
 
+export type PayrollRemunerationType = 'monthly' | 'hourly'
+export type PayrollRemunerationBasisKind = 'wage_statement' | 'contract' | 'agreement' | 'internal_regulation' | 'collective_agreement'
+
 export interface PayrollEmploymentTerms {
+  remuneration_type?: PayrollRemunerationType | null
+  hourly_rate_minor?: number | null
+  remuneration_basis_kind?: PayrollRemunerationBasisKind | null
+  remuneration_basis?: string | null
   id: number
   office_id: number | null
   office_code: string | null
@@ -301,12 +384,29 @@ export interface PayrollEmploymentTerms {
   regular_workplace: string | null
   jmhz_workplace_municipality_code: string | null
   jmhz_workplace_country_code: string | null
+  /** Plná adresa místa výkonu práce pro JMHZ 2027 (10550 až 10554). */
+  jmhz_workplace_address_point_code?: string | null
+  jmhz_workplace_street?: string | null
+  jmhz_workplace_house_number?: string | null
+  jmhz_workplace_orientation_number?: string | null
+  jmhz_workplace_postal_code?: string | null
+  /** Státní zástupce (JMHZ 2027, 10587); `null` = neuvedeno. */
+  jmhz_state_prosecutor?: boolean | null
   jmhz_external_codebook_overlay_key?: string | null
   jmhz_external_codebook_manifest_sha256?: string | null
   jmhz_apz_contribution_status: PayrollVerifiedTriState
   jmhz_apz_instrument_code: string | null
   jmhz_functional_benefits_status: PayrollVerifiedTriState
   jmhz_temporary_assignment_status: PayrollVerifiedTriState
+  /**
+   * Uživatel dočasného přidělení (agentura práce, § 43a ZP) pro JMHZ 10252,
+   * resp. 10492–10494: buď IČO, nebo zahraniční osoba. Jen u přidělení „ano".
+   */
+  jmhz_assignment_user_kind?: PayrollAssignmentUserKind | null
+  jmhz_assignment_user_ico?: string | null
+  jmhz_assignment_user_country_code?: string | null
+  jmhz_assignment_user_foreign_id?: string | null
+  jmhz_assignment_user_name?: string | null
   jmhz_orchard_discount_eligible?: boolean
   jmhz_specific_legal_fact_applies?: boolean
   jmhz_ozp_employment_support_applies?: boolean
@@ -316,6 +416,8 @@ export interface PayrollEmploymentTerms {
   jmhz_relationship_detail_code: string | null
   social_insurance_participation: PayrollInsuranceParticipation
   health_insurance_participation: PayrollInsuranceParticipation
+  // Člen družstva nebo SVJ: zaměstnancem pro ZP jen v měsíci se započitatelným příjmem.
+  health_association_member?: boolean
   tax_regime: PayrollTaxRegime
   // Nepovinné schválně: obrazovky, které pole nenabízejí, posílají podmínky bez
   // něj a server v takovém případě ponechá uloženou hodnotu (jinak by uložení
@@ -328,6 +430,11 @@ export interface PayrollEmploymentTerms {
   risky_work: boolean
   social_employer_rate_category: PayrollSocialEmployerRateCategory
   social_employer_rate_category_evidence: string | null
+  /**
+   * Kategorizace rizika JMHZ 10274 u písm. b) § 5a odst. 1: 6 = zdravotnický
+   * záchranář, 7 = člen jednotky HZS podniku. U písm. c) je kód vždy 1.
+   */
+  jmhz_risk_categorization_code?: PayrollRiskCategorizationCode | null
   social_part_time_discount_reason: PayrollSocialPartTimeDiscountReason
   social_part_time_discount_evidence: string | null
   social_part_time_discount_notified_on: string | null
@@ -337,6 +444,9 @@ export interface PayrollEmploymentTerms {
   row_version: number
   created_at: string
 }
+
+export type PayrollAssignmentUserKind = 'ico' | 'foreign'
+export type PayrollRiskCategorizationCode = '6' | '7'
 
 export interface PayrollEmploymentChecklistItem {
   id: number
@@ -350,6 +460,11 @@ export interface PayrollEmploymentChecklistItem {
    * Volitelné kvůli starší odpovědi bez klíče (pak platí `status`).
    */
   effective_status?: PayrollChecklistStatus
+  /**
+   * Proč je nevyřízená položka přesto splněná: `evidence` = doklad v aplikaci,
+   * `predecessor` = událost před začátkem vedení mezd v MyÚčtu vyřídil předchozí program.
+   */
+  effective_reason?: 'evidence' | 'predecessor' | null
   /** `null` u povinností bez zákonné lhůty (interní kontroly, potvrzení na žádost). */
   due_date: string | null
   completed_at: string | null
@@ -362,7 +477,9 @@ export interface PayrollEmploymentEvent {
   // `terms_corrected` = oprava platné verze (přepis na místě), `terms_changed`
   // = nová verze od data. V historii se to nesmí slít — jedno je oprava
   // zápisu, druhé skutečná změna podmínek.
-  event_type: 'created' | 'terms_changed' | 'terms_corrected' | 'status_changed' | 'checklist_changed'
+  // `merged` = sloučení jiného vztahu do tohoto; diff nese `merged_from`
+  // (odkud data přišla) a `moved` (počty přesunutých řádků) vedle změn from/to.
+  event_type: 'created' | 'terms_changed' | 'terms_corrected' | 'status_changed' | 'checklist_changed' | 'relation_type_changed' | 'merged'
   from_status: PayrollEmploymentStatus | null
   to_status: PayrollEmploymentStatus | null
   effective_on: string
@@ -425,18 +542,70 @@ export type PayrollEmploymentTermsPayload = Omit<
  *
  * `monthly_gross_minor` je volitelné a rozlišuje se PŘÍTOMNOSTÍ klíče: chybí =
  * mzdu neřešíme, `null` = mzda není sjednaná.
+ *
+ * Oprava účinnosti je výslovná volba: datum se posílá jen spolu
+ * s `correct_effective_from: true` (server ji přijme jen v relaci uživatele).
  */
 export type PayrollEmploymentTermsCorrectionPayload =
   Omit<PayrollEmploymentTermsPayload, 'effective_from'> & {
     monthly_gross_minor?: number | null
-  }
+    end_recurring_base?: boolean
+  } & (
+    | { correct_effective_from?: false; effective_from?: never }
+    | { correct_effective_from: true; effective_from: string }
+  )
+
+/**
+ * Varování k uložení podmínek: pole, které neprošlo číselníkovou nebo
+ * konzistenční kontrolou, ale v požadavku se neměnilo. Uložení proběhlo,
+ * tvrdě se údaj hlídá až tam, kde se použije (podání, výpočet běhu).
+ */
+export interface PayrollEmploymentSaveWarning {
+  field: string
+  code: string
+  message: string
+}
+
+export interface PayrollEmploymentSaveResult {
+  employment: PayrollEmployment
+  warnings: PayrollEmploymentSaveWarning[]
+}
+
+function employmentSaveResult(data: { employment: PayrollEmployment; warnings?: unknown }): PayrollEmploymentSaveResult {
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.filter((item): item is PayrollEmploymentSaveWarning =>
+      typeof item === 'object' && item !== null
+        && typeof (item as PayrollEmploymentSaveWarning).field === 'string'
+        && typeof (item as PayrollEmploymentSaveWarning).message === 'string')
+    : []
+  return { employment: data.employment, warnings }
+}
 
 export interface PayrollEmploymentCreatePayload {
   code: string
   relation_type: PayrollRelationType
   meal_entitlement_basis?: PayrollMealEntitlementBasis
   monthly_gross_minor: number | null
-  terms: PayrollEmploymentTermsPayload
+  terms: Omit<PayrollEmploymentTermsPayload, 'workload_basis_points'> & { workload_basis_points?: number }
+  /** U DPP: použít otevřenou dohodu osoby místo nové (server případně prodlouží konec). */
+  use_open_agreement?: number
+  /** U DPP: založit novou dohodu i vedle otevřené. */
+  confirm_new_agreement?: boolean
+}
+
+/** Otevřená DPP osoby, viz PayrollOpenAgreements::describe() na serveru. */
+export interface PayrollOpenAgreement {
+  employment_id: number
+  employee_id: number
+  employee_name: string
+  code: string
+  status: string
+  start_date: string | null
+  end_date: string | null
+  /** Pokrývá nástup nové dohody, jde ji použít místo nové. */
+  reusable: boolean
+  /** Na kolik se otevřené dohodě prodlouží sjednaný konec. */
+  extend_to: string | null
 }
 
 export type PayrollMealEntitlementBasis = 'shift' | 'calendar_day'
@@ -458,7 +627,8 @@ export interface PayrollPeopleResponse {
  * `needs_setup` je starší, užší pohled (pětice podmínek uložení profilu);
  * server ho pořád přijímá kvůli odkazům zvenčí, ale nabídka na obrazovce ho
  * už neukazuje. `needs_data` = cokoli z katalogu chybí, `blocking_data` =
- * chybí něco, bez čeho měsíc neprojde.
+ * chybí něco, bez čeho měsíc neprojde. `run_finding` = osoby jednoho nálezu
+ * kontroly před během; zapíná ho jen odkaz nálezu (`finding`, `period`).
  */
 export type PayrollPeopleFilter =
   | 'all'
@@ -466,6 +636,8 @@ export type PayrollPeopleFilter =
   | 'needs_setup'
   | 'needs_data'
   | 'blocking_data'
+  | 'dpp_hours_limit'
+  | 'run_finding'
 
 /** Osoba v rozbalovací nabídce — jen to, čím se dá vybrat. */
 export interface PayrollPersonOption {
@@ -494,15 +666,25 @@ export interface PayrollPersonCreatePayload {
    */
   first_name: string
   last_name: string
+  /** Rodné příjmení pro registraci ČSSZ; formulář ho předvyplní příjmením. */
+  birth_surname?: string | null
   birth_date: string | null
   birth_number: string | null
   relation_type: PayrollRelationType
   planned_start_on: string
+  fixed_term_end_on?: string | null
   monthly_gross: number | null
+  monthly_gross_minor?: number | null
+  remuneration_type?: 'monthly' | 'hourly'
+  hourly_rate_minor?: number | null
+  remuneration_basis_kind?: 'agreement'
+  remuneration_basis?: string | null
+  work_place?: string | null
+  regular_workplace?: string | null
   /** Osobní číslo (kód prvního vztahu); `null` = server ho přidělí sám. */
   employment_code?: string | null
   office_id?: number | null
-  /** Týdenní pracovní doba; bez ní dosadí server plný úvazek 40.00. */
+  /** Výslovné null u dohody ponechá týdenní dobu neurčenou. */
   weekly_hours?: string | null
   /**
    * Zdravotní pojišťovna osoby. Server ji zapíše jako zákonnou evidenci
@@ -528,7 +710,12 @@ export type PayrollPayoutMethod = 'cash' | 'bank' | 'mixed' | 'partner_settlemen
 export type PayrollSecureDeliveryChannel = 'portal' | 'paper'
 export type PayrollPersonAddressType = 'residence' | 'mailing'
 export type PayrollPersonContactType = 'email' | 'phone'
-export type PayrollPersonIdentifierType = 'birth_number' | 'ecp' | 'vcp' | 'foreign_tax_identifier'
+export type PayrollPersonIdentifierType =
+  | 'birth_number'
+  | 'ecp'
+  | 'vcp'
+  | 'foreign_tax_identifier'
+  | 'health_insurance_number'
 export type PayrollPersonSex = 'female' | 'male' | 'unspecified'
 export type PayrollPersonAccountVerificationSource =
   | 'employee_confirmation'
@@ -551,6 +738,11 @@ export interface PayrollPersonIdentityHistory {
   effective_from: string
   effective_to: string | null
   row_version: number
+  /**
+   * Údaje této verze, které chybí pro registraci na ČSSZ (`identity.*`).
+   * Týž seznam, podle kterého odmítá příprava registrace.
+   */
+  registration_missing?: string[]
 }
 
 export interface PayrollPersonAddress {
@@ -579,6 +771,8 @@ export interface PayrollPersonIdentifier {
 }
 
 export interface PayrollPersonAccount {
+  variable_symbol_template?: string | null
+  specific_symbol_template?: string | null
   id: number
   label: string
   bank_account_masked: string
@@ -627,6 +821,10 @@ export interface PayrollPersonSensitiveReveal {
 export interface PayrollOpeningMonth {
   month: number
   social_assessment_base_minor_units: number
+  health_assessment_base_minor_units: number
+  health_employee_contribution_minor_units: number
+  health_employer_contribution_minor_units: number
+  health_minimum_top_up_minor_units: number
   advance_base_minor_units: number
   advance_tax_minor_units: number
   withholding_base_minor_units: number
@@ -635,6 +833,8 @@ export interface PayrollOpeningMonth {
   applied_child_credit_minor_units: number
   tax_bonus_minor_units: number
   bonus_qualifying_income_minor_units: number
+  /** Výslovné potvrzení nulového měsíce; prázdný měsíc není nula. Jen při ukládání. */
+  confirmed_zero?: boolean
 }
 
 export interface PayrollOpeningBalances {
@@ -644,14 +844,58 @@ export interface PayrollOpeningBalances {
   openings: Record<string, number | null>
   /** Volitelná uživatelská dohledávka k převzatým úhrnům. */
   source_reference: string
-  /** Po schválené mzdě za daný rok už počáteční stavy měnit nelze. */
+  /** Podané hlášení nebo vydaný roční doklad — počáteční stavy už měnit nelze. */
   locked: boolean
+  /** Konkrétní důvod zámku ze serveru; klient si ho nevymýšlí. */
+  lock_reason: string | null
+  /** Měsíce `YYYY-MM`, které se počítaly nad tímhle stavem a samy se nepřepočítají. */
+  approved_periods: string[]
+}
+
+/** Jeden zamítnutý řádek tabulkového importu počátečních stavů. */
+export interface PayrollOpeningImportError {
+  row_number: number
+  error_code: string
+  field_name: string | null
+  error_message: string
+}
+
+export interface PayrollOpeningImportPerson {
+  employee_id: number
+  employee_name: string
+  year: number
+  months: PayrollOpeningMonth[]
+  status: 'ready' | 'unchanged' | 'blocked'
+  reason: string | null
+}
+
+export interface PayrollOpeningImportPreview {
+  format: string
+  source_name: string
+  row_count: number
+  errors: PayrollOpeningImportError[]
+  people: PayrollOpeningImportPerson[]
+}
+
+export interface PayrollOpeningImportResult {
+  format: string
+  source_name: string
+  saved: number
+  unchanged: number
+  skipped: { employee_id: number, employee_name: string, year: number, reason: string }[]
+}
+
+export interface PayrollOpeningImportPayload {
+  format: 'csv' | 'xlsx'
+  source_name: string
+  content_base64: string
 }
 
 /**
  * Zákonná evidence osoby — prohlášení k dani, daňová rezidence, slevy na dani
- * podle § 35ba, sociální a zdravotní příslušnost, sleva pracujícího důchodce
- * a měsíční evidence zdravotního minima.
+ * podle § 35ba, sociální a zdravotní příslušnost, sleva pracujícího důchodce,
+ * měsíční evidence zdravotního minima, výjimky z minima a vyměřovací základy
+ * u jiného zaměstnavatele.
  *
  * Řádky jsou časové řady, takže se posílají a vrací jako celé kolekce; server
  * si z cílového stavu spočítá rozdíl. Hodnoty jsou úmyslně `string | null` —
@@ -676,6 +920,10 @@ export type PayrollStatutoryEvidenceSection =
   | 'social_discount_claims'
   | 'health_coverages'
   | 'health_month_evidence'
+  | 'health_minimum_reductions'
+  | 'health_other_employer_bases'
+  | 'social_pension_age'
+  | 'social_pensions'
 
 export interface PayrollStatutoryEvidence {
   employee_id: number
@@ -689,6 +937,17 @@ export interface PayrollStatutoryEvidence {
   frozen_runs: PayrollStatutoryEvidenceFrozenRun[]
   sections: Record<PayrollStatutoryEvidenceSection, PayrollStatutoryEvidenceRow[]>
   other_employer_bases: PayrollStatutoryEvidenceRow[]
+  /**
+   * Co z evidence plyne bez vlastního řádku (sleva na poplatníka z podpisu
+   * prohlášení) a nabídka dne dosažení důchodového věku z data narození
+   * (`null`, když výpočet jednoznačný není).
+   */
+  derived?: {
+    taxpayer_credit: boolean
+    pension_age_suggestion?: string | null
+    /** Podepsané věty prohlášení, jejichž začátek neodpovídá § 38k ZDP (jen upozornění). */
+    tax_declaration_checks?: PayrollTaxDeclarationCheck[]
+  }
   /**
    * Důvody, proč by mzdový běh k datu snímku skončil v ručním posouzení.
    * Klíče jsou tytéž, jaké hlásí `PayrollRunStatutoryInputAssembler`.
@@ -727,6 +986,8 @@ export interface PayrollStatutoryBulkExcluded extends PayrollStatutoryBulkPerson
   reasons: string[]
   /** Kódy cizího prvku: address_abroad, foreign_citizenship, foreign_permit, … */
   foreign_elements: string[]
+  /** Jen občanství nebo povolení k pobytu: výchozí stav jde doplnit s potvrzením. */
+  foreign_confirmable?: boolean
 }
 
 export interface PayrollStatutoryBulkSectionState {
@@ -763,6 +1024,7 @@ export interface PayrollStatutoryBulkPreview {
     declaration_missing: number
     unsigned_declaration_withholding_risk: number
     health_insurer_missing: number
+    foreign_confirmable?: number
   }
   ready_employee_ids: number[]
   declaration_missing_employee_ids: number[]
@@ -778,6 +1040,8 @@ export interface PayrollStatutoryBulkApplyPayload {
   sections?: string[]
   /** Server bere jen doslovné `true`. */
   record_unsigned_declaration?: boolean
+  /** Cizinci s pobytem a prací v Česku bez A1: česká rezidence a příslušnost. Jen doslovné `true`. */
+  confirm_foreign_citizens?: boolean
 }
 
 export interface PayrollStatutoryBulkResult {
@@ -786,6 +1050,110 @@ export interface PayrollStatutoryBulkResult {
   counts: { applied: number, skipped: number, failed: number }
   applied: Array<{ employee_id: number, sections: string[], effective_from: string }>
   skipped: Array<{ employee_id: number, reasons: string[], foreign_elements?: string[] }>
+  failed: Array<{ employee_id: number, message: string }>
+}
+
+export interface PayrollHealthInsurerBulkPreview {
+  period_start: string
+  /**
+   * `known_*` = pojišťovna, kterou má osoba zapsanou až od pozdějšího měsíce;
+   * dialog ji předvyplní.
+   */
+  people: Array<{
+    employee_id: number
+    full_name: string
+    suggested_from: string
+    known_insurer_code?: string | null
+    known_from?: string | null
+  }>
+}
+
+export interface PayrollHealthInsurerAssignment {
+  employee_id: number
+  insurer_code: string
+  /** První den měsíce, od kterého pojišťovna platí (RRRR-MM-DD). */
+  effective_from: string
+}
+
+export interface PayrollHealthInsurerBulkResult {
+  counts: { applied: number, failed: number }
+  applied: number[]
+  failed: Array<{ employee_id: number, message: string }>
+}
+
+/**
+ * Od kterého měsíce platí prohlášení podepsané dne `signed_on` (§ 38k ZDP).
+ * `legal_from` je měsíc podle zákona, `open_from` první měsíc od něj, který
+ * není uzavřený schválenou mzdou; liší-li se, je `frozen` true.
+ */
+export interface PayrollTaxDeclarationStart {
+  signed_on: string
+  tax_year: number
+  legal_from: string
+  basis: 'employment_start' | 'year_start' | 'following_month' | 'after_frozen_period'
+  /** Nástup, ke kterému se podpis vztahuje (lhůta 30 dnů), jinak `null`. */
+  entry: string | null
+  open_from: string
+  frozen: boolean
+  frozen_through: string | null
+}
+
+export interface PayrollTaxDeclarationCheck {
+  id: number
+  /** Zákonný první měsíc; `null` = prohlášení platí až od dalšího roku. */
+  legal_from: string | null
+  basis: PayrollDeclarationEffectiveBasis
+  warning: 'earlier_than_allowed' | 'later_than_entitled'
+}
+
+export type PayrollDeclarationSignState = 'ready' | 'already_signed' | 'period_frozen' | 'after_year_end' | 'timeline_gap' | 'employee_not_found'
+
+export type PayrollDeclarationSignChange = 'add' | 'close_previous' | 'replace'
+
+/** Proč prohlášení platí od daného měsíce (§ 38k ZDP, TaxDeclarationEffectiveMonth). */
+export type PayrollDeclarationEffectiveBasis = 'employment_start' | 'year_start' | 'following_month' | 'after_frozen_period'
+
+export interface PayrollDeclarationSignPerson {
+  employee_id: number
+  full_name: string | null
+  state: PayrollDeclarationSignState
+  change: PayrollDeclarationSignChange | null
+  /** Stav prohlášení, které se podpisem ukončí nebo nahradí (`not-signed`, `unverified`, `signed`). */
+  current_status: string | null
+  effective_from: string | null
+  effective_from_basis: PayrollDeclarationEffectiveBasis | null
+  /** Slevu za měsíce uzavřené schválenou mzdou dorovná roční zúčtování. */
+  annual_settlement: boolean
+  effective_to: string | null
+}
+
+export interface PayrollDeclarationSignPreview {
+  year: number
+  signed_on: string
+  /** První měsíc pro stávající zaměstnance; `null` = do roku nepatří žádný měsíc. */
+  effective_from: string | null
+  effective_from_basis: PayrollDeclarationEffectiveBasis
+  annual_settlement: boolean
+  frozen_through: string | null
+  summary: Record<'people' | PayrollDeclarationSignState, number>
+  ready_employee_ids: number[]
+  runs_to_recalculate: Array<{ id: number, period_start: string, status: string }>
+  people: PayrollDeclarationSignPerson[]
+}
+
+export interface PayrollDeclarationSignResult {
+  year: number
+  signed_on: string
+  counts: { applied: number, skipped: number, failed: number }
+  applied: Array<{
+    employee_id: number
+    change: PayrollDeclarationSignChange
+    effective_from: string
+    effective_from_basis: PayrollDeclarationEffectiveBasis
+    annual_settlement: boolean
+    effective_to: string | null
+  }>
+  skipped: Array<{ employee_id: number, reasons: string[] }>
   failed: Array<{ employee_id: number, message: string }>
 }
 
@@ -819,7 +1187,18 @@ export interface PayrollWorkplaceBulkPreview {
   }
   suggestions: PayrollWorkplaceBulkSuggestion[]
   missing_employment_ids: number[]
+  /** Pracoviště vyplněné, ale číselníkem neověřené: hromadně se nepřepisuje, opravuje se na kartě. */
+  unverified: PayrollWorkplaceBulkUnverified[]
   items: PayrollWorkplaceBulkPreviewItem[]
+}
+
+export interface PayrollWorkplaceBulkUnverified {
+  employment_id: number
+  employee_id: number
+  full_name: string
+  employment_code: string
+  work_place: string | null
+  municipality_code: string | null
 }
 
 export interface PayrollWorkplaceBulkResult {
@@ -831,6 +1210,133 @@ export interface PayrollWorkplaceBulkResult {
   applied: Array<{ employment_id: number }>
   skipped: Array<{ employment_id: number, reason: string }>
   failed: Array<{ employment_id: number, message: string }>
+  unverified: PayrollWorkplaceBulkUnverified[]
+}
+
+export type PayrollTermsBulkMode = 'fill' | 'overwrite'
+
+export interface PayrollTermsBulkPreviewItem {
+  employment_id: number
+  employee_id: number
+  full_name: string
+  employment_code: string
+  relation_type: PayrollRelationType
+  state: 'editable' | 'excluded'
+  reason: string | null
+  locked_period: string | null
+  /** Z platné verze je zúčtovaná mzda: vznikne nová verze od tohoto dne. */
+  new_version_from: string | null
+  /** Mzda se k vztahu importuje jako částka: hodinovou sazbu hromadně nenastavíme. */
+  imported_wage: boolean
+  effective_from: string | null
+  remuneration_type: 'monthly' | 'hourly' | null
+  hourly_rate_minor: number | null
+  probable_hourly_earning_minor: number | null
+  cz_isco_code: string | null
+  activity_code: string | null
+  work_place: string | null
+  jmhz_workplace_municipality_code: string | null
+  /** Ruční účast nebo daňový režim, které výpočet vždy zastaví. */
+  unsupported_overrides?: string[]
+}
+
+export interface PayrollTermsBulkPreview {
+  period_start: string
+  relation_type: PayrollRelationType | null
+  summary: { employments: number, editable: number, excluded: number }
+  editable_employment_ids: number[]
+  activity_codes: Array<{ code: string, label: string }>
+  items: PayrollTermsBulkPreviewItem[]
+}
+
+export interface PayrollTermsBulkChanges {
+  hourly_rate_minor?: number
+  remuneration_basis_kind?: string
+  remuneration_basis?: string
+  probable_hourly_earning_minor?: number
+  probable_earning_rationale?: string
+  cz_isco_code?: string
+  activity_code?: string
+  jmhz_workplace_municipality_code?: string
+  jmhz_workplace_country_code?: string
+  /** Vrátit účast na automatickou a daň na zálohu (ruční přepsání výpočet neumí). */
+  reset_unsupported_overrides?: boolean
+}
+
+export interface PayrollTermsBulkOutcome {
+  employment_id: number
+  employee_id: number | null
+  full_name: string | null
+}
+
+export interface PayrollTermsBulkResult {
+  period_start: string
+  mode: PayrollTermsBulkMode
+  counts: { applied: number, skipped: number, failed: number }
+  applied: Array<PayrollTermsBulkOutcome & {
+    fields: string[]
+    kind: 'correction' | 'new_version'
+    effective_from: string
+    /** Údaje, které se u vztahu záměrně nezapsaly (např. `hourly_rate_imported_wage`). */
+    warnings: string[]
+  }>
+  skipped: Array<PayrollTermsBulkOutcome & { reason: string }>
+  failed: Array<PayrollTermsBulkOutcome & { message: string }>
+}
+
+export type PayrollBulkClosureGroup = 'expired' | 'inactive' | 'archive'
+export type PayrollBulkClosureAction = 'end' | 'archive'
+
+export interface PayrollBulkClosureItem {
+  employment_id: number
+  employee_id: number
+  full_name: string
+  employment_code: string
+  relation_type: PayrollRelationType
+  status: PayrollEmploymentStatus
+  row_version: number
+  group: PayrollBulkClosureGroup
+  action: PayrollBulkClosureAction
+  start_on: string | null
+  agreed_end_on: string | null
+  last_activity_period: string | null
+  last_settled_period: string | null
+  proposed_on: string
+  blocked_reason: 'activity_after_end' | 'settled_after_end' | null
+  blocked_period: string | null
+  /**
+   * Sjednaný konec uplynul před mzdovým obdobím, ze kterého se dialog otevřel.
+   * Právě tyto vztahy hlásí kontrola před během; bez období vždy `false`.
+   */
+  before_period?: boolean
+}
+
+export interface PayrollBulkClosurePreview {
+  as_of: string
+  /** První den mzdového období, kterým je náhled zúžený (`null` = bez období). */
+  period_start?: string | null
+  /** Do kdy se měří nečinnost: konec posledního schváleného mzdového měsíce, jinak dnešek. */
+  activity_reference_on: string
+  inactivity_months: number
+  archive_after_months: number
+  activity_since: string
+  archive_before: string
+  max_items: number
+  summary: { expired: number, inactive: number, archive: number, blocked: number }
+  items: PayrollBulkClosureItem[]
+}
+
+export interface PayrollBulkClosureCommand {
+  employment_id: number
+  action: PayrollBulkClosureAction
+  effective_on: string
+  row_version: number
+}
+
+export interface PayrollBulkClosureResult {
+  counts: { applied: number, failed: number }
+  applied: Array<{ employment_id: number, status: PayrollEmploymentStatus, effective_on: string }>
+  failed: Array<{ employment_id: number, code: string, message: string }>
 }
 
 export type PayrollForeignPermitKind = 'residence' | 'work'
@@ -888,6 +1394,7 @@ export interface PayrollForeignPermitDeletePayload {
 }
 
 export interface PayrollPersonProfile {
+  personal_number?: string | null
   employee_id: number
   full_name: string
   profile_status: PayrollPersonProfileStatus
@@ -895,6 +1402,7 @@ export interface PayrollPersonProfile {
   partner_settlement_account_code: string | null
   cash_allocation_basis_points: number
   payout_effective_on: string | null
+  payout_default_effective_on?: string
   secure_delivery_channel: PayrollSecureDeliveryChannel
   row_version: number
   identity_history: PayrollPersonIdentityHistory[]
@@ -973,6 +1481,8 @@ export interface PayrollPersonIdentifierPayload {
 }
 
 export interface PayrollPersonAccountPayload {
+  variable_symbol_template?: string | null
+  specific_symbol_template?: string | null
   id?: number
   label: string
   bank_account?: string | null
@@ -1002,7 +1512,7 @@ export interface PayrollPersonProfilePayload {
 export interface PayrollPersonQuickEditEmploymentPayload {
   id: number
   row_version: number
-  monthly_gross_minor: number | null
+  monthly_gross_minor?: number | null
   terms: PayrollEmploymentTermsPayload
 }
 
@@ -1124,7 +1634,10 @@ export type PayrollTimeCategory =
   | 'holiday'
   | 'difficult_environment'
 
+export type PayrollTimeWorkSource = 'entries' | 'import_summary' | 'manual_summary'
+
 export interface PayrollTimeMonthState {
+  work_source?: PayrollTimeWorkSource
   id: number | null
   employment_id: number
   period_start: string
@@ -1237,8 +1750,20 @@ export interface PayrollJmhzWorkSummaryPreview {
     unexcused_hours: string | null
     /** Náhradní volno za přesčas: jen do úhrnu 10275, mzda za ně nepřísluší. */
     compensatory_time_off_hours: string | null
+    /** Placené sváteční volno, pouze souhrny v11/v12. */
+    holiday_time_off_hours?: string | null
   }
   issues: Array<{ code: string; message: string }>
+  /*
+   * Svátky v jinak pracovní dny v tisícinách hodiny (od souhrnu v7). Účetní
+   * je nezadává; souhrn je při schválení přičte k 10275 a 10276. `null` =
+   * nejde vyjádřit v celých tisícinách hodiny a měsíc nejde schválit.
+   */
+  holiday_millihours?: number | null
+  /** Svátky uvnitř nepřítomnosti, za kterou se mzda krátí (jen do 10275). */
+  holiday_unpaid_millihours?: number | null
+  /** Návrhy z minut nedělitelných třemi, zaokrouhlené na tisícinu hodiny (jen souhrn z intervalů). */
+  rounded_suggestions?: string[]
   requires_unworked_hours_followup: boolean
   /** Druhy nepřítomnosti evidované v měsíci, seřazené abecedně. */
   absence_types: string[]
@@ -1269,6 +1794,7 @@ export interface PayrollJmhzWorkSummaryRevision {
   unpaid_leave_millihours: number | null
   unexcused_millihours: number | null
   compensatory_time_off_millihours: number | null
+  holiday_time_off_millihours?: number | null
   approved_at: string
 }
 
@@ -1294,6 +1820,7 @@ export interface PayrollJmhzWorkSummaryApproval {
   unpaid_leave_hours: string | null
   unexcused_hours: string | null
   compensatory_time_off_hours: string | null
+  holiday_time_off_hours?: string | null
   confirmation_note?: string
 }
 
@@ -1305,7 +1832,7 @@ export interface PayrollOvertimeLimitFinding {
   code: string
   severity: 'warning' | 'info'
   message: string
-  actual_minutes: number
+  actual_minutes: number | null
   limit_minutes: number
   scope_from: string
   scope_to: string
@@ -1319,18 +1846,20 @@ export interface PayrollOvertimeLimitFinding {
 export type PayrollOvertimeAveragingBasis = 'statutory' | 'collective_agreement'
 
 export interface PayrollOvertimeLimits {
+  evidence_status?: 'manual_review_required'
+  manual_summary_periods?: string[]
   employment_id: number
   findings: PayrollOvertimeLimitFinding[]
   weeks: Array<{ week_start: string; week_end: string; minutes: number }>
-  ordered_year_minutes: number
+  ordered_year_minutes: number | null
   ordered_year_limit_minutes: number
-  agreed_year_minutes: number
+  agreed_year_minutes: number | null
   averaging_from: string | null
   averaging_to: string | null
   averaging_weeks: number
-  averaging_minutes: number
+  averaging_minutes: number | null
   averaging_limit_minutes: number
-  averaging_compensated_minutes: number
+  averaging_compensated_minutes: number | null
   averaging_basis: PayrollOvertimeAveragingBasis
   averaging_reference: string | null
   prohibited_minutes: Partial<Record<'juvenile' | 'pregnancy' | 'child_under_one' | 'part_time', number>>
@@ -1392,6 +1921,17 @@ export interface PayrollOvertimeAveragingPeriod {
   created_at: string
 }
 
+export interface PayrollJuvenileWorkTimeFinding {
+  code: 'juvenile_daily_shift_exceeded' | 'juvenile_weekly_hours_exceeded' | 'juvenile_rest_between_shifts_too_short' | 'juvenile_night_work' | 'juvenile_break_missing'
+  severity: 'warning'
+  message: string
+  scope_from: string
+  scope_to: string
+  actual_minutes: number
+  limit_minutes: number
+  provision: string
+}
+
 export interface PayrollTimeOverviewItem {
   employment: {
     id: number
@@ -1403,14 +1943,29 @@ export interface PayrollTimeOverviewItem {
     end_date: string | null
     full_name: string
   }
+  manual_summary?: PayrollManualTimeSummary | null
+  /** Vztah má v měsíci hodinové podmínky; jen pak je souhrn importu vybraným zdrojem hodin. */
+  hourly_remuneration_in_period?: boolean
+  /** Měsíc z importu jde přepnout na směny s ponechanými importovanými částkami. */
+  import_amounts_keepable?: boolean
+  /** Měsíc přešel z importu na směny: hodiny původního souhrnu proti hodinám ze směn. */
+  import_summary_comparison?: {
+    import_worked_duration_units: number
+    entries_worked_duration_units: number
+    differs: boolean
+  } | null
+  /** Varování k pracovní době mladistvého nad odpracovanými záznamy. */
+  juvenile_work_time?: PayrollJuvenileWorkTimeFinding[]
   calendar: PayrollWorkCalendar | null
   month: PayrollTimeMonthState
   summary: {
     fund_minutes: number
     planned_minutes: number
-    actual_minutes: number
-    difference_minutes: number
-    category_minutes: Record<PayrollTimeCategory, number>
+    work_source?: PayrollTimeWorkSource
+    worked_duration_units?: number | null
+    actual_minutes: number | null
+    difference_minutes: number | null
+    category_minutes: Record<PayrollTimeCategory, number> | null
     incomplete: boolean
   }
   jmhz_work_summary: {
@@ -1448,15 +2003,70 @@ export interface PayrollCompensatoryTimeOffCheck {
   ungranted_rows: number
 }
 
-export interface PayrollTimeOverview {
+/**
+ * Hranice mezi historií a prací.
+ *
+ * `payroll_start_period` je první měsíc, který mzdy počítá MyÚčto; `null`
+ * znamená, že firma začátek nastavený nemá a historii nejde poznat.
+ * `historical` říká, že zobrazené období celé předchází tomu měsíci, takže ho
+ * zpracoval předchozí program. Data se dál vypisují — jen nejde o rozdělanou
+ * práci, protože mzdový běh za takové období nejde založit.
+ */
+export interface PayrollHistoricalPeriodInfo {
+  payroll_start_period?: string | null
+  historical?: boolean
+}
+
+export interface PayrollTimeOverview extends PayrollHistoricalPeriodInfo {
   period: string
   incomplete_only: boolean
   /** Zúžení na jeden vztah, které server SKUTEČNĚ uplatnil (§ zúžení z karty). */
   employment_id: number | null
   items: PayrollTimeOverviewItem[]
   total: number
+  /** Otevřené (neschválené) měsíce celého výběru podle filtru, ne jen stránky. */
+  open_total?: number
   limit: number
   offset: number
+}
+
+/**
+ * Jeden měsíc historie docházky jednoho vztahu.
+ *
+ * `summary` nese TÁŽ čísla, jaká za ten měsíc vrátí `timeMonth` — počítá je na
+ * serveru jedna sada metod, takže se dvě obrazovky téže evidence nerozejdou.
+ */
+export interface PayrollTimeHistoryItem {
+  manual_summary?: PayrollManualTimeSummary | null
+  hourly_remuneration_in_period?: boolean
+  manual_summary_history?: PayrollManualTimeSummaryRevision[]
+  manual_summary_history_truncated?: boolean
+  manual_summary_history_offset?: number
+  period: string
+  month: PayrollTimeMonthState
+  summary: PayrollTimeOverviewItem['summary']
+  shift_count: number
+  entry_count: number
+}
+
+export interface PayrollTimeHistory extends PayrollHistoricalPeriodInfo {
+  employment: {
+    id: number
+    employee_id: number
+    code: string
+    relation_type: PayrollRelationType
+    status: string
+    start_date: string | null
+    actual_start_date: string | null
+    end_date: string | null
+    full_name: string
+  }
+  items: PayrollTimeHistoryItem[]
+  total: number
+  limit: number
+  offset: number
+  /** Rozsah, který server SKUTEČNĚ uplatnil — zadaný výřez ho jen zužuje. */
+  range: { from: string, to: string }
 }
 
 /** Jedna buňka měsíční mřížky docházky = jeden den jednoho vztahu v jedné kategorii. */
@@ -1574,6 +2184,8 @@ export type PayrollBenefitExemptionBasket =
   | 'old_age_savings'
   | 'meal_per_shift'
   | 'temporary_accommodation'
+  | 'recreation'
+  | 'food_service_tips'
 
 /**
  * Čím je nezdanění složky podložené. `not_subject_to_tax` NENÍ osvobození —
@@ -1589,9 +2201,9 @@ export type PayrollExemptionBasis =
 export interface PayrollMealShiftEntitlement {
   period_start: string
   basis: 'shift' | 'calendar_day' | 'mixed'
-  qualifying_count: number
-  second_contribution_count: number
-  count: number
+  qualifying_count: number | null
+  second_contribution_count: number | null
+  count: number | null
   complete: boolean
   missing: string[]
 }
@@ -1605,13 +2217,15 @@ export interface PayrollBenefitBasketUsage {
    */
   shift_entitlements: number | null
   entitlement?: PayrollMealShiftEntitlement | null
-  limit_minor: number
+  /** `null` = osvobozeno bez číselného limitu (§ 6 odst. 9 písm. d) bod 2 od 2027). */
+  limit_minor: number | null
   used_before_minor: number
   used_after_minor: number
-  remaining_minor: number
+  remaining_minor: number | null
   exempt_minor: number
   taxable_minor: number
   limit_exceeded: boolean
+  unlimited?: boolean
   allocation?: {
     mode: 'uniform_per_entitlement' | 'no_entitlement'
     entitlement_count: number
@@ -1620,6 +2234,13 @@ export interface PayrollBenefitBasketUsage {
     exempt_per_entitlement_minor: number
     taxable_per_entitlement_minor: number
   } | null
+}
+
+export interface PayrollMinimumWageClassificationRules {
+  non_monetary: PayrollComponentInclusion
+  codes: Record<string, PayrollComponentInclusion>
+  kinds: Partial<Record<PayrollComponentKind, PayrollComponentInclusion>>
+  fallback: PayrollComponentInclusion
 }
 
 export interface PayrollComponent {
@@ -1636,6 +2257,10 @@ export interface PayrollComponent {
   health_participation_treatment: PayrollComponentInclusion
   health_treatment: PayrollComponentInclusion
   average_earning_treatment: PayrollComponentInclusion
+  minimum_wage_treatment?: PayrollComponentInclusion | null
+  minimum_wage_reason?: string | null
+  effective_minimum_wage_treatment?: PayrollComponentInclusion
+  minimum_wage_treatment_editable?: boolean
   enforcement_treatment: PayrollComponentInclusion
   jmhz_treatment: PayrollComponentInclusion
   statistics_treatment: PayrollComponentInclusion
@@ -1655,6 +2280,7 @@ export interface PayrollComponent {
 export type PayrollComponentPayload = Omit<
   PayrollComponent,
   'id' | 'supplier_id' | 'row_version' | 'created_at' | 'updated_at'
+  | 'effective_minimum_wage_treatment' | 'minimum_wage_treatment_editable'
 >
 
 export interface PayrollRiskySavingsItem {
@@ -1752,6 +2378,9 @@ export interface PayrollEmploymentJmhzEvidenceOptions {
   tax_identifier_types: Array<{ code: string; label: string }>
   education_levels: Array<{ code: string; label: string }>
   work_mode_codes: Array<{ code: string; label: string }>
+  /** Čtyřmístné kódy NKPZ — postavení v zaměstnání (REGZEC 10249). */
+  employment_status_codes?: Array<{ code: string; label: string }>
+  employment_status_revision?: { effective_from: string; options: Array<{ code: string; label: string }> }
   workplace_progress_codes: Array<{ code: string; label: string }>
   pension_type_codes: Array<{ code: string; label: string }>
   proof_identity_type_codes: Array<{ code: string; label: string }>
@@ -1759,6 +2388,14 @@ export interface PayrollEmploymentJmhzEvidenceOptions {
   foreign_worker_free_access_reason_codes: Array<{ code: string; label: string }>
   foreign_worker_permit_type_codes: Array<{ code: string; label: string }>
   labour_office_codes: Array<{ code: string; label: string }>
+  /** Hodnoty EDV 1.5.0.3, které ČSSZ přijme jen pro události od 1. 1. 2027. */
+  from_2027?: {
+    employment_types: Array<{ code: string; label: string }>
+    free_access_reason_codes: Array<{ code: string; label: string }>
+    service_termination_reasons: Array<{ code: string; label: string; employment_types: string[] }>
+    /** Čtyřmístné kódy NKPZ podle EDV s názvy účinné revize ČSÚ. */
+    employment_status_codes?: Array<{ code: string; label: string }>
+  }
 }
 
 export interface PayrollJmhzMunicipalityOption {
@@ -1816,6 +2453,7 @@ export interface PayrollComponentJmhzMapping {
 export type PayrollComponentJmhzMappingStatus =
   | 'configured'
   | 'missing'
+  | 'outside_breakdown'
   | 'excluded'
   | 'manual_review'
 
@@ -1824,6 +2462,8 @@ export interface PayrollComponentJmhzMappingState {
   jmhz_treatment: PayrollComponentInclusion
   status: PayrollComponentJmhzMappingStatus
   mapping: PayrollComponentJmhzMapping | null
+  /** Neblokující upozornění: zařazení odměny do 10331 z dřívějšího výchozího pravidla čeká na ověření. */
+  review_hint?: 'bonus_regularity_unverified' | null
 }
 
 export type PayrollRecurringCalculationKind =
@@ -1950,8 +2590,62 @@ export type PayrollSurchargeCompensationMode =
   | 'compensatory_time_off'
   | 'included_in_wage'
 
+/**
+ * Pevná částka příplatku za hodinu v haléřích (migrace 1845).
+ *
+ * Vedle sazby v procentech, ne místo ní: u každého druhu se sjednává buď jedno,
+ * nebo druhé. `null` u obou znamená zákonné minimum.
+ */
+interface PayrollSurchargeFixedHourlyFields {
+  overtime_fixed_hourly_minor: number | null
+  holiday_fixed_hourly_minor: number | null
+  night_fixed_hourly_minor: number | null
+  weekend_fixed_hourly_minor: number | null
+  difficult_environment_fixed_hourly_minor: number | null
+}
+
+export interface PayrollMinimumWagePolicy {
+  assessment: 'hourly' | 'monthly'
+  agreement_reference: string | null
+  statutory_weekly_minutes: number | null
+  statutory_weekly_reference: string | null
+  advance_proof: {
+    reference: string
+    decided_on: string
+    valid_from: string
+    valid_to: string | null
+  } | null
+}
+
+export interface PayrollHourlyPolicyTerms {
+  minimum_wage?: PayrollMinimumWagePolicy | null
+  included_overtime: {
+    agreement_kind: 'contract'
+    agreement_reference: string
+    scope_kind: 'annual_hours' | 'manager_statutory'
+    calendar_year: number
+    annual_limit_duration_units: number
+    manager_proof_reference: string | null
+    opening_used_duration_units: number
+    opening_as_of: string
+    opening_reference: string
+  } | null
+  included_agreement_premiums: Array<{
+    kind: 'night' | 'weekend' | 'difficult_environment'
+    date_from: string
+    date_to: string
+    scope_duration_units: number
+    included_hourly_minor: number
+    agreement_reference: string
+    opening_used_duration_units: number
+    opening_reference: string
+    opening_as_of: string
+  }>
+}
+
 /** Jedna verze sjednané zásady příplatků na pracovním vztahu (migrace 1624). */
-export interface PayrollEmploymentSurchargePolicy extends Record<string, unknown> {
+export interface PayrollEmploymentSurchargePolicy
+  extends Record<string, unknown>, PayrollSurchargeFixedHourlyFields {
   id: number
   employment_id: number
   valid_from: string
@@ -1964,12 +2658,16 @@ export interface PayrollEmploymentSurchargePolicy extends Record<string, unknown
   night_rate_bp: number | null
   weekend_rate_bp: number | null
   difficult_environment_rate_bp: number | null
+  /** Sjednaná sazba odměny za pracovní pohotovost § 140 ZP (migrace 1926); null = zákonné minimum. */
+  standby_rate_bp?: number | null
+  hourly_terms?: PayrollHourlyPolicyTerms | null
   agreement_reference: string | null
   note: string | null
   row_version: number
 }
 
-export interface PayrollEmploymentSurchargePolicyPayload extends Record<string, unknown> {
+export interface PayrollEmploymentSurchargePolicyPayload
+  extends Record<string, unknown>, PayrollSurchargeFixedHourlyFields {
   valid_from: string
   overtime_mode: PayrollSurchargeCompensationMode
   holiday_mode: Exclude<PayrollSurchargeCompensationMode, 'included_in_wage'>
@@ -1979,6 +2677,8 @@ export interface PayrollEmploymentSurchargePolicyPayload extends Record<string, 
   night_rate_bp: number | null
   weekend_rate_bp: number | null
   difficult_environment_rate_bp: number | null
+  standby_rate_bp?: number | null
+  hourly_terms?: PayrollHourlyPolicyTerms | null
   agreement_reference: string | null
   note: string | null
 }
@@ -1986,11 +2686,12 @@ export interface PayrollEmploymentSurchargePolicyPayload extends Record<string, 
 /**
  * Oprava OTEVŘENÉ verze zásady.
  *
- * `valid_from` tu chybí schválně: účinnost je hranice proti předchozí, uzavřené
- * verzi, jejíž konec je z ní odvozený. Jiná účinnost znamená novou verzi, ne
- * opravu — server hodnotu z těla ignoruje.
+ * `valid_from` tu chybí schválně: server ho z opravy ignoruje. Začátek
+ * nepoužité verze se posouvá vlastní operací
+ * (`moveEmploymentSurchargePolicyStart`), která posune i hranici předchozí verze.
  */
-export interface PayrollEmploymentSurchargePolicyUpdatePayload extends Record<string, unknown> {
+export interface PayrollEmploymentSurchargePolicyUpdatePayload
+  extends Record<string, unknown>, PayrollSurchargeFixedHourlyFields {
   overtime_mode: PayrollSurchargeCompensationMode
   holiday_mode: Exclude<PayrollSurchargeCompensationMode, 'included_in_wage'>
   difficult_environment_factors: number | null
@@ -1999,6 +2700,8 @@ export interface PayrollEmploymentSurchargePolicyUpdatePayload extends Record<st
   night_rate_bp: number | null
   weekend_rate_bp: number | null
   difficult_environment_rate_bp: number | null
+  standby_rate_bp?: number | null
+  hourly_terms?: PayrollHourlyPolicyTerms | null
   agreement_reference: string | null
   note: string | null
   row_version: number
@@ -2032,6 +2735,12 @@ export interface PayrollEmploymentSurchargePolicies {
     difficult_environment_factors: number | null
   }
   kinds: PayrollSurchargeKindInfo[]
+  /** Odměna za pracovní pohotovost § 140 ZP — zákonné minimum ze sady pravidel. */
+  standby?: {
+    section: string
+    component_code: string
+    statutory_rate_basis_points: number
+  }
   ruleset_id: string
 }
 
@@ -2063,6 +2772,12 @@ export interface PayrollQuickSurchargeState {
   average_snapshot_version: number | null
   rate_basis_points: number | null
   rate_is_agreed: boolean
+  /**
+   * Sjednaná pevná částka za hodinu v haléřích (migrace 1845). Je-li vyplněná,
+   * počítá se z ní, ne ze sazby — `rate_basis_points` pak drží jen zákonné
+   * minimum, proti kterému se částka poměřuje.
+   */
+  agreed_fixed_hourly_minor: number | null
   requires_factors: boolean
   default_factors: number | null
   hours_milli: number | null
@@ -2088,7 +2803,7 @@ export interface PayrollQuickSurchargeState {
  * pojištění, jiná placená překážka (§ 199 a § 208 ZP) a neplacená doba.
  */
 export type PayrollWageReplacementTitle = 'vacation' | 'sickness_compensation'
-  | 'state_benefit' | 'paid_obstacle' | 'unpaid'
+  | 'state_benefit' | 'paid_obstacle' | 'unpaid' | 'holiday_time_off'
 
 /** Odkud hodnota v buňce sloupce mzdové složky přišla. */
 export type PayrollQuickComponentSource = 'import' | 'recurring' | 'manual' | 'attendance' | 'surcharge'
@@ -2161,7 +2876,260 @@ export interface PayrollQuickInputProration {
   amount_minor: number
 }
 
+export type PayrollQuickClosedRunStatus = 'approved' | 'posted' | 'payment_ready' | 'paid' | 'closed'
+
+export interface PayrollQuickClosedRun {
+  run_id: number
+  status: PayrollQuickClosedRunStatus
+  period: string
+}
+
+export interface PayrollManualTimeSegment {
+  date_from: string
+  date_to: string
+  worked_duration_units: number
+  overtime_duration_units: number | null
+  worked_days: number | null
+}
+
+export interface PayrollManualTimeSummary {
+  id: number
+  time_month_revision_no: number
+  content_sha256: string
+  /** `null` = první zadání bez vlastního důvodu (server drží interní výchozí text). */
+  reason: string | null
+  segments: PayrollManualTimeSegment[]
+}
+
+export interface PayrollWorkedTime {
+  hourly_rate_minor?: number | null
+  available_sources?: Array<Exclude<PayrollTimeWorkSource, 'manual_summary'>>
+  month: (Pick<PayrollTimeMonthState, 'id' | 'status' | 'revision_no' | 'row_version'> & { work_source: PayrollTimeWorkSource }) | null
+  manual_summary: PayrollManualTimeSummary | null
+  suggested_segments: Array<{ date_from: string; date_to: string }>
+  import_suggestion?: Pick<PayrollManualTimeSegment, 'worked_duration_units' | 'overtime_duration_units' | 'worked_days'> & {
+    content_sha256: string
+    ordinary_month_candidate?: boolean
+  } | null
+  worked_duration_units: number | null
+  overtime_duration_units: number | null
+  worked_days: number | null
+  jmhz_confirmed: boolean
+  /** Měsíc z importu jde přepnout na směny s ponechanými importovanými částkami. */
+  import_amounts_keepable?: boolean
+  /** Publikované směny měsíce z importu, které jde převzít jako odpracovaný čas. */
+  published_shift_count?: number
+}
+
+export interface PayrollManualTimeSummaryRevision extends PayrollManualTimeSummary {
+  created_by: number | null
+  created_by_name: string | null
+  created_at: string
+}
+
+export interface PayrollManualTimeSummaryPayload {
+  employment_id: number
+  row_version: number
+  /** Při prvním zadání bez náhrady jiného zdroje volitelný; server doplní výchozí důvod. */
+  reason: string | null
+  replace_source: boolean
+  import_source_sha256?: string
+  segments: PayrollManualTimeSegment[]
+}
+
+export interface PayrollHourlyPremiumSegment {
+  date_from: string
+  date_to: string
+  night_duration_units: number | null
+  weekend_duration_units: number | null
+  holiday_work_duration_units: number | null
+  holiday_work_days: Array<{ date: string; duration_units: number }>
+  overtime_work_days: Array<{ date: string; duration_units: number }>
+  difficult_exposures: Array<{ duration_units: number; factors: number }> | null
+}
+
+/** null = skupina se nepotvrzuje ručně, server ji posuzuje automaticky při každém výpočtu. */
+export interface PayrollHourlyHolidayEvidence {
+  nonworked_holidays: Array<{ date: string; duration_units: number }> | null
+  holiday_time_off_grants: Array<{ entitlement_id: number; entitlement_revision: number; granted_on: string; duration_units: number; absence_id: number }> | null
+  overtime_time_off_allocations: Array<{ work_date: string; granted_on: string; duration_units: number; absence_id: number; reference: string }> | null
+}
+
+export interface PayrollHourlyEvidence extends PayrollHourlyHolidayEvidence {
+  id: number
+  revision_no: number
+  reason: string
+  premium_segments: PayrollHourlyPremiumSegment[]
+}
+
+export type PayrollHourlyAutomaticKey = 'nonworked_holidays' | 'holiday_time_off_grants' | 'overtime_time_off_allocations'
+
+export interface PayrollHourlyEvidenceResponse {
+  work_source: PayrollTimeWorkSource | 'settlement_only'
+  options: {
+    nonworked_holidays: Array<{ date: string; available_duration_units: number; valid?: boolean; reason?: string }>
+    holiday_time_off_entitlements: Array<{ entitlement_id: number; entitlement_revision: number; work_date: string | null; due_on: string | null; available_duration_units: number; valid?: boolean; reason?: string }>
+    overtime_time_off_entitlements?: Array<{ work_date: string; due_on?: string; available_duration_units: number; valid?: boolean; reason?: string }>
+    time_off_absences: Array<{ absence_id: number; date: string; available_duration_units: number; kind: 'holiday' | 'overtime'; valid?: boolean; reason?: string }>
+  }
+  can_write: boolean
+  period: string
+  employment_id: number
+  row_version: number
+  work_source_hash: string
+  segments_suggested: Array<{ date_from: string; date_to: string; overtime_duration_units: number | null; overtime_mode: PayrollSurchargeCompensationMode }>
+  evidence: PayrollHourlyEvidence | null
+  /** Části, u nichž nárok v měsíci objektivně nevzniká; server je posoudí jako výslovnou nulu. */
+  automatic_assessment?: Partial<Record<PayrollHourlyAutomaticKey, string>> | []
+  history: Array<{ id: number; revision_no: number; reason: string | null; created_by_name: string | null; created_at: string }>
+  history_offset: number
+  history_has_more: boolean
+}
+
+export interface PayrollMinimumWageFraction {
+  raw_numerator_minor: number
+  raw_denominator: number
+  analytical_minor: number
+}
+
+export interface PayrollMinimumWagePreview {
+  complete: boolean
+  claim: { ready: boolean; duration_units: number | null; payable_minor: number | null; [key: string]: unknown }
+  blockers: Array<{ code: string; message: string; context: unknown }>
+  evidence_hash: string
+  assessment_evidence: {
+    assessment: 'hourly' | 'monthly'
+    threshold: PayrollMinimumWageFraction | null
+    eligible: PayrollMinimumWageFraction | null
+    ordinary_payable_minor: number | null
+    company_rounding: PayrollWageRounding
+    statutory_floor_rounding: 'ceil'
+    policy_payable_minor: number | null
+    excluded: Array<{
+      component_id?: number
+      component_version?: number
+      component_code?: string
+      input_ids?: number[]
+      premium_kind?: string
+      reason: string
+      analytical_minor?: number | null
+      [key: string]: unknown
+    }>
+    parts: Array<{
+      term_id: number
+      date_from: string
+      date_to: string
+      regular_worked_duration_units: number
+      stated_weekly_minutes: number | null
+      minimum_base40_minor: number | null
+      minimum_hourly_minor: number | null
+      analytical_minor: number
+      [key: string]: unknown
+    }>
+  }
+}
+
+export interface PayrollHourlyWagePreview {
+  minimum_wage?: PayrollMinimumWagePreview | null
+  settlement_only?: boolean
+  complete: boolean
+  blockers: Array<{ code: string; message: string; context: Record<string, unknown> }>
+  rounding: PayrollWageRounding
+  evidence_hash: string
+  payable_total_minor: number | null
+  included_allocations: Array<{
+    kind: string
+    purpose: string
+    ready: boolean
+    date_from: string
+    date_to: string
+    duration_units: number
+    premium_kind?: string
+  }>
+  entitlements: Array<{
+    kind: string
+    purpose: string
+    ready: boolean
+    work_date: string
+    duration_units: number
+    due_on?: string
+    granted_on?: string
+    entitlement_id?: number
+    entitlement_revision?: number
+    absence_id?: number
+  }>
+  claims: Array<{
+    ready: boolean
+    worked_duration_units: number
+    purpose: string
+    component_code: string
+    duration_units: number | null
+    raw_numerator_minor: number | null
+    raw_denominator: number | null
+    analytical_minor: number | null
+    payable_minor: number | null
+    rounding: PayrollWageRounding
+    segments: Array<{
+      term_id?: number
+      term_row_version?: number | null
+      policy_version_id?: number
+      policy_revision_no?: number
+      date_from?: string
+      date_to?: string
+      date?: string
+      granted_on?: string
+      duration_units?: number
+      regular_worked_duration_units?: number
+      minimum_hourly_minor?: number | null
+      hourly_rate_minor?: number | null
+      monthly_gross_minor?: number | null
+      /** Doba noci nebo víkendu odvozená automaticky ze směn (bez překryvného záznamu). */
+      derived_from_shifts?: boolean
+      raw_numerator_minor?: number
+      raw_denominator?: number
+      raw_fraction?: Record<string, unknown>
+      [key: string]: unknown
+    }>
+  }>
+}
+
+export type PayrollQuickHoursStatus = 'missing' | 'review' | 'approved' | 'closed'
+export type PayrollQuickHoursFilter = 'all' | 'hourly' | 'imported' | PayrollQuickHoursStatus
+
+export interface PayrollImportedHoursPreview {
+  token: string
+  needs_terms: boolean
+  month_approved: boolean
+  effective_from: string
+  date_to: string
+  relation_type: 'dpp' | 'dpc'
+  worked_duration_units: number
+  worked_days: number | null
+  overtime_known: boolean
+  imported_wage_minor: number | null
+  hourly_rate_minor: number | null
+  suggested_rate_minor: number | null
+  basis: string | null
+}
+
+export interface PayrollImportedHoursPayload {
+  token: string
+  confirm_ordinary_month: true
+  hourly_rate_minor?: number
+  basis?: string
+  worked_duration_units: number
+  worked_days: number | null
+}
+
 export interface PayrollQuickInputRow {
+  hours_status?: PayrollQuickHoursStatus | null
+  imported_hours_conversion?: boolean
+  imported_hours_status?: 'open' | 'approved' | null
+  hourly_wage_preview?: PayrollHourlyWagePreview | null
+  /** Hodinová mzda už je ve vstupech (zamčené podklady běhu); náhled ji nepřičítá. */
+  hourly_claims_in_inputs?: boolean
+  worked_time?: PayrollWorkedTime | null
+  hourly_remuneration_in_period?: boolean
   employee_id: number
   employment_id: number
   employment_row_version: number
@@ -2173,8 +3141,15 @@ export interface PayrollQuickInputRow {
   suspended_in_month: boolean
   /** Lehký příznak pro přehled; úplné absence se vracejí jen kartám stránky. */
   away_in_month?: boolean
+  /**
+   * Běh, ve kterém je mzda vztahu za měsíc uzavřená (schválený a dál).
+   * Řádek je pak jen ke čtení; karty přehledu klíč neposílají.
+   */
+  closed_run?: PayrollQuickClosedRun | null
   base_amount_minor: number
   base_managed_elsewhere: boolean
+  /** Pravidelné složky vztahu, ze kterých za měsíc ještě nevznikl vstup. */
+  recurring_pending_count?: number
   base_conflict: boolean
   partial_month: boolean
   base_requires_entry: boolean
@@ -2227,13 +3202,19 @@ export interface PayrollQuickInputRow {
   blockers: string[]
 }
 
-export interface PayrollQuickInputMonth {
+export interface PayrollQuickInputMonth extends PayrollHistoricalPeriodInfo {
   period: string
   items: PayrollQuickInputRow[]
   /** Počet vztahů v měsíci; `items` je jen aktuální stránka. */
   total: number
+  hours_counts?: Record<'hourly' | PayrollQuickHoursStatus, number>
+  imported_hours_count?: number
   columns?: PayrollQuickComponentColumn[]
   totals?: PayrollQuickInputTotals
+  /** Pravidelné složky účinné v měsíci, ze kterých ještě nevznikl vstup (celý měsíc). */
+  recurring_pending?: { employments: number; assignments: number }
+  /** Základní mzdy jen předvyplněné ze sjednaných podmínek, bez vstupu (celý měsíc). */
+  unsaved_suggestions?: { employments: number; amount_minor: number }
 }
 
 export type PayrollEmployeeCardStatusFilter = 'active' | 'away' | 'attention' | 'all'
@@ -2251,7 +3232,7 @@ export interface PayrollEmployeeCardRow extends PayrollQuickInputRow {
   absences: PayrollEmployeeCardAbsence[]
 }
 
-export interface PayrollEmployeeCardMonth {
+export interface PayrollEmployeeCardMonth extends PayrollHistoricalPeriodInfo {
   period: string
   items: PayrollEmployeeCardRow[]
   /** Počet vztahů odpovídajících serverovému filtru. */
@@ -2316,6 +3297,11 @@ export interface PayrollInputCancelBatchResult extends PayrollInputBatchProgress
   cancelled: number[]
 }
 
+export interface PayrollInputWholeCrownsResult {
+  rounded: Array<{ id: number, employee_name: string, component_name: string, from_minor: number, to_minor: number }>
+  skipped: Array<{ id: number, employee_name: string, component_name: string, amount_minor: number, reason: string }>
+}
+
 export interface PayrollInputBatchPayload {
   ids?: number[]
   period?: string
@@ -2333,6 +3319,9 @@ export interface PayrollInputsSummary {
   draft_amount_total_minor: number
 }
 
+/** Podle čeho server seskupuje výpis vstupů (`group_by`). */
+export type PayrollInputGroupBy = 'employee' | 'component' | 'period'
+
 export interface PayrollInputGroup {
   key: number
   label: string
@@ -2347,7 +3336,7 @@ export interface PayrollInputFacets {
   imports: Array<{ id: number, source_name: string, created_at: string, count: number }>
 }
 
-export interface PayrollInputsPage {
+export interface PayrollInputsPage extends PayrollHistoricalPeriodInfo {
   items: PayrollInput[]
   total: number
   summary: PayrollInputsSummary | null
@@ -2411,6 +3400,14 @@ export interface PayrollInputPreview {
   annual_limit_exceeded: boolean
   exemption_basket: PayrollBenefitBasketUsage | null
   meal_entitlement?: PayrollMealShiftEntitlement | null
+  /** Vztah v měsíci vstupu neplatí (skončil / ještě nezačal); uložit jde, běh vstup zastaví. */
+  employment_warning?: {
+    code: 'employment_ended_before_period' | 'employment_starts_after_period'
+    message: string
+    start_date: string | null
+    end_date: string | null
+    status: string
+  } | null
 }
 
 export interface PayrollRecurringMaterialization {
@@ -2425,6 +3422,8 @@ export interface PayrollRecurringMaterialization {
     employment_id: number
     component_id: number
     reason: string
+    employee_id?: number | null
+    full_name?: string | null
   }>
 }
 
@@ -2520,6 +3519,16 @@ export interface PayrollEmployerAccounts {
    * takže na společném účtu nejde saldo přiřadit k jedné z obou skupin.
    */
   enforcement_deductions_credit: string
+  /**
+   * Výnos z paušální náhrady nákladů plátce mzdy (§ 270 odst. 2 o. s. ř.,
+   * 648). Prázdný řetězec = nenastaveno, paušál zůstává na závazku jako dřív.
+   */
+  enforcement_fee_revenue_credit: string
+  /**
+   * Závazek z odměny za výkon funkce jednatele, který není společníkem (523/331).
+   * Prázdný řetězec = nenastaveno, odměna jednatele jde proti 366 jako dřív.
+   */
+  statutory_nonpartner_gross_credit: string
   partner_settlement_credit: string
   /**
    * Povinný příspěvek zaměstnavatele na spoření u rizikové práce
@@ -2540,6 +3549,9 @@ export interface PayrollEmployerAccounts {
   non_deductible_benefit_debit: string
   /** Cestovní náhrada je náhrada výdaje podle části sedmé ZP, ne mzda. */
   travel_expense_debit: string
+  /** Zákonné pojištění odpovědnosti (vyhl. 125/1993 Sb.) — 548 MD / 379.400 D. */
+  accident_insurance_debit: string
+  accident_insurance_credit: string
 }
 
 export interface PayrollAccountOption {
@@ -2549,9 +3561,10 @@ export interface PayrollAccountOption {
   /**
    * `asset` je tu kvůli `employee_receivable_debit` (335). Nabídka účtů ho
    * posílá až od chvíle, kdy tuhle předkontaci šlo nastavit — bez něj by
-   * jediné pole s pohledávkou nemělo z čeho vybírat.
+   * jediné pole s pohledávkou nemělo z čeho vybírat. `revenue` kvůli výnosu
+   * z paušálu plátce mzdy (`enforcement_fee_revenue_credit`).
    */
-  account_type: 'expense' | 'liability' | 'asset'
+  account_type: 'expense' | 'liability' | 'asset' | 'revenue'
   is_synthetic: boolean
   parent_id: number | null
   is_active: boolean
@@ -2565,6 +3578,14 @@ export interface PayrollOffice {
   test_social_security_variable_symbol: string | null
   is_active: boolean
   row_version: number
+}
+
+export type PayrollOfficeOption = Pick<PayrollOffice, 'id' | 'code' | 'name'>
+
+export interface PayrollOnboardingDefaults {
+  default_office_id: number | null
+  default_health_insurer_code: string | null
+  offices: PayrollOfficeOption[]
 }
 
 export interface PayrollOfficeRegistration {
@@ -2673,6 +3694,9 @@ export interface PayrollEmployerSettings {
   payroll_contact_name: string | null
   payroll_contact_email: string | null
   payroll_contact_phone: string | null
+  wage_rounding: PayrollWageRounding
+  posting_granularity?: PayrollPostingGranularity
+  posting_accounts_required?: boolean
   default_office_code: string | null
   accounts: PayrollEmployerAccounts
   offices: PayrollOffice[]
@@ -2701,9 +3725,16 @@ export interface PayrollEmployerSettingsPayload {
   payroll_contact_name: string | null
   payroll_contact_email: string | null
   payroll_contact_phone: string | null
-  accounts: PayrollEmployerAccounts
+  wage_rounding: PayrollWageRounding
+  posting_granularity?: PayrollPostingGranularity
+  accounts?: PayrollEmployerAccounts
   offices: PayrollOfficePayload[]
 }
+
+export type PayrollWageRounding = 'ceil' | 'half_up'
+
+/** Zaúčtování mzdového předpisu: souhrnně za firmu a středisko, nebo po zaměstnancích. */
+export type PayrollPostingGranularity = 'summary' | 'employee'
 
 export type PayrollRegzelEnvironment = 'production' | 'test'
 
@@ -2723,6 +3754,25 @@ export interface PayrollJmhzIdentityStatus {
   on_date: string
   person_external_identifier: PayrollJmhzExternalIdentifierStatus | null
   employment_external_identifier: PayrollJmhzExternalIdentifierStatus | null
+  /**
+   * Přihláška vztahu, která je na cestě, když některé číslo chybí:
+   * `queued` = připravená ve frontě, `awaiting_result` = čeká na protokol ČSSZ.
+   */
+  pending_registration?: {
+    submission_id: number
+    state: 'queued' | 'awaiting_result'
+    submitted_on: string | null
+  } | null
+}
+
+export interface PayrollJmhzRevealedIdentifier {
+  id: number
+  value: string
+}
+
+export interface PayrollJmhzIdentityReveal {
+  person_external_identifier: PayrollJmhzRevealedIdentifier | null
+  employment_external_identifier: PayrollJmhzRevealedIdentifier | null
 }
 
 export interface PayrollJmhzIdentityPayload {
@@ -2768,10 +3818,16 @@ export interface PayrollSubmissionOverviewItem {
   subject_reference: string
   /** Lidsky čitelný `subject_reference`, jen tam, kde jde ověřit — jinak `null`. */
   subject_label: string | null
+  /** Osoba, které se povinnost týká (vztah → zaměstnanec); proklik na kartu. */
+  subject_employee_id?: number | null
   period_start: string
   period_end: string
   obligation_kind: string
   preferred_channel: string
+  /** Kanál, kterým poslední podání skutečně odešlo (`isds`), jinak `null`. */
+  dispatch_channel?: string | null
+  /** Kudy podání odejde, dokud neodešlo (volba fronty podání); `null` = neurčeno, platí plán povinnosti. */
+  planned_channel?: string | null
   status: PayrollSubmissionObligationStatus
   row_version: number
   earliest_submission_on: string
@@ -2812,6 +3868,66 @@ export interface PayrollSubmissionOverviewItem {
     /** Čím je doručení doložené: `delivered` | `receipt` | `accepted`. */
     delivery_proof: string | null
   }
+  /** Poslední ruční potvrzení přijetí posledního podání; `null` = žádné. */
+  manual_acceptance?: PayrollSubmissionManualAcceptance | null
+}
+
+/** Varianta ručního přijetí: ČSSZ podání přijala beze změny, nebo upravené. */
+export type PayrollSubmissionManualAcceptanceVariant = 'unchanged' | 'changed_by_authority'
+
+/**
+ * Ruční potvrzení, že úřad podání přijal — výrok ÚČETNÍ, ne protokol úřadu.
+ * `contradiction` nese pozdější ověřený protokol, který s ním nesouhlasí.
+ */
+export interface PayrollSubmissionManualAcceptance {
+  id: number
+  submission_id: number
+  variant: PayrollSubmissionManualAcceptanceVariant
+  status_before: string
+  note: string
+  authority_accepted_on: string | null
+  attachment_artifact_id: number | null
+  recorded_by: number
+  recorded_by_name: string | null
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. */
+  recorded_at: string
+  contradiction: {
+    receipt_id: number
+    remote_status: string | null
+    received_at: string
+    is_resolved: boolean
+  } | null
+}
+
+export interface PayrollSubmissionManualAcceptanceOverview {
+  submission: {
+    id: number
+    environment: PayrollRegzelEnvironment
+    agenda_code: string
+    status: string
+    row_version: number
+  }
+  supported: boolean
+  can_accept: boolean
+  blocked_reason: string | null
+  /** Od nejnovějšího. */
+  history: PayrollSubmissionManualAcceptance[]
+}
+
+export interface PayrollSubmissionManualAcceptanceInput {
+  rowVersion: number
+  variant: PayrollSubmissionManualAcceptanceVariant
+  note: string
+  acceptedOn: string | null
+  attachment: File | null
+  idempotencyKey: string
+}
+
+export interface PayrollSubmissionManualAcceptanceResult {
+  environment: PayrollRegzelEnvironment
+  acceptance: PayrollSubmissionManualAcceptance
+  submission: { id: number; status: string; row_version: number }
+  created: boolean
 }
 
 export interface PayrollSubmissionOverviewResponse {
@@ -2830,6 +3946,10 @@ export interface PayrollSubmissionOverviewResponse {
     other: number
   }
   deadline_summary: Record<PayrollSubmissionDeadlinePhase, number>
+  /** Povinnosti období bez řádku v evidenci (ještě nepřipravené), podle fáze lhůty. */
+  unprepared_deadline_summary?: Record<PayrollSubmissionDeadlinePhase, number>
+  /** Proč hlášení JMHZ za období teď nejde zmrazit ani odeslat; `null` = jde. */
+  jmhz_preparation_gate?: PayrollJmhzPreparationGate | null
   items: PayrollSubmissionOverviewItem[]
   total: number
   limit: number
@@ -2843,6 +3963,7 @@ export interface PayrollSubmissionOverviewResponse {
 export type PayrollSubmissionDispatchMode =
   | 'vrep_jmhz'
   | 'vrep_registration'
+  | 'vrep_cssz_form'
   | 'isds_payroll'
   | 'isds_health'
   | 'none'
@@ -2863,8 +3984,12 @@ export interface PayrollSubmissionQueueItem {
   subject_reference: string
   /** Jméno zaměstnance / účtárna / pojišťovna; `null`, když se ověřit nedá. */
   subject_label: string | null
+  /** Osoba, které se podání týká (vztah → zaměstnanec); proklik na kartu. */
+  subject_employee_id?: number | null
   period_start: string
   period_end: string
+  /** Akce registrace ČSSZ (A1 přihláška, A2 odhláška, A3 změna, A4 oprava); jinak `null`. */
+  registration_action?: string | null
   obligation_kind: string
   obligation_status: PayrollSubmissionObligationStatus
   earliest_submission_on: string
@@ -2879,6 +4004,10 @@ export interface PayrollSubmissionQueueItem {
     mode: PayrollSubmissionDispatchMode
     /** Druhý rovnocenný kanál, když existuje (JMHZ jde VREP i datovkou). */
     alternate_mode: PayrollSubmissionDispatchMode | null
+    /** Kudy podání odejde bez volby: primární, je-li připravený, jinak alternativní. */
+    default_mode: PayrollSubmissionDispatchMode
+    /** Připravené kanály, mezi kterými účetní volí (VREP jen se zvoleným certifikátem). */
+    modes: PayrollSubmissionDispatchMode[]
     dispatchable: boolean
     /** Celá věta, proč odeslat nejde. Vyplněná právě když `dispatchable` je `false`. */
     blocked_reason: string | null
@@ -2938,6 +4067,14 @@ export interface PayrollSubmissionQueueBatchItemResult {
   mode?: PayrollSubmissionDispatchMode
   correlation_reference?: string | null
   error_code?: string
+  /** Odchozí zpráva datové schránky, když podání šlo do fronty ISDS. */
+  outbox?: {
+    id: number
+    created: boolean
+    recipient: { box_id: string; name: string } | null
+    subject: string
+    transport: { automatic: boolean; channel: string; reason: string | null }
+  } | null
 }
 
 export interface PayrollSubmissionQueueBatchResult {
@@ -2968,6 +4105,18 @@ export interface PayrollSubmissionAbandonResult {
   submission: { id: number; status: string; row_version: number }
   /** ID pokusů, které se tímhle uzavřely. */
   abandoned_attempts: number[]
+  /**
+   * Řádné podání JMHZ zamítnuté zpracováním se znovu zmrazí s novým GUID.
+   * `null` = GUID se neměnil (jiná agenda nebo podání bez výsledku zpracování).
+   */
+  refreeze?: {
+    refrozen: boolean
+    submission_guid: string
+    previous_submission_guid: string
+    renewed_form_guids: number
+    artifact_id: number | null
+    submission_row_version: number
+  } | null
 }
 
 /**
@@ -3004,7 +4153,16 @@ export interface PayrollSubmissionQueueDispatchResult {
  * `generate` (není hotová / jde jen o platbu či úkon — odkaz vede tam, kde se
  * to udělá), nebo `manual` (appka to poslat neumí, `reason` říká proč).
  */
-export type PayrollMonthlyChecklistActionKind = 'send' | 'generate' | 'manual'
+export type PayrollMonthlyChecklistActionKind = 'send' | 'generate' | 'manual' | 'await'
+
+/** Odchozí zpráva datové schránky k poslednímu podání řádku. */
+export interface PayrollMonthlyChecklistDispatch {
+  outbox_id: number
+  dispatch_state: string
+  delivered_at: string | null
+  has_receipt: boolean
+  delivery_proof: 'delivered' | 'receipt' | 'accepted' | null
+}
 
 /**
  * Co se má připravit, když je akce „Připravit". Není to odkaz na obrazovku —
@@ -3015,6 +4173,10 @@ export interface PayrollMonthlyChecklistPreparation {
   agenda_code: string
   period: string
   insurer_code: string | null
+  /** Vědomé potvrzení varování kontroly 290 (sleva po splatnosti pojistného). */
+  confirm_late_discount?: boolean
+  /** Vědomé odeslání do 48 h po přijaté změně údajů zaměstnance (REGZEC A3). */
+  confirm_registration_settling?: boolean
 }
 
 export interface PayrollMonthlyChecklistAction {
@@ -3024,6 +4186,10 @@ export interface PayrollMonthlyChecklistAction {
   reason: string | null
   /** `null` = položka se připravuje jinde, tlačítko je jen odkaz. */
   prepare: PayrollMonthlyChecklistPreparation | null
+  /** Příprava teď spustit nejde (období neskončilo, ročník nejde sestavit); věta je i v `reason`. */
+  prepare_blocked?: PayrollJmhzPreparationGate | null
+  /** Nepřipravené podání případu dávky nemocenského pojištění. */
+  sickness?: { case_id: number, document: 'nempri' | 'nempri_transfer' | 'hzupn' } | null
 }
 
 /**
@@ -3031,7 +4197,8 @@ export interface PayrollMonthlyChecklistAction {
  * (JMHZ, přehled o platbě pojistného za pojišťovnu). Ostatní hodnoty sdílí
  * doménu s {@see PayrollDeadlineSource}.
  */
-export type PayrollMonthlyChecklistSource = PayrollDeadlineSource | 'agenda_duty'
+/** `predecessor_jmhz` = převzatý měsíc, za který nikdo nepodal JMHZ (Q15-17). */
+export type PayrollMonthlyChecklistSource = PayrollDeadlineSource | 'agenda_duty' | 'predecessor_jmhz' | 'awaiting_run'
 
 export interface PayrollMonthlyChecklistItem {
   key: string
@@ -3047,6 +4214,7 @@ export interface PayrollMonthlyChecklistItem {
   /** `null` = appka pro tenhle řádek nemá ověřený lidský popis (viz backend). */
   subject: string | null
   period: string | null
+  earliest_submission_on?: string
   due_on: string
   phase: string
   days_to_due: number
@@ -3066,6 +4234,19 @@ export interface PayrollMonthlyChecklistItem {
    * `done` u něj zůstává `false` a akce vede na přípravu nového.
    */
   done: boolean
+  /** Otevřené oznámení HOZ z jiného měsíce než zvoleného (osmidenní lhůta). */
+  outside_period?: boolean
+  /** Poslední podání povinnosti (jen řádky evidence podání). */
+  submission_id: number | null
+  /** Připravené podání, které jde odeslat frontou přímo z přehledu. */
+  dispatchable: boolean
+  /** Kudy podání odejde frontou; `null` u řádků bez podání. */
+  dispatch_mode: PayrollSubmissionDispatchMode | null
+  /** Připravené kanály, mezi kterými účetní volí; výchozí je `dispatch_mode`. */
+  dispatch_modes?: PayrollSubmissionDispatchMode[]
+  dispatch: PayrollMonthlyChecklistDispatch | null
+  /** Splněno doručením do schránky úřadu, který výsledek neposílá (PPZ, HOZ). */
+  fulfilled_by_delivery: boolean
   action: PayrollMonthlyChecklistAction
 }
 
@@ -3078,13 +4259,72 @@ export interface PayrollMonthlyChecklistPreparationResult {
   submission_ids: number[]
   /** Kam se má uživatel podívat na hotové podání. */
   path: string
+  /** Mzdové účtárny bez variabilního symbolu ČSSZ, za které se hlášení nepřipravilo. */
+  skipped_offices?: { office_id: number, name: string }[]
+  warning?: string | null
+}
+
+export type PayrollMonthGuideStepKey = 'inputs' | 'people' | 'registrations' | 'check' | 'run' | 'submissions' | 'payments' | 'closure'
+export type PayrollMonthGuideStepState = 'done' | 'todo' | 'waiting' | 'awaiting' | 'unavailable'
+
+export interface PayrollMonthGuideCodeCount {
+  code: string
+  count: number
+}
+
+export interface PayrollMonthGuideStep {
+  key: PayrollMonthGuideStepKey
+  state: PayrollMonthGuideStepState
+  remaining: number
+  action: string | null
+  facts: {
+    codes?: PayrollMonthGuideCodeCount[]
+    stopping?: number
+    attendance_batches?: { count: number, persons: number } | null
+    registration_a1?: {
+      total: number
+      preparable: number
+      incomplete: number
+      overdue: number
+      too_early: number
+      from: string
+      to: string
+    } | null
+    hoz_open?: number | null
+    hoz_waiting?: number
+    unprepared_overdue?: number | null
+    source?: 'readiness' | 'run' | null
+    by_impact?: Record<'blocking' | 'approval' | 'revision' | 'anytime', number> | null
+    bulk_actions?: { kind: PayrollRunReadinessBulkKind, count: number, employee_ids?: number[] }[]
+    findings?: { code: string, impact: string, message: string, count: number }[]
+    status?: PayrollRun['status'] | null
+    summary?: PayrollMonthlyChecklistResponse['summary']
+    jmhz?: { total: number, done: number } | null
+    not_open?: number
+    pending_receipts?: number
+    coverage?: { liability_count: number, uncovered_count: number } | null
+    coverage_unknown?: boolean
+    documents_total?: number | null
+  } | null
+}
+
+export interface PayrollMonthGuideResponse {
+  period: string
+  /** První mzdové období firmy, když zvolený měsíc předchází začátku vedení mezd (kroky jsou prázdné). */
+  before_start: string | null
+  can_move_start_earlier?: boolean
+  current_step: PayrollMonthGuideStepKey | null
+  runs: { id: number, status: PayrollRun['status'], office_id: number | null, approve_blocker_count: number }[]
+  steps: PayrollMonthGuideStep[]
 }
 
 export interface PayrollMonthlyChecklistResponse {
   environment: PayrollRegzelEnvironment
   period: string
+  /** Nejstarší měsíc s nesplněným měsíčním hlášením, jinak předchozí měsíc. */
+  suggested_period?: string
   window: { from: string; to: string }
-  summary: { total: number; send: number; generate: number; manual: number; done: number }
+  summary: { total: number; send: number; generate: number; manual: number; await: number; done: number }
   items: PayrollMonthlyChecklistItem[]
 }
 
@@ -3094,6 +4334,8 @@ export type PayrollDeadlinePhase = 'overdue' | 'due_today' | 'due_soon' | 'open'
 
 export type PayrollDeadlineSource = 'submission' | 'levy' | 'checklist'
   | 'registration_change' | 'tax_statement' | 'sickness_case'
+  | 'annual_settlement' | 'foreign_permit'
+  | 'taxable_income_request' | 'pension_request' | 'business_trip'
 
 export interface PayrollDeadlineItem {
   source: PayrollDeadlineSource
@@ -3112,6 +4354,12 @@ export interface PayrollDeadlineItem {
   path: string
   status?: string
   submission_status?: string | null
+  /** Podání: kdy odešlo (UTC), u neodeslaného `null`. */
+  submitted_at?: string | null
+  /** Podání odešlo až po lhůtě — u fáze `awaiting_result` místo „po termínu". */
+  submitted_late?: boolean
+  /** Podání odešlo datovou schránkou; odpověď úřadu se tam vyzvedává ručně. */
+  dispatched_via_isds?: boolean
   remaining_minor?: number
   employee_id?: number
   employment_id?: number
@@ -3123,6 +4371,11 @@ export interface PayrollDeadlineItem {
   deadline_source?: string | null
   deadline_source_status?: string | null
   deadline_ruleset_id?: string
+  /**
+   * Položka checklistu, jejíž lhůta uplynula dřív, než firma aktivovala mzdy
+   * v aplikaci: původní lhůta. Položka je ve fázi `undated`, po termínu není.
+   */
+  lapsed_due_on?: string | null
   /** Roční vyúčtování: `dpzvd6` (zálohová daň) nebo `dpsvd2` (srážková). */
   form_code?: string
   /** Zdaňovací období, ZA které se vyúčtování podává. */
@@ -3133,6 +4386,97 @@ export interface PayrollDeadlineItem {
   electronic_due_on?: string | null
   /** U obou vyúčtování `false` — lhůtu prodloužit nelze. */
   extendable?: boolean
+  /** Roční zúčtování: kolik lidí s příjmem ještě nemá rozhodnuto o žádosti. */
+  undecided_count?: number
+  /** Povolení cizince, jehož platnost končí. */
+  permit_id?: number
+  permit_label?: string
+  /** Žádost o potvrzení o zdanitelných příjmech (§ 38j odst. 3 ZDP). */
+  request_id?: number
+  /** Pracovní cesta, jejíž doklady nebo vyúčtování čekají (§ 183 ZP). */
+  trip_id?: number
+  trip_label?: string
+  /** Období vyúčtování cesty `YYYY-MM` — proklik otevře správný měsíc. */
+  trip_period?: string
+}
+
+/** Žádost zaměstnance o potvrzení o zdanitelných příjmech (§ 38j odst. 3 ZDP). */
+export interface PayrollTaxableIncomeRequest {
+  id: number
+  employee_id: number
+  employment_id: number | null
+  requested_on: string
+  income_year: number
+  /** Deset dnů od žádosti. */
+  due_on: string
+  deadline_source: string
+  /** `certificate_issued` = od žádosti bylo potvrzení vystaveno v aplikaci. */
+  status: 'open' | 'certificate_issued' | 'completed'
+  completed_on: string | null
+  completion_kind: 'document' | 'manual' | null
+  note: string | null
+  row_version: number
+}
+
+export interface PayrollTaxableIncomeRequestPayload {
+  requested_on: string
+  income_year: number
+  employment_id?: number | null
+  note?: string | null
+}
+
+export type PayrollPensionRequestKind = 'eldp' | 'jmh_correction' | 'insurance_period_confirmation'
+  | 'compensation_confirmation' | 'legacy_confirmation'
+export type PayrollPensionRequestLegacyKind = 'excluded_periods' | 'deep_mining' | 'risky_work' | 'rescuer'
+export type PayrollPensionRequester = 'cssz' | 'ossz' | 'employee' | 'former_employee' | 'survivor'
+
+/**
+ * Výzva nebo žádost v důchodovém pojištění: evidenční list na výzvu nebo po
+ * úmrtí, oprava hlášení na výzvu (§ 38a odst. 1), potvrzení podle § 42
+ * a § 37 odst. 2 a podle znění do 31. 12. 2025. Lhůtu počítá server.
+ */
+export interface PayrollPensionRequest {
+  id: number
+  employee_id: number
+  employment_id: number | null
+  request_kind: PayrollPensionRequestKind
+  legacy_kind: PayrollPensionRequestLegacyKind | null
+  requester: PayrollPensionRequester
+  requester_reference: string | null
+  received_on: string
+  period_year: number | null
+  period_from: string | null
+  period_to: string | null
+  death_on: string | null
+  stated_due_on: string | null
+  due_on: string
+  deadline_rule: string
+  deadline_source: string
+  eldp_statement_id: number | null
+  eldp_environment: PayrollRegzelEnvironment | null
+  /** `statement_*` = výzva navázaná na připravený evidenční list a stav jeho povinnosti. */
+  status: 'open' | 'statement_prepared' | 'statement_submitted' | 'statement_fulfilled' | 'completed'
+  completed_on: string | null
+  completion_kind: 'eldp_statement' | 'document' | 'manual' | null
+  completion_reference: string | null
+  copy_delivered_on: string | null
+  note: string | null
+  row_version: number
+}
+
+export interface PayrollPensionRequestPayload {
+  request_kind: PayrollPensionRequestKind
+  legacy_kind?: PayrollPensionRequestLegacyKind | null
+  requester: PayrollPensionRequester
+  requester_reference?: string | null
+  received_on: string
+  employment_id?: number | null
+  period_year?: number | null
+  period_from?: string | null
+  period_to?: string | null
+  death_on?: string | null
+  stated_due_on?: string | null
+  note?: string | null
 }
 
 export interface PayrollDeadlineOverview {
@@ -3249,6 +4593,8 @@ export interface PayrollOperationalHealth {
     failed: number
     send_uncertain: number
     rejected: number
+    /** Ostré zprávy odeslané před víc než hodinou bez doložené doručenky. */
+    awaiting_receipt?: number
   }
   archive_capacity: {
     measured: boolean
@@ -3350,6 +4696,8 @@ export interface PayrollSubmissionDetail {
     subject_reference: string
     /** Lidsky čitelný `subject_reference`, jen tam, kde jde ověřit — jinak `null`. */
     subject_label: string | null
+    /** Osoba, které se podání týká (vztah → zaměstnanec); proklik na kartu. */
+    subject_employee_id?: number | null
     period_start: string
     period_end: string
     submission_kind: string
@@ -3437,6 +4785,8 @@ export interface PayrollSubmissionInboxItem {
   subject_reference: string
   /** Lidsky čitelný `subject_reference`, jen tam, kde jde ověřit — jinak `null`. */
   subject_label: string | null
+  /** Osoba, které se povinnost týká (vztah → zaměstnanec); proklik na kartu. */
+  subject_employee_id?: number | null
   period_start: string
   period_end: string
   due_on: string
@@ -3525,6 +4875,8 @@ export interface PayrollHealthPaymentOverview {
     state: 'missing' | 'mismatch' | 'open' | 'partially_settled' | 'settled'
     closing_blocked: boolean
     blockers: Array<'liability_missing' | 'liability_difference' | 'bank_unsettled'>
+    /** Splatnost nejbližší nezaplacené úhrady pojistného (`RRRR-MM-DD`). */
+    due_on?: string | null
   }
   sha256: string
   filename: string
@@ -3688,6 +5040,8 @@ export interface PayrollJmhzOrdinaryEvidenceScope {
     current_xsd?: string
     stored_controls?: string
     current_controls?: string
+    /** Dohody o srážkách bez rozhodnutí o věřiteli (výdělek OZP). */
+    agreement_ids?: number[]
   }
 }
 
@@ -3707,10 +5061,28 @@ export interface PayrollJmhzOrdinaryEvidence {
   schema_reference: 'payroll-jmhz-ordinary-evidence.v1'
   source_manifest_sha256: string
   facts: PayrollJmhzOrdinaryEvidenceFacts
+  /** Výdělek OZP (10347 až 10353), jen u vztahu s IN28. */
+  ozp_wage?: PayrollJmhzOzpWage | null
   source_kind: 'explicit_confirmation' | 'derived_from_frozen_payroll_sources'
   confirmed_at: string
   created_at: string
   created: boolean
+}
+
+/** Údaje výdělku OZP, které zadává účetní (10347, 10348). */
+export interface PayrollJmhzOzpWageInput {
+  payment_date: string
+  cash_paid: boolean
+  /** Dny odvodu sociálního (10570) a zdravotního pojištění (10571), hlášení od 01/2027. */
+  social_insurance_paid_on?: string
+  health_insurance_paid_on?: string
+}
+
+/** Zmrazený výdělek OZP; srážky v haléřích podle atributu 10350 až 10353. */
+export interface PayrollJmhzOzpWage extends PayrollJmhzOzpWageInput {
+  employer_deductions_made: boolean
+  employer_deductions_minor: Partial<Record<'10350' | '10351' | '10352' | '10353', number>> | []
+  employer_deduction_sources: Array<{ agreement_id: number, jmhz_target: string, applied_minor_units: number }>
 }
 
 export interface PayrollJmhzPreparation {
@@ -3786,11 +5158,187 @@ export interface PayrollJmhzIsdsEnqueueResult {
   }
 }
 
+/**
+ * Druh nápravy nálezu, tedy místo v aplikaci, kam UI účetní pošle
+ * (`JmhzBlockerCatalog::KINDS`).
+ */
+export type PayrollJmhzRemediationKind =
+  | 'employment_terms'
+  | 'employment_profile'
+  | 'employment_identity'
+  | 'registration'
+  | 'employee_identity'
+  | 'statutory_evidence'
+  | 'dependants'
+  | 'absences'
+  | 'averages'
+  | 'time'
+  | 'runs'
+  | 'components'
+  | 'ordinary_evidence'
+  | 'employer_annual'
+  | 'office'
+  | 'annual_settlement'
+  | 'deferred_income'
+  | 'takeover'
+  | 'workplace'
+  | 'correction'
+  | 'submission'
+  | 'retry'
+  | 'manual'
+  | 'support'
+
 export interface PayrollJmhzXmlDryRunBlocker {
   code: string
   entity_type: string
   entity_id: number | null
   attribute_ids: string[]
+  /** Důvod česky ze serveru jako záloha, když kód nemá překlad. */
+  reason?: string
+  /** Důvod serveru je přesnější než obecný popisek kódu (konkrétní věta zdroje, údaj podle atributu). */
+  reason_specific?: boolean
+  action?: string
+  message?: string | null
+  remediation?: { kind: PayrollJmhzRemediationKind, field: string | null }
+  /** Nález na vztahu nebo osobě, kvůli kterému lze vztah odložit z řádného hlášení. */
+  deferrable?: boolean
+  /**
+   * Údaj hlášení čte ze schváleného mzdového běhu: po opravě údaje je potřeba
+   * opravná revize běhu, jinak příprava hlášení čte dál starou hodnotu.
+   */
+  needs_revision?: boolean
+}
+
+/** Nález blokace zmrazení hlášení se jménem a odkazem na opravu. */
+export interface PayrollJmhzFreezeBlocker extends PayrollJmhzXmlDryRunBlocker {
+  /** Jméno zaměstnance nebo pracovního vztahu; `null` u nálezu bez osoby. */
+  label: string | null
+  /** Cesta v aplikaci, kde se údaj opravuje; `null` = není kam jít. */
+  remediation_path: string | null
+  /** Mzdové běhy měsíce, kde se po opravě údaje otevírá oprava běhu; `null` = revize není potřeba. */
+  revision_path?: string | null
+  /**
+   * `true` = údaj je v evidenci už opravený a zbývá jen opravná revize,
+   * `false` = nejdřív opravit údaj, `null` = server to neumí posoudit.
+   */
+  fixed_in_source?: boolean | null
+}
+
+/**
+ * Proč hlášení JMHZ za období teď nejde připravit (zmrazit) ani odeslat:
+ * období ještě neskončilo (`available_from` říká, od kdy to půjde), nebo
+ * ročník hlášení aplikace ještě sestavit neumí. Účetní to vlastními údaji
+ * neodstraní, proto se podle toho akce zneaktivní.
+ */
+export interface PayrollJmhzPreparationGate {
+  code: 'jmhz_period_not_finished' | 'jmhz_spec_version_unavailable' | string
+  message: string
+  available_from: string | null
+}
+
+/** Vztahy vynechané z hlášení (odložené) a co to znamená pro kontroly. */
+export interface PayrollJmhzDryRunDeferred {
+  purpose: 'deferral' | 'correction_scope'
+  deferral_ids: number[]
+  employment_ids: number[]
+  employee_ids: number[]
+  summary_excluded_employee_ids: number[]
+  blockers: PayrollJmhzXmlDryRunBlocker[]
+  /** Propustné kontroly součtu formulářů, jejichž varování je při odložení očekávané. */
+  expected_warning_control_ids: number[]
+}
+
+export type PayrollJmhzDeferralState =
+  | 'pending'
+  | 'omitted'
+  | 'to_complete'
+  | 'completing'
+  | 'completed'
+  | 'revoked'
+  | 'stale'
+
+export interface PayrollJmhzDeferral {
+  id: number
+  row_version: number
+  status: 'active' | 'revoked'
+  state: PayrollJmhzDeferralState
+  run_id: number
+  source_revision_id: number
+  revision_no: number | null
+  office_id: number | null
+  employee_id: number
+  employee_name: string | null
+  employment_id: number
+  reason: string
+  blocker_codes: string[]
+  created_at: string
+  created_by: number
+  revoked_at: string | null
+  revoke_reason: string | null
+  regular_submission_id: number | null
+  regular_status: string | null
+  correction_submission_id: number | null
+  correction_status: string | null
+  can_revoke: boolean
+  can_complete: boolean
+}
+
+export interface PayrollJmhzDeferralList {
+  environment: 'test' | 'production'
+  run_id: number
+  period_start: string
+  due_on: string
+  overdue: boolean
+  open_count: number
+  /** Odložení starší revize, která lze převzít do aktuální. */
+  carry_over_count?: number
+  /** Odložení čekající na doplnění opravným hlášením. */
+  completable_count?: number
+  deferrals: PayrollJmhzDeferral[]
+}
+
+/** Odkud lze z chyby zmrazení odložit dotčené osoby jedním rozhodnutím. */
+export interface PayrollJmhzDeferralContext {
+  preparation_id: number
+  environment: 'test' | 'production'
+  office_id: number | null
+  /** `null` = všechny osoby s nálezem, který lze odložit. */
+  employment_ids: number[] | null
+  count: number
+  firm_blocker_count?: number
+}
+
+export interface PayrollJmhzBulkDeferral {
+  created: boolean
+  deferral_ids: number[]
+  source_revision_id: number
+  employment_ids: number[]
+  people: { employee_id: number, office_id: number | null, employment_ids: number[], blocker_codes: string[] }[]
+  firm_blocker_count: number
+}
+
+export interface PayrollJmhzDeferralCarryOver {
+  created: boolean
+  deferral_ids: number[]
+  employment_ids: number[]
+  source_revision_id: number
+}
+
+export interface PayrollJmhzDeferralCompleteAll {
+  submissions: PayrollJmhzCorrectiveSubmission[]
+  completed_employment_ids: number[]
+  still_blocked_employment_ids: number[]
+  preparation_id: number
+}
+
+export interface PayrollJmhzDeferralCreated {
+  created: boolean
+  deferral_ids: number[]
+  employee_id: number
+  employment_ids: number[]
+  office_id: number | null
+  source_revision_id: number
+  blocker_codes: string[]
 }
 
 /**
@@ -3837,7 +5385,22 @@ export interface PayrollJmhzControlReport {
 export interface PayrollJmhzXmlDryRun {
   status: 'blocked' | 'dry_run_valid' | 'dry_run_incomplete'
   preparation_id: number
+  /** Proč hlášení za období zatím nejde zmrazit; `null` = jde. */
+  preparation_gate?: PayrollJmhzPreparationGate | null
+  /** Obsah prošel; nepropustné vady plynou jen z toho, že období ještě neskončilo. */
+  waiting_for_period_end?: boolean
+  /** Kontroly, které u neskončeného období selžou jen kvůli dnešnímu datu. */
+  date_only_control_ids?: number[]
   blockers: PayrollJmhzXmlDryRunBlocker[]
+  deferred?: PayrollJmhzDryRunDeferred | null
+  /** Nad 1500 formulářů dílčí balíky hlášení; do 1500 prázdné. */
+  packages?: {
+    ordinal: number
+    xml: string
+    xml_sha256: string
+    submittable: boolean
+    blocking: PayrollJmhzControlFinding[]
+  }[]
   controls?: PayrollJmhzControlReport
   deadline?: {
     period_start: string
@@ -3869,6 +5432,11 @@ export interface PayrollRegistrationDeadline {
   due_on: string
   calendar_basis: string
   ruleset_id: string
+  /** `false` = lhůta se podle dnešních pravidel neodvozuje (nástup před 1. 7. 2026). */
+  derived?: boolean
+  notice?: string | null
+  /** `false` = podání zákonnou lhůtu nemá (storno A8 z jiného důvodu), `due_on` je jen milník. */
+  statutory?: boolean
 }
 
 export interface PayrollRegistrationEmployerDeadline {
@@ -3887,9 +5455,65 @@ export interface PayrollRegistrationPreview {
   action_code: number
   xml: string
   xml_sha256: string
+  /** Test XML: náhled ověřil XML proti připnutému XSD ČSSZ (nevalidní XML náhled odmítne). */
+  schema_validation?: { valid: boolean; schema_version: string }
   deadline: PayrollRegistrationDeadline
   employer_registration: PayrollRegistrationEmployerDeadline | null
+  /** Neblokující upozornění (zástupný variabilní symbol zaměstnavatele…). */
+  warnings?: PayrollRegistrationPreviewWarning[]
   official_submission: { supported: false, reason: string }
+  /**
+   * Český zaměstnanec před nástupem: zaměstnavatel volí mezi částečným
+   * přihlášením (P1, výchozí) a plnou registrací A1 (`registration_mode=full`).
+   */
+  before_start_choice?: boolean
+}
+
+/** Kam vede proklik z hlášky přípravy registrace (a jejích upozornění). */
+export type PayrollRegistrationProblemTarget = 'person' | 'employer_settings'
+
+export interface PayrollRegistrationPreviewWarning {
+  code: string
+  field: string
+  message: string
+  target: PayrollRegistrationProblemTarget
+}
+
+/**
+ * Jeden chybějící údaj z odmítnuté přípravy registrace
+ * (`error.problems` u kódu `registration_data_incomplete`). Server je vrací
+ * všechny najednou; `panel` + `field` je adresa pole na kartě osoby.
+ */
+export interface PayrollRegistrationMissingItem {
+  field: string
+  label: string
+  message: string
+  panel: string | null
+  target: PayrollRegistrationProblemTarget
+}
+
+/** `full` = plná registrace A1 před nástupem místo výchozího P1. */
+export type PayrollRegistrationMode = 'auto' | 'full'
+
+/**
+ * Doplňující volby registrace. `startNotKnownInAdvance`: zaměstnanec začal
+ * pracovat bez předchozího ohlášení, lhůta je osm dnů od prvního plnění
+ * (§ 19 odst. 1 písm. b) zákona č. 323/2025 Sb.).
+ */
+export interface PayrollRegistrationOptions {
+  startNotKnownInAdvance?: boolean
+  /** Připravit znovu: nová věta ze stejné události místo zastaralého podání. */
+  replacesSubmissionId?: number | null
+}
+
+export interface PayrollRegistrationCurrent {
+  submission_id: number
+  agenda_code: string
+  status: string
+  created_at: string
+  submitted_at: string | null
+  /** Podání už opustilo frontu (odesláno, zpracováno nebo přijato). */
+  sent: boolean
 }
 
 export interface PayrollRegistrationSubmission {
@@ -3905,7 +5529,15 @@ export interface PayrollRegistrationSubmission {
   interaction: string
   artifact_sha256: string
   created: boolean
+  /**
+   * Připravená změna nebo oprava bez data skončení ve formátu REGZEC25, kterou
+   * ČSSZ od 24. 12. 2026 odmítne. Místo odeslání se nabízí Připravit znovu.
+   */
+  vintage_expired?: boolean
+  /** Podání, které nová věta nahradila (zrušené jako `cancelled_in_time`). */
+  replaced_submission_id?: number | null
   deadline: PayrollRegistrationDeadline
+  before_start_choice?: boolean
 }
 
 export interface PayrollRegistrationA1Address {
@@ -3984,12 +5616,30 @@ export interface PayrollRegistrationA1ForeignWorker {
   permit_identifier: string | null
   permit_from: string | null
   permit_to: string | null
+  /** REGZEC27 (nástup od 1. 1. 2027), ID 10568 a 10569. */
+  stay_valid_from?: string | null
+  stay_valid_to?: string | null
 }
 
 export interface PayrollRegistrationA1Attachment {
   name: string | null
   description: string | null
   data_base64: string
+}
+
+/** Cizozemský nositel pojištění (`forin`); povinný u druhu činnosti „N". */
+export interface PayrollRegistrationA1ForeignInsurance {
+  /** P = poslední, S = současný nositel. */
+  current: string | null
+  name: string | null
+  street: string | null
+  house_number: string | null
+  orientation_number: string | null
+  postal_code: string | null
+  city: string | null
+  country_code: string | null
+  identifier: string | null
+  sector: string | null
 }
 
 export interface PayrollRegistrationA1ProfilePayload {
@@ -4007,6 +5657,8 @@ export interface PayrollRegistrationA1ProfilePayload {
   czech_residence_address: PayrollRegistrationA1Address | null
   contact_address: PayrollRegistrationA1Address | null
   attachments: PayrollRegistrationA1Attachment[]
+  /** Jen varianta OST; server klíč nevrací, dokud oddíl není vyplněný. */
+  foreign_insurance?: PayrollRegistrationA1ForeignInsurance | null
 }
 
 /** Vada, na které by přísné sestavení A1 padlo, i s cestou k poli. */
@@ -4014,6 +5666,9 @@ export interface PayrollRegistrationA1Problem {
   field: string | null
   code: string
   message: string
+  /** Jazykově nezávislý tvar hlášky (missing, too_long, digits, country, date, status_*). */
+  message_key?: string | null
+  params?: Record<string, string | number>
 }
 
 export interface PayrollRegistrationA1Profile extends PayrollRegistrationA1ProfilePayload {
@@ -4028,6 +5683,7 @@ export interface PayrollRegistrationA1Profile extends PayrollRegistrationA1Profi
 export interface PayrollRegistrationA1Check {
   complete: boolean
   problems: PayrollRegistrationA1Problem[]
+  warnings?: PayrollRegistrationWarning[]
 }
 
 /** Chybějící údaj, který se z kmenových dat odvodit nedá. */
@@ -4078,11 +5734,14 @@ export interface PayrollRegistrationA1Draft {
   writeback: PayrollRegistrationA1DraftDivergence[]
   /** Totéž, ale jen u ODESLANÉ registrace — podklad pro upozornění na A3. */
   diverged: PayrollRegistrationA1DraftDivergence[]
+  /** Zaměstnavatel na chráněném trhu práce — jen tam se vyplňuje 10258. */
+  protected_labor_market?: boolean
 }
 
 export interface PayrollRegistrationA1View {
   profile: PayrollRegistrationA1Profile | null
   draft: PayrollRegistrationA1Draft
+  warnings?: PayrollRegistrationWarning[]
 }
 
 export type PayrollRegistrationEventInteraction =
@@ -4134,6 +5793,8 @@ export interface PayrollRegistrationChangeProposal {
   action_code: number | null
   status: string
   detected_on: string
+  /** Navržená platnost změny (začátek nové verze jména, jinak den zjištění). */
+  effective_on?: string
   due_on: string
   deadline_source: string
   deadline_ruleset_id: string
@@ -4158,18 +5819,146 @@ export interface PayrollRegistrationPensionPeriodInput {
   to: string
 }
 
+/** Vztah přihlášený dřív (ONZ), u kterého chybí nebo čeká dohlášení A3. */
+export interface PayrollRegistrationCompletionCandidate {
+  employment_id: number
+  employee_id: number
+  employee_name: string
+  code: string
+  relation_type: string
+  status: string
+  start_date: string | null
+  end_date: string | null
+  /** Stav profilu A1, ze kterého se dohlášení skládá; `null` = profil chybí. */
+  profile_status: 'draft' | 'verified' | null
+  profile_effective_on: string | null
+  completion_event_id: number | null
+  completion_effective_on: string | null
+  completion_submission_id: number | null
+  completion_submission_status: string | null
+  /**
+   * Dohlášení vyřídil předchozí program: `registration` = odeslaná registrace
+   * v historii podání předchozím programem, `deadline` = lhůta uplynula před
+   * začátkem vedení mezd v MyÚčtu.
+   */
+  predecessor_reason?: 'registration' | 'deadline' | null
+  predecessor_submission_id?: number | null
+  predecessor_submitted_at?: string | null
+  predecessor_action?: 'A1' | 'A3' | null
+  predecessor_program?: string | null
+}
+
+export interface PayrollRegistrationCompletionCandidates {
+  items: PayrollRegistrationCompletionCandidate[]
+  today: string
+}
+
+export interface PayrollRegistrationCompletionResult {
+  effective_on: string
+  completion: 'full' | 'minimal'
+  results: Array<{
+    employment_id: number
+    status: 'prepared' | 'failed'
+    event_id: number | null
+    submission_id: number | null
+    created: boolean
+    code: string | null
+    message: string | null
+  }>
+}
+
+/** Vztah, který potřebuje přihlášku REGZEC A1 (hromadná příprava). */
+export interface PayrollRegistrationA1Candidate {
+  employment_id: number
+  employee_id: number
+  employee_name: string
+  code: string
+  relation_type: string
+  status: string
+  start_date: string | null
+  end_date: string | null
+  profile_status: 'verified' | 'draft' | 'missing'
+  complete: boolean
+  problems: Array<{ field: string | null, code: string, message: string }>
+  after_pre_registration: boolean
+  deadline: {
+    earliest_registration_on: string
+    due_on: string
+    derived: boolean
+    overdue: boolean
+    /** Okno přihlášky se ještě neotevřelo; půjde podat od `earliest_registration_on`. */
+    too_early?: boolean
+  } | null
+  warnings: Array<{
+    code: string
+    employment_id: number
+    employment_code: string
+    message: string
+  }>
+}
+
+export interface PayrollRegistrationA1Candidates {
+  items: PayrollRegistrationA1Candidate[]
+  from: string
+  to: string
+  today: string
+}
+
+export interface PayrollRegistrationA1BatchResult {
+  results: Array<{
+    employment_id: number
+    status: 'prepared' | 'skipped'
+    submission_id: number | null
+    agenda_code: string | null
+    created: boolean
+    code: string | null
+    message: string | null
+  }>
+}
+
+export interface PayrollRegistrationA1Defaults {
+  work_mode_code?: string | null
+  continuous_operation?: boolean | null
+  workplace_city?: string | null
+  position_name?: string | null
+  leadership?: boolean | null
+}
+
+export interface PayrollRegistrationA1DefaultsResult {
+  results: Array<{
+    employment_id: number
+    status: 'verified' | 'draft' | 'skipped' | 'failed'
+    changed: string[]
+    message: string | null
+    problems: Array<{ field: string | null, code: string, message: string }>
+  }>
+  counts: Record<'verified' | 'draft' | 'skipped' | 'failed', number>
+}
+
+/** Varování před podáním, které podání neblokuje (překryv 603/604). */
+export interface PayrollRegistrationWarning {
+  code: string
+  field: string
+  message: string
+  employment_id: number
+}
+
 export interface PayrollRegistrationEventInput {
   environment: PayrollJmhzTransportEnvironment
   interaction: PayrollRegistrationEventInteraction
   effective_on: string
   source_reference?: string
+  /** A3 dohlášení údajů z profilu A1: celý profil, nebo jen co ONZ nevedla. */
+  completion?: 'full' | 'minimal'
   ended_by_death?: boolean
+  /** Schválení A2 s výjimkou bez přijatého opravného JMHZ (důvod aspoň 10 znaků). */
+  jmhz_corrections_override_reason?: string
   unemployment?: {
     mode?: 'provided' | 'not_provided_2' | 'not_provided_3'
     early_termination_reason?: string
     average_net_earnings?: string
     pension_periods?: PayrollRegistrationPensionPeriodInput[]
-    employment_type?: '1' | '2'
+    employment_type?: '1' | '2' | '3' | '4'
     termination_reason?: string
     service_termination_reason?: string
     entitlement?: boolean
@@ -4182,6 +5971,8 @@ export interface PayrollRegistrationEventInput {
   changes?: Record<string, unknown>
   corrections?: Record<string, unknown>
   discovered_on?: string
+  /** A3: den, kdy se zaměstnavatel o změně dozvěděl (začátek osmidenní lhůty). */
+  learned_on?: string
   source_submission_id?: number
   new_variable_symbol?: string
   foreign_insurance?: {
@@ -4196,7 +5987,18 @@ export interface PayrollRegistrationEventInput {
     city?: string
     sector?: string
   }
-  not_started?: true
+  /** A8: `true` = nenastoupil (8 dnů), `false` = jiný důvod se zdůvodněním v příloze. */
+  not_started?: boolean
+  explanation_attachment?: {
+    name: string
+    description: string | null
+    data_base64: string
+  }
+  /**
+   * A2 u zaměstnance převzatého z ONZ bez A3: OIČ a ID PPV ověřené proti
+   * Seznamu zaměstnanců na ePortálu ČSSZ (ručně zapsaná čísla).
+   */
+  identifiers_verified_in_cssz_list?: boolean
 }
 
 /** Ručně spuštěný VREP přenos jedné zmrazené PREZEC/REGZEC registrace. */
@@ -4214,6 +6016,35 @@ export interface PayrollRegistrationTransportStatus {
   agenda_code: PayrollRegistrationAgenda
   submission_class: 'CSSZ_PREZEC' | 'CSSZ_REGZEC'
   attempt: PayrollJmhzTransportAttempt | null
+}
+
+/** Formuláře ČSSZ odesílané přes VREP mimo JMHZ a registrace. */
+export type PayrollCsszFormAgenda = 'NEMPRI' | 'HZUPN' | 'OZUSPOJ'
+
+export interface PayrollCsszFormTransportResult {
+  agenda_code: PayrollCsszFormAgenda
+  submission_class: 'CSSZ_NEM_PRI' | 'CSSZ_OZUSPOJ'
+  form: 'NEMPRI25' | 'HZUPN20' | 'OZUSPOJ23'
+  payload_sha256: string
+  attempt: PayrollJmhzTransportAttempt
+  acknowledgement: PayrollJmhzTransportAcknowledgement | null
+  settled: boolean
+  /** Protokol ČSSZ je uložený u podání, výsledek se zapisuje ručně. */
+  manual_review: boolean
+}
+
+export interface PayrollCsszFormTransportStatus {
+  agenda_code: PayrollCsszFormAgenda
+  submission_class: 'CSSZ_NEM_PRI' | 'CSSZ_OZUSPOJ'
+  form: 'NEMPRI25' | 'HZUPN20' | 'OZUSPOJ23'
+  attempt: PayrollJmhzTransportAttempt | null
+}
+
+export interface PayrollCsszFormTransportPoll {
+  attempt: PayrollJmhzTransportAttempt
+  acknowledgement: PayrollJmhzTransportAcknowledgement | null
+  settled: boolean
+  manual_review: boolean
 }
 
 export interface PayrollRegzelProfile {
@@ -4254,6 +6085,9 @@ export interface PayrollEldpPrepared {
   statement_id: number
   created: boolean
   statement_kind: 'annual' | 'termination'
+  /** Typ tiskopisu: 01 roční/na výzvu, 02 při skončení, 51/52 opravný. */
+  eldp_type?: string
+  corrects_statement_id?: number | null
   section_count: number
   insurance_days: number
   excluded_days_total: number
@@ -4270,6 +6104,9 @@ export interface PayrollEldpPrepared {
 
 export interface PayrollEldpStatement {
   id: number
+  /** 1 = původní list, vyšší = opravný list. */
+  statement_sequence?: number
+  corrects_statement_id?: number | null
   statement_kind: 'annual' | 'termination'
   period_from: string
   period_to: string
@@ -4292,6 +6129,24 @@ export interface PayrollEldpSupport {
   annual_employer_duty: boolean
   last_annual_year: number
   deadline_rulesets: string[]
+  /** Od kterého roku musí výzva nést vlastní lhůtu. */
+  authority_request_due_on_required_from_year?: number
+}
+
+/**
+ * Důchodové údaje zaměstnance k evidenčnímu listu. Všechny klíče se posílají
+ * vždy, i prázdné: „nic jsem nezadala" a „důchod nepobírá" se jinak nedají
+ * rozlišit.
+ */
+export interface PayrollEldpPensionStatus {
+  /** Den dosažení důchodového věku, je-li do konce vykazovaného roku. */
+  pension_age_reached_on: string | null
+  /** Den, od kterého je zaměstnanec poživatelem předčasného starobního důchodu. */
+  early_pension_from: string | null
+  /** První měsíc výplaty starobního důchodu v plné výši, `RRRR-MM`. */
+  full_pension_paid_from: string | null
+  /** Účast na důchodovém pojištění v cizině. */
+  foreign_insurance: boolean
 }
 
 /**
@@ -4381,6 +6236,24 @@ export interface PayrollEmployerPolicy {
   travel_expense_policy: PayrollOptionalPolicyState
   leave_entitlement_weeks: number
   /**
+   * Výchozí sazby zákonných příplatků § 114 až § 118 pro celou firmu
+   * (migrace 1846). Procento v bázových bodech, pevná částka v haléřích za
+   * hodinu — u jednoho druhu vždy jen jedno z obojího.
+   *
+   * `null` znamená „firma výchozí sazbu nemá": vztah bez vlastního sjednání
+   * pak dostane zákonné minimum. Sjednání na vztahu má přednost vždycky.
+   */
+  overtime_rate_bp: number | null
+  holiday_rate_bp: number | null
+  night_rate_bp: number | null
+  weekend_rate_bp: number | null
+  difficult_environment_rate_bp: number | null
+  overtime_fixed_hourly_minor: number | null
+  holiday_fixed_hourly_minor: number | null
+  night_fixed_hourly_minor: number | null
+  weekend_fixed_hourly_minor: number | null
+  difficult_environment_fixed_hourly_minor: number | null
+  /**
    * Jediný přepínač automatiky, který něco dělá: schválená revize se zaúčtuje
    * sama. Vypnutý znamená „účetní si zaúčtování vyvolá sama", ne „neúčtuje se".
    * Automatický výpočet a automatická příprava plateb tu bývaly taky, ale
@@ -4415,11 +6288,23 @@ export interface PayrollDimension {
   valid_to: string | null
   is_active: boolean
   default_account_code: string | null
+  /** Hodnota firemní dimenze (Firma → Dimenze), na kterou se mzdy účtují. */
+  dimension_value_id: number | null
   created_by: number | null
   updated_by: number | null
   row_version: number
   created_at: string
   updated_at: string
+}
+
+/** Hodnota firemní dimenze, na kterou lze mzdovou dimenzi navázat. */
+export interface PayrollCompanyDimensionValue {
+  id: number
+  type_id: number
+  type_name: string
+  type_kind: string
+  code: string
+  name: string
 }
 
 export type PayrollDimensionPayload = Omit<
@@ -4435,6 +6320,8 @@ export interface PayrollEmploymentDimension {
   dimension_type: PayrollDimensionType
   dimension_code: string
   dimension_name: string
+  /** Podíl vztahu na hodnotě v procentech; bez rozpadu 100. */
+  share_percent: number
   valid_from: string
   valid_to: string | null
   created_by: number | null
@@ -4449,6 +6336,52 @@ export interface PayrollEmploymentDimensionPayload {
   valid_from: string
   valid_to: string | null
   row_version?: number
+}
+
+/** Procentní rozpad vztahu mezi víc hodnot jednoho typu (součet 100 %). */
+export interface PayrollEmploymentDimensionSplitPayload {
+  dimension_type: PayrollDimensionType
+  valid_from: string
+  valid_to: string | null
+  shares: { dimension_id: number; share_percent: number }[]
+}
+
+export interface PayrollDimensionCostReportDimension {
+  type_id: number
+  type_name: string
+  value_id: number
+  code: string
+  name: string
+}
+
+export interface PayrollDimensionCostReportRow {
+  employment_id: number | null
+  employee_id: number | null
+  employee_name: string | null
+  employment_code: string | null
+  cost_center: string | null
+  dimensions: PayrollDimensionCostReportDimension[]
+  wages_minor: number
+  insurance_minor: number
+  other_minor: number
+  total_minor: number
+  unallocated_reason?: 'employer_insurance_not_allocatable' | 'firm_level_cost' | null
+}
+
+export interface PayrollDimensionCostReport {
+  year: number
+  /** false = firma dimenze nepoužívá, report se nezobrazuje */
+  enabled: boolean
+  rows: PayrollDimensionCostReportRow[]
+  by_dimension: {
+    type_id: number | null
+    type_name: string | null
+    value_id: number | null
+    code: string
+    name: string
+    total_minor: number
+  }[]
+  totals: { wages_minor: number; insurance_minor: number; other_minor: number; total_minor: number }
 }
 
 /**
@@ -4467,6 +6400,7 @@ export type PayrollAgendaKey =
   | 'deduction_agreements'
   | 'enforcement'
   | 'insolvency'
+  | 'personnel_file'
   | 'documents'
   | 'annual_settlement'
 
@@ -4599,6 +6533,7 @@ export type PayrollDocumentKind =
   | 'average_earnings_statement'
   | 'annual_settlement_result'
   | 'monthly_bundle'
+  | 'wage_statement'
 
 export type PayrollTaxCertificateKind = Extract<
   PayrollDocumentKind,
@@ -4706,6 +6641,23 @@ export interface PayrollDocumentSecureLinkCreateResult {
   expires_at: string | null
 }
 
+/**
+ * Výsledek hromadného rozeslání pásek revize. Nese jen počty a důvody
+ * přeskočených osob — adresy ani odkazy server nevrací.
+ */
+export interface PayrollRevisionPayslipDeliveryResult {
+  total: number
+  queued: number
+  already_queued: number
+  skipped: {
+    document_id: number
+    employee_id: number
+    employee_name: string
+    reason: PayrollSecureDeliveryBlockedReason
+    message: string
+  }[]
+}
+
 export interface PayrollDocumentRevision {
   run_id: number
   revision_id: number
@@ -4713,6 +6665,8 @@ export interface PayrollDocumentRevision {
   status: 'approved' | 'superseded'
   office_id: number | null
   office_name: string | null
+  /** Dávka dokumentů revize, která ještě běží nebo čeká ve frontě. */
+  open_batch_id?: number | null
 }
 
 export interface PayrollDocumentList {
@@ -4793,6 +6747,7 @@ export type PayrollYearCloseStatus = 'open' | 'closed'
 export type PayrollYearCloseBlockerCode =
   | 'schema_unavailable'
   | 'missing_months'
+  | 'takeover_months_missing'
   | 'open_corrections'
   | 'open_submissions'
   | 'open_leave'
@@ -4804,7 +6759,7 @@ export type PayrollYearCloseBlockerCode =
  * doloženého bankovního pohybu; příkaz odešel v den výplaty, výpis dorazí
  * o týdny později. Rozhodnutí zavřít rok patří účetní.
  */
-export type PayrollYearCloseWarningCode = 'open_liabilities'
+export type PayrollYearCloseWarningCode = 'open_liabilities' | 'takeover_layers_mismatch' | 'takeover_start_estimated'
 
 export interface PayrollYearCloseWarningItem {
   liability_id: number
@@ -4823,6 +6778,12 @@ export interface PayrollYearCloseWarning {
   count: number
   items: PayrollYearCloseWarningItem[]
   truncated: boolean
+  /** Jen u `takeover_layers_mismatch`: rozdíly počátečních stavů a převzatých mezd. */
+  differences?: TakeoverLayerDifference[]
+  opening_only?: TakeoverLayerOneSided[]
+  takeover_only?: TakeoverLayerOneSided[]
+  /** Jen u `takeover_start_estimated`: vztahy s nástupem odhadnutým z hlášení. */
+  estimated_starts?: TakeoverEstimatedStart[]
 }
 
 export interface PayrollYearCloseBlocker {
@@ -4830,6 +6791,8 @@ export interface PayrollYearCloseBlocker {
   count?: number
   months?: string[]
   tables?: string[]
+  /** Jen u `takeover_months_missing`: komu chybí převzaté úhrny a za které měsíce. */
+  people?: TakeoverGap[]
 }
 
 export interface PayrollYearClose {
@@ -4882,6 +6845,8 @@ export type PayrollTaxStatementForm = 'dpzvd6' | 'dpsvd2'
 export interface PayrollDependentActivityMonth {
   month: number
   headcount: number
+  /** Úhrny měsíce jsou z počátečních stavů převzatých z předchozího programu. */
+  taken_over?: boolean
   advance_due: number
   advance_withheld: number
   prescribed: number
@@ -4907,7 +6872,7 @@ export interface PayrollDependentActivityStatement {
   year: number
   variant: PayrollTaxStatementVariant
   months: PayrollDependentActivityMonth[]
-  total: Omit<PayrollDependentActivityMonth, 'month' | 'headcount'>
+  total: Omit<PayrollDependentActivityMonth, 'month' | 'headcount' | 'taken_over'>
   annual_overpayment_total: number
   annual_bonus_top_up_total: number
   overpayment_payouts: { month: number; amount: number }[]
@@ -4915,11 +6880,17 @@ export interface PayrollDependentActivityStatement {
   /** Nenulový počet = povinná příloha č. 2, kterou aplikace neumí naplnit. */
   non_resident_count: number
   warnings: string[]
+  /** Proč XML nejde sestavit (chybějící převzaté měsíce); prázdné = lze. */
+  blockers?: string[]
+  taken_over_months?: number[]
+  /** U koho převzaté úhrny chybí — jen náhled, do tiskopisu nejde. */
+  takeover_gaps?: TakeoverGap[]
 }
 
 /** Část I. vyúčtování srážkové daně — částky v HALÉŘÍCH (schéma má 2 des. místa). */
 export interface PayrollWithholdingTaxMonth {
   month: number
+  taken_over?: boolean
   tax_due_minor: number
   tax_withheld_minor: number
   due_with_return_minor: number
@@ -4938,10 +6909,12 @@ export interface PayrollWithholdingTaxStatement {
   /** 772 = příjmy fyzických osob, 771 = právnických. */
   income_kind: string
   months: PayrollWithholdingTaxMonth[]
-  total: Omit<PayrollWithholdingTaxMonth, 'month'>
+  total: Omit<PayrollWithholdingTaxMonth, 'month' | 'taken_over'>
   /** Ř. 5 části II. = odvedeno − mělo být sraženo. Záporná = zbývá doplatit. */
   balance_minor: number
   warnings: string[]
+  blockers?: string[]
+  taken_over_months?: number[]
 }
 
 export interface PayrollTaxStatementPreview {
@@ -4978,6 +6951,7 @@ export type PayrollAnnualSettlementFilingObligation =
 export type PayrollAnnualSettlementAnnualClaims =
   | 'unknown'
   | 'none'
+  | 'present'
   | 'present_unsupported'
 
 export type PayrollAnnualSettlementCaregiverStatus = 'unknown' | 'none' | 'present'
@@ -5032,10 +7006,15 @@ export type PayrollAnnualSettlementBlocker =
   | 'child_evidence_unverified'
   | 'child_claim_conflict'
   | 'child_jmhz_evidence_incomplete'
+  | 'takeover_child_claim_missing'
   | 'already_settled'
   | 'ruleset_year_not_covered'
   | 'request_date_missing'
   | 'prior_documents_date_missing'
+  | 'annual_claims_inconsistent'
+  | 'annual_claim_evidence_unverified'
+  | 'spouse_credit_conditions_not_met'
+  | 'preschool_credit_conditions_not_met'
 
 export interface PayrollAnnualSettlementRequest {
   id?: number
@@ -5087,6 +7066,147 @@ export interface PayrollAnnualSettlementResult {
   bonus_minimum_income_minor_units?: number
   bonus_minimum_amount_minor_units?: number
   monthly_tax_bonus_minor_units?: number
+  tax_base_before_deductions_minor_units?: number
+  non_taxable_deductions_minor_units?: number
+  enforcement_credit_minor_units?: number
+  trace?: PayrollAnnualSettlementTrace
+}
+
+export interface PayrollAnnualSettlementTrace {
+  non_taxable?: {
+    donation?: {
+      claimed_minor_units: number
+      threshold_met: boolean
+      cap_minor_units: number
+      deducted_minor_units: number
+    }
+    housing_interest?: {
+      claimed_minor_units: number
+      months: number
+      cap_minor_units: number
+      deducted_minor_units: number
+    }
+    retirement_and_care?: {
+      claimed_minor_units: number
+      cap_minor_units: number
+      deducted_minor_units: number
+    }
+  }
+  credits?: {
+    spouse?: {
+      months: number
+      ztp_p_months: number
+      amount_minor_units: number
+    }
+    preschool?: {
+      children: Array<{
+        child_reference: string
+        expenses_minor_units: number
+        cap_minor_units: number
+        amount_minor_units: number
+      }>
+      minimum_wage_minor_units: number
+      amount_minor_units: number
+    }
+  }
+  spouse_credit_failures?: string[]
+  preschool_credit_failures?: Record<string, string[]>
+}
+
+export type PayrollAnnualDeductionKind =
+  | 'donation'
+  | 'blood_donation'
+  | 'organ_donation'
+  | 'stem_cell_donation'
+  | 'housing_interest'
+  | 'pension_savings'
+  | 'life_insurance'
+  | 'long_term_investment'
+  | 'long_term_care_insurance'
+  | 'enforcement_stop'
+
+export interface PayrollAnnualDeduction {
+  id?: number
+  kind: PayrollAnnualDeductionKind
+  amount_minor_units: number | null
+  quantity: number | null
+  months_mask: number | null
+  housing_acquired_before_2021: boolean
+  counterparty_name: string | null
+  evidence_status: 'verified' | 'unverified'
+  evidence_reference: string | null
+  note: string | null
+}
+
+export interface PayrollAnnualSpouseClaim {
+  spouse_dependant_id: number
+  child_dependant_id: number
+  months_mask: number
+  ztp_p_months_mask: number
+  spouse_income_minor_units: number | null
+  evidence_status: 'verified' | 'unverified'
+  evidence_reference: string | null
+  note: string | null
+}
+
+/** § 35bd odst. 6 písm. a) až c) ZDP. */
+export type PayrollAnnualPreschoolFacilityKind =
+  | 'kindergarten'
+  | 'children_group'
+  | 'licensed_care'
+
+export interface PayrollAnnualPreschoolClaim {
+  child_dependant_id: number
+  facility_kind: PayrollAnnualPreschoolFacilityKind
+  facility_name: string | null
+  expenses_minor_units: number
+  households_count: number
+  agreed_cap_minor_units: number | null
+  claimed_by_other_taxpayer: boolean
+  claimed_as_business_expense: boolean
+  grandchild_care_replaces_parents: boolean
+  /** § 38l odst. 2 písm. g) bod 2: totéž dítě vyživuje další poplatník. */
+  other_supporting_taxpayer: boolean
+  other_taxpayer_name: string | null
+  other_taxpayer_claimed_minor_units: number | null
+  other_taxpayer_confirmation_reference: string | null
+  /** § 38l odst. 2 písm. g) bod 3: písemná dohoda poplatníků. */
+  agreement_reference: string | null
+  evidence_status: 'verified' | 'unverified'
+  evidence_reference: string | null
+  note: string | null
+}
+
+export type PayrollAnnualDependantRelation =
+  | 'spouse'
+  | 'child_own'
+  | 'child_adopted'
+  | 'child_in_care'
+  | 'child_of_spouse'
+  | 'grandchild'
+  | 'partner'
+
+export interface PayrollAnnualDependant {
+  id: number
+  relation: PayrollAnnualDependantRelation
+  full_name: string
+  birth_date: string
+  ztp_p: boolean
+}
+
+export interface PayrollAnnualClaimsSet {
+  deductions: PayrollAnnualDeduction[]
+  spouse: PayrollAnnualSpouseClaim | null
+  preschool: PayrollAnnualPreschoolClaim[]
+}
+
+export interface PayrollAnnualClaimsView extends PayrollAnnualClaimsSet {
+  /** Sleva za umístění dítěte existuje od zdaňovacího období 2027. */
+  preschool_available: boolean
+  dependants: PayrollAnnualDependant[]
+  statute: {
+    counted_donation_values: Partial<Record<PayrollAnnualDeductionKind, number>>
+  }
 }
 
 export interface PayrollAnnualSettlementStoredOutcome {
@@ -5137,6 +7257,8 @@ export interface PayrollAnnualSettlementList {
   /** Období mzdy, v němž se přeplatek nejpozději vrací (§ 38ch odst. 5). */
   payout_period: string
   payout_threshold_minor: number
+  /** První měsíc mezd v MyÚčtu (`YYYY-MM`), nebo `null`. */
+  payroll_start_period?: string | null
   items: PayrollAnnualSettlementListItem[]
   /** Počet lidí v CELÉM zúžení, ne na načtené stránce. */
   total: number
@@ -5152,6 +7274,7 @@ export type PayrollAnnualSettlementListState =
   | 'requested'
   | 'settled'
   | 'unsettled'
+  | 'request_undecided'
 
 export interface PayrollAnnualSettlementCreditRow {
   label: string
@@ -5227,6 +7350,7 @@ export interface PayrollAnnualSettlementPreview {
   credit_rows: PayrollAnnualSettlementCreditRow[]
   child_rows: PayrollAnnualSettlementChildRow[]
   certificates: PayrollAnnualSettlementCertificate[]
+  annual_claims?: PayrollAnnualClaimsView
   already_settled: PayrollAnnualSettlementStoredOutcome | null
 }
 
@@ -5289,6 +7413,12 @@ export interface PayrollEmploymentExitDocumentList {
   readiness: {
     employment_certificate: PayrollEmploymentExitReadinessItem & {
       deduction_claim_ids: number[]
+      /**
+       * Všechny pokračující srážky ke dni skončení (§ 313 odst. 1 písm. e) ZP):
+       * exekuce, dohody o srážkách i insolvence, s předvyplněním z evidence.
+       * Starší server klíč neposílá — pak platí jen `deduction_claim_ids`.
+       */
+      deduction_sources?: PayrollEmploymentCertificateDeductionSource[]
     }
     average_earnings_certificate: PayrollEmploymentExitReadinessItem & {
       decisive_year: number | null
@@ -5300,6 +7430,33 @@ export interface PayrollEmploymentExitDocumentList {
     }
   }
   items: PayrollDocument[]
+}
+
+/** Mzdový výměr § 136 ZP: připravenost a předvyplnění formuláře. */
+export interface PayrollWageStatementReadiness {
+  available: boolean
+  readiness_code: string | null
+  message: string | null
+  effective_from: string | null
+  payment_place: string
+}
+
+export interface PayrollWageStatementDocument extends PayrollDocument {
+  effective_from?: string
+  wage_statement_revision_id?: number | null
+  wage_statement_revision_no?: number
+}
+
+export interface PayrollWageStatementList {
+  employment_id: number
+  readiness: PayrollWageStatementReadiness
+  items: PayrollWageStatementDocument[]
+}
+
+export interface PayrollWageStatementPayload {
+  effective_from: string
+  payment_place: string
+  note: string | null
 }
 
 export type PayrollTerminationReasonKind =
@@ -5315,6 +7472,201 @@ export type PayrollTerminationReasonKind =
 export interface PayrollPensionInsurancePeriod {
   from: string
   to: string
+}
+
+/* ── Skončení pracovního vztahu (jediný zdroj důvodu skončení) ─────────── */
+
+export type PayrollTerminationMethod =
+  | 'employer_notice'
+  | 'agreement'
+  | 'employee_notice'
+  | 'employer_immediate'
+  | 'employee_immediate'
+  | 'probation_employer'
+  | 'probation_employee'
+  | 'fixed_term_expiry'
+  | 'death'
+  | 'foreigner_permit'
+  | 'other'
+
+export type PayrollTerminationGround =
+  | 'none'
+  | 'organizational'
+  | 'health_long_term'
+  | 'health_work_injury'
+  | 'max_exposure'
+  | 'requirements_unmet'
+  | 'breach_gross'
+  | 'breach_serious'
+  | 'breach_minor_repeated'
+  | 'sickness_regime'
+  | 'criminal_conviction'
+  | 'health_no_transfer'
+  | 'wage_not_paid'
+
+export type PayrollTerminationSurvivorRelationship = 'spouse_partner' | 'child' | 'parent'
+
+export interface PayrollTerminationIssue {
+  code: string
+  severity: 'blocker' | 'warning' | 'info'
+  params: Record<string, string | number | null>
+}
+
+export interface PayrollTerminationRecord {
+  id: number
+  employment_id: number
+  termination_method: PayrollTerminationMethod
+  legal_ground: PayrollTerminationGround
+  employee_stated_reason: string | null
+  severance_multiple_override: number | null
+  severance_override_reason: string | null
+  working_time_account_applies: boolean
+  /**
+   * Den, kdy povinný nastoupil k jinému plátci nebo mu vznikl jiný příjem
+   * (§ 299 odst. 4 věta druhá o. s. ř.). Násobky odstupného za měsíce od
+   * tohoto dne se počítají spolu s tím příjmem.
+   */
+  other_income_from: string | null
+  /** Nezabavitelnou částku za tyto měsíce započítává nový plátce. */
+  other_payer_applies_protected_amount: boolean
+  work_injury_compensation_payer: PayrollWorkInjuryCompensationPayer | null
+  work_injury_compensation_paid_on: string | null
+  death_tax_assessment: string | null
+  death_tax_assessed_by: number | null
+  death_tax_assessed_at: string | null
+  row_version: number
+  updated_at: string
+}
+
+/** Kdo vyplácí jednorázovou náhradu podle § 271ca ZP. */
+export type PayrollWorkInjuryCompensationPayer = 'employer' | 'insurer'
+
+export interface PayrollTerminationInputRef {
+  id: number
+  period_start: string
+  amount_minor: number
+  quantity_milliunits: number | null
+  status: string
+}
+
+export interface PayrollTerminationSurvivor {
+  id: number
+  full_name: string
+  relationship: PayrollTerminationSurvivorRelationship
+  shared_household: boolean
+  bank_account: string | null
+  note: string | null
+  entitled: boolean
+  share_basis_points: number
+  limit_share_minor: number
+}
+
+export interface PayrollTerminationA2Prefill {
+  ended_by_death: boolean
+  /** Proč server čistý průměr nespočítal (pole zůstane k ručnímu doplnění). */
+  average_net_note?: string | null
+  unemployment: null | {
+    mode: 'provided'
+    employment_type: '1'
+    termination_reason: string
+    average_net_earnings: string | null
+    entitlement?: boolean
+    settlement_kind?: 'golden_handshake' | 'replacement'
+    settlement_amount?: string
+  }
+}
+
+export interface PayrollTerminationOverview {
+  employment: {
+    id: number
+    employee_id: number
+    relation_type: string
+    status: string
+    start_date: string
+    end_date: string
+  }
+  termination: PayrollTerminationRecord | null
+  derived: null | {
+    regzec_reason_code: string
+    unemployment_office_kind: PayrollTerminationReasonKind
+    ended_by_death: boolean
+    settlement_reportable: boolean
+    severance_basis: 'organizational' | 'max_exposure' | null
+    work_injury_compensation: boolean
+    stated_reason_allowed: boolean
+  }
+  average: {
+    year: number
+    quarter: number
+    snapshot_id: number | null
+    hourly_minor: number | null
+    monthly_gross_minor: number | null
+    monthly_net_minor: number | null
+  }
+  leave_settlement: {
+    year: number
+    state: 'nothing' | 'blocked' | 'payout' | 'overdraft' | 'not_recoverable' | 'settled'
+    settlement?: 'payout' | 'overdraft'
+    minutes: number
+    balance_minutes: number
+    average_hourly_minor: number | null
+    amount_minor: number
+    input: PayrollTerminationInputRef | null
+  }
+  severance: {
+    /** `insurer` = jednorázovou náhradu § 271ca ZP vyplácí pojišťovna, vstup nevzniká. */
+    state: 'not_applicable' | 'reason_missing' | 'blocked' | 'ready' | 'created' | 'insurer'
+    kind: 'severance' | 'work_injury_compensation' | null
+    statutory_multiple: number
+    multiple: number
+    rule: string
+    tenure_start: string | null
+    counted_previous: Array<{ start: string, end: string }>
+    monthly_average_minor: number | null
+    amount_minor: number
+    /** Počet násobků průměru, ze kterých se sráží zvlášť (§ 299 odst. 4 o. s. ř.). */
+    garnishment_multiple: number | null
+    /** Poslední den doby poskytování odstupného. */
+    garnishment_period_to: string | null
+    work_injury_payer: PayrollWorkInjuryCompensationPayer | null
+    work_injury_paid_on: string | null
+    input: PayrollTerminationInputRef | null
+    override_reason?: string | null
+  }
+  death: null | {
+    limit_minor: number | null
+    entitled_group: PayrollTerminationSurvivorRelationship | null
+    survivors: PayrollTerminationSurvivor[]
+    active_deductions: { enforcement_cases: number, deduction_agreements: number }
+    tax_assessment: string | null
+    tax_assessed_at: string | null
+  }
+  a2_prefill: PayrollTerminationA2Prefill | null
+  issues: PayrollTerminationIssue[]
+  options: {
+    methods: PayrollTerminationMethod[]
+    allowed_grounds: Record<PayrollTerminationMethod, PayrollTerminationGround[]>
+  }
+}
+
+export interface PayrollTerminationPayload {
+  termination_method: PayrollTerminationMethod
+  legal_ground: PayrollTerminationGround
+  employee_stated_reason: string | null
+  severance_multiple_override: number | null
+  severance_override_reason: string | null
+  working_time_account_applies: boolean
+  other_income_from?: string | null
+  other_payer_applies_protected_amount?: boolean
+  row_version?: number
+}
+
+export interface PayrollTerminationSurvivorPayload {
+  full_name: string
+  relationship: PayrollTerminationSurvivorRelationship
+  shared_household: boolean
+  bank_account: string | null
+  note: string | null
 }
 
 /** Oddelene potvrzeni podle § 313 odst. 2 zakoniku prace. */
@@ -5361,6 +7713,11 @@ export interface PayrollDocumentBatch {
   started_at: string | null
   completed_at: string | null
   updated_at: string
+  /** Položka čeká déle než tick workeru — fronta stojí (chybí cron). */
+  worker_stalled?: boolean
+  waiting_since?: string | null
+  /** Worker se nepodařilo spustit (např. zakázaný exec); dávku pak doběhne cron. */
+  worker_start_error?: { code: string, message: string }
 }
 
 export interface PayrollDocumentBatchItem {
@@ -5382,11 +7739,13 @@ export interface PayrollDocumentBatchItem {
  * Roční dávka dokumentů má vlastní frontu: rozsahem je zdaňovací období, ne běh
  * a revize. Navíc zná `skipped` — osoba, která potvrzení za rok už má, se
  * nepřegeneruje, protože jeho nahrazení je oprava s povinným důvodem.
+ * `annual_settlement_result` je hromadné roční zúčtování žadatelů (§ 38ch ZDP).
  */
 export type PayrollAnnualDocumentBatchKind =
   | 'payroll_sheet'
   | 'taxable_income_advance_certificate'
   | 'taxable_income_withholding_certificate'
+  | 'annual_settlement_result'
 
 export type PayrollAnnualDocumentBatchScope = 'selected' | 'all'
 
@@ -5415,8 +7774,23 @@ export interface PayrollAnnualDocumentBatchItem
   status: PayrollAnnualDocumentBatchItemStatus
 }
 
+export type PayrollEmploymentCertificateDeductionSourceKind =
+  | 'enforcement_claim'
+  | 'deduction_agreement'
+  | 'insolvency'
+
+export interface PayrollEmploymentCertificateDeductionSource {
+  source_kind: PayrollEmploymentCertificateDeductionSourceKind
+  source_claim_id: number
+  label: string
+  beneficiary: string
+  ordering_authority: string
+  decision_reference: string
+}
+
 export interface PayrollEmploymentCertificateDeductionEvidence {
   source_claim_id: number
+  source_kind?: PayrollEmploymentCertificateDeductionSourceKind
   beneficiary: string
   ordering_authority: string
   decision_reference: string
@@ -5483,9 +7857,17 @@ export type PayrollRunCommand =
   | 'prepare_payments'
   | 'mark_paid'
   | 'request_correction'
+  | 'withdraw_correction'
+  | 'discard_correction'
+  | 'change_payment_date'
+  | 'exclude_employee'
+  | 'include_employee'
   | 'reopen'
   | 'cancel'
   | 'close'
+
+/** Druh mzdového běhu: spočítaný modulem, nebo převzatý z jiného programu. */
+export type PayrollRunKind = 'calculated' | 'takeover'
 
 /**
  * Co se při příkazu doopravdy stalo. Samotný přechod stavu to neřekne: firma
@@ -5500,6 +7882,8 @@ export type PayrollRunOutcomeCode =
   | 'payments_prepared'
   | 'payments_not_applicable'
   | 'payments_settled'
+  | 'inputs_unchanged'
+  | 'correction_discarded'
 
 export interface PayrollRunOutcome {
   outcome: PayrollRunOutcomeCode
@@ -5524,6 +7908,32 @@ export interface PayrollRunValidation {
   overridden_by: number | null
   overridden_by_name: string | null
   overridden_at: string | null
+  /** Jde varování trvale skrýt (katalog na serveru; blokující chyby nikdy). */
+  hideable?: boolean
+  /** Ke komu se skrytí po osobách váže: osoba, nebo pracovní vztah. */
+  subject_type?: PayrollWarningSubjectType | null
+  /** Dosud neskryté osoby (vztahy), kterých se varování týká. */
+  subject_ids?: number[]
+}
+
+export type PayrollWarningSubjectType = 'employee' | 'employment'
+
+/** Trvalé skrytí varování: celý typ ve firmě (`supplier`), nebo jedna osoba / vztah. */
+export interface PayrollWarningSuppression {
+  id: number
+  code: string
+  subject_type: 'supplier' | PayrollWarningSubjectType
+  subject_id: number | null
+  subject_label: string | null
+  reason: string | null
+  created_by: number | null
+  created_by_name: string | null
+  created_at: string
+}
+
+export interface PayrollWarningSuppressionList {
+  items: PayrollWarningSuppression[]
+  hideable_codes: string[]
 }
 
 export interface PayrollRunValidationOverrideResponse {
@@ -5631,8 +8041,72 @@ export interface PayrollIncomeTaxResult {
   ruleset_hash: string
 }
 
+/** Zmrazený rozpis pásky; starší revize nemají hodinový detail. */
+export interface PayrollPayslipIncomeLine {
+  label: string
+  amount_minor_units: number
+  hourly_detail?: {
+    claim_id: number
+    purpose: string
+    work_period_start: string
+    sequence_no: number
+    display_basis: 'full_claim' | 'delta'
+    quantity_duration_units: number | null
+    quantity_text: string | null
+    rate_minor: number | null
+    full_payable_minor: number
+    previous_payable_minor: number
+    delta_amount_minor: number
+    worked_duration_delta_units: number
+  }
+}
+
+export interface PayrollPayslipHourlyClaim {
+  component_code?: string
+  sequence_no?: number
+  quantity_text?: string
+  previous_payable_minor?: number
+  delta_amount_minor?: number
+  worked_duration_delta_units?: number
+  segment_display_adjustment_minor?: number | null
+  segment_role?: 'minimum_threshold' | 'claim'
+  minimum_assessment?: PayrollMinimumWagePreview['assessment_evidence'] | null
+  employment_id: number
+  claim_id: number
+  purpose: string
+  label: string
+  work_period_start: string
+  full_duration_units: number
+  full_worked_duration_units: number
+  raw_numerator_minor: number
+  raw_denominator: number
+  analytical_minor: number
+  payable_minor: number
+  rounding_adjustment_minor: number
+  segments: Array<{
+    date_from: string
+    date_to: string
+    term_id?: number | null
+    duration_units: number
+    quantity_text: string | null
+    rate_minor: number | null
+    monthly_gross_minor?: number | null
+    rate_label?: string | null
+    raw_numerator_minor: number
+    raw_denominator: number
+    analytical_minor: number
+  }>
+}
+
+export interface PayrollPayslipDocument {
+  schema_version: string
+  income_lines: PayrollPayslipIncomeLine[]
+  hourly_claims?: PayrollPayslipHourlyClaim[]
+}
+
 export interface PayrollRunResultPerson {
   employee_id: number
+  payslip_document?: PayrollPayslipDocument
   statutory?: {
     person_reference: string
     status: 'calculated' | 'manual_review' | 'error'
@@ -5645,10 +8119,85 @@ export interface PayrollRunResultPerson {
 export interface PayrollRunResultSnapshot {
   totals?: {
     cash_payable_minor?: number
-    enforcement_withheld_minor?: number
+    /** `null`, když volající nemá právo `payroll.enforcement`. */
+    enforcement_withheld_minor?: number | null
     payable_after_enforcement_minor?: number
   }
-  people?: PayrollRunResultPerson[]
+  /** Počet osob v revizi; jen v detailu běhu. Výsledky osob nese `runPeople()`. */
+  person_count?: number | null
+}
+
+export type PayrollRunPeopleSortKey =
+  | 'name'
+  | 'gross_minor'
+  | 'insurance_minor'
+  | 'tax_minor'
+  | 'net_minor'
+  | 'payable_minor'
+
+export interface PayrollRunPersonEmployment {
+  id: number
+  code: string
+  relation_type: string
+}
+
+/** Řádek přehledu osob ve spočítaném běhu; částky v haléřích. */
+export interface PayrollRunPersonRow {
+  employee_id: number
+  full_name: string
+  result_status: 'calculated' | 'manual_review' | 'error' | null
+  gross_minor: number | null
+  employee_social_minor: number | null
+  employee_health_minor: number | null
+  insurance_minor: number | null
+  advance_tax_minor: number | null
+  withholding_tax_minor: number | null
+  tax_minor: number | null
+  tax_bonus_minor: number | null
+  net_minor: number | null
+  payable_minor: number | null
+  employments: PayrollRunPersonEmployment[]
+  findings: { blockers: number, warnings: number }
+  has_finding: boolean
+}
+
+export interface PayrollRunPeopleTotals {
+  gross_minor: number
+  insurance_minor: number
+  tax_minor: number
+  tax_bonus_minor: number
+  net_minor: number
+  payable_minor: number
+}
+
+export interface PayrollRunPeoplePage {
+  run_id: number
+  period_start: string
+  revision_id: number | null
+  revision_no: number | null
+  revision_status: string | null
+  items: PayrollRunPersonRow[]
+  total: number
+  limit: number
+  offset: number
+  sort: PayrollRunPeopleSortKey
+  dir: 'asc' | 'desc'
+  /** Součty za celý zúžený výběr; `null` u běhu bez výsledku. */
+  totals: PayrollRunPeopleTotals | null
+}
+
+export interface PayrollRunPersonDetail {
+  run_id: number
+  period_start: string
+  revision_id: number
+  revision_no: number
+  revision_status: string
+  person: {
+    employee_id: number
+    full_name: string
+    employments: PayrollRunPersonEmployment[]
+  }
+  result: PayrollRunResultPerson
 }
 
 /**
@@ -5679,6 +8228,19 @@ export interface PayrollRunAutoSettlement {
   reason?: string
 }
 
+export interface PayrollRunExclusion {
+  id: number
+  employee_id: number
+  full_name: string
+  reason: string
+  excluded_at: string
+  excluded_by: number | null
+  excluded_by_name: string | null
+  excluded_revision_no: number
+  active: boolean
+  settled_revision_no: number | null
+}
+
 export interface PayrollRun {
   id: number
   supplier_id: number
@@ -5686,6 +8248,13 @@ export interface PayrollRun {
   period_start: string
   payment_date: string
   status: PayrollRunStatus
+  posting_required?: boolean
+  /**
+   * Odkud pochází výsledek běhu. `takeover` je zrcadlo měsíce, který zpracoval
+   * předchozí mzdový program: nemá revizi, neprochází workflow a nezaúčtovává
+   * se. Chybí-li pole (starší odpověď serveru), je to běžný spočítaný běh.
+   */
+  run_kind?: PayrollRunKind
   current_revision_no: number
   row_version: number
   revision_id: number | null
@@ -5699,12 +8268,64 @@ export interface PayrollRun {
   result_snapshot: PayrollRunResultSnapshot | null
   available_commands: PayrollRunCommand[]
   validations: PayrollRunValidation[]
+  /** Kolik kontrol běhu je trvale skrytých — do `validations` se nedostanou. */
+  hidden_validation_count?: number
   payment_coverage?: PayrollRunPaymentCoverage | null
   /**
    * Co se od zmrazení snímku otevřené revize změnilo v podkladech. `null`
    * u běhu, kde podklady obnovit nejde (koncept, schválený, uzavřený…).
    */
   source_drift?: PayrollRunSourceDrift | null
+  /**
+   * Vztahy, které do období uzavřeného běhu patří, ale schválená revize je
+   * nezná (zaměstnanec založený po schválení, nástup posunutý dozadu). Do běhu
+   * je dostane jen jeho oprava. Volitelné kvůli starší odpovědi.
+   */
+  missing_employments?: PayrollRunMissingEmployment[]
+  /**
+   * Osoby vědomě vyřazené z běhu: `active` = vyřazené z otevřené revize,
+   * jinak odešly bez nich schválená revize a čekají na doplatek opravou.
+   */
+  exclusions?: PayrollRunExclusion[]
+  average_change?: PayrollRunAverageChange | null
+}
+
+export interface PayrollRunAverageChangeCompensation {
+  input_id: number
+  component_name: string
+  quantity_milliunits: number | null
+  amount_minor: number
+  average_hourly_minor: number | null
+  expected_amount_minor: number | null
+}
+
+export interface PayrollRunAverageChangeEmployment {
+  employment_id: number
+  employee_id: number
+  full_name: string
+  average_changed: boolean
+  frozen_average_hourly_minor: number | null
+  current_average_hourly_minor: number | null
+  compensations: PayrollRunAverageChangeCompensation[]
+}
+
+export interface PayrollRunAverageChange {
+  approved: boolean
+  action: 'request_correction' | 'reopen' | 'refresh_inputs' | null
+  average_changed_count: number
+  compensation_count: number
+  compensation_difference_minor: number
+  compensation_unknown_count: number
+  employments: PayrollRunAverageChangeEmployment[]
+}
+
+export interface PayrollRunMissingEmployment {
+  employment_id: number
+  employee_id: number
+  full_name: string
+  employment_code: string
+  relation_type: PayrollRelationType
+  start_date: string | null
 }
 
 /**
@@ -5712,6 +8333,10 @@ export interface PayrollRun {
  * že schválení server odmítne, dokud se podklady neobnoví a běh nepřepočítá.
  */
 export interface PayrollRunSourceDrift {
+  worked_time_changed?: number
+  employment_terms_changed?: number
+  average_earnings_changed?: number
+  remuneration_changed: number
   total: number
   inputs_added: number
   inputs_changed: number
@@ -5791,21 +8416,47 @@ export interface PayrollRunReadinessFinding {
    * - `revision` — dá, ale po zamknutí vstupů to stojí opravnou revizi.
    * - `blocking` — nedá; výpočet nemá z čeho vyjít.
    */
-  impact: 'anytime' | 'revision' | 'blocking'
+  impact: 'anytime' | 'revision' | 'approval' | 'blocking'
   /**
    * `setup` = nastavení firmy, dořeší se při rozjezdu a pak je pokoj.
    * `monthly` = práce, která se opakuje každý měsíc.
+   * `person` = údaj na kartě osoby.
    */
-  scope: 'setup' | 'monthly'
+  scope: 'setup' | 'monthly' | 'person'
   message: string
   remediation_path: string | null
   /** Kolika vztahů/položek se nález týká. */
   count: number
   /** Skutečný počet dotčených záznamů; `entities` je na serveru oříznutý. */
   entity_total?: number
+  /**
+   * Jen u nálezu s oříznutým výčtem: odkaz na seznam zaměstnanců zúžený na
+   * VŠECHNY osoby nálezu a jejich počet (osoba s více vztahy je tam jednou).
+   */
+  people_total?: number
+  people_list_path?: string
   /** `label` je lidský název konkrétní věci — nález MUSÍ jmenovat, čeho se týká. */
-  entities: { entity_type: string, entity_id: number | null, label: string | null, message?: string, remediation_path?: string | null }[]
+  /** `gaps` = klíče chybějících údajů osoby (`PayrollPersonDataGapKey`) u nálezu `person_data_gap`. */
+  entities: { entity_type: string, entity_id: number | null, label: string | null, message?: string, remediation_path?: string | null, gaps?: string[] }[]
+  /** Varování, které v běhu čeká na výjimku; do té doby běh nejde schválit. */
+  requires_override?: boolean
+  /** Jde nález trvale skrýt; `subject_ids` jsou VŠECHNY dotčené osoby (vztahy). */
+  hideable?: boolean
+  subject_type?: PayrollWarningSubjectType | null
+  subject_ids?: number[]
+  /** Hromadné opravy ze seznamu zaměstnanců (`/payroll/people?bulk=`), které nález nabízí. */
+  bulk_actions?: { kind: PayrollRunReadinessBulkKind, count: number, employee_ids?: number[] }[]
 }
+
+export type PayrollRunReadinessBulkKind =
+  | 'statutory_defaults'
+  | 'declaration_signed'
+  | 'health_insurer'
+  | 'workplace'
+  | 'closure'
+  | 'annual_settlement_request'
+  | 'annual_settlement_request_safe'
+  | 'payout_defaults'
 
 /**
  * Kontrola před zahájením mzdového běhu. Čtecí, nic neukládá — stejný vzor
@@ -5835,6 +8486,24 @@ export interface PayrollRunsPage {
    * dát TOTÉŽ datum, ze kterého pak visí splatnost odvodů a lhůty hlášení.
    */
   suggested_payment_date: string | null
+  /** Měsíce `YYYY-MM` od začátku vedení mezd před obdobím, za které neexistuje běh. */
+  missing_previous_periods?: string[]
+  /** Období, na které jde posunout začátek vedení mezd (chybějící měsíce zpracoval předchozí program). */
+  advance_start_to?: string | null
+}
+
+export interface PayrollPayoutDefaultsPreviewRow {
+  employee_id: number
+  full_name: string
+  payout_method: string | null
+  applicable: boolean
+  destination_kind: string | null
+  blocked_reason: string | null
+}
+
+export interface PayrollPayoutDefaultsBulkResult {
+  applied: number[]
+  skipped: Array<{ employee_id: number, full_name: string, reason: string }>
 }
 
 export interface PayrollRunCommandResponse {
@@ -5861,6 +8530,7 @@ export type PayrollDependantClaimReason =
   | 'shared_custody'
   | 'adoption'
   | 'foster_care'
+  | 'study_start'
   | 'study_continues'
   | 'other'
 
@@ -5871,6 +8541,7 @@ export type PayrollDependantBlocker =
   | 'other_claimant_not_excluded'
   | 'declaration_missing'
   | 'outside_existence'
+  | 'ztp_p_before_grant'
   | 'superseded'
 
 export interface PayrollDependantCredit {
@@ -5904,6 +8575,7 @@ export interface PayrollDependantClaim {
   other_caregiver_given_name: string | null
   other_caregiver_family_name: string | null
   other_caregiver_birth_date: string | null
+  other_caregiver_birth_number_masked: string | null
   effective_from: string
   effective_to: string | null
   superseded_by_id: number | null
@@ -5923,6 +8595,10 @@ export interface PayrollDependant {
   birth_number_masked: string | null
   has_birth_number: boolean
   ztp_p: boolean
+  /** Den přiznání průkazu ZTP/P; null = neevidováno (starší záznam, import). */
+  ztp_p_granted_on?: string | null
+  /** První měsíc dvojnásobného zvýhodnění odvozený ze dne přiznání (§ 35c odst. 10). */
+  ztp_p_double_from?: string | null
   student: boolean
   existence_from: string
   existence_to: string | null
@@ -5947,6 +8623,7 @@ export interface PayrollDependantPayload {
   birth_date: string
   birth_number?: string | null
   ztp_p: boolean
+  ztp_p_granted_on?: string | null
   student: boolean
   existence_from: string
   existence_to: string | null
@@ -5966,6 +8643,8 @@ export interface PayrollDependantClaimPayload {
   other_caregiver_given_name: string | null
   other_caregiver_family_name: string | null
   other_caregiver_birth_date: string | null
+  /** Prázdné (null) ponechá uložené rodné číslo beze změny. */
+  other_caregiver_birth_number?: string | null
   ztp_p: boolean
   effective_from: string
   effective_to: string | null
@@ -6054,9 +8733,12 @@ export interface PayrollSigningProfilePayload {
 export type PayrollJmhzTransportEnvironment = 'test' | 'production'
 
 /**
- * Šest stavů pokusu. `awaiting_protocol` NENÍ přijaté podání: ČSSZ potvrzuje
+ * Stavy pokusu. `awaiting_protocol` NENÍ přijaté podání: ČSSZ potvrzuje
  * převzetí okamžitě a o výsledku rozhoduje až později. Hotovo znamená teprve
  * `completed`, tedy „dotáhli jsme protokol o zpracování".
+ *
+ * `possibly_delivered`: požadavek odešel, odpověď nedorazila. Opakovat jde
+ * jen po dohledání protokolu a výslovném potvrzení, se stejným GUID.
  */
 export type PayrollJmhzTransportStatus =
   | 'prepared'
@@ -6065,6 +8747,12 @@ export type PayrollJmhzTransportStatus =
   | 'completed'
   | 'failed'
   | 'expired'
+  | 'possibly_delivered'
+
+export interface PayrollSubmissionRetryConfirmation {
+  confirmed_attempts: number[]
+  submission_guid: string | null
+}
 
 export interface PayrollJmhzTransportAttempt {
   id: number
@@ -6074,6 +8762,11 @@ export interface PayrollJmhzTransportAttempt {
   channel: string
   attempt_no: number
   status: PayrollJmhzTransportStatus
+  /**
+   * Smí se pokus trvale smazat? Jen v historii pokusů; server ho odvodí
+   * stejným pravidlem, jakým smazání hlídá (pokus, který úřad nepřevzal).
+   */
+  can_delete?: boolean
   /** Období hlášení z povinnosti; `null` u pokusu, jehož podání už v evidenci není. */
   period_start: string | null
   period_end: string | null
@@ -6109,6 +8802,10 @@ export interface PayrollJmhzTransportAttempt {
    * nemá ověřeného dvojníka. Nese ho jen přehled; `null` = není co ověřovat.
    */
   unverified_receipt_id?: number | null
+  /** Dílčí balík rozděleného hlášení, který pokus odeslal; `null` = nerozdělené. */
+  package_ordinal?: number | null
+  /** Počet dílčích balíků hlášení; 0 = nerozdělené. */
+  package_count?: number
 }
 
 /** Výsledek znovu ověření uloženého protokolu ČSSZ. */
@@ -6147,6 +8844,8 @@ export interface PayrollJmhzCorrectableComponent {
   form_guid: string
   person_external_identifier: string
   employment_external_identifier: string
+  /** Jméno podle ID PPV; u převzatých dat může chybět. */
+  employee_name?: string | null
 }
 
 export interface PayrollJmhzContentCorrectionForm {
@@ -6163,6 +8862,8 @@ export interface PayrollJmhzContentCorrectionForm {
    */
   protocol_error_count: number
   action: 'correct_values' | 'complete_form'
+  /** Přijatý formulář se proti podání změnil; null = neporovnáno. */
+  changed?: boolean | null
 }
 
 export interface PayrollJmhzContentCorrectionPreparation {
@@ -6179,6 +8880,9 @@ export interface PayrollJmhzContentCorrectionPreparations {
   submission_id: number
   preparations: PayrollJmhzContentCorrectionPreparation[]
   auto_selected_preparation_id: number | null
+  run_id?: number
+  /** Aktuální schválená revize běhu; z ní lze připravit novou přípravu. */
+  current_revision_id?: number | null
 }
 
 export interface PayrollJmhzContentCorrectionCandidates {
@@ -6187,6 +8891,83 @@ export interface PayrollJmhzContentCorrectionCandidates {
   preparation_id: number
   document_sha256: string
   forms: PayrollJmhzContentCorrectionForm[]
+  /** Vztahy s nálezem, které teď opravit nejde; opravu ostatních nezastaví. */
+  blocked_forms?: PayrollJmhzXmlDryRunBlocker[]
+}
+
+/** Návazné podání, které už formulář opravilo nebo stornovalo. */
+export interface PayrollJmhzFormAmendment {
+  submission_id: number
+  status: string
+  submission_kind: string
+}
+
+/** Formulář řádného hlášení a zda jde jeho měsíc anulovat nulovým opravným hlášením. */
+export interface PayrollJmhzZeroAmendmentForm {
+  form_guid: string
+  person_external_identifier: string
+  employment_external_identifier: string
+  employment_id: number | null
+  employee_id: number | null
+  employee_name: string | null
+  employment_start: string | null
+  employment_end: string | null
+  annullable: boolean
+  blocker: { code: string; message: string } | null
+  amendments: PayrollJmhzFormAmendment[]
+}
+
+export interface PayrollJmhzZeroAmendmentCandidates {
+  environment: PayrollJmhzTransportEnvironment
+  submission_id: number
+  submission_status: string
+  situation: 'amendment_unreportable_month'
+  month: number
+  year: number
+  /** Storno součásti je ještě možné (do lhůty, mimo leden až březen 2026). */
+  cancellation_allowed: boolean
+  forms: PayrollJmhzZeroAmendmentForm[]
+}
+
+export type PayrollJmhzPost20Situation = 'invalid_employment' | 'late_termination' | 'date_change'
+
+export interface PayrollJmhzPost20Month {
+  period: string
+  submission_id: number
+  submission_status: string
+  form_guid: string
+  scope: 'outside' | 'partial' | 'inside'
+  action: 'annul' | 'amended' | 'review' | 'manual' | 'choose_variant'
+  annullable: boolean
+  blocker: { code: string; message: string } | null
+  amendments: PayrollJmhzFormAmendment[]
+  /** Formulář s příjmem nebo pojistným: VAR 1 (plnění vráceno) a VAR 2 (nevráceno). */
+  variants?: PayrollJmhzPost20Variant[]
+}
+
+export interface PayrollJmhzPost20Variant {
+  key: 'returned' | 'not_returned'
+  route: 'content_correction' | 'manual_deferred_income'
+  supported: boolean
+}
+
+export interface PayrollJmhzPost20Guide {
+  environment: PayrollJmhzTransportEnvironment
+  employment_id: number
+  situation: PayrollJmhzPost20Situation
+  employment_start: string | null
+  employment_end: string | null
+  regzec_actions: number[]
+  registration: {
+    events: Array<{ id: number; action_code: number; effective_on: string; submitted: boolean }>
+    prepared: boolean
+    submitted: boolean
+  }
+  months: PayrollJmhzPost20Month[]
+  status: 'open' | 'partially_done' | 'complete'
+  order: 'together' | 'amendments_first'
+  lookback_months: number
+  warnings: string[]
 }
 
 export interface PayrollJmhzTransportHistory {
@@ -6194,11 +8975,21 @@ export interface PayrollJmhzTransportHistory {
   attempts: PayrollJmhzTransportAttempt[]
   ready_submissions: PayrollJmhzReadySubmission[]
   dispatched_submissions: PayrollJmhzDispatchedSubmission[]
+  /** Poslední ruční potvrzení přijetí k zobrazeným podáním. */
+  manual_acceptances?: PayrollSubmissionManualAcceptance[]
+  inbox_protocols?: PayrollJmhzInboxProtocol[]
   total: number
   /** Roky, za které firma nějaké hlášení odesílala — nabídka rychlého filtru. */
   years?: number[]
   limit: number
   offset: number
+}
+
+export interface PayrollJmhzInboxProtocol {
+  submission_id: number
+  message_id: number
+  external_message_id: string
+  received_at: string
 }
 
 export interface PayrollJmhzReadySubmission {
@@ -6211,7 +9002,11 @@ export interface PayrollJmhzReadySubmission {
    */
   agenda_code: string
   submission_kind: string
-  submission_status: 'ready'
+  /**
+   * `submitted` / `processing` jen u hlášení rozděleného do dílčích balíků,
+   * kterému odeslání spadlo uprostřed: zbylé balíky se musí dát doposlat.
+   */
+  submission_status: 'ready' | 'submitted' | 'processing'
   corrects_submission_id: number | null
   period_start: string
   period_end: string
@@ -6220,6 +9015,10 @@ export interface PayrollJmhzReadySubmission {
   outbox_dispatch_state: string | null
   outbox_acceptance_state: string | null
   outbox_external_message_id: string | null
+  /** Počet dílčích balíků (hlášení nad 1500 formulářů); 0 = nerozdělené. */
+  package_count?: number
+  /** Kolik balíků už odešlo (pokus, po kterém mohl balík opustit aplikaci). */
+  packages_sent?: number
 }
 
 /**
@@ -6267,8 +9066,39 @@ export interface PayrollJmhzProtocolControl {
   attribute_ids: string[]
 }
 
+/** Kód nápravy chyby z protokolu ČSSZ (`JmhzProtocolRemediationCatalog::CODES`). */
+export type PayrollJmhzProtocolRemediationCode =
+  | 'jmhz_protocol_correction_guid_invalid'
+  | 'jmhz_protocol_correction_form_unpaired'
+  | 'jmhz_protocol_tax_withholding_with_declaration'
+  | 'jmhz_protocol_tax_nonresident_with_declaration'
+  | 'jmhz_protocol_tax_reliefs_without_declaration'
+  | 'jmhz_protocol_tax_advance_with_withholding'
+  | 'jmhz_protocol_employment_not_found_at_cssz'
+  | 'jmhz_protocol_person_not_found_at_cssz'
+  | 'jmhz_protocol_tax_withholding_with_advance'
+  | 'jmhz_protocol_regular_submission_duplicate'
+
+/** Odkud je postup nápravy doložený (`JmhzProtocolRemediationCatalog::SOURCES`). */
+export type PayrollJmhzProtocolRemediationSource =
+  | 'cssz_faq_2026_06_09'
+  | 'cssz_control_catalog_1_4_2_10'
+
+/** Co s chybou z protokolu udělat a kde v aplikaci. */
+export interface PayrollJmhzProtocolRemediation {
+  code: PayrollJmhzProtocolRemediationCode
+  kind: PayrollJmhzRemediationKind
+  field: string | null
+  source: PayrollJmhzProtocolRemediationSource
+  /** Atributy, které nesmí mít žádnou hodnotu, ani nulu. */
+  empty_attribute_ids: string[]
+}
+
 export interface PayrollJmhzProtocolError {
-  /** Číselný kód z protokolu (DIS = ID kontroly + 20000, cJMHZ = + 40000). */
+  /**
+   * Číselný kód z protokolu (DIS = ID kontroly + 20000, cJMHZ = + 40000,
+   * případně kód post DIS validace evidence ČSSZ, např. 103901608).
+   */
   code: number
   message: string
   origin: 'dis' | 'cjmhz' | 'platform'
@@ -6281,6 +9111,13 @@ export interface PayrollJmhzProtocolError {
    * Taková chyba se ukazuje syrová, nikdy se neskrývá.
    */
   control: PayrollJmhzProtocolControl | null
+  /** Doložený postup nápravy; `null` u chyby, ke které ho neznáme. */
+  remediation?: PayrollJmhzProtocolRemediation | null
+  /**
+   * Kontrola 22 ve variantě „shodné R nebo S už existuje": nejde o zamítnutí,
+   * originál podání je u ČSSZ.
+   */
+  original_at_cssz?: boolean
 }
 
 /** `status` je jméno případu výčtu na backendu, tedy PascalCase. */
@@ -6294,6 +9131,8 @@ export type PayrollJmhzProtocolStatus =
 
 export interface PayrollJmhzProtocolReport {
   status: PayrollJmhzProtocolStatus
+  /** Jediná chyba „shodné podání už existuje": originál je u ČSSZ, podání se nezamítlo. */
+  original_at_cssz?: boolean
   errors: PayrollJmhzProtocolError[]
 }
 
@@ -6479,6 +9318,12 @@ export const payrollApi = {
       .then(response => response.data),
   setActivation: (payload: { enabled: boolean; start_period: string | null; row_version: number }) =>
     api.put<{ state: PayrollModuleState }>('/payroll/settings/activation', payload).then(response => response.data.state),
+  /** Posun začátku vedení mezd za měsíce zpracované předchozím programem (jen dopředu, server hlídá podmínky). */
+  advancePayrollStart: (startPeriod: string) =>
+    api.post<{ state: PayrollModuleState; moved: { from: string; to: string } }>(
+      '/payroll/settings/activation/advance-start',
+      { start_period: startPeriod },
+    ).then(response => response.data),
   /**
    * Stránka seznamu osob. Filtr i hledání jdou na server — kdyby zužoval
    * prohlížeč, hledal by jen v načtené stránce a člověka ze třetí stránky by
@@ -6489,13 +9334,26 @@ export const payrollApi = {
     offset: number
     filter?: PayrollPeopleFilter
     q?: string
+    sort_key?: string
+    sort_dir?: 'asc' | 'desc'
+    include_contacts?: boolean
+    /** Jen s `filter: 'run_finding'`: kód nálezu, období a datum výplaty z odkazu nálezu. */
+    finding?: string
+    period?: string
+    payment_date?: string
   }) =>
     api.get<PayrollPeopleResponse>('/payroll/people', {
       params: {
         limit: params.limit,
         offset: params.offset,
         filter: params.filter,
+        finding: params.finding,
+        period: params.period,
+        payment_date: params.payment_date,
         q: params.q === '' ? undefined : params.q,
+        sort_key: params.sort_key,
+        sort_dir: params.sort_dir,
+        include_contacts: params.include_contacts ? 1 : undefined,
       },
     }).then(response => response.data),
   /**
@@ -6520,6 +9378,16 @@ export const payrollApi = {
       `/payroll/people/${employeeId}/statutory-evidence`,
       { params: { effective_on: effectiveOn } },
     ).then(response => response.data.evidence),
+  /**
+   * První měsíc prohlášení poplatníka podepsaného daného dne (§ 38k ZDP).
+   * Pravidlo drží server (nástupy osoby, lhůty, hranice schválené mzdy);
+   * formulář se jen ptá a nic neodvozuje sám.
+   */
+  taxDeclarationStart: (employeeId: number, signedOn: string) =>
+    api.get<{ start: PayrollTaxDeclarationStart }>(
+      `/payroll/people/${employeeId}/statutory-evidence/tax-declaration-start`,
+      { params: { signed_on: signedOn } },
+    ).then(response => response.data.start),
   saveStatutoryEvidence: (
     employeeId: number,
     payload: PayrollStatutoryEvidencePayload,
@@ -6529,6 +9397,12 @@ export const payrollApi = {
       payload,
     ).then(response => response.data.evidence),
   /** Náhled hromadného doplnění výchozí zákonné evidence; `employee_ids: null` = osoby běhu za měsíc. */
+  payoutDefaultsPreview: (employeeIds: number[] | null) =>
+    api.post<{ people: PayrollPayoutDefaultsPreviewRow[], truncated?: boolean }>('/payroll/payout-rules/defaults/preview', { employee_ids: employeeIds })
+      .then(response => ({ people: response.data.people, truncated: response.data.truncated === true })),
+  payoutDefaultsApply: (employeeIds: number[]) =>
+    api.post<PayrollPayoutDefaultsBulkResult>('/payroll/payout-rules/defaults/apply', { employee_ids: employeeIds })
+      .then(response => response.data),
   statutoryBulkDefaultsPreview: (payload: { effective_on: string, employee_ids?: number[] | null }) =>
     api.post<{ preview: PayrollStatutoryBulkPreview }>(
       '/payroll/statutory-evidence/bulk-defaults/preview',
@@ -6537,6 +9411,28 @@ export const payrollApi = {
   statutoryBulkDefaultsApply: (payload: PayrollStatutoryBulkApplyPayload) =>
     api.post<{ result: PayrollStatutoryBulkResult }>(
       '/payroll/statutory-evidence/bulk-defaults/apply',
+      payload,
+    ).then(response => response.data.result),
+  /** Osoby s trvajícím vztahem v měsíci, které nemají zdravotní pojišťovnu. */
+  healthInsurerBulkPreview: (periodStart: string) =>
+    api.post<{ preview: PayrollHealthInsurerBulkPreview }>(
+      '/payroll/statutory-evidence/health-insurer-bulk/preview',
+      { period_start: periodStart },
+    ).then(response => response.data.preview),
+  healthInsurerBulkApply: (assignments: PayrollHealthInsurerAssignment[]) =>
+    api.post<{ result: PayrollHealthInsurerBulkResult }>(
+      '/payroll/statutory-evidence/health-insurer-bulk/apply',
+      { assignments },
+    ).then(response => response.data.result),
+  /** Náhled hromadného zápisu podepsaných prohlášení; `employee_ids: null` = osoby se vztahem v roce. */
+  declarationSignBulkPreview: (payload: { year: number, signed_on: string, employee_ids?: number[] | null }) =>
+    api.post<{ preview: PayrollDeclarationSignPreview }>(
+      '/payroll/statutory-evidence/declaration-signed-bulk/preview',
+      payload,
+    ).then(response => response.data.preview),
+  declarationSignBulkApply: (payload: { year: number, signed_on: string, employee_ids: number[] }) =>
+    api.post<{ result: PayrollDeclarationSignResult }>(
+      '/payroll/statutory-evidence/declaration-signed-bulk/apply',
       payload,
     ).then(response => response.data.result),
   /** Náhled hromadného doplnění místa výkonu práce pro JMHZ; `employment_ids: null` = všechny vztahy. */
@@ -6554,6 +9450,40 @@ export const payrollApi = {
     api.post<{ result: PayrollWorkplaceBulkResult }>(
       '/payroll/employments/workplace-bulk/apply',
       payload,
+    ).then(response => response.data.result),
+  /** Náhled hromadné úpravy podmínek vztahů měsíce; nic nezapisuje. */
+  termsBulkPreview: (payload: {
+    period_start: string
+    relation_type?: PayrollRelationType | null
+    employment_ids?: number[] | null
+  }) =>
+    api.post<{ preview: PayrollTermsBulkPreview }>(
+      '/payroll/employments/terms-bulk/preview',
+      payload,
+    ).then(response => response.data.preview),
+  termsBulkApply: (payload: {
+    period_start: string
+    mode: PayrollTermsBulkMode
+    changes: PayrollTermsBulkChanges
+    employment_ids: number[]
+  }) =>
+    api.post<{ result: PayrollTermsBulkResult }>(
+      '/payroll/employments/terms-bulk/apply',
+      payload,
+    ).then(response => response.data.result),
+  /** Náhled hromadného ukončení skončených dohod a archivace; nic nezapisuje. */
+  bulkClosurePreview: (payload: { inactivity_months?: number, archive_after_months?: number, period?: string } = {}) =>
+    api.post<{ preview: PayrollBulkClosurePreview }>(
+      '/payroll/employments/bulk-closure/preview',
+      payload,
+    ).then(response => response.data.preview),
+  bulkClosureApply: (
+    items: PayrollBulkClosureCommand[],
+    criteria: { inactivity_months: number, archive_after_months: number },
+  ) =>
+    api.post<{ result: PayrollBulkClosureResult }>(
+      '/payroll/employments/bulk-closure/apply',
+      { items, ...criteria },
     ).then(response => response.data.result),
   foreignPermits: (employeeId: number, asOf?: string) =>
     api.get<{ permits: PayrollForeignPermitView }>(
@@ -6573,6 +9503,69 @@ export const payrollApi = {
       `/payroll/people/${employeeId}/foreign-permits`,
       { id: permitId, delete: true },
     ).then(response => response.data.permits),
+  /** Žádosti o potvrzení o zdanitelných příjmech (§ 38j odst. 3 ZDP). */
+  taxableIncomeRequests: (employeeId: number) =>
+    api.get<{ requests: PayrollTaxableIncomeRequest[] }>(
+      `/payroll/people/${employeeId}/taxable-income-requests`,
+    ).then(response => response.data.requests),
+  createTaxableIncomeRequest: (employeeId: number, payload: PayrollTaxableIncomeRequestPayload) =>
+    api.post<{ requests: PayrollTaxableIncomeRequest[] }>(
+      `/payroll/people/${employeeId}/taxable-income-requests`,
+      payload,
+    ).then(response => response.data.requests),
+  completeTaxableIncomeRequest: (employeeId: number, requestId: number, completedOn: string) =>
+    api.post<{ requests: PayrollTaxableIncomeRequest[] }>(
+      `/payroll/people/${employeeId}/taxable-income-requests`,
+      { id: requestId, complete: true, completed_on: completedOn },
+    ).then(response => response.data.requests),
+  deleteTaxableIncomeRequest: (employeeId: number, requestId: number) =>
+    api.post<{ requests: PayrollTaxableIncomeRequest[] }>(
+      `/payroll/people/${employeeId}/taxable-income-requests`,
+      { id: requestId, delete: true },
+    ).then(response => response.data.requests),
+  /** Výzvy a žádosti v důchodovém pojištění u osoby. */
+  pensionRequests: (employeeId: number) =>
+    api.get<{ requests: PayrollPensionRequest[] }>(
+      `/payroll/people/${employeeId}/pension-requests`,
+    ).then(response => response.data.requests),
+  createPensionRequest: (employeeId: number, payload: PayrollPensionRequestPayload) =>
+    api.post<{ requests: PayrollPensionRequest[] }>(
+      `/payroll/people/${employeeId}/pension-requests`,
+      payload,
+    ).then(response => response.data.requests),
+  completePensionRequest: (employeeId: number, requestId: number, completedOn: string, reference: string | null) =>
+    api.post<{ requests: PayrollPensionRequest[] }>(
+      `/payroll/people/${employeeId}/pension-requests`,
+      { id: requestId, complete: true, completed_on: completedOn, completion_reference: reference },
+    ).then(response => response.data.requests),
+  recordPensionRequestCopy: (employeeId: number, requestId: number, deliveredOn: string) =>
+    api.post<{ requests: PayrollPensionRequest[] }>(
+      `/payroll/people/${employeeId}/pension-requests`,
+      { id: requestId, copy_delivered: true, copy_delivered_on: deliveredOn },
+    ).then(response => response.data.requests),
+  deletePensionRequest: (employeeId: number, requestId: number) =>
+    api.post<{ requests: PayrollPensionRequest[] }>(
+      `/payroll/people/${employeeId}/pension-requests`,
+      { id: requestId, delete: true },
+    ).then(response => response.data.requests),
+  /** Potvrzení o době důchodového pojištění v roce (§ 42) jako PDF ke stažení. */
+  downloadPensionInsuranceCertificate: async (employeeId: number, requestId: number): Promise<void> => {
+    const response = await api.get<Blob>(
+      `/payroll/people/${employeeId}/pension-requests/${requestId}/certificate`,
+      { responseType: 'blob' },
+    )
+    const objectUrl = URL.createObjectURL(response.data)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = `potvrzeni-doba-duchodoveho-pojisteni-${requestId}.pdf`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      URL.revokeObjectURL(objectUrl)
+    }
+  },
     /** Počáteční stavy zákonných kumulací za rok — úhrny z předchozího zpracování. */
   statutoryOpenings: (employeeId: number, year: number) =>
     api.get<{ openings: PayrollOpeningBalances }>(
@@ -6587,12 +9580,61 @@ export const payrollApi = {
       `/payroll/people/${employeeId}/statutory-openings`,
       payload,
     ).then(response => response.data.openings),
+  /**
+   * Tabulkový import počátečních stavů za CELOU firmu. Soubor nese sloupec
+   * `employee_id`, takže jeden převod vyřídí všechny převzaté zaměstnance.
+   */
+  previewStatutoryOpeningImport: (payload: PayrollOpeningImportPayload) =>
+    api.post<{ preview: PayrollOpeningImportPreview }>(
+      '/payroll/statutory-openings/import/preview',
+      payload,
+    ).then(response => response.data.preview),
+  applyStatutoryOpeningImport: (payload: PayrollOpeningImportPayload) =>
+    api.post<{ import: PayrollOpeningImportResult }>(
+      '/payroll/statutory-openings/import/apply',
+      payload,
+    ).then(response => response.data.import),
+  statutoryOpeningImportTemplate: () =>
+    api.get<Blob>('/payroll/statutory-openings/import/template', { responseType: 'blob' })
+      .then(response => response.data),
   /** Označení vztahu pro import docházky — párovací klíč CSV, ne údaj o vztahu. */
   renameEmployment: (employmentId: number, rowVersion: number, code: string) =>
     api.patch<{ employment: PayrollEmployment }>(
       `/payroll/employments/${employmentId}/code`,
       { row_version: rowVersion, code },
     ).then(response => response.data.employment),
+  /** Oprava druhu vztahu založeného s nesprávným druhem (např. importem registrace). */
+  changeEmploymentRelationType: (
+    employmentId: number,
+    rowVersion: number,
+    relationType: PayrollRelationType,
+    note: string | null,
+  ) =>
+    api.patch<{ employment: PayrollEmployment, warnings: Array<{ code: string, message: string }> }>(
+      `/payroll/employments/${employmentId}/relation-type`,
+      { row_version: rowVersion, relation_type: relationType, note },
+    ).then(response => response.data),
+  /**
+   * Sloučení vztahu do jiného vztahu téže osoby: data se přesunou k cíli
+   * a tento vztah se smaže. Vrací cílový vztah a varování ze serveru.
+   */
+  mergeEmployment: (
+    employmentId: number,
+    rowVersion: number,
+    target: { id: number, row_version: number },
+    adoptTerms: boolean,
+    note: string | null,
+  ) =>
+    api.post<{ employment: PayrollEmployment, warnings: Array<{ code: string, message: string }>, merged_employment_id: number }>(
+      `/payroll/employments/${employmentId}/merge-into`,
+      {
+        row_version: rowVersion,
+        target_employment_id: target.id,
+        target_row_version: target.row_version,
+        adopt_terms: adoptTerms,
+        note,
+      },
+    ).then(response => response.data),
   setEmploymentMealEntitlementBasis: (
     employmentId: number,
     rowVersion: number,
@@ -6601,6 +9643,18 @@ export const payrollApi = {
     api.patch<{ employment: PayrollEmployment }>(
       `/payroll/employments/${employmentId}/meal-entitlement-basis`,
       { row_version: rowVersion, meal_entitlement_basis: mealEntitlementBasis },
+    ).then(response => response.data.employment),
+  /** Člen orgánu je zároveň společníkem: odměna za výkon funkce proti 366, ne 331. */
+  setEmploymentStatutoryPartner: (employmentId: number, rowVersion: number, statutoryPartner: boolean) =>
+    api.patch<{ employment: PayrollEmployment }>(
+      `/payroll/employments/${employmentId}/statutory-partner`,
+      { row_version: rowVersion, statutory_partner: statutoryPartner },
+    ).then(response => response.data.employment),
+  /** Nástup odhadnutý z hlášení je ověřený a platí beze změny. */
+  confirmEmploymentStart: (employmentId: number, rowVersion: number) =>
+    api.post<{ employment: PayrollEmployment }>(
+      `/payroll/employments/${employmentId}/start-confirmation`,
+      { row_version: rowVersion },
     ).then(response => response.data.employment),
   savePersonProfile: (id: number, payload: PayrollPersonProfilePayload) =>
     api.put<{ profile: PayrollPersonProfile }>(`/payroll/people/${id}/profile`, payload)
@@ -6722,35 +9776,44 @@ export const payrollApi = {
       `/payroll/people/${personId}/payout-rules/apply-defaults`,
     ).then(response => response.data),
   createEmployment: (personId: number, payload: PayrollEmploymentCreatePayload) =>
-    api.post<{ employment: PayrollEmployment }>(`/payroll/people/${personId}/employments`, payload)
-      .then(response => response.data.employment),
+    api.post<{ employment: PayrollEmployment; warnings?: PayrollEmploymentSaveWarning[]; reused?: boolean; extended_to?: string | null }>(`/payroll/people/${personId}/employments`, payload)
+      // `reused` = server místo nové DPP použil otevřenou dohodu osoby.
+      .then(response => ({
+        ...employmentSaveResult(response.data),
+        reused: response.data.reused === true,
+        extended_to: response.data.extended_to ?? null,
+      })),
   // Mzda smí jet i s novou verzí podmínek — „od září bereš víc" je jedna
   // změna, ne dvě. Klíč je volitelný: kdo ho nepošle, mzdy se nedotkne.
+  remunerationOptions: (effectiveFrom: string) =>
+    api.get<{ minimum_hourly_40h_minor: number | null; ruleset_id: string | null }>(
+      '/payroll/employments/remuneration-options', { params: { effective_from: effectiveFrom } },
+    ).then(response => response.data),
   addEmploymentTerms: (
     employmentId: number,
     rowVersion: number,
-    payload: PayrollEmploymentTermsPayload & { monthly_gross_minor?: number | null },
+    payload: PayrollEmploymentTermsPayload & { monthly_gross_minor?: number | null; end_recurring_base?: boolean },
   ) =>
-    api.put<{ employment: PayrollEmployment }>(`/payroll/employments/${employmentId}/terms`, {
+    api.put<{ employment: PayrollEmployment; warnings?: PayrollEmploymentSaveWarning[] }>(`/payroll/employments/${employmentId}/terms`, {
       row_version: rowVersion,
       ...payload,
-    }).then(response => response.data.employment),
+    }).then(response => employmentSaveResult(response.data)),
   /**
    * OPRAVA platné verze podmínek — přepis na místě, bez nové verze.
    *
-   * `effective_from` se neposílá schválně: účinnost je vlastnost opravované
-   * verze, ne údaj, kterým by šlo z formuláře hnout. Server si ji doplní
-   * z uložené hodnoty.
+   * `effective_from` se běžně neposílá: účinnost je vlastnost opravované
+   * verze a server si ji doplní z uložené hodnoty. Posune se jen výslovnou
+   * opravou (`correct_effective_from: true`).
    */
   correctEmploymentTerms: (
     employmentId: number,
     rowVersion: number,
     payload: PayrollEmploymentTermsCorrectionPayload,
   ) =>
-    api.patch<{ employment: PayrollEmployment }>(
+    api.patch<{ employment: PayrollEmployment; warnings?: PayrollEmploymentSaveWarning[] }>(
       `/payroll/employments/${employmentId}/terms/current`,
       { row_version: rowVersion, ...payload },
-    ).then(response => response.data.employment),
+    ).then(response => employmentSaveResult(response.data)),
   employmentJmhzEvidenceOptions: () =>
     api.get<{ options: PayrollEmploymentJmhzEvidenceOptions }>(
       '/payroll/jmhz/employment-evidence-options',
@@ -6763,10 +9826,10 @@ export const payrollApi = {
   // Hledání v CZ-ISCO běží na serveru — číselník má skoro dva tisíce položek
   // a do bundlu nepatří. Dotaz kratší než dva znaky vrátí 422, volající ho
   // proto vůbec nemá posílat.
-  searchCzIsco: (query: string, limit = 20) =>
+  searchCzIsco: (query: string, limit = 20, effectiveOn?: string) =>
     api.get<PayrollCzIscoSearchResult>(
       '/payroll/cz-isco',
-      { params: { q: query, limit } },
+      { params: { q: query, limit, ...(effectiveOn ? { effective_on: effectiveOn } : {}) } },
     ).then(response => response.data),
   transitionEmployment: (
     employmentId: number,
@@ -6793,7 +9856,13 @@ export const payrollApi = {
   updateEmploymentChecklist: (
     employmentId: number,
     itemKey: string,
-    payload: { row_version: number; status: PayrollChecklistStatus; note?: string | null },
+    payload: {
+      row_version: number
+      status: PayrollChecklistStatus
+      note?: string | null
+      /** Den žádosti zaměstnance — jen potvrzení o zdanitelných příjmech (§ 38j odst. 3 ZDP). */
+      requested_on?: string | null
+    },
   ) =>
     api.put<{ employment: PayrollEmployment }>(
       `/payroll/employments/${employmentId}/checklist/${itemKey}`,
@@ -6804,6 +9873,8 @@ export const payrollApi = {
       .then(response => response.data.accounts),
   employerSettings: () =>
     api.get<PayrollEmployerSettingsResponse>('/payroll/settings/employer').then(response => response.data.settings),
+  onboardingDefaults: () =>
+    api.get<PayrollOnboardingDefaults>('/payroll/onboarding-defaults').then(response => response.data),
   saveEmployerSettings: (payload: PayrollEmployerSettingsPayload) =>
     api.put<PayrollEmployerSettingsResponse>('/payroll/settings/employer', payload).then(response => response.data.settings),
   officeRegistrations: (officeId: number) =>
@@ -6883,7 +9954,7 @@ export const payrollApi = {
    */
   dispatchSubmissionBatch: (
     environment: PayrollRegzelEnvironment,
-    items: { submission_id: number; idempotency_key: string }[],
+    items: { submission_id: number; idempotency_key: string; mode?: PayrollSubmissionDispatchMode }[],
   ) =>
     api.post<PayrollSubmissionQueueBatchResult>(
       '/payroll/submissions/queue/dispatch',
@@ -6938,6 +10009,37 @@ export const payrollApi = {
       { environment, row_version: rowVersion, reason },
     ).then(response => response.data),
   /**
+   * „Zrušit přípravu" u zmrazeného, ale neodeslaného řádného měsíčního hlášení:
+   * po opravě mzdy jde hlášení připravit znovu z opravené revize. Server
+   * odmítne podání, které se už odesílalo. `confirm_not_sent` potvrzuje, že
+   * hlášení neodešlo ani ručně přes ePortál; `reason` jde do auditní stopy.
+   */
+  withdrawUnsentSubmissionInQueue: (
+    environment: PayrollRegzelEnvironment,
+    submissionId: number,
+    rowVersion: number,
+    reason: string,
+  ) =>
+    api.post<{ submission: { id: number; status: string; row_version: number } }>(
+      `/payroll/submissions/queue/${submissionId}/withdraw`,
+      { environment, row_version: rowVersion, reason, confirm_not_sent: true },
+    ).then(response => response.data),
+  /**
+   * Výslovné potvrzení opakování u podání „možná doručeno" (požadavek odešel,
+   * odpověď nedorazila). Samo nic neodesílá, jen uvolní odeslání se stejným
+   * GUID. Server ho odmítne, pokud je k podání načtený protokol se stejným
+   * GUID (originál je u ČSSZ). `reason` je povinný a jde do ledgeru.
+   */
+  confirmSubmissionRetry: (
+    environment: PayrollRegzelEnvironment,
+    submissionId: number,
+    reason: string,
+  ) =>
+    api.post<PayrollSubmissionRetryConfirmation>(
+      `/payroll/submissions/queue/${submissionId}/confirm-retry`,
+      { environment, reason },
+    ).then(response => response.data),
+  /**
    * Potvrdí, že je povinnost vyřízená, protože od úřadu už nic nepřijde.
    *
    * Zdravotní pojišťovna na přehled o platbě pojistného neodpovídá ničím, co
@@ -6978,14 +10080,57 @@ export const payrollApi = {
       `/payroll/submissions/${submissionId}/filed-externally`,
       { environment, row_version: rowVersion, filed_on: filedOn, note },
     ).then(response => response.data),
+  /** Smí se podání ručně označit za přijaté a co se už ručně potvrdilo. */
+  submissionManualAcceptance: (
+    environment: PayrollRegzelEnvironment,
+    submissionId: number,
+  ) =>
+    api.get<PayrollSubmissionManualAcceptanceOverview>(
+      `/payroll/submissions/${submissionId}/manual-acceptance`,
+      { params: { environment } },
+    ).then(response => response.data),
+  /**
+   * Ruční označení podání za přijaté podle aplikace úřadu. Podání přejde na
+   * přijaté se všemi následky, ale zůstává poznat, že to tvrdí člověk:
+   * pozdější ověřený protokol má přednost a rozpor se ukáže jako nález.
+   */
+  acceptSubmissionManually: (
+    environment: PayrollRegzelEnvironment,
+    submissionId: number,
+    input: PayrollSubmissionManualAcceptanceInput,
+  ) => {
+    const fd = new FormData()
+    fd.append('environment', environment)
+    fd.append('row_version', String(input.rowVersion))
+    fd.append('variant', input.variant)
+    fd.append('note', input.note)
+    if (input.acceptedOn) fd.append('accepted_on', input.acceptedOn)
+    if (input.attachment) fd.append('file', input.attachment)
+    return api.post<PayrollSubmissionManualAcceptanceResult>(
+      `/payroll/submissions/${submissionId}/manual-acceptance`,
+      fd,
+      {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+          'Idempotency-Key': input.idempotencyKey,
+        },
+      },
+    ).then(response => response.data)
+  },
   /**
    * Jeden měsíční přehled: co se za zvolené období generuje/odesílá, kam,
    * jakou cestou, do kdy a co s tím — přes VŠECHNY agendy i to, co appka
    * jen počítá nebo drží jako úkol bez podání (viz {@see PayrollMonthlyChecklistItem}).
    */
-  monthlyChecklist: (environment: PayrollRegzelEnvironment, period: string) =>
+  monthGuide: (period: string, environment: PayrollRegzelEnvironment = 'production', signal?: AbortSignal) =>
+    api.get<PayrollMonthGuideResponse>('/payroll/month-guide', {
+      params: { period, environment },
+      signal,
+    }).then(response => response.data),
+  monthlyChecklist: (environment: PayrollRegzelEnvironment, period: string, signal?: AbortSignal) =>
     api.get<PayrollMonthlyChecklistResponse>('/payroll/submissions/monthly-checklist', {
       params: { environment, period },
+      signal,
     }).then(response => response.data),
   /**
    * Připraví JEDNU povinnost z přehledu — podání za tu agendu, to období
@@ -7178,10 +10323,38 @@ export const payrollApi = {
     `/payroll/jmhz/identities/${employmentId}`,
     payload,
   ).then(response => response.data.assigned),
+  /**
+   * Odkrytí plné hodnoty OIČ / ID PPV. Maska stačí na „je to vyplněné", ale ne
+   * na porovnání s protokolem ČSSZ — a jediná dřívější cesta k hodnotě vedla
+   * přes „Opravit", které ji přepíše.
+   *
+   * `reason` je povinný (10–500 znaků) a jde do auditní stopy. Kartě stačí
+   * konstantní důvod: kdo se dívá a kdy, plyne ze záznamu, a dialog na každé
+   * nahlédnutí by z běžné kontroly udělal obřad.
+   */
+  revealJmhzIdentity: (
+    employmentId: number,
+    environment: PayrollRegzelEnvironment,
+    onDate: string,
+  ) => api.post<{ reveal: PayrollJmhzIdentityReveal }>(
+    `/payroll/jmhz/identities/${employmentId}/reveal`,
+    {
+      environment,
+      on_date: onDate,
+      reason: 'Zobrazení identifikátorů ČSSZ na kartě pracovního vztahu',
+    },
+  ).then(response => response.data.reveal),
+  /**
+   * `ozpWage` jen u vztahu s podporou zaměstnávání OZP (IN28): datum úhrady
+   * mzdy včetně pojistného (10347) a výplata v hotovosti (10348). Srážky
+   * 10349 až 10353 server odvodí ze zmrazené revize.
+   */
   confirmJmhzOrdinaryEvidence: (
     revisionId: number,
     employmentId: number,
     idempotencyKey: string,
+    ozpWage?: PayrollJmhzOzpWageInput,
+    riskShiftCount?: number,
   ) => api.post<PayrollJmhzOrdinaryEvidence>(
     `/payroll/submissions/jmhz-ordinary-evidence/${revisionId}/${employmentId}`,
     {
@@ -7189,17 +10362,19 @@ export const payrollApi = {
         reportable_wage_deductions_recorded: false,
         employee_social_discount_claimed: false,
         specific_legal_fact_occurred: false,
-        ozp_employment_support_claimed: false,
+        ozp_employment_support_claimed: ozpWage !== undefined,
         deep_mining_work_occurred: false,
       },
       evidence_confirmed: true,
+      ...(ozpWage === undefined ? {} : { ozp_wage: ozpWage }),
+      ...(riskShiftCount === undefined ? {} : { risk_shift_count: riskShiftCount }),
     },
     { headers: { 'Idempotency-Key': idempotencyKey } },
   ).then(response => response.data),
   freezeJmhzPreparation: (
     revisionId: number,
     idempotencyKey: string,
-    environment: 'test' | 'production' = 'test',
+    environment: 'test' | 'production' = 'production',
   ) => api.post<PayrollJmhzPreparation>(
     `/payroll/submissions/jmhz-preparation/${revisionId}`,
     { environment },
@@ -7207,7 +10382,7 @@ export const payrollApi = {
   ).then(response => response.data),
   jmhzXmlDryRun: (
     preparationId: number,
-    environment: 'test' | 'production' = 'test',
+    environment: 'test' | 'production' = 'production',
     officeId?: number | null,
   ) => api.get<PayrollJmhzXmlDryRun>(
     `/payroll/submissions/jmhz-xml-dry-run/${preparationId}`,
@@ -7217,34 +10392,150 @@ export const payrollApi = {
         : { environment, office: officeId },
     },
   ).then(response => response.data),
+  /**
+   * `confirmLateDiscount`: účetní vědomě potvrdila varování kontroly 290
+   * (hlášení po splatnosti se slevou na pojistném). Bez potvrzení server
+   * vrátí 409 s kódem {@link PAYROLL_JMHZ_LATE_DISCOUNT_CONFIRMATION}.
+   */
   freezeJmhzSubmission: (
     preparationId: number,
     obligationId: number | null,
     environment: PayrollJmhzTransportEnvironment,
     officeId?: number | null,
+    confirmLateDiscount = false,
+    confirmRegistrationSettling = false,
   ) => api.post<PayrollJmhzFrozenSubmission>(
     `/payroll/submissions/jmhz-freeze/${preparationId}`,
     {
       environment,
       ...(obligationId == null ? {} : { obligation_id: obligationId }),
       ...(officeId == null ? {} : { office: officeId }),
+      ...(confirmLateDiscount ? { confirm_late_discount: true } : {}),
+      ...(confirmRegistrationSettling ? { confirm_registration_settling: true } : {}),
     },
+  ).then(response => response.data),
+  /** Odložení vztahů z řádného hlášení za mzdový běh revize. */
+  jmhzDeferrals: (
+    revisionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.get<PayrollJmhzDeferralList>(
+    '/payroll/submissions/jmhz-deferrals',
+    { params: { revision: revisionId, environment } },
+  ).then(response => response.data),
+  /**
+   * Odloží blokovaný vztah (a s ním souběžné vztahy téže osoby v registraci)
+   * z řádného hlášení. Důvod je povinný a jde do auditní stopy.
+   */
+  deferJmhzEmployment: (input: {
+    environment: PayrollJmhzTransportEnvironment
+    preparationId: number
+    employmentId: number
+    officeId?: number | null
+    reason: string
+  }) => api.post<PayrollJmhzDeferralCreated>(
+    '/payroll/submissions/jmhz-deferrals',
+    {
+      environment: input.environment,
+      preparation_id: input.preparationId,
+      employment_id: input.employmentId,
+      ...(input.officeId == null ? {} : { office: input.officeId }),
+      reason: input.reason,
+    },
+  ).then(response => response.data),
+  revokeJmhzDeferral: (
+    deferralId: number,
+    rowVersion: number,
+    reason: string,
+  ) => api.post<{ revoked_ids: number[], employee_id: number, source_revision_id: number }>(
+    `/payroll/submissions/jmhz-deferrals/${deferralId}/revoke`,
+    { row_version: rowVersion, reason },
+  ).then(response => response.data),
+  /** Odloží jedním důvodem všechny dotčené osoby přípravy (nebo zadané vztahy). */
+  deferJmhzEmployments: (input: {
+    environment: PayrollJmhzTransportEnvironment
+    preparationId: number
+    officeId?: number | null
+    employmentIds?: number[] | null
+    reason: string
+  }) => api.post<PayrollJmhzBulkDeferral>(
+    '/payroll/submissions/jmhz-deferrals/bulk',
+    {
+      environment: input.environment,
+      preparation_id: input.preparationId,
+      ...(input.officeId == null ? {} : { office: input.officeId }),
+      ...(input.employmentIds == null ? {} : { employment_ids: input.employmentIds }),
+      reason: input.reason,
+    },
+  ).then(response => response.data),
+  /** Převezme trvající odložení starší revize do revize přípravy. */
+  carryOverJmhzDeferrals: (input: {
+    environment: PayrollJmhzTransportEnvironment
+    preparationId: number
+    officeId?: number | null
+  }) => api.post<PayrollJmhzDeferralCarryOver>(
+    '/payroll/submissions/jmhz-deferrals/carry-over',
+    {
+      environment: input.environment,
+      preparation_id: input.preparationId,
+      ...(input.officeId == null ? {} : { office: input.officeId }),
+    },
+  ).then(response => response.data),
+  /** Doplní všechny odložené vztahy jedním opravným hlášením za registraci. */
+  completeAllJmhzDeferrals: (
+    revisionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.post<PayrollJmhzDeferralCompleteAll>(
+    '/payroll/submissions/jmhz-deferrals/complete-all',
+    { revision: revisionId, environment },
+  ).then(response => response.data),
+  /** Doplní formulář odloženého vztahu opravným hlášením (jen zmrazí). */
+  completeJmhzDeferral: (
+    deferralId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.post<PayrollJmhzCorrectiveSubmission & { preparation_id: number, completed_employment_ids: number[] }>(
+    `/payroll/submissions/jmhz-deferrals/${deferralId}/complete`,
+    { environment },
   ).then(response => response.data),
   previewEmploymentRegistration: (
     employmentId: number,
-    environment: 'test' | 'production' = 'test',
+    environment: 'test' | 'production' = 'production',
     eventId?: number | null,
+    mode: PayrollRegistrationMode = 'auto',
+    options: PayrollRegistrationOptions = {},
   ) => api.get<PayrollRegistrationPreview>(
     `/payroll/submissions/registration/${employmentId}`,
-    { params: { environment, ...(eventId == null ? {} : { event_id: eventId }) } },
+    {
+      params: {
+        environment,
+        ...(eventId == null ? {} : { event_id: eventId }),
+        ...(mode === 'full' ? { registration_mode: 'full' } : {}),
+        ...(options.startNotKnownInAdvance === true ? { start_not_known_in_advance: true } : {}),
+      },
+    },
   ).then(response => response.data),
+  /** Živá přihláška vztahu (P1/A1) po načtení karty; `null` = žádná není. */
+  currentEmploymentRegistration: (
+    employmentId: number,
+    environment: 'test' | 'production' = 'production',
+  ) => api.get<{ submission: PayrollRegistrationCurrent | null }>(
+    `/payroll/submissions/registration/${employmentId}/current`,
+    { params: { environment } },
+  ).then(response => response.data.submission),
   prepareEmploymentRegistration: (
     employmentId: number,
-    environment: 'test' | 'production' = 'test',
+    environment: 'test' | 'production' = 'production',
     eventId?: number | null,
+    mode: PayrollRegistrationMode = 'auto',
+    options: PayrollRegistrationOptions = {},
   ) => api.post<PayrollRegistrationSubmission>(
     `/payroll/submissions/registration/${employmentId}`,
-    { environment, ...(eventId == null ? {} : { event_id: eventId }) },
+    {
+      environment,
+      ...(eventId == null ? {} : { event_id: eventId }),
+      ...(mode === 'full' ? { registration_mode: 'full' } : {}),
+      ...(options.startNotKnownInAdvance === true ? { start_not_known_in_advance: true } : {}),
+      ...(options.replacesSubmissionId == null ? {} : { replaces_submission_id: options.replacesSubmissionId }),
+    },
   ).then(response => response.data),
   employmentRegistrationA1Profile: (
     employmentId: number,
@@ -7290,31 +10581,39 @@ export const payrollApi = {
    */
   detectEmploymentRegistrationChanges: (
     employmentId: number,
-    environment: PayrollJmhzTransportEnvironment = 'test',
+    environment: PayrollJmhzTransportEnvironment = 'production',
   ) => api.post<PayrollRegistrationChangeDetection>(
     `/payroll/submissions/registration/${employmentId}/changes`,
     { environment },
   ).then(response => response.data),
+  /**
+   * Ohlásí navrženou změnu. `effectiveOn` (volitelné) přepíše navrženou
+   * platnost změny; osmidenní lhůta tím nehne, běží ode dne zjištění.
+   */
   fileEmploymentRegistrationChange: (
     employmentId: number,
     proposalId: number,
-    environment: PayrollJmhzTransportEnvironment = 'test',
+    environment: PayrollJmhzTransportEnvironment = 'production',
+    effectiveOn?: string | null,
   ) => api.post<{ event: PayrollRegistrationEvent; proposal_id: number }>(
     `/payroll/submissions/registration/${employmentId}/changes/${proposalId}/file`,
-    { environment },
+    {
+      environment,
+      ...(effectiveOn ? { effective_on: effectiveOn } : {}),
+    },
   ).then(response => response.data),
   dismissEmploymentRegistrationChange: (
     employmentId: number,
     proposalId: number,
     note: string,
-    environment: PayrollJmhzTransportEnvironment = 'test',
+    environment: PayrollJmhzTransportEnvironment = 'production',
   ) => api.post<{ proposal_id: number; status: string }>(
     `/payroll/submissions/registration/${employmentId}/changes/${proposalId}/dismiss`,
     { environment, note },
   ).then(response => response.data),
   employmentRegistrationEvents: (
     employmentId: number,
-    environment: PayrollJmhzTransportEnvironment = 'test',
+    environment: PayrollJmhzTransportEnvironment = 'production',
   ) => api.get<{ items: PayrollRegistrationEvent[] }>(
     `/payroll/submissions/registration/${employmentId}/events`,
     { params: { environment } },
@@ -7324,6 +10623,44 @@ export const payrollApi = {
     payload: PayrollRegistrationEventInput,
   ) => api.post<PayrollRegistrationEvent>(
     `/payroll/submissions/registration/${employmentId}/events`,
+    payload,
+  ).then(response => response.data),
+  registrationCompletionCandidates: (
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.get<PayrollRegistrationCompletionCandidates>(
+    '/payroll/submissions/registration-completion',
+    { params: { environment } },
+  ).then(response => response.data),
+  completeRegistrationProfiles: (payload: {
+    environment: PayrollJmhzTransportEnvironment
+    employment_ids: number[]
+    completion: 'full' | 'minimal'
+    effective_on?: string
+  }) => api.post<PayrollRegistrationCompletionResult>(
+    '/payroll/submissions/registration-completion',
+    payload,
+  ).then(response => response.data),
+  registrationA1Candidates: (
+    environment: PayrollJmhzTransportEnvironment,
+    period: { from?: string, to?: string } = {},
+  ) => api.get<PayrollRegistrationA1Candidates>(
+    '/payroll/submissions/registration-a1',
+    { params: { environment, ...period } },
+  ).then(response => response.data),
+  setRegistrationA1Defaults: (payload: {
+    employment_ids: number[]
+    defaults: PayrollRegistrationA1Defaults
+    overwrite: boolean
+    split_house_number: boolean
+  }) => api.post<PayrollRegistrationA1DefaultsResult>(
+    '/payroll/submissions/registration-a1/defaults',
+    payload,
+  ).then(response => response.data),
+  prepareRegistrationA1Batch: (payload: {
+    environment: PayrollJmhzTransportEnvironment
+    employment_ids: number[]
+  }) => api.post<PayrollRegistrationA1BatchResult>(
+    '/payroll/submissions/registration-a1',
     payload,
   ).then(response => response.data),
   sendEmploymentRegistrationTransport: (
@@ -7364,6 +10701,41 @@ export const payrollApi = {
     `/payroll/submissions/registration-transport/${attemptId}/close`,
     { environment },
   ).then(response => response.data),
+  /** NEMPRI, HZUPN a OZUSPOJ přes VREP; výsledek se zjišťuje ručně. */
+  sendCsszFormTransport: (
+    submissionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+    idempotencyKey: string,
+  ) => api.post<PayrollCsszFormTransportResult>(
+    `/payroll/submissions/cssz-form-transport/${submissionId}`,
+    { environment },
+    { headers: { 'Idempotency-Key': idempotencyKey } },
+  ).then(response => response.data),
+  csszFormTransportStatus: (
+    submissionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.get<PayrollCsszFormTransportStatus>(
+    `/payroll/submissions/cssz-form-transport/${submissionId}`,
+    { params: { environment } },
+  ).then(response => response.data),
+  pollCsszFormTransportAttempt: (
+    attemptId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.post<PayrollCsszFormTransportPoll>(
+    `/payroll/submissions/cssz-form-transport/${attemptId}/poll`,
+    { environment },
+  ).then(response => response.data),
+  closeCsszFormTransportAttempt: (
+    attemptId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.post<{
+    closed: boolean
+    already_closed: boolean
+    attempt: PayrollJmhzTransportAttempt
+  }>(
+    `/payroll/submissions/cssz-form-transport/${attemptId}/close`,
+    { environment },
+  ).then(response => response.data),
   downloadJmhzPvpojPreview: async (
     preview: PayrollJmhzPvpojPreview,
   ): Promise<void> => {
@@ -7391,6 +10763,8 @@ export const payrollApi = {
   healthPaymentOverviews: (revisionId: number) =>
     api.get<{
       items: PayrollHealthPaymentOverview[]
+      /** Pojišťovny, jejichž přehled nešel sestavit; přehledy ostatních se vypíšou dál. */
+      failures?: Array<{ insurer_code: string; code: string; message: string }>
       electronic_submission: {
         direct_portal: { supported: false; reason_code: string }
         isds: {
@@ -7447,14 +10821,52 @@ export const payrollApi = {
     year: number
     environment: PayrollRegzelEnvironment
     excluded_days_confirmed: boolean
-    deducted_days_none: boolean
+    death_on?: string | null
     requested_by_authority: boolean
     authority_request_received_on: string | null
+    /** Lhůta uvedená ve výzvě; od roku 2027 ji neurčuje zákon, ale výzva. */
+    authority_request_due_on?: string | null
+    /** Výslovně potvrzené důchodové údaje; kód ELDP i vedení listu na nich stojí. */
+    pension_status: PayrollEldpPensionStatus
     note: string
     idempotency_key: string
+    /** Opravný evidenční list k poslednímu zmrazenému listu rozsahu. */
+    correction?: boolean
+    /** Datum vyhotovení; bez něj server vezme konec posledního zúčtovaného měsíce. */
+    prepared_on?: string | null
+    /** Výzva z evidence výzev; údaje výzvy (doručení, lhůta, úmrtí) převezme server z ní. */
+    pension_request_id?: number | null
   }) =>
     api.post<{ statement: PayrollEldpPrepared }>('/payroll/submissions/eldp', payload)
       .then(response => response.data.statement),
+  /**
+   * Stejnopis zmrazeného evidenčního listu (PDF): pro zaměstnance, nebo pro
+   * evidenci zaměstnavatele s polem pro podpis pojištěnce.
+   */
+  downloadEldpCopy: async (params: {
+    employment_id: number
+    year: number
+    environment: PayrollRegzelEnvironment
+    variant?: 'employee' | 'employer'
+  }): Promise<void> => {
+    const response = await api.get<Blob>('/payroll/submissions/eldp/copy', {
+      params,
+      responseType: 'blob',
+    })
+    const objectUrl = URL.createObjectURL(response.data)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = params.variant === 'employer'
+        ? `stejnopis-eldp-${params.year}-${params.employment_id}-evidence.pdf`
+        : `stejnopis-eldp-${params.year}-${params.employment_id}.pdf`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      URL.revokeObjectURL(objectUrl)
+    }
+  },
   completeEldp: (statementId: number, payload: {
     environment: PayrollRegzelEnvironment
     expected_obligation_row_version: number
@@ -7563,6 +10975,12 @@ export const payrollApi = {
   deletePayrollDimension: (id: number) =>
     api.delete<{ deleted: boolean }>(`/payroll/settings/dimensions/${id}`)
       .then(response => response.data.deleted),
+  payrollCompanyDimensionValues: () =>
+    api.get<{ values: PayrollCompanyDimensionValue[] }>('/payroll/settings/dimensions/company-values')
+      .then(response => response.data.values),
+  dimensionCostReport: (year: number) =>
+    api.get<{ report: PayrollDimensionCostReport }>(`/payroll/reports/dimension-costs/${year}`)
+      .then(response => response.data.report),
   /**
    * Souhrn navazujících agend jednoho vztahu (rozcestník na kartě zaměstnance).
    *
@@ -7579,6 +10997,15 @@ export const payrollApi = {
       `/payroll/employments/${employmentId}/surcharge-policies`,
       { params: effectiveOn ? { effective_on: effectiveOn } : {} },
     ).then(response => response.data),
+  hourlyEvidence: (employmentId: number, period: string, offset = 0) =>
+    api.get<PayrollHourlyEvidenceResponse>(`/payroll/employments/${employmentId}/hourly-evidence`, { params: { period, offset } }).then(response => response.data),
+  saveHourlyEvidence: (employmentId: number, payload: PayrollHourlyHolidayEvidence & {
+    period: string
+    row_version: number
+    reason?: string
+    work_source_hash: string
+    premium_segments: PayrollHourlyPremiumSegment[]
+  }) => api.post<PayrollHourlyEvidenceResponse>(`/payroll/employments/${employmentId}/hourly-evidence`, payload).then(response => response.data),
   createEmploymentSurchargePolicy: (
     employmentId: number,
     payload: PayrollEmploymentSurchargePolicyPayload,
@@ -7592,6 +11019,14 @@ export const payrollApi = {
     payload: PayrollEmploymentSurchargePolicyUpdatePayload,
   ) => api.put<{ policy: PayrollEmploymentSurchargePolicy }>(
     `/payroll/employments/${employmentId}/surcharge-policies/${policyId}`,
+    payload,
+  ).then(response => response.data.policy),
+  moveEmploymentSurchargePolicyStart: (
+    employmentId: number,
+    policyId: number,
+    payload: { valid_from: string, row_version: number },
+  ) => api.post<{ policy: PayrollEmploymentSurchargePolicy }>(
+    `/payroll/employments/${employmentId}/surcharge-policies/${policyId}/valid-from`,
     payload,
   ).then(response => response.data.policy),
   closeEmploymentSurchargePolicy: (
@@ -7620,6 +11055,11 @@ export const payrollApi = {
       `/payroll/employments/${employmentId}/dimensions/${assignmentId}`,
       payload,
     ).then(response => response.data.dimension),
+  splitEmploymentDimension: (employmentId: number, payload: PayrollEmploymentDimensionSplitPayload) =>
+    api.post<{ dimensions: PayrollEmploymentDimension[] }>(
+      `/payroll/employments/${employmentId}/dimension-splits`,
+      payload,
+    ).then(response => response.data.dimensions),
   /**
    * `employeeId` zúží seznam na jednu osobu už na serveru. Zužovat načtenou
    * stránku v prohlížeči nešlo: dokument z jiné strany se tiše neprojevil.
@@ -7653,18 +11093,28 @@ export const payrollApi = {
   listAnnualSettlements: (
     year: number,
     page?: PayrollPageParams,
-    filters?: { search?: string; state?: PayrollAnnualSettlementListState },
+    filters?: { search?: string; state?: PayrollAnnualSettlementListState; employees?: number[] },
   ) =>
     api.get<PayrollAnnualSettlementList>(`/payroll/annual-settlements/${year}`, {
       params: {
         ...pageParams(page),
         ...(filters?.search ? { search: filters.search } : {}),
         ...(filters?.state && filters.state !== 'all' ? { state: filters.state } : {}),
+        ...(filters?.employees?.length ? { employees: filters.employees.join(',') } : {}),
       },
     }).then(response => response.data),
   previewAnnualSettlement: (year: number, employeeId: number) =>
     api.get<PayrollAnnualSettlementPreview>(
       `/payroll/annual-settlements/${year}/people/${employeeId}`,
+    ).then(response => response.data),
+  bulkSetAnnualSettlementRequestStatus: (
+    year: number,
+    employeeIds: number[],
+    requestStatus: 'requested' | 'not_requested',
+  ) =>
+    api.put<{ created: number, updated: number }>(
+      `/payroll/annual-settlements/${year}/requests/bulk`,
+      { employee_ids: employeeIds, request_status: requestStatus },
     ).then(response => response.data),
   saveAnnualSettlementRequest: (
     year: number,
@@ -7689,6 +11139,16 @@ export const payrollApi = {
       `/payroll/annual-settlements/${year}/people/${employeeId}/certificates`,
       { certificates },
     ).then(response => response.data.certificates),
+  /** Uloží celou sadu ročně uplatňovaných položek za rok (nezdanitelné části, sleva na manžela). */
+  saveAnnualSettlementAnnualClaims: (
+    year: number,
+    employeeId: number,
+    payload: PayrollAnnualClaimsSet,
+  ) =>
+    api.put<PayrollAnnualClaimsSet>(
+      `/payroll/annual-settlements/${year}/people/${employeeId}/annual-claims`,
+      payload,
+    ).then(response => response.data),
   /**
    * Provede roční zúčtování. Nesplněné podmínky NEJSOU chyba — vrátí se
    * `performed: false` a seznam překážek, které má obrazovka vypsat.
@@ -7757,6 +11217,24 @@ export const payrollApi = {
       {},
       { headers: { 'Idempotency-Key': idempotencyKey } },
     ).then(response => response.data),
+  /** Přehled mezd za měsíc (všichni zaměstnanci) jako PDF; nearchivuje se. */
+  downloadMonthlyOverview: async (period: string): Promise<void> => {
+    const response = await api.get<Blob>('/payroll/documents/monthly-overview', {
+      params: { period },
+      responseType: 'blob',
+    })
+    const objectUrl = URL.createObjectURL(response.data)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = `prehled-mezd-${period}.pdf`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      URL.revokeObjectURL(objectUrl)
+    }
+  },
   startPeriodExport,
   periodExportJob,
   downloadPeriodExportFile,
@@ -7788,6 +11266,64 @@ export const payrollApi = {
   employmentExitDocuments: (employmentId: number) =>
     api.get<PayrollEmploymentExitDocumentList>(
       `/payroll/employments/${employmentId}/documents/exit`,
+    ).then(response => response.data),
+  wageStatements: (employmentId: number) =>
+    api.get<PayrollWageStatementList>(
+      `/payroll/employments/${employmentId}/documents/wage-statement`,
+    ).then(response => response.data),
+  generateWageStatement: (
+    employmentId: number,
+    payload: PayrollWageStatementPayload,
+    idempotencyKey: string,
+  ) =>
+    api.post<PayrollWageStatementDocument>(
+      `/payroll/employments/${employmentId}/documents/wage-statement`,
+      payload,
+      { headers: { 'Idempotency-Key': idempotencyKey } },
+    ).then(response => response.data),
+  employmentTermination: (employmentId: number) =>
+    api.get<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination`,
+    ).then(response => response.data),
+  saveEmploymentTermination: (employmentId: number, payload: PayrollTerminationPayload) =>
+    api.put<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination`,
+      payload,
+    ).then(response => response.data),
+  settleTerminationLeave: (employmentId: number) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/leave-settlement`,
+    ).then(response => response.data),
+  reverseTerminationLeave: (employmentId: number) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/leave-settlement/reverse`,
+    ).then(response => response.data),
+  createTerminationSeverance: (employmentId: number, garnishmentMultiple?: number | null) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/severance-input`,
+      garnishmentMultiple ? { garnishment_multiple: garnishmentMultiple } : {},
+    ).then(response => response.data),
+  createTerminationWorkInjuryCompensation: (
+    employmentId: number,
+    payload: { payer: PayrollWorkInjuryCompensationPayer, paid_on: string },
+  ) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/work-injury-compensation`,
+      payload,
+    ).then(response => response.data),
+  addTerminationSurvivor: (employmentId: number, payload: PayrollTerminationSurvivorPayload) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/survivors`,
+      payload,
+    ).then(response => response.data),
+  removeTerminationSurvivor: (employmentId: number, survivorId: number) =>
+    api.delete<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/survivors/${survivorId}`,
+    ).then(response => response.data),
+  assessTerminationDeathTax: (employmentId: number, assessment: string, rowVersion: number) =>
+    api.post<PayrollTerminationOverview>(
+      `/payroll/employments/${employmentId}/termination/death-tax-assessment`,
+      { assessment, row_version: rowVersion },
     ).then(response => response.data),
   generateEmploymentCertificate: (
     employmentId: number,
@@ -7829,6 +11365,11 @@ export const payrollApi = {
     api.get<{ batch: PayrollDocumentBatch }>(
       `/payroll/documents/batches/${batchId}`,
     ).then(response => response.data.batch),
+  runDocumentBatch: (batchId: number) =>
+    api.post<{ batch: PayrollDocumentBatch }>(
+      `/payroll/documents/batches/${batchId}/run`,
+      {},
+    ).then(response => response.data.batch),
   documentBatchItems: (batchId: number, page?: PayrollPageParams) =>
     api.get<{ items: PayrollDocumentBatchItem[], total: number }>(
       `/payroll/documents/batches/${batchId}/items`,
@@ -7855,7 +11396,9 @@ export const payrollApi = {
       ? 'payroll-sheet'
       : kind === 'taxable_income_advance_certificate'
         ? 'advance'
-        : 'withholding'
+        : kind === 'annual_settlement_result'
+          ? 'annual-settlement'
+          : 'withholding'
     return api.post<{ batch: PayrollAnnualDocumentBatch }>(
       `/payroll/documents/annual-batches/${routeKind}/${year}`,
       { scope, employee_id: employeeId },
@@ -7883,7 +11426,7 @@ export const payrollApi = {
     ).then(response => response.data.item),
   /**
    * Stránka seznamu běhů. `result_snapshot` nese jen `totals` — osobní rozpad
-   * v seznamu není, ten se dotahuje přes `run()` pro jeden konkrétní běh.
+   * v seznamu není, ten stránkuje `runPeople()` pro jeden konkrétní běh.
    * Bez `limit` platí serverový výchozí strop, ne „všechno".
    */
   runsPage: (period?: string, page?: { limit?: number, offset?: number }) =>
@@ -7898,10 +11441,33 @@ export const payrollApi = {
     api.get<PayrollRunsPage>('/payroll/runs', {
       params: period ? { period } : undefined,
     }).then(response => response.data.runs),
-  /** Jeden běh i s osobním rozpadem ve `result_snapshot.people`. */
+  /** Jeden běh se souhrnem výsledku; výsledky osob nese `runPeople()`. */
   run: (runId: number) =>
     api.get<{ run: PayrollRun }>(`/payroll/runs/${runId}`)
       .then(response => response.data.run),
+  /** Stránka přehledu osob ve spočítaném běhu; řadí, hledá a stránkuje server. */
+  runPeople: (runId: number, params: {
+    limit?: number
+    offset?: number
+    sort?: PayrollRunPeopleSortKey
+    dir?: 'asc' | 'desc'
+    q?: string
+    findings?: boolean
+  } = {}) =>
+    api.get<PayrollRunPeoplePage>(`/payroll/runs/${runId}/people`, {
+      params: {
+        ...(params.limit === undefined ? {} : { limit: params.limit }),
+        ...(params.offset === undefined ? {} : { offset: params.offset }),
+        ...(params.sort === undefined ? {} : { sort: params.sort }),
+        ...(params.dir === undefined ? {} : { dir: params.dir }),
+        ...(params.q ? { q: params.q } : {}),
+        ...(params.findings ? { findings: 1 } : {}),
+      },
+    }).then(response => response.data),
+  /** Celý výsledek jedné osoby v aktuální revizi běhu (rozpad výpočtu). */
+  runPerson: (runId: number, employeeId: number) =>
+    api.get<PayrollRunPersonDetail>(`/payroll/runs/${runId}/people/${employeeId}`)
+      .then(response => response.data),
   /** Lehká auditní historie bez vstupních a výsledkových snapshotů. */
   runHistory: (runId: number) =>
     api.get<{ history: PayrollRunHistory }>(`/payroll/runs/${runId}/history`)
@@ -7928,7 +11494,13 @@ export const payrollApi = {
   commandRun: (
     runId: number,
     command: PayrollRunCommand,
-    payload: { row_version: number; reason?: string },
+    payload: {
+      row_version: number
+      reason?: string
+      payment_date?: string
+      employee_id?: number
+      employment_id?: number
+    },
     idempotencyKey: string,
   ) =>
     api.post<PayrollRunCommandResponse>(
@@ -7981,6 +11553,20 @@ export const payrollApi = {
       payload,
       { headers: { 'Idempotency-Key': idempotencyKey } },
     ).then(response => response.data),
+  /** Trvale skrytá varování firmy a kódy, které skrýt jde. */
+  listWarningSuppressions: () =>
+    api.get<PayrollWarningSuppressionList>('/payroll/warning-suppressions')
+      .then(response => response.data),
+  /**
+   * Trvalé skrytí varování. Bez `subject_ids` se skryje celý typ ve firmě,
+   * jinak jen u vyjmenovaných osob (pracovních vztahů).
+   */
+  hideWarning: (payload: { code: string, subject_ids?: number[], reason?: string | null }) =>
+    api.post<{ created: number, skipped: number }>('/payroll/warning-suppressions', payload)
+      .then(response => response.data),
+  restoreWarnings: (ids: number[]) =>
+    api.post<{ restored: number }>('/payroll/warning-suppressions/restore', { ids })
+      .then(response => response.data),
   /**
    * Stažení dokumentu, o kterém známe jen `id` a název souboru.
    *
@@ -8008,6 +11594,11 @@ export const payrollApi = {
       `/payroll/documents/${documentId}/secure-links`,
       {},
     ).then(response => response.data),
+  sendRevisionPayslips: (runId: number, revisionId: number) =>
+    api.post<PayrollRevisionPayslipDeliveryResult>(
+      `/payroll/runs/${runId}/revisions/${revisionId}/documents/secure-links`,
+      {},
+    ).then(response => response.data),
   revokeDocumentSecureLink: (documentId: number, linkId: number) =>
     api.delete<{ revoked: boolean }>(
       `/payroll/documents/${documentId}/secure-links/${linkId}`,
@@ -8017,6 +11608,8 @@ export const payrollApi = {
     incomplete = false,
     page?: PayrollPageParams,
     employmentId?: number | null,
+    /** Hledání podle jména nebo kódu vztahu. */
+    search?: string,
   ) =>
     api.get<PayrollTimeOverview>('/payroll/time/month', {
       params: {
@@ -8024,6 +11617,27 @@ export const payrollApi = {
         incomplete: incomplete ? 1 : 0,
         ...pageParams(page),
         ...(employmentId ? { employment_id: employmentId } : {}),
+        ...(search && search.trim() !== '' ? { q: search.trim() } : {}),
+      },
+    }).then(response => response.data),
+  /**
+   * Historie docházky JEDNOHO vztahu po měsících, sestupně a stránkovaně.
+   *
+   * Strop stránky je na serveru dvanáct měsíců — každý měsíc stojí několik
+   * dotazů, takže „načti celou historii" se neobjednává.
+   */
+  timeHistory: (
+    employmentId: number,
+    params?: { from?: string, to?: string, limit?: number, offset?: number, manual_summary_offset?: number },
+  ) =>
+    api.get<PayrollTimeHistory>('/payroll/time/history', {
+      params: {
+        employment_id: employmentId,
+        ...(params?.from ? { from: params.from } : {}),
+        ...(params?.to ? { to: params.to } : {}),
+        ...(params?.limit ? { limit: params.limit } : {}),
+        ...(params?.offset ? { offset: params.offset } : {}),
+        ...(params?.manual_summary_offset !== undefined ? { manual_summary_offset: params.manual_summary_offset } : {}),
       },
     }).then(response => response.data),
   saveTimeCalendar: (employmentId: number, payload: Record<string, unknown>) =>
@@ -8035,6 +11649,14 @@ export const payrollApi = {
   saveTimeEntry: (payload: PayrollTimeEntryPayload) =>
     api.post<{ entry: PayrollTimeEntry; month: PayrollTimeMonthState }>('/payroll/time/entries', payload)
       .then(response => response.data),
+  /** Zrušení chybné směny nebo záznamu času bez náhrady (oprava jde přes `supersedes_id`). */
+  cancelTimeRecord: (
+    kind: 'shifts' | 'entries',
+    id: number,
+    payload: { employment_id: number; row_version: number; month_row_version: number },
+  ) =>
+    api.post<{ month: PayrollTimeMonthState }>(`/payroll/time/${kind}/${id}/cancel`, payload)
+      .then(response => response.data),
   /**
    * Dávkové uložení buněk měsíční mřížky. `page` a `employmentId` se posílají
    * v query, aby odpověď nesla TU stránku přehledu, kterou má uživatel před
@@ -8045,6 +11667,7 @@ export const payrollApi = {
     page?: PayrollPageParams,
     employmentId?: number | null,
     incomplete = false,
+    search?: string,
   ) =>
     api.post<PayrollTimeBatchResult>('/payroll/time/entries/batch', payload, {
       params: {
@@ -8052,6 +11675,7 @@ export const payrollApi = {
         incomplete: incomplete ? 1 : 0,
         ...pageParams(page),
         ...(employmentId ? { employment_id: employmentId } : {}),
+        ...(search && search.trim() !== '' ? { q: search.trim() } : {}),
       },
     }).then(response => response.data),
   saveOvertimeConsent: (payload: {
@@ -8110,6 +11734,34 @@ export const payrollApi = {
   importTime: (payload: { period: string; format: 'csv' | 'xlsx'; original_name: string; content: string }) =>
     api.post<{ import: Record<string, unknown> }>('/payroll/time/imports', payload)
       .then(response => response.data.import),
+  restoreTimeWorkSource: (period: string, payload: {
+    employment_id: number; row_version: number; reason: string; replace_source: true; source: 'entries' | 'import_summary'
+  }) => api.post<{ month: PayrollTimeMonthState }>(`/payroll/time/months/${period}/work-source`, payload).then(response => response.data),
+  /**
+   * „Počítat ze směn": zruší neschválené mzdové vstupy z importu docházky
+   * vztahu za měsíc a přepne zdroj hodin na docházku. Schválené nebo zamčené
+   * vstupy server nezmění a odpoví 409 `import_inputs_approved`.
+   */
+  switchTimeToEntries: (period: string, payload: {
+    employment_id: number; row_version: number; reason?: string
+    /** „Zapisovat směny, částky ponechat": importované vstupy se nezruší. */
+    keep_import_inputs?: boolean
+    /** Publikované směny měsíce se převezmou jako odpracovaný čas. */
+    take_over_shifts?: boolean
+  }) =>
+    api.post<{ month: PayrollTimeMonthState; changed: boolean; cancelled_input_ids: number[]; created_entry_ids?: number[] }>(
+      `/payroll/time/months/${period}/switch-to-entries`, payload,
+    ).then(response => response.data),
+  saveManualTimeSummary: (period: string, payload: PayrollManualTimeSummaryPayload) =>
+    api.post<{ month: PayrollTimeMonthState; manual_summary: PayrollManualTimeSummary }>(
+      `/payroll/time/months/${period}/manual-summary`, payload,
+    ).then(response => response.data),
+  importedHoursPreview: (period: string, employmentId: number) =>
+    api.get<PayrollImportedHoursPreview>(`/payroll/time/months/${period}/imported-hours/${employmentId}/convert`).then(response => response.data),
+  convertImportedHours: (period: string, employmentId: number, payload: PayrollImportedHoursPayload) =>
+    api.post<{ month: PayrollTimeMonthState; cancelled_input_id: number | null; payable_total_minor: number }>(
+      `/payroll/time/months/${period}/imported-hours/${employmentId}/convert`, payload,
+    ).then(response => response.data),
   approveTimeMonth: (period: string, payload: {
     employment_id: number
     row_version: number
@@ -8120,6 +11772,10 @@ export const payrollApi = {
   reopenTimeMonth: (period: string, payload: { employment_id: number; row_version: number; reason: string }) =>
     api.post<{ month: PayrollTimeMonthState }>(`/payroll/time/months/${period}/reopen`, payload)
       .then(response => response.data.month),
+  componentCatalog: (effectiveOn?: string) =>
+    api.get<{ components: PayrollComponent[]; minimum_wage_classification?: PayrollMinimumWageClassificationRules }>('/payroll/components', {
+      params: effectiveOn ? { effective_on: effectiveOn } : undefined,
+    }).then(response => response.data),
   components: (effectiveOn?: string) =>
     api.get<{ components: PayrollComponent[] }>('/payroll/components', {
       params: effectiveOn ? { effective_on: effectiveOn } : undefined,
@@ -8210,12 +11866,18 @@ export const payrollApi = {
    * `filters` jsou parametry z `payrollInputFilterParams()`; `groupBy` vrátí
    * místo řádků souhrnné skupiny stránkované po skupinách.
    */
+  /**
+   * `periodTo` rozšiřuje výpis z jednoho měsíce na rozsah (historie jednoho
+   * vztahu). Bez něj se nemění nic — server bere `period` jako přesnou shodu.
+   * Seskupení `period` dává jeden řádek na měsíc, nejnovější nahoře.
+   */
   inputs: (
     period: string,
     page?: PayrollPageParams,
     employmentId?: number,
     filters: Record<string, string | number> = {},
-    groupBy: 'employee' | 'component' | null = null,
+    groupBy: PayrollInputGroupBy | null = null,
+    periodTo?: string,
   ) =>
     api.get<{
       inputs: PayrollInput[]
@@ -8224,13 +11886,14 @@ export const payrollApi = {
       groups?: PayrollInputGroup[] | null
       group_total?: number | null
       facets?: PayrollInputFacets
-    }>('/payroll/inputs', {
+    } & PayrollHistoricalPeriodInfo>('/payroll/inputs', {
       params: {
         period,
         ...pageParams(page),
         ...(employmentId ? { employment_id: employmentId } : {}),
         ...filters,
         ...(groupBy ? { group_by: groupBy } : {}),
+        ...(periodTo ? { period_to: periodTo } : {}),
       },
     }).then((response): PayrollInputsPage => ({
       items: response.data.inputs,
@@ -8239,10 +11902,15 @@ export const payrollApi = {
       groups: response.data.groups ?? null,
       group_total: response.data.group_total ?? null,
       facets: response.data.facets ?? null,
+      payroll_start_period: response.data.payroll_start_period ?? null,
+      historical: response.data.historical ?? false,
     })),
   /**
    * Stáhne CELÝ filtr výpisu jako XLSX nebo PDF, ne zobrazenou stránku.
    * `filters` jsou tytéž parametry jako u `inputs()`; seskupení export nemění.
+   * Rozsah měsíců se posílá jako `filters.period_to` — server ho přijímá
+   * a promítá do hlavičky i názvu souboru, takže ho musí unést i náhradní
+   * název, kdyby odpověď hlavičku `Content-Disposition` nenesla.
    */
   exportInputs: (
     format: 'xlsx' | 'pdf',
@@ -8253,25 +11921,36 @@ export const payrollApi = {
     const params = new URLSearchParams({ period })
     if (employmentId) params.set('employment_id', String(employmentId))
     for (const [key, value] of Object.entries(filters)) params.set(key, String(value))
+    const periodTo = filters.period_to === undefined ? '' : String(filters.period_to)
+    const span = periodTo === '' || periodTo === period ? period : `${period}_${periodTo}`
     return downloadApiFile(
       `/payroll/inputs/export.${format}?${params.toString()}`,
-      `mzdove-vstupy-${period}.${format}`,
+      `mzdove-vstupy-${span}.${format}`,
     ).then(() => undefined)
   },
-  quickInputs: (period: string, page?: PayrollPageParams, employmentId?: number, q?: string) =>
-    api.get<{ month: PayrollQuickInputMonth }>('/payroll/quick-inputs', {
+  /**
+   * Hranice historie chodí vedle `month`, ne v něm — přibalí se tedy k měsíci,
+   * aby ji volající dostal bez druhého tvaru odpovědi.
+   */
+  quickInputs: (period: string, page?: PayrollPageParams, employmentId?: number, q?: string, hoursStatus?: PayrollQuickHoursFilter) =>
+    api.get<{ month: PayrollQuickInputMonth } & PayrollHistoricalPeriodInfo>('/payroll/quick-inputs', {
       params: {
         period,
         ...pageParams(page),
         ...(employmentId ? { employment_id: employmentId } : {}),
         ...(q ? { q } : {}),
+        ...(hoursStatus && hoursStatus !== 'all' ? { hours_status: hoursStatus } : {}),
       },
-    }).then(response => response.data.month),
+    }).then(response => ({
+      ...response.data.month,
+      payroll_start_period: response.data.payroll_start_period ?? null,
+      historical: response.data.historical ?? false,
+    })),
   employeeCards: (
     period: string,
     page: PayrollPageParams,
     filters: { search: string, status: PayrollEmployeeCardStatusFilter },
-  ) => api.get<{ month: PayrollEmployeeCardMonth }>('/payroll/quick-inputs', {
+  ) => api.get<{ month: PayrollEmployeeCardMonth } & PayrollHistoricalPeriodInfo>('/payroll/quick-inputs', {
     params: {
       period,
       view: 'cards',
@@ -8279,7 +11958,11 @@ export const payrollApi = {
       search: filters.search,
       status: filters.status,
     },
-  }).then(response => response.data.month),
+  }).then(response => ({
+    ...response.data.month,
+    payroll_start_period: response.data.payroll_start_period ?? null,
+    historical: response.data.historical ?? false,
+  })),
   /**
    * Zúžení se posílá i při ukládání — odpověď je táž stránka, ze které se
    * plní formulář, a ta musí zůstat zúžená.
@@ -8289,6 +11972,7 @@ export const payrollApi = {
     page?: PayrollPageParams,
     employmentId?: number,
     q?: string,
+    hoursStatus?: PayrollQuickHoursFilter,
   ) =>
     api.put<{ month: PayrollQuickInputMonth, failures?: PayrollQuickInputFailure[] }>(
       '/payroll/quick-inputs',
@@ -8298,6 +11982,7 @@ export const payrollApi = {
           ...pageParams(page),
           ...(employmentId ? { employment_id: employmentId } : {}),
           ...(q ? { q } : {}),
+          ...(hoursStatus && hoursStatus !== 'all' ? { hours_status: hoursStatus } : {}),
         },
       },
     ).then(response => ({
@@ -8332,6 +12017,13 @@ export const payrollApi = {
   /** Hromadné zrušení konceptů — výčtem `ids` nebo podle `filter`. */
   cancelInputsBatch: (payload: PayrollInputBatchPayload) =>
     api.post<PayrollInputCancelBatchResult>('/payroll/inputs/cancel-batch', payload)
+      .then(response => response.data),
+  /**
+   * Haléřové vstupy období zaokrouhlí nahoru na celé koruny, aby je přijalo
+   * měsíční hlášení. Uzamčené a vypočtené vstupy vrátí v `skipped` s důvodem.
+   */
+  roundInputsWholeCrowns: (payload: { period: string, employment_id?: number | null }) =>
+    api.post<PayrollInputWholeCrownsResult>('/payroll/inputs/round-whole-crowns', payload)
       .then(response => response.data),
   cancelInput: (id: number, rowVersion: number) =>
     api.post<{ input: PayrollInput }>(`/payroll/inputs/${id}/cancel`, {
@@ -8378,8 +12070,10 @@ export const payrollApi = {
     page?: PayrollPageParams,
     /** Rychlý filtr podle OBDOBÍ hlášení, ne podle dne odeslání. */
     period?: { year: number | null; month: number | null },
+    signal?: AbortSignal,
   ) =>
     api.get<PayrollJmhzTransportHistory>('/payroll/submissions/jmhz-transport', {
+      signal,
       params: {
         environment,
         ...pageParams(page),
@@ -8405,12 +12099,11 @@ export const payrollApi = {
     { environment },
   ).then(response => response.data),
   /**
-   * Dotaz na výsledek. Variabilní symbol zaměstnavatele je povinný — brána VREP
-   * si jím ověřuje, že se ptá ten, kdo podával.
+   * Dotaz na výsledek. Server může převzít VS ze zmrazeného hlášení.
    */
   pollJmhzTransportAttempt: (
     attemptId: number,
-    variableSymbol: string,
+    variableSymbol: string | undefined,
     environment: PayrollJmhzTransportEnvironment,
   ) => api.get<PayrollJmhzTransportPoll>(
     `/payroll/submissions/jmhz-transport/${attemptId}`,
@@ -8422,7 +12115,7 @@ export const payrollApi = {
    */
   closeJmhzTransportAttempt: (
     attemptId: number,
-    variableSymbol: string,
+    variableSymbol: string | undefined,
     environment: PayrollJmhzTransportEnvironment,
   ) => api.post<{
     closed: boolean
@@ -8529,16 +12222,47 @@ export const payrollApi = {
       employment_external_identifiers: employmentExternalIdentifiers,
     },
   ).then(response => response.data),
+  /** Formuláře přijatého řádného hlášení a zda jde jejich měsíc anulovat. */
+  jmhzZeroAmendmentCandidates: (
+    submissionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.get<PayrollJmhzZeroAmendmentCandidates>(
+    `/payroll/submissions/${submissionId}/jmhz-zero-amendment`,
+    { params: { environment } },
+  ).then(response => response.data),
+  /**
+   * Nulové opravné hlášení, které anuluje měsíc vybraných vztahů. Situaci
+   * server vyžaduje výslovně; z dat ji neodvozuje.
+   */
+  freezeJmhzZeroAmendment: (
+    submissionId: number,
+    environment: PayrollJmhzTransportEnvironment,
+    formGuids: string[],
+  ) => api.post<PayrollJmhzCorrectiveSubmission>(
+    `/payroll/submissions/${submissionId}/jmhz-zero-amendment`,
+    { environment, form_guids: formGuids, situation: 'amendment_unreportable_month' },
+  ).then(response => response.data),
+  /** Průvodce postupem po 20. dni pro jeden pracovní vztah. */
+  jmhzPost20Guide: (
+    employmentId: number,
+    situation: PayrollJmhzPost20Situation,
+    environment: PayrollJmhzTransportEnvironment,
+  ) => api.get<PayrollJmhzPost20Guide>(
+    `/payroll/submissions/jmhz-post20/${employmentId}`,
+    { params: { environment, situation } },
+  ).then(response => response.data),
   /** Protokoly načtené ze souboru, od nejnovějšího období. */
   jmhzImportedProtocols: (
     environment: PayrollJmhzTransportEnvironment,
     page?: PayrollPageParams,
     /** Rychlý filtr podle období hlášení — protokol ho nese ve vlastních sloupcích. */
     period?: { year: number | null; month: number | null },
+    signal?: AbortSignal,
   ) =>
     api.get<PayrollJmhzImportedProtocolHistory>(
       '/payroll/submissions/jmhz-protocol-import',
       {
+        signal,
         params: {
           environment,
           ...pageParams(page),
@@ -8580,4 +12304,160 @@ export const payrollApi = {
       },
     ).then(response => response.data)
   },
+  /**
+   * Podání, která za firmu podal předchozí mzdový program (převod z PAMICA,
+   * nahrané XML hlášení). Bez obsahu podání — ten leží zapečetěný na serveru.
+   */
+  jmhzExternalSubmissions: (environment: PayrollJmhzTransportEnvironment) =>
+    api.get<{
+      environment: PayrollJmhzTransportEnvironment
+      items: PayrollJmhzExternalSubmission[]
+      /** Převzaté měsíce, za které v historii není žádné hlášení (`YYYY-MM`). */
+      missing_periods?: string[]
+      /** Převzaté měsíce s hlášením předchozího programu bez dokladu o odeslání (`YYYY-MM`). */
+      unsent_periods?: string[]
+    }>(
+      '/payroll/submissions/jmhz-external',
+      { params: { environment } },
+    ).then(response => response.data),
+  /** Jedno převzaté podání se všemi formuláři (osoba, akce, den účinnosti). */
+  jmhzExternalSubmission: (id: number, environment: PayrollJmhzTransportEnvironment) =>
+    api.get<PayrollJmhzExternalSubmissionDetail>(
+      `/payroll/submissions/jmhz-external/${id}`,
+      { params: { environment } },
+    ).then(response => response.data),
+  /** Odebere záznam z historie převzatých podání (neodpovídá skutečnosti). */
+  deleteJmhzExternalSubmission: (id: number, environment: PayrollJmhzTransportEnvironment) =>
+    api.delete<{ deleted: boolean; id: number }>(
+      `/payroll/submissions/jmhz-external/${id}`,
+      { params: { environment } },
+    ).then(response => response.data),
+  /** Potvrdí, že řádné hlášení vybraných převzatých měsíců podal předchozí program mimo MyÚčto. */
+  attestJmhzExternalSubmissions: (
+    payload: { periods: string[]; submitted_on: string; note?: string | null },
+    environment: PayrollJmhzTransportEnvironment,
+  ) =>
+    api.post<{ attested: Array<{ id: number; period: string }> }>(
+      '/payroll/submissions/jmhz-external/attestations',
+      payload,
+      { params: { environment } },
+    ).then(response => response.data),
+  revokeJmhzExternalAttestation: (id: number, environment: PayrollJmhzTransportEnvironment) =>
+    api.delete<{ revoked: boolean; id: number; period: string }>(
+      `/payroll/submissions/jmhz-external/attestations/${id}`,
+      { params: { environment } },
+    ).then(response => response.data),
+  /** Řádná hlášení předchozího programu převzatá jako kořen opravného JMHZ. */
+  jmhzExternalRoots: (environment: PayrollJmhzTransportEnvironment) =>
+    api.get<{ environment: PayrollJmhzTransportEnvironment; items: PayrollJmhzExternalRoot[] }>(
+      '/payroll/submissions/jmhz-external-roots',
+      { params: { environment } },
+    ).then(response => response.data),
+  /** Vztahy schválené revize, ke kterým lze zadat GUID formulářů původního hlášení. */
+  jmhzExternalRootCandidates: (
+    revisionId: number,
+    officeId: number | null,
+    environment: PayrollJmhzTransportEnvironment,
+  ) =>
+    api.get<PayrollJmhzExternalRootCandidates>(
+      '/payroll/submissions/jmhz-external-roots/candidates',
+      { params: { environment, revision_id: revisionId, ...(officeId === null ? {} : { office: officeId }) } },
+    ).then(response => response.data),
+  /** Převezme řádné hlášení předchozího programu z původního XML nebo ze zadaných GUID. */
+  attachJmhzExternalRoot: (payload: PayrollJmhzExternalRootRequest, environment: PayrollJmhzTransportEnvironment) =>
+    api.post<PayrollJmhzExternalRoot & { created: boolean }>(
+      '/payroll/submissions/jmhz-external-roots',
+      { ...payload, environment },
+    ).then(response => response.data),
+}
+
+export type PayrollJmhzExternalRootMode = 'original_xml' | 'guid_reference'
+
+export interface PayrollJmhzExternalRoot {
+  id: number
+  environment: PayrollJmhzTransportEnvironment
+  submission_id: number
+  mode: PayrollJmhzExternalRootMode
+  submission_guid: string
+  period: string
+  form_count: number
+  unmatched_form_count: number
+  original_sha256: string | null
+  note: string
+  created_by: number
+  created_at: string
+  submission_status: string
+}
+
+export interface PayrollJmhzExternalRootCandidates {
+  preparation_id: number
+  period: string
+  variable_symbol: string
+  employments: Array<{
+    employment_id: number
+    employee_id: number
+    employee_name: string | null
+    employment_external_identifier: string
+  }>
+}
+
+export interface PayrollJmhzExternalRootRequest {
+  revision_id: number
+  office: number | null
+  mode: PayrollJmhzExternalRootMode
+  note: string
+  xml_base64?: string
+  submission_guid?: string
+  forms?: Array<{ employment_id: number; form_guid: string }>
+  forms_confirmed?: boolean
+}
+
+/** Podání ČSSZ předchozím mzdovým programem (historie převzatých podání). */
+export interface PayrollJmhzExternalSubmission {
+  id: number
+  /** `manual_attestation` = účetní potvrdila podání mimo MyÚčto, doklad v aplikaci není. */
+  source: 'pamica' | 'jmhz_xml' | 'manual_attestation'
+  /** Poznámka k potvrzení podání mimo MyÚčto. */
+  note?: string | null
+  document_kind: 'monthly' | 'registration'
+  period: string | null
+  submission_type: 'R' | 'O' | 'S' | null
+  submission_guid: string | null
+  status: 'sent' | 'not_sent'
+  filled_at: string | null
+  submitted_at: string | null
+  accepted_at: string | null
+  form_count: number
+  matched_forms: number
+  program: string | null
+  file_name: string | null
+  updated_at: string | null
+  /** Počet formulářů podle akce: A1/A2/A3 u registrací, R/O/S u hlášení. */
+  actions?: Record<string, number>
+  /** Osoby podání; u měsíčního hlášení jen prvních pár, celý seznam je v detailu. */
+  people?: PayrollJmhzExternalSubmissionPerson[]
+  effective_from?: string | null
+  effective_to?: string | null
+}
+
+export interface PayrollJmhzExternalSubmissionPerson {
+  employee_id: number | null
+  employment_id: number | null
+  /** `null` = formulář se se vztahem v MyÚčtu nespároval. */
+  name: string | null
+  code: string | null
+  action: string | null
+  effective_on: string | null
+}
+
+export interface PayrollJmhzExternalSubmissionForm extends PayrollJmhzExternalSubmissionPerson {
+  position: number
+  source_relation_ref: string | null
+  form_type: string | null
+  unreadable: boolean
+}
+
+export interface PayrollJmhzExternalSubmissionDetail extends PayrollJmhzExternalSubmission {
+  forms: PayrollJmhzExternalSubmissionForm[]
+  corrects: { id: number; period: string | null; submission_type: string | null; submitted_at: string | null } | null
 }

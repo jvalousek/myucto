@@ -85,6 +85,25 @@ final class AboPaymentOrderWriterTest extends TestCase
         self::assertSame('000000-1000000005 000000010000 123 01000000 0000000000 AV:123', $lines[3]);
     }
 
+    public function testCreditasUsesIntervalFromOneAndUppercaseName(): void
+    {
+        $order = [
+            'client_name' => 'Syntetická firma s.r.o.',
+            'payer_account_number' => '1000000005',
+            'payer_bank_code' => '2250',
+            'payment_date' => '2026-12-07',
+            'items' => [[
+                'account_number' => '19-2000000018', 'bank_code' => '0710',
+                'amount_minor' => 302400, 'variable_symbol' => '2137036200', 'constant_symbol' => '558',
+            ]],
+        ];
+        $lines = explode("\r\n", $this->writer->build($order));
+        self::assertSame('UHL1071226SYNTETICKA FIRMA S R1000000005001999000000000000', $lines[0]);
+        self::assertSame('1 1501 000001 2250', $lines[1]);
+        self::assertSame('2 000000-1000000005 00000000302400 071226', $lines[2]);
+        self::assertSame('000019-2000000018 000000302400 2137036200 07100558 0000000000 AV:2137036200', $lines[3]);
+    }
+
     /** KS pole = směrový kód banky příjemce (4) + konstantní symbol (4). */
     public function testConstantSymbolFieldEncodesRecipientBankCode(): void
     {
@@ -224,6 +243,46 @@ final class AboPaymentOrderWriterTest extends TestCase
                 . ' 43211234 0987654321',
             $result,
         );
+    }
+
+    /**
+     * Účet partnera naučený ze spárované platby nese 16místný tvar z GPC výpisu.
+     * Dřív ho writer vzal jako 16místné číslo bez předčíslí a stažení ABO
+     * vratky skončilo chybou 500.
+     */
+    public function testAcceptsZeroPaddedGpcAccountNumbers(): void
+    {
+        $order = $this->orderWith([
+            'account_number' => '0000002000145305',
+            'bank_code' => '0100',
+            'amount' => 250.00,
+            'variable_symbol' => '2026001',
+        ]);
+        $order['items'][] = [
+            'account_number' => '0000192000145399',
+            'bank_code' => '0800',
+            'amount' => 100.00,
+            'variable_symbol' => '2026002',
+        ];
+        $order['payer_account_number'] = '0000192000145399';
+
+        $lines = explode("\r\n", $this->writer->build($order));
+
+        self::assertSame('2 000019-2000145399 00000000035000 120626', $lines[2]);
+        self::assertSame('000000-2000145305 000000025000 2026001 01000000 0000000000 AV:2026001', $lines[3]);
+        self::assertSame('000019-2000145399 000000010000 2026002 08000000 0000000000 AV:2026002', $lines[4]);
+    }
+
+    public function testRejectsInvalidAccountWithReadableMessage(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('není platný český účet');
+        $this->writer->build($this->orderWith([
+            'account_number' => '12345678901234567',
+            'bank_code' => '0100',
+            'amount' => 100.00,
+            'variable_symbol' => '1',
+        ]));
     }
 
     public function testRejectsEveryOversizedFixedNumericField(): void

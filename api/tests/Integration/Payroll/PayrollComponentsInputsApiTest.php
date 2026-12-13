@@ -6,7 +6,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollComponentsAction;
 use MyInvoice\Action\Payroll\PayrollInputsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -39,7 +38,7 @@ final class PayrollComponentsInputsApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('DI kontejner není dostupný.');
         }
@@ -100,6 +99,70 @@ final class PayrollComponentsInputsApiTest extends TestCase
         if (isset($this->db)) {
             $this->db->close();
         }
+    }
+
+    public function testMinimumWageClassificationIsReasonedVersionedAndPreservedForLegacyUpdates(): void
+    {
+        $payload = $this->componentPayload('SYN_MINIMUM', '2026-01-01', null, 'premium', 'monetary');
+        $invalid = $this->components->create($this->request('POST', '/api/payroll/components')
+            ->withParsedBody($payload + ['minimum_wage_treatment' => 'included']), new Response());
+        self::assertSame(422, $invalid->getStatusCode());
+        $component = $this->createComponent($payload + [
+            'minimum_wage_treatment' => 'included',
+            'minimum_wage_reason' => 'Prémie za běžnou práci v daném měsíci.',
+        ]);
+        self::assertSame('included', $component['effective_minimum_wage_treatment']);
+        self::assertTrue($component['minimum_wage_treatment_editable']);
+        $id = (int) $component['id'];
+        $legacyUpdate = $this->components->update($this->request('PUT', '/api/payroll/components/' . $id)
+            ->withParsedBody([...$payload, 'name' => 'Přejmenovaná prémie', 'row_version' => $component['row_version']]),
+            new Response(), ['id' => (string) $id]);
+        self::assertSame(200, $legacyUpdate->getStatusCode(), (string) $legacyUpdate->getBody());
+        $updated = $this->json($legacyUpdate)['component'];
+        self::assertSame($component['minimum_wage_reason'], $updated['minimum_wage_reason']);
+        self::assertSame('included', $updated['minimum_wage_treatment']);
+
+        $input = $this->createInput($this->inputPayload($id, 10_000, 'synthetic-minimum'));
+        $approved = $this->inputs->approve($this->request('POST', '/api/payroll/inputs/' . $input['id'] . '/approve')
+            ->withParsedBody(['row_version' => $input['row_version']]), new Response(), ['id' => (string) $input['id']]);
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $snapshot = $this->json($approved)['input']['component_snapshot_json'];
+        if (is_string($snapshot)) {
+            $snapshot = json_decode($snapshot, true, flags: JSON_THROW_ON_ERROR);
+        }
+        self::assertArrayNotHasKey('minimum_wage_treatment', $snapshot);
+        $change = $this->components->update($this->request('PUT', '/api/payroll/components/' . $id)->withParsedBody([
+            ...$payload, 'row_version' => $updated['row_version'],
+            'minimum_wage_treatment' => 'excluded', 'minimum_wage_reason' => 'Jiný právní titul.',
+        ]), new Response(), ['id' => (string) $id]);
+        self::assertSame(409, $change->getStatusCode(), (string) $change->getBody());
+        $next = $this->createComponent([...$payload, 'valid_from' => '2026-07-01',
+            'minimum_wage_treatment' => 'excluded', 'minimum_wage_reason' => 'Příplatek od července.']);
+        self::assertSame('excluded', $next['effective_minimum_wage_treatment']);
+    }
+
+    public function testMinimumWageCatalogRejectsStatutoryOverrideAndInvalidDecision(): void
+    {
+        $payload = $this->componentPayload('SYN_VALIDATION', '2026-01-01', null, 'premium', 'monetary');
+        foreach ([
+            ['minimum_wage_treatment' => 'unknown'],
+            ['minimum_wage_treatment' => 'included', 'minimum_wage_reason' => str_repeat('x', 501)],
+            ['code' => 'PRIPLATEK_NOCNI', 'minimum_wage_treatment' => 'included', 'minimum_wage_reason' => 'Test.'],
+            ['value_kind' => 'non_monetary', 'minimum_wage_treatment' => 'included', 'minimum_wage_reason' => 'Test.'],
+        ] as $change) {
+            $response = $this->components->create($this->request('POST', '/api/payroll/components')
+                ->withParsedBody([...$payload, ...$change]), new Response());
+            self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        }
+        $component = $this->createComponent($payload);
+        self::assertNull($component['minimum_wage_treatment']);
+        self::assertSame('manual_review', $component['effective_minimum_wage_treatment']);
+        $response = $this->components->list($this->request('GET', '/api/payroll/components'), new Response());
+        self::assertSame(200, $response->getStatusCode());
+        $catalog = $this->json($response)['minimum_wage_classification'];
+        self::assertSame('excluded', $catalog['codes']['MZDA_DOSAZENA_PRESCAS']);
+        self::assertSame('included', $catalog['codes']['DOPLATEK_MINIMALNI_MZDA']);
+        self::assertSame('manual_review', $catalog['fallback']);
     }
 
     public function testVersionedCatalogPreviewSnapshotAndAnnualLimit(): void
@@ -259,16 +322,29 @@ final class PayrollComponentsInputsApiTest extends TestCase
             'CESTOVNI_NAHRADA',
             'CESTOVNI_NAHRADA_LIMIT',
             'CESTOVNI_NAHRADA_NADLIMIT',
+            'CESTOVNI_NAHRADA_ZALOHA',
+            'DOPLATEK_MINIMALNI_MZDA',
             'DOPLATEK_MZDY',
+            'MZDA_DOSAZENA_PRESCAS',
             'MZDA_HODINOVA',
+            'MZDA_HODINOVA_ZAKLAD',
             'MZDA_MESICNI',
             'MZDA_UKOLOVA',
+            'NAHRADA_271CA',
             'NAHRADA_KONKURENCNI_DOLOZKA',
             'NAHRADA_MZDY',
             'NAHRADA_MZDY_DOVOLENA',
+            'NAHRADA_MZDY_DOVOLENA_VYROVNANI',
             'NAHRADA_MZDY_DPN',
+            'NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC',
+            'NAHRADA_MZDY_PREKAZKY_ZAMESTNAVATEL',
+            'NAHRADA_MZDY_SVATEK',
+            'NAHRADA_MZDY_VOLNO_ZA_SVATEK',
+            // Nezdaněná náhrada výdajů převzatá z jiného programu (PAMICA J03).
+            'NAHRADA_VYDAJU_PREVZATA',
             'NEPENEZNI_PRIJEM',
             'ODMENA',
+            'ODMENA_POHOTOVOST',
             'ODSTUPNE',
             'PRECHODNE_UBYTOVANI',
             'PREMIE_PRIPLATKY',
@@ -283,9 +359,14 @@ final class PayrollComponentsInputsApiTest extends TestCase
             'PRISPEVEK_PENZE_ZIVOTNI',
             'PRISPEVEK_RIZIKOVE_SPORENI',
             'PRISPEVEK_STRAVOVANI',
+            // Stravenkový paušál převzatý z jiného programu: osvobozená část podle
+            // rozpadu zdroje a zdanitelná část (nad limit, bez osvobození).
+            'PRISPEVEK_STRAVOVANI_PREVZATY',
+            'PRISPEVEK_STRAVOVANI_ZDANITELNY',
             'PROVIZE',
             'REKREACE_VOLNY_CAS',
             'SOUKROME_VOZIDLO',
+            'STRAVOVANI_ZDANITELNE',
             'VZDELAVANI',
             'ZDRAVOTNI_BENEFIT',
         ], $codes);
@@ -322,6 +403,49 @@ final class PayrollComponentsInputsApiTest extends TestCase
                 (string) $response->getBody(),
             );
         }
+    }
+
+    /**
+     * Osvobozenou část převzatého příspěvku na stravování doložil rozpad zdrojového
+     * programu za jeho směny. Ruční částka by obešla limit za směnu § 6 odst. 9
+     * písm. b) ZDP, který u vlastních vstupů hlídá složka PRISPEVEK_STRAVOVANI.
+     */
+    public function testTakenOverMealAllowanceCannotBeEnteredByHand(): void
+    {
+        $response = $this->inputs->create(
+            $this->request('POST', '/api/payroll/inputs')->withParsedBody(
+                $this->inputPayload(
+                    $this->defaultComponentId('PRISPEVEK_STRAVOVANI_PREVZATY'),
+                    250_000,
+                    'manual-meal-allowance',
+                ),
+            ),
+            new Response(),
+        );
+
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        self::assertStringContainsString('vzniká jen převodem mezd', (string) $response->getBody());
+    }
+
+    /**
+     * Převzatá náhrada výdajů je mimo daň a pojistné jen proto, že ji tak posoudil
+     * zdrojový program. Ruční částka by bez dokladu obešla daň i pojistné.
+     */
+    public function testTakenOverUntaxedReimbursementCannotBeEnteredByHand(): void
+    {
+        $response = $this->inputs->create(
+            $this->request('POST', '/api/payroll/inputs')->withParsedBody(
+                $this->inputPayload(
+                    $this->defaultComponentId('NAHRADA_VYDAJU_PREVZATA'),
+                    75_000,
+                    'manual-untaxed-reimbursement',
+                ),
+            ),
+            new Response(),
+        );
+
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        self::assertStringContainsString('Převzatá náhrada výdajů vzniká jen převodem mezd', (string) $response->getBody());
     }
 
     private function defaultComponentId(string $code): int

@@ -42,7 +42,7 @@ final class JmhzReportReaderTest extends TestCase
         self::assertSame('200000000000000000101', $form->employmentIdentifier);
         self::assertTrue($form->hasSummary);
         self::assertSame(40_000, $form->incomeTotal);
-        self::assertSame(['base' => 40_000, 'computed' => 6_000, 'after_credits' => 2_163, 'bonus' => 0], $form->advance);
+        self::assertSame(['base' => 40_000, 'computed' => 6_000, 'after_credits' => 2_163, 'bonus' => null], $form->advance);
         self::assertTrue($form->declarationSigned);
         self::assertSame(['taxpayer' => 2_570, 'ztp-p' => 4_790], $form->credits);
         self::assertSame(1_267, $form->childCredit['monthly']);
@@ -69,6 +69,106 @@ final class JmhzReportReaderTest extends TestCase
         self::assertSame(40_000, $form->wage);
         self::assertSame(0, $form->irregularBonuses);
         self::assertSame(23_810, $form->averageHourlyMinor());
+        self::assertSame('2026-02-01', $form->insuranceFrom);
+    }
+
+    /**
+     * NRO-02: vyloučené dny § 18 odst. 7 jsou 10366, ne úhrn vyloučených dob
+     * 10357. Měsíc neplaceného volna má 10357 = 0 a 10366 = 31.
+     */
+    /** PRE-03 (W2): příznak slevy zaměstnavatele (10372) předchozího programu se čte. */
+    public function testEmployerDiscountFlagIsRead(): void
+    {
+        $xml = JmhzReportFixtures::report([JmhzReportFixtures::person()], 2026, 2);
+        self::assertFalse($this->reader->read($xml)->forms[0]->employerDiscount);
+
+        $with = str_replace(
+            '<form:slevaZamestnavateleEvidovana>false</form:slevaZamestnavateleEvidovana>',
+            '<form:slevaZamestnavateleEvidovana>true</form:slevaZamestnavateleEvidovana>',
+            $xml,
+        );
+        self::assertNotSame($xml, $with);
+        self::assertTrue($this->reader->read($with)->forms[0]->employerDiscount);
+    }
+
+    /**
+     * Příspěvky zaměstnavatele na produkty spoření na stáří (10292 až 10296) a pojištění
+     * dlouhodobé péče (10418) se čtou z bloku `prispevekZamestnavatele`; koš § 6 odst. 9
+     * písm. m) ZDP nese jen 10292 až 10296. Důvod uplatnění slevy zaměstnavatele se čte.
+     */
+    public function testEmployerContributionsAndDiscountReasonAreRead(): void
+    {
+        $plain = $this->reader->read(JmhzReportFixtures::report([JmhzReportFixtures::person()], 2026, 2))->forms[0];
+        self::assertNull($plain->oldAgeSavingsContribution());
+
+        $xml = JmhzReportFixtures::report([JmhzReportFixtures::person([
+            'contributions' => ['10417' => 1_500, '10292' => 1_000, '10296' => 500, '10418' => 300],
+        ])], 2026, 2);
+        $form = $this->reader->read($xml)->forms[0];
+        self::assertSame(['pension_supplementary' => 1_000, 'supplementary_savings' => 0, 'pension_insurance' => 0,
+            'life_insurance' => 0, 'dip' => 500, 'long_term_care' => 300], $form->employerContributions);
+        self::assertSame(1_500, $form->oldAgeSavingsContribution());
+
+        $reason = str_replace(
+            '</form:slevaZamestnavateleEvidovana>',
+            '</form:slevaZamestnavateleEvidovana><form:slevaZamestnavateleRozpad><form:duvodUplatneni>B</form:duvodUplatneni></form:slevaZamestnavateleRozpad>',
+            $xml,
+        );
+        self::assertSame(['B'], $this->reader->read($reason)->forms[0]->employerDiscountReasons);
+    }
+
+    public function testSection18ExcludedDaysAreReadFrom10366(): void
+    {
+        $xml = JmhzReportFixtures::withExcludedDays(
+            JmhzReportFixtures::report([JmhzReportFixtures::person()], 2026, 2),
+            '200000000000000000101',
+            ['vylouceneDobyCelkem' => 0, 'vyloucenePar18' => 31, 'omluvenaNepritomnost' => 31],
+            0,
+        );
+
+        $eldp = $this->reader->read($xml)->forms[0]->eldp;
+
+        self::assertSame(0, $eldp['excluded_days']);
+        self::assertSame(31, $eldp['sickness_excluded_days']);
+    }
+
+    public function testSection18ExcludedDaysDifferFromExcludedPeriods(): void
+    {
+        $xml = JmhzReportFixtures::withExcludedDays(
+            JmhzReportFixtures::report([JmhzReportFixtures::person()], 2026, 2),
+            '200000000000000000101',
+            ['vylouceneDobyCelkem' => 4, 'docasNeschopnost' => 4, 'vyloucenePar18' => 19, 'omluvenaNepritomnost' => 15, 'pracovniNeschopnost' => 4],
+        );
+
+        $eldp = $this->reader->read($xml)->forms[0]->eldp;
+
+        self::assertSame(4, $eldp['excluded_days']);
+        self::assertSame(19, $eldp['sickness_excluded_days']);
+        self::assertSame(4, $eldp['absence_days']['docasNeschopnost']);
+        self::assertSame(4, $eldp['absence_days']['pracovniNeschopnost']);
+    }
+
+    /** Bez úhrnu 10366 se bere rozpad 10473 + 10474 + 10475; bez obojího je údaj neznámý. */
+    public function testSection18ExcludedDaysFallBackToBreakdownOrStayUnknown(): void
+    {
+        $base = JmhzReportFixtures::report([JmhzReportFixtures::person()], 2026, 2);
+        $breakdown = JmhzReportFixtures::withExcludedDays($base, '200000000000000000101', [
+            'omluvenaNepritomnost' => 3, 'pracovniNeschopnost' => 10, 'vyplaceniDavek' => 5,
+        ]);
+        $onlyTotal = JmhzReportFixtures::withExcludedDays($base, '200000000000000000101', [
+            'vylouceneDobyCelkem' => 6, 'docasNeschopnost' => 6,
+        ]);
+
+        self::assertSame(18, $this->reader->read($breakdown)->forms[0]->eldp['sickness_excluded_days']);
+        self::assertNull($this->reader->read($onlyTotal)->forms[0]->eldp['sickness_excluded_days']);
+        self::assertNull($this->reader->read($base)->forms[0]->eldp['sickness_excluded_days']);
+    }
+
+    public function testInsuranceStartInsideMonthIsRead(): void
+    {
+        $xml = JmhzReportFixtures::report([JmhzReportFixtures::person(['insurance_from' => '2026-03-16'])], 2026, 3);
+
+        self::assertSame('2026-03-16', $this->reader->read($xml)->forms[0]->insuranceFrom);
     }
 
     public function testErrorsOnlyInsideUnreadBlocksAreAcceptedWithWarning(): void

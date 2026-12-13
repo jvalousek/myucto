@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\JournalLineAmount;
+use MyInvoice\Service\DocumentList\DocumentListInsights;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use PDO;
 
 /**
@@ -17,8 +20,8 @@ final class CashDocumentRepository
     private const COLUMNS =
         'id, supplier_id, register_id, doc_type, purpose, doc_number, issue_date, tax_date,
          partner_name, partner_ic, partner_dic, description, vat_mode, total_amount, currency_code,
-         fx_rate, amount_foreign, rule_key, counter_account_code, project_id, invoice_id, purchase_invoice_id, invoice_payment_id,
-         journal_entry_id, reversal_entry_id, status, created_by, created_at, updated_at';
+         fx_rate, amount_foreign, settled_document_amount, rule_key, counter_account_code, project_id, invoice_id, purchase_invoice_id, invoice_payment_id,
+         journal_entry_id, reversal_entry_id, status, number_series_id, created_by, created_at, updated_at';
 
     public function __construct(private readonly Connection $db) {}
 
@@ -28,6 +31,23 @@ final class CashDocumentRepository
      * @param array<string,mixed> $data
      */
     public function insert(int $supplierId, array $data, ?int $userId): int
+    {
+        $data['total_amount'] = (float) $data['total_amount'];
+        $data['fx_rate'] = (float) ($data['fx_rate'] ?? 1);
+        $data['amount_foreign'] = isset($data['amount_foreign']) ? (float) $data['amount_foreign'] : null;
+        return $this->persistHeader($supplierId, $data, $userId);
+    }
+
+    public function insertPropertyClearing(\MyInvoice\Service\Property\Payments\Workflow\PaymentClearingIntent $intent): \MyInvoice\Service\Property\Payments\Workflow\PaymentClearingIntent
+    {
+        $intent->assertConnection($this->db);
+        $proof = $intent->current('cash');
+        if ($proof['workflow']['cash_document_id'] !== null || !isset($proof['workflow']['request']['source']['draft'])) \MyInvoice\Service\Property\Payments\PaymentException::reject('workflow_version_conflict');
+        $id = $this->persistHeader($intent->supplier, $proof['snapshot']['source']['native_draft'], (int) $proof['workflow']['created_by']);
+        return $intent->bindCash($id);
+    }
+
+    private function persistHeader(int $supplierId, array $data, ?int $userId): int
     {
         $pdo = $this->db->pdo();
         $pdo->prepare(
@@ -49,10 +69,10 @@ final class CashDocumentRepository
             $data['partner_dic'] ?? null,
             (string) $data['description'],
             (string) $data['vat_mode'],
-            (float) $data['total_amount'],
+            JournalLineAmount::decimal($data['total_amount']),
             (string) ($data['currency_code'] ?? 'CZK'),
             (float) ($data['fx_rate'] ?? 1),
-            isset($data['amount_foreign']) && $data['amount_foreign'] !== null ? (float) $data['amount_foreign'] : null,
+            isset($data['amount_foreign']) && $data['amount_foreign'] !== null ? JournalLineAmount::decimal($data['amount_foreign']) : null,
             $data['rule_key'] ?? null,
             $data['counter_account_code'] ?? null,
             isset($data['project_id']) && (int) $data['project_id'] > 0 ? (int) $data['project_id'] : null,
@@ -89,10 +109,10 @@ final class CashDocumentRepository
             $data['partner_dic'] ?? null,
             (string) $data['description'],
             (string) $data['vat_mode'],
-            (float) $data['total_amount'],
+            JournalLineAmount::decimal($data['total_amount']),
             (string) ($data['currency_code'] ?? 'CZK'),
             (float) ($data['fx_rate'] ?? 1),
-            isset($data['amount_foreign']) && $data['amount_foreign'] !== null ? (float) $data['amount_foreign'] : null,
+            isset($data['amount_foreign']) && $data['amount_foreign'] !== null ? JournalLineAmount::decimal($data['amount_foreign']) : null,
             $data['rule_key'] ?? null,
             $data['counter_account_code'] ?? null,
             isset($data['project_id']) && (int) $data['project_id'] > 0 ? (int) $data['project_id'] : null,
@@ -131,8 +151,8 @@ final class CashDocumentRepository
             $stmt->execute([
                 $cashDocumentId,
                 (float) $l['vat_rate'],
-                (float) $l['base_amount'],
-                (float) $l['vat_amount'],
+                JournalLineAmount::decimal($l['base_amount']),
+                JournalLineAmount::decimal($l['vat_amount']),
                 $l['vat_classification_code'] ?? null,
                 (string) ($l['vat_deduction'] ?? 'full'),
                 (float) ($l['vat_deduction_percent'] ?? 100.0),
@@ -234,6 +254,17 @@ final class CashDocumentRepository
         )->execute([$id, $supplierId]);
     }
 
+    /**
+     * Uhrazená částka v měně hrazeného dokladu u korunové úhrady cizoměnové faktury
+     * (migrace 2299). Zapisuje se při zaúčtování; null = úhrada ve shodné měně.
+     */
+    public function setSettledDocumentAmount(int $supplierId, int $id, ?float $amount): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE cash_documents SET settled_document_amount = ? WHERE id = ? AND supplier_id = ?'
+        )->execute([$amount !== null ? JournalLineAmount::decimal($amount) : null, $id, $supplierId]);
+    }
+
     public function setInvoicePaymentId(int $supplierId, int $id, ?int $paymentId): void
     {
         $this->db->pdo()->prepare(
@@ -259,8 +290,13 @@ final class CashDocumentRepository
     /** Smaže účetní zápis dokladu; řádky i přílohy padnou přes ON DELETE CASCADE. */
     public function deleteJournalEntry(int $supplierId, int $entryId): void
     {
-        $this->db->pdo()->prepare('DELETE FROM journal_entries WHERE id = ? AND supplier_id = ?')
-            ->execute([$entryId, $supplierId]);
+        (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $entryId): void {
+            (new \MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard($this->db))->assertPostingEntriesMutable($supplierId, [$entryId]);
+            (new \MyInvoice\Service\Accounting\Allocation\JointAllocationUseGuard($this->db))->assertEntriesMutable($supplierId, [$entryId]);
+            (new \MyInvoice\Service\Property\Payments\Workflow\PaymentMutationContext($this->db))->assertEntriesMutable($supplierId, [$entryId]);
+            $this->db->pdo()->prepare('DELETE FROM journal_entries WHERE id = ? AND supplier_id = ?')
+                ->execute([$entryId, $supplierId]);
+        });
     }
 
     /**
@@ -305,6 +341,14 @@ final class CashDocumentRepository
             $params[] = '%' . $q . '%';
             $params[] = '%' . $q . '%';
         }
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            [$sql, $extra] = $documentQuery->predicate($supplierId);
+            if ($sql !== '') {
+                $where[] = $sql;
+                array_push($params, ...$extra);
+            }
+        }
         $whereSql = implode(' AND ', $where);
 
         // COLUMNS kvalifikované aliasem cd. — join má překrývající se názvy (id, created_at…).
@@ -317,7 +361,7 @@ final class CashDocumentRepository
                        inv.varsymbol AS invoice_number, pin.vendor_invoice_number AS purchase_invoice_number,
                        u.name AS created_by_name
                   FROM cash_documents cd
-                  JOIN cash_registers r ON r.id = cd.register_id
+                  JOIN cash_registers r ON r.id = cd.register_id AND r.supplier_id = cd.supplier_id
              LEFT JOIN invoices inv ON inv.id = cd.invoice_id AND inv.supplier_id = cd.supplier_id
              LEFT JOIN purchase_invoices pin ON pin.id = cd.purchase_invoice_id AND pin.supplier_id = cd.supplier_id
              LEFT JOIN users u ON u.id = cd.created_by
@@ -360,7 +404,13 @@ final class CashDocumentRepository
             $doc['created_by_name'] = $createdByName !== null ? (string) $createdByName : null;
             $items[] = $doc;
         }
-        return ['items' => $items, 'total' => $total];
+        $result = ['items' => $items, 'total' => $total];
+        if ($documentQuery instanceof DocumentListQuery) {
+            $insights = DocumentListInsights::read($this->db->pdo(), $documentQuery,
+                'cash_documents cd JOIN cash_registers r ON r.id = cd.register_id AND r.supplier_id = cd.supplier_id', $whereSql, $params);
+            if ($insights !== []) $result['insights'] = $insights;
+        }
+        return $result;
     }
 
     /**
@@ -399,6 +449,7 @@ final class CashDocumentRepository
         $r['total_amount'] = (float) $r['total_amount'];
         $r['fx_rate'] = (float) $r['fx_rate'];
         $r['amount_foreign'] = $r['amount_foreign'] !== null ? (float) $r['amount_foreign'] : null;
+        $r['settled_document_amount'] = ($r['settled_document_amount'] ?? null) !== null ? (float) $r['settled_document_amount'] : null;
         $r['project_id'] = ($r['project_id'] ?? null) !== null ? (int) $r['project_id'] : null;
         $r['invoice_id'] = $r['invoice_id'] !== null ? (int) $r['invoice_id'] : null;
         $r['purchase_invoice_id'] = $r['purchase_invoice_id'] !== null ? (int) $r['purchase_invoice_id'] : null;
@@ -406,6 +457,7 @@ final class CashDocumentRepository
         $r['journal_entry_id'] = $r['journal_entry_id'] !== null ? (int) $r['journal_entry_id'] : null;
         $r['reversal_entry_id'] = $r['reversal_entry_id'] !== null ? (int) $r['reversal_entry_id'] : null;
         $r['created_by'] = $r['created_by'] !== null ? (int) $r['created_by'] : null;
+        $r['number_series_id'] = ($r['number_series_id'] ?? null) !== null ? (int) $r['number_series_id'] : null;
         return $r;
     }
 }

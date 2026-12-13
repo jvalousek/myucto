@@ -11,7 +11,7 @@ import { codebooksApi, type Currency, type VatRate, type Unit } from '@/api/code
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
-import { formatMoney, formatDate } from '@/composables/useFormat'
+import { formatUnitPrice, formatDate } from '@/composables/useFormat'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import VendorPicker from '@/components/purchase/VendorPicker.vue'
@@ -111,7 +111,7 @@ function lineFromServer(l: PurchaseOrderLine): LineRow {
   return {
     id: l.id,
     stock_item_id: l.stock_item_id,
-    option: l.sku ? { value: l.stock_item_id!, label: `${l.sku} — ${l.item_name}`, secondary: l.unit } : null,
+    option: l.sku ? { value: l.stock_item_id!, label: `${l.sku} - ${l.item_name}`, secondary: l.unit } : null,
     vendor_sku: l.vendor_sku ?? '',
     description: l.description,
     unit: l.unit,
@@ -158,7 +158,7 @@ async function onSearch(rowIndex: number, q: string) {
     for (const r of res) itemsCache.set(r.id, r)
     rowOptions[rowIndex] = res.map(r => ({
       value: r.id,
-      label: `${r.sku} — ${r.name}`,
+      label: `${r.sku} - ${r.name}`,
       secondary: r.unit,
     }))
   } catch { rowOptions[rowIndex] = [] } finally { rowLoading[rowIndex] = false }
@@ -170,7 +170,7 @@ function onSelect(rowIndex: number, itemId: number | null) {
   if (itemId === null) { row.option = null; return }
   const si = itemsCache.get(itemId)
   if (si) {
-    row.option = { value: si.id, label: `${si.sku} — ${si.name}`, secondary: si.unit }
+    row.option = { value: si.id, label: `${si.sku} - ${si.name}`, secondary: si.unit }
     if (!row.description) row.description = si.name
     if (!row.unit || row.unit === 'ks') row.unit = si.unit
     if (!row.vat_rate_id && si.vat_rate_id) row.vat_rate_id = si.vat_rate_id
@@ -197,13 +197,13 @@ function buildPayload(): PurchaseOrderPayload {
   return {
     vendor_id: form.vendor_id!,
     order_date: form.order_date,
-    expected_date: form.expected_date || undefined,
+    expected_date: form.expected_date || null,
     warehouse_id: form.warehouse_id!,
     currency_id: form.currency_id!,
-    exchange_rate: form.exchange_rate || undefined,
-    vendor_reference: form.vendor_reference.trim() || undefined,
-    note: form.note.trim() || undefined,
-    internal_note: form.internal_note.trim() || undefined,
+    exchange_rate: form.exchange_rate || null,
+    vendor_reference: form.vendor_reference.trim() || null,
+    note: form.note.trim() || null,
+    internal_note: form.internal_note.trim() || null,
     lines: rows.map(l => ({
       stock_item_id: l.stock_item_id ?? undefined,
       vendor_sku: l.vendor_sku.trim() || undefined,
@@ -287,7 +287,7 @@ async function submitConfirm() {
   try {
     order.value = await purchaseOrdersApi.confirm(orderId.value, {
       expected_date: confirmExpectedDate.value || undefined,
-      lines: confirmLines.value.map(l => ({ id: l.id, qty_confirmed: l.qty_confirmed || undefined })),
+      lines: confirmLines.value.map(l => ({ id: l.id, qty_confirmed: l.qty_confirmed || null })),
     })
     toast.success(t('common.saved'))
     confirmModalOpen.value = false
@@ -588,7 +588,7 @@ onMounted(async () => {
                 <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ row.qty_confirmed ?? '—' }}</td>
                 <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ row.qty_received }}</td>
                 <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ row.qty_remaining }}</td>
-                <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ formatMoney(Number(row.unit_price), currencyCode) }}</td>
+                <td class="px-3 py-2 text-right font-mono whitespace-nowrap">{{ formatUnitPrice(Number(row.unit_price), currencyCode) }}</td>
               </tr>
             </tbody>
           </table>
@@ -613,7 +613,7 @@ onMounted(async () => {
       <div v-else-if="order" class="text-sm text-neutral-400 mb-4">{{ t('stock.orders.no_receipts') }}</div>
 
       <!-- Jediné sdílené „Uložit" — jen v konceptu -->
-      <div v-if="isDraftMode" class="sticky bottom-0 mt-2 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface py-3">
+      <div v-if="isDraftMode" class="sticky bottom-[var(--app-footer-height,0px)] mt-2 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-surface py-3">
         <RouterLink to="/stock/purchase-orders" :class="btnOutline('neutral')">{{ t('common.cancel') }}</RouterLink>
         <button type="button" @click="saveDraft" :disabled="saving" :class="btnFilled('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.checkCircle" /></svg>

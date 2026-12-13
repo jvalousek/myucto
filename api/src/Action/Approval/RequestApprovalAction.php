@@ -50,6 +50,7 @@ final class RequestApprovalAction
         private readonly AutoIssueAndSendService $autoIssue,
         private readonly PdfArchiveService $pdfArchive,
         private readonly RecipientResolver $recipients,
+        private readonly \MyInvoice\Service\WorkReport\WorkReportBillingService $billing,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -65,14 +66,25 @@ final class RequestApprovalAction
         if (empty($invoice['project_id']) || !($invoice['project_requires_approval'] ?? false)) {
             return Json::error($response, 'not_required', 'Zakázka nevyžaduje schválení výkazu.', 409);
         }
+        if (InvoiceAmountPolicy::hasMissingManualPrice((array) ($invoice['items'] ?? []))) {
+            return Json::error($response, 'manual_price_missing', InvoiceAmountPolicy::MANUAL_PRICE_MISSING_MESSAGE, 422);
+        }
         if (
             InvoiceAmountPolicy::requiresPositiveDraftAmountToPay(
                 (string) ($invoice['invoice_type'] ?? 'invoice'),
-                $invoice['parent_invoice_id'] ?? null,
+                InvoiceAmountPolicy::advanceLinkId($invoice),
             )
             && !InvoiceAmountPolicy::hasPositiveAmountToPay($invoice)
+            && !(InvoiceAmountPolicy::isAllowedRefundInvoice($invoice)
+                && $this->repo->refundInvoicesEnabled((int) $invoice['supplier_id']))
         ) {
             return Json::error($response, 'invalid_amount', InvoiceAmountPolicy::NON_POSITIVE_DRAFT_MESSAGE, 409);
+        }
+
+        try {
+            $this->billing->assertCurrent($id, (int) $invoice['supplier_id']);
+        } catch (\MyInvoice\Service\WorkReport\WorkReportBillingConflict $e) {
+            return Json::error($response, 'billing_stale', $e->getMessage(), 409);
         }
 
         // Příjemci — jednotný resolver (#86), účel `approvals`: kontakty klienta
@@ -93,7 +105,7 @@ final class RequestApprovalAction
         try {
             $invoice = $this->autoIssue->allocateVarsymbolAndSnapshots($id);
         } catch (\Throwable $e) {
-            return Json::error($response, 'allocation_failed', 'Nepodařilo se alokovat číslo faktury: ' . $e->getMessage(), 500);
+            return Json::internalError($response, 'allocation_failed', 'Nepodařilo se alokovat číslo faktury: ' . $e->getMessage(), 500);
         }
 
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
@@ -103,7 +115,7 @@ final class RequestApprovalAction
         try {
             $pdfPath = $this->renderer->render($id, $userId);
         } catch (\Throwable $e) {
-            return Json::error($response, 'pdf_failed', 'Nepodařilo se vygenerovat PDF výkazu: ' . $e->getMessage(), 500);
+            return Json::internalError($response, 'pdf_failed', 'Nepodařilo se vygenerovat PDF výkazu: ' . $e->getMessage(), 500);
         }
 
         // Vygeneruj nový token (přepíše dřívější requested/rejected). TTL z config.
@@ -125,6 +137,7 @@ final class RequestApprovalAction
                 $bcc,
                 [['path' => $pdfPath, 'name' => basename($pdfPath), 'contentType' => 'application/pdf']],
                 $userId,
+                templateSupplierId: (int) $invoice['supplier_id'],
             );
         } catch (\Throwable $e) {
             return Json::error($response, 'send_failed', 'Email se nepodařilo odeslat: ' . $e->getMessage(), 502);

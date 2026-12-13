@@ -6,6 +6,7 @@ namespace MyInvoice\Action\WorkReport;
 
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
+use MyInvoice\Http\SessionOnlyAccountingAct;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Http\TenantReferenceGuard;
 use MyInvoice\Middleware\AuthMiddleware;
@@ -15,6 +16,7 @@ use MyInvoice\Repository\WorkReportRepository;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -27,6 +29,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   material_vat_rate_id: int|null,   // sazba DPH materiálu (12/21); povinná, je-li ≥1 řádek
  *   materials: [{ description, quantity, unit, unit_price, order_index? }]
  * }
+ * Vynechaný klíč drží hodnotu uloženého výkazu.
  *
  * Ukládá část MATERIÁL téže work_reports řádky (sdílí ji s výkazem práce). Oba editory
  * ukládají nezávisle — tato akce nesahá na práci ani na invoice_items (řádek „Materiál"
@@ -56,7 +59,7 @@ final class SaveWorkReportMaterialsAction
         }
 
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
-        $isAdmin = RequestAuthorization::isCompanyAdmin($request);
+        $canEditIssued = RequestAuthorization::canEditIssuedInvoice($request);
         $isForce = !empty($request->getQueryParams()['force']);
 
         // Zámek dokladu (Epic F6) — PŘED status guardem: výkaz materiálu je součást dokladu.
@@ -64,8 +67,13 @@ final class SaveWorkReportMaterialsAction
             return $deny;
         }
 
-        if ($invoice['status'] !== 'draft' && !($isAdmin && $isForce)) {
-            return Json::error($response, 'not_editable', 'Výkaz lze upravit pouze v draftu (admin: ?force=1).', 409);
+        // Vynucená úprava výkazu vystaveného dokladu jen z relace, stejně jako úprava faktury.
+        if ($invoice['status'] !== 'draft' && $isForce
+            && ($deny = SessionOnlyAccountingAct::deny($request, $response, 'Vynucená úprava výkazu materiálu vystavené faktury'))) {
+            return $deny;
+        }
+        if ($invoice['status'] !== 'draft' && !($canEditIssued && $isForce)) {
+            return Json::error($response, 'not_editable', 'Výkaz lze upravit pouze v draftu (vystavenou s oprávněním: ?force=1).', 409);
         }
 
         $body = (array) ($request->getParsedBody() ?? []);
@@ -89,20 +97,29 @@ final class SaveWorkReportMaterialsAction
             }
         }
 
-        $materialTitle = trim((string) ($body['material_title'] ?? ''));
+        // Částečný PUT (#113): vynechaný klíč = hodnota uloženého výkazu (materials = jeho řádky).
+        $stored = $this->repo->findByInvoice($invoiceId, SupplierGuard::currentId($request));
+
+        $materialTitle = trim((string) (array_key_exists('material_title', $body)
+            ? $body['material_title']
+            : ($stored['material_title'] ?? '')));
         if ($materialTitle === '') {
             $materialTitle = 'Materiál';
         }
 
-        $materials = array_values((array) ($body['materials'] ?? []));
+        $materials = array_key_exists('materials', $body) || $stored === null
+            ? array_values((array) ($body['materials'] ?? []))
+            : null;
 
-        $vatRateIdRaw = $body['material_vat_rate_id'] ?? null;
+        $vatRateIdRaw = array_key_exists('material_vat_rate_id', $body)
+            ? $body['material_vat_rate_id']
+            : ($stored['material_vat_rate_id'] ?? null);
         $materialVatRateId = ($vatRateIdRaw !== null && $vatRateIdRaw !== '' && (int) $vatRateIdRaw > 0)
             ? (int) $vatRateIdRaw
             : null;
 
         // Validace řádků materiálu.
-        foreach ($materials as $idx => $m) {
+        foreach ($materials ?? [] as $idx => $m) {
             $row = $idx + 1;
             if (trim((string) ($m['description'] ?? '')) === '') {
                 return Json::error($response, 'validation_failed', "Řádek $row: chybí popis.", 400);
@@ -116,10 +133,13 @@ final class SaveWorkReportMaterialsAction
             if ((float) ($m['unit_price'] ?? 0) < 0) {
                 return Json::error($response, 'validation_failed', "Řádek $row: cena nesmí být záporná.", 400);
             }
+            if (!UnitPricePrecision::isWithinPrecision($m['unit_price'] ?? null)) {
+                return Json::error($response, 'validation_failed', "Řádek $row: cena za jednotku smí mít nejvýše šest desetinných míst.", 400);
+            }
         }
 
         // Je-li aspoň jeden materiál, sazba DPH je povinná a musí existovat.
-        if (count($materials) > 0) {
+        if (count($materials ?? (array) ($stored['materials'] ?? [])) > 0) {
             if ($materialVatRateId === null) {
                 return Json::error($response, 'validation_failed', 'Chybí sazba DPH výkazu materiálu.', 400);
             }
@@ -128,8 +148,8 @@ final class SaveWorkReportMaterialsAction
             }
         }
 
-        $wrId = $this->repo->saveMaterials($invoiceId, $projectId, $materialTitle, $materialVatRateId, $materials);
-        $wr = $this->repo->findByInvoice($invoiceId);
+        $wrId = $this->repo->saveMaterials($invoiceId, SupplierGuard::currentId($request), $projectId, $materialTitle, $materialVatRateId, $materials);
+        $wr = $this->repo->findByInvoice($invoiceId, SupplierGuard::currentId($request));
         $this->pdf->invalidate($invoiceId, 'invalidate_workreport');
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());

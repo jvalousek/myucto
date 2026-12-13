@@ -27,6 +27,30 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
 
     private const PERIOD_END = '2026-10-01';
 
+    public function testHolidayTimeOffIsPaidAndSeparateFromUnpaidOvertimeTimeOff(): void
+    {
+        $absences = $this->repositoryStub();
+        $absences->method('publishedShiftSegments')->willReturn($this->segments(['2026-09-15' => 480]));
+        $derived = $this->derive($absences, [$this->absence(30, 'holiday_compensatory_time_off', '2026-09-15', '2026-09-15')]);
+        self::assertTrue($derived['supported']);
+        self::assertSame(480, $derived['minutes']['holiday_time_off']);
+        self::assertSame(480, $derived['total']);
+        self::assertSame(480, $derived['paid']);
+        $suggested = PayrollJmhzWorkMonthSummaryBuilder::conditionalSuggestions($derived);
+        self::assertSame('8', $suggested['unworked_total_hours']);
+        self::assertSame('8', $suggested['unworked_paid_hours']);
+        self::assertNull($suggested['compensatory_time_off_hours']);
+        self::assertNull($suggested['employee_obstacle_paid_hours']);
+        self::assertArrayNotHasKey('holiday_time_off_hours', $suggested);
+        $current = PayrollJmhzWorkMonthSummaryBuilder::conditionalSuggestions($derived, true);
+        self::assertSame('8', $current['holiday_time_off_hours']);
+        self::assertSame('8', $current['unworked_paid_hours']);
+        $manual = PayrollJmhzWorkMonthSummaryBuilder::importConditionalSuggestions([], ['holiday_time_off' => 480], true);
+        self::assertSame('8', $manual['holiday_time_off_hours']);
+        self::assertSame('8', $manual['unworked_total_hours']);
+        self::assertSame('8', $manual['unworked_paid_hours']);
+    }
+
     public function testVacationFillsTheVacationBlockAndBothSums(): void
     {
         $absences = $this->repository();
@@ -72,6 +96,30 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
         ] as $field) {
             self::assertNull($suggestions[$field], $field);
         }
+    }
+
+    /**
+     * DPN bez nároku (§ 15a zák. č. 187/2006 Sb.): zaměstnavatel náhradu neposkytuje
+     * ani v okně § 192 ZP, všechny hodiny jdou do 10277 a do placených (10276) nic.
+     */
+    public function testSicknessWithoutEntitlementHasNoEmployerCompensationHours(): void
+    {
+        $absences = $this->repositoryStub();
+        $absences->method('publishedShiftSegments')
+            ->willReturn($this->segments(['2026-09-08' => 480, '2026-09-09' => 480]));
+        $absences->method('publishedShiftSegmentsBeyondSicknessWindow')
+            ->willReturn($this->segments(['2026-09-23' => 480]));
+
+        $derived = $this->derive(
+            $absences,
+            [$this->absence(5, 'dpn', '2026-09-08', '2026-09-23')],
+            eligible: false,
+        );
+
+        self::assertTrue($derived['supported']);
+        self::assertSame(0, $derived['minutes']['dpn_with_employer_compensation']);
+        self::assertSame(1_440, $derived['minutes']['dpn_without_employer_compensation']);
+        self::assertSame(0, $derived['paid']);
     }
 
     /**
@@ -228,6 +276,14 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
             'rodičovská dovolená' => ['parental', 'parental', 'parental_hours'],
             'neplacené volno' => ['unpaid_leave', 'unpaid_leave', 'unpaid_leave_hours'],
             'neomluvená absence' => ['unexcused', 'unexcused', 'unexcused_hours'],
+            // Pracovní volno bez náhrady mzdy: do 10471 („s náhradou mzdy")
+            // nepatří, jen do úhrnu 10275 — na bloku neplaceného volna.
+            'výkon veřejné funkce' => ['public_function', 'unpaid_leave', 'unpaid_leave_hours'],
+            'neplacená překážka na straně zaměstnance' => [
+                'employee_obstacle_unpaid',
+                'unpaid_leave',
+                'unpaid_leave_hours',
+            ],
             // § 114 odst. 1 ZP: za dobu čerpání mzda nepřísluší, do 10276 nepatří.
             'náhradní volno za přesčas' => [
                 'compensatory_time_off',
@@ -303,6 +359,33 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
     }
 
     /**
+     * Kalendářní cesta (měsíc ze souhrnu importu) bere u neomluvené absence na část
+     * směny jen zameškané minuty prvního a posledního dne, ne celé směny.
+     */
+    public function testCalendarPathCapsPartialFirstAndLastDay(): void
+    {
+        $absences = $this->repositoryStub();
+        $absences->method('absenceBounds')->willReturn([
+            'from' => new \DateTimeImmutable('2026-09-14'),
+            'to' => new \DateTimeImmutable('2026-09-16'),
+            'window_to' => new \DateTimeImmutable('2026-09-16'),
+        ]);
+        $absence = ['partial_first_minutes' => 30, 'partial_last_minutes' => 120]
+            + $this->absence(11, 'unexcused', '2026-09-14', '2026-09-16');
+
+        $derived = (new PayrollJmhzAbsenceHoursDeriver($this->createStub(Connection::class), $absences))->deriveFromCalendar(
+            1,
+            32,
+            self::PERIOD_START,
+            self::PERIOD_END,
+            [$absence],
+            static fn (string $date, bool $holidays): int => 480,
+        );
+
+        self::assertSame(30 + 480 + 120, $derived['minutes']['unexcused']);
+    }
+
+    /**
      * @param list<array<string,mixed>> $absences
      * @return array{supported:bool,minutes:array<string,int>,total:int,paid:int}
      */
@@ -311,13 +394,15 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
         array $absences,
         bool $firstDayFullyWorked = false,
         ?int $sicknessEventAbsenceId = -1,
+        bool $eligible = true,
     ): array {
         $pdo = new PDO('sqlite::memory:', options: [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         $pdo->exec(
             'CREATE TABLE payroll_sickness_events (
                 supplier_id INTEGER NOT NULL,
                 absence_id INTEGER NOT NULL,
-                first_day_fully_worked INTEGER NOT NULL
+                first_day_fully_worked INTEGER NOT NULL,
+                insurance_eligibility_confirmed INTEGER NOT NULL
             )'
         );
         if ($sicknessEventAbsenceId !== null) {
@@ -326,11 +411,12 @@ final class PayrollJmhzAbsenceHoursDeriverTest extends TestCase
                     continue;
                 }
                 $insert = $pdo->prepare(
-                    'INSERT INTO payroll_sickness_events VALUES (1, ?, ?)'
+                    'INSERT INTO payroll_sickness_events VALUES (1, ?, ?, ?)'
                 );
                 $insert->execute([
                     $sicknessEventAbsenceId === -1 ? $absence['id'] : $sicknessEventAbsenceId,
                     $firstDayFullyWorked ? 1 : 0,
+                    $eligible ? 1 : 0,
                 ]);
             }
         }

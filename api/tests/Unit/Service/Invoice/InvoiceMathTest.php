@@ -66,6 +66,25 @@ final class InvoiceMathTest extends TestCase
         self::assertSame(0.00,   $r['vat_breakdown'][1]['vat']);
     }
 
+    /** Smíšený doklad s přenesením: tuzemský řádek (reverse_charge=false) nese daň dodavatele zdola i shora. */
+    public function testLineFlagOverridesDocumentReverseCharge(): void
+    {
+        $items = [
+            ['quantity' => 1, 'unit_price_without_vat' => 50000.00, 'vat_rate_snapshot' => 21, 'reverse_charge' => true],
+            ['quantity' => 1, 'unit_price_without_vat' => 20000.00, 'vat_rate_snapshot' => 21, 'reverse_charge' => false],
+        ];
+        $r = InvoiceMath::compute($items, reverseCharge: true);
+        self::assertSame(0.00, $r['items'][0]['vat']);
+        self::assertSame(4200.00, $r['items'][1]['vat']);
+        self::assertSame(74200.00, $r['totals']['with_vat']);
+
+        $items[1]['unit_price_without_vat'] = 24200.00;
+        $r = InvoiceMath::compute($items, reverseCharge: true, pricesIncludeVat: true);
+        self::assertSame(0.00, $r['items'][0]['vat']);
+        self::assertSame(4200.00, $r['items'][1]['vat']);
+        self::assertSame(20000.00, $r['items'][1]['base']);
+    }
+
     public function testEmptyItemsReturnsZeros(): void
     {
         $r = InvoiceMath::compute([]);
@@ -559,5 +578,25 @@ final class InvoiceMathTest extends TestCase
         self::assertSame(27.27, $up['totals']['without_vat']);
         self::assertSame(5.73,  $up['totals']['vat']);
         self::assertSame(33.00, $up['totals']['with_vat']);
+    }
+    /**
+     * Textový řádek (item_kind='text') je jen popis mezi položkami: nesmí ovlivnit
+     * součty ani založit vlastní řádek rekapitulace DPH, i kdyby nesl jinou sazbu
+     * a (omylem) nenulové množství a cenu.
+     */
+    public function testTextRowIsIgnoredInTotalsAndVatBreakdown(): void
+    {
+        foreach ([false, true] as $pricesIncludeVat) {
+            $r = InvoiceMath::compute([
+                ['quantity' => 1, 'unit_price_without_vat' => 1000.00, 'vat_rate_snapshot' => 21],
+                ['quantity' => 3, 'unit_price_without_vat' => 99.00, 'vat_rate_snapshot' => 12, 'item_kind' => 'text'],
+            ], false, $pricesIncludeVat);
+
+            $expectedBase = $pricesIncludeVat ? 826.45 : 1000.00;
+            self::assertSame($expectedBase, $r['totals']['without_vat']);
+            self::assertCount(1, $r['vat_breakdown'], 'Textový řádek nezakládá rekapitulaci své sazby.');
+            self::assertSame(21.0, $r['vat_breakdown'][0]['rate']);
+            self::assertSame(['base' => 0.0, 'vat' => 0.0, 'with' => 0.0, 'rate' => 12.0], $r['items'][1]);
+        }
     }
 }

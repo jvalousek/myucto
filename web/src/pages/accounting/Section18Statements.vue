@@ -143,7 +143,8 @@ onMounted(async () => {
     </div>
     <div v-if="loading" class="text-sm text-neutral-500">{{ t('common.loading') }}</div>
 
-    <template v-if="data && !loading">
+    <p v-if="data?.available === false && !loading" class="rounded-md border border-neutral-200 bg-neutral-50 p-4 text-sm">{{ t('accounting.statement504.supplements_unavailable') }}</p>
+    <template v-else-if="data && !loading">
       <!-- Povinnost podle kategorie ÚJ. Malá jednotka výkazy sestavit může, do závěrky
            je ale přikládat nemusí — bez téhle věty by nevěděla, na čem je. -->
       <div class="mb-4 px-3 py-2 rounded-md text-sm border"
@@ -206,7 +207,7 @@ onMounted(async () => {
                   </tr>
                   <tr v-for="row in (expanded[g.key] ? g.rows : [])" :key="g.key + row.account_code"
                     class="text-neutral-600">
-                    <td class="py-1 pl-8">{{ row.account_code }} — {{ row.name }}</td>
+                    <td class="py-1 pl-8">{{ row.account_code }} - {{ row.name }}</td>
                     <td class="py-1 text-right font-mono">{{ formatMoney(row.amount, 'CZK') }}</td>
                   </tr>
                 </template>
@@ -260,7 +261,7 @@ onMounted(async () => {
               </thead>
               <tbody>
                 <tr v-for="row in equity.rows" :key="row.account_code" class="border-t border-neutral-200">
-                  <td class="py-2 pr-3">{{ row.account_code }} — {{ row.name }}</td>
+                  <td class="py-2 pr-3">{{ row.account_code }} - {{ row.name }}</td>
                   <td class="py-2 pr-3 text-right font-mono">{{ formatMoney(row.opening, 'CZK') }}</td>
                   <td class="py-2 pr-3 text-right font-mono">{{ formatMoney(row.increase, 'CZK') }}</td>
                   <td class="py-2 pr-3 text-right font-mono">{{ formatMoney(row.decrease, 'CZK') }}</td>

@@ -18,6 +18,32 @@ final class DppoReconciliationDiffBuilder
 {
     private const TOLERANCE = 1.0;
 
+    /** Ř. 220 — základ daně po odečtení části společníků (ř. 200 − ř. 201). */
+    private const LINE_BASE_AFTER_PARTNERS = 220;
+
+    /** Ř. 330 — kontrolní údaj daně podle sazby ({@see DppoXmlBuilder::controlTaxLine330()}). */
+    private const LINE_CONTROL_TAX = 330;
+
+    /**
+     * Řádky podaného přiznání k porovnání: řádky II. oddílu z parseru a ř. 220 a 330, které
+     * parser vede mezi ostatními atributy (`kc_ii_220`, `kc_ii320_330`), protože do podání
+     * je builder píše mimo {@see DppoXmlBuilder::LINE_ATTR}.
+     *
+     * @param array<string,mixed> $parsed výstup {@see DppoEpoXmlParser::parse()}
+     * @return array<int,float>
+     */
+    public static function filedLines(array $parsed): array
+    {
+        $lines = (array) ($parsed['lines'] ?? []);
+        if (isset($parsed['extra']['kc_ii_220']['value'])) {
+            $lines[self::LINE_BASE_AFTER_PARTNERS] = (float) $parsed['extra']['kc_ii_220']['value'];
+        }
+        if (isset($parsed['extra']['kc_ii320_330']['value'])) {
+            $lines[self::LINE_CONTROL_TAX] = (float) $parsed['extra']['kc_ii320_330']['value'];
+        }
+        return $lines;
+    }
+
     /**
      * @param list<array{line:int,code:string,label:string,value:float,source:string}> $ourLines
      * @param array<int,float> $filedLines číslo řádku → hodnota z podaného XML
@@ -27,6 +53,34 @@ final class DppoReconciliationDiffBuilder
      *   matched: int, mismatched: int, max_abs_diff: float, max_abs_diff_line: ?int,
      * }
      */
+    /**
+     * Tabulka B přílohy č. 1 II. oddílu (odpisy): hodnoty výpočtu ({@see DppoXmlBuilder::tableBValues()})
+     * proti atributům VetaF podaného přiznání. Řádky jsou čísla řádků tabulky B; atribut,
+     * který výpočet nezná, se ukáže s vlastním jménem.
+     *
+     * @param array<string,int> $ours  atribut VetaF → Kč
+     * @param array<string,int> $filed atribut VetaF → Kč
+     * @return array<string,mixed> stejný tvar jako {@see build()}
+     */
+    public function buildTableB(array $ours, array $filed): array
+    {
+        $attrs = array_unique(array_merge(array_keys($ours), array_keys($filed)));
+        $order = array_flip(array_keys(DppoXmlBuilder::TABLE_B_ROWS));
+        usort($attrs, static fn (string $a, string $b): int => [$order[$a] ?? 99, $a] <=> [$order[$b] ?? 99, $b]);
+        $ourLines = [];
+        $filedLines = [];
+        foreach ($attrs as $i => $attr) {
+            // Neznámý atribut dostane číslo za řádky tabulky, aby se nesrazil s jiným řádkem.
+            $line = DppoXmlBuilder::TABLE_B_ROWS[$attr] ?? 100 + $i;
+            $ourLines[] = ['line' => $line, 'code' => (string) (DppoXmlBuilder::TABLE_B_ROWS[$attr] ?? $attr),
+                'label' => DppoXmlBuilder::TABLE_B_LABELS[$attr] ?? $attr, 'value' => (float) ($ours[$attr] ?? 0)];
+            if (array_key_exists($attr, $filed)) {
+                $filedLines[$line] = (float) $filed[$attr];
+            }
+        }
+        return $this->build($ourLines, $filedLines);
+    }
+
     public function build(array $ourLines, array $filedLines): array
     {
         $rows = [];
@@ -34,6 +88,42 @@ final class DppoReconciliationDiffBuilder
         $mismatched = 0;
         $maxAbsDiff = 0.0;
         $maxAbsDiffLine = null;
+
+        // Ř. 220 vypisuje výpočet jen u osobní společnosti; podání ho nese vždy. Jinak je
+        // to ř. 200 − ř. 201 (ř. 210 se nevyplňuje), stejně jako ho píše DppoXmlBuilder.
+        $ours = array_map('intval', array_column($ourLines, 'line'));
+        if (array_key_exists(self::LINE_BASE_AFTER_PARTNERS, $filedLines) && !in_array(self::LINE_BASE_AFTER_PARTNERS, $ours, true)) {
+            $byLine = array_column($ourLines, 'value', 'line');
+            $ourLines[] = [
+                'line' => self::LINE_BASE_AFTER_PARTNERS,
+                'code' => (string) self::LINE_BASE_AFTER_PARTNERS,
+                'label' => TaxReturnLineCatalog::PO[self::LINE_BASE_AFTER_PARTNERS] ?? 'ř. 220',
+                'value' => round((float) ($byLine[200] ?? 0.0) - (float) ($byLine[201] ?? 0.0), 2),
+            ];
+            $ours[] = self::LINE_BASE_AFTER_PARTNERS;
+        }
+
+        // Ř. 330 výpočet do řádků nedává; dopočítá se stejně, jak ho píše DppoXmlBuilder,
+        // a porovná se, když ho podání nese (stejně jako ř. 220 výše).
+        if (array_key_exists(self::LINE_CONTROL_TAX, $filedLines) && !in_array(self::LINE_CONTROL_TAX, $ours, true)) {
+            $byLine = array_map('floatval', array_column($ourLines, 'value', 'line'));
+            $ourLines[] = [
+                'line' => self::LINE_CONTROL_TAX,
+                'code' => (string) self::LINE_CONTROL_TAX,
+                'label' => TaxReturnLineCatalog::PO[self::LINE_CONTROL_TAX] ?? 'ř. 330',
+                'value' => (float) (DppoXmlBuilder::controlTaxLine330($byLine) ?? 0),
+            ];
+            $ours[] = self::LINE_CONTROL_TAX;
+        }
+
+        // Řádek, který náš výpočet nevykazuje (řádky ručních položek s explicitním řádkem
+        // jsou ve výpisu jen nenulové), ale podání ho má, se porovná proti nule.
+        foreach ($filedLines as $line => $value) {
+            if (!in_array((int) $line, $ours, true) && round((float) $value, 2) !== 0.0) {
+                $ourLines[] = ['line' => (int) $line, 'code' => (string) $line, 'label' => TaxReturnLineCatalog::PO[(int) $line] ?? 'ř. ' . $line, 'value' => 0.0];
+            }
+        }
+        usort($ourLines, static fn (array $a, array $b): int => (int) $a['line'] <=> (int) $b['line']);
 
         foreach ($ourLines as $l) {
             $line = (int) $l['line'];

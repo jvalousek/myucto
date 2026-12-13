@@ -4,6 +4,7 @@
 
 import { i18n } from '@/i18n'
 import { isInvoiceDateOverdue } from '@/utils/invoiceOverdue'
+import { hasSubCentPrice, unitPriceDecimals } from '@/utils/unitPrice'
 
 // Per-currency default decimals (ISO 4217). JPY/KRW/HUF = 0, BHD/JOD = 3, ostatní 2.
 // Volající může override přes parametr `decimals`.
@@ -20,16 +21,24 @@ function activeLocale(): string {
   return i18n.global.locale.value === 'en' ? 'en-US' : 'cs-CZ'
 }
 
-export function formatHourlyRate(value: number, currency = 'CZK'): string {
-  if (value === Math.round(value * 100) / 100) return formatMoney(value, currency)
-  const decimals = Math.max(defaultDecimals(currency), Math.min(6, (value.toFixed(6).replace(/0+$/, '').split('.')[1] ?? '').length))
-  return formatMoney(value, currency, decimals)
+/** Jednotková cena: haléřová jako částka, přesnější (0,004 EUR/ks, sazba 333,333333) na svá místa, nejvýš šest. */
+export function formatUnitPrice(value: number | string | null | undefined, currency = 'CZK', localeOverride?: string): string {
+  const amount = Number(value)
+  if (value === null || value === undefined || !Number.isFinite(amount) || !hasSubCentPrice(amount)) return formatMoney(value, currency, undefined, localeOverride)
+  return formatMoney(amount, currency, Math.max(defaultDecimals(currency), unitPriceDecimals(amount)), localeOverride)
 }
 
-export function formatMoney(value: number | null | undefined, currency: string = 'CZK', decimals?: number): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+export function formatHourlyRate(value: number, currency = 'CZK', localeOverride?: string): string {
+  return formatUnitPrice(value, currency, localeOverride)
+}
+
+export function formatMoney(value: number | string | null | undefined, currency: string = 'CZK', decimals?: number, localeOverride?: string): string {
+  if (value === null || value === undefined) return '—'
+  // API posílá částky z DECIMAL sloupců i jako text („237600.60").
+  const amount = Number(value)
+  if (Number.isNaN(amount)) return '—'
   const dec = decimals ?? defaultDecimals(currency)
-  const formatter = new Intl.NumberFormat(activeLocale(), {
+  const formatter = new Intl.NumberFormat(localeOverride ? (localeOverride.startsWith('en') ? 'en-US' : 'cs-CZ') : activeLocale(), {
     style: 'decimal',
     minimumFractionDigits: dec,
     maximumFractionDigits: dec,
@@ -39,7 +48,17 @@ export function formatMoney(value: number | null | undefined, currency: string =
   // sloupci (účetní deník, banka) odlomilo „Kč" na druhý řádek a částka se
   // rozpadla na dva řádky. Odpovídá to i české typografii — číslo a jednotka
   // k sobě patří. Oddělovač tisíců z Intl(cs-CZ) je nezlomitelný už sám o sobě.
-  return `${formatter.format(value)} ${symbol}`
+  // Částka, která se zaokrouhlí na nulu, nesmí nést znaménko: Intl jinak vypíše „-0,00".
+  const shown = Number(amount.toFixed(dec)) === 0 ? 0 : amount
+  return `${formatter.format(shown)} ${symbol}`
+}
+
+/**
+ * Částka zaokrouhlená na celé jednotky měny, bez haléřů. Pro statistiky a KPI;
+ * seznamy a tabulky jednotlivých dokladů zůstávají na `formatMoney` (zarovnání sloupců).
+ */
+export function formatMoneyWhole(value: number | null | undefined, currency: string = 'CZK'): string {
+  return formatMoney(value, currency, 0)
 }
 
 /**
@@ -119,6 +138,19 @@ export function formatUtcDateTime(date: string | null | undefined): string {
 }
 
 /**
+ * Den okamžiku, který API vrací v UTC bez zóny (například `submitted_at`
+ * mzdových podání). `formatDate` by ho četl jako místní čas, takže podání
+ * odeslané krátce po půlnoci by se ukázalo o den dřív.
+ */
+export function formatUtcDate(date: string | null | undefined): string {
+  if (!date) return '—'
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(date)) return formatDate(date)
+  const d = new Date(`${date.replace(' ', 'T')}Z`)
+  if (Number.isNaN(d.getTime())) return date
+  return new Intl.DateTimeFormat(activeLocale(), { day: '2-digit', month: '2-digit', year: 'numeric' }).format(d)
+}
+
+/**
  * Období „YYYY-MM" jako „srpen 2026" / „August 2026".
  *
  * Strojové `2026-08` je pro člověka horší než zbytečné — v sestavě plné dat
@@ -136,6 +168,31 @@ export function formatPeriod(period: string | null | undefined): string {
   const monthsEn = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
   const months = i18n.global.locale.value === 'en' ? monthsEn : monthsCs
   return `${months[m - 1]} ${y}`
+}
+
+/**
+ * Období `RRRR-MM` jako „02/2026" — do vět s předložkou („od 02/2026"), kde
+ * by název měsíce v 1. pádě („od únor 2026") byl chybně.
+ */
+export function formatPeriodNumeric(period: string | null | undefined): string {
+  if (!period) return '—'
+  const [y, m] = period.split('-').map(Number)
+  if (!y || !m || m < 1 || m > 12) return period
+  return `${String(m).padStart(2, '0')}/${y}`
+}
+
+/**
+ * Rozsah měsíců `RRRR-MM` jako „leden–červenec 2026", přes přelom roku
+ * „prosinec 2025–únor 2026", jeden měsíc jako „leden 2026".
+ */
+export function formatPeriodRange(from: string, to: string): string {
+  if (from === to) return formatPeriod(from)
+  const fromLabel = formatPeriod(from)
+  const toLabel = formatPeriod(to)
+  if (from.slice(0, 4) === to.slice(0, 4)) {
+    return `${fromLabel.replace(/\s+\d{4}$/, '')}–${toLabel}`
+  }
+  return `${fromLabel}–${toLabel}`
 }
 
 /** Historický název `formatPeriod`; drží se kvůli volajícím mimo mzdy. */

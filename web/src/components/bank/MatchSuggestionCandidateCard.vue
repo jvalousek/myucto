@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import type { MatchSuggestionCandidate } from '@/api/bank'
-import { formatMoney } from '@/composables/useFormat'
+import { formatDate, formatMoney } from '@/composables/useFormat'
 import { candidateSignals, candidateFlags } from '@/utils/matchSignals'
 import ConfidenceLabel from '@/components/automation/ConfidenceLabel.vue'
 import { btnOutline, ICONS } from '@/components/ui/buttonStyles'
@@ -32,12 +32,23 @@ function flagLabel(flag: string): string {
 </script>
 
 <template>
-  <div class="rounded-md border border-neutral-200 p-3" :class="{ 'bg-surface': dense }">
+  <div class="rounded-md border p-3" data-test="match-candidate"
+    :class="[candidate.recommended ? 'border-success-500/60' : 'border-neutral-200', { 'bg-surface': dense, 'opacity-60': candidate.display.paid }]">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="min-w-0">
-        <div class="font-mono text-sm text-neutral-800">{{ candidate.display.ref || '—' }}</div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-mono text-sm text-neutral-800 whitespace-nowrap">{{ candidate.display.ref || '—' }}</span>
+          <span v-if="candidate.recommended" data-test="match-candidate-recommended" :title="t('bank.match_v2.recommended_hint')"
+            class="text-[10px] uppercase px-1.5 py-0.5 rounded font-semibold bg-success-50 text-success-700">{{ t('bank.match_v2.recommended') }}</span>
+          <span v-if="candidate.display.paid" data-test="match-candidate-paid"
+            class="text-[10px] uppercase px-1.5 py-0.5 rounded font-semibold bg-neutral-200 text-neutral-600">{{ t('bank.candidate_paid') }}</span>
+        </div>
         <div v-if="candidate.display.party" class="text-xs text-neutral-500 truncate">{{ candidate.display.party }}</div>
         <div class="mt-1 font-mono text-sm">{{ formatMoney(candidate.display.amount, candidate.display.currency) }}</div>
+        <div v-if="candidate.display.amount_now != null" class="text-xs text-neutral-500" data-test="match-candidate-amount-now">
+          {{ t('invoice.retention.amount_now') }}: <span class="font-mono">{{ formatMoney(candidate.display.amount_now, candidate.display.currency) }}</span>
+        </div>
+        <div v-if="candidate.display.due_date" class="text-xs text-neutral-500">{{ t('bank.match_v2.due_date', { date: formatDate(candidate.display.due_date) }) }}</div>
       </div>
       <div v-if="!dense" class="flex flex-col items-end gap-2">
         <ConfidenceLabel :confidence="candidate.score" />

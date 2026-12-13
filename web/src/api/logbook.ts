@@ -18,6 +18,8 @@ export interface Car {
   created_at: string
   trips_count?: number | null
   fuelings_count?: number | null
+  /** Stav napojení na zdroj automatického stavu tachometru (jen v seznamu aut). */
+  odometer_source_status?: OdometerSourceCarState | null
   /** Poslední známý konečný tachometr (pro předvyplnění nového záznamu). */
   last_odometer?: number | null
   driver_employee_id?: number | null
@@ -73,6 +75,151 @@ export interface TripCategoryPayload {
   is_default?: boolean
   display_order?: number
   is_archived?: boolean
+}
+
+/** Pravidelná cesta — šablona jízdy; car_id null = libovolné auto. */
+export interface TripTemplate {
+  id: number
+  car_id: number | null
+  car_registration: string | null
+  car_name: string | null
+  label: string
+  origin: string | null
+  destination: string | null
+  purpose: string | null
+  distance_km: number
+  category_id: number | null
+  category_label: string | null
+  category_is_private: boolean | null
+  time_start: string | null
+  time_end: string | null
+  display_order: number
+  is_archived: boolean
+}
+
+export interface TripTemplatePayload {
+  car_id?: number | null
+  label: string
+  origin?: string | null
+  destination?: string | null
+  purpose?: string | null
+  distance_km: number
+  category_id?: number | null
+  time_start?: string | null
+  time_end?: string | null
+  display_order?: number
+  is_archived?: boolean
+}
+
+export interface OdometerReading {
+  id: number
+  car_id: number
+  car_registration: string | null
+  car_name: string | null
+  reading_date: string
+  reading_time: string | null
+  odometer: number
+  /** 'manual' nebo kód zdroje automatického stavu tachometru (např. 'bmw_cardata'). */
+  source: string
+  note: string | null
+  created_at: string
+}
+
+/** Stav auta v seznamu: načítá se / poslední stav nenavazoval / chyba auta nebo účtu. */
+export type OdometerSourceCarState = 'active' | 'warning' | 'error'
+
+/** Zdroj automatického stavu tachometru (katalog). */
+export interface OdometerSourceDefinition {
+  code: string
+  label: string
+  fields: { key: string; placeholder?: string; pattern?: string }[]
+  daily_call_limit: number | null
+}
+
+/** Napojení = účet u zdroje; sdílí ho všechna k němu přiřazená auta. */
+export interface OdometerSourceAccount {
+  id: number
+  provider: string
+  status: 'active' | 'error'
+  last_sync_at: string | null
+  last_sync_error_code: string | null
+  calls_today: number
+  daily_call_limit: number | null
+  cars: { car_id: number; registration: string; name: string | null }[]
+}
+
+/** Auto přiřazené k účtu u zdroje a výsledek jeho posledního načtení. */
+export interface OdometerSourceCar {
+  account_id: number
+  car_id: number
+  vehicle_ref: string
+  last_sync_at: string | null
+  last_sync_status: 'success' | 'warning' | 'error' | null
+  last_sync_error_code: string | null
+  last_odometer: number | null
+  last_value_at: string | null
+}
+
+export interface OdometerSourceStatus {
+  car: OdometerSourceCar | null
+  account: OdometerSourceAccount | null
+  accounts: OdometerSourceAccount[]
+}
+
+export interface OdometerSourceVehicle {
+  ref: string
+  vin: string | null
+  label: string | null
+  primary: boolean
+}
+
+/** Výsledek kroku připojení — UI každý typ vykreslí stejně pro všechny zdroje. */
+export type OdometerSourceStep =
+  | { state: 'device_code'; user_code: string; url: string; interval: number; expires_in: number }
+  | { state: 'redirect'; url: string; expires_in: number }
+  | { state: 'waiting'; interval: number }
+  | { state: 'select_vehicle'; account_id: number; vehicles: OdometerSourceVehicle[] }
+  | ({ state: 'connected' } & OdometerSourceStatus)
+
+export interface OdometerReadingPayload {
+  car_id: number
+  reading_date: string
+  reading_time?: string | null
+  odometer: number
+  note?: string | null
+}
+
+/** Km k doplnění: stav tachometru převyšuje konec zapsaných jízd. */
+export interface OdometerGap {
+  car_id: number
+  car_registration: string
+  car_name: string | null
+  reading_id: number
+  /** Datum posledního známého stavu; null = bez dolní meze. */
+  date_from: string | null
+  date_to: string
+  odometer_from: number
+  odometer_to: number
+  km: number
+}
+
+export interface OdometerGapTripRow {
+  template_id?: number | null
+  trip_date: string
+  time_start?: string | null
+  time_end?: string | null
+  distance_km?: number
+  category_id?: number | null
+  purpose?: string | null
+  origin?: string | null
+  destination?: string | null
+}
+
+export interface OdometerGapFillPayload {
+  reading_id: number
+  trips: OdometerGapTripRow[]
+  remainder_private?: boolean
+  remainder_purpose?: string | null
 }
 
 export interface Trip {
@@ -461,14 +608,52 @@ export const logbookApi = {
   updateCategory: (id: number, data: TripCategoryPayload) => api.put<TripCategory>(`/logbook/trip-categories/${id}`, data).then(r => r.data),
   deleteCategory: (id: number) => api.delete<{ deleted: boolean; archived: boolean; usage_count?: number }>(`/logbook/trip-categories/${id}`).then(r => r.data),
 
+  // Trip templates (pravidelné cesty)
+  listTemplates: (includeArchived = false) =>
+    api.get<TripTemplate[]>('/logbook/trip-templates', { params: includeArchived ? { include_archived: 1 } : undefined }).then(r => r.data),
+  createTemplate: (data: TripTemplatePayload) => api.post<TripTemplate>('/logbook/trip-templates', data).then(r => r.data),
+  updateTemplate: (id: number, data: Partial<TripTemplatePayload>) => api.put<TripTemplate>(`/logbook/trip-templates/${id}`, data).then(r => r.data),
+  deleteTemplate: (id: number) => api.delete<{ deleted: boolean }>(`/logbook/trip-templates/${id}`).then(r => r.data),
+
+  // Odometer readings + km k doplnění
+  listReadings: (carId?: number | null) =>
+    api.get<OdometerReading[]>('/logbook/odometer-readings', { params: carId ? { car_id: carId } : undefined }).then(r => r.data),
+  createReading: (data: OdometerReadingPayload) => api.post<OdometerReading>('/logbook/odometer-readings', data).then(r => r.data),
+  deleteReading: (id: number) => api.delete<{ deleted: boolean }>(`/logbook/odometer-readings/${id}`).then(r => r.data),
+  odometerSources: () => api.get<OdometerSourceDefinition[]>('/logbook/odometer-sources').then(r => r.data),
+  odometerSourceStatus: (carId: number) =>
+    api.get<OdometerSourceStatus>(`/logbook/cars/${carId}/odometer-source`).then(r => r.data),
+  odometerSourceConnect: (carId: number, provider: string, input: Record<string, string>, accountId?: number) =>
+    api.post<OdometerSourceStep>(`/logbook/cars/${carId}/odometer-source/connect`,
+      { provider, input, ...(accountId ? { account_id: accountId } : {}) }).then(r => r.data),
+  odometerSourceContinue: (carId: number, input: Record<string, string> = {}) =>
+    api.post<OdometerSourceStep>(`/logbook/cars/${carId}/odometer-source/connect/continue`, { input }).then(r => r.data),
+  odometerSourceAttach: (carId: number, accountId: number) =>
+    api.post<OdometerSourceStep>(`/logbook/cars/${carId}/odometer-source/attach`, { account_id: accountId }).then(r => r.data),
+  odometerSourceSelectVehicle: (carId: number, accountId: number, vehicleRef: string) =>
+    api.post<OdometerSourceStep>(`/logbook/cars/${carId}/odometer-source/vehicle`, { account_id: accountId, vehicle_ref: vehicleRef }).then(r => r.data),
+  odometerSourceSync: (carId: number) =>
+    api.post<{ reading: { odometer: number; reading_date: string; reading_time: string } } & OdometerSourceStatus>(
+      `/logbook/cars/${carId}/odometer-source/sync`).then(r => r.data),
+  odometerSourceDisconnect: (carId: number) =>
+    api.delete<{ disconnected: boolean }>(`/logbook/cars/${carId}/odometer-source`).then(r => r.data),
+  listGaps: (carId?: number | null) =>
+    api.get<OdometerGap[]>('/logbook/odometer-gaps', { params: carId ? { car_id: carId } : undefined }).then(r => r.data),
+  fillGap: (data: OdometerGapFillPayload) =>
+    api.post<{ trip_ids: number[]; gap: OdometerGap }>('/logbook/odometer-gaps/fill', data).then(r => r.data),
+
   // Trips
-  listTrips: (params?: Record<string, string | number>) => api.get<TripListResponse>('/logbook/trips', { params }).then(r => r.data),
+  listTrips:(params?: Record<string, string | number>) => api.get<TripListResponse>('/logbook/trips', { params }).then(r => r.data),
   tripPurposes: () => api.get<string[]>('/logbook/trips/purposes').then(r => r.data),
   tripPlaces: () => api.get<string[]>('/logbook/trips/places').then(r => r.data),
   getTrip: (id: number) => api.get<Trip>(`/logbook/trips/${id}`).then(r => r.data),
   createTrip: (data: TripPayload) => api.post<Trip>('/logbook/trips', data).then(r => r.data),
   updateTrip: (id: number, data: TripPayload) => api.put<Trip>(`/logbook/trips/${id}`, data).then(r => r.data),
   deleteTrip: (id: number) => api.delete<{ deleted: boolean }>(`/logbook/trips/${id}`).then(r => r.data),
+  bulkDeleteTrips: (body: { ids: number[] } | { all_matching: true; filters: Record<string, string | number> }) =>
+    api.post<{ deleted: number }>('/logbook/trips/bulk-delete', body).then(r => r.data),
+  recalculateOdometer: (body: { after_trip_id: number } | { car_id: number }) =>
+    api.post<{ updated: number }>('/logbook/trips/recalculate-odometer', body).then(r => r.data),
   importTrips: (file: File) => {
     const fd = new FormData()
     fd.append('file', file, file.name)

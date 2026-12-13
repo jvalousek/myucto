@@ -77,7 +77,7 @@ final class CardClearingOverview
         $ph = implode(',', array_fill(0, count($codes), '?'));
         $stmt = $this->db->pdo()->prepare(
             "SELECT bt.id AS tx_id, je.id AS entry_id, bt.posted_at, c.account_code,
-                    CASE WHEN jel.side = 'debit' THEN jel.amount ELSE -jel.amount END AS amount,
+                    CASE WHEN jel.side = 'debit' THEN jel.signed_amount ELSE -jel.signed_amount END AS amount,
                     bt.counterparty_name, bt.card_last4
                FROM journal_entries je
                JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.supplier_id = je.supplier_id
@@ -164,16 +164,20 @@ final class CardClearingOverview
                JOIN bank_statements bs ON bs.id = bt.statement_id
               WHERE bt.card_last4 IS NOT NULL AND bt.amount < 0 AND bt.source = 'statement'
                 AND bt.match_status = 'unmatched'
+                -- Nákupy kreditkou hlídá detail kreditní karty, ne kontrola platebních karet.
+                AND NOT EXISTS (SELECT 1 FROM supplier_bank_accounts cc
+                                 WHERE " . \MyInvoice\Service\Bank\Card\CardPaymentOverview::creditCardAccountJoin('cc', 'bs') . ")
                 AND bt.posted_at >= ? AND bt.posted_at <= ?
                 AND NOT EXISTS (SELECT 1 FROM payment_matches pm WHERE pm.bank_transaction_id = bt.id)
                 AND NOT EXISTS (SELECT 1 FROM journal_entries w
                                  WHERE w.supplier_id = ? AND w.source_type = 'card_writeoff'
                                    AND w.source_id = bt.id AND w.reversed_by IS NULL)
+                AND NOT " . \MyInvoice\Service\Bank\Card\CardPaymentOverview::attachedDocumentSql('bt') . "
                 AND " . BankStatementOwnershipResolver::sql('bs') . '
               ORDER BY bt.posted_at, bt.id'
         );
         $stmt->execute(array_merge(
-            [(string) $s['effective_from'], $cutoff, $supplierId],
+            [$supplierId, (string) $s['effective_from'], $cutoff, $supplierId, $supplierId, $supplierId],
             BankStatementOwnershipResolver::params($supplierId),
         ));
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];

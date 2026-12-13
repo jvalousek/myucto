@@ -6,12 +6,18 @@ namespace MyInvoice\Action\Admin;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\Roles\AccountRoleDiagnostics;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Currency\CnbRateDiagnostics;
+use MyInvoice\Service\Payroll\Document\PayrollArchiveDiagnostics;
 use MyInvoice\Service\System\DiagnosticsBundleOptions;
 use MyInvoice\Service\System\DiagnosticsBundleService;
 use MyInvoice\Service\System\DiagnosticsLogReader;
 use MyInvoice\Service\System\EnvironmentCheckService;
+use MyInvoice\Service\System\ManagedModeGuard;
+use MyInvoice\Service\System\ImportedPostingDiagnostics;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Slim\Psr7\Stream;
@@ -34,6 +40,11 @@ final class DiagnosticsAction
         private readonly DiagnosticsBundleService $bundle,
         private readonly DiagnosticsLogReader $logs,
         private readonly ActivityLogger $activity,
+        private readonly PayrollArchiveDiagnostics $payrollArchive,
+        private readonly ImportedPostingDiagnostics $importedPostings,
+        private readonly ManagedModeGuard $managed,
+        private readonly CnbRateDiagnostics $cnbRates,
+        private readonly AccountRoleDiagnostics $accountRoles,
     ) {}
 
     /** GET /api/admin/diagnostics */
@@ -43,7 +54,21 @@ final class DiagnosticsAction
             return $err;
         }
 
-        return Json::ok($response, $this->environment->report());
+        $environment = $this->environment->report();
+        if ($this->managed->isManaged()) {
+            $environment = EnvironmentCheckService::withoutDiskSpace($environment);
+        }
+        $report = $this->payrollArchive->appendTo($environment);
+        if (!empty($report['facts']['database']['available'])) {
+            $report = $this->cnbRates->appendTo($report);
+            $report = $this->accountRoles->appendTo($report);
+        }
+        $supplierId = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
+        $report['imported_posting_ambiguities'] = !empty($report['facts']['database']['available']) ? $this->importedPostings->report(
+            $supplierId,
+            max(0, (int) ($request->getQueryParams()['posting_after'] ?? 0)),
+        ) : ImportedPostingDiagnostics::unavailable($supplierId);
+        return Json::ok($response, $report);
     }
 
     /** GET /api/admin/diagnostics/bundle/preview */

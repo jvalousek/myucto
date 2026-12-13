@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\PurchaseInvoice;
 
+use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\DocumentLinkRepository;
 use MyInvoice\Repository\DocumentRequestRepository;
 use MyInvoice\Repository\PurchaseInvoiceSubmissionRepository;
@@ -23,6 +24,9 @@ final class PurchaseInvoiceSubmissionCompletionService
         private readonly PurchaseInvoicePdfArchiver $archiver,
         private readonly ImageToPdfConverter $images,
         private readonly InvoiceExtractionRouter $router,
+        private readonly SubmissionOriginalFiler $filer,
+        private readonly Connection $db,
+        private readonly SubmissionDimensions $dimensions,
     ) {}
 
     public function complete(
@@ -55,9 +59,29 @@ final class PurchaseInvoiceSubmissionCompletionService
         }
 
         $documentId = (int) $submission['document_id'];
-        $this->links->attach($supplierId, $documentId, 'purchase_invoice', $purchaseInvoiceId);
         $this->requests->markProcessedBySubmission($submissionId, $supplierId, $purchaseInvoiceId);
+        if (!empty($submission['split_parent_id'])) {
+            $this->db->pdo()->prepare("UPDATE document_requests SET purchase_invoice_id = ?
+                WHERE supplier_id = ? AND submission_id = ? AND status = 'uploaded' AND purchase_invoice_id IS NULL")
+                ->execute([$purchaseInvoiceId, $supplierId, $submission['split_parent_id']]);
+        }
         $this->archiveOrigin($submission, $supplierId, $purchaseInvoiceId);
+        // Originál shodný s PDF faktury se k faktuře neváže: detail by ho ukázal podruhé
+        // vedle vlastního PDF dokladu. Jiný soubor (fotka převedená na PDF, ISDOCX) ano.
+        if (!$this->isInvoicePdf($supplierId, $purchaseInvoiceId, (string) $submission['document_sha256'])) {
+            $this->links->attach($supplierId, $documentId, 'purchase_invoice', $purchaseInvoiceId);
+        }
+        $this->filer->archive($supplierId, $submission);
+        // Středisko (a další dimenze) zvolené při nahrání → hlavička vzniklé faktury.
+        $this->dimensions->applyToInvoice($supplierId, $submissionId, $purchaseInvoiceId);
+    }
+
+    private function isInvoicePdf(int $supplierId, int $purchaseInvoiceId, string $sha256): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT pdf_hash FROM purchase_invoices WHERE id = ? AND supplier_id = ?');
+        $stmt->execute([$purchaseInvoiceId, $supplierId]);
+        $hash = $stmt->fetchColumn();
+        return is_string($hash) && $hash !== '' && hash_equals($hash, $sha256);
     }
 
     /** @param array<string,mixed> $submission */

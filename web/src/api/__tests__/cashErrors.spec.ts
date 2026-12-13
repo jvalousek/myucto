@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import cs from '@/i18n/cs.json'
-import en from '@/i18n/en.json'
+import { cs, en } from '../../../tests/locales'
 import { cashErrorCode, cashErrorMessage, cashWarningMessage } from '@/api/cashErrors'
 
 /** Minimální náhrada `t()`: vrátí překlad z cs.json, nebo klíč (jako vue-i18n). */
@@ -56,6 +55,16 @@ describe('cashErrorMessage', () => {
     expect(msg).toContain('12')
     expect(msg).not.toBe(t('cash.error.partial_purchase_payment'))
     expect(cashErrorMessage(e, tEn)).not.toBe(tEn('cash.error.partial_purchase_payment'))
+  })
+
+  it('cizoměnovou úhradu mimo toleranci vypíše zbytek v měně dokladu a koruny v Kč', () => {
+    const e = apiError('cash.error.fx_amount_out_of_tolerance', 'x',
+      { remaining: 1000, currency_code: 'EUR', expected_czk: 24000, tolerance_czk: 960 })
+    const msg = cashErrorMessage(e, t)
+    expect(msg).toContain('€')
+    expect(msg).toContain('Kč')
+    expect(msg).not.toContain('{')
+    expect(cashErrorMessage(e, tEn)).not.toContain('{')
   })
 
   it('bez `params` zůstane obecný překlad (starší server)', () => {

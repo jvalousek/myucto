@@ -1,7 +1,12 @@
 <script setup lang="ts" generic="T extends string | number">
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick, useId } from 'vue'
+import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
 
-type Option = { value: T; label: string; secondary?: string }
+/**
+ * `keywords` jsou další názvy, podle kterých se položka má najít, ale nemají
+ * se zobrazovat (oficiální název státu, kód ISO…).
+ */
+type Option = { value: T; label: string; secondary?: string; keywords?: string }
 
 const props = withDefaults(defineProps<{
   modelValue: T | null
@@ -34,12 +39,15 @@ const props = withDefaults(defineProps<{
   ariaLabel?: string
   inputId?: string
   clearLabel?: string
+  parseCustomValue?: (query: string) => T | null | undefined
   /**
    * Nabídku vykreslit do <body> s position:fixed. Nutné uvnitř kontejneru s overflow
    * (např. tabulka položek faktury s overflow-x-auto), který by absolutně polohovaný
    * seznam oříznul — stejný důvod i řešení jako ve StockDescriptionField.
    */
   teleport?: boolean
+  closeWhenHidden?: boolean
+  wrapOptions?: boolean
 }>(), {
   placeholder: '',
   emptyLabel: '',
@@ -51,7 +59,7 @@ const props = withDefaults(defineProps<{
   loading: false,
   loadingLabel: 'Hledám…',
   truncated: false,
-  truncatedLabel: 'Zobrazena jen část shod — upřesněte hledání.',
+  truncatedLabel: 'Zobrazena jen část shod - upřesněte hledání.',
   selectedOption: null,
   invalid: false,
   accent: 'primary',
@@ -60,6 +68,7 @@ const props = withDefaults(defineProps<{
   inputId: undefined,
   clearLabel: 'Zrušit výběr',
   teleport: false,
+  closeWhenHidden: false,
 })
 
 const emit = defineEmits<{
@@ -92,15 +101,26 @@ const selected = computed(() => {
 })
 
 // remote: options už přišly z backendu (rodič filtruje přes @search) → nefiltrovat client-side.
+/*
+ * Hledá se bez ohledu na diakritiku a velikost písmen: „cesko" musí najít
+ * „Česko" a „Plzen" „Plzeň" — na klávesnici bez české sady se jinak nedá
+ * vybrat nic. Prohledává se název, druhý řádek i skrytá klíčová slova.
+ */
+function foldForSearch(value: string): string {
+  return value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+}
+
 const filtered = computed(() => {
   if (props.remote) return props.options
-  const q = query.value.trim().toLowerCase()
-  if (!q || (selected.value && q === selected.value.label.toLowerCase())) {
+  const raw = query.value.trim()
+  if (!raw || (selected.value && raw.toLowerCase() === selected.value.label.toLowerCase())) {
     return props.options
   }
+  const q = foldForSearch(raw)
   return props.options.filter(o =>
-    o.label.toLowerCase().includes(q) ||
-    (o.secondary?.toLowerCase().includes(q) ?? false)
+    foldForSearch(o.label).includes(q) ||
+    (o.secondary !== undefined && foldForSearch(o.secondary).includes(q)) ||
+    (o.keywords !== undefined && foldForSearch(o.keywords).includes(q))
   )
 })
 
@@ -121,6 +141,10 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null
 function emitSearchDebounced(q: string) {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => emit('search', q), 250)
+}
+
+function setOpen(value: boolean) {
+  open.value = value && !props.disabled
 }
 
 function selectOption(o: Option) {
@@ -147,10 +171,35 @@ function onFocus() {
   }
 }
 
+/*
+ * Přepsání textu na název už vybrané položky ukáže celou nabídku (viz
+ * `filtered`). Zvýraznění proto musí zůstat na vybrané položce — dřív
+ * skočilo na první řádek a Enter po „Česko" → Enter vybral Afghánistán.
+ */
 function onInput() {
   open.value = true
-  highlightIdx.value = 0
+  highlightIdx.value = Math.max(0, filtered.value.findIndex(opt => opt.value === props.modelValue))
   if (props.remote) emitSearchDebounced(query.value.trim())
+}
+
+function closeWithQuery() {
+  const label = selected.value?.label ?? ''
+  const custom = open.value && query.value !== label ? props.parseCustomValue?.(query.value) : undefined
+  open.value = false
+  if (custom !== undefined) emit('update:modelValue', custom)
+  query.value = custom === undefined ? label : String(custom ?? '')
+}
+
+function dismissMenu() {
+  open.value = false
+  query.value = selected.value?.label ?? ''
+  input.value?.blur()
+}
+
+function onBlur(e: FocusEvent) {
+  if (!props.parseCustomValue) return
+  const target = e.relatedTarget as Node | null
+  if (!root.value?.contains(target) && !listbox.value?.contains(target)) closeWithQuery()
 }
 
 function onKey(e: KeyboardEvent) {
@@ -158,16 +207,22 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     open.value = true
-    highlightIdx.value = Math.min(highlightIdx.value + 1, filtered.value.length - 1)
+    highlightIdx.value = Math.max(0, Math.min(highlightIdx.value + 1, filtered.value.length - 1))
     scrollHighlightIntoView()
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
     highlightIdx.value = Math.max(highlightIdx.value - 1, 0)
     scrollHighlightIntoView()
   } else if (e.key === 'Enter') {
-    if (open.value && filtered.value[highlightIdx.value]) {
-      e.preventDefault()
-      selectOption(filtered.value[highlightIdx.value])
+    // Otevřená nabídka Enter vždy spotřebuje: bez shody nesmí odeslat
+    // okolní formulář ani nechat rozepsaný text, který nic nevybral.
+    if (!open.value) return
+    e.preventDefault()
+    const option = filtered.value[highlightIdx.value]
+    if (option) {
+      selectOption(option)
+    } else {
+      closeWithQuery()
     }
   } else if (e.key === 'Home' && open.value && filtered.value.length > 0) {
     e.preventDefault()
@@ -178,13 +233,11 @@ function onKey(e: KeyboardEvent) {
     highlightIdx.value = filtered.value.length - 1
     scrollHighlightIntoView()
   } else if (e.key === 'Escape') {
-    open.value = false
-    // resetuj query na vybraný label, kdyby uživatel měnil text bez výběru
-    query.value = selected.value?.label ?? ''
-    input.value?.blur()
+    // Zavření rozbaleného výběru Escape spotřebuje; okno, ve kterém výběr je, se tím nezavře.
+    if (open.value) e.preventDefault()
+    dismissMenu()
   } else if (e.key === 'Tab') {
-    open.value = false
-    query.value = selected.value?.label ?? ''
+    closeWithQuery()
   }
 }
 
@@ -201,9 +254,7 @@ function onClickOutside(e: MouseEvent) {
   // V teleport režimu je nabídka mimo `root` (visí na <body>) — bez téhle větve by
   // mousedown na položce zavřel seznam dřív, než se stihne vybrat.
   if (!root.value.contains(target) && !(listbox.value?.contains(target) ?? false)) {
-    open.value = false
-    // při zavření bez výběru: pokud query neshodí s vybraným, vrať na vybraný label
-    query.value = selected.value?.label ?? ''
+    closeWithQuery()
   }
 }
 
@@ -233,6 +284,20 @@ watch(open, (o) => {
   if (o && props.teleport) nextTick(updateMenuPosition)
 })
 
+watch(() => open.value && props.teleport && props.closeWhenHidden, (observeAnchor, _previous, onCleanup) => {
+  if (!observeAnchor || !root.value || typeof IntersectionObserver === 'undefined') return
+
+  let observing = true
+  const observer = new IntersectionObserver(([entry]) => {
+    if (observing && open.value && entry?.intersectionRatio === 0) dismissMenu()
+  }, { threshold: [0, Number.EPSILON] })
+  observer.observe(root.value)
+  onCleanup(() => {
+    observing = false
+    observer.disconnect()
+  })
+})
+
 onMounted(() => {
   document.addEventListener('mousedown', onClickOutside)
   window.addEventListener('scroll', updateMenuPosition, true)
@@ -249,7 +314,9 @@ onUnmounted(() => {
 <template>
   <div ref="root" class="relative">
     <div class="relative">
-      <input
+      <slot v-if="$slots.trigger" name="trigger" :expanded="open" :set-open="setOpen"
+        :listbox-id="listboxId" :active-option-id="activeOptionId" :on-key="onKey" />
+      <input v-else
         ref="input"
         v-model="query"
         :id="inputId"
@@ -267,13 +334,15 @@ onUnmounted(() => {
         :required="required"
         autocomplete="off"
         :class="[
-          'w-full h-10 pl-3 pr-16 border border-neutral-300 rounded-md text-sm bg-surface',
+          'w-full h-10 pl-3 border border-neutral-300 rounded-md text-sm bg-surface',
+          clearable ? 'pr-16' : 'pr-8',
           `focus:ring-2 outline-none ${focusClass}`,
           'disabled:bg-neutral-50 disabled:text-neutral-400',
           invalid ? 'border-danger-500' : '',
           inputClass,
         ]"
         @focus="onFocus"
+        @blur="onBlur"
         @input="onInput"
         @keydown="onKey"
       />
@@ -282,11 +351,11 @@ onUnmounted(() => {
         type="button"
         @click="clear"
         class="cursor-pointer absolute right-7 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center text-neutral-400 hover:text-neutral-700 text-lg leading-none"
-        :aria-label="clearLabel"
+        :aria-label="clearLabel" :title="clearLabel"
       >×</button>
-      <span class="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none text-xs">▼</span>
+      <span v-if="!$slots.trigger" class="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none text-xs">▼</span>
     </div>
-    <Teleport to="body" :disabled="!teleport">
+    <WorkspaceTeleport :disabled="!teleport">
     <div
       v-if="open"
       ref="listbox"
@@ -298,10 +367,10 @@ onUnmounted(() => {
         teleport ? '' : 'absolute z-50 left-0 right-0 mt-1 max-h-72',
       ]"
     >
-      <div v-if="remote && loading" class="px-3 py-2 text-sm text-neutral-400">
+      <div v-if="remote && loading" role="status" class="px-3 py-2 text-sm text-neutral-400">
         {{ loadingLabel }}
       </div>
-      <div v-else-if="filtered.length === 0" class="px-3 py-2 text-sm text-neutral-400">
+      <div v-else-if="filtered.length === 0" role="status" class="px-3 py-2 text-sm text-neutral-400">
         {{ noResultsLabel }}
       </div>
       <button
@@ -322,8 +391,8 @@ onUnmounted(() => {
             : 'text-neutral-900',
         ]"
       >
-        <div class="truncate">{{ o.label }}</div>
-        <div v-if="o.secondary" class="text-xs text-neutral-500 truncate">{{ o.secondary }}</div>
+        <div :class="wrapOptions ? 'break-words' : 'truncate'">{{ o.label }}</div>
+        <div v-if="o.secondary" class="text-xs text-neutral-500" :class="wrapOptions ? 'break-words' : 'truncate'">{{ o.secondary }}</div>
       </button>
       <!-- Oříznutí se PŘIZNÁVÁ. Bez téhle věty by uživatel četl neúplnou
            nabídku jako úplnou a hledanou položku považoval za neexistující. -->
@@ -333,6 +402,6 @@ onUnmounted(() => {
         class="border-t border-neutral-200 bg-warning-50 px-3 py-2 text-xs text-warning-800"
       >{{ truncatedLabel }}</div>
     </div>
-    </Teleport>
+    </WorkspaceTeleport>
   </div>
 </template>

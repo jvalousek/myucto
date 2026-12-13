@@ -8,6 +8,7 @@ const m = vi.hoisted(() => ({
   prepare: vi.fn(),
   requestEnd: vi.fn(),
   recordReceipt: vi.fn(),
+  recordEmployeeInformed: vi.fn(),
   person: vi.fn(),
   canWrite: vi.fn(() => true),
 }))
@@ -20,6 +21,7 @@ vi.mock('@/api/payrollDiscountIntents', () => ({
     prepare: m.prepare,
     requestEnd: m.requestEnd,
     recordReceipt: m.recordReceipt,
+    recordEmployeeInformed: m.recordEmployeeInformed,
   },
 }))
 
@@ -117,6 +119,37 @@ describe('PayrollDiscountIntentsPanel', () => {
 
     expect(wrapper.find('[data-test="discount-intent-not-evidenced-1"]').exists())
       .toBe(true)
+  })
+
+  /**
+   * § 7a odst. 5 věta druhá: záměr nelze oznámit dřív než přihlášku. Když
+   * aplikace den podání přihlášky nezná, musí to říct dřív, než se podá.
+   */
+  it('upozorní, že den podání přihlášky není známý', async () => {
+    m.list.mockResolvedValue([intent({ status: 'draft', registration_submitted_on: null })])
+
+    const wrapper = mount(PayrollDiscountIntentsPanel)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="discount-intent-registration-missing-1"]').exists())
+      .toBe(true)
+  })
+
+  it('převzatý záměr předchozího programu označí a o přihlášce nevaruje', async () => {
+    m.list.mockResolvedValue([intent({
+      status: 'accepted',
+      accepted_on: '2026-08-20',
+      evidences_discount: true,
+      registration_submitted_on: null,
+      predecessor_source: 'ozuspoj_xml',
+    })])
+
+    const wrapper = mount(PayrollDiscountIntentsPanel)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="discount-intent-predecessor-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="discount-intent-registration-missing-1"]').exists())
+      .toBe(false)
   })
 
   it('u přijatého záměru varování o neuplatnění nezobrazuje', async () => {
@@ -223,6 +256,45 @@ describe('PayrollDiscountIntentsPanel', () => {
     expect(card).not.toContain('2026-09-01')
   })
 
+  /**
+   * § 23d odst. 2: poučení zaměstnance před prvním uplatněním slevy se dá
+   * zapsat i dodatečně, jinak by upozornění v mzdovém běhu nešlo odstranit.
+   */
+  it('dodatečně zapíše den poučení zaměstnance', async () => {
+    m.list.mockResolvedValue([intent({ status: 'accepted', accepted_on: '2026-08-20' })])
+
+    const wrapper = mount(PayrollDiscountIntentsPanel)
+    await flushPromises()
+
+    const action = () => wrapper.findAll('button')
+      .find(button => button.text().includes('payroll.discountIntents.actions.recordInformed'))
+    expect(action()?.attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-test="discount-intent-informed-on-1"]').setValue('2026-08-25')
+    await flushPromises()
+    expect(action()?.attributes('disabled')).toBeUndefined()
+
+    await action()?.trigger('click')
+    await flushPromises()
+
+    expect(m.recordEmployeeInformed).toHaveBeenCalledWith(1, 'production', '2026-08-25')
+  })
+
+  it('u záměru s doloženým poučením a u převzatého záměru zápis poučení nenabízí', async () => {
+    m.list.mockResolvedValue([
+      intent({ id: 1, employee_informed_on: '2026-08-01' }),
+      intent({ id: 2, predecessor_source: 'ozuspoj_xml', status: 'accepted' }),
+    ])
+
+    const wrapper = mount(PayrollDiscountIntentsPanel)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="discount-intent-informed-on-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="discount-intent-informed-on-2"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="discount-intent-informed-1"]').text())
+      .toContain('01. 08. 2026')
+  })
+
   /** Rozbalené XML se nedalo zavřít a překrývalo zbytek karty. */
   it('náhled XML jde zavřít', async () => {
     m.list.mockResolvedValue([intent()])
@@ -239,5 +311,30 @@ describe('PayrollDiscountIntentsPanel', () => {
     expect(wrapper.find('[data-test="discount-intent-preview-1"]').exists()).toBe(true)
     await wrapper.get('[data-test="discount-intent-preview-close-1"]').trigger('click')
     expect(wrapper.find('[data-test="discount-intent-preview-1"]').exists()).toBe(false)
+  })
+
+  /*
+   * Chyba náhledu „chybí kód OSSZ“ říkala jen „Doplňte ho v Nastavení mezd“.
+   * Pod hláškou musí být proklik přímo na registraci zaměstnavatele.
+   */
+  it('chyba záměru nese proklik na místo nápravy', async () => {
+    m.list.mockResolvedValue([intent({ status: 'draft' })])
+    m.preview.mockRejectedValue(Object.assign(new Error('fail'), {
+      isAxiosError: true,
+      response: { data: { error: { code: 'ozuspoj_ossz_code_missing', message: 'Zaměstnavatel nemá vyplněný kód OSSZ.' } } },
+    }))
+
+    const wrapper = mount(PayrollDiscountIntentsPanel, {
+      global: { stubs: { RouterLink: { props: ['to'], template: '<a :data-to="to"><slot /></a>' } } },
+    })
+    await flushPromises()
+    const preview = wrapper.findAll('button')
+      .find(button => button.text().includes('payroll.discountIntents.actions.preview'))
+    await preview?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="discount-intents-error"]').text()).toContain('kód OSSZ')
+    expect(wrapper.get('[data-test="discount-intents-error-remediation"]').attributes('data-to'))
+      .toBe('/payroll/settings?tab=employer#payroll-employer-registration')
   })
 })

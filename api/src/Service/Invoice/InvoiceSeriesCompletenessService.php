@@ -6,6 +6,8 @@ namespace MyInvoice\Service\Invoice;
 
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\NumberSeriesRepository;
+use MyInvoice\Service\NumberSeries\NativeSeriesCompleteness;
 use PDO;
 
 /**
@@ -31,9 +33,15 @@ use PDO;
  * (jediný globální counter bez ročního resetu), kde se vždy skenuje CELÁ historie —
  * jinak by report ročním řezem sám vyrobil falešnou mezeru na hranici roku.
  *
+ * Dolní hranice rozsahu není konstanta: řada může mít ručně nastavený začátek
+ * (`invoice_counters.floor_number`, PUT /api/settings/supplier/invoice-counter) — typicky
+ * u přechodu z jiného software, kde se navazuje na rozjetou řadu. Čísla pod ním v tomhle
+ * systému nikdy nevznikla, takže je report nesmí hlásit jako chybějící doklady.
+ *
  * Scope se sbírá za všechny tři osy číslování, které zná
  * {@see VarsymbolGenerator::resolveTemplateAndPeriod()} — dodavatel, klient s vlastní
- * šablonou a kategorie tržby s vlastní šablonou.
+ * šablonou a kategorie tržby s vlastní šablonou. K nim případná vlastní řada
+ * zjednodušených daňových dokladů firmy (typ `simplified`, migrace 2037).
  *
  * Do KTERÉ řady doklad patří, se ale NEURČUJE podle jeho aktuálního `client_id` /
  * `revenue_category_id`, nýbrž podle toho, jestli jeho VS fakticky odpovídá vzoru té řady.
@@ -65,9 +73,17 @@ final class InvoiceSeriesCompletenessService
     /** @var array<string, list<array<string,mixed>>> cache dokladů: "type|from|to" => řádky */
     private array $documentCache = [];
 
+    /** @var array<string,int>|null cache floorů: "client|category|type|period" => floor_number */
+    private ?array $floorCache = null;
+
     public function __construct(
         private readonly Connection $db,
         private readonly Config $config,
+        // Kvůli hasFloor() — detekce, jestli je sloupec `floor_number` v schématu. Záměrně
+        // se sem netahá druhá vlastní kontrola schématu; guard je pro floor jediné místo.
+        private readonly NumberSeriesGapGuard $gapGuard,
+        private readonly NumberSeriesRepository $numberSeries,
+        private readonly NativeSeriesCompleteness $nativeCompleteness,
     ) {}
 
     /**
@@ -86,6 +102,7 @@ final class InvoiceSeriesCompletenessService
     {
         $this->regexCache = [];
         $this->documentCache = [];
+        $this->floorCache = null;
 
         $scopes = $this->collectScopes($supplierId);
         $groups = $this->groupByDigitSkeleton($scopes);
@@ -108,7 +125,130 @@ final class InvoiceSeriesCompletenessService
                 $result[] = $report;
             }
         }
+        array_push($result, ...$this->buildInferredReports($supplierId, $year, $byPriority));
+        array_push($result, ...$this->buildNativeReports($supplierId, $year));
         return $result;
+    }
+
+    /**
+     * Nové řady z číselníku (`number_series`, storage = native) vydaných daňových dokladů.
+     * Jejich doklady nesou `number_series_id`, takže do skenu dosavadních řad nevstupují
+     * ({@see fetchDocuments()}) a úplnost se počítá po řadě. Firma bez nových řad tu nemá
+     * nic a report je stejný jako dřív.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function buildNativeReports(int $supplierId, int $year): array
+    {
+        if (!$this->db->hasTable('number_series')) {
+            return [];
+        }
+        $reports = [];
+        foreach (self::SCANNED_TYPES as $type) {
+            foreach ($this->numberSeries->listForKind($supplierId, $type) as $row) {
+                if ($row['storage'] !== 'native') {
+                    continue;
+                }
+                $buckets = $this->nativeCompleteness->buckets($supplierId, $row, $year);
+                if ($buckets === []) {
+                    continue;
+                }
+                $reports[] = [
+                    'types'                 => [$type],
+                    'client_id'             => 0,
+                    'client_name'           => null,
+                    'revenue_category_id'   => 0,
+                    'revenue_category_name' => null,
+                    'period'                => (string) $row['period'],
+                    'template_by_type'      => [$type => str_replace('{PREFIX}', (string) $row['prefix'], (string) $row['template'])],
+                    'number_series_id'      => (int) $row['id'],
+                    'series_name'           => (string) $row['name'],
+                    'buckets'               => $buckets,
+                ];
+            }
+        }
+        return $reports;
+    }
+
+    /**
+     * Importované číslo nemusí odpovídat dnešní šabloně. Bezpečně rozpoznatelná
+     * řada má rok vystavení přímo v čísle a stejně široký číselný suffix.
+     * Rozsah začíná prvním nalezeným číslem, protože import může být jen částečný.
+     * Suffix začínající číslem měsíce se vynechá, aby měsíční řada netvořila
+     * falešné mezery v roční řadě.
+     *
+     * @param list<array<string,mixed>> $byPriority
+     * @return list<array<string,mixed>>
+     */
+    private function buildInferredReports(int $supplierId, int $year, array $byPriority): array
+    {
+        $series = [];
+        foreach (self::SCANNED_TYPES as $type) {
+            foreach ($this->fetchDocuments($supplierId, $type, (string) $year, 'year') as $row) {
+                if ($this->ownerOf($row, $type, $byPriority) !== null) {
+                    continue;
+                }
+                $number = (string) $row['varsymbol'];
+                if (preg_match('/^([A-Za-z]{0,4}[-\/]?)((?:19|20)\d{2})([-\/]?)(\d{3,8})$/D', $number, $matches) !== 1
+                    || (int) $matches[2] !== (int) substr((string) $row['issue_date'], 0, 4)) {
+                    continue;
+                }
+                if (strlen($matches[4]) >= 4 && preg_match('/^(0[1-9]|1[0-2])/', $matches[4]) === 1) {
+                    continue;
+                }
+                $prefix = $matches[1] . $matches[2] . $matches[3];
+                $width = strlen($matches[4]);
+                $key = $prefix . '|' . $width;
+                $series[$key]['prefix'] = $prefix;
+                $series[$key]['width'] = $width;
+                $series[$key]['types'][$type] = true;
+                $series[$key]['used'][(int) $matches[4]] = true;
+            }
+        }
+
+        $reports = [];
+        foreach ($series as $candidate) {
+            $used = $candidate['used'];
+            if (count($used) < 2) {
+                continue;
+            }
+            $numbers = array_keys($used);
+            $from = min($numbers);
+            $to = max($numbers);
+            $missingTotal = $to - $from + 1 - count($used);
+            $missing = [];
+            for ($n = $from; $n <= $to && count($missing) < self::MAX_LISTED_MISSING; $n++) {
+                if (!isset($used[$n])) {
+                    $missing[] = $n;
+                }
+            }
+            $template = $candidate['prefix'] . '{' . str_repeat('C', $candidate['width']) . '}';
+            $types = array_keys($candidate['types']);
+            $reports[] = [
+                'types' => $types,
+                'client_id' => 0,
+                'client_name' => null,
+                'revenue_category_id' => 0,
+                'revenue_category_name' => null,
+                'period' => 'year',
+                'template_by_type' => array_fill_keys($types, $template),
+                'inferred' => true,
+                'buckets' => [[
+                    'period_key' => (string) $year,
+                    'used_count' => count($used),
+                    'range_from' => $from,
+                    'range_to' => $to,
+                    'missing' => $missing,
+                    'missing_total' => $missingTotal,
+                    'missing_truncated' => $missingTotal > count($missing),
+                    'missing_preview' => array_map(
+                        static fn (int $n): string => $candidate['prefix'] . str_pad((string) $n, $candidate['width'], '0', STR_PAD_LEFT),
+                        $missing,
+                    ),
+                ]],
+            ];
+        }
+        return $reports;
     }
 
     /** @param array{client_id:int, revenue_category_id:int} $group */
@@ -132,9 +272,12 @@ final class InvoiceSeriesCompletenessService
     {
         $pdo = $this->db->pdo();
 
+        $simplifiedColumn = $this->db->hasColumn('supplier', 'simplified_number_format')
+            ? 'simplified_number_format' : 'NULL';
         $stmt = $pdo->prepare(
-            'SELECT invoice_number_format, credit_note_number_format, invoice_number_period
-               FROM supplier WHERE id = ? LIMIT 1'
+            "SELECT invoice_number_format, credit_note_number_format, invoice_number_period,
+                    {$simplifiedColumn} AS simplified_number_format
+               FROM supplier WHERE id = ? LIMIT 1"
         );
         $stmt->execute([$supplierId]);
         $sup = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
@@ -160,6 +303,20 @@ final class InvoiceSeriesCompletenessService
                 'revenue_category_name' => null,
                 'period'                => $supplierPeriod,
                 'templates'             => $supplierTemplates,
+            ];
+        }
+
+        // Vlastní řada zjednodušených daňových dokladů (migrace 2037), jen na úrovni firmy,
+        // s obdobím firmy, stejně jako ji vyhodnocuje generátor. Bez šablony žádná není.
+        $simplifiedTemplate = trim((string) ($sup['simplified_number_format'] ?? ''));
+        if ($simplifiedTemplate !== '') {
+            $scopes[] = [
+                'client_id'             => 0,
+                'client_name'           => null,
+                'revenue_category_id'   => 0,
+                'revenue_category_name' => null,
+                'period'                => $supplierPeriod,
+                'templates'             => [VarsymbolGenerator::SIMPLIFIED => $simplifiedTemplate],
             ];
         }
 
@@ -318,10 +475,22 @@ final class InvoiceSeriesCompletenessService
             }
             $max = max(array_keys($used));
 
-            // Počet mezer je aritmetika, ne výčet: všechna obsazená čísla leží v [1..$max],
-            // takže chybí právě $max - count($used). Díky tomu je celkové číslo správné
-            // i tehdy, když se výčet níže usekne.
-            $missingTotal = $max - count($used);
+            // Řada nemusí začínat jedničkou. Kdo přechází z jiného software s rozjetou
+            // řadou, nastaví si ruční začátek (PUT /api/settings/supplier/invoice-counter
+            // → `invoice_counters.floor_number`) a čísla pod ním v tomhle systému NIKDY
+            // nevznikla — hlásit je jako chybějící doklady je falešný účetní poplach.
+            $floor = $this->floorFor($supplierId, $group, $bucketKey);
+
+            // Pojistka proti nekonzistenci: stojí-li floor NAD nejnižším skutečně použitým
+            // číslem (floor se nastavil dodatečně, po vystavení starších dokladů), snížíme
+            // ho pod ně. Jinak by rozsah vydané číslo vynechal a aritmetika mezer by lhala.
+            $floor = min($floor, min(array_keys($used)) - 1);
+            $rangeFrom = $floor + 1;
+
+            // Počet mezer je aritmetika, ne výčet: všechna obsazená čísla leží
+            // v [$rangeFrom..$max], takže chybí právě $max - $floor - count($used).
+            // Díky tomu je celkové číslo správné i tehdy, když se výčet níže usekne.
+            $missingTotal = $max - $floor - count($used);
 
             // Výčet je stropovaný. Jediný doklad s ručně zadaným (nebo importem
             // rozbitým) číslem posune $max o několik řádů a report by pak stavěl
@@ -329,7 +498,7 @@ final class InvoiceSeriesCompletenessService
             // uvaří dřív, než ji stihne někdo přečíst. Useknutí se hlásí ven, aby si
             // uživatel nespletl "prvních 500" s "všechno".
             $missing = [];
-            for ($n = 1; $n <= $max && count($missing) < self::MAX_LISTED_MISSING; $n++) {
+            for ($n = $rangeFrom; $n <= $max && count($missing) < self::MAX_LISTED_MISSING; $n++) {
                 if (!isset($used[$n])) {
                     $missing[] = $n;
                 }
@@ -338,7 +507,7 @@ final class InvoiceSeriesCompletenessService
             $buckets[] = [
                 'period_key'        => $bucketKey,
                 'used_count'        => count($used),
-                'range_from'        => 1,
+                'range_from'        => $rangeFrom,
                 'range_to'          => $max,
                 'missing'           => $missing,
                 'missing_total'     => $missingTotal,
@@ -369,6 +538,73 @@ final class InvoiceSeriesCompletenessService
     }
 
     /**
+     * Ruční začátek řady pro danou skupinu a období — čísla <= floor v systému nikdy
+     * nevznikla a do rozsahu úplnosti nepatří.
+     *
+     * Klíč `invoice_counters` je (supplier_id, client_id, revenue_category_id, invoice_type,
+     * period); skupina reportu drží přesně ty čtyři osy (client/kategorie ze scope,
+     * `period_key` bucketu = `VarsymbolGenerator::makePeriodKey()`), takže se mapuje 1:1.
+     *
+     * Sdílí-li skupina jednu řadu pro VÍC typů dokladu (stejný digit skeleton pro fakturu
+     * i dobropis), každý typ má v tabulce VLASTNÍ řádek počítadla. Rozsah je ale jeden
+     * společný, takže se bere NEJNIŽŠÍ floor: kdyby se vzal nejvyšší, čísla legitimně
+     * vydaná tím druhým typem pod ním by z rozsahu vypadla a report by skutečnou mezeru
+     * zamlčel. Report smí falešný poplach ztišit, ale nikdy ne skrýt díru.
+     *
+     * Typ BEZ řádku počítadla se do minima nepočítá — chybějící řádek není „řada začíná
+     * od jedničky", je to „o téhle řadě počítadlo nic neví".
+     *
+     * @param array{client_id:int, revenue_category_id:int, types: list<string>} $group
+     */
+    private function floorFor(int $supplierId, array $group, string $bucketKey): int
+    {
+        $floors = $this->floorMap($supplierId);
+        if ($floors === []) {
+            return 0;
+        }
+
+        $found = [];
+        foreach ($group['types'] as $type) {
+            $key = "{$group['client_id']}|{$group['revenue_category_id']}|{$type}|{$bucketKey}";
+            if (isset($floors[$key])) {
+                $found[] = $floors[$key];
+            }
+        }
+        return $found === [] ? 0 : min($found);
+    }
+
+    /**
+     * Všechny ruční začátky řad dodavatele jedním dotazem. Starší schéma sloupec
+     * `floor_number` nemá — detekci schématu drží {@see NumberSeriesGapGuard::hasFloor()},
+     * aby existovalo jedno místo, které o něm rozhoduje.
+     *
+     * @return array<string,int>
+     */
+    private function floorMap(int $supplierId): array
+    {
+        if ($this->floorCache !== null) {
+            return $this->floorCache;
+        }
+        if (!$this->gapGuard->hasFloor('invoice_counters')) {
+            return $this->floorCache = [];
+        }
+
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT client_id, revenue_category_id, invoice_type, period, floor_number
+                 FROM invoice_counters WHERE supplier_id = ?'
+        );
+        $stmt->execute([$supplierId]);
+
+        $map = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $key = ((int) $row['client_id']) . '|' . ((int) $row['revenue_category_id'])
+                 . '|' . ((string) $row['invoice_type']) . '|' . ((string) $row['period']);
+            $map[$key] = (int) $row['floor_number'];
+        }
+        return $this->floorCache = $map;
+    }
+
+    /**
      * Řada, které doklad PATŘÍ. Bere první řadu v pořadí priority resolveru, která je
      * s dokladem slučitelná a jejímuž vzoru jeho VS odpovídá. Období si každá řada počítá
      * z `issue_date` dokladu podle SVÉHO `period` — dvě řady můžou mít různý reset
@@ -379,29 +615,53 @@ final class InvoiceSeriesCompletenessService
      */
     private function ownerOf(array $row, string $invoiceType, array $byPriority): ?int
     {
-        foreach ($byPriority as $group) {
-            if (!in_array($invoiceType, $group['types'], true)) {
-                continue;
-            }
-            // Řada klienta bere jen doklady toho klienta, řada kategorie jen doklady té
-            // kategorie; dodavatelská řada (obojí 0) je fallback, ta bere cokoli.
-            if ($group['client_id'] > 0 && $group['client_id'] !== (int) $row['client_id']) {
-                continue;
-            }
-            if ($group['revenue_category_id'] > 0
-                && $group['revenue_category_id'] !== (int) $row['revenue_category_id']) {
-                continue;
-            }
-            $regex = $this->regexFor(
-                $group['template_by_type'][$invoiceType],
-                self::bucketKeyForDate((string) $row['issue_date'], $group['period']),
-                $group['period'],
-            );
-            if ($regex !== null && preg_match($regex, (string) $row['varsymbol']) === 1) {
-                return (int) $group['id'];
+        foreach (self::candidateSeriesTypes($row, $invoiceType) as $type) {
+            foreach ($byPriority as $group) {
+                if (!in_array($type, $group['types'], true)) {
+                    continue;
+                }
+                // Řada klienta bere jen doklady toho klienta, řada kategorie jen doklady té
+                // kategorie; dodavatelská řada (obojí 0) je fallback, ta bere cokoli.
+                if ($group['client_id'] > 0 && $group['client_id'] !== (int) $row['client_id']) {
+                    continue;
+                }
+                if ($group['revenue_category_id'] > 0
+                    && $group['revenue_category_id'] !== (int) $row['revenue_category_id']) {
+                    continue;
+                }
+                $regex = $this->regexFor(
+                    $group['template_by_type'][$type],
+                    self::bucketKeyForDate((string) $row['issue_date'], $group['period']),
+                    $group['period'],
+                );
+                if ($regex !== null && preg_match($regex, (string) $row['varsymbol']) === 1) {
+                    return (int) $group['id'];
+                }
             }
         }
         return null; // VS neodpovídá žádné známé řadě (ruční číslo, import) — nikam se nepočítá
+    }
+
+    /**
+     * Řady, do kterých faktura může patřit, v pořadí, ve kterém se zkouší. Faktura
+     * se může ocitnout v řadě faktur i v řadě zjednodušených dokladů (migrace 2037):
+     * číslo dostala dřív, než firma řadu zavedla, nebo jí někdo příznak `is_simplified`
+     * přepnul až po vystavení. Rozhoduje tvar čísla jako všude jinde v reportu; příznak
+     * jen určí, která z obou řad má přednost, kdyby VS vyhověl oběma vzorům.
+     *
+     * @param array<string,mixed> $row
+     * @return list<string>
+     */
+    private static function candidateSeriesTypes(array $row, string $invoiceType): array
+    {
+        if (($row['invoice_type'] ?? null) !== 'invoice'
+            || !in_array($invoiceType, ['invoice', VarsymbolGenerator::SIMPLIFIED], true)
+        ) {
+            return [$invoiceType];
+        }
+        return !empty($row['is_simplified'])
+            ? [VarsymbolGenerator::SIMPLIFIED, 'invoice']
+            : ['invoice', VarsymbolGenerator::SIMPLIFIED];
     }
 
     /**
@@ -421,14 +681,26 @@ final class InvoiceSeriesCompletenessService
             return $this->documentCache[$cacheKey];
         }
 
+        // Řada faktur nese i doklady bez vlastní řady (daňový doklad k platbě, penalizace,
+        // platební kalendář); jejich čísla jsou v řadě obsazená stejně jako faktury.
+        // Řada zjednodušených dokladů čísluje jen faktury; které z nich do ní patří,
+        // rozhodne tvar čísla ({@see ownerOf()}), ne příznak.
+        $types = $invoiceType === VarsymbolGenerator::SIMPLIFIED
+            ? ['invoice']
+            : VarsymbolGenerator::documentTypesInSeries($invoiceType);
+        $in = implode(',', array_fill(0, count($types), '?'));
+        $simplifiedColumn = $this->db->hasColumn('invoices', 'is_simplified') ? 'is_simplified' : '0 AS is_simplified';
+        // Doklady nových řad číselníku patří své řadě ({@see buildNativeReports()}).
+        $nativeFilter = $this->db->hasColumn('invoices', 'number_series_id') ? ' AND number_series_id IS NULL' : '';
         $stmt = $this->db->pdo()->prepare(
-            "SELECT varsymbol, client_id, revenue_category_id, issue_date
+            "SELECT varsymbol, invoice_type, {$simplifiedColumn}, client_id, revenue_category_id, issue_date
                  FROM invoices
-                WHERE supplier_id = ? AND invoice_type = ?
+                WHERE supplier_id = ? AND invoice_type IN ($in)
                   AND varsymbol IS NOT NULL AND varsymbol <> ''
+                  AND calendar_id IS NULL{$nativeFilter}
                   AND issue_date >= ? AND issue_date <= ?"
         );
-        $stmt->execute([$supplierId, $invoiceType, $from, $to]);
+        $stmt->execute([$supplierId, ...$types, $from, $to]);
 
         return $this->documentCache[$cacheKey] = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }

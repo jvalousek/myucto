@@ -7,12 +7,14 @@ namespace MyInvoice\Service\Payroll\Submission\Registration;
 final class PayrollRegistrationInteractionResolver
 {
     /**
-     * Připnutá schémata (PREZEC26 1.2, REGZEC25 1.4.0.4) popisují režim platný
-     * od spuštění registrační agendy. Pro starší rozhodné datum se neodvozuje
-     * nic — resolver raději nevrátí interakci, než aby hádal starý formulář.
+     * Částečné přihlášení PREZEC P1 jde podat nejdřív osm dnů před účinností
+     * povinnosti od 1. 7. 2026, tedy od 23. 6. 2026 (metodika PREZEC 1.4).
      *
-     * ČSSZ umožnila podat P1 už osm dnů před účinností povinnosti od 1. 7. 2026,
-     * tedy od 23. 6. 2026. Datum je ověřené oficiální metodikou PREZEC 1.4.
+     * Plná registrace REGZEC takovou hranici NEMÁ: podle „Pravidel pro
+     * REGZEC" (ČSSZ, 30. 1. 2026) se událost, která nastala do 31. 3. 2026
+     * a nebyla do té doby ohlášena, od 1. 4. 2026 hlásí jen přes REGZEC.
+     * Cizí programy takové přihlášky s nástupem od ledna 2026 podávaly a ČSSZ
+     * je přijala; lhůtu u nich jen neodvozujeme.
      */
     private const SUPPORTED_FROM = '2026-06-23';
 
@@ -22,7 +24,7 @@ final class PayrollRegistrationInteractionResolver
      *   pre_registration_accepted:bool,did_not_start:bool,
      *   employment_ended:bool,event_interaction:?string,
      *   activity_code?:?string,relationship_detail_code?:?string,
-     *   regzec_variant_data_complete?:bool
+     *   regzec_variant_data_complete?:bool,full_registration_requested?:bool
      * } $context
      */
     public function resolve(
@@ -30,19 +32,22 @@ final class PayrollRegistrationInteractionResolver
         array $context,
     ): PayrollRegistrationInteraction {
         $eventInteraction = $context['event_interaction'] ?? null;
+        $citizenship = $snapshot->identity['citizenship_country_code'] ?? null;
         if (!is_string($eventInteraction)
             && $snapshot->scope['effective_on'] < self::SUPPORTED_FROM
+            && $this->agendaFor(
+                is_string($citizenship) ? $citizenship : null,
+                $context,
+            ) === 'PREZEC26'
         ) {
             $this->invalid(
                 'registration_interaction_before_supported_window',
-                'Registrace přes ČSSZ jde v appce podat až od 23. 6. 2026 — dřív '
-                    . 'povinnost neplatila a formuláře PREZEC/REGZEC pro '
-                    . 'starší dny neexistují. Tenhle pracovní vztah začíná '
-                    . 'dřív; přihlaste zaměstnance způsobem platným pro tehdejší '
-                    . 'období.',
+                'Částečné přihlášení před nástupem (PREZEC P1) jde podat až '
+                    . 'od 23. 6. 2026. Tenhle pracovní vztah začíná dřív, takže '
+                    . 'se zaměstnanec přihlašuje plnou registrací REGZEC A1 — '
+                    . 'vyplňte profil registrace a podejte ji.',
             );
         }
-        $citizenship = $snapshot->identity['citizenship_country_code'] ?? null;
         if (!is_string($citizenship)) {
             $this->invalid(
                 'registration_interaction_citizenship_unverified',
@@ -99,7 +104,16 @@ final class PayrollRegistrationInteractionResolver
                 10,
             );
         }
-        if ($context['employment_ended'] ?? false) {
+        // Skončený vztah, který u ČSSZ přihlášený NENÍ (nemá ID PPV), se
+        // přihlašuje dodatečně přihláškou A1 a skončení pak hlásí odhláška A2
+        // jako u každého jiného vztahu: A2 bez přihlášky (bez ID PPV) podat
+        // nejde. Bez toho by brigáda, kterou noční úloha po sjednaném konci
+        // ukončila dřív, než za ni účetní podala A1, zůstala nepřihlášená bez
+        // cesty dál. Údaje pro podporu v nezaměstnanosti a 10224 nese až A2;
+        // A1 s vyplněným 10224 by je podle EDV (ID 10224, 10376 a násl.)
+        // musela nést sama.
+        $registered = is_string($snapshot->employmentExternalIdentifier['value'] ?? null);
+        if (($context['employment_ended'] ?? false) && $registered) {
             $this->invalid(
                 'registration_regzec_a2_source_missing',
                 'Pracovní vztah už skončil, takže za něj nejde znovu podat '
@@ -111,10 +125,11 @@ final class PayrollRegistrationInteractionResolver
             if (!$context['full_registration_data']) {
                 $this->invalid(
                     'registration_interaction_full_data_missing',
-                    'Přihlášení zaměstnance (REGZEC A1) zatím nemá vyplněné '
-                    . 'všechny povinné údaje. Uložit rozpracovaný profil jde, '
-                    . 'podat ho ale až po doplnění — co chybí, ukáže tlačítko '
-                    . 'Kontrola u registrace.',
+                    'Přihlášení zaměstnance (REGZEC A1) nejde sestavit, protože '
+                    . 'u zaměstnavatele chybí název, variabilní symbol mzdové '
+                    . 'účtárny nebo kód správy sociálního zabezpečení. Doplňte '
+                    . 'je v Nastavení mezd a v účtárně vztahu; údaje '
+                    . 'zaměstnance ukáže tlačítko Kontrola u registrace.',
                 );
             }
             $this->assertA1Snapshot($snapshot);
@@ -132,9 +147,10 @@ final class PayrollRegistrationInteractionResolver
             $this->invalid(
                 'registration_interaction_duplicate_p1',
                 'Částečné přihlášení před nástupem (PREZEC P1) už ČSSZ přijala, '
-                . 'takže se podruhé nepodává. Až zaměstnanec nastoupí, '
-                . 'navažte plnou registrací (REGZEC A1); pokud nenastoupil, '
-                . 'podejte oznámení PREZEC P2.',
+                . 'takže se podruhé nepodává. Navažte plnou registrací '
+                . '(REGZEC A1) — v registraci u vztahu zvolte „Plná '
+                . 'registrace A1", jde to i před nástupem; pokud zaměstnanec '
+                . 'nenastoupil, podejte oznámení PREZEC P2.',
             );
         }
 
@@ -160,7 +176,7 @@ final class PayrollRegistrationInteractionResolver
      *   pre_registration_accepted:bool,did_not_start:bool,
      *   employment_ended:bool,event_interaction:?string,
      *   activity_code?:?string,relationship_detail_code?:?string,
-     *   regzec_variant_data_complete?:bool
+     *   regzec_variant_data_complete?:bool,full_registration_requested?:bool
      * } $context
      */
     public function agendaFor(
@@ -173,8 +189,12 @@ final class PayrollRegistrationInteractionResolver
         if ($context['did_not_start']) {
             return 'PREZEC26';
         }
+        // Před nástupem si český zaměstnavatel vybírá: částečné přihlášení
+        // (PREZEC P1) je výchozí, plnou registraci A1 volí výslovně. Zákon
+        // připouští obojí (§ 19 odst. 1 písm. a) a odst. 2 zákona
+        // č. 323/2025 Sb.); cizinec částečně přihlásit nejde.
         if ($context['work_started']
-            || $context['full_registration_data']
+            || ($context['full_registration_requested'] ?? false)
             || $citizenshipCountryCode !== 'CZ'
         ) {
             return 'REGZEC25';
@@ -279,13 +299,7 @@ final class PayrollRegistrationInteractionResolver
     private function assertA1Snapshot(
         PayrollRegistrationIdentitySnapshot $snapshot,
     ): void {
-        $a1 = $snapshot->regzecA1;
-        PayrollRegistrationBusinessMatrix::requireActionVariant(
-            1,
-            $a1?->employment['activity_code'] ?? null,
-            $a1?->employment['relationship_detail_code'] ?? null,
-            $a1 !== null,
-        );
+        PayrollRegistrationBusinessMatrix::requireA1Variant($snapshot->regzecA1);
     }
 
     /**

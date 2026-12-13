@@ -13,11 +13,14 @@ use MyInvoice\Service\Pdf\PayrollHealthBulkNotificationPdfRenderer;
 use MyInvoice\Service\Pdf\PayrollHealthPaymentOverviewPdfRenderer;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\InstitutionAccountType;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
+use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
 use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Service\Payroll\Submission\PayrollAgendaCorrectionPolicy;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionCalendar;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
 use Psr\Clock\ClockInterface;
 
@@ -72,6 +75,12 @@ final readonly class HealthInsuranceSubmissionService
     private const SUBJECT_RUN = 'payroll_run';
     private const SUBJECT_EMPLOYER = 'employer';
 
+    /**
+     * Identifikátory, které jsou číslem pojištěnce zdravotní pojišťovny, v pořadí
+     * přednosti. EČP mezi nimi záměrně není: je to evidenční číslo ČSSZ.
+     */
+    private const INSURANCE_NUMBER_TYPES = ['health_insurance_number', 'birth_number'];
+
     /** Strop stránky je tvrdý — z URL ho zvednout nejde. */
     public const PERIOD_MAX_LIMIT = 200;
     public const PERIOD_DEFAULT_LIMIT = 50;
@@ -97,6 +106,7 @@ final readonly class HealthInsuranceSubmissionService
         private PayrollSubmissionService $submissions,
         private PayrollSubmissionRepository $submissionRepository,
         private SubmissionRecipientRepository $recipients,
+        private PayrollHistoricalPeriodService $historicalPeriods,
     ) {}
 
     /**
@@ -148,10 +158,13 @@ final readonly class HealthInsuranceSubmissionService
                     HealthNotificationDutyCatalog::NARROWING_EFFECTIVE_FROM,
                 // Mapování je doložené anotací připnutého XSD, ale jen tam,
                 // kde schéma určuje jediný kód; zbytek zůstává fail-closed.
+                // Přestup kód určuje až směrem (odhláška „O" u dosavadní,
+                // přihláška „P" u nové pojišťovny), a ten povinnost nese vždy.
                 'mapping_from_duty_documented' => array_values(array_filter(
                     array_map(
                         fn (HealthNotificationDutyKind $kind): ?string =>
                             $this->codes->isCodeMappingDocumented($kind)
+                            || $kind === HealthNotificationDutyKind::InsurerChange
                                 ? $kind->value
                                 : null,
                         HealthNotificationDutyKind::cases(),
@@ -221,6 +234,7 @@ final readonly class HealthInsuranceSubmissionService
         $set = $this->periodDutySet($supplierId, $period);
         $limit = max(1, min(self::PERIOD_MAX_LIMIT, $limit));
         $offset = max(0, $offset);
+        $startPeriod = $this->historicalPeriods->startPeriod($supplierId);
         $all = [];
         $dutiesById = [];
         $registrationsById = [];
@@ -230,7 +244,14 @@ final readonly class HealthInsuranceSubmissionService
                 $supplierId,
                 $duty,
                 $entry['full_name'],
-            );
+            ) + [
+                // Událost před prvním mzdovým obdobím v MyÚčtu oznamoval
+                // předchozí program; není po lhůtě a nic se k ní nepodává.
+                'handled_by_predecessor' => PayrollPredecessorObligationScope::eventHandledByPredecessor(
+                    $startPeriod,
+                    $duty->occurredOn,
+                ),
+            ];
             if ($duty->reportedByEmployer && $duty->deadline !== null) {
                 $dutyId = $duty->sourceEventReference();
                 $dutiesById[$dutyId] = $duty;
@@ -280,6 +301,7 @@ final readonly class HealthInsuranceSubmissionService
             'code_documented' => 0,
             'code_undocumented' => 0,
             'overdue' => 0,
+            'handled_by_predecessor' => 0,
         ];
         $today = $this->today();
         foreach ($all as $item) {
@@ -289,6 +311,10 @@ final readonly class HealthInsuranceSubmissionService
             $summary[$item['change_code']['documented']
                 ? 'code_documented'
                 : 'code_undocumented']++;
+            if ($item['handled_by_predecessor']) {
+                $summary['handled_by_predecessor']++;
+                continue;
+            }
             $dueOn = $item['deadline']['due_on'] ?? null;
             if (is_string($dueOn) && $dueOn < $today) {
                 $summary['overdue']++;
@@ -409,9 +435,13 @@ final readonly class HealthInsuranceSubmissionService
                 );
             }
 
+            $startPeriod = $this->historicalPeriods->startPeriod($supplierId);
             $candidates = [];
             foreach ($set['duties'] as $entry) {
                 $duty = $entry['duty'];
+                if (PayrollPredecessorObligationScope::eventHandledByPredecessor($startPeriod, $duty->occurredOn)) {
+                    continue;
+                }
                 if ($duty->reportedByEmployer && $duty->deadline !== null) {
                     $candidates[$duty->sourceEventReference()] = $duty;
                 }
@@ -493,7 +523,7 @@ final readonly class HealthInsuranceSubmissionService
                 'zp-prehled-%s-%s-revize-%d.%s',
                 $source['overview']->period,
                 $insurerCode,
-                $revisionId,
+                $source['overview']->revisionNo,
                 $extension,
             ),
             'sha256' => hash('sha256', $bytes),
@@ -559,6 +589,16 @@ final readonly class HealthInsuranceSubmissionService
             ];
         }
         $window = $this->deadlines->forPaymentOverview($overview->period);
+        // Opravný přehled má vlastní lhůtu: 8 dnů ode dne zjištění chyby
+        // (§ 25 odst. 4 z. 592/1992 Sb.), ne 20. den po mzdovém období —
+        // ten bývá u opravy dávno pryč. Použije se jen tehdy, když podání
+        // opravdu skončí jako opravné (bez předchůdce jde o řádný přehled).
+        $correctiveWindow = $overview->revisionKind === 'correction'
+            && $overview->correctionDiscoveredOn !== null
+            ? $this->deadlines->forCorrectivePaymentOverview(
+                $overview->correctionDiscoveredOn,
+            )
+            : null;
         $submissionKind = $overview->revisionKind;
         $subjectReference =
             'payroll_run:' . $overview->runId . ':' . $insurerCode;
@@ -577,6 +617,7 @@ final readonly class HealthInsuranceSubmissionService
             $xml,
             $pdf,
             $window,
+            $correctiveWindow,
             $submissionKind,
             $subjectReference,
             $sourceEventReference,
@@ -652,6 +693,9 @@ final readonly class HealthInsuranceSubmissionService
                 $payload = $regularDocuments['payload'];
                 $xml = $regularDocuments['xml'];
                 $pdf = $regularDocuments['pdf'];
+            }
+            if ($submissionKind === 'correction' && $correctiveWindow !== null) {
+                $window = $correctiveWindow;
             }
             $sourceHash = hash('sha256', CanonicalJson::encode([
                 'schema_reference' =>
@@ -947,13 +991,21 @@ final readonly class HealthInsuranceSubmissionService
         string $period,
         string $insurerCode,
         ?int $createdBy = null,
+        bool $correction = false,
     ): array {
         $bundle = $this->bulkNotificationBundle(
             $supplierId,
             $period,
             $insurerCode,
         );
-        $payload = $bundle['payload'];
+        $subjectReference =
+            'health_bulk_notification:' . $period . ':' . $insurerCode;
+        $bounds = $this->periodBounds($period);
+        $payload = HealthBulkNotificationCorrectionGuard::apply(
+            $this->deliveredBulkNotificationLines($supplierId, $environment, $subjectReference, $bounds),
+            $bundle['payload'],
+            $correction,
+        );
         $window = $bundle['window'];
         $xml = $this->serializer->serializeBulkNotification($payload);
         $channel = $this->channelDescription($supplierId, $insurerCode);
@@ -970,9 +1022,6 @@ final readonly class HealthInsuranceSubmissionService
             (string) ($channel['isds_attachment_format'] ?? ''),
         ) ?? HealthInsurerIsdsAttachmentFormat::None;
 
-        $subjectReference =
-            'health_bulk_notification:' . $period . ':' . $insurerCode;
-        $bounds = $this->periodBounds($period);
         $sourceHash = hash('sha256', CanonicalJson::encode([
             'schema_reference' =>
                 'payroll-health-bulk-notification-submission.v2',
@@ -1286,13 +1335,18 @@ final readonly class HealthInsuranceSubmissionService
         $window = $this->periodBounds($period);
         $resolved = [];
         $unresolved = [];
+        $personChanges = [];
         foreach ($this->facts->listNotificationFacts(
             $supplierId,
             $window['from'],
             $window['to'],
         ) as $row) {
             try {
-                $duties = $this->resolver->resolve($this->factsFromRow($row));
+                $duties = $this->resolver->resolve(
+                    $this->factsFromRow($row),
+                    $window['from'],
+                    $window['to'],
+                );
             } catch (HealthNotificationException $exception) {
                 $unresolved[] = [
                     'employment_id' => $row['employment_id'],
@@ -1307,6 +1361,22 @@ final readonly class HealthInsuranceSubmissionService
                     || $duty->occurredOn > $window['to']
                 ) {
                     continue;
+                }
+                // Přestup mezi pojišťovnami je skutečnost OSOBY, ne vztahu:
+                // zaměstnanec se dvěma souběžnými vztahy přestupuje jednou
+                // a pojišťovna má dostat jednu odhlášku a jednu přihlášku,
+                // ne po jedné za každý vztah.
+                if ($duty->kind === HealthNotificationDutyKind::InsurerChange) {
+                    $personKey = implode('|', [
+                        $duty->employeeId,
+                        $duty->occurredOn,
+                        $duty->insurerDirection ?? '',
+                        $duty->insurerCode,
+                    ]);
+                    if (isset($personChanges[$personKey])) {
+                        continue;
+                    }
+                    $personChanges[$personKey] = true;
                 }
                 $resolved[] = [
                     'duty' => $duty,
@@ -1620,15 +1690,19 @@ final readonly class HealthInsuranceSubmissionService
         HealthNotificationDuty $duty,
         string $fullName,
     ): array {
-        $documented = $this->codes->isCodeMappingDocumented($duty->kind);
+        $documented = $this->codes->isDutyCodeDocumented($duty);
         $code = null;
         $codeReason = null;
         try {
-            $code = $this->codes->codeFor($duty->kind);
+            $code = $this->changeCodeFor($supplierId, $duty, null);
         } catch (HealthNotificationException $exception) {
             // Konkrétní důvod, ne obecné „nepodařilo se" — u každého ze tří
             // nedoložených druhů je jiný a uživatel podle něj pozná, jestli
             // chybí doklad, nebo povinnost.
+            $codeReason = $exception->getMessage();
+        } catch (\DomainException $exception) {
+            // Překrývající se historická identita: kód nástupu (P/A/E/C) se
+            // bez jednoznačné státní příslušnosti určit nedá.
             $codeReason = $exception->getMessage();
         }
         $channel = null;
@@ -1654,6 +1728,8 @@ final readonly class HealthInsuranceSubmissionService
             'kind' => $duty->kind->value,
             'label' => $duty->rule->label,
             'insurer_code' => $duty->insurerCode,
+            'insurer_direction' => $duty->insurerDirection,
+            'reported_change_on' => $duty->reportedChangeOn(),
             'occurred_on' => $duty->occurredOn,
             'reported_by_employer' => $duty->reportedByEmployer,
             'rule' => $duty->rule->toArray(),
@@ -1759,8 +1835,10 @@ final readonly class HealthInsuranceSubmissionService
     /**
      * Sestaví HOZ pro JEDNU pojišťovnu a JEDNO období z povinností, které
      * hlásí zaměstnavatel a mají kód změny doložený anotací XSD
-     * ({@see HealthNotificationCodeCatalog::isCodeMappingDocumented()}).
-     * Nedoložené kódy (oprava, přestup, změna údajů) se do dávky nezahrnují —
+     * ({@see HealthNotificationCodeCatalog::isDutyCodeDocumented()}).
+     * Přestup mezi pojišťovnami se do dávky dostane u OBOU pojišťoven: dávka
+     * dosavadní pojišťovny nese odhlášku „O", dávka nové přihlášku „P".
+     * Nedoložené kódy (oprava, změna údajů) se do dávky nezahrnují —
      * aplikace pro ně kód vyrobit neumí, ne že by je zapomněla.
      *
      * @return array{
@@ -1791,7 +1869,7 @@ final readonly class HealthInsuranceSubmissionService
             $duty = $entry['duty'];
             if (!$duty->reportedByEmployer
                 || $duty->insurerCode !== $insurerCode
-                || !$this->codes->isCodeMappingDocumented($duty->kind)
+                || !$this->codes->isDutyCodeDocumented($duty)
             ) {
                 continue;
             }
@@ -1828,6 +1906,163 @@ final readonly class HealthInsuranceSubmissionService
     }
 
     /**
+     * Věty HOZ téhož období a pojišťovny, které už pojišťovně odešlo
+     * (stav submitted a dál). Podle nich {@see HealthBulkNotificationCorrectionGuard}
+     * pozná opravu, kterou nejde poslat jako novou větu P nebo O.
+     *
+     * @param array{from:string,to:string} $bounds
+     * @return list<array{code:string,date:string,number:string,first:string,last:string}>
+     */
+    private function deliveredBulkNotificationLines(
+        int $supplierId,
+        string $environment,
+        string $subjectReference,
+        array $bounds,
+    ): array {
+        $previous = $this->submissionRepository->latestSubmissionForScopeForUpdate(
+            $supplierId,
+            $environment,
+            self::AGENDA_BULK_NOTIFICATION,
+            self::SUBJECT_EMPLOYER,
+            $subjectReference,
+            $bounds['from'],
+            $bounds['to'],
+            ['submitted', 'processing', 'accepted', 'partially_accepted', 'correction_required'],
+        );
+        if ($previous === null) {
+            return [];
+        }
+        $artifactId = $this->submissionRepository->findOutboundXmlArtifactId(
+            $supplierId,
+            $environment,
+            $previous['id'],
+        );
+
+        return HealthBulkNotificationCorrectionGuard::linesFromXml(
+            $artifactId === null ? '' : $this->submissions->artifactBytes($supplierId, $artifactId),
+        );
+    }
+
+    /**
+     * Které z daných povinností evidence (řádky `payroll_obligations`) jsou
+     * oznámení pojišťovně pokrytá odeslaným hromadným oznámením
+     * ({@see self::bulkNotifiedDutyReferences()}). Jediné místo pro hlídač
+     * termínů i Měsíční přehled, aby o téže povinnosti neříkaly dvě věci.
+     *
+     * Pokrytí se zjišťuje jen za měsíce, ve kterých nějaké oznámení je. Když
+     * ho za měsíc nejde zjistit (chybí údaje, nečitelný artefakt), oznámení
+     * zůstává nepokryté: přehled musí ukázat i to, co ví.
+     *
+     * @param iterable<array<string,mixed>> $obligations s klíči `source_event_type`,
+     *        `source_event_reference` a `period_start`
+     * @return array<string,true> klíčem je `source_event_reference`
+     */
+    public function bulkNotifiedAmong(int $supplierId, string $environment, iterable $obligations): array
+    {
+        $periods = [];
+        foreach ($obligations as $obligation) {
+            if ((string) ($obligation['source_event_type'] ?? '') === self::SOURCE_EVENT_NOTIFICATION) {
+                $periods[substr((string) $obligation['period_start'], 0, 7)] = true;
+            }
+        }
+        $covered = [];
+        foreach (array_keys($periods) as $period) {
+            try {
+                foreach ($this->bulkNotifiedDutyReferences($supplierId, $environment, (string) $period) as $reference) {
+                    $covered[$reference] = true;
+                }
+            } catch (HealthNotificationException | \DomainException | \UnexpectedValueException) {
+                continue;
+            }
+        }
+
+        return $covered;
+    }
+
+    /**
+     * Povinnosti oznámit událost pojišťovně (`source_event_reference`), které
+     * za období splnilo ODESLANÉ hromadné oznámení.
+     *
+     * Událost u člověka zakládá vlastní povinnost (`employment:{id}`), ale
+     * podává se jedině hromadným oznámením za měsíc a pojišťovnu; vlastní
+     * podání individuální povinnost nemá nikdy. Bez téhle vazby zůstala po
+     * odeslání HOZ otevřená a po termínu vedle hromadného, které ji pokrylo.
+     *
+     * Pokrytí se nepředpokládá, ale ČTE z toho, co odešlo: věta odeslaného
+     * XML (kód změny, den změny, číslo pojištěnce) musí odpovídat větě, kterou
+     * by z povinnosti sestavilo oznámení dnes. Událost zapsaná až po odeslání,
+     * nebo s opraveným údajem, pokrytá není a dál se hlásí. Uložený stav
+     * povinnosti se nepřepisuje: oznámení vrácené k opravě nebo zrušené
+     * pokrytí samo vezme zpět.
+     *
+     * @param string $period RRRR-MM
+     * @return list<string>
+     */
+    public function bulkNotifiedDutyReferences(
+        int $supplierId,
+        string $environment,
+        string $period,
+    ): array {
+        $bounds = $this->periodBounds($period);
+        $byInsurer = [];
+        foreach ($this->periodDutySet($supplierId, $period)['duties'] as $entry) {
+            $duty = $entry['duty'];
+            if ($duty->reportedByEmployer && $this->codes->isDutyCodeDocumented($duty)) {
+                $byInsurer[$duty->insurerCode][] = $duty;
+            }
+        }
+
+        $covered = [];
+        foreach ($byInsurer as $insurerCode => $duties) {
+            $sent = [];
+            foreach ($this->submissionRepository->submissionIdsForScope(
+                $supplierId,
+                $environment,
+                self::AGENDA_BULK_NOTIFICATION,
+                self::SUBJECT_EMPLOYER,
+                'health_bulk_notification:' . $period . ':' . $insurerCode,
+                $bounds['from'],
+                $bounds['to'],
+                ['submitted', 'processing', 'accepted', 'partially_accepted'],
+            ) as $submissionId) {
+                $artifactId = $this->submissionRepository->findOutboundXmlArtifactId(
+                    $supplierId,
+                    $environment,
+                    $submissionId,
+                );
+                if ($artifactId === null) {
+                    continue;
+                }
+                try {
+                    $lines = HealthBulkNotificationCorrectionGuard::linesFromXml(
+                        $this->submissions->artifactBytes($supplierId, $artifactId),
+                    );
+                } catch (HealthNotificationException) {
+                    continue;
+                }
+                foreach ($lines as $line) {
+                    $sent[$line['code'] . '|' . $line['date'] . '|' . $line['number']] = true;
+                }
+            }
+            if ($sent === []) {
+                continue;
+            }
+            foreach ($duties as $duty) {
+                try {
+                    $change = $this->changeForDuty($supplierId, $duty);
+                } catch (HealthNotificationException) {
+                    continue;
+                }
+                if (isset($sent[$change->changeCode . '|' . $change->changedOn . '|' . $change->insuranceNumber])) {
+                    $covered[] = $duty->sourceEventReference();
+                }
+            }
+        }
+
+        return $covered;
+    }
+
+    /**
      * Lhůta celé dávky je ta NEJBLIŽŠÍ z lhůt zahrnutých povinností — dávka
      * smí čekat na doplnění dalších vět jen do dne, kdy propadne ta první.
      *
@@ -1855,11 +2090,15 @@ final readonly class HealthInsuranceSubmissionService
     }
 
     /**
-     * Věta `zmenaZamestance` pro jednu povinnost. Adresa se do věty NEPŘIDÁVÁ
-     * — schéma ji má volitelnou a evidence osoby drží jen spojenou
-     * `street_line`, ne odděleně ulici a číslo popisné jako
-     * {@see HealthEmployerIdentification}; rozdělovat ji odhadem by znamenalo
-     * poslat adresu, která nikdy takhle nebyla zapsaná.
+     * Věta `zmenaZamestance` pro jednu povinnost.
+     *
+     * Adresa trvalého pobytu (u cizince místa pobytu) se do věty dává z karty
+     * osoby, protože ji zaměstnavatel pojišťovně sděluje ze zákona (§ 10 odst. 1
+     * zákona č. 48/1997 Sb.), i když ji schéma činí volitelnou. Karta drží ulici
+     * s číslem v jednom poli `street_line`, což je přesně to, co chce prvek
+     * `ulice`; nic se tedy nedělí odhadem. Osoba bez adresy v ČR se pošle bez
+     * ní: sdělit nejde, co evidence nezná, a zdržet kvůli tomu oznámení
+     * s lhůtou by bylo horší než ho podat bez volitelného prvku.
      */
     private function changeForDuty(
         int $supplierId,
@@ -1887,37 +2126,177 @@ final readonly class HealthInsuranceSubmissionService
             );
         }
 
-        return new HealthNotificationChange(
-            changeCode: $this->codes->codeFor($duty->kind),
-            changedOn: $duty->occurredOn,
-            insuranceNumber: $this->insuranceNumberFor(
-                $supplierId,
-                $duty->employeeId,
-            ),
+        $code = $this->changeCodeFor($supplierId, $duty, $identity);
+        $firstRegistrationNumber = null;
+        if ($this->codes->isFirstRegistrationCode($code)) {
+            try {
+                $firstRegistrationNumber = $this->codes->firstRegistrationInsuranceNumber(
+                    is_string($identity['sex'] ?? null) ? $identity['sex'] : null,
+                    is_string($identity['birth_date'] ?? null)
+                        ? $identity['birth_date']
+                        : null,
+                );
+            } catch (HealthNotificationException $exception) {
+                throw new HealthNotificationException(
+                    $exception->errorCode,
+                    sprintf(
+                        'Nástup zaměstnance %s %s (id %d) dne %s se hlásí jako první přihlášení cizince (kód %s): '
+                        . 'místo čísla pojištěnce jde pohlaví a datum narození. Doplňte je na kartě '
+                        . 'osoby v Mzdy → Osoby (/payroll/people?person=%d), oddíl Identita a adresy.',
+                        $firstName,
+                        $lastName,
+                        $duty->employeeId,
+                        $duty->occurredOn,
+                        $code,
+                        $duty->employeeId,
+                    ),
+                );
+            }
+        }
+
+        $change = new HealthNotificationChange(
+            changeCode: $code,
+            changedOn: $duty->reportedChangeOn(),
+            insuranceNumber: $firstRegistrationNumber !== null
+                ? $firstRegistrationNumber
+                : $this->insuranceNumberFor(
+                    $supplierId,
+                    $duty->employeeId,
+                ),
             firstName: $firstName,
             lastName: $lastName,
+            address: $this->residenceAddressFor(
+                $supplierId,
+                $duty->employeeId,
+                $duty->occurredOn,
+            ),
+        );
+        // Věta se validuje hned tady, kde je znám zaměstnanec: stejná vada
+        // zjištěná až při serializaci celého oznámení neřekne, u koho je.
+        try {
+            $change->assertValid($this->codes);
+        } catch (HealthNotificationException $exception) {
+            throw new HealthNotificationException(
+                $exception->errorCode,
+                sprintf(
+                    '%s %s (id %d, změna %s ke dni %s): %s Opravte údaj na kartě osoby v Mzdy → Osoby (/payroll/people?person=%d), oddíl Identita a adresy.',
+                    $firstName,
+                    $lastName,
+                    $duty->employeeId,
+                    $code,
+                    $duty->occurredOn,
+                    $exception->getMessage(),
+                    $duty->employeeId,
+                ),
+            );
+        }
+
+        return $change;
+    }
+
+    /**
+     * Adresa trvalého pobytu pro větu HOZ, nebo `null`, když ji osoba v ČR
+     * nemá zapsanou. Adresa v cizině se neposílá: prvek `adresa` je určený pro
+     * adresu pobytu na území ČR a PSČ je v něm pětimístné.
+     */
+    private function residenceAddressFor(
+        int $supplierId,
+        int $employeeId,
+        string $onDate,
+    ): ?HealthNotificationAddress {
+        $address = $this->identities->residenceAddressAt($supplierId, $employeeId, $onDate);
+        if ($address === null) {
+            return null;
+        }
+        $country = strtoupper(trim($address['country_code']));
+        if ($country !== '' && $country !== 'CZ') {
+            return null;
+        }
+        if (trim($address['street_line']) === '' && trim($address['city']) === '') {
+            return null;
+        }
+
+        return HealthNotificationAddress::fromStreetLine(
+            trim($address['street_line']),
+            trim($address['postal_code']),
+            trim($address['city']),
         );
     }
 
     /**
-     * Číslo pojištěnce: přednostně rodné číslo, náhradou EČP pro cizince bez
-     * přiděleného rodného čísla. Cizinec BEZ obojího (schéma pro něj zná tvar
-     * `[MZ]DDMMYYYY`) tady podporovaný není — chybí spolehlivý zdroj pohlaví
-     * a data narození svázaný přímo s podáním, takže je bezpečnější
-     * srozumitelně selhat, než poslat odhadnuté číslo.
+     * Kód změny jedné povinnosti. U nástupu rozhoduje státní příslušnost
+     * a přidělené číslo pojištěnce ({@see HealthNotificationCodeCatalog::employmentStartCode()});
+     * dřív nástup cizince vždy dostal „P", takže první přihlášení občana EU
+     * („E") ani cizince ze třetí země („C") vzniknout nemohlo.
+     *
+     * @param array<string,mixed>|null $identity identita osoby ke dni skutečnosti
+     */
+    private function changeCodeFor(
+        int $supplierId,
+        HealthNotificationDuty $duty,
+        ?array $identity,
+    ): string {
+        if ($duty->kind !== HealthNotificationDutyKind::EmploymentStart) {
+            return $this->codes->codeForDuty($duty);
+        }
+        $identity ??= $this->identities->identityAt(
+            $supplierId,
+            $duty->employeeId,
+            $duty->occurredOn,
+        );
+        $citizenship = is_array($identity)
+            && is_string($identity['citizenship_country_code'] ?? null)
+                ? $identity['citizenship_country_code']
+                : null;
+        $hasInsuranceNumber = false;
+        foreach ($this->identities->identifiers($supplierId, $duty->employeeId) as $stored) {
+            if (in_array($stored['identifier_type'], self::INSURANCE_NUMBER_TYPES, true)) {
+                $hasInsuranceNumber = true;
+                break;
+            }
+        }
+
+        return $this->codes->employmentStartCode(
+            $citizenship,
+            $hasInsuranceNumber,
+            $duty->insurerCode,
+        );
+    }
+
+    /**
+     * Číslo pojištěnce pro větu HOZ.
+     *
+     * Přednost má číslo přidělené zdravotní pojišťovnou (typ identifikátoru
+     * `health_insurance_number`, opsané z průkazu pojištěnce nebo z oznámení
+     * pojišťovny), pak rodné číslo. Dokumentace `cisloPojistence` v HOZ XSD
+     * říká, že se „zásadně vyplňuje číslo pojištěnce z průkazu pojištěnce",
+     * které se většinou shoduje s rodným číslem, a u cizince po prvním
+     * přihlášení „číslo pojištěnce (z průkazu pojištěnce nebo z oznámení od
+     * příslušné ZP)".
+     *
+     * Evidenční číslo pojištěnce ČSSZ (EČP) číslem pojištěnce zdravotní
+     * pojišťovny NENÍ a jako náhrada se neposílá — pojišťovna by větu přiřadila
+     * jinému pojištěnci nebo žádnému. Bez čísla pojištěnce vznikne srozumitelná
+     * chyba s výzvou číslo opsat; první přihlášení cizince (kód „E"/„C")
+     * číslo nepotřebuje a řeší se jinde.
      */
     private function insuranceNumberFor(
         int $supplierId,
         int $employeeId,
     ): string {
-        $ecp = null;
+        $numbers = [];
+        $hasEcp = false;
         foreach ($this->identities->identifiers(
             $supplierId,
             $employeeId,
         ) as $stored) {
+            if ($stored['identifier_type'] === 'ecp') {
+                $hasEcp = true;
+                continue;
+            }
             if (!in_array(
                 $stored['identifier_type'],
-                ['birth_number', 'ecp'],
+                self::INSURANCE_NUMBER_TYPES,
                 true,
             )) {
                 continue;
@@ -1939,21 +2318,31 @@ final readonly class HealthInsuranceSubmissionService
                     'Otisk čísla pojištěnce neodpovídá ciphertextu.',
                 );
             }
-            if ($stored['identifier_type'] === 'birth_number') {
-                return $plaintext;
-            }
-            $ecp ??= $plaintext;
+            // Karta osoby ukládá RČ v kanonickém tvaru RRMMDD/XXXX;
+            // `cisloPojistence` jsou jen číslice (stejně jako u PREZEC).
+            // Znovu se tu nevaliduje: tvar pak hlídá věta sama a hlásí
+            // ho i se jménem zaměstnance.
+            $numbers[$stored['identifier_type']] = (string) preg_replace('/\D/', '', $plaintext);
         }
-        if ($ecp !== null) {
-            return $ecp;
+        foreach (self::INSURANCE_NUMBER_TYPES as $type) {
+            if (isset($numbers[$type])) {
+                return $numbers[$type];
+            }
         }
 
         throw new HealthNotificationException(
             'zp_change_insurance_number_missing',
-            sprintf(
-                'Zaměstnanec (id %d) nemá evidované rodné číslo ani EČP — hromadné oznámení bez čísla pojištěnce sestavit nelze.',
-                $employeeId,
-            ),
+            $hasEcp
+                ? sprintf(
+                    'Zaměstnanec (id %d) má v evidenci jen EČP. To je evidenční číslo ČSSZ, ne číslo pojištěnce zdravotní pojišťovny, a do hromadného oznámení se neposílá. Opište číslo pojištěnce z průkazu pojištěnce nebo z oznámení zdravotní pojišťovny na kartu osoby v Mzdy → Osoby (/payroll/people?person=%d), oddíl Identifikátory, typ „Číslo pojištěnce ZP".',
+                    $employeeId,
+                    $employeeId,
+                )
+                : sprintf(
+                    'Zaměstnanec (id %d) nemá evidované rodné číslo ani číslo pojištěnce zdravotní pojišťovny — hromadné oznámení bez čísla pojištěnce sestavit nelze. Doplňte jedno z nich na kartě osoby v Mzdy → Osoby (/payroll/people?person=%d), oddíl Identifikátory.',
+                    $employeeId,
+                    $employeeId,
+                ),
         );
     }
 
@@ -1962,6 +2351,22 @@ final readonly class HealthInsuranceSubmissionService
         HealthPaymentOverview $overview,
         ?string $submissionKind = null,
     ): HealthPaymentOverviewPayload {
+        // E-přepážka ČPZP přehled za budoucí měsíc odmítne („Nelze podávat
+        // přehled za budoucí nebo jinak nepovolené období"); běžný měsíc
+        // projde. Schválený běh budoucího měsíce proto podání nezaloží.
+        $currentMonth = substr($this->today(), 0, 7);
+        if ($overview->period > $currentMonth) {
+            throw new HealthNotificationException(
+                'zp_period_in_future',
+                sprintf(
+                    'Přehled o platbě pojistného za %s nejde podat dřív, než '
+                    . 'období nastane - pojišťovna přehled za budoucí měsíc '
+                    . 'odmítne. Připravte ho nejdříve v měsíci %s.',
+                    $overview->period,
+                    $overview->period,
+                ),
+            );
+        }
         $employer = $this->requireEmployer(
             $supplierId,
             $overview->insurerCode,
@@ -2064,13 +2469,11 @@ final readonly class HealthInsuranceSubmissionService
                 'Firma podání nebyla nalezena.',
             );
         }
-        if ($row['business_id'] === null) {
-            throw new HealthNotificationException(
-                'zp_payer_business_id_missing',
-                'Firma nemá vyplněné IČO. Doplňte ho v nastavení firmy — '
-                . 'bez něj nelze sestavit identifikační číslo plátce.',
-            );
-        }
+        // Číslo plátce se z IČO nepočítá, bere se z VS účtu pojišťovny. Zaměstnavatel
+        // bez IČO (nebo s víc než 99 účtárnami) dostává od VZP zvláštní číslo plátce
+        // NNNNNNNN99 a to se do VS zadává stejně jako běžné. Chybějící IČO proto
+        // podání zastaví jen tehdy, když číslo plátce z VS nelze převzít.
+        $missingBusinessId = $row['business_id'] === null;
 
         $identifiers = $this->institutionAccounts->findEffectivePaymentIdentifiers(
             $supplierId,
@@ -2086,6 +2489,9 @@ final readonly class HealthInsuranceSubmissionService
         $insurer = $this->describeInsurer($supplierId, $insurerCode);
         $effectiveLabel = self::czechDate($effectiveOn);
         if ($identifiers === null) {
+            if ($missingBusinessId) {
+                throw $this->businessIdMissing();
+            }
             throw new HealthNotificationException(
                 'zp_payer_account_missing',
                 sprintf(
@@ -2104,6 +2510,9 @@ final readonly class HealthInsuranceSubmissionService
             (string) ($identifiers['variable_symbol'] ?? ''),
         );
         if (preg_match('/^[0-9]{10}$/', $payerNumber) !== 1) {
+            if ($missingBusinessId) {
+                throw $this->businessIdMissing();
+            }
             throw new HealthNotificationException(
                 'zp_payer_number_missing',
                 sprintf(
@@ -2125,6 +2534,18 @@ final readonly class HealthInsuranceSubmissionService
             postalCode: (string) ($row['postal_code'] ?? ''),
             city: (string) ($row['city'] ?? ''),
             phone: (string) ($row['phone'] ?? ''),
+        );
+    }
+
+    private function businessIdMissing(): HealthNotificationException
+    {
+        return new HealthNotificationException(
+            'zp_payer_business_id_missing',
+            'Firma nemá vyplněné IČO a u pojišťovny není evidované ani číslo plátce. Doplňte IČO '
+            . 'v nastavení firmy, nebo - nemá-li firma IČO či má víc než 99 účtáren - zadejte '
+            . 'zvláštní číslo plátce ve tvaru NNNNNNNN99, které přidělila VZP, do pole VS '
+            . 'zaměstnavatele u platebního účtu pojišťovny (Mzdy → Nastavení zaměstnavatele → '
+            . 'Platební účty institucí).',
         );
     }
 
@@ -2225,9 +2646,7 @@ final readonly class HealthInsuranceSubmissionService
 
     private function today(): string
     {
-        return \DateTimeImmutable::createFromInterface($this->clock->now())
-            ->setTimezone(new \DateTimeZone('Europe/Prague'))
-            ->format('Y-m-d');
+        return PayrollSubmissionCalendar::today($this->clock->now());
     }
 
     private function isSchemaValidatedStatus(string $status): bool

@@ -20,6 +20,9 @@ namespace MyInvoice\Service\Tax\Return;
  *   • rozpuštění 381 z minulého období → −VH (zvyšuje náklad 5xx)  [volající: jen pending částka]
  *   • opravné položky 558/559          → −VH (INFORMATIVNÍ — potvrzuje účetní per pohledávka)
  *   • dohadné položky pasivní 5xx/389  → −VH (INFORMATIVNÍ — potvrzuje účetní per dodavatel)
+ *   • konečný stav zásob (způsob B)    → +VH (112/132/123 proti 501/504/583) [volající: jen nezaúčtovaný]
+ *   • odpisy roku 551                  → −VH, daňový odpis do `depreciation` [volající: jen pending část]
+ *   • agenda Časové rozlišení          → náklad 381 −VH, výnos 384 +VH [volající: jen nezaúčtované řádky plánu]
  *
  * Opravné položky a dohady jsou návrhy, které účetní teprve potvrdí/upraví/zamítne — proto
  * `optional=true` a do vh_projected (a odvozené daně) se NEzapočítávají, jen se zobrazí.
@@ -30,15 +33,20 @@ final class ClosingProjectionCalculator
      * @param array{
      *   small_asset?:array<string,mixed>|null,
      *   prepaid?:array<string,mixed>|null,
+     *   deferred_revenue?:array<string,mixed>|null,
      *   fx?:array<string,mixed>|null,
      *   prior_release?:array<string,mixed>|null,
      *   provisions?:array<string,mixed>|null,
-     *   estimates?:array<string,mixed>|null
+     *   estimates?:array<string,mixed>|null,
+     *   depreciation?:array{pending_accounting?:float,pending_tax?:float}|null,
+     *   stock?:array{total?:float}|null,
+     *   accrual_agenda?:array{expense?:float,revenue?:float}|null
      * } $sources
      * @return array{
      *   vh_posted:float,
      *   items:list<array{key:string,label_key:string,amount:float,sign:int,optional:bool}>,
      *   vh_projected:float,
+     *   depreciation:array{accounting:float,tax:float},
      *   is_projection:bool
      * }
      */
@@ -64,6 +72,16 @@ final class ClosingProjectionCalculator
             }
         }
 
+        // Výnosy příštích období 384: odklad sníží výnos 6xx → −VH. Dobropisy s obdobím
+        // mohou návrh otočit do záporu (+VH).
+        $dr = $sources['deferred_revenue'] ?? null;
+        if (is_array($dr) && ($dr['existing'] ?? null) === null) {
+            $amount = round((float) ($dr['total'] ?? 0), 2);
+            if (self::cents($amount) !== 0) {
+                $items[] = self::item('deferred_revenue_accrual', 'taxReturn.proj_deferred_revenue', abs($amount), $amount >= 0 ? -1 : 1, false);
+            }
+        }
+
         // Kurzové rozdíly: zisk 663 (+VH) − ztráta 563 (−VH). Volající předá null, když je fx k
         // rozvahovému dni už zaúčtováno (jinak už je ve vh_posted).
         $fx = $sources['fx'] ?? null;
@@ -82,7 +100,8 @@ final class ClosingProjectionCalculator
         if (is_array($rel)) {
             $amount = round((float) ($rel['total'] ?? 0), 2);
             if (self::cents($amount) !== 0) {
-                $items[] = self::item('prior_deferral_release', 'taxReturn.proj_prior_release', abs($amount), -1, false);
+                // Kladný total = rozpuštěný náklad (−VH); záporný = převažuje rozpuštěný výnos 384 (+VH).
+                $items[] = self::item('prior_deferral_release', 'taxReturn.proj_prior_release', abs($amount), $amount >= 0 ? -1 : 1, false);
             }
         }
 
@@ -107,8 +126,38 @@ final class ClosingProjectionCalculator
             }
         }
 
+        // Konečný stav zásob (způsob B, MD 112/132/123 proti 501/504/583) → +VH. Volající předá
+        // jen nezaúčtovaný krok.
+        $st = $sources['stock'] ?? null;
+        if (is_array($st)) {
+            $amount = round((float) ($st['total'] ?? 0), 2);
+            if (self::cents($amount) !== 0) {
+                $items[] = self::item('stock_closing', 'taxReturn.proj_stock', abs($amount), $amount >= 0 ? 1 : -1, false);
+            }
+        }
+
+        // Agenda Časové rozlišení: nezaúčtované rozpuštění položek do konce období. Náklad 381
+        // (MD 5xx) sníží VH, výnos 384 (D 6xx) ho zvýší; netto jednou položkou.
+        $ag = $sources['accrual_agenda'] ?? null;
+        if (is_array($ag)) {
+            $net = round((float) ($ag['revenue'] ?? 0) - (float) ($ag['expense'] ?? 0), 2);
+            if (self::cents($net) !== 0) {
+                $items[] = self::item('accrual_agenda_release', 'taxReturn.proj_accrual_agenda', abs($net), $net >= 0 ? 1 : -1, false);
+            }
+        }
+
+        // Nezaúčtované odpisy roku (DepreciationPostingService::previewYear): účetní odpis
+        // sníží VH (551), daňový jde do rozdílu odpisů ř. 50/150, který z `depreciation`
+        // dopočte DppoReturnCalculator stejně jako u zaúčtovaných odpisů.
+        $dep = $sources['depreciation'] ?? null;
+        $pendingAcc = is_array($dep) ? round((float) ($dep['pending_accounting'] ?? 0), 2) : 0.0;
+        $pendingTax = is_array($dep) ? round((float) ($dep['pending_tax'] ?? 0), 2) : 0.0;
+        if (self::cents($pendingAcc) !== 0) {
+            $items[] = self::item('depreciation', 'taxReturn.proj_depreciation', abs($pendingAcc), $pendingAcc > 0 ? -1 : 1, false);
+        }
+
         $vhProjected = round($vhPosted, 2);
-        $hasProjection = false;
+        $hasProjection = self::cents($pendingTax) !== 0;
         foreach ($items as $it) {
             if (!$it['optional']) {
                 $vhProjected = round($vhProjected + $it['sign'] * $it['amount'], 2);
@@ -120,6 +169,7 @@ final class ClosingProjectionCalculator
             'vh_posted' => round($vhPosted, 2),
             'items' => $items,
             'vh_projected' => $vhProjected,
+            'depreciation' => ['accounting' => $pendingAcc, 'tax' => $pendingTax],
             'is_projection' => $hasProjection,
         ];
     }

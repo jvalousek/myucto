@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollDocumentRepository;
+use MyInvoice\Service\Payroll\Document\AverageEarningsMonthlyConverter;
 use MyInvoice\Service\Payroll\Document\AverageEarningsSnapshotBuilder;
 use MyInvoice\Service\Payroll\Document\EmploymentExitDocumentService;
 use MyInvoice\Service\Payroll\Document\EmploymentExitReadinessException;
@@ -22,6 +22,7 @@ final class EmploymentExitDocumentServiceTest extends TestCase
     private Connection $db;
     private EmploymentExitDocumentService $service;
     private PayrollDocumentRepository $documents;
+    private AverageEarningsMonthlyConverter $converter;
     private int $supplierId;
     private int $employeeId;
     private int $employmentId;
@@ -38,10 +39,11 @@ final class EmploymentExitDocumentServiceTest extends TestCase
             . bin2hex(random_bytes(6));
         putenv('MYINVOICE_DATA_DIR=' . $this->dataDir);
 
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         $this->service = $container->get(EmploymentExitDocumentService::class);
         $this->documents = $container->get(PayrollDocumentRepository::class);
+        $this->converter = $container->get(AverageEarningsMonthlyConverter::class);
         $pdo = $this->db->pdo();
         $sourceSupplierId = (int) $pdo->query(
             'SELECT id FROM supplier ORDER BY id LIMIT 1',
@@ -350,6 +352,46 @@ final class EmploymentExitDocumentServiceTest extends TestCase
         self::assertSame('average_earnings_certificate', $purpose);
     }
 
+    /**
+     * Potvrzení pro Úřad práce bere způsob skončení ze záznamu na kartě
+     * vztahu. Jiný druh skončení, než jaký záznam odvozuje, neprojde —
+     * dřív se volil ručně nezávisle na odhlášce A2.
+     */
+    public function testAverageEarningsCertificateMustMatchTheTerminationRecord(): void
+    {
+        $this->insertApprovedAverageEarningSnapshot(2026, 3);
+        $this->insertTaxDeclaration('signed');
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employment_terminations
+                (supplier_id, employment_id, termination_method, legal_ground)
+             VALUES (?, ?, "employee_notice", "none")',
+        )->execute([$this->supplierId, $this->employmentId]);
+
+        try {
+            $this->service->generateAverageEarningsDocument(
+                $this->supplierId,
+                $this->employmentId,
+                AverageEarningsSnapshotBuilder::CERTIFICATE_PURPOSE,
+                self::certificateEvidence(),
+                'synthetic-average-exit-mismatch',
+                $this->userId,
+            );
+            self::fail('Potvrzení s jiným způsobem skončení, než tvrdí záznam, prošlo.');
+        } catch (EmploymentExitReadinessException $exception) {
+            self::assertSame('termination_reason_mismatch', $exception->readinessCode);
+        }
+
+        $document = $this->service->generateAverageEarningsDocument(
+            $this->supplierId,
+            $this->employmentId,
+            AverageEarningsSnapshotBuilder::CERTIFICATE_PURPOSE,
+            ['termination_reason_kind' => 'employee_unilateral'] + self::certificateEvidence(),
+            'synthetic-average-exit-matching',
+            $this->userId,
+        );
+        self::assertSame('average_earnings_certificate', $document['document_kind']);
+    }
+
     public function testAverageEarningsStatementIsIssuedWithoutTaxEvidence(): void
     {
         $this->insertApprovedAverageEarningSnapshot(2026, 3);
@@ -509,6 +551,159 @@ final class EmploymentExitDocumentServiceTest extends TestCase
         self::assertSame(
             2026,
             $readiness['average_earnings_certificate']['decisive_year'],
+        );
+    }
+
+    /**
+     * CYK-B16b — § 313 odst. 1 písm. e) ZP: zápočtový list uvádí srážky, které
+     * se ze mzdy provádějí. Dřív z něj vypadly dohody o srážkách, insolvence
+     * i doručená, dosud neověřená exekuce (`received`) — další plátce mzdy by
+     * v nich nepokračoval.
+     */
+    public function testCertificateListsAgreementsInsolvencyAndReceivedEnforcement(): void
+    {
+        [$agreementId, $claimId, $insolvencyId] = $this->continuingDeductions();
+
+        $readiness = $this->service->readiness($this->supplierId, $this->employmentId);
+        $sources = $readiness['employment_certificate']['deduction_sources'];
+
+        self::assertTrue($readiness['employment_certificate']['available']);
+        self::assertSame([$claimId], $readiness['employment_certificate']['deduction_claim_ids']);
+        self::assertSame(
+            [
+                ['enforcement_claim', $claimId],
+                ['deduction_agreement', $agreementId],
+                ['insolvency', $insolvencyId],
+            ],
+            array_map(static fn (array $row): array => [$row['source_kind'], $row['source_claim_id']], $sources),
+        );
+        self::assertSame('Syntetický věřitel', $sources[1]['beneficiary']);
+        self::assertSame('SYNTH-DOHODA-1', $sources[1]['decision_reference']);
+
+        // Podklad bez dohody a insolvence neodpovídá evidenci — nic se nevydá.
+        $evidence = self::completeEvidence();
+        $evidence['deductions'] = [[
+            'source_claim_id' => $claimId,
+            'beneficiary' => 'Syntetický oprávněný',
+            'ordering_authority' => 'Syntetický exekutor',
+            'decision_reference' => '000 EX 1/26',
+        ]];
+        try {
+            $this->service->generateEmploymentCertificate(
+                $this->supplierId,
+                $this->employmentId,
+                $evidence,
+                'synthetic-exit-partial',
+                $this->userId,
+            );
+            self::fail('Zápočtový list bez dohody a insolvence nesmí vzniknout.');
+        } catch (EmploymentExitReadinessException $exception) {
+            self::assertSame('deduction_source_mismatch', $exception->readinessCode);
+        }
+
+        foreach ([$sources[1], $sources[2]] as $source) {
+            $evidence['deductions'][] = [
+                'source_claim_id' => $source['source_claim_id'],
+                'source_kind' => $source['source_kind'],
+                'beneficiary' => $source['beneficiary'],
+                'ordering_authority' => $source['ordering_authority'],
+                'decision_reference' => $source['decision_reference'] !== ''
+                    ? $source['decision_reference']
+                    : 'KSPH 00 INS 1/2026',
+            ];
+        }
+        $document = $this->service->generateEmploymentCertificate(
+            $this->supplierId,
+            $this->employmentId,
+            $evidence,
+            'synthetic-exit-complete',
+            $this->userId,
+        );
+
+        $manifest = json_decode((string) $this->db->pdo()->query(
+            'SELECT source_manifest_json FROM payroll_employment_exit_revisions WHERE id = '
+                . (int) $document['employment_exit_revision_id'],
+        )->fetchColumn(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertCount(1, $manifest['sources']['deduction_claims']);
+        self::assertCount(1, $manifest['sources']['deduction_agreements']);
+        self::assertSame($insolvencyId, $manifest['sources']['insolvency']['id']);
+    }
+
+    /** @return array{0:int,1:int,2:int} */
+    private function continuingDeductions(): array
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_deduction_agreements
+                (supplier_id, employee_id, agreement_reference, title, deduction_kind,
+                 status, priority_no, requested_minor, total_limit_minor,
+                 withheld_total_minor, valid_from, delivered_on, recipient_reference)
+             VALUES (?, ?, "SYNTH-DOHODA-1", "Splátka půjčky", "other", "active", 100,
+                     200000, 1000000, 200000, "2026-01-01", "2026-01-05", "Syntetický věřitel")',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $agreementId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_deduction_agreements
+                (supplier_id, employee_id, agreement_reference, title, deduction_kind,
+                 legal_basis, status, priority_no, requested_minor, withheld_total_minor,
+                 valid_from, delivered_on)
+             VALUES (?, ?, "SYNTH-147-1", "Nevyúčtovaná záloha", "advance", "zp_147_1_d",
+                     "active", 100, 100000, 0, "2026-07-01", "2026-07-01")',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $pdo->prepare(
+            'INSERT INTO payroll_enforcement_cases
+                (supplier_id, employee_id, case_key, case_kind, status, effective_from)
+             VALUES (?, ?, "SYNTH-EXE-RECEIVED", "enforcement", "received", "2026-07-20")',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $caseId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_enforcement_claims
+                (supplier_id, case_id, claim_key, legal_basis, category, outstanding_minor_units,
+                 priority_date, first_payer_delivered_on)
+             VALUES (?, ?, "SYNTH-EXE-RECEIVED-1", "statutory", "non_priority", 5000000,
+                     "2026-07-20", "2026-07-20")',
+        )->execute([$this->supplierId, $caseId]);
+        $claimId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_enforcement_person_month_evidence
+                (supplier_id, employee_id, period_start, insolvency_mode)
+             VALUES (?, ?, "2026-07-01", "approved_standard")',
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        return [$agreementId, $claimId, (int) $pdo->lastInsertId()];
+    }
+
+    /**
+     * UI-14: čistý průměrný výdělek počítá zálohu se slevou na poplatníka už
+     * z podepsaného prohlášení — stejně jako měsíční výpočet mzdy. Dřív ji
+     * uplatnil jen se zvláštním řádkem nároku, takže potvrzení pro ÚP
+     * vykázalo čistý výdělek o 2 570 Kč nižší.
+     */
+    public function testAverageNetEarningsClaimTaxpayerCreditFromSignedDeclaration(): void
+    {
+        $this->insertTaxDeclaration('signed');
+        $conversion = $this->converter->convert(
+            $this->supplierId,
+            $this->employeeId,
+            $this->employmentId,
+            [
+                'average_hourly_minor' => 25000,
+                'decisive_from' => '2026-04-01',
+                'decisive_to' => '2026-06-30',
+            ],
+            '2026-07-31',
+            true,
+        );
+
+        self::assertTrue($conversion->trace['signed_declaration']);
+        self::assertTrue($conversion->trace['taxpayer_credit']);
+        $taxBeforeCredits = intdiv(
+            ((int) ceil($conversion->grossMonthlyMinorUnits / 10000)) * 10000 * 15,
+            100,
+        );
+        self::assertSame(
+            max(0, $taxBeforeCredits - 257_000),
+            $conversion->advanceTaxMinorUnits,
         );
     }
 

@@ -14,7 +14,8 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlPassability;
  * „Technická chyba" s detailem v textu, ne kontroly — ID proto nemají.
  *
  * Ostatní kódy jsou platformní (odmítnutí na vstupu, obálka, podpis, šifrování)
- * a musí být v doloženém katalogu; neznámý kód je tvrdá chyba, ne „nezařazeno".
+ * nebo kódy post DIS validace evidence ČSSZ s doloženou kontrolou, a musí být
+ * v doloženém katalogu; neznámý kód je tvrdá chyba, ne „nezařazeno".
  */
 final readonly class JmhzProtocolError
 {
@@ -40,6 +41,21 @@ final readonly class JmhzProtocolError
         101, 102, 103, 104, 105, 201, 202, 300, 302, 305, 310, 400,
         17800, 17801, 17803, 17804, 17805, 17806, 17807, 17808, 17810, 17814,
         17820, 17824, 17830, 17832, 17833, 17835, 17836, 17837, 17839, 17840,
+    ];
+
+    /**
+     * Kódy post DIS validace evidence ČSSZ, které Katalog kontrol MH 1.4.2.10
+     * přiřazuje kontrole ve sloupci poznámek („post DIS validace - kód:
+     * 103901608 (akce 99)"). Kontroly 262 (ID PPV nenalezeno) a 263 (IK MPSV
+     * nenalezeno) jsou DIS a nepropustné; ČSSZ je hlásí buď v rozsahu DIS
+     * (20262, 20263), nebo tímhle kódem evidence. Mapa je jediné místo, kde se
+     * kód evidence převádí na kontrolu — čte ji parser i vysvětlení protokolu.
+     *
+     * @var array<int,int>
+     */
+    private const POST_DIS_VALIDATION_CONTROLS = [
+        103_901_608 => 262,
+        103_901_609 => 263,
     ];
 
     private function __construct(
@@ -87,10 +103,48 @@ final readonly class JmhzProtocolError
                 $passability,
             );
         }
+        $postDisControl = self::postDisValidationControl($code);
+        if ($postDisControl !== null) {
+            return new self(
+                $code,
+                $message,
+                JmhzProtocolErrorOrigin::Dis,
+                $postDisControl,
+                $passability,
+            );
+        }
 
         throw new JmhzTransportException(
             'jmhz_protocol_error_code_unknown',
             "Kód chyby {$code} není v doloženém katalogu ani v rozsahu kontrol DIS a cJMHZ.",
+        );
+    }
+
+    /**
+     * Chyba z protokolu k registraci zaměstnance (PREZEC, REGZEC).
+     *
+     * Registrační protokoly nemají připnutý katalog: nesou kódy ePodání ČSSZ
+     * (`061`, `306`, `604`) i kódy post DIS validace evidence ČSSZ
+     * (`103901602`, Katalog kontrol MH 1.4.2.10 je uvádí ve sloupci poznámek).
+     * Na rozdíl od JMHZ o výsledku podání nerozhodují — ten nese `result`
+     * formuláře (Interpretace protokolů REGZEC v1.0). Kód se proto jen
+     * přenáší s textem a neodvozuje se z něj kontrola katalogu.
+     */
+    public static function fromRegistrationCode(int $code, string $message): self
+    {
+        if ($code <= 0) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_error_message_unreadable',
+                'Chyba registračního protokolu nemá kladný kód.',
+            );
+        }
+
+        return new self(
+            $code,
+            $message,
+            JmhzProtocolErrorOrigin::Platform,
+            null,
+            self::derivePassability($message),
         );
     }
 
@@ -112,6 +166,56 @@ final readonly class JmhzProtocolError
         return stripos($matches[1], 'ne') === 0
             ? JmhzControlPassability::Blocking
             : JmhzControlPassability::Passable;
+    }
+
+    /** Kód chyby DIS kontroly 22 (katalog 1.4.2.10), duplicita GUID podání. */
+    public const DUPLICATE_SUBMISSION_CODE = 20_022;
+
+    /**
+     * Chyba komunikace 103 (`RaisedBy` CSSZDIS): pověření k e-službě dané třídy
+     * není zaznamenané v registru podávajících na OSSZ, nebo tam není
+     * certifikát, kterým je podání podepsané. Podání se vůbec nezpracovalo,
+     * vada je v registraci u OSSZ, ne v obsahu podání.
+     */
+    public const SERVICE_AUTHORIZATION_MISSING_CODE = 103;
+
+    public function reportsMissingServiceAuthorization(): bool
+    {
+        return $this->code === self::SERVICE_AUTHORIZATION_MISSING_CODE;
+    }
+
+    /**
+     * Kontrola 22 ve variantě 3 nebo 4: shodné řádné (GUID, VS, období a balík)
+     * nebo stornovací podání už ČSSZ MÁ. Taková „chyba" neříká, že podání
+     * neprošlo, ale že jeho originál u ČSSZ je; typicky po opakování odeslání,
+     * na které se nevrátila odpověď.
+     *
+     * Varianty 1 a 2 (idPodani použité s jiným VS nebo za jiné období) jsou
+     * skutečné chyby a sem nepatří. Rozlišují se jen textem hlášky, strukturovaný
+     * kód varianty protokol nenese; katalog u nich píše „je již použito",
+     * u shodného podání „se stejným idPodani … již existuje".
+     */
+    public function reportsExistingIdenticalSubmission(): bool
+    {
+        if ($this->code !== self::DUPLICATE_SUBMISSION_CODE) {
+            return false;
+        }
+        $message = mb_strtolower($this->message, 'UTF-8');
+
+        return str_contains($message, 'již existuje')
+            && preg_match('/se\s+stejným\s+idpodan[ií]/u', $message) === 1;
+    }
+
+    /**
+     * Kontrola katalogu ke kódu post DIS validace ({@see self::POST_DIS_VALIDATION_CONTROLS}).
+     * Registrační protokoly kód jen přenášejí (viz {@see self::fromRegistrationCode()}),
+     * vysvětlení protokolu se ale ke kontrole dostat potřebuje.
+     */
+    public static function postDisValidationControl(int $code): ?JmhzControlId
+    {
+        $controlId = self::POST_DIS_VALIDATION_CONTROLS[$code] ?? null;
+
+        return $controlId === null ? null : new JmhzControlId($controlId);
     }
 
     public function requireControlId(): JmhzControlId

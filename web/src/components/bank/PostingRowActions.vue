@@ -8,10 +8,12 @@ import type { BankTransaction } from '@/api/bank'
 import { bankPostingApi, bankPostingErrorMessage, type PostResult } from '@/api/bankPosting'
 import { btnFilledSm, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import PostTransactionModal from './PostTransactionModal.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import RepostModal from '@/components/accounting/RepostModal.vue'
+import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
 
-const props = defineProps<{ tx: BankTransaction; currency: string }>()
-const emit = defineEmits<{ changed: []; posted: [{ result: PostResult; debit: string; credit: string }] }>()
+const props = defineProps<{ tx: BankTransaction; currency: string; canRequestDocument?: boolean }>()
+const emit = defineEmits<{ changed: []; posted: [{ result: PostResult; debit: string; credit: string }]; 'request-document': [] }>()
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -113,9 +115,16 @@ async function reject() {
   }
 }
 
-async function unpost() {
+const unpostConfirm = ref(false)
+
+function unpost() {
   if (busy.value) return
-  if (!confirm(t('bank.posting.unpost_confirm'))) return
+  unpostConfirm.value = true
+}
+
+async function confirmUnpost() {
+  unpostConfirm.value = false
+  if (busy.value) return
   busy.value = true
   try {
     await bankPostingApi.unpost(props.tx.id)
@@ -166,7 +175,7 @@ function onPosted(payload: { result: PostResult; debit: string; credit: string }
         <input v-model="overrideCredit" :list="accountListId" type="text" :placeholder="t('bank.posting.credit')"
           class="w-20 h-7 px-1.5 border border-neutral-300 rounded text-xs font-mono" />
       <datalist :id="accountListId">
-          <option v-for="a in activeAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} — {{ a.name }}</option>
+          <option v-for="a in activeAccounts" :key="a.id" :value="a.account_code">{{ a.account_code }} - {{ a.name }}</option>
         </datalist>
       </div>
     </template>
@@ -186,13 +195,17 @@ function onPosted(payload: { result: PostResult; debit: string; credit: string }
       </button>
     </div>
 
-    <PostTransactionModal v-if="showModal" :tx="tx" :currency="currency"
-      @posted="onPosted" @close="showModal = false" />
+    <ConfirmDialog v-if="unpostConfirm"
+      :title="t('bank.posting.action_unpost')" :message="t('bank.posting.unpost_confirm')"
+      :confirm-label="t('bank.posting.action_unpost')" variant="danger"
+      @confirm="confirmUnpost" @cancel="unpostConfirm = false" />
 
-    <Teleport to="body">
+    <WorkspaceTeleport>
+      <PostTransactionModal v-if="showModal" :tx="tx" :currency="currency" :can-request-document="canRequestDocument"
+        @posted="onPosted" @close="showModal = false" @request-document="emit('request-document')" />
       <RepostModal v-if="repostOpen" :open="repostOpen" source="bank-transactions" :doc-id="tx.id"
         :doc-label="tx.description || tx.variable_symbol"
-        @close="repostOpen = false" @reposted="onReposted" />
-    </Teleport>
+        @close="repostOpen = false" @reposted="onReposted" @dimensions-saved="emit('changed')" />
+    </WorkspaceTeleport>
   </div>
 </template>

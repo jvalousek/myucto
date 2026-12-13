@@ -1,24 +1,40 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, externalJmhzSubmissionTarget } from '@/api/errors'
 import { dataBoxApi, type GatewayStart } from '@/api/dataBox'
+import { PAYROLL_JMHZ_LATE_DISCOUNT_CONFIRMATION, PAYROLL_JMHZ_REGISTRATION_SETTLING } from '@/api/payrollTransportCodes'
 import {
   payrollApi,
+  type PayrollJmhzDeferralContext,
+  type PayrollJmhzFreezeBlocker,
   type PayrollJmhzIsdsEnqueueResult,
+  type PayrollJmhzPreparationGate,
   type PayrollJmhzPvpojPreview,
   type PayrollJmhzTransportPoll,
   type PayrollRegzelEnvironment,
   type PayrollSubmissionOverviewItem,
 } from '@/api/payroll'
-import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
-import MobileKeySendButton from '@/components/submission/MobileKeySendButton.vue'
+import { btnFilled, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
+import IsdsSendMethods from '@/components/submission/IsdsSendMethods.vue'
+import PayrollLateDiscountConfirm from '@/components/payroll/PayrollLateDiscountConfirm.vue'
+import JmhzFreezeBlockerList from './JmhzFreezeBlockerList.vue'
+import JmhzRegistrationSettlingConfirm from './JmhzRegistrationSettlingConfirm.vue'
+import { deferralContextFromError, freezeBlockersFromError } from './jmhzFreezeBlockers'
 import { useAuthStore } from '@/stores/auth'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
 
 const props = defineProps<{
   environment: PayrollRegzelEnvironment
   previews: PayrollJmhzPvpojPreview[]
   obligations: PayrollSubmissionOverviewItem[]
+  /**
+   * Proč hlášení za období teď nejde zmrazit ani odeslat (období neskončilo,
+   * ročník hlášení aplikace ještě neumí sestavit). Platí i bez evidované
+   * povinnosti: dřív se tlačítka zhasínala jen podle ní, takže u období, kde
+   * povinnost ještě nevznikla, zůstala aktivní a klik skončil chybou.
+   */
+  preparationGate?: PayrollJmhzPreparationGate | null
 }>()
 
 const emit = defineEmits<{ refresh: [] }>()
@@ -36,10 +52,23 @@ interface DispatchState {
    */
   confirming: 'isds' | 'vrep' | null
   error: string
+  /** Proklik k chybě (měsíc podaný předchozím programem → přehled převzatých podání). */
+  errorTarget?: ReturnType<typeof externalJmhzSubmissionTarget>
+  /** Nálezy blokace zmrazení hlášení se jmény a odkazy na opravu. */
+  blockers?: PayrollJmhzFreezeBlocker[]
+  /** Odkud lze dotčené osoby odložit jedním rozhodnutím. */
+  deferral?: PayrollJmhzDeferralContext | null
+  /** Do 48 h po přijaté změně údajů: odeslat i tak, nebo odložit dotčené. */
+  settling?: { message: string; channel: 'isds' | 'vrep' } | null
   isds: PayrollJmhzIsdsEnqueueResult | null
   vrep: PayrollJmhzTransportPoll | null
   gateway: GatewayStart | null
   mobileKeySent: boolean
+  /**
+   * Varování kontroly 290 čekající na potvrzení účetní (hlášení po splatnosti
+   * se slevou). Nese větu ze serveru a kanál, kterým se po potvrzení pokračuje.
+   */
+  lateDiscount: { message: string; channel: 'isds' | 'vrep' } | null
 }
 
 const states = ref<Record<string, DispatchState>>({})
@@ -82,6 +111,7 @@ function state(preview: PayrollJmhzPvpojPreview): DispatchState {
     vrep: null,
     gateway: null,
     mobileKeySent: false,
+    lateDiscount: null,
   }
 }
 
@@ -108,6 +138,8 @@ function cancelConfirm(preview: PayrollJmhzPvpojPreview) {
  */
 const ABANDONABLE_STATUSES = ['submitted', 'processing', 'waiting_for_identity', 'rejected']
 const abandoning = ref<string | null>(null)
+/** Po zahození zamítnutého řádného podání: znovu zmrazeno s novým GUID. */
+const refreezeNotices = ref<Record<string, string>>({})
 
 function canAbandon(preview: PayrollJmhzPvpojPreview): boolean {
   const item = obligation(preview)
@@ -136,12 +168,21 @@ async function abandon(preview: PayrollJmhzPvpojPreview) {
   abandoning.value = key(preview)
   setState(preview, { ...state(preview), error: '' })
   try {
-    await payrollApi.abandonSubmissionInQueue(
+    const result = await payrollApi.abandonSubmissionInQueue(
       props.environment,
       latest.id,
       latest.row_version,
       reason.trim(),
     )
+    refreezeNotices.value = {
+      ...refreezeNotices.value,
+      [key(preview)]: result.refreeze?.refrozen
+        ? t('payroll.transport_delivery.refrozen', {
+            guid: result.refreeze.submission_guid,
+            previous: result.refreeze.previous_submission_guid,
+          })
+        : '',
+    }
     emit('refresh')
   } catch (e) {
     setState(preview, {
@@ -177,9 +218,16 @@ function obligation(preview: PayrollJmhzPvpojPreview): PayrollSubmissionOverview
 
 function unavailableReason(preview: PayrollJmhzPvpojPreview): string | null {
   const item = obligation(preview)
+  // Už zmrazené podání se odeslat smí; závora se týká jen hlášení, které by
+  // se teprve mrazilo.
+  if (props.preparationGate && item?.latest_submission?.status !== 'ready') {
+    return props.preparationGate.message
+  }
   if (!item) return null
   if (props.environment === 'production' && item.deadline.phase === 'not_open') {
-    return t('payroll.submissions.overview.jmhz_dispatch_not_open', {
+    return t(auth.submissionTestEnvironmentAllowed
+      ? 'payroll.submissions.overview.jmhz_dispatch_not_open'
+      : 'payroll.submissions.overview.jmhz_dispatch_not_open_production_only', {
       date: item.earliest_submission_on,
     })
   }
@@ -192,7 +240,11 @@ function unavailableReason(preview: PayrollJmhzPvpojPreview): string | null {
   return null
 }
 
-async function submissionId(preview: PayrollJmhzPvpojPreview): Promise<number> {
+async function submissionId(
+  preview: PayrollJmhzPvpojPreview,
+  confirmLateDiscount: boolean,
+  confirmSettling: boolean,
+): Promise<number> {
   const item = obligation(preview)
   if (item?.latest_submission?.status === 'ready') return item.latest_submission.id
 
@@ -206,18 +258,40 @@ async function submissionId(preview: PayrollJmhzPvpojPreview): Promise<number> {
     item?.id ?? null,
     props.environment,
     preview.office.office_id,
+    confirmLateDiscount,
+    confirmSettling,
   )
 
   return frozen.submission_id
 }
 
-async function dispatch(preview: PayrollJmhzPvpojPreview, channel: 'isds' | 'vrep') {
+function cancelLateDiscount(preview: PayrollJmhzPvpojPreview) {
+  setState(preview, { ...state(preview), lateDiscount: null })
+}
+
+async function dispatch(
+  preview: PayrollJmhzPvpojPreview,
+  channel: 'isds' | 'vrep',
+  confirmLateDiscount = false,
+  confirmSettling = false,
+) {
   if (!canWrite.value || unavailableReason(preview)) return
   const current = state(preview)
-  setState(preview, { ...current, busy: channel, confirming: null, error: '', gateway: null })
+  setState(preview, {
+    ...current,
+    busy: channel,
+    confirming: null,
+    error: '',
+    errorTarget: null,
+    blockers: [],
+    deferral: null,
+    settling: null,
+    gateway: null,
+    lateDiscount: null,
+  })
 
   try {
-    const id = await submissionId(preview)
+    const id = await submissionId(preview, confirmLateDiscount, confirmSettling)
     if (channel === 'vrep') {
       const result = await payrollApi.sendJmhzTransport(
         id,
@@ -248,6 +322,31 @@ async function dispatch(preview: PayrollJmhzPvpojPreview, channel: 'isds' | 'vre
     }
     emit('refresh')
   } catch (exception) {
+    // Kontrola 290 nezakazuje, ale chce vědomé potvrzení účetní. Nabídne se
+    // na místě i s tím, kde sleva ověřit a kde ji případně opravit.
+    if (apiErrorCode(exception) === PAYROLL_JMHZ_LATE_DISCOUNT_CONFIRMATION) {
+      setState(preview, {
+        ...state(preview),
+        busy: null,
+        lateDiscount: {
+          message: apiErrorMessage(exception, t('payroll.transport_delivery.late_discount_title')),
+          channel,
+        },
+      })
+      return
+    }
+    if (apiErrorCode(exception) === PAYROLL_JMHZ_REGISTRATION_SETTLING) {
+      setState(preview, {
+        ...state(preview),
+        busy: null,
+        deferral: deferralContextFromError(exception),
+        settling: {
+          message: apiErrorMessage(exception, t('payroll.jmhz_gate.settling.title')),
+          channel,
+        },
+      })
+      return
+    }
     setState(preview, {
       ...state(preview),
       busy: null,
@@ -255,13 +354,16 @@ async function dispatch(preview: PayrollJmhzPvpojPreview, channel: 'isds' | 'vre
         exception,
         t('payroll.submissions.overview.jmhz_dispatch_failed'),
       ),
+      errorTarget: externalJmhzSubmissionTarget(exception),
+      blockers: freezeBlockersFromError(exception),
+      deferral: deferralContextFromError(exception),
     })
   }
 }
 
 function continueGateway(preview: PayrollJmhzPvpojPreview) {
   const gateway = state(preview).gateway
-  if (gateway) window.location.assign(gateway.redirect_url)
+  if (gateway) navigateFullPage(gateway.redirect_url)
 }
 </script>
 
@@ -344,7 +446,9 @@ function continueGateway(preview: PayrollJmhzPvpojPreview) {
           :data-test="`jmhz-dispatch-confirm-${key(preview)}`"
         >
           <p class="text-sm font-medium text-warning-900">
-            {{ t('payroll.submissions.overview.jmhz_dispatch_confirm_title') }}
+            {{ t(state(preview).confirming === 'vrep'
+              ? 'payroll.submissions.overview.jmhz_dispatch_confirm_title'
+              : 'payroll.submissions.overview.jmhz_dispatch_confirm_title_isds') }}
           </p>
           <p class="mt-1 text-sm text-warning-800">
             {{ t(state(preview).confirming === 'vrep'
@@ -358,7 +462,9 @@ function continueGateway(preview: PayrollJmhzPvpojPreview) {
             }) }}
           </p>
           <p class="mt-1 text-xs text-warning-700">
-            {{ t('payroll.submissions.overview.jmhz_dispatch_confirm_irreversible') }}
+            {{ t(state(preview).confirming === 'vrep'
+              ? 'payroll.submissions.overview.jmhz_dispatch_confirm_irreversible'
+              : 'payroll.submissions.overview.jmhz_dispatch_confirm_isds_note') }}
           </p>
           <div class="mt-3 flex flex-wrap gap-2">
             <button
@@ -367,7 +473,9 @@ function continueGateway(preview: PayrollJmhzPvpojPreview) {
               :data-test="`jmhz-dispatch-confirm-yes-${key(preview)}`"
               @click="dispatch(preview, state(preview).confirming ?? 'vrep')"
             >
-              {{ t('payroll.submissions.overview.jmhz_dispatch_confirm_send') }}
+              {{ t(state(preview).confirming === 'vrep'
+                ? 'payroll.submissions.overview.jmhz_dispatch_confirm_send'
+                : 'payroll.submissions.overview.jmhz_dispatch_confirm_prepare') }}
             </button>
             <button
               type="button"
@@ -410,12 +518,55 @@ function continueGateway(preview: PayrollJmhzPvpojPreview) {
           </div>
         </div>
         <p
+          v-if="refreezeNotices[key(preview)]"
+          class="mt-3 rounded-lg border border-success-500/30 bg-success-50 p-3 text-sm text-success-800"
+          role="status"
+          :data-test="`jmhz-refreeze-${key(preview)}`"
+        >
+          {{ refreezeNotices[key(preview)] }}
+        </p>
+        <PayrollLateDiscountConfirm
+          v-if="state(preview).lateDiscount"
+          class="mt-3"
+          :message="state(preview).lateDiscount!.message"
+          :busy="state(preview).busy !== null"
+          :test-id="`jmhz-late-discount-${key(preview)}`"
+          @confirm="dispatch(preview, state(preview).lateDiscount!.channel, true)"
+          @cancel="cancelLateDiscount(preview)"
+        />
+        <JmhzRegistrationSettlingConfirm
+          v-if="state(preview).settling"
+          class="mt-3"
+          :message="state(preview).settling!.message"
+          :busy="state(preview).busy !== null"
+          :deferral="state(preview).deferral"
+          :can-write="canWrite"
+          :test-id="`jmhz-settling-${key(preview)}`"
+          @confirm="dispatch(preview, state(preview).settling!.channel, false, true)"
+          @cancel="setState(preview, { ...state(preview), settling: null })"
+        />
+        <p
           v-if="state(preview).error"
           class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
           role="alert"
         >
           {{ state(preview).error }}
+          <RouterLink
+            v-if="state(preview).errorTarget"
+            :to="state(preview).errorTarget!"
+            class="mt-1 block font-medium text-payroll-600 underline hover:text-payroll-700"
+            data-test="jmhz-dispatch-external-link"
+          >
+            {{ t('payroll.external_jmhz.open_history') }}
+          </RouterLink>
         </p>
+        <JmhzFreezeBlockerList
+          v-if="state(preview).blockers?.length"
+          :blockers="state(preview).blockers!"
+          :period="preview.period"
+          :deferral="state(preview).deferral"
+          :can-write="canWrite"
+        />
 
         <div
           v-if="state(preview).vrep"
@@ -449,27 +600,21 @@ function continueGateway(preview: PayrollJmhzPvpojPreview) {
             >
               {{ t('databox.outbox.mobileKey.sent') }}
             </p>
-            <template v-else-if="state(preview).isds!.transport.channel === 'mobile_key'">
-              <p class="mt-2 text-xs">
-                {{ t('payroll.submissions.overview.jmhz_dispatch_mobile_key') }}
-              </p>
-              <MobileKeySendButton
-                class="mt-3"
+            <template v-else>
+              <IsdsSendMethods
+                class="mt-3 text-neutral-900"
                 :outbox-id="state(preview).isds!.outbox_id"
                 :environment="environment"
-                @sent="mobileKeySent(preview)"
+                :transport="state(preview).isds!.transport"
+                :gateway-start="dataBoxApi.gatewayStartPayroll"
+                @sent="(dispatched: boolean) => { if (dispatched) mobileKeySent(preview) }"
               />
-            </template>
-            <template v-else>
-              <p class="mt-2 text-xs">
-                {{ t('payroll.submissions.overview.jmhz_dispatch_manual') }}
-              </p>
               <a
                 :href="`/admin/databox?tab=outbox&outbox=${state(preview).isds!.outbox_id}`"
-                :class="[btnFilled('primary'), 'mt-3 inline-flex']"
+                :class="[btnOutlineSm('neutral'), 'mt-3 inline-flex']"
                 data-test="jmhz-dispatch-open-outbox"
               >
-                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.send" /></svg>
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.inbox" /></svg>
                 {{ t('payroll.submissions.overview.jmhz_dispatch_open_outbox') }}
               </a>
             </template>

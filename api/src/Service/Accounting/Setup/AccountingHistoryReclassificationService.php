@@ -5,11 +5,16 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Setup;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingSetupRepository;
 use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Service\Accounting\Expense\ExpenseClassificationService;
+use MyInvoice\Service\Accounting\JournalLineAmount;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Accounting\SmallAsset\SmallAssetService;
+use MyInvoice\Service\Accounting\TakenOverRecord;
 use PDO;
 
 final class AccountingHistoryReclassificationService
@@ -21,7 +26,11 @@ final class AccountingHistoryReclassificationService
         private readonly PostingService $posting,
         private readonly ExpenseClassificationService $classification,
         private readonly SmallAssetService $smallAssets,
-    ) {}
+    ) {
+        $this->takenOver = new TakenOverRecord($db);
+    }
+
+    private readonly TakenOverRecord $takenOver;
 
     public function run(int $jobId): void
     {
@@ -113,7 +122,13 @@ final class AccountingHistoryReclassificationService
                         $skipped++;
                         continue;
                     }
+                    if ($this->takenOver->isDocumentOrItsEntry($supplierId, 'purchase_invoice', $invoiceId)) {
+                        $this->setup->addReclassificationItem($jobId, (int) $bundle['id'], $supplierId, $invoiceId, 'skipped', $before, null, null, 'taken_over', 'Doklad je převzatý z jiného účetního programu, jeho kontace se nepřepisuje.');
+                        $skipped++;
+                        continue;
+                    }
                     $calculatedLines = $this->posting->buildFromPurchaseInvoice($supplierId, $invoiceId, [
+                        'entry_date' => $before['entry_date'],
                         'item_classification_overrides' => $itemOverrides,
                     ]);
                     $desiredLines = self::mergeReclassifiedLines((array) $before['lines'], $calculatedLines);
@@ -167,8 +182,16 @@ final class AccountingHistoryReclassificationService
                     );
                     $changed++;
                 } catch (\Throwable $e) {
-                    $this->setup->addReclassificationItem($jobId, (int) $bundle['id'], $supplierId, $invoiceId, 'failed', null, null, null, 'reclassification_failed', $e->getMessage());
-                    $failed++;
+                    if ($e instanceof PostingException && $e->errorCode === 'posting_group_requires_repost') {
+                        $taken = $this->takenOver->isDocumentOrItsEntry($supplierId, 'purchase_invoice', $invoiceId);
+                        $this->setup->addReclassificationItem($jobId, (int) $bundle['id'], $supplierId, $invoiceId,
+                            'skipped', null, null, null, $taken ? 'taken_over' : $e->errorCode,
+                            $taken ? 'Doklad je převzatý z jiného účetního programu, jeho kontace se nepřepisuje.' : $e->getMessage());
+                        $skipped++;
+                    } else {
+                        $this->setup->addReclassificationItem($jobId, (int) $bundle['id'], $supplierId, $invoiceId, 'failed', null, null, null, 'reclassification_failed', $e->getMessage());
+                        $failed++;
+                    }
                 } finally {
                     $processed++;
                     if ($processed % 25 === 0 || $processed === count($overrides)) {
@@ -224,7 +247,8 @@ final class AccountingHistoryReclassificationService
                 throw new \RuntimeException('result_changed_after_dry_run');
             }
             $calculatedLines = $this->posting->buildFromPurchaseInvoice($supplierId, $invoiceId, [
-                'item_classification_overrides' => $itemOverrides,
+                'entry_date' => $before['entry_date'],
+                        'item_classification_overrides' => $itemOverrides,
             ]);
             $lines = self::mergeReclassifiedLines((array) $before['lines'], $calculatedLines);
             if (self::linesHash($lines) !== self::linesHash($expectedAfterLines)) {
@@ -284,7 +308,7 @@ final class AccountingHistoryReclassificationService
             self::commitDocumentTransaction($pdo, $ownTransaction);
             return $entryId;
         } catch (\Throwable $e) {
-            self::rollBackDocumentTransaction($pdo, $ownTransaction);
+            self::rollBackDocumentTransaction($pdo, $ownTransaction, $e);
             throw $e;
         }
     }
@@ -370,7 +394,7 @@ final class AccountingHistoryReclassificationService
                     self::commitDocumentTransaction($pdo, $ownTransaction);
                     $done++;
                 } catch (\Throwable $e) {
-                    self::rollBackDocumentTransaction($pdo, $ownTransaction);
+                    self::rollBackDocumentTransaction($pdo, $ownTransaction, $e);
                     throw $e;
                 }
             } catch (\Throwable $e) {
@@ -402,6 +426,7 @@ final class AccountingHistoryReclassificationService
                 $assetItems[(int) $proposal['item_id']] = $proposal;
             }
         }
+        $rules = self::rulesInPriorityOrder($rules);
         $stmt = $this->db->pdo()->prepare(
             'SELECT pii.id, pii.purchase_invoice_id, pii.description, pii.unit_price_without_vat,
                     pi.vendor_id, pi.exchange_rate, YEAR(COALESCE(pi.tax_date, pi.issue_date)) acq_year,
@@ -453,6 +478,22 @@ final class AccountingHistoryReclassificationService
         return $out;
     }
 
+    /**
+     * Klasifikátor bere první shodné pravidlo, takže pořadí musí odpovídat živému běhu
+     * (ExpenseClassificationRuleRepository::activeFor: priorita vzestupně). Balík drží
+     * stávající pravidla PŘED nově schválenými, a nové pravidlo s vyšší prioritou by
+     * tu jinak prohrálo, i když při zaúčtování nového dokladu vyhraje. Řazení je
+     * stabilní, při shodné prioritě zůstává pořadí balíku.
+     *
+     * @param list<array<string,mixed>> $rules
+     * @return list<array<string,mixed>>
+     */
+    public static function rulesInPriorityOrder(array $rules): array
+    {
+        usort($rules, static fn (array $a, array $b): int => (int) ($a['priority'] ?? 100) <=> (int) ($b['priority'] ?? 100));
+        return $rules;
+    }
+
     private static function scopeDate(mixed $value): ?string
     {
         if ($value === null || $value === '') {
@@ -476,6 +517,14 @@ final class AccountingHistoryReclassificationService
 
     private function snapshot(int $supplierId, int $invoiceId, bool $forUpdate = false): ?array
     {
+        $entries = (new DocumentPostingGroup($this->db))->active($supplierId, 'purchase_invoice', $invoiceId, $forUpdate);
+        if ($entries === []) return null;
+        if (DocumentPostingGroup::hasOwnedEntries($entries)
+            && !DocumentPostingGroup::isSingleDirectEntry($entries, 'purchase_invoice', $invoiceId)) {
+            throw new PostingException('posting_group_requires_repost', 'Přeúčtujte celou skupinu z detailu dokladu.', 409);
+        }
+        // Nativní předpis zachovává dosavadní výběr nejnovějšího přímého zápisu.
+        $entryId = max(array_column($entries, 'id'));
         $lock = $forUpdate ? ' FOR UPDATE' : '';
         $stmt = $this->db->pdo()->prepare(
             'SELECT je.id entry_id, je.entry_date, je.document_date, je.document_no, je.description,
@@ -485,17 +534,17 @@ final class AccountingHistoryReclassificationService
                FROM journal_entries je
                JOIN accounting_periods ap ON ap.id = je.period_id AND ap.supplier_id = je.supplier_id
                LEFT JOIN accounting_supplier_settings aset ON aset.supplier_id = je.supplier_id
-              WHERE je.supplier_id = ? AND je.source_type = "purchase_invoice" AND je.source_id = ?
-                AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL
-              ORDER BY je.id DESC LIMIT 1' . $lock
+              WHERE je.supplier_id = ? AND je.id = ?
+                AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL' . $lock
         );
-        $stmt->execute([$supplierId, $invoiceId]);
+        $stmt->execute([$supplierId, $entryId]);
         $header = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($header === false) {
             return null;
         }
         $lineStmt = $this->db->pdo()->prepare(
-            'SELECT coa.account_code, jel.side, jel.amount, jel.currency_code, jel.fx_rate,
+            'SELECT coa.account_code, jel.side, jel.amount, jel.is_red_storno,
+                    jel.currency_code, jel.fx_rate,
                     jel.amount_foreign, jel.cost_center, jel.project_id
                FROM journal_entry_lines jel
                JOIN chart_of_accounts coa ON coa.id = jel.account_id AND coa.supplier_id = jel.supplier_id
@@ -557,6 +606,7 @@ final class AccountingHistoryReclassificationService
                 'account_code' => (string) $line['account_code'],
                 'side' => (string) $line['side'],
                 'amount' => round((float) $line['amount'], 2),
+                'is_red_storno' => (bool) ($line['is_red_storno'] ?? false),
                 'cost_center' => ($line['cost_center'] ?? null) ?: null,
                 'project_id' => isset($line['project_id']) ? (int) $line['project_id'] : null,
             ];
@@ -583,7 +633,7 @@ final class AccountingHistoryReclassificationService
         $debit = 0;
         $credit = 0;
         foreach ($merged as $line) {
-            $cents = (int) round((float) $line['amount'] * 100);
+            $cents = JournalLineAmount::signedCents($line);
             $line['side'] === 'debit' ? $debit += $cents : $credit += $cents;
         }
         if ($debit !== $credit) {
@@ -654,9 +704,10 @@ final class AccountingHistoryReclassificationService
         $pdo->exec('RELEASE SAVEPOINT accounting_setup_reclassification');
     }
 
-    private static function rollBackDocumentTransaction(PDO $pdo, bool $ownTransaction): void
+    private static function rollBackDocumentTransaction(PDO $pdo, bool $ownTransaction, \Throwable $cause): void
     {
-        if (!$pdo->inTransaction()) {
+        // Odvolaná transakce (1020/1213) savepoint nemá; ROLLBACK TO by původní chybu přemaskoval.
+        if (TransactionFailure::rollbackIfAborted($pdo, $cause) || !$pdo->inTransaction()) {
             return;
         }
         if ($ownTransaction) {

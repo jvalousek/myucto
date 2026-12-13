@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Unit\Payroll\Absence;
 
 use MyInvoice\Service\Payroll\Absence\AverageEarningDerivationService as Derivation;
+use MyInvoice\Service\Payroll\Absence\MinimumWageFloor;
 use MyInvoice\Service\Payroll\Document\AverageEarningsMonthlyMath;
+use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets2026;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -14,6 +16,19 @@ use PHPUnit\Framework\TestCase;
  */
 final class AverageEarningProbableDerivationTest extends TestCase
 {
+    public function testAgreedHourlyRateIsOnlyAReviewProposalAndDoesNotChangeRecordedEarning(): void
+    {
+        $terms = [['id' => 7, 'effective_from' => '2026-06-01', 'remuneration_type' => 'hourly',
+            'hourly_rate_minor' => 20_000, 'probable_hourly_earning_minor' => 24_000,
+            'probable_earning_rationale' => 'Posouzeny obvyklé měsíční prémie.']];
+        $proposal = Derivation::probableFromAgreedHourlyRate($terms, '2026-04-01');
+        self::assertSame(20_000, $proposal['hourly_minor']);
+        self::assertSame('agreed_hourly_rate', $proposal['source']);
+        self::assertStringContainsString('ostatní obvyklé složky', $proposal['rationale']);
+        self::assertSame(24_000, Derivation::probableFromTerms($terms, '2026-04-01')['hourly_minor']);
+        self::assertNull(Derivation::probableFromAgreedHourlyRate([['remuneration_type' => null, 'hourly_rate_minor' => 20_000]], '2026-04-01'));
+    }
+
     public function testNewEmploymentGetsProbableEarningFromWageAchievedSinceStart(): void
     {
         $decisive = $this->decisiveMonthsWithoutRuns();
@@ -79,6 +94,28 @@ final class AverageEarningProbableDerivationTest extends TestCase
         ], '2026-04-01'));
     }
 
+    /**
+     * Dohoda v prvním měsíci nemá dosaženou ani sjednanou měsíční mzdu.
+     * 10345 je v XSD povinný; spodní mezí pravděpodobného výdělku je
+     * minimální mzda (2026: 134,40 Kč/h), kterou přijatá hlášení vykazují.
+     */
+    public function testMinimumWageIsProposedWhenNoWageCanBeDerived(): void
+    {
+        $floor = MinimumWageFloor::forDate(CzechPayrollRulesets2026::provider(), '2026-07-01');
+        $probable = Derivation::probableFromMinimumWage($floor);
+
+        self::assertSame(13_440, $probable['hourly_minor']);
+        self::assertSame(Derivation::PROBABLE_SOURCE_MINIMUM_WAGE, $probable['source']);
+        self::assertStringContainsString('§ 357 odst. 1', $probable['rationale']);
+
+        $suggestion = Derivation::combine($this->decisiveMonthsWithoutRuns(), 21, false, $probable);
+        self::assertTrue($suggestion['ready']);
+        self::assertSame('probable', $suggestion['source_kind']);
+        self::assertSame(Derivation::PROBABLE_SOURCE_MINIMUM_WAGE, $suggestion['probable_source']);
+        self::assertSame(13_440, $suggestion['probable_hourly_minor']);
+        self::assertNotContains('probable_earning_not_recorded', $suggestion['blockers']);
+    }
+
     public function testRecordedProbableEarningKeepsItsSourceLabel(): void
     {
         $suggestion = Derivation::combine($this->decisiveMonthsWithoutRuns(), 21, false, [
@@ -115,6 +152,71 @@ final class AverageEarningProbableDerivationTest extends TestCase
     }
 
     /** @return list<array<string,mixed>> */
+    /**
+     * Hláška „skutečný průměr odvodit nelze" neříkala proč. Důvod se čte
+     * z výsledku návrhu: chybějící běhy rozhodného období, nebo méně než
+     * 21 odpracovaných dnů (§ 355 odst. 1 ZP).
+     */
+    public function testProbableReasonNamesMissingRunsOfTheDecisivePeriod(): void
+    {
+        // První čtvrtletí po začátku vedení mezd: říjen a listopad bez běhu,
+        // prosinec uzavřený s 21 odpracovanými dny.
+        $december = ['worked_days' => 21] + $this->closedMonth('2026-12-01', 5_000_000, 10_080);
+        $months = [
+            ['period_start' => '2026-10-01'] + Derivation::monthFromRow(null, '2026-10-01'),
+            ['period_start' => '2026-11-01'] + Derivation::monthFromRow(null, '2026-11-01'),
+            $december,
+        ];
+        $probable = ['hourly_minor' => 29_762, 'rationale' => 'Syntetické odůvodnění.', 'term_id' => 3, 'effective_from' => '2026-12-01'];
+        $suggestion = Derivation::combine($months, 21, false, $probable);
+        self::assertSame('probable', $suggestion['source_kind']);
+
+        self::assertSame(
+            [
+                'codes' => ['run_missing'],
+                'missing_run_periods' => ['2026-10', '2026-11'],
+                'worked_days' => 21,
+                'minimum_worked_days' => 21,
+            ],
+            Derivation::probableReason($suggestion),
+        );
+    }
+
+    public function testProbableReasonStatesWorkedDaysBelowTheLegalMinimum(): void
+    {
+        $months = [];
+        foreach (['2026-10-01' => 6, '2026-11-01' => 7, '2026-12-01' => 7] as $periodStart => $days) {
+            $months[] = ['worked_days' => $days] + $this->closedMonth($periodStart, 1_000_000, 2_880);
+        }
+        $probable = ['hourly_minor' => 20_000, 'rationale' => 'Syntetické odůvodnění.', 'term_id' => 3, 'effective_from' => '2026-10-01'];
+
+        // 20 dnů: pod zákonným minimem 21 dnů se použije pravděpodobný výdělek.
+        $below = Derivation::combine($months, 21, false, $probable);
+        self::assertSame('probable', $below['source_kind']);
+        self::assertSame(
+            ['codes' => ['probable_earning_required'], 'missing_run_periods' => [], 'worked_days' => 20, 'minimum_worked_days' => 21],
+            Derivation::probableReason($below),
+        );
+
+        // 21 dnů je už skutečný průměr: žádný důvod pro pravděpodobný výdělek.
+        $months[2]['worked_days'] = 8;
+        $actual = Derivation::combine($months, 21, false, $probable);
+        self::assertSame('actual', $actual['source_kind']);
+        self::assertNull(Derivation::probableReason($actual));
+    }
+
+    public function testProbableReasonIsNotOfferedForFaultyEvidence(): void
+    {
+        $months = [
+            ['blockers' => ['time_month_not_approved']] + $this->closedMonth('2026-10-01', 1_000_000, 2_880),
+            ['worked_days' => 20] + $this->closedMonth('2026-11-01', 1_000_000, 2_880),
+            ['worked_days' => 20] + $this->closedMonth('2026-12-01', 1_000_000, 2_880),
+        ];
+
+        // Neschválená docházka je vadná evidence, ne důvod podle § 355.
+        self::assertNull(Derivation::probableReason(Derivation::combine($months, 21, false, null)));
+    }
+
     private function decisiveMonthsWithoutRuns(): array
     {
         $months = [];

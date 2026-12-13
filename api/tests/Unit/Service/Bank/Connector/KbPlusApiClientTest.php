@@ -105,6 +105,32 @@ final class KbPlusApiClientTest extends TestCase
         self::assertSame('synthetic-adaa-key-0001', $history[0]['request']->getHeaderLine('apiKey'));
     }
 
+    /**
+     * Souhlas s více účty vrací KB chunkovaně: mezi kusy přijde prázdné čtení ještě před koncem
+     * streamu. Dřív to klient bral jako nečitelnou odpověď a připojení účtu skončilo chybou.
+     */
+    public function testChunkedResponseWithEmptyReadsIsReadWhole(): void
+    {
+        $accounts = [];
+        foreach (['1000000005', '1000000013', '1000000021', '1000000048'] as $i => $number) {
+            $accounts[] = ['accountId' => self::ACCOUNT_ID . $i, 'iban' => 'CZ' . ['18', '93', '71', '21'][$i] . '0100000000' . $number,
+                'currency' => 'CZK', 'nameI18N' => 'Syntetický účet', 'productI18N' => 'Syntetický produkt'];
+        }
+        $parts = str_split($this->json($accounts), 64);
+        $reads = [];
+        foreach ($parts as $part) {
+            $reads[] = '';
+            $reads[] = $part;
+        }
+        $stream = \GuzzleHttp\Psr7\FnStream::decorate(\GuzzleHttp\Psr7\Utils::streamFor(''), [
+            'read' => static function () use (&$reads): string { return (string) array_shift($reads); },
+            'eof' => static function () use (&$reads): bool { return $reads === []; },
+        ]);
+        $client = $this->client([new Response(200, [], $stream)]);
+
+        self::assertSame($accounts, $client->accounts($this->credentials(), self::ACCESS_TOKEN));
+    }
+
     public function testDownloadsAllTransactionPagesImmediatelyFromPageZero(): void
     {
         $history = [];
@@ -271,6 +297,28 @@ final class KbPlusApiClientTest extends TestCase
         self::assertCount(18, $history);
     }
 
+    /** #393: částka z ABO jde do JSON přesně i při serialize_precision=17 (některé hostingy). */
+    public function testMappedAmountKeepsTwoDecimalsWithHighSerializePrecision(): void
+    {
+        $previous = ini_get('serialize_precision');
+        ini_set('serialize_precision', '17');
+        try {
+            $abo = (new \MyInvoice\Service\Payment\AboPaymentOrderWriter())->build([
+                'client_name' => 'Synthetic Client', 'payer_account_number' => '1000000005', 'payer_bank_code' => '0100',
+                'payment_date' => '2026-11-02',
+                'items' => [['account_number' => '1000000005', 'bank_code' => '0300', 'amount_minor' => 123456, 'variable_symbol' => '1']],
+            ]);
+            $mapped = (new \MyInvoice\Service\Bank\Connector\KbPlusAboBatchMapper())->map($abo, 'CZ1801000000001000000005');
+            $history = [];
+            $client = $this->client([new Response(200, [], $this->json($this->batchResponse('ACTC', 1, 0)))], $history);
+            $client->submitPaymentBatch($this->credentials(['scope' => 'adaa bpisp']), self::ACCESS_TOKEN,
+                ['processing_mode' => 'BATCH', 'exchange_identification' => 'synthetic-0001'] + $mapped);
+            self::assertStringContainsString('"instructedAmount":{"value":1234.56,"currency":"CZK"}', (string) $history[0]['request']->getBody());
+        } finally {
+            ini_set('serialize_precision', (string) $previous);
+        }
+    }
+
     public function testUploadsDocumentedJsonBatchForLaterBankAuthorization(): void
     {
         $history = [];
@@ -298,10 +346,13 @@ final class KbPlusApiClientTest extends TestCase
         self::assertSame('synthetic-0001', $history[0]['request']->getHeaderLine('x-exchange-identification'));
         self::assertSame('BATCH', $history[0]['request']->getHeaderLine('x-batch-processing-mode'));
         self::assertSame('Syntetická dávka', $history[0]['request']->getHeaderLine('x-instruction-name'));
+        $expected = $this->payment();
+        $expected['amount']['instructedAmount']['value'] = 1234.56;
         self::assertSame(
-            ['batchPaymentDataCollectionRequest' => [$this->payment()]],
+            ['batchPaymentDataCollectionRequest' => [$expected]],
             json_decode((string) $history[0]['request']->getBody(), true, 64, JSON_THROW_ON_ERROR),
         );
+        self::assertStringContainsString('"instructedAmount":{"value":1234.56,"currency":"CZK"}', (string) $history[0]['request']->getBody());
         self::assertFalse($history[0]['options']['allow_redirects']);
         self::assertTrue($history[0]['options']['verify']);
     }
@@ -489,6 +540,33 @@ final class KbPlusApiClientTest extends TestCase
         self::assertLessThan(21, count($history));
     }
 
+    /**
+     * Produkce 15. 9. 2026: ruční načtení Basic čekalo na výpis až 120 s a IIS
+     * (FastCGI activityTimeout 70 s) proces zabil, UI dostalo holou 500.
+     * Webový požadavek proto celé stažení výpisu utne pod limitem IIS.
+     */
+    public function testInteractiveStatementWaitEndsWellBeforeIisTimeout(): void
+    {
+        $history = [];
+        $clock = new \Symfony\Component\Clock\MockClock('2026-09-16T10:00:00+02:00');
+        $startedAt = $clock->now()->getTimestamp();
+        $client = $this->client(array_map(fn (): Response => new Response(200, ['Content-Type' => 'application/json'], $this->json([
+            'status' => 'PENDING', 'statementId' => 'SYNTHETIC-STATEMENT-4', 'pollingInterval' => 10,
+        ])), range(0, 20)), $history, $clock, KbPlusApiClient::INTERACTIVE_STATEMENT_DURATION_SECONDS);
+
+        try {
+            $client->statements(self::ACCESS_TOKEN, self::ACCOUNT_ID, '2026-09-15', '2026-09-15');
+            self::fail('Nedokončený výpis se nesmí vydávat za prázdné období.');
+        } catch (BankConnectorException $e) {
+            self::assertSame('kb_plus_statement_pending', $e->errorCode);
+        }
+        self::assertLessThanOrEqual(
+            KbPlusApiClient::INTERACTIVE_STATEMENT_DURATION_SECONDS,
+            $clock->now()->getTimestamp() - $startedAt,
+        );
+        self::assertSame([20.0, 10.0], array_map(static fn (array $transfer): float => $transfer['options']['timeout'], $history));
+    }
+
     public function testListsStatementAccountsForBasicConsent(): void
     {
         $history = [];
@@ -518,14 +596,20 @@ final class KbPlusApiClientTest extends TestCase
     }
 
     /** @param list<mixed> $queue @param array<int,array<string,mixed>> $history */
-    private function client(array $queue, array &$history = []): KbPlusApiClient
-    {
+    private function client(
+        array $queue,
+        array &$history = [],
+        ?\Symfony\Component\Clock\MockClock $clock = null,
+        ?int $statementDurationSeconds = null,
+    ): KbPlusApiClient {
         $mock = new MockHandler($queue);
         $stack = HandlerStack::create($mock);
         $stack->push(Middleware::history($history));
         return new KbPlusApiClient(
             new Client(['handler' => $stack]),
-            new \Symfony\Component\Clock\MockClock('2026-09-14T12:42:00.123+02:00'),
+            $clock ?? new \Symfony\Component\Clock\MockClock('2026-09-14T12:42:00.123+02:00'),
+            new \Psr\Log\NullLogger(),
+            $statementDurationSeconds,
         );
     }
 
@@ -592,7 +676,7 @@ final class KbPlusApiClientTest extends TestCase
     {
         return [
             'paymentIdentification' => ['instructionIdentification' => $instructionId],
-            'amount' => ['instructedAmount' => ['value' => 1234.56, 'currency' => 'CZK']],
+            'amount' => ['instructedAmount' => ['value' => \MyInvoice\Service\Bank\Connector\BankPaymentAmount::fromMinor(123456), 'currency' => 'CZK']],
             'requestedExecutionDate' => '2026-09-08',
             'debtorAccount' => ['identification' => ['iban' => 'CZ0401000000191000000005']],
             'creditorAccount' => ['identification' => ['iban' => 'CZ6108000000191000000005']],

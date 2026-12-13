@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Payroll\Submission\Registration;
 
 use DOMDocument;
 use DOMElement;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 final class PayrollRegistrationXmlSerializer
 {
@@ -32,6 +33,8 @@ final class PayrollRegistrationXmlSerializer
         'goldenhandshake',
         'severancepay',
         'disposal',
+        // REGZEC27 1.5, ID 10588: týž `t:simpleNType_string`.
+        'severencebenefit',
     ];
 
     /**
@@ -56,6 +59,23 @@ final class PayrollRegistrationXmlSerializer
     private const ROOT_ATTRIBUTES = [
         'PREZEC26' => ['version' => '1.2', 'partialAccept' => 'A'],
         'REGZEC25' => ['version' => '1.4', 'partialAccept' => 'A'],
+        'REGZEC27' => ['version' => '1.5', 'partialAccept' => 'A'],
+    ];
+
+    /**
+     * REGZEC27 (EDV 1.5.0.2, JMHZ-3393): odstupné, odchodné a odbytné
+     * (10531 až 10533) nahradil jediný atribut `severencebenefit` (10588).
+     * Událost A2 nese nejvýš jednu z částek (podle druhu zaměstnání), takže
+     * se do 10588 přepíše ta, která je vyplněná. `severance_benefit` je
+     * přímé zadání 10588.
+     *
+     * @var list<string>
+     */
+    private const SEVERANCE_BENEFIT_SOURCES = [
+        'severance_benefit',
+        'golden_handshake',
+        'severance_pay',
+        'disposal',
     ];
 
     public function serialize(PayrollRegistrationXmlPayload $payload): string
@@ -77,12 +97,8 @@ final class PayrollRegistrationXmlSerializer
         if ($payload->interaction->documentType === 'REGZEC25'
             && $payload->interaction->actionCode === 1
         ) {
-            $a1 = $payload->identity->regzecA1;
-            PayrollRegistrationBusinessMatrix::requireActionVariant(
-                1,
-                $a1?->employment['activity_code'] ?? null,
-                $a1?->employment['relationship_detail_code'] ?? null,
-                $a1 !== null,
+            PayrollRegistrationBusinessMatrix::requireA1Variant(
+                $payload->identity->regzecA1,
             );
         }
         $eventData = $payload->eventSnapshot['data'] ?? null;
@@ -100,6 +116,26 @@ final class PayrollRegistrationXmlSerializer
                     ? $eventData['relationship_detail_code']
                     : null,
             );
+            $forbidden = PayrollRegistrationEventVariantRule::forbiddenParts(
+                $payload->interaction->actionCode,
+                (string) $eventData['activity_code'],
+                is_string($eventData['relationship_detail_code'] ?? null)
+                    ? $eventData['relationship_detail_code']
+                    : null,
+                $eventData,
+            );
+            if ($forbidden !== []) {
+                throw new PayrollRegistrationXmlException(
+                    'registration_regzec_variant_part_forbidden',
+                    PayrollRegistrationFieldVocabulary::action(
+                        'REGZEC25',
+                        $payload->interaction->actionCode,
+                    ) . ' nese údaje, které ČSSZ u tohoto druhu činnosti '
+                        . 'zamítne (' . implode(', ', $forbidden) . '). '
+                        . 'Otevřete oznámení znovu a připravte podání ještě '
+                        . 'jednou.',
+                );
+            }
         }
 
         return match ($payload->interaction->documentType) {
@@ -143,7 +179,7 @@ final class PayrollRegistrationXmlSerializer
         if ($payload->interaction->actionCode !== 1) {
             return $this->regzecEvent($payload);
         }
-        $namespace = 'http://schemas.cssz.cz/REGZEC/2025';
+        $namespace = $this->regzecNamespace($payload);
         $a1 = $payload->identity->regzecA1;
         if ($a1 === null) {
             throw new PayrollRegistrationXmlException(
@@ -154,8 +190,24 @@ final class PayrollRegistrationXmlSerializer
                     . 'znovu.',
             );
         }
+        if (($a1->employment['activity_code'] ?? null) === 'N'
+            && $a1->variant === PayrollRegistrationBusinessMatrix::VARIANT_OST
+            && $a1->foreignInsurance === null
+        ) {
+            // EDV 1.4.0.6, ID 10092 a 10099: u druhu činnosti „N" je cizozemský
+            // nositel pojištění povinný. Bez něj ČSSZ přihlášku odmítne.
+            throw new PayrollRegistrationXmlException(
+                'registration_regzec_a1_foreign_insurance_missing',
+                'Přihlášení zaměstnance s druhem činnosti „N" (smluvní '
+                    . 'zaměstnanec) musí nést cizozemského nositele pojištění — '
+                    . 'bez něj ho ČSSZ nepřijme. V profilu registrace vyplňte '
+                    . 'oddíl Cizozemský nositel pojištění (specifikace a stát) '
+                    . 'a uložte ho.'
+                    . PayrollRegistrationFieldVocabulary::reference('foreign_insurance'),
+            );
+        }
         $document = $this->document();
-        $root = $this->root($document, $namespace, 'REGZEC', 'REGZEC25');
+        $root = $this->root($document, $namespace, 'REGZEC', $payload->form());
         $this->appendVendor($document, $namespace, $root, $payload);
         $employees = $this->element($document, $namespace, 'employees');
         $employee = $this->element($document, $namespace, 'employee');
@@ -164,7 +216,11 @@ final class PayrollRegistrationXmlSerializer
         $bno = $this->nullableBno($payload);
         if ($bno !== null) {
             $client->setAttribute('bno', $bno);
-        } elseif ($payload->identity->identifiers['vcp'] !== null) {
+        } elseif ($payload->identity->identifiers['vcp'] !== null
+            // EDV 1.4.0.6, ID 10060: u A1-10 je VČP zakázané, ČSSZ by
+            // přihlášku zamítla. Osobu bez RČ/EČP identifikuje datum narození.
+            && $a1->variant !== PayrollRegistrationBusinessMatrix::VARIANT_10
+        ) {
             $client->setAttribute(
                 'vcp',
                 $payload->identity->identifiers['vcp'],
@@ -241,6 +297,13 @@ final class PayrollRegistrationXmlSerializer
             'activity_code' => 'rel',
             'relationship_detail_code' => 'relDetail',
         ]);
+        // Zásady REGZEC, specifický postup č. 3: vztahy druhu 10 až 16 a výkon
+        // trestu vzniklé před 1. 1. 2026 se hlásí s fiktivním nástupem.
+        $job->setAttribute('fro', PayrollRegistrationSpecialStartDate::reported(
+            self::textOrNull($a1->employment['activity_code'] ?? null),
+            self::textOrNull($a1->employment['relationship_detail_code'] ?? null),
+            (string) ($a1->employment['actual_start_on'] ?? ''),
+        ));
         if ($a1->variant === PayrollRegistrationBusinessMatrix::VARIANT_OST) {
             $this->setMappedAttributes($job, $a1->employment, [
                 'small_scale' => 'sme',
@@ -275,7 +338,7 @@ final class PayrollRegistrationXmlSerializer
             ]);
         }
         $employee->appendChild($job);
-        $this->appendA1EmployeeData($document, $namespace, $employee, $a1);
+        $this->appendA1EmployeeData($document, $namespace, $employee, $a1, $payload->specVersion);
         $employees->appendChild($employee);
         $root->appendChild($employees);
 
@@ -312,7 +375,11 @@ final class PayrollRegistrationXmlSerializer
         string $namespace,
         DOMElement $employee,
         PayrollRegistrationA1Snapshot $a1,
+        JmhzSpecVersion $version = JmhzSpecVersion::V2026,
     ): void {
+        if ($a1->foreignInsurance !== null) {
+            $this->appendForin($document, $namespace, $employee, $a1->foreignInsurance);
+        }
         if ($a1->pension !== null) {
             $pension = $this->element($document, $namespace, 'pens');
             $this->setMappedAttributes($pension, $a1->pension, [
@@ -345,15 +412,11 @@ final class PayrollRegistrationXmlSerializer
         }
         if ($a1->foreignWorker !== null) {
             $foreign = $this->element($document, $namespace, 'nocitizen');
-            $this->setMappedAttributes($foreign, $a1->foreignWorker, [
-                'free_access' => 'freeacc',
-                'free_access_reason_code' => 'perm',
-                'permit_type_code' => 'permtype',
-                'issuing_labour_office_code' => 'issue',
-                'permit_identifier' => 'permid',
-                'permit_from' => 'permfro',
-                'permit_to' => 'permto',
-            ]);
+            $this->setMappedAttributes(
+                $foreign,
+                $a1->foreignWorker,
+                self::foreignWorkerMapping($version),
+            );
             $employee->appendChild($foreign);
         }
         if ($a1->foreignLegislation !== null) {
@@ -413,9 +476,10 @@ final class PayrollRegistrationXmlSerializer
                     . 'ho a připravte podání znovu.',
             );
         }
-        $namespace = 'http://schemas.cssz.cz/REGZEC/2025';
+        $namespace = $this->regzecNamespace($payload);
+        $version = $payload->specVersion;
         $document = $this->document();
-        $root = $this->root($document, $namespace, 'REGZEC', 'REGZEC25');
+        $root = $this->root($document, $namespace, 'REGZEC', $payload->form());
         $this->appendVendor($document, $namespace, $root, $payload);
         $employees = $this->element($document, $namespace, 'employees');
         $employee = $this->element($document, $namespace, 'employee');
@@ -429,7 +493,20 @@ final class PayrollRegistrationXmlSerializer
         $client->setAttribute('ikmpsv', $this->eventText($personExternal, 'value'));
         $data = $this->eventObject($event, 'data');
         if (in_array($payload->interaction->actionCode, [3, 4], true)) {
-            $this->regzecDeltaClient($document, $namespace, $client, $data);
+            $this->regzecDeltaClient(
+                $document,
+                $namespace,
+                $client,
+                $data,
+                PayrollRegistrationBusinessMatrix::allowsPreviousSurnames(
+                    PayrollRegistrationBusinessMatrix::requireActionVariant(
+                        $payload->interaction->actionCode,
+                        $this->eventText($data, 'activity_code'),
+                        $this->eventNullableText($data, 'relationship_detail_code'),
+                    ),
+                ),
+                self::textOrNull($payload->identity->identity['citizenship_country_code'] ?? null),
+            );
         }
         $employee->appendChild($client);
 
@@ -448,7 +525,10 @@ final class PayrollRegistrationXmlSerializer
         if ($action === 2) {
             $job->setAttribute('to', $this->eventText($data, 'end_on'));
             $job->setAttribute('rel', $this->eventText($data, 'activity_code'));
-            $detail = $this->eventNullableText($data, 'relationship_detail_code');
+            $detail = $this->regzecRelationshipDetail(
+                $this->eventText($data, 'activity_code'),
+                $this->eventNullableText($data, 'relationship_detail_code'),
+            );
             if ($detail !== null) {
                 $job->setAttribute('relDetail', $detail);
             }
@@ -461,18 +541,40 @@ final class PayrollRegistrationXmlSerializer
             $job->setAttribute('rel', $this->eventText($data, 'activity_code'));
             $detail = $delta['relationship_detail_code']
                 ?? ($data['relationship_detail_code'] ?? null);
-            if (is_string($detail) && $detail !== '') {
+            $detail = $this->regzecRelationshipDetail(
+                $this->eventText($data, 'activity_code'),
+                is_string($detail) && $detail !== '' ? $detail : null,
+            );
+            if ($detail !== null) {
                 $job->setAttribute('relDetail', $detail);
             }
             if ($action === 4 && isset($delta['contract_start_on'])) {
                 $job->setAttribute('contractfro', (string) $delta['contract_start_on']);
+            }
+            // EDV 1.4.0.7 i 1.5.0.3, ID 10225: A4-OST s datem skončení nese
+            // i příznak skončení smrtí (PayrollRegistrationRegisteredEnd).
+            $death = $data['ended_by_death'] ?? null;
+            if ($action === 4 && is_bool($death)) {
+                $job->setAttribute('endbydeath', $death ? 'A' : 'N');
+            }
+            $this->regzecDeltaJob($document, $namespace, $job, $delta);
+            if ($job->hasAttribute('fro')) {
+                $job->setAttribute('fro', PayrollRegistrationSpecialStartDate::reported(
+                    $this->eventText($data, 'activity_code'),
+                    is_string($detail) ? $detail : null,
+                    $job->getAttribute('fro'),
+                ));
             }
         } elseif ($action === 8) {
             $job->setAttribute('notstart', ($data['not_started'] ?? false) ? 'A' : 'N');
         }
         $employee->appendChild($job);
 
-        if (in_array($action, [6, 7], true)) {
+        if (in_array($action, [6, 7], true)
+            || (in_array($action, [3, 4], true) && is_array($data['foreign_insurance'] ?? null))
+        ) {
+            // A3/A4 u druhu „N" nesou nositele zmrazeného z profilu A1
+            // (EDV 1.4.0.6, ID 10092).
             $this->appendForeignInsurance($document, $namespace, $employee, $data);
         }
         if ($action === 2 && is_array($data['unemployment'] ?? null)) {
@@ -481,23 +583,46 @@ final class PayrollRegistrationXmlSerializer
                 $namespace,
                 $employee,
                 $data['unemployment'],
+                $version,
             );
         }
-        if ($action === 3) {
-            $delta = $this->eventObject($data, 'delta');
-            if (isset($delta['health_insurance_code'])) {
-                $insurance = $this->element($document, $namespace, 'insh');
-                $insurance->setAttribute('cnr', (string) $delta['health_insurance_code']);
-                $employee->appendChild($insurance);
-            }
+        if (in_array($action, [3, 4], true)) {
+            $this->regzecDeltaEmployeeData(
+                $document,
+                $namespace,
+                $employee,
+                $this->eventObject($data, 'delta'),
+                $version,
+                $action === 4 && is_array($data['unemployment'] ?? null)
+                    ? $data['unemployment']
+                    : null,
+            );
         }
-        if ($action === 4) {
-            $delta = $this->eventObject($data, 'delta');
-            if (isset($delta['highest_education_code'])) {
-                $fact = $this->element($document, $namespace, 'fact');
-                $fact->setAttribute('highedu', (string) $delta['highest_education_code']);
-                $employee->appendChild($fact);
-            }
+        if ($action === 7 && $version === JmhzSpecVersion::V2027) {
+            // EDV 1.5.0.1 (JMHZ-2997), ID 10428: u A7 je kód státu cizích
+            // předpisů POVINNÝ, 10427 se neuvádí. Skončení příslušnosti
+            // k českým předpisům znamená pojištění ve státě cizozemského
+            // nositele (10099), jiný zdroj státu událost nemá.
+            $legislation = $this->element($document, $namespace, 'forinreg');
+            $legislation->setAttribute(
+                'state',
+                $this->eventText($this->eventObject($data, 'foreign_insurance'), 'country_code'),
+            );
+            $employee->appendChild($legislation);
+        }
+        if (in_array($action, [4, 8], true) && is_array($data['explanation_attachment'] ?? null)) {
+            // Storno z jiného důvodu než nenastoupení (A8) a oprava dne
+            // nástupu (A4) nesou písemné vysvětlení jako přílohu (zásady
+            // REGZEC, kód akce 8 a specifický postup č. 10).
+            $attachments = $this->element($document, $namespace, 'attachs');
+            $node = $this->element($document, $namespace, 'attach');
+            $this->setMappedAttributes($node, $data['explanation_attachment'], [
+                'name' => 'name',
+                'description' => 'desc',
+                'data_base64' => 'data',
+            ]);
+            $attachments->appendChild($node);
+            $employee->appendChild($attachments);
         }
         $employees->appendChild($employee);
         $root->appendChild($employees);
@@ -505,40 +630,311 @@ final class PayrollRegistrationXmlSerializer
         return $this->save($document);
     }
 
-    /** @param array<string,mixed> $data */
+    /**
+     * 10502 v navazujících akcích. Starší události u dohod nesou `null`
+     * (evidence ho nevede), REGZEC ho ale chce jako „1" — rozhoduje politika,
+     * ne uložená hodnota.
+     */
+    private function regzecRelationshipDetail(
+        string $activityCode,
+        ?string $detail,
+    ): ?string {
+        try {
+            return PayrollRegistrationRelationshipDetailPolicy::requireForActivity(
+                $activityCode,
+                $detail,
+            );
+        } catch (\InvalidArgumentException $exception) {
+            throw new PayrollRegistrationXmlException(
+                'registration_regzec_relationship_detail_invalid',
+                $exception->getMessage(),
+            );
+        }
+    }
+
+    /**
+     * Klientská část změny (A3) a opravy (A4) v pořadí `clientType`:
+     * name, birth, stat, adr, fdr, cdr, rdr, taxidrezid, proofid.
+     *
+     * Delta nese buď jednotlivé změněné údaje, nebo — u dohlášení údajů
+     * zaměstnance přihlášeného dřív přes ONZ — celý profil. ČSSZ přijímá
+     * obojí (Všeobecné zásady REGZEC, akce 3).
+     *
+     * @param array<string,mixed> $data
+     */
     private function regzecDeltaClient(
         DOMDocument $document,
         string $namespace,
         DOMElement $client,
         array $data,
+        bool $allowsPreviousSurnames,
+        ?string $citizenshipForForeignWorker = null,
     ): void {
         $delta = $this->eventObject($data, 'delta');
-        if (isset($delta['title_prefix'])) {
+        if (isset($delta['birth_number'])) {
+            $client->setAttribute('bno', (string) $delta['birth_number']);
+        } elseif (isset($data['birth_number'])) {
+            // EDV 1.4.0.6, ID 10057: u českého občanství povinné i v A3/A4;
+            // událost ho zmrazí z karty osoby.
+            $client->setAttribute('bno', (string) $data['birth_number']);
+        }
+        $identity = is_array($delta['identity'] ?? null) ? $delta['identity'] : [];
+        if ($citizenshipForForeignWorker !== null
+            && is_array($delta['foreign_worker'] ?? null)
+            && !isset($identity['citizenship_country_code'])
+        ) {
+            // EDV 1.4.0.7 i 1.5.0.3, Vysvětlivky, Kontrola 5: sada údajů cizince v A3/A4
+            // nese vždy i státní občanství 10067, jinak ji DIS zamítne.
+            $identity['citizenship_country_code'] = $citizenshipForForeignWorker;
+        }
+        $nameAttributes = array_filter([
+            'sur' => $identity['last_name'] ?? null,
+            'fir' => $identity['first_name'] ?? null,
+            'tit' => $this->title(
+                self::textOrNull($delta['title_prefix'] ?? ($identity['title_prefix'] ?? null)),
+                self::textOrNull($delta['title_suffix'] ?? ($identity['title_suffix'] ?? null)),
+            ),
+            // Kontrakt s balíčkem E2: delta identity nese `previous_surnames`
+            // (čárkou oddělený řetězec) z historie jména.
+            // EDV 1.4.0.6, ID 10064: u varianty 10 (A3-10, A4-10) se dřívější
+            // příjmení neuvádí.
+            'ona' => $allowsPreviousSurnames
+                ? $this->previousSurnames(
+                    self::textOrNull($identity['previous_surnames'] ?? null),
+                )
+                : null,
+        ], static fn (mixed $value): bool => $value !== null);
+        if ($nameAttributes !== []) {
             $name = $this->element($document, $namespace, 'name');
-            $name->setAttribute('tit', (string) $delta['title_prefix']);
+            foreach ($nameAttributes as $attribute => $value) {
+                $name->setAttribute($attribute, (string) $value);
+            }
             $client->appendChild($name);
         }
-        if (is_array($delta['contact_address'] ?? null)) {
-            $address = $delta['contact_address'];
-            $node = $this->element($document, $namespace, 'cdr');
-            foreach ([
-                'street' => 'str', 'house_number' => 'num',
-                'orientation_number' => 'onum', 'postal_code' => 'pnu',
-                'city' => 'cit', 'country_code' => 'cnt',
-                'ruian_point' => 'ruianpoint',
-            ] as $key => $attribute) {
-                if (isset($address[$key])) {
-                    $node->setAttribute($attribute, (string) $address[$key]);
-                }
-            }
-            $client->appendChild($node);
+        if (isset($identity['birth_date'])) {
+            $birth = $this->element($document, $namespace, 'birth');
+            $birth->setAttribute('dat', (string) $identity['birth_date']);
+            $client->appendChild($birth);
         }
-        if (is_array($delta['tax_residency'] ?? null)) {
-            $residency = $delta['tax_residency'];
+        if (isset($identity['sex']) || isset($identity['citizenship_country_code'])) {
+            $stat = $this->element($document, $namespace, 'stat');
+            if (isset($identity['sex'])) {
+                $stat->setAttribute('mal', match ($identity['sex']) {
+                    'male' => 'M',
+                    'female' => 'Ž',
+                    default => throw new PayrollRegistrationXmlException(
+                        'registration_identity_invalid',
+                        PayrollRegistrationFieldVocabulary::label('sex')
+                            . ' musí být muž, nebo žena — ČSSZ jinou hodnotu '
+                            . 'nepřijímá. '
+                            . PayrollRegistrationFieldVocabulary::describe('sex'),
+                    ),
+                });
+            }
+            if (isset($identity['citizenship_country_code'])) {
+                $stat->setAttribute('cnt', (string) $identity['citizenship_country_code']);
+            }
+            $client->appendChild($stat);
+        }
+        foreach ([
+            'permanent_address' => ['adr', true],
+            'czech_residence_address' => ['fdr', false],
+            'contact_address' => ['cdr', true],
+        ] as $key => [$element, $withCountry]) {
+            if (is_array($delta[$key] ?? null)) {
+                $this->appendDeltaAddress(
+                    $document,
+                    $namespace,
+                    $client,
+                    $element,
+                    $delta[$key],
+                    $withCountry,
+                );
+            }
+        }
+        $residency = is_array($delta['tax_residency'] ?? null)
+            ? $delta['tax_residency']
+            : null;
+        if (is_array($residency['residence_address'] ?? null)) {
+            $this->appendDeltaAddress(
+                $document,
+                $namespace,
+                $client,
+                'rdr',
+                $residency['residence_address'],
+                true,
+            );
+        }
+        if ($residency !== null) {
             $node = $this->element($document, $namespace, 'taxidrezid');
             $node->setAttribute('stat', (string) $residency['country_code']);
             $node->setAttribute('statchang', (string) $residency['changed_on']);
+            $this->setMappedAttributes($node, $residency, [
+                'identifier_type' => 'type',
+                'identifier' => 'num',
+            ]);
             $client->appendChild($node);
+        }
+        if (is_array($delta['proof_identity'] ?? null)) {
+            $proof = $this->element($document, $namespace, 'proofid');
+            $this->setMappedAttributes($proof, $delta['proof_identity'], [
+                'type_code' => 'type',
+                'number' => 'num',
+                'foreign_issuer' => 'foreigninst',
+                'country_code' => 'stat',
+            ]);
+            $client->appendChild($proof);
+        }
+    }
+
+    /** @param array<string,mixed> $address */
+    private function appendDeltaAddress(
+        DOMDocument $document,
+        string $namespace,
+        DOMElement $client,
+        string $element,
+        array $address,
+        bool $withCountry,
+    ): void {
+        $node = $this->element($document, $namespace, $element);
+        $mapping = [
+            'street' => 'str', 'house_number' => 'num',
+            'orientation_number' => 'onum', 'postal_code' => 'pnu',
+            'city' => 'cit',
+        ];
+        if ($withCountry) {
+            $mapping['country_code'] = 'cnt';
+        }
+        $mapping['ruian_point'] = 'ruianpoint';
+        foreach ($mapping as $key => $attribute) {
+            if (isset($address[$key])) {
+                $node->setAttribute($attribute, (string) $address[$key]);
+            }
+        }
+        $client->appendChild($node);
+    }
+
+    /**
+     * Pracovní část změny: atributy `job` a vnořené `prof` a `position`.
+     *
+     * @param array<string,mixed> $delta
+     */
+    private function regzecDeltaJob(
+        DOMDocument $document,
+        string $namespace,
+        DOMElement $job,
+        array $delta,
+    ): void {
+        $employment = is_array($delta['employment'] ?? null)
+            ? $delta['employment']
+            : null;
+        if ($employment === null) {
+            return;
+        }
+        $this->setMappedAttributes($job, $employment, [
+            'actual_start_on' => 'fro',
+            'end_on' => 'to',
+            'contract_start_on' => 'contractfro',
+            'employment_status_code' => 'relat',
+            'work_mode_code' => 'workmode',
+            'continuous_operation' => 'cont',
+            'prevailing_workplace_code' => 'place',
+            'expected_workplaces' => 'preplace',
+            'contract_workplace' => 'contractplace',
+            'workplace_city' => 'cit',
+            'workplace_municipality_code' => 'municode',
+        ]);
+        if (isset($employment['profession_code'])
+            || isset($employment['required_education_code'])
+        ) {
+            $profession = $this->element($document, $namespace, 'prof');
+            $this->setMappedAttributes($profession, $employment, [
+                'profession_code' => 'clas',
+                'required_education_code' => 'edu',
+            ]);
+            $job->appendChild($profession);
+        }
+        if (isset($employment['position_name']) || isset($employment['leadership'])) {
+            $position = $this->element($document, $namespace, 'position');
+            $this->setMappedAttributes($position, $employment, [
+                'position_name' => 'name',
+                'leadership' => 'lead',
+            ]);
+            $job->appendChild($position);
+        }
+    }
+
+    /**
+     * Části změny za `job` v pořadí `employeeType`: pens, insh, unemplcomp,
+     * fact, nocitizen, forinreg. Podklady pro podporu v nezaměstnanosti nese
+     * jen oprava A4 vztahu skončeného u ČSSZ.
+     *
+     * @param array<string,mixed> $delta
+     * @param array<string,mixed>|null $unemployment
+     */
+    private function regzecDeltaEmployeeData(
+        DOMDocument $document,
+        string $namespace,
+        DOMElement $employee,
+        array $delta,
+        JmhzSpecVersion $version = JmhzSpecVersion::V2026,
+        ?array $unemployment = null,
+    ): void {
+        if (is_array($delta['pension'] ?? null)) {
+            $pension = $this->element($document, $namespace, 'pens');
+            $this->setMappedAttributes($pension, $delta['pension'], [
+                'type_code' => 'typ',
+                'received_from' => 'tak',
+                'early_retirement' => 'early',
+                'reduced_retirement_age' => 'reducedAge',
+            ]);
+            $employee->appendChild($pension);
+        }
+        if (isset($delta['health_insurance_code'])) {
+            $insurance = $this->element($document, $namespace, 'insh');
+            $insurance->setAttribute('cnr', (string) $delta['health_insurance_code']);
+            $employee->appendChild($insurance);
+        }
+        if ($unemployment !== null) {
+            $this->appendUnemployment($document, $namespace, $employee, $unemployment, $version);
+        }
+        $facts =is_array($delta['facts'] ?? null) ? $delta['facts'] : [];
+        if (isset($delta['highest_education_code'])) {
+            $facts['highest_education_code'] = $delta['highest_education_code'];
+        }
+        if ($facts !== []) {
+            $fact = $this->element($document, $namespace, 'fact');
+            foreach ($facts['health_restrictions'] ?? [] as $restriction) {
+                if (!is_array($restriction)) {
+                    continue;
+                }
+                $health = $this->element($document, $namespace, 'healtrest');
+                $this->setMappedAttributes($health, $restriction, [
+                    'type_code' => 'type', 'from' => 'fro', 'to' => 'to',
+                ]);
+                $fact->appendChild($health);
+            }
+            $this->setMappedAttributes($fact, $facts, [
+                'disability_card' => 'ztp',
+                'highest_education_code' => 'highedu',
+            ]);
+            $employee->appendChild($fact);
+        }
+        if (is_array($delta['foreign_worker'] ?? null)) {
+            $foreign = $this->element($document, $namespace, 'nocitizen');
+            $this->setMappedAttributes(
+                $foreign,
+                $delta['foreign_worker'],
+                self::foreignWorkerMapping($version),
+            );
+            $employee->appendChild($foreign);
+        }
+        if (is_array($delta['foreign_legislation'] ?? null)) {
+            $legislation = $this->element($document, $namespace, 'forinreg');
+            $this->setMappedAttributes($legislation, $delta['foreign_legislation'], [
+                'applies' => 'juris', 'country_code' => 'state',
+            ]);
+            $employee->appendChild($legislation);
         }
     }
 
@@ -549,7 +945,26 @@ final class PayrollRegistrationXmlSerializer
         DOMElement $employee,
         array $data,
     ): void {
-        $foreign = $this->eventObject($data, 'foreign_insurance');
+        $this->appendForin(
+            $document,
+            $namespace,
+            $employee,
+            $this->eventObject($data, 'foreign_insurance'),
+        );
+    }
+
+    /**
+     * `forin` (cizozemský nositel pojištění) je společný pro A1 (profil),
+     * A6 a A7 (událost); v `employeeType` stojí hned za `job`.
+     *
+     * @param array<string,mixed> $foreign
+     */
+    private function appendForin(
+        DOMDocument $document,
+        string $namespace,
+        DOMElement $employee,
+        array $foreign,
+    ): void {
         $node = $this->element($document, $namespace, 'forin');
         foreach ([
             'current' => 'cur', 'name' => 'nam', 'street' => 'str',
@@ -570,9 +985,10 @@ final class PayrollRegistrationXmlSerializer
         string $namespace,
         DOMElement $employee,
         array $data,
+        JmhzSpecVersion $version = JmhzSpecVersion::V2026,
     ): void {
         $node = $this->element($document, $namespace, 'unemplcomp');
-        foreach ([
+        $mapping = [
             'reason_not_provided' => 'rsn', 'employment_type' => 'typeempl',
             'entitlement' => 'belong', 'paid_in_full' => 'fullpay',
             'average_net_earnings' => 'avgmonear',
@@ -581,7 +997,24 @@ final class PayrollRegistrationXmlSerializer
             'replacement' => 'replacement', 'golden_handshake' => 'goldenhandshake',
             'severance_pay' => 'severancepay', 'disposal' => 'disposal',
             'early_termination_reason' => 'earlyterm',
-        ] as $key => $attribute) {
+        ];
+        if ($version === JmhzSpecVersion::V2027) {
+            unset($mapping['golden_handshake'], $mapping['severance_pay'], $mapping['disposal']);
+            $benefit = null;
+            foreach (self::SEVERANCE_BENEFIT_SOURCES as $key) {
+                if (isset($data[$key]) && (string) $data[$key] !== '0') {
+                    $benefit = (string) $data[$key];
+                    break;
+                }
+            }
+            if ($benefit !== null) {
+                $data['severance_benefit'] = $benefit;
+                $mapping = array_slice($mapping, 0, -1, true)
+                    + ['severance_benefit' => 'severencebenefit']
+                    + array_slice($mapping, -1, 1, true);
+            }
+        }
+        foreach ($mapping as $key => $attribute) {
             if (!isset($data[$key])) {
                 continue;
             }
@@ -642,7 +1075,7 @@ final class PayrollRegistrationXmlSerializer
             (string) $payload->interaction->actionCode,
         );
         if ($prezec) {
-            $employee->setAttribute('idform', $payload->formGuid);
+            $employee->setAttribute('idform', $this->prezecFormGuid($payload));
         }
         $employee->setAttribute('dat', $payload->preparedOn);
         if ($prezec && $payload->interaction->actionCode === 9) {
@@ -651,6 +1084,32 @@ final class PayrollRegistrationXmlSerializer
                 (string) $payload->expectedStartOn,
             );
         }
+    }
+
+    /**
+     * P1 nese vlastní GUID, P2 musí nést GUID původní přijaté P1 (PREZEC
+     * Předregistrace 1.4, body 9 a 11, atribut 10012). P2 s čerstvým GUID
+     * ČSSZ nespáruje a předregistrace zůstane otevřená, proto bez reference
+     * soubor nevznikne.
+     */
+    private function prezecFormGuid(PayrollRegistrationXmlPayload $payload): string
+    {
+        if ($payload->interaction->actionCode !== 10) {
+            return $payload->formGuid;
+        }
+        if ($payload->referencedFormGuid === null
+            || $payload->referencedFormGuid === ''
+        ) {
+            throw new PayrollRegistrationXmlException(
+                'registration_prezec_p1_guid_missing',
+                'Oznámení o nenastoupení (PREZEC P2) musí odkazovat na GUID '
+                    . 'původního přijatého částečného přihlášení (P1). Bez '
+                    . 'něj ho ČSSZ nezpracuje a předregistrace zůstane '
+                    . 'otevřená.',
+            );
+        }
+
+        return $payload->referencedFormGuid;
     }
 
     /** @param array<string,mixed> $source @return array<string,mixed> */
@@ -711,11 +1170,28 @@ final class PayrollRegistrationXmlSerializer
             'fir',
             $this->requiredIdentityString($identity, 'first_name'),
         );
-        $title = $this->nullableIdentityString($identity, 'title_prefix');
-        if ($payload->interaction->documentType === 'REGZEC25'
-            && $title !== null
-        ) {
-            $name->setAttribute('tit', $title);
+        // Tituly a dřívější příjmení nese jen REGZEC; PREZEC26 pro ně atributy
+        // nemá (`nameType` v PREZEC26 1.2 má jen `sur` a `fir`).
+        if ($payload->interaction->documentType === 'REGZEC25') {
+            $title = $this->title(
+                $this->nullableIdentityString($identity, 'title_prefix'),
+                $this->nullableIdentityString($identity, 'title_suffix'),
+            );
+            if ($title !== null) {
+                $name->setAttribute('tit', $title);
+            }
+            // EDV 1.4.0.6, ID 10064: u varianty 10 se dřívější příjmení
+            // neuvádí (v matici „/") a ČSSZ podání s ním zamítne.
+            $a1 = $payload->identity->regzecA1;
+            $previous = $a1 !== null
+                && !PayrollRegistrationBusinessMatrix::allowsPreviousSurnames($a1->variant)
+                ? null
+                : $this->previousSurnames(
+                    $this->nullableIdentityString($identity, 'previous_surnames'),
+                );
+            if ($previous !== null) {
+                $name->setAttribute('ona', $previous);
+            }
         }
         $client->appendChild($name);
         $birth = $this->element($document, $namespace, 'birth');
@@ -728,17 +1204,32 @@ final class PayrollRegistrationXmlSerializer
         ) {
             $birth->setAttribute('dat', $birthDate);
         }
-        $birth->setAttribute(
-            'nam',
-            $this->requiredIdentityString($identity, 'birth_surname'),
-        );
-        $birth->setAttribute(
-            'cit',
-            $this->requiredIdentityString($identity, 'birth_place'),
-        );
+        $birthSurname = PayrollRegistrationIdentityRequirements::birthSurnameRequired(
+            $payload->interaction->documentType === 'PREZEC26'
+                ? PayrollRegistrationIdentityRequirements::AGENDA_PREZEC
+                : PayrollRegistrationIdentityRequirements::AGENDA_REGZEC,
+            $payload->preparedOn,
+        )
+            ? $this->requiredIdentityString($identity, 'birth_surname')
+            : $this->nullableIdentityString($identity, 'birth_surname');
+        if ($birthSurname !== null) {
+            $birth->setAttribute('nam', $birthSurname);
+        }
+        $birthPlace = $this->requiredIdentityString($identity, 'birth_place');
         $birthCountry = $this->nullableIdentityString(
             $identity,
             'birth_country_code',
+        );
+        $birth->setAttribute(
+            'cit',
+            $payload->interaction->documentType === 'PREZEC26'
+                // PREZEC nemá atribut pro stát narození, ten se píše za obec.
+                ? PayrollRegistrationBirthPlace::forPrezec(
+                    $birthPlace,
+                    $this->requiredIdentityString($identity, 'birth_country_code'),
+                    $payload->preparedOn,
+                )
+                : PayrollRegistrationBirthPlace::forRegzec($birthPlace),
         );
         if ($payload->interaction->documentType === 'REGZEC25'
             && $birthCountry !== null
@@ -769,6 +1260,60 @@ final class PayrollRegistrationXmlSerializer
             ),
         );
         $client->appendChild($stat);
+    }
+
+    /**
+     * Titul (ID 10055, nejvýš 30 znaků): „všechny tituly v pořadí před a za
+     * jménem", oddělené mezerou. Evidence drží tituly zvlášť, ČSSZ je chce
+     * v jednom atributu.
+     */
+    private function title(?string $prefix, ?string $suffix): ?string
+    {
+        $parts = array_values(array_filter(
+            [$prefix, $suffix],
+            static fn (?string $part): bool => $part !== null && trim($part) !== '',
+        ));
+        if ($parts === []) {
+            return null;
+        }
+        $title = implode(' ', array_map('trim', $parts));
+        if (mb_strlen($title) > 30) {
+            throw new PayrollRegistrationXmlException(
+                'registration_identity_invalid',
+                PayrollRegistrationFieldVocabulary::label('title_prefix')
+                    . ' a ' . mb_lcfirst(PayrollRegistrationFieldVocabulary::label('title_suffix'))
+                    . ' dohromady („' . $title . '") jsou delší, než ČSSZ přijme: '
+                    . 'nejvýš 30 znaků, teď jich je ' . mb_strlen($title)
+                    . '. Zkraťte tituly nebo ponechte jen ty, které ČSSZ potřebuje. '
+                    . PayrollRegistrationFieldVocabulary::describe('title_prefix'),
+            );
+        }
+
+        return $title;
+    }
+
+    private static function textOrNull(mixed $value): ?string
+    {
+        return is_string($value) && trim($value) !== '' ? trim($value) : null;
+    }
+
+    /** Dřívější příjmení (ID 10064): čárkou oddělený seznam, nejvýš 100 znaků. */
+    private function previousSurnames(?string $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        if (mb_strlen($value) > 100) {
+            throw new PayrollRegistrationXmlException(
+                'registration_identity_invalid',
+                PayrollRegistrationFieldVocabulary::label('previous_surnames')
+                    . ' jsou dohromady delší, než ČSSZ přijme: nejvýš 100 znaků, '
+                    . 'teď jich je ' . mb_strlen($value) . '. '
+                    . PayrollRegistrationFieldVocabulary::describe('previous_surnames'),
+            );
+        }
+
+        return $value;
     }
 
     /**
@@ -848,8 +1393,47 @@ final class PayrollRegistrationXmlSerializer
     private function nullableBno(
         PayrollRegistrationXmlPayload $payload,
     ): ?string {
-        return $payload->identity->identifiers['birth_number']
-            ?? $payload->identity->identifiers['ecp'];
+        $identity = $payload->identity->identity;
+
+        return PayrollRegistrationSlovakBirthNumberRule::bno(
+            is_string($identity['citizenship_country_code'] ?? null) ? $identity['citizenship_country_code'] : null,
+            $payload->identity->identifiers['birth_number'],
+            $payload->identity->identifiers['ecp'],
+            is_string($identity['birth_date'] ?? null) ? $identity['birth_date'] : null,
+        );
+    }
+
+    /** Jmenný prostor REGZEC podle ročníku: `/REGZEC/2025`, nebo `/REGZEC/2027`. */
+    private function regzecNamespace(PayrollRegistrationXmlPayload $payload): string
+    {
+        return $payload->specVersion === JmhzSpecVersion::V2027
+            ? PayrollRegistrationSchemaCatalog::NS_REGZEC_2027
+            : PayrollRegistrationSchemaCatalog::NS_REGZEC_2026;
+    }
+
+    /**
+     * Atributy `nocitizen`. REGZEC27 přidává platnost pobytu 10568/10569
+     * (EDV 1.5, JMHZ-3428); REGZEC25 je nezná a jejich zápis by XSD zamítlo.
+     *
+     * @return array<string,string>
+     */
+    private static function foreignWorkerMapping(JmhzSpecVersion $version): array
+    {
+        $mapping = [
+            'free_access' => 'freeacc',
+            'free_access_reason_code' => 'perm',
+            'permit_type_code' => 'permtype',
+            'issuing_labour_office_code' => 'issue',
+            'permit_identifier' => 'permid',
+            'permit_from' => 'permfro',
+            'permit_to' => 'permto',
+        ];
+        if ($version === JmhzSpecVersion::V2027) {
+            $mapping['stay_valid_from'] = 'stayvalidfro';
+            $mapping['stay_valid_to'] = 'stayvalidto';
+        }
+
+        return $mapping;
     }
 
     private function document(): DOMDocument

@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payment;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\PaymentOrderRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
-use MyInvoice\Service\Ares\CrpDphClient;
+use MyInvoice\Repository\RefundPaymentRepository;
+use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Export\ExportFilename;
+use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Service\Pdf\PaymentOrderPdfRenderer;
 use MyInvoice\Support\PaymentMethods;
 
@@ -36,19 +39,34 @@ final class PaymentOrderService
 
     public function delete(int $id, int $supplierId): string
     {
-        return $this->orders->deleteUnsubmitted($id, $supplierId);
+        $refundIds = [];
+        foreach ((array) ($this->orders->find($id, $supplierId)['items'] ?? []) as $item) {
+            if (($item['invoice_id'] ?? null) !== null) {
+                $refundIds[] = (int) $item['invoice_id'];
+            }
+        }
+        $result = $this->orders->deleteUnsubmitted($id, $supplierId);
+        if ($result === 'deleted' && $refundIds !== []) {
+            $this->refunds->clearPaymentOrdered($refundIds, $supplierId);
+        }
+        return $result;
     }
 
     public function __construct(
         private readonly PurchaseInvoiceRepository $invoices,
         private readonly PaymentOrderRepository $orders,
-        private readonly CrpDphClient $crpdph,
+        private readonly VatRegistryAccountCheck $vatRegistry,
         private readonly AboPaymentOrderWriter $abo,
         private readonly PaymentOrderCsvWriter $csv,
         private readonly PaymentOrderPdfRenderer $pdf,
         private readonly SepaPaymentOrderWriter $sepa,
         private readonly IbanValidator $ibanValidator,
         private readonly Connection $db,
+        private readonly RefundPaymentRepository $refunds,
+        private readonly ClientBankAccountRepository $clientAccounts,
+        private readonly CzechBankAccountValidator $czechAccounts,
+        private readonly TaxPaymentCandidates $taxes,
+        private readonly OtherPayablePaymentCandidates $otherPayables,
     ) {}
 
     /**
@@ -118,13 +136,182 @@ final class PaymentOrderService
             ];
         }
 
-        return ['payer_accounts' => $payerAccounts, 'candidates' => $candidates, 'total' => $total];
+        $result = ['payer_accounts' => $payerAccounts, 'candidates' => $candidates, 'total' => $total];
+        $result['tax_candidates'] = $currency === null || strtoupper($currency) === 'CZK'
+            ? $this->taxes->list($supplierId)
+            : [];
+        $result['other_candidates'] = $currency === null || strtoupper($currency) === 'CZK'
+            ? $this->otherPayables->list($supplierId)
+            : [];
+        if (RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId)) {
+            $result['refund_candidates'] = $currency === null || strtoupper($currency) === 'CZK'
+                ? $this->refundCandidates($supplierId)
+                : [];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Vystavené doklady k vyplacení (vratky odběratelům) do platebního příkazu.
+     * Volající ručí za zapnutý `supplier.allow_refund_invoices`.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function refundCandidates(int $supplierId): array
+    {
+        $out = [];
+        foreach ($this->refunds->listCandidates($supplierId) as $r) {
+            $payee = $this->suggestedRefundAccounts((int) $r['client_id'], $supplierId)[0] ?? null;
+            $out[] = $this->refundCandidateRow($r, $payee);
+        }
+        return $out;
+    }
+
+    /**
+     * Účty klienta pro vratku, seřazené podle důvěryhodnosti: ručně zadaný, z registru
+     * plátců DPH, naučený z výpisu. Jen aktivní.
+     *
+     * @return list<array{id:int, account_number:?string, bank_code:?string, iban:?string, bic:null,
+     *                    source:string, account_verified:string}>
+     */
+    public function suggestedRefundAccounts(int $clientId, int $supplierId): array
+    {
+        $rows = array_values(array_filter(
+            $this->clientAccounts->listForClient($clientId, $supplierId),
+            static fn (array $a): bool => (bool) ($a['is_active'] ?? false),
+        ));
+        $rank = static fn (array $a): int => !empty($a['source_manual']) ? 0 : (!empty($a['source_vat_registry']) ? 1 : 2);
+        usort($rows, static fn (array $a, array $b): int => [$rank($a), $a['id']] <=> [$rank($b), $b['id']]);
+
+        $out = [];
+        foreach ($rows as $a) {
+            $payee = $this->czechPayee((string) ($a['account_number'] ?? ''), $a['bank_code'] ?? null, $a['iban'] ?? null);
+            $out[] = [
+                'id'               => (int) $a['id'],
+                'account_number'   => $payee['account_number'],
+                'bank_code'        => $payee['bank_code'],
+                'iban'             => $payee['iban'],
+                'bic'              => null,
+                'source'           => match ($rank($a)) { 0 => 'manual', 1 => 'vat_registry', default => 'bank_statement' },
+                'account_verified' => !empty($a['source_vat_registry']) ? 'verified' : 'na',
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * @param array<string,mixed>      $r
+     * @param array<string,mixed>|null $payee
+     * @return array<string,mixed>
+     */
+    private function refundCandidateRow(array $r, ?array $payee): array
+    {
+        $hasCz = ($payee['account_number'] ?? '') !== '' && ($payee['bank_code'] ?? '') !== '';
+        $hasIban = ($payee['iban'] ?? '') !== '';
+
+        return [
+            'id'                     => $r['id'],
+            'invoice_type'           => $r['invoice_type'],
+            'client_id'              => $r['client_id'],
+            'client_company_name'    => $r['client_company_name'],
+            'varsymbol'              => $r['varsymbol'],
+            'issue_date'             => $r['issue_date'],
+            'due_date'               => $r['due_date'],
+            'currency'               => $r['currency'],
+            'currency_symbol'        => $r['currency_symbol'],
+            'amount_to_pay'          => RefundDocument::refundAmount($r),
+            'total_with_vat'         => $r['total_with_vat'],
+            'account_number'         => $payee['account_number'] ?? null,
+            'bank_code'              => $payee['bank_code'] ?? null,
+            'iban'                   => $payee['iban'] ?? null,
+            'bic'                    => null,
+            'variable_symbol'        => VariableSymbolNormalizer::forPayment((string) ($r['varsymbol'] ?? '')),
+            'payment_account_source' => $payee['source'] ?? null,
+            'payment_ordered_at'     => $r['payment_ordered_at'] ?? null,
+            'payment_method'         => PaymentMethods::normalize($r['payment_method'] ?? null),
+            'has_account'            => $hasCz || $hasIban,
+            'abo_eligible'           => $hasCz,
+            'account_verified'       => $payee['account_verified'] ?? 'na',
+        ];
+    }
+
+    /**
+     * Rozloží uložený účet na český tvar pro ABO. CZ IBAN převede na předčíslí-číslo/kód.
+     *
+     * @return array{account_number:?string, bank_code:?string, iban:?string}
+     */
+    private function czechPayee(string $account, ?string $bankCode, ?string $iban): array
+    {
+        $account = trim($account);
+        $bankCode = trim((string) $bankCode);
+        $iban = strtoupper((string) preg_replace('/\s+/', '', (string) $iban));
+        $compact = strtoupper((string) preg_replace('/[^A-Z0-9]/i', '', $account));
+        if ($iban === '' && preg_match('/^[A-Z]{2}\d{2}[A-Z0-9]+$/', $compact) === 1) {
+            $iban = $compact;
+        }
+        if (str_contains($account, '/')) {
+            [$account, $inline] = array_pad(explode('/', $account, 2), 2, '');
+            $account = trim($account);
+            $bankCode = $bankCode !== '' ? $bankCode : trim($inline);
+        }
+        if ($iban !== '' && ($account === '' || $compact === $iban)) {
+            $account = '';
+            if (str_starts_with($iban, 'CZ') && strlen($iban) === 24) {
+                $prefix = ltrim(substr($iban, 8, 6), '0');
+                $account = ($prefix !== '' ? $prefix . '-' : '') . ltrim(substr($iban, 14, 10), '0');
+                $bankCode = substr($iban, 4, 4);
+            }
+        }
+        $account = (string) $this->czechAccount($account, $bankCode);
+
+        return [
+            'account_number' => $account !== '' ? $account : null,
+            'bank_code'      => $bankCode !== '' ? $bankCode : null,
+            'iban'           => $iban !== '' ? $iban : null,
+        ];
+    }
+
+    /**
+     * Český účet (kód banky = 4 číslice) v kanonickém tvaru `předčíslí-číslo` bez
+     * vodicích nul. Účty naučené z GPC výpisu jsou uložené 16místně
+     * (`0000002000145305`); ostatní hodnoty zůstávají, jak jsou.
+     */
+    private function czechAccount(?string $account, ?string $bankCode): ?string
+    {
+        if ($account === null || preg_match('/^\d{4}$/D', trim((string) $bankCode)) !== 1) {
+            return $account;
+        }
+        return AccountNumberNormalizer::czechNational($account) ?? $account;
+    }
+
+    /**
+     * Ručně zadaný účet příjemce vratky: český účet s kontrolou modulo 11, nebo CZ IBAN.
+     *
+     * @param array<string,mixed> $input
+     * @return array{account_number:string, bank_code:string, iban:?string}
+     * @throws \InvalidArgumentException
+     */
+    public function refundPayeeFromInput(array $input): array
+    {
+        $iban = strtoupper((string) preg_replace('/\s+/', '', (string) ($input['iban'] ?? '')));
+        $payee = $this->czechPayee((string) ($input['account_number'] ?? ''), $input['bank_code'] ?? null, $iban !== '' ? $iban : null);
+        if ($payee['iban'] !== null && !$this->ibanValidator->isValid($payee['iban'])) {
+            throw new \InvalidArgumentException('IBAN není platný.');
+        }
+        if ($payee['account_number'] === null || $payee['bank_code'] === null) {
+            throw new \InvalidArgumentException('Zadejte český účet příjemce (číslo a kód banky).');
+        }
+        $parsed = $this->czechAccounts->parse($payee['account_number'] . '/' . $payee['bank_code']);
+
+        return ['account_number' => $parsed['account_number'], 'bank_code' => $parsed['bank_code'], 'iban' => $payee['iban']];
     }
 
     /**
      * Vytvoří (uloží) platební příkaz ze zvolených faktur.
      *
-     * @param array{invoice_ids?:list<int>, payer_currency_id?:int, payment_date?:string,
+     * @param array{invoice_ids?:list<int>, other_items?:list<int|array{id:int, installment_id?:?int}>,
+     *              payer_currency_id?:int, payment_date?:string,
      *              constant_symbol?:?string, note?:?string, mark_paid?:bool} $input
      * @return array{order_id:int, view:array<string,mixed>, skipped:list<array{id:int,reason:string}>,
      *               clamped_date:bool}
@@ -134,10 +321,19 @@ final class PaymentOrderService
     public function create(int $supplierId, array $input, ?int $userId): array
     {
         $ids = array_values(array_unique(array_map('intval', (array) ($input['invoice_ids'] ?? []))));
-        if ($ids === []) {
+        $refundIds = array_values(array_unique(array_map('intval', (array) ($input['refund_invoice_ids'] ?? []))));
+        $taxVatIds = array_values(array_unique(array_map('intval', (array) ($input['tax_submission_ids'] ?? []))));
+        $taxAdvanceIds = array_values(array_unique(array_map('intval', (array) ($input['tax_advance_ids'] ?? []))));
+        // Ostatní závazky: ID závazku, nebo {id, installment_id} se splátkou, kterou
+        // uživatel v seznamu viděl (OtherPayablePaymentCandidates::items).
+        $otherItems = array_values(array_filter(
+            (array) ($input['other_items'] ?? []),
+            static fn (mixed $entry): bool => is_int($entry) || is_string($entry) || is_array($entry),
+        ));
+        if ($ids === [] && $refundIds === [] && $taxVatIds === [] && $taxAdvanceIds === [] && $otherItems === []) {
             throw new \InvalidArgumentException('Není vybrána žádná faktura.');
         }
-        if (count($ids) > 500) {
+        if (count($ids) + count($refundIds) + count($taxVatIds) + count($taxAdvanceIds) + count($otherItems) > 500) {
             throw new \InvalidArgumentException('Najednou lze zařadit maximálně 500 faktur.');
         }
 
@@ -163,6 +359,10 @@ final class PaymentOrderService
         $items = [];
         $skipped = [];
         $validIds = [];
+        $riskRows = [];
+        $riskDecisions = [];
+        $submittedDecisions = is_array($input['vat_risk_decisions'] ?? null) ? $input['vat_risk_decisions'] : [];
+        $payerDic = $ids === [] ? null : $this->supplierDic($supplierId);
         foreach ($ids as $id) {
             $inv = $this->invoices->find($id, $supplierId);
             if ($inv === null) {
@@ -198,14 +398,15 @@ final class PaymentOrderService
                 continue;
             }
 
-            $payee = ['account_number' => $account, 'bank_code' => $bank, 'iban' => $iban, 'bic' => $inv['payment_bic'] ?? null];
+            $check = $this->vatRegistry->checkInvoice($inv);
+            $registryStatus = $check['account_verified'];
             $vs = $this->variableSymbol($inv);
             $message = (string) ($inv['vendor_invoice_number'] ?? '');
             if ($message === '') {
                 $message = $vs;
             }
 
-            $items[] = [
+            $item = [
                 'purchase_invoice_id' => $id,
                 'payee_name'          => $inv['vendor_company_name'] ?? null,
                 'payee_account_number' => $account,
@@ -218,9 +419,76 @@ final class PaymentOrderService
                 'constant_symbol'     => $batchKs ?? $this->digitsOrNull((string) ($inv['payment_constant_symbol'] ?? '')),
                 'specific_symbol'     => null,
                 'message'             => $message !== '' ? $message : null,
-                'account_verified'    => $this->verify((string) ($inv['vendor_dic'] ?? ''), $payee),
+                'account_verified'    => $registryStatus,
             ];
+            if (VatRegistryAccountCheck::requiresConfirmation($registryStatus)) {
+                $split = VatSecurityPayment::prepare($inv, $check, $amount, $payerDic);
+                $fingerprint = hash('sha256', json_encode([$item, $check['dic'], $split, $payerCurrencyId], JSON_THROW_ON_ERROR));
+                $decision = $submittedDecisions[$id] ?? [];
+                $choice = is_array($decision) ? ($decision['choice'] ?? null) : null;
+                if (!is_array($decision) || ($decision['fingerprint'] ?? null) !== $fingerprint
+                    || !in_array($choice, ['pay', 'split'], true) || ($choice === 'split' && $split === null)) {
+                    $riskRows[] = [
+                        'id' => $id,
+                        'document_number' => (string) ($inv['vendor_invoice_number'] ?? $id),
+                        'vendor' => $item['payee_name'],
+                        'account' => $hasCz ? $this->czechAccount($account, $bank) . '/' . $bank : $iban,
+                        'currency' => $orderCurrency,
+                        'amount' => $amount,
+                        'status' => $registryStatus,
+                        'fingerprint' => $fingerprint,
+                        'split' => $split === null ? null : [
+                            'supplier_amount' => $split['supplier_amount'],
+                            'tax_amount' => $split['tax_item']['amount'],
+                            'tax_account' => $split['tax_item']['payee_account_number'] . '/' . $split['tax_item']['payee_bank_code'],
+                            'tax_office' => $split['tax_item']['payee_name'],
+                        ],
+                    ];
+                    continue;
+                }
+                $riskDecisions[] = ['id' => $id, 'status' => $registryStatus, 'choice' => $choice];
+                $item['vat_risk_confirmed'] = true;
+                if ($choice === 'split') {
+                    if (!empty($input['mark_paid'])) {
+                        throw new \InvalidArgumentException('Dělenou úhradu označí jako zaplacenou až kontrola obou skutečných plateb.');
+                    }
+                    $item['amount'] = $split['supplier_amount'];
+                    $items[] = $split['tax_item'];
+                }
+            }
+            $items[] = $item;
             $validIds[] = $id;
+        }
+
+        if ($riskRows !== []) {
+            throw new VatPaymentReviewRequired($riskRows);
+        }
+
+        $refundValidIds = [];
+        if ($refundIds !== []) {
+            [$refundItems, $refundValidIds, $refundSkipped] = $this->refundItems(
+                $supplierId,
+                $refundIds,
+                $orderCurrency,
+                (array) ($input['refund_accounts'] ?? []),
+                $batchKs,
+            );
+            array_push($items, ...$refundItems);
+            array_push($skipped, ...$refundSkipped);
+        }
+
+        if ($taxVatIds !== [] || $taxAdvanceIds !== []) {
+            [$taxItems, $taxSkipped] = $this->taxes->items($supplierId, $taxVatIds, $taxAdvanceIds, $orderCurrency, $batchKs);
+            array_push($items, ...$taxItems);
+            array_push($skipped, ...$taxSkipped);
+        }
+
+        // Ostatní závazek dostane stav „v platebním příkazu" samotnou položkou příkazu;
+        // mark_paid se na něj neuplatní, uhrazení zapisuje až párování bankovního pohybu.
+        if ($otherItems !== []) {
+            [$otherOrderItems, $otherSkipped] = $this->otherPayables->items($supplierId, $otherItems, $orderCurrency, $batchKs);
+            array_push($items, ...$otherOrderItems);
+            array_push($skipped, ...$otherSkipped);
         }
 
         if ($items === []) {
@@ -255,6 +523,9 @@ final class PaymentOrderService
                 $this->invoices->setStatus($id, 'paid', $supplierId, $paymentDate);
             }
         }
+        // Vratka se jako vyplacená NEoznačuje ani s mark_paid: vyplaceno je až
+        // spárováním odchozí platby z výpisu, nebo ručním označením na dokladu.
+        $this->refunds->markPaymentOrdered($refundValidIds, $supplierId);
 
         $view = $this->view($orderId, $supplierId);
 
@@ -263,7 +534,89 @@ final class PaymentOrderService
             'view'         => $view ?? [],
             'skipped'      => $skipped,
             'clamped_date' => $clamped,
+            'vat_risk_decisions' => $riskDecisions,
         ];
+    }
+
+    /**
+     * Položky vratek odběratelům. Příjemce = klient dokladu, účet z `$accounts[id]`
+     * (ruční volba), jinak nejdůvěryhodnější účet z karty klienta. VS = číslo dokladu,
+     * aby se odchozí platba z výpisu spárovala sama.
+     *
+     * @param list<int>                        $ids
+     * @param array<int|string,mixed>          $accounts
+     * @return array{0:list<array<string,mixed>>, 1:list<int>, 2:list<array<string,mixed>>}
+     */
+    private function refundItems(int $supplierId, array $ids, string $orderCurrency, array $accounts, ?string $batchKs): array
+    {
+        $items = [];
+        $valid = [];
+        $skipped = [];
+        $enabled = RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId);
+        foreach ($ids as $id) {
+            $skip = static function (string $reason) use (&$skipped, $id): void {
+                $skipped[] = ['id' => $id, 'reason' => $reason, 'document' => 'invoice'];
+            };
+            if (!$enabled) {
+                $skip('refund_disabled');
+                continue;
+            }
+            $inv = $this->refunds->find($id, $supplierId);
+            if ($inv === null) {
+                $skip('not_found');
+                continue;
+            }
+            if (!RefundDocument::isOpenRefund($inv)) {
+                $skip('nothing_to_pay');
+                continue;
+            }
+            if (strtoupper((string) $inv['currency']) !== 'CZK' || $orderCurrency !== 'CZK') {
+                $skip('currency_mismatch');
+                continue;
+            }
+            if (PaymentMethods::normalize($inv['payment_method'] ?? null) === 'cash') {
+                $skip('cash');
+                continue;
+            }
+
+            $manual = $accounts[$id] ?? $accounts[(string) $id] ?? null;
+            if (is_array($manual)) {
+                try {
+                    $payee = $this->refundPayeeFromInput($manual) + ['account_verified' => 'na'];
+                } catch (\InvalidArgumentException) {
+                    $skip('invalid_account');
+                    continue;
+                }
+            } else {
+                $payee = $this->suggestedRefundAccounts((int) $inv['client_id'], $supplierId)[0] ?? null;
+            }
+            $hasCz = ($payee['account_number'] ?? '') !== '' && ($payee['bank_code'] ?? '') !== '';
+            if ($payee === null || (!$hasCz && ($payee['iban'] ?? '') === '')) {
+                $skip('no_account');
+                continue;
+            }
+
+            $vs = VariableSymbolNormalizer::forPayment((string) ($inv['varsymbol'] ?? ''));
+            $items[] = [
+                'purchase_invoice_id'  => null,
+                'invoice_id'           => $id,
+                'payee_name'           => $inv['client_company_name'] ?? null,
+                'payee_account_number' => $payee['account_number'] ?? null,
+                'payee_bank_code'      => $payee['bank_code'] ?? null,
+                'payee_iban'           => $payee['iban'] ?? null,
+                'payee_bic'            => null,
+                'amount'               => RefundDocument::refundAmount($inv),
+                'currency'             => $orderCurrency,
+                'variable_symbol'      => $vs !== '' ? $vs : null,
+                'constant_symbol'      => $batchKs,
+                'specific_symbol'      => null,
+                'message'              => $this->nullableString($inv['varsymbol'] ?? null),
+                'account_verified'     => (string) ($payee['account_verified'] ?? 'na'),
+            ];
+            $valid[] = $id;
+        }
+
+        return [$items, $valid, $skipped];
     }
 
     /**
@@ -281,10 +634,10 @@ final class PaymentOrderService
 
         $items = [];
         foreach ((array) $order['items'] as $it) {
-            $items[] = [
+            $item = [
                 'purchase_invoice_id' => $it['purchase_invoice_id'],
                 'payee_name'          => $it['payee_name'],
-                'account_number'      => $it['payee_account_number'],
+                'account_number'      => $this->czechAccount($it['payee_account_number'], $it['payee_bank_code']),
                 'bank_code'           => $it['payee_bank_code'],
                 'iban'                => $it['payee_iban'],
                 'bic'                 => $it['payee_bic'],
@@ -295,7 +648,14 @@ final class PaymentOrderService
                 'specific_symbol'     => $it['specific_symbol'],
                 'message'             => $it['message'],
                 'account_verified'    => $it['account_verified'],
+                'vat_security_payment' => (bool) ($it['vat_security_payment'] ?? false),
             ];
+            foreach (['invoice_id', 'tax_submission_id', 'tax_advance_schedule_id', 'other_item_id', 'other_item_installment_id'] as $target) {
+                if (($it[$target] ?? null) !== null) {
+                    $item[$target] = $it[$target];
+                }
+            }
+            $items[] = $item;
         }
 
         return [
@@ -308,7 +668,7 @@ final class PaymentOrderService
             'total_amount' => $order['total_amount'],
             'item_count'   => $order['item_count'],
             'payer'        => [
-                'account_number' => $order['payer_account_number'],
+                'account_number' => $this->czechAccount($order['payer_account_number'], $order['payer_bank_code']),
                 'bank_code'      => $order['payer_bank_code'],
                 'iban'           => $order['payer_iban'],
                 'bic'            => $order['payer_bic'],
@@ -336,10 +696,29 @@ final class PaymentOrderService
      * „Jen označit" — zařadí vybrané faktury k úhradě (payment_ordered_at) BEZ vytvoření
      * dávky/exportu. Volitelně rovnou paid. Vrací počet skutečně označených (vlastněných).
      *
+     * Vratky odběratelům (`$refundInvoiceIds`) dostanou jen razítko „předáno k vyplacení",
+     * `$markPaid` se na ně neuplatní.
+     *
      * @param list<int> $invoiceIds
+     * @param list<int> $refundInvoiceIds
      */
-    public function markOrdered(int $supplierId, array $invoiceIds, bool $markPaid): int
+    public function markOrdered(int $supplierId, array $invoiceIds, bool $markPaid, array $refundInvoiceIds = []): int
     {
+        $refundValid = [];
+        if ($refundInvoiceIds !== [] && RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId)) {
+            foreach (array_unique(array_map('intval', $refundInvoiceIds)) as $id) {
+                $refund = $this->refunds->find($id, $supplierId);
+                if ($refund !== null && RefundDocument::isOpenRefund($refund)
+                    && PaymentMethods::normalize($refund['payment_method'] ?? null) !== 'cash') {
+                    $refundValid[] = $id;
+                }
+            }
+            $this->refunds->markPaymentOrdered($refundValid, $supplierId);
+        }
+        if ($invoiceIds === []) {
+            return count($refundValid);
+        }
+
         $valid = [];
         foreach (array_unique(array_map('intval', $invoiceIds)) as $id) {
             $invoice = $this->invoices->find($id, $supplierId);
@@ -356,7 +735,7 @@ final class PaymentOrderService
             $valid[] = $id;
         }
         if ($valid === []) {
-            return 0;
+            return count($refundValid);
         }
         $this->invoices->markPaymentOrdered($valid, $supplierId);
         if ($markPaid) {
@@ -364,7 +743,7 @@ final class PaymentOrderService
                 $this->invoices->setStatus($id, 'paid', $supplierId);
             }
         }
-        return count($valid);
+        return count($valid) + count($refundValid);
     }
 
     /**
@@ -380,18 +759,64 @@ final class PaymentOrderService
             return null;
         }
         $datePart = ExportFilename::sanitize((string) $view['payment_date'], 'prikaz');
-        $base = 'platebni-prikaz-' . $orderId . '-' . $datePart;
+        return $this->render($view, $format, 'platebni-prikaz-' . $orderId . '-' . $datePart);
+    }
 
+    public function registryReviewStillValid(array $order): bool
+    {
+        foreach ($order['items'] as $item) {
+            if ($item['purchase_invoice_id'] === null || !empty($item['vat_security_payment'])) {
+                continue;
+            }
+            $invoice = $this->invoices->find((int) $item['purchase_invoice_id'], (int) $order['supplier_id']);
+            if ($invoice === null) {
+                return false;
+            }
+            $payee = ['account_number' => $item['payee_account_number'], 'bank_code' => $item['payee_bank_code'], 'iban' => $item['payee_iban']];
+            $status = $this->verify((string) ($invoice['vendor_dic'] ?? ''), $payee);
+            if ($status === 'na' && VatRegistryAccountCheck::requiresConfirmation($item['account_verified'])) {
+                $status = $item['account_verified'];
+            }
+            if (VatRegistryAccountCheck::requiresConfirmation($status)
+                && (empty($item['vat_risk_confirmed']) || $item['account_verified'] !== $status)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @param array<string,mixed> $view
+     * @return array{filename:string, content_type:string, bytes:string}
+     * @throws \RuntimeException
+     */
+    private function render(array $view, string $format, string $base): array
+    {
+        // Writery odmítají nevhodná data InvalidArgumentException (LogicException);
+        // ven jde jako RuntimeException, kterou akce vrací jako 422 s textem chyby.
+        try {
+            return $this->renderFormat($view, $format, $base);
+        } catch (\InvalidArgumentException|\DomainException $e) {
+            throw new \RuntimeException($e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $view
+     * @return array{filename:string, content_type:string, bytes:string}
+     */
+    private function renderFormat(array $view, string $format, string $base): array
+    {
         return match ($format) {
             'csv' => [
                 'filename'     => $base . '.csv',
                 'content_type' => 'text/csv; charset=utf-8',
                 'bytes'        => $this->csv->build($view),
             ],
-            'pdf' => [
-                'filename'     => $base . '.pdf',
+            'pdf', 'pdf_qr' => [
+                'filename'     => $base . ($format === 'pdf_qr' ? '-qr.pdf' : '.pdf'),
                 'content_type' => 'application/pdf',
-                'bytes'        => $this->pdf->render($view),
+                'bytes'        => $this->pdf->render($view + ['with_qr' => $format === 'pdf_qr']),
             ],
             'abo', 'kpc' => [
                 'filename'     => $base . '.kpc',
@@ -473,6 +898,7 @@ final class PaymentOrderService
                 'constant_symbol' => $it['constant_symbol'],
                 'specific_symbol' => $it['specific_symbol'],
                 'message'         => $it['message'],
+                'vat_security_payment' => $it['vat_security_payment'] ?? false,
                 // Dodavatelský příkaz smí jít i bez VS (dobropis, platba na
                 // základě smlouvy) — writer je od té doby fail-closed, takže
                 // se to musí povolit výslovně. Mzdové odvody tuhle výjimku
@@ -505,123 +931,30 @@ final class PaymentOrderService
         if ($inv === null) {
             return null;
         }
-        $dic = (string) ($inv['vendor_dic'] ?? '');
-        $payee = [
-            'account_number' => $inv['payment_account_number'] ?? null,
-            'bank_code'      => $inv['payment_bank_code'] ?? null,
-            'iban'           => $inv['payment_iban'] ?? null,
-        ];
-
-        if (!$this->canVerify($dic)) {
-            return ['account_verified' => 'na', 'found' => false, 'unreliable' => null, 'accounts' => [], 'dic' => $dic ?: null];
-        }
-
-        $res = $this->crpdph->lookup($dic);
-        $verified = $this->verify($dic, $payee);
-        $accounts = array_values(array_filter(array_map(
-            static fn ($a) => (string) ($a['display'] ?? ''),
-            (array) ($res['accounts'] ?? [])
-        )));
-
-        return [
-            'account_verified' => $verified,
-            'found'            => (bool) ($res['found'] ?? false),
-            'unreliable'       => $res['unreliable'] ?? null,
-            'accounts'         => $accounts,
-            'dic'              => $dic,
-        ];
+        return $this->vatRegistry->check($inv['vendor_dic'] ?? null, VatRegistryAccountCheck::invoicePayee($inv));
     }
 
-    /** Lze ověřit přes CRPDPH? (tuzemské DIČ — 8–10 číslic). */
     private function canVerify(string $dic): bool
     {
-        return preg_match('/^\d{8,10}$/', (string) preg_replace('/\D/', '', $dic)) === 1;
+        return VatRegistryAccountCheck::dicDigits($dic) !== null;
     }
 
-    /**
-     * Ověření účtu příjemce proti registru plátců DPH (CRPDPH). Vrací:
-     *   verified   = zveřejněný účet plátce,
-     *   not_listed = plátce nalezen, ale účet není mezi zveřejněnými,
-     *   unreliable = nespolehlivý plátce (riziko ručení za DPH),
-     *   na         = nelze ověřit (ne-CZ DIČ, prázdné, služba nedostupná).
-     *
-     * @param array{account_number?:?string, bank_code?:?string, iban?:?string} $payee
-     */
     private function verify(string $vendorDic, array $payee): string
     {
-        $digits = (string) preg_replace('/\D/', '', $vendorDic);
-        if (strlen($digits) < 8) {
-            return 'na';
-        }
-        $res = $this->crpdph->lookup($vendorDic);
-        if (($res['source'] ?? '') === 'error' || empty($res['found'])) {
-            return 'na';
-        }
-        if (($res['unreliable'] ?? null) === true) {
-            return 'unreliable';
-        }
-        return $this->accountMatches($payee, (array) ($res['accounts'] ?? [])) ? 'verified' : 'not_listed';
-    }
-
-    /**
-     * @param array{account_number?:?string, bank_code?:?string, iban?:?string} $payee
-     * @param list<array{prefix:string,number:string,bank_code:string,iban:?string}> $accounts
-     */
-    private function accountMatches(array $payee, array $accounts): bool
-    {
-        $payeeIban = strtoupper((string) preg_replace('/\s+/', '', (string) ($payee['iban'] ?? '')));
-        [$pPrefix, $pNumber] = $this->splitAccount((string) ($payee['account_number'] ?? ''));
-        $pBank = (string) preg_replace('/\D/', '', (string) ($payee['bank_code'] ?? ''));
-
-        foreach ($accounts as $a) {
-            $aIban = strtoupper((string) ($a['iban'] ?? ''));
-            if ($payeeIban !== '' && $aIban !== '' && $payeeIban === $aIban) {
-                return true;
-            }
-            $aNumber = (string) ($a['number'] ?? '');
-            $aBank   = (string) ($a['bank_code'] ?? '');
-            $aPrefix = (string) ($a['prefix'] ?? '');
-            if ($pNumber !== '' && $aNumber !== ''
-                && ltrim($pNumber, '0') === ltrim($aNumber, '0')
-                && $pBank === $aBank
-                && ltrim($pPrefix, '0') === ltrim($aPrefix, '0')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** @return array{0:string,1:string} [prefix, number] (jen číslice, bez paddingu) */
-    private function splitAccount(string $account): array
-    {
-        $account = (string) preg_replace('/\s+/', '', $account);
-        $slash = strpos($account, '/');
-        if ($slash !== false) {
-            $account = substr($account, 0, $slash);
-        }
-        if (str_contains($account, '-')) {
-            [$p, $n] = explode('-', $account, 2);
-        } else {
-            $p = '';
-            $n = $account;
-        }
-        return [(string) preg_replace('/\D/', '', $p), (string) preg_replace('/\D/', '', $n)];
+        return $this->vatRegistry->check($vendorDic, $payee)['account_verified'];
     }
 
     /** VS pro platbu: payment_variable_symbol → vendor_invoice_number → varsymbol. */
     private function variableSymbol(array $inv): string
     {
-        foreach ([
-            (string) ($inv['payment_variable_symbol'] ?? ''),
-            (string) ($inv['vendor_invoice_number'] ?? ''),
-            (string) ($inv['varsymbol'] ?? ''),
-        ] as $c) {
-            $vs = VariableSymbolNormalizer::forPayment($c);
-            if ($vs !== '') {
-                return $vs;
-            }
-        }
-        return '';
+        return VariableSymbolNormalizer::forPurchasePayment($inv);
+    }
+
+    private function supplierDic(int $supplierId): ?string
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT dic FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return $this->nullableString($stmt->fetchColumn());
     }
 
     /** @return array{company_name:?string, abo_client_number:?string} */

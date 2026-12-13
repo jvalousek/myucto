@@ -28,6 +28,24 @@ require __DIR__ . '/../vendor/autoload.php';
 // naopak nevadí. Regenerace: průnik `createMock|createStub|createPartialMock|
 // createConfiguredMock|getMockBuilder` v `tests/` s `final class` v `src/`.
 \DG\BypassFinals::allowPaths([
+    '*/api/src/Infrastructure/Database/ReadOnlySnapshot.php',
+    '*/api/src/Service/Http/OutboundUrlGuard.php',
+    '*/api/src/Service/ActivityLogHashChain.php',
+    '*/api/src/Service/Nonprofit/Membership/MembershipContactErasure.php',
+    '*/api/src/Repository/BankEmailNoticeRepository.php',
+    '*/api/src/Service/Bank/EmailNotice/Parser/BankEmailNoticeParserRepository.php',
+    '*/api/src/Service/Migration/Myucto/MyuctoExportReader.php',
+    '*/api/src/Service/Migration/Myucto/MyuctoImporter.php',
+    '*/api/src/Service/Migration/Myucto/MyuctoImportWorkflow.php',
+    '*/api/src/Service/Migration/Myucto/MyuctoImportJobService.php',
+    '*/api/src/Service/Migration/Shared/MigrationCompanyLock.php',
+    '*/api/src/Repository/ImportJobRepository.php',
+    '*/api/src/Repository/SaldoRepository.php',
+    '*/api/src/Service/Payroll/Import/Registration/RegistrationImportLookup.php',
+    '*/api/src/Service/Payroll/Security/PayrollSensitiveData.php',
+    '*/api/src/Service/Payroll/Submission/Registration/PayrollRegistrationIdentityService.php',
+    '*/api/src/Repository/Payroll/PayrollRegistrationIdentityRepository.php',
+    '*/api/src/Repository/Payroll/PayrollEmploymentRepository.php',
     '*/api/src/Service/Tenant/PublicTenantGuard.php',
     '*/api/src/Service/WorkReport/WorkReportLinkService.php',
     '*/api/src/Repository/RecurringTemplateRepository.php',
@@ -44,6 +62,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Infrastructure/Cache/RedisProbe.php',
     '*/api/src/Infrastructure/Config/Config.php',
     '*/api/src/Infrastructure/Database/Connection.php',
+    '*/api/src/Repository/AccountingFrameworkRepository.php',
     '*/api/src/Middleware/FirstRunLockMiddleware.php',
     '*/api/src/Repository/ChartOfAccountsRepository.php',
     '*/api/src/Repository/BankConnectionRepository.php',
@@ -53,15 +72,21 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Payroll/Payment/PayrollPaymentExportStorage.php',
     '*/api/src/Repository/KbPlusOAuthRepository.php',
     '*/api/src/Repository/CsasOAuthRepository.php',
+    '*/api/src/Service/OAuth/OAuthClientFlow.php',
+    '*/api/src/Security/CrossSupplierAuthorization.php',
     '*/api/src/Service/Bank/Connector/CsasApiClient.php',
     '*/api/src/Service/Bank/Connector/CsasCredentialVault.php',
+    '*/api/src/Service/Bank/Connector/CsasSiblingAccountLinker.php',
     '*/api/src/Service/Bank/Connector/KbPlusApiClient.php',
+    '*/api/src/Service/Bank/Connector/KbPlusAccountLinker.php',
+    '*/api/src/Service/Bank/Connector/BankBroker.php',
     '*/api/src/Service/Bank/Connector/KbPlusCredentialVault.php',
     '*/api/src/Service/Bank/Connector/KbPlusRegistrationClient.php',
     '*/api/src/Service/Bank/Connector/KbPlusRegistrationService.php',
     '*/api/src/Repository/BankPaymentOrderSubmissionRepository.php',
     '*/api/src/Repository/PaymentOrderRepository.php',
     '*/api/src/Repository/AccountingModeRepository.php',
+    '*/api/src/Service/Accounting/EntryForm/EntryFormService.php',
     '*/api/src/Repository/ClosingRepository.php',
     '*/api/src/Repository/EmailProfileRepository.php',
     '*/api/src/Repository/EmailTemplateRepository.php',
@@ -82,6 +107,9 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Repository/Payroll/PayrollStatutoryResultRepository.php',
     '*/api/src/Repository/PurchaseInvoiceRepository.php',
     '*/api/src/Repository/JournalEntryRepository.php',
+    '*/api/src/Repository/Property/Payments/CreditSetoffRepository.php',
+    '*/api/src/Repository/Property/Payments/PaymentRepository.php',
+    '*/api/src/Repository/Property/Charges/Issuance/IssuanceRepository.php',
     '*/api/src/Repository/AccountingPeriodRepository.php',
     '*/api/src/Repository/SigningProfileRepository.php',
     '*/api/src/Repository/SupplierPaymentQrSettingsRepository.php',
@@ -95,6 +123,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Security/UserRoleProfile.php',
     '*/api/src/Service/Accounting/DocumentAutoPoster.php',
     '*/api/src/Service/Accounting/DocumentLockService.php',
+    '*/api/src/Service/Accounting/DocumentPaymentLinks.php',
     '*/api/src/Service/Accounting/PostingService.php',
     '*/api/src/Service/Accounting/Bank/BankPostingService.php',
     '*/api/src/Service/Automation/AutomationRecommendationService.php',
@@ -105,6 +134,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Auth/LoginSessionIssuer.php',
     '*/api/src/Service/Auth/MfaOfferService.php',
     '*/api/src/Service/Auth/MfaPolicyService.php',
+    '*/api/src/Service/Auth/MfaRecoveryCodeNotifier.php',
     '*/api/src/Service/Auth/MfaRecoveryCodeService.php',
     '*/api/src/Service/Auth/MfaStepUpProofStore.php',
     '*/api/src/Service/Auth/MfaProtectedOperationService.php',
@@ -139,6 +169,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Export/MergedInvoicePdfExporter.php',
     '*/api/src/Service/Export/PohodaXmlExporter.php',
     '*/api/src/Service/Import/AiPdfExtractor.php',
+    '*/api/src/Service/Import/AiPdfBundleBoundaryDetector.php',
     '*/api/src/Service/Import/ClientResolver.php',
     '*/api/src/Service/Import/InvoiceExtractionRouter.php',
     '*/api/src/Service/Import/InvoiceImportService.php',
@@ -154,7 +185,9 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/License/LicenseClient.php',
     '*/api/src/Service/License/LicenseState.php',
     '*/api/src/Service/License/LicenseService.php',
+    '*/api/src/Service/License/LicenseConsistency.php',
     '*/api/src/Service/Mail/Mailer.php',
+    '*/api/src/Service/Mail/SentMailImapAppender.php',
     '*/api/src/Service/Payroll/Document/Delivery/PayrollDeliveryRecipientResolver.php',
     '*/api/src/Service/Payroll/Document/PayrollDocumentDeliveryLedgerService.php',
     '*/api/src/Service/Payroll/Document/PayrollDocumentStorage.php',
@@ -186,6 +219,14 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/System/EnvironmentCheckService.php',
     '*/api/src/Service/Tenant/DomainVerificationService.php',
     '*/api/src/Service/Tenant/SupplierAccessResolver.php',
+    '*/api/src/Service/Portfolio/GroupDashboardService.php',
+    '*/api/src/Service/Portfolio/GroupDashboardForecast.php',
+    '*/api/src/Service/Crm/CrmAggregationService.php',
+    '*/api/src/Service/Accounting/Reports/FinancialStatementService.php',
+    '*/api/src/Service/Accounting/Cash/CashRegisterService.php',
+    '*/api/src/Action/Bank/BankStatementAction.php',
+    '*/api/src/Action/Crm/CrmDashboardAction.php',
+    '*/api/src/Service/Accounting/Obligations/ExistingObligationSourceService.php',
     '*/api/src/Service/Update/VersionService.php',
     '*/api/src/Repository/Payroll/PayrollDeadlineOverviewRepository.php',
     '*/api/src/Repository/Payroll/PayrollMonthlyAgendaDutyRepository.php',
@@ -208,12 +249,28 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Payroll/Submission/PayrollSubmissionService.php',
     '*/api/src/Service/Payroll/Submission/Registration/Change/PayrollRegistrationChangeDetectionService.php',
     '*/api/src/Service/Payroll/Submission/Registration/PayrollRegistrationTransportService.php',
+    '*/api/src/Service/Payroll/Submission/Vrep/CsszFormVrepTransportService.php',
+    '*/api/src/Service/Payroll/Submission/Vrep/CsszFormReceiptRecorder.php',
+    '*/api/src/Service/Payroll/Submission/Sickness/SicknessCaseService.php',
+    '*/api/src/Service/Payroll/Submission/Ozuspoj/OzuspojIntentService.php',
     '*/api/src/Service/Submission/Channel/Isds/Gateway/IsdsGatewayRegistrationService.php',
     '*/api/src/Service/Submission/Channel/Isds/IsdsTransportAvailabilityResolver.php',
     '*/api/src/Service/Submission/Channel/Isds/MobileKeyIsdsAuthenticator.php',
     '*/api/src/Service/Submission/IsdsMobileCredentialService.php',
     '*/api/src/Service/Submission/SubmissionCredentialService.php',
     '*/api/src/Service/Submission/SubmissionOutboxService.php',
+    '*/api/src/Service/Accounting/Cash/CashDocumentService.php',
+    '*/api/src/Repository/CashRegisterRepository.php',
+    '*/api/src/Repository/AssetRepository.php',
+    '*/api/src/Repository/AccountingPeriodRepository.php',
+    '*/api/src/Service/Accounting/Card/CardClearingRegime.php',
+    '*/api/src/Service/Accounting/Vat/VatClearingService.php',
+    '*/api/src/Service/Report/VatCrossCheckService.php',
+    '*/api/src/Repository/TaxSubmissionRepository.php',
+    '*/api/src/Repository/AccountingSupplierSettingsRepository.php',
+    '*/api/src/Service/Validation/XmlSchemaValidator.php',
+    '*/api/src/Repository/Payroll/PayrollPaymentSettlementSignalRepository.php',
+    '*/api/src/Repository/DocumentSeriesRepository.php',
 ]);
 \DG\BypassFinals::enable();
 
@@ -271,7 +328,7 @@ $__localPath = $__rootDir . DIRECTORY_SEPARATOR . 'cfg.local.php';
 if (is_file($__localPath)) {
     $__localCfg = require $__localPath;
     $__localDb  = is_array($__localCfg) ? (string) ($__localCfg['db']['name'] ?? '') : '';
-    if ($__localDb !== '' && $__localDb !== $__realDb) {
+    if ($__localDb !== '' && $__localDb !== $__realDb && !function_exists('__phpunit_run_isolated_test')) {
         // Hláška MUSÍ jmenovat databázi, nad kterou se poběží doopravdy. Dřív tvrdila
         // natvrdo `<cfg-db>_test` i tehdy, když MYINVOICE_DB_NAME mířilo jinam —
         // souběžní agenti pak hledali kontaminaci sdílené DB, kterou nikdo nepoužil.
@@ -339,9 +396,45 @@ if ($__realDb !== '' || $__chosenDb !== '') {
 
     __applyPendingTestMigrations($__rootDir, $__cfg, $__chosenDb);
     __normalizeTestTenant($__cfg, $__chosenDb);
+    __seedDefaultTestJmhzSpecPackage($__cfg, $__chosenDb);
 }
 
 unset($__rootDir, $__cfgPath, $__cfg, $__realDb, $__chosenDb);
+
+function __seedDefaultTestJmhzSpecPackage(array $cfg, string $chosenDb): void
+{
+    $config = new \MyInvoice\Infrastructure\Config\Config(
+        array_replace_recursive($cfg, ['db' => ['name' => $chosenDb]]),
+    );
+    $connection = \MyInvoice\Infrastructure\Database\Connection::withoutSharedTestConnection(
+        static fn () => new \MyInvoice\Infrastructure\Database\Connection($config),
+    );
+    try {
+        try {
+            $pdo = $connection->pdo();
+        } catch (\PDOException) {
+            return;
+        }
+        if ($pdo->inTransaction()) {
+            throw new \LogicException('Globální JMHZ fixture se musí připravit mimo testovací transakci.');
+        }
+        if (!$connection->hasTable('payroll_jmhz_spec_packages')) {
+            return;
+        }
+        $catalog = \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecPackageCatalog::class;
+        $existing = $pdo->prepare(
+            'SELECT id FROM payroll_jmhz_spec_packages WHERE package_key = ? AND manifest_sha256 = ?',
+        );
+        $existing->execute([$catalog::DEFAULT_PACKAGE_KEY, $catalog::DEFAULT_MANIFEST_SHA256]);
+        if ($existing->fetchColumn() !== false) {
+            return;
+        }
+        $manifest = (new $catalog())->load($catalog::DEFAULT_PACKAGE_KEY, $catalog::DEFAULT_MANIFEST_SHA256);
+        (new \MyInvoice\Repository\Payroll\JmhzSpecPackageRepository($connection))->install($manifest);
+    } finally {
+        $connection->close();
+    }
+}
 
 /**
  * Automatická aktualizace schématu test DB.
@@ -716,6 +809,19 @@ function __normalizeTestTenant(array $cfg, string $chosenDb): void
                     }
                 }
             }
+        });
+
+        // Licence testovací DB: bez klíče ve zkušebním období. Klon starší než
+        // zkušební doba by jinak zavřel placené moduly testům, které licenci
+        // neřeší (brána i služby placených modulů ji ověřují samostatně).
+        // Testy jiných stavů si řádek mění samy uvnitř transakce.
+        $step('licence-zkusebni-obdobi', static function () use ($pdo): void {
+            $pdo->exec(
+                "UPDATE license SET trial_started_at = NOW()
+                  WHERE id = 1 AND (license_key IS NULL OR license_key = '')
+                    AND trial_started_at < NOW() - INTERVAL 30 DAY"
+            );
+            $pdo->exec("DELETE FROM app_meta WHERE k = 'license_consistency'");
         });
 
         // Účetní období pro AKTUÁLNÍ rok — několik testů skipuje na

@@ -22,6 +22,18 @@ export function apiErrorCode(err: any): string {
   return typeof code === 'string' ? code : ''
 }
 
+export const POSTING_PERIOD_ERROR_KEYS = {
+  period_before_start: 'accounting.posting_errors.period_before_start',
+  period_after_horizon: 'accounting.posting_errors.period_after_horizon',
+  period_gap: 'accounting.posting_errors.period_gap',
+} as const
+
+export function postingPeriodErrorKey(code: string): string | undefined {
+  return Object.hasOwn(POSTING_PERIOD_ERROR_KEYS, code)
+    ? POSTING_PERIOD_ERROR_KEYS[code as keyof typeof POSTING_PERIOD_ERROR_KEYS]
+    : undefined
+}
+
 /**
  * Uzavřený mzdový rok — kam se jde odemknout.
  *
@@ -49,6 +61,19 @@ export function yearClosedTarget(err: any):
         hash: '#payroll-year-close',
       }
     : { name: 'payroll-dashboard', hash: '#payroll-year-close' }
+}
+
+/**
+ * Měsíc, za který řádné hlášení JMHZ podal předchozí mzdový program — kam se jde
+ * ověřit. Server vlastní řádné hlášení za takový měsíc nezmrazí (ČSSZ by druhé
+ * řádné zamítla) a hláška říká proč; proklik vede na přehled převzatých podání,
+ * kde se záznam dá zkontrolovat a případně odebrat.
+ */
+export function externalJmhzSubmissionTarget(err: any):
+  | { name: 'payroll-submissions-tab', params: { tab: 'jmhz' }, hash: '#external-submissions' }
+  | null {
+  if (apiErrorCode(err) !== 'jmhz_period_submitted_externally') return null
+  return { name: 'payroll-submissions-tab', params: { tab: 'jmhz' }, hash: '#external-submissions' }
 }
 
 /**
@@ -82,6 +107,19 @@ export function accountingPeriodTarget(err: any):
   const code = apiErrorCode(err)
   if (!(ACCOUNTING_PERIOD_MISSING_CODES as readonly string[]).includes(code)) return null
   return accountingPeriodRoute(err?.response?.data?.error?.fiscal_year)
+}
+
+/**
+ * Chybějící šablona číselné řady dokladu (`numbering_template_missing`, 422) — kam se jde nastavit.
+ *
+ * Vystavení bez šablony čísla dřív skončilo obecnou chybou serveru. Řešení je jedno:
+ * Nastavení → Číslování faktur, takže hláška k němu rovnou odkáže.
+ */
+export const NUMBERING_TEMPLATE_MISSING_CODE = 'numbering_template_missing'
+
+export function numberingSettingsTarget(err: any): { name: 'admin-settings', query: { tab: 'numbering' } } | null {
+  if (apiErrorCode(err) !== NUMBERING_TEMPLATE_MISSING_CODE) return null
+  return { name: 'admin-settings', query: { tab: 'numbering' } }
 }
 
 export function apiErrorMessage(err: any, fallback = 'Operace selhala'): string {

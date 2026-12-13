@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Service\Integration\WebhookEvents;
 use MyInvoice\Action\Invoice\HandlesVarsymbolDuplicate;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
+use MyInvoice\Http\SessionOnlyAccountingAct;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
@@ -14,13 +16,15 @@ use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\Cash\CashException;
 use MyInvoice\Service\Accounting\Cash\CashSettlementService;
-use MyInvoice\Service\Accounting\DocumentAutoPoster;
 use MyInvoice\Service\Accounting\DocumentJournalSync;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\Accounting\PostingException;
-use MyInvoice\Service\Accounting\SmallAsset\SmallAssetService;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalException;
+use MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService;
+use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceReceiver;
+use MyInvoice\Support\Sql\PayablePredicate;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -66,10 +70,12 @@ final class TransitionPurchaseInvoiceStatusAction
         private readonly DocumentLockService $locks,
         private readonly Connection $db,
         private readonly DocumentJournalSync $journalSync,
-        private readonly DocumentAutoPoster $autoPoster,
-        private readonly SmallAssetService $smallAssets,
         private readonly CashSettlementService $cashSettlement,
         private readonly \MyInvoice\Service\Accounting\Card\CardPaymentAutomation $cardAutomation,
+        private readonly PurchaseInvoiceReceiver $receiver,
+        private readonly PurchaseInvoiceApprovalService $approvals,
+        private readonly \MyInvoice\Service\Invoice\CreditNoteOffsetService $creditNoteOffsets,
+        private readonly \MyInvoice\Service\Accounting\DocumentAutoPoster $autoPoster,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -96,6 +102,13 @@ final class TransitionPurchaseInvoiceStatusAction
             return Json::error($response, 'forbidden_transition', 'Tento přechod stavu provádí účetní.', 403);
         }
 
+        // Ruční zaúčtování přes API token ne. Automatické zaúčtování při přijetí (hook
+        // u 'received' níž) je volba firmy a token ho spouští stejně jako uživatel.
+        if ($target === 'booked'
+            && ($deny = SessionOnlyAccountingAct::deny($request, $response, 'Ruční zaúčtování přijaté faktury'))) {
+            return $deny;
+        }
+
         // Zámek dokladu (Epic F6): received ⇄ paid jen na nezamčených dokladech (jen client;
         // účetní workflow stavy mění bez omezení — datum účetního případu se neposouvá).
         $lock = $this->locks->forPurchaseInvoice($existing);
@@ -110,6 +123,12 @@ final class TransitionPurchaseInvoiceStatusAction
             if ($deny = $this->denyIfLocked($request, $response, $lock, 'purchase_invoice', $id)) {
                 return $deny;
             }
+        }
+        // Storno zaúčtovaného dokladu stornuje i jeho zápis v deníku, a to je ruční účetní
+        // úkon jen z relace. Nezaúčtovaný doklad (koncept, přijatý bez zápisu) token stornovat smí.
+        if ($target === 'cancelled' && $lock->posted
+            && ($deny = SessionOnlyAccountingAct::deny($request, $response, 'Storno zaúčtované přijaté faktury'))) {
+            return $deny;
         }
 
         $currentStatus = (string) $existing['status'];
@@ -145,6 +164,16 @@ final class TransitionPurchaseInvoiceStatusAction
             );
         }
 
+        // DDKP (§ 28 ZDPH) se neplatí: úhrada patří na zálohovou fakturu, ze které vznikl.
+        if ($target === 'paid' && (string) ($existing['document_kind'] ?? '') === PayablePredicate::NON_PAYABLE_DOCUMENT_KIND) {
+            return Json::error(
+                $response,
+                'tax_document_not_payable',
+                'Daňový doklad k platbě se neuhrazuje. Úhradu evidujte na zálohové faktuře.',
+                409,
+            );
+        }
+
         $paidDate = null;
         if ($target === 'paid') {
             $paidDate = !empty($body['paid_date']) ? (string) $body['paid_date'] : date('Y-m-d');
@@ -154,8 +183,47 @@ final class TransitionPurchaseInvoiceStatusAction
             }
         }
 
+        $workflowReceived = false;
+        // Schvalování manažerem střediska (F6): doklad, který schválení vyžaduje a ještě
+        // ho nemá, se nepřijme — místo toho vznikne kolo schvalování a doklad zůstane
+        // konceptem. Bez typu dimenze se schvalováním brána nic nedělá.
+        if ($currentStatus === 'draft' && $target === 'received') {
+            try {
+                $gate = $this->approvals->gateReceive(
+                    $supplierId,
+                    $id,
+                    isset($user['id']) ? (int) $user['id'] : null,
+                    $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
+                    $request->getHeaderLine('User-Agent'),
+                    function () use ($request, $supplierId, $id): void {
+                        $current = $this->repo->find($id, $supplierId);
+                        if ($current === null || $current['status'] !== 'draft') {
+                            throw new PurchaseApprovalException('document_locked', 'Stav dokladu se mezitím změnil.', 409);
+                        }
+                        if (empty($current['varsymbol'])) {
+                            $this->repo->ensureVarsymbol($id, $supplierId);
+                        }
+                        if (!$this->repo->setStatus($id, 'received', $supplierId, requireUnbooked: RequestAuthorization::isClientType($request))) {
+                            throw new PurchaseApprovalException('document_locked', 'Doklad byl mezitím zaúčtován.', 409);
+                        }
+                    },
+                );
+            } catch (PurchaseApprovalException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+            } catch (\PDOException $e) {
+                if ($dupMsg = self::varsymbolDuplicateMessage($e, null)) {
+                    return Json::error($response, 'varsymbol_duplicate', $dupMsg, 409);
+                }
+                throw $e;
+            }
+            $workflowReceived = ($gate['approval_received'] ?? false) === true;
+            if ($gate !== null && !$workflowReceived) {
+                return Json::ok($response, (array) $this->repo->find($id, $supplierId) + $gate);
+            }
+        }
+
         // Při přechodu draft→received vygenerujeme varsymbol pokud chybí
-        if ($currentStatus === 'draft' && $target === 'received' && empty($existing['varsymbol'])) {
+        if (!$workflowReceived && $currentStatus === 'draft' && $target === 'received' && empty($existing['varsymbol'])) {
             try {
                 $this->repo->ensureVarsymbol($id, $supplierId);
             } catch (\PDOException $e) {
@@ -176,6 +244,12 @@ final class TransitionPurchaseInvoiceStatusAction
         $bookedBy = $target === 'booked' && !empty($user['id']) ? (int) $user['id'] : null;
         $requireUnbooked = RequestAuthorization::isClientType($request);
 
+        // Dobropis vyrovnaný zápočtem (issue #140): „Zrušit úhradu" zruší zápočet a stav
+        // vrátí ten sám. Háčky přijetí se pak nespouští, jinak by zápočet hned vznikl znovu.
+        $offsetReverted = $currentStatus === 'paid' && $target === 'received'
+            && (string) ($existing['document_kind'] ?? '') === 'credit_note'
+            && $this->creditNoteOffsets->revertForDocument($supplierId, 'purchase_invoice', $id) > 0;
+
         if ($target === 'cancelled') {
             // A3 (audit H5): storno PF (přechod na cancelled) musí stornovat i aktivní
             // zápis v deníku — jinak deník drží náklad + 321 stornované PF, kterou DPH
@@ -192,6 +266,8 @@ final class TransitionPurchaseInvoiceStatusAction
                 // ve stejné transakci. Ruční pokladní doklady (auto_settlement = 0) se
                 // nedotýká; ty ať uživatel vyřídí v modulu Pokladna vědomě.
                 $this->cashSettlement->detach($supplierId, 'purchase_invoice', $id);
+                // Zápočet dobropisu (issue #140) padá se stornem kterékoli strany.
+                $this->creditNoteOffsets->revertForDocument($supplierId, 'purchase_invoice', $id);
                 $this->journalSync->onCancel($supplierId, 'purchase_invoice', $id, [
                     'user_id'    => $user['id'] ?? null,
                     'posted_by'  => $user['id'] ?? null,
@@ -209,6 +285,7 @@ final class TransitionPurchaseInvoiceStatusAction
                         409,
                     );
                 }
+                WebhookEvents::enqueue($pdo, $supplierId, WebhookEvents::PURCHASE_CANCELLED, ['purchase_invoice_id' => $id]);
                 if ($ownTx) {
                     $pdo->commit();
                 }
@@ -240,7 +317,7 @@ final class TransitionPurchaseInvoiceStatusAction
                 }
                 throw $e;
             }
-        } elseif (!$this->repo->setStatus($id, $target, $supplierId, $paidDate, $bookedBy, $requireUnbooked)) {
+        } elseif (!$workflowReceived && !$offsetReverted && !$this->repo->setStatus($id, $target, $supplierId, $paidDate, $bookedBy, $requireUnbooked)) {
             return Json::error(
                 $response,
                 'document_locked',
@@ -266,73 +343,55 @@ final class TransitionPurchaseInvoiceStatusAction
             'to'   => $target,
         ], $ip, $request->getHeaderLine('User-Agent'));
 
-        // Auto-post hook (A2): přijetí přijaté faktury (přechod na 'received') je analog
-        // vystavení FV — má-li firma zapnutý auto_post_purchases a běží v podvojném
-        // účetnictví, zaúčtuj PF hned. Chyba zaúčtování NESMÍ zablokovat přechod stavu —
-        // DocumentAutoPoster ji jen zaloguje (PF zůstane nezaúčtovaná). Idempotentní, takže
-        // opakované dosažení stavu received (un-cancel apod.) zápis neduplikuje.
-        if ($target === 'received') {
-            $this->autoPoster->maybeAutoPost(
-                $supplierId,
-                'purchase_invoice',
-                $id,
-                isset($user['id']) ? (int) $user['id'] : null,
-                $ip,
-                $request->getHeaderLine('User-Agent'),
-            );
-        }
-
-        // Platba kartou: přijatý doklad s koncovkou karty se spáruje s pohybem karty
-        // a zaúčtuje se vypořádání 321/378.x (idempotentní, bez režimu karet no-op).
-        if (in_array($target, ['received', 'booked', 'paid'], true)) {
-            $this->cardAutomation->afterPurchaseReady($supplierId, $id, isset($user['id']) ? (int) $user['id'] : null);
-        }
-
-        // Evidence drobného majetku (§DM): protějšek hooku v UpdatePurchaseInvoiceAction,
-        // který na draftu záměrně nic nedělá — rozpracovaný doklad ještě není pořízení.
-        // Bez tohoto volání ale klasifikace udělaná V DRAFTU nikam nedojde: ISDOC import
-        // zakládá fakturu vždy jako draft, uživatel v ní označí položky za majetek, uloží
-        // (hook nad draftem mlčí) a finalizuje — a evidence zůstane prázdná. Kartu pak
-        // vyrobilo teprve druhé uložení už přijaté faktury, které navíc chce ?force=1 a
-        // roli admin, takže klientovi nevznikla nikdy. Přijetí dokladu je právě ten
-        // okamžik, kdy se z rozpracovaného stává pořízení.
-        //
-        // Idempotentní přes přirozený klíč (název + cena), takže opakované dosažení stavu
-        // received (un-cancel) kartu neduplikuje. Chyba evidence NESMÍ shodit přechod
-        // stavu — stejně jako u auto-postu výš; jen ji zalogujeme, ať nezmizí potichu.
-        if ($target === 'received') {
-            try {
-                $this->smallAssets->syncFromPurchaseInvoice(
+        // Háčky přijetí (auto-zaúčtování, karta, drobný majetek, hotovost) žijí v jednom
+        // místě, které sdílí i přijetí po schválení manažerem střediska — viz
+        // PurchaseInvoiceReceiver. Opakované dosažení stavu received (un-cancel) je
+        // idempotentní.
+        $userId = isset($user['id']) ? (int) $user['id'] : null;
+        $settlement = null;
+        $posting = null;
+        if ($target === 'received' && !$offsetReverted) {
+            $afterReceived = fn (): ?array => $this->receiver->afterReceived($supplierId, $id, $userId, $ip, $request->getHeaderLine('User-Agent'));
+            if (RequestAuthorization::isRestrictedBearer($request)) {
+                // Deník je pro token jen ke čtení: automatické zaúčtování podle politiky firmy
+                // se odloží a doklad zaúčtuje uživatel v aplikaci. Stejně jako párování banky.
+                [$settlement, $deferred] = $this->autoPoster->withDeferredPosting($afterReceived);
+                if ($deferred !== []) {
+                    $posting = ['action' => 'deferred', 'reason' => 'api_token'];
+                }
+            } else {
+                $settlement = $afterReceived();
+            }
+        } else {
+            // Platba kartou: zaúčtovaný / uhrazený doklad se spáruje s pohybem karty
+            // (idempotentní, bez režimu karet no-op).
+            if (in_array($target, ['booked', 'paid'], true)) {
+                $this->cardAutomation->afterPurchaseReady($supplierId, $id, $userId);
+            }
+            // Hotovostní vyrovnání (migrace 1327) uplatní i zaúčtování dokladu.
+            if ($target === 'booked') {
+                $settlement = $this->cashSettlement->maybeSettle(
                     $supplierId,
+                    'purchase_invoice',
                     $id,
-                    isset($user['id']) ? (int) $user['id'] : null,
+                    $userId,
+                    $ip,
+                    $request->getHeaderLine('User-Agent'),
                 );
-            } catch (\Throwable $e) {
-                $this->logger->log('purchase_invoice.small_asset_sync_failed', $user['id'] ?? null,
-                    'purchase_invoice', $id, ['error' => $e->getMessage()],
-                    $ip, $request->getHeaderLine('User-Agent'));
             }
         }
 
-        // Hotovostní vyrovnání (migrace 1327): koncept ještě není závazek, takže volbu
-        // „uhradit hotově z pokladny" uplatní až přijetí/zaúčtování dokladu. Měkká brána —
-        // chyba pokladny nesmí zablokovat přechod stavu (stejně jako auto-post výš);
-        // doklad pak jen zůstane neuhrazený a warning je v auditní stopě.
-        $settlement = null;
-        if (in_array($target, ['received', 'booked'], true)) {
-            $settlement = $this->cashSettlement->maybeSettle(
-                $supplierId,
-                'purchase_invoice',
-                $id,
-                isset($user['id']) ? (int) $user['id'] : null,
-                $ip,
-                $request->getHeaderLine('User-Agent'),
-            );
+        // Stornovaný koncept už schválení nepotřebuje (F6).
+        if ($currentStatus === 'draft' && $target === 'cancelled') {
+            $this->approvals->onInvoiceLeftDraft($supplierId, $id, $userId, 'cancelled');
         }
 
         $invoice = $this->repo->find($id, $supplierId);
         if ($invoice !== null && $settlement !== null && $settlement['status'] !== CashSettlementService::NOOP) {
             $invoice['_cash_settlement'] = $settlement;
+        }
+        if ($invoice !== null && $posting !== null) {
+            $invoice['posting'] = $posting;
         }
 
         return Json::ok($response, $invoice);

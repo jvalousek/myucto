@@ -50,7 +50,7 @@ final class ViesClient
         // tvar CZ699xxxxxx, kdežto 8místné „69900012" je běžné IČO, které do registru
         // skupin nepatří a musí dál chodit na ARES. Záměrně PŘED cache — dřív zacachované
         // false-negativy z VIES nesmí výsledek přebít; vlastní TTL má CrpDphClient.
-        if ($country === 'CZ' && strlen($number) === 9 && str_starts_with($number, '699')) {
+        if ($country === 'CZ' && CrpDphClient::isGroupRegistration($number)) {
             return $this->tryCrpDph($number, $vatId);
         }
 
@@ -90,7 +90,28 @@ final class ViesClient
             return $soap;
         }
 
+        if ($country === 'CZ') {
+            return $this->tryCrpDph($number, $vatId, false);
+        }
+
         return ['valid' => false, 'source' => 'error'];
+    }
+
+    /**
+     * VIES REST vrací při přetížení nebo výpadku členského státu `isValid: false`
+     * s chybou v `userError` (MS_MAX_CONCURRENT_REQ, MS_UNAVAILABLE, TIMEOUT...).
+     * Taková odpověď o platnosti DIČ nic neříká a nesmí skončit jako „neplatné".
+     *
+     * @param array<string,mixed> $body
+     */
+    public static function isDefinitiveRestAnswer(array $body): bool
+    {
+        if (!array_key_exists('isValid', $body)) {
+            return false;
+        }
+        $error = strtoupper(trim((string) ($body['userError'] ?? '')));
+
+        return $error === '' || in_array($error, ['VALID', 'INVALID', 'INVALID_INPUT'], true);
     }
 
     /**
@@ -105,7 +126,7 @@ final class ViesClient
      *
      * @return array{valid:bool, name?:string, address?:string, parsed?:null, country?:string, vat_number?:string, group_registration?:bool, source:'crpdph'|'error'}
      */
-    private function tryCrpDph(string $number, string $vatId): array
+    private function tryCrpDph(string $number, string $vatId, bool $groupRegistration = true): array
     {
         try {
             $r = $this->crpdph->lookup($number);
@@ -125,13 +146,14 @@ final class ViesClient
             'country'            => 'CZ',
             'vat_number'         => $vatId,
             'source'             => 'crpdph',
-            'group_registration' => true,
+            'group_registration' => $groupRegistration,
         ];
     }
 
     /**
-     * CZ-only verifikace přes ARES. Subjekt je "platný plátce DPH" iff
-     * `seznamRegistraci.stavZdrojeDph === 'AKTIVNI'` (mapováno do `is_vat_payer`).
+     * CZ-only verifikace přes ARES: aktivní plátce musí mít právě ověřované DIČ.
+     * Normalizace ARES zahrnuje i skupinovou registraci; samotné plátcovství člena
+     * skupiny nedokládá platnost jeho původního vlastního DIČ.
      *
      * Vrací null = ARES nerozhodl (nedostupný NEBO subjekt nenalezen) → necháme
      * rozhodnout autoritativní VIES. ARES bereme jako směrodatný JEN když subjekt
@@ -147,7 +169,8 @@ final class ViesClient
             return null; // ARES nedostupný / subjekt nenalezen → fallback na VIES
         }
         $data   = $r['data'] ?? [];
-        $valid  = (bool) ($data['is_vat_payer'] ?? false);
+        $valid  = (bool) ($data['is_vat_payer'] ?? false)
+            && strtoupper(trim((string) ($data['dic'] ?? ''))) === $vatId;
         $street = (string) ($data['street'] ?? '');
         $zip    = (string) ($data['zip'] ?? '');
         $city   = (string) ($data['city'] ?? '');
@@ -185,6 +208,10 @@ final class ViesClient
 
             $body = json_decode((string) $resp->getBody(), true);
             if (!is_array($body)) return null;
+            if (!self::isDefinitiveRestAnswer($body)) {
+                $this->logger->warning('VIES REST bez rozhodnutí: ' . (string) ($body['userError'] ?? 'chybí isValid'), ['vat' => $vatId]);
+                return null;
+            }
 
             $valid = (bool) ($body['isValid'] ?? false);
             $address = trim((string) ($body['address'] ?? ''));
@@ -320,8 +347,8 @@ final class ViesClient
     {
         // Generic EU: poslední řádek "PSČ město"
         $last = end($lines);
-        // Variace: "12345 Stadt", "12345  Stadt", "L-1234 City" (Lucembursko)
-        if (preg_match('/^([A-Z]?-?\d{3,5})\s+(.+)$/u', $last, $m)) {
+        // Variace: "12345 Stadt", "12345  Stadt", "L-1234 City" (Lucembursko), "AT-1230 Wien"
+        if (preg_match('/^((?:[A-Z]{1,2}-?)?\d{3,5})\s+(.+)$/u', $last, $m)) {
             $street = $lines[0] ?? '';
             return [
                 'street' => trim($street),
@@ -358,6 +385,14 @@ final class ViesClient
         if ($row === false) return null;
         $data = json_decode((string) $row, true);
         if (!is_array($data)) return null;
+        // Jen výsledky odvozené z ARES závisí na výkladu jeho registrací DPH.
+        // Staré pozitivum ani negativum nesmí přebít nové přesné ověření DIČ.
+        if (($data['source'] ?? '') === 'ares'
+            && ($data['normalization_version'] ?? null) !== AresClient::NORMALIZATION_VERSION
+        ) {
+            return null;
+        }
+        unset($data['normalization_version']);
 
         // Repair: starší cache může mít parsed:null kvůli předchozí slabší heuristice.
         // Když je payload validní a máme address+country, zkusíme re-parse novou logikou.
@@ -378,6 +413,9 @@ final class ViesClient
 
     private function cache(string $vatId, array $payload): void
     {
+        if (($payload['source'] ?? '') === 'ares') {
+            $payload['normalization_version'] = AresClient::NORMALIZATION_VERSION;
+        }
         $stmt = $this->db->pdo()->prepare(
             'INSERT INTO vies_cache (vat_id, is_valid, payload) VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE is_valid = VALUES(is_valid), payload = VALUES(payload), fetched_at = NOW()'

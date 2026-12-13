@@ -68,6 +68,7 @@ final class PayrollRunStatutoryCalculationService
         array $snapshot,
         array $baseResult,
         ?callable $voluntaryDeductionCapacities = null,
+        bool $persist = true,
     ): array {
         $period = self::object($snapshot['statutory_period'] ?? null, 'statutory_period');
         $inactive = [];
@@ -100,11 +101,9 @@ final class PayrollRunStatutoryCalculationService
         // vyplácejí s touhle mzdou. Nejsou vstupem výpočtu — nevstupují do
         // žádného základu — ale musí být v běhu, jinak by se přeplatek
         // zaměstnanci nikdy nevrátil a odvod záloh by se o něj nesnížil.
-        $annualSettlements = $this->annualSettlements?->payoutsForRevision(
-            $supplierId,
-            $revisionId,
-            $periodStart,
-        ) ?? [];
+        $annualSettlements = ($persist
+            ? $this->annualSettlements?->payoutsForRevision($supplierId, $revisionId, $periodStart)
+            : $this->annualSettlements?->pendingPayoutsForPeriod($supplierId, $periodStart)) ?? [];
 
         $bundle = $this->inputs->assemble($snapshot);
         if ($bundle->globalIssues() !== []) {
@@ -177,6 +176,11 @@ final class PayrollRunStatutoryCalculationService
         $netByEmployee = [];
         $prepared = [];
         $netBeforeDeductions = [];
+        // Daň a pojistné osoby pro přiřazení k odstupnému: srážky z odstupného
+        // se počítají z jeho ČISTÉ částky zvlášť po násobcích (§ 299 odst. 4
+        // o. s. ř.), takže kapacita dohod potřebuje totéž rozdělení jako
+        // výpočet exekuce po zákonném výsledku.
+        $statutoryShares = [];
         foreach (self::rows($snapshot['people'] ?? null, 'snapshot.people') as $person) {
             $employee = self::object($person['employee'] ?? null, 'employee');
             $employeeId = self::positiveInt($employee, 'id');
@@ -223,6 +227,12 @@ final class PayrollRunStatutoryCalculationService
                 );
             }
             $advanceTax = $taxPerson->advanceTax;
+            $statutoryShares[$employeeId] = [
+                'advance_tax_minor_units' => $advanceTax === null ? 0 : $advanceTax->taxAfterCreditsMinorUnits,
+                'withholding_tax_minor_units' => $taxPerson->withholdingTaxMinorUnits,
+                'employee_social_minor_units' => $socialPerson->employeeContributionMinorUnits ?? 0,
+                'employee_health_minor_units' => $healthPerson->employeeContributionMinorUnits ?? 0,
+            ];
             $netBeforeDeductions[$employeeId] = $this->netBeforeDeductions(
                 $relationships,
                 $socialPerson->employeeContributionMinorUnits ?? 0,
@@ -243,7 +253,7 @@ final class PayrollRunStatutoryCalculationService
 
         $capacities = $voluntaryDeductionCapacities === null || $prepared === []
             ? []
-            : $voluntaryDeductionCapacities($netBeforeDeductions);
+            : $voluntaryDeductionCapacities($netBeforeDeductions, $statutoryShares);
         foreach ($prepared as $employeeId => $entry) {
             $capacity = $capacities[$employeeId] ?? 0;
             if (!is_int($capacity) || $capacity < 0) {
@@ -286,7 +296,7 @@ final class PayrollRunStatutoryCalculationService
         // z nich firemní souhrny. S vyřazenou osobou se proto neukládá nic —
         // stejně jako dřív u zablokovaného výpočtu; revize jde znovu spočítat,
         // až se evidence doplní.
-        if ($blocked === [] && $social !== null && $health !== null) {
+        if ($persist && $blocked === [] && $social !== null && $health !== null) {
             $ids = $this->persister->persist(
                 $supplierId,
                 $revisionId,
@@ -518,6 +528,7 @@ final class PayrollRunStatutoryCalculationService
                 $remaining,
                 true,
                 self::deliveredOn($agreement),
+                is_string($agreement['legal_basis'] ?? null) ? $agreement['legal_basis'] : 'agreement',
             );
         }
         return $result;

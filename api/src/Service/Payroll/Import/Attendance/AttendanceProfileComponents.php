@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Import\Attendance;
 
+use MyInvoice\Service\Payroll\Component\PayrollComponentDefaults;
+
 /**
  * Mzdové složky, které profil importu potřebuje: `{code, name, kind}`.
  *
@@ -15,14 +17,15 @@ namespace MyInvoice\Service\Payroll\Import\Attendance;
  * Zařazení do JMHZ dostane složka při založení podle svého druhu z jediného
  * zdroje {@see \MyInvoice\Service\Payroll\Component\PayrollComponentJmhzMappingDefaults::targetFor()}
  * (hodinová a úkolová mzda → tarifní mzdy, příplatek → příplatky celkem,
- * odměna → prémie a odměny nepravidelné, náhrada → náhrady mzdy). Druh `other`
- * a ostatní druhy bez jednoznačného zařazení zůstanou nezařazené — složku
- * „podle hlavičky" musí zařadit účetní.
+ * náhrada → náhrady mzdy). Druh `other`, odměna (pravidelná, nebo nepravidelná,
+ * z importu neplyne) a ostatní druhy bez jednoznačného zařazení zůstanou
+ * nezařazené — rozhodne účetní.
  *
  * @phpstan-type AttendanceProfileComponent array{code:string,name:string,kind:string}
  */
 final class AttendanceProfileComponents
 {
+    public const RATE_WAGE_CODE = 'MZDA_HODINOVA_DOCH';
     public const KINDS = ['hourly_wage', 'task_wage', 'bonus', 'premium', 'compensation', 'allowance', 'other'];
     public const MAX_COMPONENTS = 200;
 
@@ -72,10 +75,29 @@ final class AttendanceProfileComponents
     /**
      * Data pro {@see \MyInvoice\Repository\Payroll\PayrollComponentRepository::create()}.
      *
+     * Kód výchozího číselníku (převzatý příspěvek na stravování, nezdaněná náhrada
+     * výdajů) import nezakládá s obecným zacházením: složka tu chybí jen proto, že
+     * výchozí číselník platí od pozdějšího dne (převod staršího roku), a stejný kód
+     * musí mít v každém roce stejné zdanění, pojistné i zařazení do hlášení.
+     *
      * @param AttendanceProfileComponent $component
      * @return array<string,mixed>
      */
     public static function definition(array $component, string $validFrom): array
+    {
+        $template = PayrollComponentDefaults::template($component['code']);
+        if ($template !== null) {
+            return array_replace(self::generic($component, $validFrom), $template);
+        }
+
+        return self::generic($component, $validFrom);
+    }
+
+    /**
+     * @param AttendanceProfileComponent $component
+     * @return array<string,mixed>
+     */
+    private static function generic(array $component, string $validFrom): array
     {
         return [
             'code' => $component['code'],

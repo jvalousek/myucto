@@ -9,9 +9,11 @@ use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\Submission\IsdsGatewaySessionRepository;
 use MyInvoice\Repository\Submission\SubmissionOutboxRepository;
+use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Epo\Isds\TaxIsdsRouting;
 use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\Payroll\PayrollProductionGateException;
 use MyInvoice\Service\Payroll\Submission\Isds\PayrollIsdsAgendaCatalog;
@@ -51,6 +53,7 @@ final class IsdsGatewayAction
         private readonly SubmissionOutboxRepository $outbox,
         private readonly ActivityLogger $logger,
         private readonly PayrollProductionGate $productionGate,
+        private readonly TaxSubmissionRepository $taxSubmissions,
         private readonly PayrollIsdsAgendaCatalog $payrollIsdsAgendas
             = new PayrollIsdsAgendaCatalog(),
     ) {}
@@ -84,6 +87,21 @@ final class IsdsGatewayAction
         );
     }
 
+    /**
+     * Odesílací brána pro daňové podání ze stránky Podání (oprávnění podávat výkazy).
+     *
+     * @param array<string,string> $args
+     */
+    public function taxStart(Request $request, Response $response, array $args): Response
+    {
+        return $this->startForPermission(
+            $request,
+            $response,
+            $args,
+            'reports.submit',
+        );
+    }
+
     /** @param array<string,string> $args */
     private function startForPermission(
         Request $request,
@@ -105,6 +123,9 @@ final class IsdsGatewayAction
                     $supplierId,
                     $environment,
                 );
+            }
+            if ($permission === 'reports.submit') {
+                $this->assertTaxOutbox($request, $supplierId, $id);
             }
             $result = $this->dispatch->start($supplierId, $id, $userId);
         } catch (PayrollProductionGateException $e) {
@@ -145,6 +166,15 @@ final class IsdsGatewayAction
         );
     }
 
+    public function taxComplete(Request $request, Response $response): Response
+    {
+        return $this->completeForPermission(
+            $request,
+            $response,
+            'reports.submit',
+        );
+    }
+
     public function payrollComplete(Request $request, Response $response): Response
     {
         return $this->completeForPermission(
@@ -179,10 +209,12 @@ final class IsdsGatewayAction
         }
 
         try {
-            if ($permission === 'payroll.submissions') {
+            if ($permission === 'payroll.submissions' || $permission === 'reports.submit') {
                 $session = $this->sessions->findByAppToken($appToken);
                 if ($session !== null && (int) $session['supplier_id'] === $supplierId) {
-                    $this->assertPayrollOutbox($supplierId, (int) $session['outbox_id']);
+                    $permission === 'payroll.submissions'
+                        ? $this->assertPayrollOutbox($supplierId, (int) $session['outbox_id'])
+                        : $this->assertTaxOutbox($request, $supplierId, (int) $session['outbox_id']);
                 }
             }
             $result = $this->dispatch->complete($supplierId, $userId, $appToken, $sessionId);
@@ -261,7 +293,7 @@ final class IsdsGatewayAction
 
         try {
             $saved = $this->registrations->save(
-                (string) ($body['environment'] ?? 'test'),
+                (string) ($body['environment'] ?? 'production'),
                 (string) ($body['ats_id'] ?? ''),
                 (string) ($body['label'] ?? ''),
                 (string) ($body['return_url'] ?? ''),
@@ -289,7 +321,7 @@ final class IsdsGatewayAction
             return $denied;
         }
         $body = (array) ($request->getParsedBody() ?? []);
-        $environment = (string) ($body['environment'] ?? 'test');
+        $environment = (string) ($body['environment'] ?? 'production');
         $active = (bool) ($body['active'] ?? false);
 
         try {
@@ -318,7 +350,7 @@ final class IsdsGatewayAction
         if (($denied = $this->operatorGuard($request, $response, AccessLevel::WRITE)) !== null) {
             return $denied;
         }
-        $environment = (string) ($args['environment'] ?? 'test');
+        $environment = (string) ($args['environment'] ?? 'production');
 
         try {
             $deleted = $this->registrations->delete($environment);
@@ -371,6 +403,49 @@ final class IsdsGatewayAction
         return (string) $row['environment'];
     }
 
+    /**
+     * Rozsah oprávnění „podávat výkazy" u brány: jen daňový snapshot zařazený
+     * ze stránky Podání, nikdy cizí zpráva fronty (mzdy, dokumenty).
+     */
+    private function assertTaxOutbox(Request $request, int $supplierId, int $outboxId): void
+    {
+        $row = $this->outbox->find($supplierId, $outboxId);
+        if ($row === null) {
+            throw new SubmissionChannelException(
+                'submission_outbox_not_found',
+                'Připravené podání nebylo nalezeno.',
+                404,
+            );
+        }
+        if (trim((string) $row['artifact_kind']) !== 'tax_submission'
+            || !TaxIsdsRouting::supports(strtolower((string) $row['agenda_code']))
+        ) {
+            throw new SubmissionChannelException(
+                'tax_gateway_outbox_forbidden',
+                'Oprávnění podávat výkazy smí přes ISDS odeslat jen daňové podání'
+                    . ' (DPH, kontrolní a souhrnné hlášení, DPPO, DPFO).',
+                403,
+            );
+        }
+        // Kód agendy fronty není důkaz rozsahu: rozhoduje skutečný snapshot firmy.
+        $submission = $this->taxSubmissions->find((int) $row['artifact_id'], $supplierId);
+        if ($submission === null) {
+            throw new SubmissionChannelException(
+                'submission_not_found',
+                'Daňové podání nebylo nalezeno.',
+                404,
+            );
+        }
+        if (!RequestAuthorization::canAccessTaxSubmission($request, $submission)) {
+            throw new SubmissionChannelException(
+                'tax_gateway_outbox_forbidden',
+                'Nemáte oprávnění k tomuto daňovému podání.',
+                403,
+            );
+        }
+
+    }
+
     private function operatorGuard(
         Request $request,
         Response $response,
@@ -404,7 +479,7 @@ final class IsdsGatewayAction
         if ($this->userId($request) <= 0) {
             return Json::error($response, 'unauthenticated', 'Nepřihlášený uživatel.', 401);
         }
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Odesílání datovou schránkou lze ovládat jen z webového rozhraní.');
         }
 

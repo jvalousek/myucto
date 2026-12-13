@@ -1,3 +1,5 @@
+import type { PartnerChangeBlock } from './partnerIdentity'
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 
 export interface DphPriznaniLine {
@@ -11,6 +13,7 @@ export type DphCrossCheck343Reason = 'timing_73' | 'value_mismatch' | 'missing_e
 
 export interface DphCrossCheckDocument {
   invoice_id: number
+  doc_type?: 'invoice' | 'purchase_invoice' | 'cash' | 'journal_entry'
   doc_number: string | null
   source: string
   declared: number
@@ -20,6 +23,22 @@ export interface DphCrossCheckDocument {
   claim_period?: string | null
   entry_date?: string | null
   received_at?: string | null
+  // Jen u přijatých dokladů čekajících na schválení (pending_approval_*).
+  vendor_invoice_number?: string | null
+  tax_date?: string | null
+  claim_date?: string | null
+  partner_name?: string | null
+  approval_status?: 'pending' | 'rejected'
+  self_assessment?: boolean
+  // Jen u kontroly DIČ protistrany (counterparty_dic_*).
+  section?: string | null
+  partner_id?: number
+  document_dic?: string | null
+  card_dic?: string | null
+  issue?: 'foreign_prefix' | 'foreign_country' | 'invalid_format' | null
+  differs_from_card?: boolean
+  can_take_card?: boolean
+  blocked?: PartnerChangeBlock | null
 }
 
 export interface DphCrossCheckFinding {
@@ -75,6 +94,8 @@ export interface DphPriznaniPreview {
     tax_due: number
     is_excess_deduction: boolean
     submission_deadline: string
+    /** Rozhodný čas evidovaného podání v řádné lhůtě (null = nepodáno). */
+    filed_at?: string | null
     supplier_vat_period: string
     // C7' — typ podání + podklady dodatečného přiznání.
     variant: DphVariant
@@ -121,7 +142,8 @@ export interface DphDraftsPrediction {
 
 export interface DphBookRow {
   invoice_id: number
-  direction: 'issued' | 'received'
+  direction: 'issued' | 'received' | 'correction'
+  document_kind?: string | null
   doc_number: string | null
   original_doc_number: string | null
   tax_date: string | null
@@ -162,7 +184,38 @@ export interface DphBookSection {
   subtotal_total: number
 }
 
+/**
+ * Filtr knihy DPH a soupisu oddílu KH na hodnoty dimenze (jen jeden typ dimenze).
+ * Ve výpisu je u rozděleného dokladu jen podíl řádků a splitu dané hodnoty.
+ */
+export interface VatDimensionFilter {
+  /** Id hodnot oddělená čárkou, jako `dimension_value_id` v účetním deníku. */
+  dimension_value_id: string
+  /** false = jen vybrané hodnoty bez podřízených. */
+  dimension_descendants?: boolean
+}
+
+/** Popis použitého filtru dimenze v odpovědi výkazu DPH (`null` = bez filtru). */
+export interface VatReportDimension {
+  type_id: number
+  value_id: number
+  value_ids: number[]
+  label: string
+  criteria: unknown
+}
+
+function vatDimensionParams(dimension?: VatDimensionFilter): Record<string, string | number> {
+  if (!dimension?.dimension_value_id) return {}
+  return {
+    dimension_value_id: dimension.dimension_value_id,
+    ...(dimension.dimension_descendants === false ? { dimension_descendants: 0 } : {}),
+  }
+}
+
 export interface DphBookPreview {
+  dimension?: VatReportDimension | null
+  /** Přijaté doklady s hodnotou filtru, jejichž rozpis DPH nejde přiřadit k položkám. */
+  dimension_unassigned?: { source: string; document_kind: string | null; invoice_id: number; doc_number: string | null; counterparty_name: string; base: number; vat: number }[]
   period: {
     year: number
     month: number
@@ -181,6 +234,133 @@ export interface DphBookPreview {
   }
 }
 
+/** Oddíl KH pro soupis dokladů (issue #142); `none` = mimo KH, `all` = všechny oddíly. */
+export type KhEvidenceSection = 'all' | 'A.1' | 'A.2' | 'A.4' | 'A.5' | 'B.1' | 'B.2' | 'B.3' | 'none'
+export const KH_EVIDENCE_SECTIONS: KhEvidenceSection[] = ['A.1', 'A.2', 'A.4', 'A.5', 'B.1', 'B.2', 'B.3', 'none']
+
+export type KhEvidenceStatus = 'match' | 'only_submitted' | 'only_current' | 'amount_diff'
+
+export interface KhEvidenceRow {
+  section: string
+  source: 'sale' | 'purchase' | string
+  invoice_id: number | null
+  doc_number: string
+  internal_number: string | null
+  counterparty_name: string
+  counterparty_dic: string
+  tax_date: string | null
+  base21: number | null
+  vat21: number | null
+  base12: number | null
+  vat12: number | null
+  base_total: number
+  vat_total: number
+  is_correction: boolean
+  is_aggregate?: boolean
+  status?: KhEvidenceStatus
+  current?: Partial<KhEvidenceRow> | null
+}
+
+export interface KhEvidenceTotals {
+  count: number
+  base21: number
+  vat21: number
+  base12: number
+  vat12: number
+  base_total: number
+  vat_total: number
+  base_total_whole: number
+  vat_total_whole: number
+  rounding_difference: number
+}
+
+export interface KhEvidenceReport {
+  dimension?: VatReportDimension | null
+  source: 'current' | 'submitted'
+  comparison?: boolean
+  submission: { id: number; submitted_at: string | null; variant: string | null; variant_label: string | null } | null
+  supplier: { company_name: string; ic: string; dic: string }
+  period: DphBookPreview['period']
+  section: KhEvidenceSection
+  generated_at: string
+  sections: Record<string, { rows: KhEvidenceRow[]; totals: KhEvidenceTotals; current_totals?: KhEvidenceTotals }>
+  excluded: (KhEvidenceRow & { reason: string })[]
+  warnings: string[]
+  status_counts?: Record<KhEvidenceStatus, number>
+}
+
+/** Částky sestavy DPH podle dimenze (Kč, 2 desetinná místa). */
+export const VAT_BY_DIMENSION_AMOUNT_KEYS = [
+  'vat_output', 'vat_input', 'vat_result',
+  'base_output_standard', 'base_output_reduced', 'base_output_other',
+  'base_input_standard', 'base_input_reduced', 'base_input_other',
+] as const
+export type VatByDimensionAmountKey = typeof VAT_BY_DIMENSION_AMOUNT_KEYS[number]
+export type VatByDimensionAmounts = Record<VatByDimensionAmountKey, number>
+
+export interface VatByDimensionRow extends VatByDimensionAmounts {
+  /** value = hodnota typu, none = bez dimenze, vat_allocation = rozpis DPH bez vazby na položky, corrections = opravy § 43/46/74b. */
+  kind?: 'value' | 'none' | 'vat_allocation' | 'corrections'
+  /** null = doklady a řádky bez hodnoty tohoto typu („Bez dimenze"). */
+  value_id: number | null
+  code: string | null
+  name: string
+  label: string
+  depth: number
+  is_active: boolean
+  documents: number
+  /** Rozpad po řádcích přiznání (DPHDP3). */
+  lines: Record<string, { base: number; vat: number }>
+}
+
+export interface VatByDimension343Row {
+  value_id: number | null
+  code: string | null
+  name: string
+  label: string
+  debit: number
+  credit: number
+  /** credit − debit = daň k odvodu. */
+  net: number
+}
+
+export interface VatByDimensionReport {
+  period: DphBookPreview['period']
+  supplier: { company_name: string; ic: string; dic: string }
+  dimension_type: { id: number; name: string }
+  amount_keys: VatByDimensionAmountKey[]
+  rows: VatByDimensionRow[]
+  total: VatByDimensionAmounts
+  control: {
+    /** Evidence DPH za období — stejná data jako přiznání (před zaokrouhlením). */
+    evidence: VatByDimensionAmounts
+    /** total − evidence, musí být 0. */
+    difference: VatByDimensionAmounts
+    ok: boolean
+    line_differences: { line: string; base: number; vat: number }[]
+    /** Přiznání ř. 62/63/64 a most (opravy a zaokrouhlení přiznání). */
+    return: null | {
+      vat_output: number
+      vat_input: number
+      vat_result: number
+      bridge: { vat_output: number; vat_input: number; vat_result: number }
+    }
+    return_error: string | null
+  }
+  account343: null | {
+    rows: VatByDimension343Row[]
+    total: { debit: number; credit: number; net: number }
+    excluded: { payments: { count: number; net: number }; opening: { count: number; net: number } }
+    comparison: { value_id: number | null; label: string; report_result: number; account_net: number; difference: number; is_total?: boolean }[]
+    note: string
+  }
+  account343_unavailable: string | null
+  /** U dokladu v cizí měně chybí kurz: částky jsou předběžné. */
+  preliminary?: boolean
+  missing_rates?: { invoice_id: number; source: string; currency: string; doc?: string }[]
+  warnings: string[]
+}
+
 export interface KhPreview {
   summary: {
     period: string
@@ -192,6 +372,8 @@ export interface KhPreview {
     b2_count: number
     b3_count_aggregated: number
     submission_deadline: string
+    /** Rozhodný čas evidovaného podání v řádné lhůtě (null = nepodáno). */
+    filed_at?: string | null
     variant: KhVariant
     khdph_forma: string
     is_follow_up: boolean
@@ -201,6 +383,25 @@ export interface KhPreview {
     c_jed_vyzvy: string | null
   }
   warnings: string[]
+  cross_check?: DphCrossCheckFinding[]
+  post_filing_changes?: KhPostFilingChanges
+}
+
+/** Rozdíl dnešního kontrolního hlášení proti podanému XML; částky jsou základ a daň. */
+export interface KhPostFilingDocument {
+  section: string
+  status: 'amount_diff' | 'only_submitted' | 'only_current'
+  doc_number: string
+  is_aggregate: boolean
+  filed: { base: number; vat: number } | null
+  current: { base: number; vat: number } | null
+}
+
+export interface KhPostFilingChanges {
+  has_filing: boolean
+  snapshot_available: boolean
+  submission: { id: number; generated_at: string; form_variant: string } | null
+  documents: KhPostFilingDocument[]
 }
 
 export interface OssPreview {
@@ -294,12 +495,12 @@ export interface OssPreview {
       original_period: string
     }>
   }>
-  /** Čerpání celounijního prahu 10 000 EUR (§ 8 odst. 3 ZDPH) za CELÝ kalendářní rok. */
-  threshold: OssThresholdProgress
+  /** Čerpání prahu 10 000 EUR za kalendářní rok náhledu. */
+  threshold: OssThresholdAnnualProgress
   warnings: string[]
 }
 
-export interface OssThresholdProgress {
+export interface OssThresholdAnnualProgress {
   year: number
   threshold_eur: number
   total_eur: number
@@ -309,7 +510,37 @@ export interface OssThresholdProgress {
   near_threshold: boolean
   by_country: Array<{ country: string; amount_eur: number }>
   unconverted_rows: number
+  unclassified_rows: number
   warnings: string[]
+}
+
+export interface OssThresholdProgress extends OssThresholdAnnualProgress {
+  previous_year: OssThresholdAnnualProgress
+  exceeded_in_either_year: boolean
+}
+
+export type OssThresholdClassification = 'distance_goods' | 'tbe_service' | 'excluded'
+export type OssThresholdItemStatus = 'all' | 'unclassified' | 'classified'
+
+export interface OssThresholdItem {
+  invoice_item_id: number
+  invoice_id: number
+  document_number: string
+  description: string
+  tax_date: string
+  country: string
+  amount: number
+  currency: string
+  classification: OssThresholdClassification | null
+  destination_country: string | null
+  fingerprint: string
+}
+
+export interface OssThresholdItems {
+  items: OssThresholdItem[]
+  page: number
+  per_page: number
+  total: number
 }
 
 export type MonthlyExportPart =
@@ -356,7 +587,7 @@ export type ClosingPackagePart =
   | 'balance_sheet' | 'income_statement' | 'general_ledger'
   | 'trial_balance' | 'journal' | 'balance_inventory' | 'dph_book' | 'income_tax' | 'income_tax_report' | 'income_tax_advances'
   | 'asset_inventory' | 'saldo_over_1y' | 'accruals' | 'statement_notes'
-  | 'cash_flow' | 'equity_changes'
+  | 'cash_flow' | 'equity_changes' | 'open_items'
 
 /**
  * EP-6: POVINNÉ jádro balíčku — bez těchto částí je balíček `failed`, ne `completed`.
@@ -371,6 +602,7 @@ export const CLOSING_PACKAGE_REQUIRED_PARTS: ClosingPackagePart[] = [
 ]
 
 export interface ClosingPackagePreview {
+  accounting_framework?: 'cz_504'
   period_id: number
   fiscal_year: number
   counts: Record<ClosingPackagePart, number>
@@ -432,12 +664,18 @@ export interface InvoiceSeriesBucket {
 }
 
 export interface InvoiceSeriesGroup {
-  types: ('invoice' | 'credit_note')[]
+  /** `simplified` = vlastní řada zjednodušených daňových dokladů (migrace 2037). */
+  types: ('invoice' | 'credit_note' | 'simplified')[]
+  /** Řada rozpoznaná z čísel importovaných dokladů mimo nastavené šablony. */
+  inferred?: boolean
   client_id: number
   client_name: string | null
   /** Řada kategorie tržby; 0 = řada není vázaná na kategorii. */
   revenue_category_id: number
   revenue_category_name: string | null
+  /** Řada z číselníku (nová řada); u dosavadních řad chybí. */
+  number_series_id?: number
+  series_name?: string
   period: 'year' | 'month' | 'none'
   template_by_type: Record<string, string>
   buckets: InvoiceSeriesBucket[]
@@ -461,13 +699,31 @@ export interface S74bRow {
   claimed_deduction_vat: number
   unpaid_ratio: number
   aged: boolean
+  /** Období (YYYY-MM), ve kterém uplynula lhůta § 74b a kam snížení odpočtu patří. */
+  lapse_period: string
+  /** Lhůta uplynula právě ve zvoleném období. */
+  lapsed_in_period: boolean
+  /** Dosud neopravené snížení s lhůtou uplynulou dřív (dodatečné přiznání nebo opraveno jinde). */
+  catch_up: boolean
+  /** Výchozí výběr k zaevidování (zvolené období, obnovy, dorovnání dříve opravených). */
+  selected_by_default: boolean
   target_reduction: number
   net_corrected: number
   delta: number
   movement: 'reduction' | 'restoration' | null
   state: string
   dphdp3_line_hint: string | null
-  kh_zdph_44: boolean
+  kh_zdph_44: string
+  /** Poslední pohyb evidence je oprava mimo MyÚčto (lze vrátit). */
+  external_mark: S74bExternalMark | null
+}
+
+export interface S74bExternalMark {
+  id: number
+  period: string
+  vat_amount: number
+  note: string | null
+  created_at: string
 }
 
 export interface S74bTotals {
@@ -484,6 +740,11 @@ export interface S74bPreview {
 
 export interface S74bRecordResult extends S74bPreview {
   recorded: number
+  recorded_totals: S74bTotals
+}
+
+export interface S74bExternalResult extends S74bPreview {
+  marked: number
 }
 
 // ── § 76 ZDPH — koeficient krácení nároku na odpočet ────────────────────────
@@ -683,6 +944,7 @@ export const reportsApi = {
         period: string
         rows_count: number
         total_amount: number
+        total_amount_exact?: number | null
         rows: Array<{
           country_iso2: string
           k_stat: string
@@ -693,6 +955,8 @@ export const reportsApi = {
           counterparty_name: string
         }>
         submission_deadline: string
+        /** Rozhodný čas evidovaného řádného podání za období (null = nepodáno). */
+        filed_at?: string | null
         variant: ShvVariant
         shvies_forma: string
         is_follow_up: boolean
@@ -715,7 +979,7 @@ export const reportsApi = {
     year: number, month: number, period?: 'monthly' | 'quarterly',
     variant: ShvVariant = 'radne', dZjist?: string,
   ) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams({ year: String(year), month: String(month) })
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     if (period) params.set('period', period)
@@ -726,30 +990,72 @@ export const reportsApi = {
 
   khDownloadUrl: (
     year: number, month: number, period?: 'monthly' | 'quarterly',
-    variant: KhVariant = 'radne', dZjist?: string, cJedVyzvy?: string,
+    variant: KhVariant = 'radne', dZjist?: string, cJedVyzvy?: string, acknowledgeMismatch?: boolean,
   ) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams({ year: String(year), month: String(month) })
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     if (period) params.set('period', period)
     if (variant !== 'radne') params.set('variant', variant)
     if (dZjist) params.set('d_zjist', dZjist)
     if (cJedVyzvy) params.set('c_jed_vyzvy', cJedVyzvy)
+    if (acknowledgeMismatch) params.set('acknowledge_mismatch', '1')
     return `/api/reports/dphkh1?${params.toString()}`
   },
 
   // Kniha DPH (interní VAT žurnál — NE EPO podání)
-  dphBookPreview: (year: number, month: number, period?: 'monthly' | 'quarterly') =>
+  dphBookPreview: (year: number, month: number, period?: 'monthly' | 'quarterly', dimension?: VatDimensionFilter) =>
     api.get<DphBookPreview>('/reports/dph-book/preview', {
-      params: period ? { year, month, period } : { year, month },
+      params: { ...(period ? { year, month, period } : { year, month }), ...vatDimensionParams(dimension) },
     }).then(r => r.data),
 
-  dphBookPdfUrl: (year: number, month: number, period?: 'monthly' | 'quarterly') => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  dphBookPdfUrl: (year: number, month: number, period?: 'monthly' | 'quarterly', dimension?: VatDimensionFilter) => {
+    const sid = requestSupplierId()
     const params = new URLSearchParams({ year: String(year), month: String(month) })
     if (period) params.set('period', period)
+    for (const [key, value] of Object.entries(vatDimensionParams(dimension))) params.set(key, String(value))
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     return `/api/reports/dph-book?${params.toString()}`
+  },
+
+  // Evidence pro KH (issue #142) — soupis dokladů oddílu z aktuálních dat
+  khEvidencePreview: (year: number, month: number, period: 'monthly' | 'quarterly', section: KhEvidenceSection, dimension?: VatDimensionFilter) =>
+    api.get<KhEvidenceReport>('/reports/kh-evidence/preview', {
+      params: { year, month, period, section, ...vatDimensionParams(dimension) },
+    }).then(r => r.data),
+
+  khEvidenceDownloadUrl: (year: number, month: number, period: 'monthly' | 'quarterly', section: KhEvidenceSection, format: 'pdf' | 'xlsx', dimension?: VatDimensionFilter) => {
+    const sid = requestSupplierId()
+    const params = new URLSearchParams({ year: String(year), month: String(month), period, section, format })
+    for (const [key, value] of Object.entries(vatDimensionParams(dimension))) params.set(key, String(value))
+    if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
+    return `/api/reports/kh-evidence?${params.toString()}`
+  },
+
+  // DPH podle dimenze — rozpad evidence DPH období po hodnotách jednoho typu dimenze
+  vatByDimensionPreview: (year: number, month: number, period: 'monthly' | 'quarterly', typeId: number) =>
+    api.get<VatByDimensionReport>('/reports/vat-by-dimension/preview', {
+      params: { year, month, period, type_id: typeId },
+    }).then(r => r.data),
+
+  vatByDimensionDownloadUrl: (year: number, month: number, period: 'monthly' | 'quarterly', typeId: number, format: 'pdf' | 'xlsx') => {
+    const sid = requestSupplierId()
+    const params = new URLSearchParams({ year: String(year), month: String(month), period, type_id: String(typeId), format })
+    if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
+    return `/api/reports/vat-by-dimension?${params.toString()}`
+  },
+
+  // Soupis podle PODANÉHO KH porovnaný s aktuálními daty (issue #142)
+  khEvidenceSubmitted: (submissionId: number, section: KhEvidenceSection) =>
+    api.get<KhEvidenceReport>(`/reports/submissions/${submissionId}/kh-evidence`, {
+      params: { section },
+    }).then(r => r.data),
+
+  khEvidenceSubmittedDownloadUrl: (submissionId: number, section: KhEvidenceSection, format: 'pdf' | 'xlsx') => {
+    const sid = requestSupplierId()
+    const params = new URLSearchParams({ section, format })
+    if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
+    return `/api/reports/submissions/${submissionId}/kh-evidence/export?${params.toString()}`
   },
 
   ossPreview: (year: number, quarter: number) =>
@@ -760,8 +1066,21 @@ export const reportsApi = {
   ossThreshold: (year: number) =>
     api.get<OssThresholdProgress>('/reports/oss/threshold', { params: { year } }).then(r => r.data),
 
+  ossThresholdItems: (year: number, page: number, status: OssThresholdItemStatus, includeDomestic: boolean) =>
+    api.get<OssThresholdItems>('/reports/oss/threshold/items', {
+      params: { year, page, per_page: 50, status, ...(includeDomestic ? { include_domestic: 1 } : {}) },
+    }).then(r => r.data),
+
+  classifyOssThresholdItem: (id: number, input: {
+    classification: OssThresholdClassification | null
+    destination_country: string | null
+    fingerprint: string
+  }) => api.put<{ invoice_item_id: number; classification: OssThresholdClassification | null }>(
+    `/reports/oss/threshold/items/${id}`, input,
+  ).then(r => r.data),
+
   ossDownloadUrl: (year: number, quarter: number) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams({ year: String(year), quarter: String(quarter) })
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     return `/api/reports/oss?${params.toString()}`
@@ -784,8 +1103,15 @@ export const reportsApi = {
   s74bPreview: (year: number, month: number) =>
     api.get<S74bPreview>('/reports/s74b/preview', { params: { year, month } }).then(r => r.data),
 
-  s74bRecord: (year: number, month: number) =>
-    api.post<S74bRecordResult>('/reports/s74b/record', { year, month }).then(r => r.data),
+  s74bRecord: (year: number, month: number, purchaseInvoiceIds: number[]) =>
+    api.post<S74bRecordResult>('/reports/s74b/record', { year, month, purchase_invoice_ids: purchaseInvoiceIds }).then(r => r.data),
+
+  // Snížení odpočtu vykázané mimo MyÚčto (převzaté firmy): do evidence ano, do přiznání ne.
+  s74bMarkExternal: (year: number, month: number, purchaseInvoiceIds: number[], note: string | null) =>
+    api.post<S74bExternalResult>('/reports/s74b/external', { year, month, purchase_invoice_ids: purchaseInvoiceIds, note }).then(r => r.data),
+
+  s74bUndoExternal: (id: number) =>
+    api.delete<{ deleted: number; purchase_invoice_id: number }>(`/reports/s74b/external/${id}`).then(r => r.data),
 
   // § 76 — koeficient krácení nároku na odpočet: zálohový (PUT) se uplatňuje na ř. 52
   // každé období roku; vypořádací vzniká JEN explicitním settle (nikdy jako vedlejší
@@ -910,7 +1236,7 @@ export const reportsApi = {
 
   /** URL ke stažení hotového ZIPu — otevírá se přímou navigací (cookie auth + supplier_id query). */
   monthlyExportDownloadUrl: (id: number) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams()
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     const qs = params.toString()
@@ -941,7 +1267,7 @@ export const reportsApi = {
     api.delete<{ ok: boolean; deleted: boolean }>(`/reports/closing-package/jobs/${id}`).then(r => r.data),
 
   closingPackageDownloadUrl: (id: number) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams()
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
     const qs = params.toString()
@@ -953,7 +1279,7 @@ export const reportsApi = {
     year: number, month: number, period?: 'monthly' | 'quarterly', acknowledgeMismatch?: boolean,
     variant: DphVariant = 'radne', dZjist?: string, reason?: string,
   ) => {
-    const sid = localStorage.getItem('myinvoice.current_supplier_id')
+    const sid = requestSupplierId()
     const params = new URLSearchParams({ year: String(year), month: String(month) })
     if (period) params.set('period', period)
     if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
@@ -963,4 +1289,37 @@ export const reportsApi = {
     if (reason) params.set('reason', reason)
     return `/api/reports/dphdp3?${params.toString()}`
   },
+}
+
+export interface PohodaScheduleConfig {
+  enabled: boolean
+  run_day: number
+  include_credit_notes: boolean
+  recipient_email: string
+}
+
+export interface PohodaScheduleRun {
+  id: number
+  period_label: string
+  trigger_by: 'cron' | 'manual'
+  status: 'sending' | 'ok' | 'queued' | 'error'
+  doc_count: number
+  attempts: number
+  error: string | null
+  created_at: string
+  changed_after: number
+}
+
+export interface PohodaScheduleProblem {
+  period_label: string
+  error: string | null
+  attempts: number
+  created_at: string
+}
+
+export const pohodaScheduleApi = {
+  get: () => api.get<{ config: PohodaScheduleConfig; runs: PohodaScheduleRun[]; problem: PohodaScheduleProblem | null }>('/reports/pohoda-schedule').then(r => r.data),
+  save: (config: PohodaScheduleConfig) => api.put('/reports/pohoda-schedule', config).then(r => r.data),
+  run: (month: string, confirmRepeat = false) =>
+    api.post<{ status: string; doc_count: number; error?: string | null }>('/reports/pohoda-schedule/run', { month, confirm_repeat: confirmRepeat }).then(r => r.data),
 }

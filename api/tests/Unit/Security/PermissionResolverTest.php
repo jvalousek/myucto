@@ -6,6 +6,7 @@ namespace MyInvoice\Tests\Unit\Security;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\PermissionCatalog;
 use MyInvoice\Security\PermissionResolver;
@@ -58,6 +59,26 @@ final class PermissionResolverTest extends TestCase
 
         self::assertSame(7, $role->id);
         self::assertSame(AccessLevel::READ, $role->level('invoices'));
+    }
+
+    public function testMyeetReadOnlyPreservesExportWithoutGrantingNewPermissions(): void
+    {
+        $this->insertRole(2, 'Správce firmy', 'staff', true, [
+            'invoices' => AccessLevel::WRITE->value,
+            'utilities.export' => AccessLevel::READ->value,
+        ], 'admin');
+        $resolver = $this->resolver(new SupplierAccess(11, false, null));
+        $request = $this->request(2, 'staff');
+        $role = $resolver->resolve($request->withAttribute(SupplierScopeMiddleware::ATTR_MYEET_READONLY_SUPPLIER_ID, 11));
+
+        self::assertSame(AccessLevel::READ, $role->level('invoices'));
+        self::assertSame(AccessLevel::READ, $role->level('utilities.export'));
+        self::assertSame(AccessLevel::NONE, $role->level('purchase_invoices'));
+        self::assertFalse($role->isCompanyAdmin());
+        self::assertSame(AccessLevel::WRITE, $resolver->resolve($request)->level('invoices'));
+        self::assertSame(AccessLevel::WRITE, $resolver->resolve(
+            $request->withAttribute(SupplierScopeMiddleware::ATTR_MYEET_READONLY_SUPPLIER_ID, 12),
+        )->level('invoices'));
     }
 
     public function testDeactivatedRoleGrantsNoPermission(): void
@@ -115,6 +136,22 @@ final class PermissionResolverTest extends TestCase
         self::assertTrue($defaultRole->canCreateSupplier());
     }
 
+    public function testClientEffectivePermissionsDoNotAdvertiseSubmitWithoutArchiveRead(): void
+    {
+        $this->insertRole(8, 'Podatel bez archivu', 'client', true, ['reports.submit' => 2]);
+        $role = $this->resolver(new SupplierAccess(11, false, null))->resolve($this->request(8, 'client'));
+        self::assertArrayNotHasKey('reports.submit', $role->permissions,
+            'Matice pro UI musí odmítnout podávání stejně jako serverový PermissionChecker.');
+    }
+
+    public function testClientEffectiveArchiveGrantIsReadOnlyAndKeepsExplicitSubmit(): void
+    {
+        $this->insertRole(8, 'Podatel s archivem', 'client', true, ['reports.submissions' => 2, 'reports.submit' => 2]);
+        $role = $this->resolver(new SupplierAccess(11, false, null))->resolve($this->request(8, 'client'));
+        self::assertSame(1, $role->permissions['reports.submissions']);
+        self::assertSame(2, $role->permissions['reports.submit']);
+    }
+
     /** @param array<string, int> $permissions */
     private function insertRole(
         int $id,
@@ -135,6 +172,31 @@ final class PermissionResolverTest extends TestCase
         foreach ($permissions as $key => $level) {
             $stmt->execute([$id, $key, $level]);
         }
+    }
+
+    public function testTechnicalMarkerPreventsSuperadminAndMembershipFallbacks(): void
+    {
+        $this->insertRole(19, 'Technický správce', 'instance_admin', true, ['invoices' => 2], 'instance_admin');
+        $this->insertRole(20, 'Nekonzistentní role', 'superadmin', true, [], 'instance_admin');
+        $resolver = $this->resolver(new SupplierAccess(77, false, 999));
+        foreach ([
+            ['id' => 19, 'type' => 'instance_admin', 'system_key' => 'superadmin'],
+            ['id' => 19, 'type' => 'superadmin', 'system_key' => 'instance_admin'],
+        ] as $summary) {
+            $request = $this->request(19, 'instance_admin')->withAttribute(AuthMiddleware::ATTR_USER, [
+                'id' => 10, 'role_id' => 19, 'role' => 'admin', 'is_superadmin' => true, 'role_summary' => $summary,
+            ]);
+            foreach ([$resolver->resolve($request), $resolver->resolveDefault($request)] as $role) {
+                self::assertTrue($role->isInstanceAdmin());
+                self::assertFalse($role->isSuperadmin());
+                self::assertSame([], $role->permissions);
+            }
+        }
+        $malformed = $this->request(20, 'instance_admin')->withAttribute(AuthMiddleware::ATTR_USER, [
+            'id' => 10, 'role_id' => 20, 'is_superadmin' => true,
+            'role_summary' => ['type' => 'instance_admin', 'system_key' => 'superadmin'],
+        ]);
+        self::assertFalse($resolver->resolveDefault($malformed)->isActive);
     }
 
     private function resolver(SupplierAccess $access): PermissionResolver

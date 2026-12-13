@@ -4,14 +4,31 @@ declare(strict_types=1);
 
 namespace MyInvoice\Repository;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Accounting\ItemPostingAccounts;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\CzkRecap;
+use MyInvoice\Service\Invoice\InvoiceCalendar;
+use MyInvoice\Service\Invoice\InvoiceRounding;
+use MyInvoice\Service\Invoice\InvoiceCalculator;
+use MyInvoice\Service\Invoice\InvoiceHeaderDiscount;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Service\Invoice\OverduePolicy;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Report\VatLedgerService;
+use MyInvoice\Service\SalesQuote\QuoteInvoiceOrigin;
 use MyInvoice\Support\PaymentMethods;
+use MyInvoice\Service\Accounting\Bulk\BulkTransaction;
+use MyInvoice\Service\DocumentList\DocumentListInsights;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use PDO;
+use MyInvoice\Support\Sql\AdvanceDrawSql;
+use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\RetentionSql;
+use MyInvoice\Service\Accounting\Dimension\DimensionFilter;
+
 
 /**
  * CRUD pro faktury + položky + listing s grupováním po měsících (DUZP).
@@ -22,6 +39,13 @@ use PDO;
  */
 final class InvoiceRepository
 {
+    /**
+     * Jednotka řádku, který klíč `unit` vůbec nepošle (nebo pošle null). Sdílí ji
+     * kontrola desetinných míst ({@see \MyInvoice\Service\Codebook\UnitPrecision}),
+     * aby kontrolovala tutéž jednotku, se kterou se řádek uloží.
+     */
+    public const DEFAULT_ITEM_UNIT = 'ks';
+
     public function __construct(
         private readonly Connection $db,
         private readonly TaxConstantsRepository $taxConstants,
@@ -79,7 +103,115 @@ final class InvoiceRepository
         return $this->hasSimplified;
     }
 
+    /**
+     * Volba „netisknout odběratele" na zjednodušeném dokladu (migrace 2037). Bez sloupce
+     * se odběratel tiskne jako dosud.
+     */
+    private function supportsHideCustomer(): bool
+    {
+        return $this->db->hasColumn('invoices', 'hide_customer_on_pdf');
+    }
+
+    /**
+     * Výchozí hodnota volby pro nový doklad: platí jen pro zjednodušený doklad a bere se
+     * z nastavení firmy, pokud ji volající neposlal sám.
+     *
+     * @param array<string,mixed> $data
+     */
+    private function hideCustomerForNewDraft(array $data, int $supplierId): int
+    {
+        // Běžná faktura odběratele nést musí (§ 29), volba se u ní neukládá.
+        if (empty($data['is_simplified'])) {
+            return 0;
+        }
+        if (array_key_exists('hide_customer_on_pdf', $data)) {
+            return !empty($data['hide_customer_on_pdf']) ? 1 : 0;
+        }
+        if (!$this->db->hasColumn('supplier', 'simplified_hide_customer_default')) {
+            return 0;
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT simplified_hide_customer_default FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return (int) (bool) $stmt->fetchColumn();
+    }
+
+    /**
+     * Cache existence sloupce price_level_id (migrace 1880, cenová hladina dokladu). Bez
+     * sloupce se doklad uloží bez hladiny; ceny řádků jsou uložené samostatně, hladina
+     * je jen pomůcka pro nacenění v editoru.
+     */
+    private ?bool $hasPriceLevel = null;
+
+    private function supportsPriceLevel(): bool
+    {
+        if ($this->hasPriceLevel === null) {
+            $this->hasPriceLevel = $this->db->hasColumn('invoices', 'price_level_id');
+        }
+        return $this->hasPriceLevel;
+    }
+
+    private static function normalizePriceLevelId(mixed $value): ?int
+    {
+        return is_numeric($value) && (int) $value > 0 ? (int) $value : null;
+    }
+
     private ?bool $hasOssItemColumns = null;
+
+    private ?bool $hasItemTracking = null;
+
+    private ?bool $hasRecyclingFees = null;
+
+    private ?bool $hasLineDiscount = null;
+
+    /** Stabilní vazby pásmového účtování; běžné položky fungují i před příslušnou migrací. */
+    public function supportsWorkReportBilling(): bool
+    {
+        return $this->db->hasColumn('invoice_items', 'linked_work_report_id')
+            && $this->db->hasColumn('invoice_items', 'work_report_billing_key');
+    }
+
+    /** Ceníková cena a sleva řádku (migrace 2035); starší instance je nemají. */
+    private function supportsLineDiscount(): bool
+    {
+        if ($this->hasLineDiscount === null) {
+            $this->hasLineDiscount = $this->db->hasColumn('invoice_items', \MyInvoice\Service\Invoice\LineDiscount::LIST_COLUMN);
+        }
+        return $this->hasLineDiscount;
+    }
+
+    private ?bool $hasManualPrice = null;
+
+    /** Záloha čerpaná odpočtovým řádkem (migrace 2298); starší instance sloupec nemají. */
+    private ?bool $hasAdvanceDraw = null;
+
+    private function supportsAdvanceDraw(): bool
+    {
+        return $this->hasAdvanceDraw ??= $this->db->hasColumn('invoice_items', 'advance_invoice_id');
+    }
+
+    /** Příznak „cenu zadá člověk" (migrace 2274); starší instance ho nemají. */
+    private function supportsManualPrice(): bool
+    {
+        return $this->hasManualPrice ??= $this->db->hasColumn('invoice_items', 'manual_price');
+    }
+
+    /** Sloupec výběru sériových čísel a šarží na řádku (migrace 2016); starší instance ho nemají. */
+    /** Řádky recyklačního příspěvku (2408): typ poplatku, vazba na řádek zboží, snímek sazby. */
+    private function supportsRecyclingFees(): bool
+    {
+        if ($this->hasRecyclingFees === null) {
+            $this->hasRecyclingFees = $this->db->hasColumn('invoice_items', 'fee_type_id');
+        }
+        return $this->hasRecyclingFees;
+    }
+
+    private function supportsItemTracking(): bool
+    {
+        if ($this->hasItemTracking === null) {
+            $this->hasItemTracking = $this->db->hasColumn('invoice_items', 'tracking_json');
+        }
+        return $this->hasItemTracking;
+    }
 
     private function supportsOssItemColumns(): bool
     {
@@ -130,18 +262,20 @@ final class InvoiceRepository
      * dodavatele nad sdílený řádek měny. Rozpad vazby má zhasnout bankovní údaje,
      * ne celý doklad.
      */
-    public function find(int $id): ?array
+    public function find(int $id, bool $includeImportedCzk = false): ?array
     {
         $pdo = $this->db->pdo();
 
         $stmt = $pdo->prepare(
             'SELECT i.*,
                     c.company_name AS client_company_name, c.main_email AS client_main_email,
-                    c.ic AS client_ic, c.dic AS client_dic,
+                    c.ic AS client_ic, c.dic AS client_dic, c.is_vat_payer AS client_current_is_vat_payer,
                     c.language AS client_language,
-                    c.reverse_charge AS client_reverse_charge,
+                    c.reverse_charge AS client_reverse_charge, c.is_walk_in AS client_is_walk_in,
+                    c.simplified_only AS client_simplified_only,
                     u.name AS created_by_name,
                     p.name AS project_name, p.hourly_rate AS project_hourly_rate,
+                    p.billing_template_id AS project_billing_template_id,
                     p.payment_due_days AS project_payment_due_days,
                     p.project_number AS project_number, p.contract_number AS contract_number,
                     p.requires_work_report_approval AS project_requires_approval,
@@ -168,7 +302,14 @@ final class InvoiceRepository
         if ($row === false) return null;
 
         $row = $this->castInvoice($row);
-        $row['items'] = $this->itemsFor($id);
+        // Odkaz ke schválení výkazu je bearer oprávnění: kdo zná token, schválí výkaz
+        // za zákazníka a tím fakturu vystaví a odešle. Detail faktury čte i role jen
+        // pro čtení a token se scope `read`, proto token ani jeho otisk z detailu
+        // nevychází. Zákazník ho dostane e-mailem, volající request-approval
+        // v odpovědi; připomínky si ho čtou vlastním dotazem.
+        unset($row['approval_token'], $row['approval_receipt_hash']);
+        $hasImportedCzk = isset($row['import_total_with_vat_czk']);
+        $row['items'] = $this->itemsFor($id, $includeImportedCzk || $hasImportedCzk);
 
         // Fakturační emaily projektu (jen popisky, používané v UI hlavičce)
         if (!empty($row['project_id'])) {
@@ -191,6 +332,8 @@ final class InvoiceRepository
                 $discountAmount -= (float) $it['total_without_vat'];
             }
         }
+        // Efektivní platební VS (#249): payment_variable_symbol, jinak z čísla dokladu.
+        $row['payment_varsymbol'] = VariableSymbolNormalizer::forInvoicePayment($row);
         $row['totals'] = [
             'without_vat'        => $row['total_without_vat'],
             'vat'                => $row['total_vat'],
@@ -216,6 +359,8 @@ final class InvoiceRepository
                 (float) $row['exchange_rate'],
                 $rateDate,
                 $fallback,
+                $row['items'],
+                isset($row['import_total_with_vat_czk']) ? (float) $row['import_total_with_vat_czk'] : null,
             );
         } else {
             $row['czk_recap'] = null;
@@ -226,12 +371,14 @@ final class InvoiceRepository
         //  - u dokladu s parent_invoice_id: rodič (proforma / původní faktura u storna/dobropisu)
         $row['final_invoice'] = null;
         if (($row['invoice_type'] ?? '') === 'proforma') {
+            // Vazba dokladu i faktura čerpající zálohu odpočtovým řádkem (AdvanceDrawSql).
             $ch = $pdo->prepare(
-                "SELECT id, varsymbol, status FROM invoices
-                  WHERE parent_invoice_id = ? AND invoice_type = 'invoice'
-                  ORDER BY id LIMIT 1"
+                'SELECT i.id, i.varsymbol, i.status FROM (' . AdvanceDrawSql::finalIds('?', '?') . ') fx
+                   JOIN invoices i ON i.id = fx.id
+                  ORDER BY i.id LIMIT 1'
             );
-            $ch->execute([$id]);
+            $sid = (int) $row['supplier_id'];
+            $ch->execute([$sid, $id, $id, $sid]);
             $c = $ch->fetch(PDO::FETCH_ASSOC);
             $row['final_invoice'] = $c === false ? null : [
                 'id' => (int) $c['id'], 'varsymbol' => $c['varsymbol'], 'status' => $c['status'],
@@ -248,19 +395,41 @@ final class InvoiceRepository
             ];
         }
 
+        // Čerpání záloh odpočtovými řádky (AdvancePartialDrawdown): plnění faktury a čerpání
+        // po zálohách. Řádek bez vyznačené zálohy patří záloze z hlavičky.
+        $row['advance_drawdown'] = null;
+        if (($row['invoice_type'] ?? '') === 'invoice') {
+            $parentProforma = ($row['parent_invoice']['invoice_type'] ?? null) === 'proforma'
+                ? (int) $row['parent_invoice']['id'] : null;
+            $summary = \MyInvoice\Service\Invoice\AdvancePartialDrawdown::summarize($row['items'], $parentProforma);
+            if ($summary['drawdowns'] !== []) {
+                $ids = array_map(static fn (array $d): int => $d['proforma_id'], $summary['drawdowns']);
+                $vs = $pdo->prepare(
+                    'SELECT id, varsymbol FROM invoices WHERE supplier_id = ? AND id IN (' . implode(',', $ids) . ')'
+                );
+                $vs->execute([(int) $row['supplier_id']]);
+                $numbers = $vs->fetchAll(PDO::FETCH_KEY_PAIR);
+                foreach ($summary['drawdowns'] as &$d) {
+                    $d['varsymbol'] = isset($numbers[$d['proforma_id']]) ? (string) $numbers[$d['proforma_id']] : null;
+                }
+                unset($d);
+            }
+            $row['advance_drawdown'] = $summary;
+        }
+
         // Existují u tohoto odběratele nespárované zálohy (proforma) k propojení?
         // Počítáme jen pro daňové doklady bez vazby — jinak nemá nabídka „spárovat" smysl.
         // UI tlačítko se schová, když je false (stejná podmínka jako advanceCandidates()).
         $row['has_advance_candidates'] = false;
-        if (($row['invoice_type'] ?? '') === 'invoice' && empty($row['parent_invoice_id'])) {
+        if (($row['invoice_type'] ?? '') === 'invoice' && empty($row['parent_invoice_id'])
+            && ($row['advance_drawdown']['drawdowns'] ?? []) === []) {
             $cand = $pdo->prepare(
                 "SELECT EXISTS (
                           SELECT 1 FROM invoices i
                            WHERE i.supplier_id = ? AND i.client_id = ?
                              AND i.invoice_type = 'proforma' AND i.status != 'cancelled'
                              AND i.id <> ?
-                             AND NOT EXISTS (SELECT 1 FROM invoices ch
-                                              WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice')
+                             AND NOT " . AdvanceSettledSql::proforma('i') . "
                              -- Záloha s vystavenými daňovými doklady k platbě (#89) se ručně
                              -- nepáruje (finál by neměl § 37a odpočty) — linkAdvance ji odmítá.
                              AND NOT EXISTS (SELECT 1 FROM invoices td
@@ -286,6 +455,17 @@ final class InvoiceRepository
             );
             $fcand->execute([(int) $row['supplier_id'], (int) $row['client_id'], $id]);
             $row['has_final_candidates'] = (bool) $fcand->fetchColumn();
+        }
+
+        if (!$includeImportedCzk) {
+            unset($row['import_total_without_vat_czk'], $row['import_total_vat_czk'], $row['import_total_with_vat_czk'],
+                $row['import_amount_to_pay_czk'], $row['import_advance_paid_czk']);
+            if ($hasImportedCzk) {
+                foreach ($row['items'] as &$item) {
+                    unset($item['import_tax_base_czk'], $item['import_tax_vat_czk']);
+                }
+                unset($item);
+            }
         }
 
         return $row;
@@ -347,8 +527,7 @@ final class InvoiceRepository
                 AND i.invoice_type = 'proforma'
                 AND i.status != 'cancelled'
                 AND i.id <> ?
-                AND NOT EXISTS (SELECT 1 FROM invoices ch
-                                 WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice')
+                AND NOT " . AdvanceSettledSql::proforma('i') . "
                 -- Záloha s vystavenými daňovými doklady k platbě (#89) — viz has_advance_candidates.
                 AND NOT EXISTS (SELECT 1 FROM invoices td
                                  WHERE td.parent_invoice_id = i.id AND td.invoice_type = 'tax_document'
@@ -389,12 +568,32 @@ final class InvoiceRepository
         if ($finalId === $advanceId) {
             throw new \RuntimeException('Nelze propojit doklad sám se sebou.');
         }
-        $final   = $this->find($finalId);
+        // Vazba přiřadí proformě celou stranu čerpání faktury na 324; nesmí se potkat
+        // s čerpáním po dvojicích (invoice_advance_deductions). Zámky dokladů jako čerpání.
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) $pdo->beginTransaction();
+        try {
+            AdvanceDeductionRepository::assertLinkAllowed($pdo, $supplierId, 'invoice', $finalId, $advanceId);
+            $this->linkAdvanceLocked($finalId, $advanceId, $supplierId);
+            if ($ownTx) $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    private function linkAdvanceLocked(int $finalId, int $advanceId, int $supplierId): void
+    {
+        $final   = $this->find($finalId, includeImportedCzk: true);
         $advance = $this->find($advanceId);
         if ($final === null || $advance === null
             || (int) ($final['supplier_id'] ?? 0) !== $supplierId
             || (int) ($advance['supplier_id'] ?? 0) !== $supplierId) {
             throw new \RuntimeException('Doklad nenalezen.');
+        }
+        if ($final['import_total_with_vat_czk'] !== null) {
+            throw new \RuntimeException('Na převzatém dokladu s částkami ze zdroje nelze změnit vazbu na zálohu.');
         }
         if (($advance['invoice_type'] ?? '') !== 'proforma') {
             throw new \RuntimeException('Propojit lze jen se zálohovou fakturou (proforma).');
@@ -404,6 +603,9 @@ final class InvoiceRepository
         }
         if (!empty($final['parent_invoice_id'])) {
             throw new \RuntimeException('Faktura už je propojena s jiným dokladem.');
+        }
+        if (($final['advance_drawdown']['drawdowns'] ?? []) !== []) {
+            throw new \RuntimeException('Faktura už čerpá zálohy odpočtovými řádky. Další zálohu přidejte v detailu konceptu faktury (Odečíst zálohu).');
         }
         if ((int) $final['client_id'] !== (int) $advance['client_id']) {
             throw new \RuntimeException('Záloha i finální faktura musí mít stejného odběratele.');
@@ -428,8 +630,9 @@ final class InvoiceRepository
         $tdStmt->execute([$advanceId]);
         if ((int) $tdStmt->fetchColumn() > 0) {
             throw new \RuntimeException(
-                'K záloze existují daňové doklady k přijaté platbě — finál vystav tlačítkem „Vystavit daňový doklad" '
-                . 'z detailu zálohy (doplní odpočtové řádky), ruční propojení by daň zdvojilo.'
+                'K záloze existují daňové doklady k přijaté platbě, ruční propojení by daň zdvojilo. Konečnou fakturu '
+                . 'vystavte tlačítkem „Vystavit fakturu k záloze" v detailu zálohy, nebo na konceptu faktury použijte '
+                . '„Odečíst zálohu" (doplní odpočtové řádky podle daňového dokladu).'
             );
         }
 
@@ -452,24 +655,31 @@ final class InvoiceRepository
             ? [$advanceId, $advanceTotal, $finalId, $supplierId]
             : [$advanceId, $finalId, $supplierId];
         $this->db->pdo()->prepare($sql)->execute($params);
+        if ($setAdvancePaid && ($final['rounding_mode'] ?? 'none') !== 'none') {
+            (new InvoiceCalculator($this->db))->recompute($finalId);
+        }
     }
 
     /**
      * Zruší propojení daňového dokladu se zálohovou fakturou (parent_invoice_id = NULL).
-     * advance_paid_amount ponecháme (ruční korekce). Odpojí jen vazbu na proformu —
+     * Odpočet úhrady v hlavičce, který doplnilo propojení ({@see linkAdvanceLocked()}), se vrátí
+     * na 0, jinak by faktura bez vazby dál vypadala jako uhrazená zálohou. Jinou částku
+     * (ruční korekci) ponecháme. Odpojí jen vazbu na proformu —
      * původní fakturu storna/dobropisu (non-proforma parent) se nedotkne.
      *
-     * Jen pro invoice_type='invoice' (ručně párovatelný finál) — vazba daňového
-     * dokladu k přijaté platbě (#89) je strukturální (drží § 37a odpočty finálu
-     * i vazbu na platbu) a rozpojit nejde.
+     * Jen pro invoice_type='invoice' (ručně párovatelný finál). Vazbu DDKP na zálohu
+     * obsluhuje \MyInvoice\Service\Invoice\TaxDocumentAdvanceLink::unlink().
      */
     public function unlinkAdvance(int $finalId, int $supplierId): void
     {
         $type = $this->db->pdo()->prepare(
-            'SELECT invoice_type, parent_invoice_id FROM invoices WHERE id = ? AND supplier_id = ?'
+            'SELECT invoice_type, parent_invoice_id, import_total_with_vat_czk FROM invoices WHERE id = ? AND supplier_id = ?'
         );
         $type->execute([$finalId, $supplierId]);
         $row = $type->fetch(PDO::FETCH_ASSOC);
+        if (($row['import_total_with_vat_czk'] ?? null) !== null) {
+            throw new \RuntimeException('Na převzatém dokladu s částkami ze zdroje nelze změnit vazbu na zálohu.');
+        }
         if (($row['invoice_type'] ?? null) === 'tax_document') {
             throw new \RuntimeException(
                 'Daňový doklad k přijaté platbě je vázaný na platbu zálohové faktury — propojení nelze zrušit. '
@@ -499,13 +709,24 @@ final class InvoiceRepository
                 );
             }
         }
+        // Částku odpočtu počítá stejně jako propojení: přijaté platby proformy, jinak její celek,
+        // nejvýš do částky faktury. Odpočtové řádky (čerpání § 37a) hlavičku nepoužívají.
         $this->db->pdo()->prepare(
             "UPDATE invoices f
                 JOIN invoices p ON p.id = f.parent_invoice_id
-                SET f.parent_invoice_id = NULL
+                SET f.advance_paid_amount = IF(
+                        NOT EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.invoice_id = f.id AND " . AdvanceDrawSql::deductionLine('ii') . ")
+                        AND ABS(f.advance_paid_amount - LEAST(IF(p.paid_total > 0, p.paid_total, p.total_with_vat), f.total_with_vat)) < 0.005,
+                        0, f.advance_paid_amount),
+                    f.parent_invoice_id = NULL
               WHERE f.id = ? AND f.supplier_id = ? AND f.invoice_type = 'invoice'
+                AND f.import_total_with_vat_czk IS NULL
                 AND p.invoice_type = 'proforma'"
         )->execute([$finalId, $supplierId]);
+        if (($row['invoice_type'] ?? null) === 'invoice') {
+            // Zaokrouhlení dokladu se počítá z částky k úhradě, jako po propojení.
+            (new InvoiceCalculator($this->db))->recompute($finalId);
+        }
     }
 
     /**
@@ -533,6 +754,12 @@ final class InvoiceRepository
                 AND i.status != 'cancelled'
                 AND i.parent_invoice_id IS NULL
                 AND i.id <> ?
+                -- Faktura, která už čerpá zálohu v saldokontu, se vazbou nepáruje (linkAdvance ji odmítne).
+                AND NOT EXISTS (SELECT 1 FROM invoice_advance_deductions iad
+                                 WHERE iad.supplier_id = i.supplier_id AND iad.final_invoice_id = i.id)
+                -- Ani faktura čerpající zálohy odpočtovými řádky (AdvanceDrawSql).
+                AND NOT EXISTS (SELECT 1 FROM invoice_items dii
+                                 WHERE dii.invoice_id = i.id AND dii.advance_invoice_id IS NOT NULL)
               ORDER BY (i.currency_id = ?) DESC,
                        ABS(i.total_with_vat - ?) ASC,
                        i.issue_date DESC, i.id DESC
@@ -553,7 +780,32 @@ final class InvoiceRepository
         ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
 
-    public function itemsFor(int $invoiceId): array
+    public function messageContextSummary(int $invoiceId, int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT i.varsymbol, i.payment_variable_symbol, i.issue_date, i.total_with_vat,
+                    i.supplier_snapshot, i.client_snapshot, cur.code AS currency,
+                    s.company_name AS supplier_name,
+                    COALESCE(NULLIF(c.company_name, ''), TRIM(CONCAT_WS(' ', c.first_name, c.last_name))) AS customer_name,
+                    c.is_walk_in, i.imported_pdf_path IS NOT NULL AND i.imported_pdf_path <> '' AS has_original_pdf
+               FROM invoices i
+               JOIN supplier s ON s.id = i.supplier_id
+               JOIN clients c ON c.id = i.client_id AND c.supplier_id = i.supplier_id
+               JOIN currencies cur ON cur.id = i.currency_id
+              WHERE i.supplier_id = ? AND i.id = ?"
+        );
+        $stmt->execute([$supplierId, $invoiceId]);
+        return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+
+    public function itemsForSupplier(int $invoiceId, int $supplierId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT id FROM invoices WHERE id = ? AND supplier_id = ?');
+        $stmt->execute([$invoiceId, $supplierId]);
+        return $stmt->fetchColumn() === false ? null : $this->itemsFor($invoiceId);
+    }
+
+    public function itemsFor(int $invoiceId, bool $includeImportedCzk = false): array
     {
         $ossSelect = $this->supportsOssItemColumns()
             ? ', ii.oss_applicable, ii.oss_consumer_country, ii.oss_rate_type, ii.oss_supply_type,
@@ -567,19 +819,53 @@ final class InvoiceRepository
         if ($this->supportsOssManualReview()) {
             $ossSelect .= ', ii.oss_needs_manual_review';
         }
+        // Výběr sériových čísel se musí číst, jinak by ho editor nemohl poslat zpět
+        // a replaceItems() (DELETE + INSERT) by ho při uložení zahodil.
+        if ($this->supportsItemTracking()) {
+            $ossSelect .= ', ii.tracking_json';
+        }
+        // Ceníková cena řádku taky: editor ji posílá zpět i po ruční změně ceny.
+        if ($this->supportsLineDiscount()) {
+            $ossSelect .= ', ii.list_unit_price, ii.line_discount_pct';
+        }
+        if ($this->supportsWorkReportBilling()) {
+            $ossSelect .= ', ii.linked_work_report_id, ii.work_report_billing_key';
+        }
+        if ($this->supportsManualPrice()) {
+            $ossSelect .= ', ii.manual_price';
+        }
+        // Záloha odpočtového řádku: editor ji posílá zpět, replaceItems() ji jinak zahodí.
+        if ($this->supportsAdvanceDraw()) {
+            $ossSelect .= ', ii.advance_invoice_id';
+        }
+        if ($includeImportedCzk && $this->db->hasColumn('invoice_items', 'import_tax_base_czk')) {
+            $ossSelect .= ', ii.import_tax_base_czk, ii.import_tax_vat_czk';
+        }
+        // Řádek recyklačního příspěvku (2408): typ, vazba na řádek zboží a snímek sazby se
+        // musí ČÍST, jinak by je replaceItems() (DELETE + INSERT) při uložení zahodil.
+        $feeJoin = '';
+        if ($this->supportsRecyclingFees()) {
+            $ossSelect .= ', ii.fee_type_id, ii.parent_item_id, ii.fee_rate_basis, ii.fee_weight_kg, ii.fee_rate,
+                    ii.fee_rate_currency, ii.fee_exchange_rate, ft.name AS fee_type_name, ft.code AS fee_type_code,
+                    ft.collective_category AS fee_collective_category';
+            $feeJoin = ' LEFT JOIN invoices fi ON fi.id = ii.invoice_id
+          LEFT JOIN stock_fee_types ft ON ft.id = ii.fee_type_id AND ft.supplier_id = fi.supplier_id';
+        }
         $stmt = $this->db->pdo()->prepare(
              'SELECT ii.id, ii.invoice_id, ii.description, ii.quantity, ii.duration_minutes, ii.unit,
                     ii.unit_price_without_vat, ii.vat_rate_id, ii.vat_rate_snapshot,
                     ii.total_without_vat, ii.total_vat, ii.total_with_vat,
-                    ii.order_index, ii.item_kind, ii.linked_work_report_id,
+                    ii.order_index, ii.item_kind,
                     ii.vat_classification_code, ii.stock_item_id, ii.warehouse_id,
-                    ii.small_asset_id, ii.asset_id,
+                    ii.small_asset_id, ii.asset_id, ii.accrual_from, ii.accrual_to, ii.revenue_account_code,
+                    ii.counter_account_code, ii.posting_rule_key,
+                    ii.seller_item_code, ii.stock_item_code,
                     sa.name AS small_asset_name, a.name AS asset_name' . $ossSelect . ',
                     vr.code AS vat_code, vr.label_cs AS vat_label_cs, vr.label_en AS vat_label_en
                FROM invoice_items ii
                JOIN vat_rates vr ON vr.id = ii.vat_rate_id
           LEFT JOIN small_assets sa ON sa.id = ii.small_asset_id
-          LEFT JOIN assets a        ON a.id  = ii.asset_id
+          LEFT JOIN assets a        ON a.id  = ii.asset_id' . $feeJoin . '
               WHERE ii.invoice_id = ?
               ORDER BY ii.order_index, ii.id'
         );
@@ -619,13 +905,62 @@ final class InvoiceRepository
                JOIN clients c ON c.id = i.client_id
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
-                AND i.varsymbol LIKE ?
+                AND (i.varsymbol LIKE ? OR i.payment_variable_symbol LIKE ? OR i.supplier_order_number LIKE ?)
               ORDER BY i.issue_date DESC, i.id DESC
               LIMIT " . (int) $limit
         );
-        $stmt->execute([$supplierId, '%' . $esc . '%']);
+        $stmt->execute([$supplierId, '%' . $esc . '%', $esc . '%', '%' . $esc . '%']);
         return array_map(static fn (array $r) => [
             'id'             => (int) $r['id'],
+            'varsymbol'      => $r['varsymbol'] !== null ? (string) $r['varsymbol'] : null,
+            'invoice_type'   => (string) $r['invoice_type'],
+            'status'         => (string) $r['status'],
+            'issue_date'     => $r['issue_date'] !== null ? (string) $r['issue_date'] : null,
+            'total_with_vat' => (float) $r['total_with_vat'],
+            'currency'       => (string) $r['currency'],
+            'company_name'   => (string) $r['company_name'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Rychlé hledání vystavených faktur ve více firmách naráz, když je aktivní firma
+     * nenašla. O tom, zda smí uživatel výsledek firmy vidět, rozhoduje VOLAJÍCÍ.
+     *
+     * Číslo dokladu a variabilní symbol se porovnávají od začátku, aby obě větve šly
+     * po indexech (supplier_id, varsymbol) a (supplier_id, payment_variable_symbol).
+     * Podřetězec by znamenal projít doklady všech firem uživatele.
+     *
+     * @param list<int> $supplierIds
+     * @return list<array{id:int, supplier_id:int, varsymbol:?string, invoice_type:string, status:string,
+     *                    issue_date:?string, total_with_vat:float, currency:string, company_name:string}>
+     */
+    public function searchQuickAcrossSuppliers(array $supplierIds, string $q, int $limit): array
+    {
+        $supplierIds = array_values(array_unique(array_filter($supplierIds, static fn (int $id): bool => $id > 0)));
+        $q = trim($q);
+        if ($q === '' || $supplierIds === []) return [];
+        $prefix = addcslashes($q, '%_\\') . '%';
+        $in = implode(',', array_fill(0, count($supplierIds), '?'));
+        $limit = max(1, min(100, $limit));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT i.id, i.supplier_id, i.varsymbol, i.invoice_type, i.status, i.issue_date,
+                    i.total_with_vat, COALESCE(cur.code, 'CZK') AS currency,
+                    c.company_name
+               FROM (
+                     (SELECT id FROM invoices WHERE supplier_id IN ($in) AND varsymbol LIKE ? LIMIT $limit)
+                     UNION
+                     (SELECT id FROM invoices WHERE supplier_id IN ($in) AND payment_variable_symbol LIKE ? LIMIT $limit)
+                    ) hit
+               JOIN invoices i ON i.id = hit.id
+               JOIN clients c ON c.id = i.client_id
+          LEFT JOIN currencies cur ON cur.id = i.currency_id
+              ORDER BY i.issue_date DESC, i.id DESC
+              LIMIT $limit"
+        );
+        $stmt->execute([...$supplierIds, $prefix, ...$supplierIds, $prefix]);
+        return array_map(static fn (array $r) => [
+            'id'             => (int) $r['id'],
+            'supplier_id'    => (int) $r['supplier_id'],
             'varsymbol'      => $r['varsymbol'] !== null ? (string) $r['varsymbol'] : null,
             'invoice_type'   => (string) $r['invoice_type'],
             'status'         => (string) $r['status'],
@@ -712,7 +1047,44 @@ final class InvoiceRepository
         return ['ids' => $ids, 'none' => $none];
     }
 
-    public function listGroupedByMonth(array $filters = [], int $page = 1, int $perPage = 0): array
+    /**
+     * Id faktur, které vybírá filtr seznamu ({@see listWhere()}), pro hromadné akce:
+     * nejvýš `$limit` id a celkový počet. Bez firmy nevybere nic.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{total:int, ids:list<int>}
+     */
+    public function listIds(array $filters, int $limit): array
+    {
+        if ((int) ($filters['supplier_id'] ?? 0) <= 0) {
+            return ['total' => 0, 'ids' => []];
+        }
+        [$whereSql, $params] = $this->listWhere($filters);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT i.id, COUNT(*) OVER() AS total FROM invoices i
+               JOIN clients c ON c.id = i.client_id
+          LEFT JOIN projects p ON p.id = i.project_id
+               JOIN currencies cur ON cur.id = i.currency_id
+              WHERE $whereSql
+              ORDER BY i.id
+              LIMIT " . max(1, $limit)
+        );
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return [
+            'total' => $rows === [] ? 0 : (int) $rows[0]['total'],
+            'ids'   => array_map(static fn (array $r): int => (int) $r['id'], $rows),
+        ];
+    }
+
+    /**
+     * WHERE seznamu faktur nad aliasy `i` (invoices), `c` (clients) a `cur` (currencies).
+     * Sdílí ho seznam i kniha vystavených faktur, aby export vybral totéž co obrazovka.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{0:string, 1:list<mixed>}
+     */
+    public function listWhere(array $filters): array
     {
         $where = ['1=1'];
         $params = [];
@@ -721,6 +1093,8 @@ final class InvoiceRepository
             $where[] = 'i.supplier_id = ?';
             $params[] = (int) $filters['supplier_id'];
         }
+
+        EntityTagRepository::filter(TagTarget::Invoice, 'i.id', $filters['tag_ids'] ?? '', $where, $params);
 
         if (!empty($filters['type'])) {
             $types = is_array($filters['type']) ? $filters['type'] : [$filters['type']];
@@ -777,6 +1151,12 @@ final class InvoiceRepository
             }
             // Prázdné ids bez `none` = vyloučené kategorie tenantovi nepatří → nevylučuje se nic.
         }
+        // Hodnota dimenze na hlavičce, položce nebo v rozpadu (DimensionFilter::documentSql).
+        if (($filters['dimension'] ?? null) instanceof DimensionFilter) {
+            [$dimensionSql, $dimensionParams] = $filters['dimension']->documentSql('i', 'invoice', $supplierId);
+            $where[] = $dimensionSql;
+            array_push($params, ...$dimensionParams);
+        }
         if (!empty($filters['year'])) {
             // Sargovatelný půlotevřený rozsah místo YEAR(...) — využije idx_inv_supplier_efftax.
             $y = (int) $filters['year'];
@@ -801,6 +1181,10 @@ final class InvoiceRepository
             $where[] = 'cur.code = ?';
             $params[] = strtoupper((string) $filters['currency']);
         }
+        if (!empty($filters['cashflow_draft_unscheduled'])) {
+            $where[] = \MyInvoice\Service\Crm\DraftCashFlow::eligibleSql();
+            $where[] = '(i.due_date IS NULL OR i.due_date < CURDATE())';
+        }
         if (!empty($filters['unpaid_only'])) {
             $where[] = "i.status IN ('issued','sent','reminded')";
             // Pohledávky = vše kromě proforem + NEZAPLACENÉ NESPÁROVANÉ proformy
@@ -810,22 +1194,28 @@ final class InvoiceRepository
             // Spárovaná proforma se vynechá, dluh nese ostrý doklad. Zrcadlí dashboard
             // (receivableDocTypeSql) a InvoiceAmountPolicy.
             $where[] = "(i.invoice_type != 'proforma'"
-                . " OR NOT EXISTS (SELECT 1 FROM invoices ch"
-                . " WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice'))";
+                . ' OR NOT ' . AdvanceSettledSql::proforma('i') . ')';
             // Finální daňový doklad k zaplacené proformě má amount_to_pay = 0 by design
             // (záloha pokryla celek) — není nezaplacený, jen status zůstal 'issued'.
             // Dobropisy (záporný total) ponecháváme. Částečné úhrady (#89): dlužná
             // částka = amount_to_pay - paid_total.
-            $where[] = "(i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0)";
+            $where[] = "(i.invoice_type NOT IN ('rent_calendar','advance_calendar','cancellation') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))";
         }
         if (!empty($filters['overdue'])) {
             $operator = $this->overduePolicy->comparisonOperator();
             $where[] = "i.status IN ('issued','sent','reminded') AND i.due_date {$operator} CURDATE()";
             // Stejná pohledávková sémantika jako unpaid (vč. nespárovaných proforem).
             $where[] = "(i.invoice_type != 'proforma'"
-                . " OR NOT EXISTS (SELECT 1 FROM invoices ch"
-                . " WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice'))";
-            $where[] = "(i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0)";
+                . ' OR NOT ' . AdvanceSettledSql::proforma('i') . ')';
+            $where[] = "(i.invoice_type NOT IN ('rent_calendar','advance_calendar','cancellation') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))";
+            // Zbývá-li jen pozastávka ještě nesplatná, doklad po splatnosti není.
+            $where[] = RetentionSql::overdueGuard('i', $operator);
+        }
+        // Pozastávky (migrace 2409): 'open' = neuhrazená pozastávka, 'any' = doklad s pozastávkou.
+        if (($filters['retention'] ?? '') === 'open') {
+            $where[] = RetentionSql::openRetention('i');
+        } elseif (($filters['retention'] ?? '') === 'any') {
+            $where[] = "i.retention_amount > 0 AND i.invoice_type = 'invoice'";
         }
         // Neuhrazené K DATU X (task #4, účetní sestava „saldo bez saldokonta") — na rozdíl
         // od `unpaid_only`/`overdue` výše NEJDE o dnešní status/amount_to_pay, ale o stav,
@@ -848,9 +1238,9 @@ final class InvoiceRepository
             $params[] = $asOf;
             // Stejná pohledávková sémantika jako unpaid_only/overdue: spárovaná proforma dluh
             // nenese, dluh nese ostrý doklad.
+            $where[] = "i.invoice_type NOT IN ('rent_calendar','advance_calendar','cancellation')";
             $where[] = "(i.invoice_type != 'proforma'"
-                . " OR NOT EXISTS (SELECT 1 FROM invoices ch"
-                . " WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice'))";
+                . ' OR NOT ' . AdvanceSettledSql::proforma('i') . ')';
             // Guard „amount_to_pay > 0" (viz AGENTS.md) je tu implicitní: je-li amount_to_pay
             // už dnes 0 (finál kryt zálohou), rozdíl proti Σ plateb do asOf nikdy nepřekročí
             // toleranci a doklad se nevybere sám od sebe.
@@ -906,15 +1296,38 @@ final class InvoiceRepository
             // Hledá i v TEXTU POLOŽEK faktury (EXISTS, ne JOIN — JOIN by fakturu znásobil na
             // počet položek a rozbil COUNT i stránkování). $whereSql je sdílený mezi count
             // i hlavním dotazem, takže stačí doplnit tady jednou.
-            $where[] = '(i.varsymbol LIKE ? OR c.company_name LIKE ?'
-                . ' OR EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.invoice_id = i.id'
-                . ' AND ii.description LIKE ?))';
-            $params[] = $q . '%';
-            $params[] = '%' . $q . '%';
-            $params[] = '%' . $q . '%';
+            $or = [
+                'i.varsymbol LIKE ?',
+                'i.payment_variable_symbol LIKE ?',
+                'c.company_name LIKE ?',
+                'i.supplier_order_number LIKE ?',
+                'EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.invoice_id = i.id AND ii.description LIKE ?)',
+            ];
+            array_push($params, $q . '%', $q . '%', '%' . $q . '%', '%' . $q . '%', '%' . $q . '%');
+            // Platební VS bez vlastního payment_variable_symbol = číslice z čísla dokladu
+            // (VariableSymbolNormalizer::forInvoicePayment) — „20260001" najde „2026-0001".
+            $rawQ = trim((string) $filters['q']);
+            if (ctype_digit($rawQ)) {
+                $or[] = "(i.payment_variable_symbol IS NULL AND REGEXP_REPLACE(i.varsymbol, '[^0-9]', '') LIKE ?)";
+                $params[] = $rawQ . '%';
+            }
+            $where[] = '(' . implode(' OR ', $or) . ')';
         }
 
-        $whereSql = implode(' AND ', $where);
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            [$sql, $extra] = $documentQuery->predicate($supplierId);
+            if ($sql !== '') {
+                $where[] = $sql;
+                array_push($params, ...$extra);
+            }
+        }
+        return [implode(' AND ', $where), $params];
+    }
+
+    public function listGroupedByMonth(array $filters = [], int $page = 1, int $perPage = 0): array
+    {
+        [$whereSql, $params] = $this->listWhere($filters);
 
         $total = null;
         if ($perPage > 0) {
@@ -948,17 +1361,55 @@ final class InvoiceRepository
                 . ' AND ' . $flaggedOss . ') AS oss_review_oss,';
         }
 
+        $clientIcSql = $this->saleCounterpartyIcExpr('i', 'c');
+        $clientDicSql = VatLedgerService::saleCounterpartyDicExpr($this->db, 'i', 'c');
+        $sortColumns = [
+            'number' => 'i.varsymbol', 'client' => 'c.company_name', 'type' => 'i.invoice_type',
+            'client_ic' => "($clientIcSql)", 'client_dic' => "($clientDicSql)",
+            'issue_date' => 'i.issue_date', 'issued' => 'COALESCE(i.tax_date, i.issue_date)', 'due' => 'i.due_date', 'amount' => 'i.amount_to_pay',
+            'status' => 'i.status', 'payment_vs' => "COALESCE(NULLIF(LEFT(REGEXP_REPLACE(i.payment_variable_symbol, '[^0-9]', ''), 10), ''), LEFT(REGEXP_REPLACE(i.varsymbol, '[^0-9]', ''), 10))",
+            'order_number' => 'i.supplier_order_number', 'paid_at' => 'i.paid_at',
+            'payment_method' => 'i.payment_method', 'booked_at' => 'i.booked_at',
+            'exchange_rate' => 'i.exchange_rate',
+            'amount_czk' => "CASE WHEN cur.code = 'CZK' THEN i.total_with_vat ELSE i.total_with_vat * i.exchange_rate END",
+            'base' => 'i.total_without_vat', 'vat' => 'i.total_vat', 'total' => 'i.total_with_vat',
+            'project' => 'p.name', 'sent_at' => 'i.sent_at', 'paid_total' => 'i.paid_total',
+            'remaining_amount' => self::remainingSql('i'),
+            'vat_breakdown' => 'i.total_vat',
+            'country' => 'co.iso2',
+            'note' => "CONCAT_WS(' ', NULLIF(i.note_above_items, ''), NULLIF(i.note_below_items, ''))",
+            'journal_notes' => "(SELECT n.body FROM journal_entries je JOIN journal_entry_notes n ON n.entry_id = je.id AND n.supplier_id = je.supplier_id WHERE je.supplier_id = i.supplier_id AND je.source_type = 'invoice' AND je.source_id = i.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL AND n.deleted_at IS NULL ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC LIMIT 1)",
+            'debit_accounts' => "(SELECT ca.account_code FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.side = 'debit' JOIN chart_of_accounts ca ON ca.id = jel.account_id WHERE je.supplier_id = i.supplier_id AND je.source_type = 'invoice' AND je.source_id = i.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL ORDER BY CASE WHEN ca.account_code REGEXP '^[56]' THEN 0 WHEN ca.account_code LIKE '343%' THEN 2 ELSE 1 END, ca.account_code LIMIT 1)",
+            'credit_accounts' => "(SELECT ca.account_code FROM journal_entries je JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.side = 'credit' JOIN chart_of_accounts ca ON ca.id = jel.account_id WHERE je.supplier_id = i.supplier_id AND je.source_type = 'invoice' AND je.source_id = i.id AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL ORDER BY CASE WHEN ca.account_code REGEXP '^[56]' THEN 0 WHEN ca.account_code LIKE '343%' THEN 2 ELSE 1 END, ca.account_code LIMIT 1)",
+            'locked' => 'i.booked_at',
+        ];
+        $sortKey = (string) ($filters['sort_key'] ?? '');
+        $sortDir = strtolower((string) ($filters['sort_dir'] ?? '')) === 'asc' ? 'ASC' : 'DESC';
+        $groupByMonth = ($filters['group_by_month'] ?? true) !== false;
+        $sortSql = isset($sortColumns[$sortKey])
+            ? $sortColumns[$sortKey] . ' ' . $sortDir . ', i.id DESC'
+            : 'i.effective_tax_date DESC, i.id DESC';
+        if ($groupByMonth && isset($sortColumns[$sortKey])) {
+            $monthDir = $sortKey === 'issued' ? $sortDir : 'DESC';
+            $sortSql = "DATE_FORMAT(i.effective_tax_date, '%Y-%m') {$monthDir}, " . $sortSql;
+        }
+
         $sql = "SELECT $ossReviewSelect
-                       i.id, i.varsymbol, i.invoice_type, i.parent_invoice_id, i.recurring_template_id,
+                       i.id, i.varsymbol, i.payment_variable_symbol, i.supplier_order_number,
+                       i.invoice_type, i.parent_invoice_id, i.calendar_id, i.recurring_template_id,
                        i.client_id, i.project_id, i.supplier_id,
                        i.issue_date, i.tax_date, i.due_date,
                        i.currency_id, cur.code AS currency, cur.symbol AS currency_symbol, cur.decimals AS currency_decimals,
                        i.total_without_vat, i.total_vat, i.total_with_vat,
+                       i.note_above_items, i.note_below_items, co.iso2 AS country,
                        i.advance_paid_amount, i.amount_to_pay, i.paid_total,
+                       i.retention_amount, i.retention_due_date,
+                       " . self::remainingSql('i') . " AS remaining_amount,
                        i.status, i.payment_method, i.revenue_category_id, i.exchange_rate,
                        i.sent_at, i.last_reminder_at, i.reminder_count,
                        i.paid_at, i.cancelled_at, i.booked_at,
                        c.company_name AS client_company_name,
+                       ($clientIcSql) AS client_ic, ($clientDicSql) AS client_dic,
                        p.name AS project_name,
                        p.requires_work_report_approval AS project_requires_approval,
                        EXISTS (SELECT 1 FROM work_reports wr WHERE wr.invoice_id = i.id) AS has_work_report,
@@ -966,9 +1417,10 @@ final class InvoiceRepository
                   FROM invoices i
                   JOIN clients c ON c.id = i.client_id
              LEFT JOIN projects p ON p.id = i.project_id
+             LEFT JOIN countries co ON co.id = c.country_id
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE $whereSql
-                 ORDER BY i.effective_tax_date DESC, i.id DESC";
+                 ORDER BY $sortSql";
 
         if ($perPage > 0) {
             $offset = max(0, ($page - 1) * $perPage);
@@ -990,9 +1442,11 @@ final class InvoiceRepository
 
         // Grupování po měsíci
         $grouped = [];
+        $pageIds = [];
         foreach ($rows as $row) {
             $row = $this->castInvoice($row);
-            $month = (string) $row['month_bucket'];
+            $row['payment_varsymbol'] = VariableSymbolNormalizer::forInvoicePayment($row);
+            $month = $groupByMonth ? (string) $row['month_bucket'] : '';
             if (!isset($grouped[$month])) {
                 $grouped[$month] = [
                     'month' => $month,
@@ -1002,62 +1456,27 @@ final class InvoiceRepository
                 ];
             }
             $grouped[$month]['invoices'][] = $row;
-            $grouped[$month]['count']++;
-
-            $cur = $row['currency'];
-            if (!isset($grouped[$month]['totals_per_currency'][$cur])) {
-                $grouped[$month]['totals_per_currency'][$cur] = [
-                    'currency'        => $cur,
-                    'without_vat'     => 0.0,
-                    'vat'             => 0.0,
-                    'with_vat'        => 0.0,
-                    // Predikce: koncepty (draft) vystavených faktur/dobropisů – ještě nejsou
-                    // obratem, ale ukazují, kolik je „rozpracováno" k vystavení v daném měsíci.
-                    'draft_without_vat' => 0.0,
-                    'draft_vat'         => 0.0,
-                    'draft_with_vat'    => 0.0,
-                ];
-            }
-            // Do obratu počítáme jen vystavené faktury + dobropisy + daňové doklady
-            // k přijaté platbě (finál k záloze pak nese jen zbytek přes odpočtové řádky).
-            // Vyloučeno: draft (koncepty), proforma (zálohovky), cancelled (storno), cancellation (interní storno).
-            //
-            // Dobropis obrat vždy SNIŽUJE (§ 4a ZDPH), proto se u něj znaménko vynucuje.
-            // Dřív se jen spoléhalo na to, že má záporné částky — u dobropisu chybně
-            // zadaného s kladným součtem (žádná negace; blokovaná je jen dvojí, viz
-            // InvoiceAmountPolicy) by se obrat NAVÝŠIL. To je citlivé: obrat rozhoduje
-            // o limitu registrace k DPH. Pro správně zadaný dobropis je to no-op.
-            $sign = static fn (float $v): float => $v;
-            if ($row['invoice_type'] === 'credit_note') {
-                $sign = static fn (float $v): float => -abs($v);
-            }
-            if (in_array($row['status'], ['issued', 'sent', 'reminded', 'paid'], true)
-                && in_array($row['invoice_type'], ['invoice', 'credit_note', 'tax_document'], true)) {
-                $grouped[$month]['totals_per_currency'][$cur]['without_vat'] += $sign((float) $row['total_without_vat']);
-                $grouped[$month]['totals_per_currency'][$cur]['vat']         += $sign((float) $row['total_vat']);
-                $grouped[$month]['totals_per_currency'][$cur]['with_vat']    += $sign((float) $row['total_with_vat']);
-            } elseif ($row['status'] === 'draft'
-                && in_array($row['invoice_type'], ['invoice', 'credit_note', 'tax_document'], true)) {
-                // Koncepty do samostatné „predikce" (sčítají se k obratu až na FE pro predikovaný součet).
-                $grouped[$month]['totals_per_currency'][$cur]['draft_without_vat'] += $sign((float) $row['total_without_vat']);
-                $grouped[$month]['totals_per_currency'][$cur]['draft_vat']         += $sign((float) $row['total_vat']);
-                $grouped[$month]['totals_per_currency'][$cur]['draft_with_vat']    += $sign((float) $row['total_with_vat']);
-            }
+            $pageIds[] = (int) $row['id'];
         }
 
-        // Round totals
-        foreach ($grouped as &$m) {
-            foreach ($m['totals_per_currency'] as &$t) {
-                $t['without_vat']       = round($t['without_vat'], 2);
-                $t['vat']               = round($t['vat'], 2);
-                $t['with_vat']          = round($t['with_vat'], 2);
-                $t['draft_without_vat'] = round($t['draft_without_vat'], 2);
-                $t['draft_vat']         = round($t['draft_vat'], 2);
-                $t['draft_with_vat']    = round($t['draft_with_vat'], 2);
+        // Počet a součty hlavičky měsíce se berou z databáze za CELÝ měsíc, ne z řádků
+        // načtené stránky (#392). Jinak by hlavička ukazovala jen to, co uživatel už
+        // doscrolloval. Bez stránkování je načtené všechno, omezení netřeba; v plynulém
+        // zobrazení (bez měsíců) se součet drží řádků stránky.
+        if ($grouped !== []) {
+            $scope = null;
+            if ($perPage > 0) {
+                $scope = $groupByMonth
+                    ? ['months' => array_keys($grouped)]
+                    : ['ids' => $pageIds];
             }
-            $m['totals_per_currency'] = array_values($m['totals_per_currency']);
+            $summaries = $this->monthSummaries($whereSql, $params, $groupByMonth, $scope);
+            foreach ($grouped as $month => &$m) {
+                $m['count'] = $summaries[$month]['count'] ?? count($m['invoices']);
+                $m['totals_per_currency'] = $summaries[$month]['totals_per_currency'] ?? [];
+            }
+            unset($m);
         }
-        unset($m, $t);
 
         $meta = ['total' => $total ?? count($rows)];
         if ($perPage > 0) {
@@ -1066,10 +1485,187 @@ final class InvoiceRepository
             $meta['pages']    = (int) ceil(($total ?? 0) / max(1, $perPage));
         }
 
-        return [
-            'data' => array_values($grouped),
-            'meta' => $meta,
-        ];
+        $result = ['data' => array_values($grouped), 'meta' => $meta];
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            $insights = DocumentListInsights::read($this->db->pdo(), $documentQuery,
+                'invoices i JOIN clients c ON c.id = i.client_id JOIN currencies cur ON cur.id = i.currency_id LEFT JOIN projects p ON p.id = i.project_id',
+                $whereSql, $params);
+            if ($insights !== []) $result['insights'] = $insights;
+        }
+        return $result;
+    }
+
+    /**
+     * Počet dokladů a součty po měnách pro hlavičky měsíců seznamu, nad stejným WHERE
+     * jako seznam ({@see listWhere()}). Agreguje databáze, takže hlavička ukazuje celý
+     * měsíc bez ohledu na to, kolik řádků je načteno (#392).
+     *
+     * Do obratu jdou jen vystavené faktury, dobropisy a daňové doklady k přijaté platbě
+     * (finál k záloze nese jen zbytek přes odpočtové řádky). Vyloučeno: koncepty,
+     * proformy, storna a interní storno. Koncepty týchž typů tvoří samostatnou
+     * „predikci" (draft_*), k obratu se přičítají až na frontendu.
+     *
+     * Dobropis obrat vždy SNIŽUJE (§ 4a ZDPH), proto se u něj znaménko vynucuje
+     * (-ABS). U dobropisu chybně zadaného s kladným součtem by se jinak obrat NAVÝŠIL,
+     * a obrat rozhoduje o limitu registrace k DPH. Pro správně zadaný dobropis no-op.
+     *
+     * @param list<mixed> $params
+     * @param array{months?: list<string>, ids?: list<int>}|null $scope omezení na měsíce
+     *        (YYYY-MM) nebo ID dokladů stránky; null = celý výběr
+     * @return array<string, array{count:int, totals_per_currency: list<array<string,mixed>>}>
+     */
+    public function monthSummaries(string $whereSql, array $params, bool $groupByMonth, ?array $scope = null): array
+    {
+        if (isset($scope['months'])) {
+            $months = array_values(array_filter(
+                $scope['months'],
+                static fn (string $m): bool => preg_match('/^\d{4}-\d{2}$/', $m) === 1,
+            ));
+            if ($months !== []) {
+                sort($months);
+                $last = new \DateTimeImmutable(end($months) . '-01');
+                $whereSql .= ' AND i.effective_tax_date >= ? AND i.effective_tax_date < ?';
+                $params[] = $months[0] . '-01';
+                $params[] = $last->modify('+1 month')->format('Y-m-d');
+            }
+        } elseif (isset($scope['ids'])) {
+            if ($scope['ids'] === []) {
+                return [];
+            }
+            $whereSql .= ' AND i.id IN (' . implode(',', array_fill(0, count($scope['ids']), '?')) . ')';
+            array_push($params, ...$scope['ids']);
+        }
+
+        $bucket = $groupByMonth ? "DATE_FORMAT(i.effective_tax_date, '%Y-%m')" : "''";
+        $types = "i.invoice_type IN ('invoice', 'credit_note', 'tax_document')";
+        $turnover = "i.status IN ('issued', 'sent', 'reminded', 'paid') AND $types";
+        $draft = "i.status = 'draft' AND $types";
+        $signed = static fn (string $col): string =>
+            "CASE WHEN i.invoice_type = 'credit_note' THEN -ABS(i.$col) ELSE i.$col END";
+        $sum = static fn (string $cond, string $col): string =>
+            "ROUND(COALESCE(SUM(CASE WHEN $cond THEN " . $signed($col) . " END), 0), 2)";
+
+        // Agregace čte všechny doklady měsíce: klienta, zakázku a měnu připojí jen filtr,
+        // který na ně odkazuje, kódy měn se dohledají až pro výsledné skupiny
+        // ({@see MonthSummaryCurrencies}). JOIN na každý doklad by znásobil čtení klíčů.
+        $joins = (preg_match('/\bc\./', $whereSql) === 1 ? ' JOIN clients c ON c.id = i.client_id' : '')
+            . (preg_match('/\bp\./', $whereSql) === 1 ? ' LEFT JOIN projects p ON p.id = i.project_id' : '')
+            . (preg_match('/\bcur\./', $whereSql) === 1 ? ' JOIN currencies cur ON cur.id = i.currency_id' : '');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT $bucket AS month_bucket, i.currency_id, COUNT(*) AS cnt,
+                    " . $sum($turnover, 'total_without_vat') . " AS without_vat,
+                    " . $sum($turnover, 'total_vat') . " AS vat,
+                    " . $sum($turnover, 'total_with_vat') . " AS with_vat,
+                    " . $sum($draft, 'total_without_vat') . " AS draft_without_vat,
+                    " . $sum($draft, 'total_vat') . " AS draft_vat,
+                    " . $sum($draft, 'total_with_vat') . " AS draft_with_vat
+               FROM invoices i{$joins}
+              WHERE $whereSql
+              GROUP BY month_bucket, i.currency_id"
+        );
+        $stmt->execute($params);
+
+        $out = [];
+        foreach (\MyInvoice\Support\MonthSummaryCurrencies::attach($this->db->pdo(), $stmt->fetchAll(PDO::FETCH_ASSOC)) as $r) {
+            $month = (string) $r['month_bucket'];
+            $out[$month] ??= ['count' => 0, 'totals_per_currency' => []];
+            $out[$month]['count'] += (int) $r['cnt'];
+            $out[$month]['totals_per_currency'][] = [
+                'currency'          => (string) $r['currency'],
+                'without_vat'       => (float) $r['without_vat'],
+                'vat'               => (float) $r['vat'],
+                'with_vat'          => (float) $r['with_vat'],
+                'draft_without_vat' => (float) $r['draft_without_vat'],
+                'draft_vat'         => (float) $r['draft_vat'],
+                'draft_with_vat'    => (float) $r['draft_with_vat'],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Dávka knihy vystavených faktur: WHERE seznamu ({@see listWhere()}) jen pro doklady
+     * s číslem (koncept bez čísla do knihy nepatří), seřazená podle čísla dokladu. Stránkuje se klíčem (číslo, id), ne OFFSETem,
+     * takže celý rok dokladů nikdy neskončí v jednom poli. Bez firmy nevybere nic
+     * (listWhere sám firmu nevynucuje).
+     *
+     * @param array<string,mixed> $filters
+     * @param array{0:string, 1:int}|null $after klíč posledního řádku předchozí dávky
+     * @return list<array<string,mixed>>
+     */
+    public function listBookBatch(array $filters, ?array $after, int $limit): array
+    {
+        if ((int) ($filters['supplier_id'] ?? 0) <= 0) {
+            return [];
+        }
+        [$whereSql, $params] = $this->listWhere($filters);
+        $whereSql .= " AND i.varsymbol IS NOT NULL AND i.varsymbol <> ''";
+        if ($after !== null) {
+            $whereSql .= ' AND (i.varsymbol > ? OR (i.varsymbol = ? AND i.id > ?))';
+            array_push($params, $after[0], $after[0], $after[1]);
+        }
+
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT i.id, i.varsymbol, i.varsymbol AS number, i.payment_variable_symbol,
+                    i.invoice_type, i.status, i.issue_date, i.tax_date, i.due_date,
+                    cur.code AS currency, cur.decimals AS currency_decimals,
+                    i.total_with_vat, i.amount_to_pay,
+                    " . self::remainingSql('i') . " AS remaining_amount,
+                    i.note_above_items, c.company_name AS partner_name
+               FROM invoices i
+               JOIN clients c ON c.id = i.client_id
+               JOIN currencies cur ON cur.id = i.currency_id
+              WHERE $whereSql
+              ORDER BY i.varsymbol, i.id
+              LIMIT " . max(1, $limit)
+        );
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if ($rows === []) {
+            return [];
+        }
+
+        $main = $this->mainItemDescriptions(array_map(static fn (array $r): int => (int) $r['id'], $rows));
+        foreach ($rows as &$row) {
+            $row['id'] = (int) $row['id'];
+            $row['type'] = (string) $row['invoice_type'];
+            $row['variable_symbol'] = VariableSymbolNormalizer::forInvoicePayment($row);
+            $row['main_item'] = $main[$row['id']] ?? null;
+        }
+        unset($row);
+
+        return $rows;
+    }
+
+    /**
+     * Text hlavní položky dokladu: položka s nejvyšší částkou s DPH (v absolutní hodnotě,
+     * dobropis má řádky záporné), při shodě ta dřívější.
+     *
+     * @param list<int> $ids
+     * @return array<int,string>
+     */
+    private function mainItemDescriptions(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $place = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT invoice_id, description FROM (
+                SELECT ii.invoice_id, ii.description,
+                       ROW_NUMBER() OVER (PARTITION BY ii.invoice_id
+                                          ORDER BY ABS(ii.total_with_vat) DESC, ii.order_index, ii.id) AS rn
+                  FROM invoice_items ii
+                 WHERE ii.invoice_id IN ($place) AND TRIM(ii.description) <> ''
+             ) ranked WHERE rn = 1"
+        );
+        $stmt->execute($ids);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $out[(int) $r['invoice_id']] = (string) $r['description'];
+        }
+        return $out;
     }
 
     public function createDraft(array $data, int $userId): int
@@ -1080,7 +1676,7 @@ final class InvoiceRepository
         $clientId = (int) $data['client_id'];
         $stmt = $pdo->prepare(
             'SELECT c.supplier_id, c.default_branding_profile_id, s.default_branding_profile_id AS supplier_branding_profile_id,
-                    s.branding_profiles_enabled
+                    s.branding_profiles_enabled, c.simplified_only, s.is_vat_payer AS supplier_is_vat_payer
                FROM clients c JOIN supplier s ON s.id = c.supplier_id WHERE c.id = ?'
         );
         $stmt->execute([$clientId]);
@@ -1089,6 +1685,17 @@ final class InvoiceRepository
             throw new \InvalidArgumentException("Client #$clientId nenalezen.");
         }
         $supplierId = (int) $client['supplier_id'];
+        // Drobný zákazník bez adresy (#310) smí od plátce dostat jen zjednodušený daňový
+        // doklad (InvoiceIssueTaxGate::simplifiedOnlyClientRejection), proto ho nový koncept
+        // faktury dostane rovnou: pravidelná fakturace, kopie, objednávky i API ho nemusí
+        // posílat. Výslovně poslaná hodnota má přednost.
+        if (!array_key_exists('is_simplified', $data)
+            && !empty($client['simplified_only'])
+            && !empty($client['supplier_is_vat_payer'])
+            && ($data['invoice_type'] ?? 'invoice') === 'invoice'
+        ) {
+            $data['is_simplified'] = true;
+        }
         $parentInvoiceId = !empty($data['parent_invoice_id']) ? (int) $data['parent_invoice_id'] : null;
         if ($parentInvoiceId !== null) {
             $parent = $pdo->prepare(
@@ -1099,6 +1706,23 @@ final class InvoiceRepository
                 throw new \InvalidArgumentException(
                     "Rodičovský doklad #$parentInvoiceId neexistuje nebo patří jiné firmě."
                 );
+            }
+            // Dobropis drobnému zákazníkovi k zjednodušenému dokladu je zjednodušený
+            // opravný daňový doklad (§ 45 odst. 2 ZDPH), stejně jako dobropis z faktury
+            // (CancelInvoiceAction). Výslovně poslaná hodnota má přednost.
+            if (!array_key_exists('is_simplified', $data)
+                && ($data['invoice_type'] ?? 'invoice') === 'credit_note'
+                && !empty($client['simplified_only'])
+                && $this->supportsSimplified()
+            ) {
+                $original = $pdo->prepare('SELECT invoice_type, is_simplified FROM invoices WHERE id = ?');
+                $original->execute([$parentInvoiceId]);
+                $originalRow = $original->fetch(PDO::FETCH_ASSOC) ?: [];
+                if (\MyInvoice\Service\Invoice\InvoiceIssueTaxGate::creditNoteInheritsSimplified(
+                    $originalRow + ['client_simplified_only' => true],
+                )) {
+                    $data['is_simplified'] = true;
+                }
             }
         }
         $brandingProfileId = empty($client['branding_profiles_enabled']) ? null : (array_key_exists('branding_profile_id', $data)
@@ -1129,20 +1753,26 @@ final class InvoiceRepository
         $hasExempt = $this->supportsIncomeTaxExempt();
         $hasReminders = $this->supportsAutoSendReminders();
         $hasSimplified = $this->supportsSimplified();
+        $hasHideCustomer = $hasSimplified && $this->supportsHideCustomer();
+        $hasPriceLevel = $this->supportsPriceLevel() && array_key_exists('price_level_id', $data);
         $sql = 'INSERT INTO invoices
             (invoice_type, parent_invoice_id, client_id, project_id, supplier_id, branding_profile_id,
              issue_date, tax_date, due_date, currency_id, reverse_charge, prices_include_vat, language,
              note_above_items, note_below_items, advance_paid_amount, discount_percent, varsymbol,
-             supplier_order_number,
-             payment_method, status, vat_classification_code, revenue_category, revenue_category_id,'
+             payment_variable_symbol, supplier_order_number,
+             payment_method, rounding_mode, status, vat_classification_code, revenue_category, revenue_category_id,'
             . ($hasExempt ? ' income_tax_exempt, income_tax_exempt_reason,' : '')
             . ($hasReminders ? ' auto_send_reminders,' : '')
             . ($hasSimplified ? ' is_simplified,' : '')
+            . ($hasHideCustomer ? ' hide_customer_on_pdf,' : '')
+            . ($hasPriceLevel ? ' price_level_id,' : '')
             . ' created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "draft", ?, ?, ?,'
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "draft", ?, ?, ?,'
             . ($hasExempt ? ' ?, ?,' : '')
             . ($hasReminders ? ' ?,' : '')
             . ($hasSimplified ? ' ?,' : '')
+            . ($hasHideCustomer ? ' ?,' : '')
+            . ($hasPriceLevel ? ' ?,' : '')
             . ' ?)';
 
         $params = [
@@ -1153,7 +1783,7 @@ final class InvoiceRepository
             $supplierId,
             $brandingProfileId,
             (string) $data['issue_date'],
-            ($data['invoice_type'] ?? 'invoice') === 'proforma' ? null : (string) ($data['tax_date'] ?? $data['issue_date']),
+            in_array($data['invoice_type'] ?? 'invoice', ['proforma', ...InvoiceCalendar::TYPES], true) ? null : (string) ($data['tax_date'] ?? $data['issue_date']),
             (string) $data['due_date'],
             (int) $data['currency_id'],
             !empty($data['reverse_charge']) ? 1 : 0,
@@ -1164,8 +1794,10 @@ final class InvoiceRepository
             (float) ($data['advance_paid_amount'] ?? 0),
             self::clampDiscountPercent($data['discount_percent'] ?? 0),
             $manualVarsymbol,
+            self::normalizePaymentVariableSymbol($data['payment_variable_symbol'] ?? null),
             self::normalizeSupplierOrderNumber($data['supplier_order_number'] ?? null),
             $paymentMethod,
+            InvoiceRounding::normalize($data['rounding_mode'] ?? 'auto'),
             !empty($data['vat_classification_code']) ? (string) $data['vat_classification_code'] : null,
             !empty($data['revenue_category']) ? (string) $data['revenue_category'] : null,
             $revenueCategoryId,
@@ -1180,11 +1812,25 @@ final class InvoiceRepository
         if ($hasSimplified) {
             $params[] = !empty($data['is_simplified']) ? 1 : 0;
         }
+        if ($hasHideCustomer) {
+            $params[] = $this->hideCustomerForNewDraft($data, $supplierId);
+        }
+        if ($hasPriceLevel) {
+            $params[] = self::normalizePriceLevelId($data['price_level_id']);
+        }
         $params[] = $userId;
 
-        $pdo->prepare($sql)->execute($params);
+        $insert = static function () use ($pdo, $sql, $params): int {
+            $pdo->prepare($sql)->execute($params);
+            return (int) $pdo->lastInsertId();
+        };
+        if (empty($data['tags'])) return $insert();
 
-        return (int) $pdo->lastInsertId();
+        return BulkTransaction::run($pdo, function () use ($insert, $supplierId, $data): int {
+            $id = $insert();
+            (new EntityTagRepository($this->db))->replace(TagTarget::Invoice, $supplierId, $id, $data['tags']);
+            return $id;
+        });
     }
 
     /**
@@ -1212,6 +1858,14 @@ final class InvoiceRepository
             }
         }
 
+        // Platební VS (#249) — jen když je klíč v payloadu, ať ho importy a jiné cesty
+        // ukládající doklad bez tohoto pole tiše nesmažou.
+        $hasPaymentVs = array_key_exists('payment_variable_symbol', $data);
+        $paymentVs = $hasPaymentVs ? self::normalizePaymentVariableSymbol($data['payment_variable_symbol']) : null;
+
+        $hasRoundingMode = array_key_exists('rounding_mode', $data);
+        $roundingMode = $hasRoundingMode ? InvoiceRounding::normalize($data['rounding_mode']) : null;
+
         $hasPaymentMethod = array_key_exists('payment_method', $data);
         $paymentMethod = null;
         if ($hasPaymentMethod) {
@@ -1221,7 +1875,7 @@ final class InvoiceRepository
         // Typ dokladu lze měnit jen u draftu (faktura/proforma/dobropis) — viz UpdateInvoiceAction,
         // který u vystavené faktury posílá nezměněný typ. Storno/cancellation se přes update nenastaví.
         $hasType = array_key_exists('invoice_type', $data)
-            && in_array((string) $data['invoice_type'], ['invoice', 'proforma', 'credit_note', 'payment_calendar'], true);
+            && in_array((string) $data['invoice_type'], ['invoice', 'proforma', 'credit_note', 'payment_calendar', 'rent_calendar', 'advance_calendar'], true);
 
         $hasExempt = $this->supportsIncomeTaxExempt();
         $hasReminders = $this->supportsAutoSendReminders();
@@ -1229,11 +1883,40 @@ final class InvoiceRepository
         // payloadu JE. Příznak nastavuje editor faktury, ale doklad ukládají i jiné cesty
         // (import, opakovaná fakturace) — ty by ho bez tohoto rozlišení tiše shodily na 0.
         $hasSimplified = $this->supportsSimplified() && array_key_exists('is_simplified', $data);
-        $currentStmt = $this->db->pdo()->prepare('SELECT supplier_id, branding_profile_id FROM invoices WHERE id = ?');
+        // Stejně jako `is_simplified`: jen když klíč v payloadu je, jinak by ho ostatní cesty
+        // ukládající doklad (import, opakovaná fakturace) tiše smazaly.
+        $hasPriceLevel = $this->supportsPriceLevel() && array_key_exists('price_level_id', $data);
+        // Volba „netisknout odběratele" (migrace 2037), taky jen když klíč v payloadu je,
+        // nebo když se mění příznak zjednodušeného dokladu: bez něj se volba ruší.
+        $hasHideCustomer = $this->supportsHideCustomer()
+            && (array_key_exists('hide_customer_on_pdf', $data) || $hasSimplified);
+        $currentStmt = $this->db->pdo()->prepare(
+            'SELECT supplier_id, branding_profile_id, client_id, currency_id, prices_include_vat, invoice_type'
+            . ($hasHideCustomer ? ', is_simplified, hide_customer_on_pdf' : '')
+            . ' FROM invoices WHERE id = ?'
+        );
         $currentStmt->execute([$id]);
         $current = $currentStmt->fetch(PDO::FETCH_ASSOC);
         if ($current === false) {
             throw new \InvalidArgumentException("Invoice #$id nenalezena.");
+        }
+        if (
+            ((int) $data['client_id'] !== (int) $current['client_id']
+                || (int) $data['currency_id'] !== (int) $current['currency_id']
+                || (bool) ($data['prices_include_vat'] ?? false) !== (bool) $current['prices_include_vat']
+                || ($hasType && $data['invoice_type'] !== $current['invoice_type']))
+            && $this->db->hasTable('sales_quote_documents')
+        ) {
+            $quoteLink = $this->db->pdo()->prepare(
+                'SELECT 1 FROM sales_quote_documents WHERE supplier_id = ? AND invoice_id = ?
+                 UNION ALL
+                 SELECT 1 FROM invoice_items WHERE invoice_id = ? AND sales_quote_item_key IS NOT NULL
+                 LIMIT 1',
+            );
+            $quoteLink->execute([$current['supplier_id'], $id, $id]);
+            if ($quoteLink->fetchColumn() !== false) {
+                throw new \InvalidArgumentException('U dokladu z nabídky nelze změnit typ, odběratele, měnu ani režim cen.');
+            }
         }
         $brandingProfileId = array_key_exists('branding_profile_id', $data)
             ? $this->resolveBrandingProfileId($data['branding_profile_id'], (int) $current['supplier_id'])
@@ -1249,8 +1932,12 @@ final class InvoiceRepository
               . ($hasExempt ? ', income_tax_exempt = ?, income_tax_exempt_reason = ?' : '')
               . ($hasReminders ? ', auto_send_reminders = ?' : '')
               . ($hasSimplified ? ', is_simplified = ?' : '')
+              . ($hasHideCustomer ? ', hide_customer_on_pdf = ?' : '')
+              . ($hasPriceLevel ? ', price_level_id = ?' : '')
               . ($hasVarsymbol ? ', varsymbol = ?' : '')
+              . ($hasPaymentVs ? ', payment_variable_symbol = ?' : '')
               . ($hasPaymentMethod ? ', payment_method = ?' : '')
+              . ($hasRoundingMode ? ', rounding_mode = ?' : '')
               . ($hasType ? ', invoice_type = ?' : '')
               . ' WHERE id = ?'
               . ($requireUnbooked ? ' AND booked_at IS NULL' : '');
@@ -1283,29 +1970,77 @@ final class InvoiceRepository
             $params[] = array_key_exists('auto_send_reminders', $data) ? ((int) (bool) $data['auto_send_reminders']) : 1;
         }
         if ($hasSimplified) $params[] = !empty($data['is_simplified']) ? 1 : 0;
+        if ($hasHideCustomer) {
+            $finalSimplified = $hasSimplified ? !empty($data['is_simplified']) : !empty($current['is_simplified']);
+            $hide = array_key_exists('hide_customer_on_pdf', $data)
+                ? !empty($data['hide_customer_on_pdf'])
+                : !empty($current['hide_customer_on_pdf']);
+            $params[] = $finalSimplified && $hide ? 1 : 0;
+        }
+        if ($hasPriceLevel) $params[] = self::normalizePriceLevelId($data['price_level_id']);
         if ($hasVarsymbol) $params[] = $manualVarsymbol;
+        if ($hasPaymentVs) $params[] = $paymentVs;
         if ($hasPaymentMethod) $params[] = $paymentMethod;
+        if ($hasRoundingMode) $params[] = $roundingMode;
         if ($hasType) $params[] = (string) $data['invoice_type'];
         $params[] = $id;
 
-        $stmt = $this->db->pdo()->prepare($sql);
-        $stmt->execute($params);
+        $update = function () use ($sql, $params, $requireUnbooked, $id): bool {
+            $stmt = $this->db->pdo()->prepare($sql);
+            $stmt->execute($params);
 
-        if ($requireUnbooked && $stmt->rowCount() === 0) {
-            // rowCount 0 = buď booked_at podmínka nesedla, nebo identická data (MySQL
-            // počítá changed rows). Rozliš dotazem — locked jen když booked_at není NULL.
-            // Vědomě akceptovaný double-race: mezi UPDATE a tímto SELECTem může účetní
-            // doklad zase odemknout → falešné 200 u no-op zápisu (ms okno, bez dopadu
-            // na data — UPDATE nic nezměnil).
-            $check = $this->db->pdo()->prepare('SELECT 1 FROM invoices WHERE id = ? AND booked_at IS NULL');
-            $check->execute([$id]);
-            return $check->fetchColumn() !== false;
-        }
-        return true;
+            if ($requireUnbooked && $stmt->rowCount() === 0) {
+                // rowCount 0 = buď booked_at podmínka nesedla, nebo identická data (MySQL
+                // počítá changed rows). Rozliš dotazem — locked jen když booked_at není NULL.
+                // Vědomě akceptovaný double-race: mezi UPDATE a tímto SELECTem může účetní
+                // doklad zase odemknout → falešné 200 u no-op zápisu (ms okno, bez dopadu
+                // na data — UPDATE nic nezměnil).
+                $check = $this->db->pdo()->prepare('SELECT 1 FROM invoices WHERE id = ? AND booked_at IS NULL');
+                $check->execute([$id]);
+                return $check->fetchColumn() !== false;
+            }
+            return true;
+        };
+        if (!array_key_exists('tags', $data)) return $update();
+
+        return BulkTransaction::run($this->db->pdo(), function () use ($update, $current, $id, $data): bool {
+            if (!$update()) return false;
+            (new EntityTagRepository($this->db))->replace(TagTarget::Invoice, (int) $current['supplier_id'], $id, $data['tags']);
+            return true;
+        });
+    }
+
+    /**
+     * Uloží pozastávku (migrace 2409) ze vstupu {@see \MyInvoice\Service\Invoice\InvoiceRetention::input()}.
+     * Částku pozastávky v procentech dopočítá {@see \MyInvoice\Service\Invoice\InvoiceCalculator::recompute()}
+     * z celkové částky dokladu, proto se po zápisu musí doklad přepočítat.
+     *
+     * @param array{mode:?string, percent:?float, amount:float, due_date:?string, note:?string} $input
+     */
+    public function saveRetention(int $invoiceId, array $input): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE invoices SET retention_mode = ?, retention_percent = ?, retention_amount = ?,
+                    retention_due_date = ?, retention_note = ? WHERE id = ?'
+        )->execute([
+            $input['mode'],
+            $input['percent'],
+            $input['mode'] === null ? 0 : $input['amount'],
+            $input['mode'] === null ? null : $input['due_date'],
+            $input['mode'] === null ? null : $input['note'],
+            $invoiceId,
+        ]);
+    }
+
+    public function tagsForInvoices(int $supplierId, array $invoiceIds): array
+    {
+        return (new EntityTagRepository($this->db))->forEntities(TagTarget::Invoice, $supplierId, $invoiceIds);
     }
 
     public function delete(int $id): void
     {
+        // Pojistka pro všechny cesty mazání: doklad s historií EET jde jen stornovat.
+        (new \MyInvoice\Service\Eet\EetHistoryGuard($this->db))->prepareInvoiceDeletion($id);
         // ON DELETE CASCADE smaže invoice_items i work_reports
         $this->db->pdo()->prepare('DELETE FROM invoices WHERE id = ?')->execute([$id]);
     }
@@ -1319,6 +2054,51 @@ final class InvoiceRepository
      * Příchozí položky s item_kind='discount' se ignorují (sleva je vždy generovaná
      * z header pole, nikdy se neukládá z UI jako uživatelský řádek → žádné zdvojení).
      */
+    /** Kód položky prodávajícího (ISDOC SellersItemIdentification) oříznutý na šířku sloupce. */
+    public static function sellerItemCode(mixed $value): ?string
+    {
+        $code = is_scalar($value) ? trim((string) $value) : '';
+        return $code === '' ? null : mb_substr($code, 0, 64);
+    }
+
+    /**
+     * Snímek kódu skladové karty řádku (`stock_item_code`, migrace 2385) pro PDF. Plní se
+     * kódem karty při prvním uložení řádku s kartou a drží se, dokud se karta řádku
+     * nezmění: přejmenování karty uložený doklad nezmění, kopie a dobropis si nesou
+     * snímek původního dokladu. Payload snímek nenastavuje, `seller_item_code` se nemění.
+     *
+     * @param array<string,mixed> $item
+     * @param array<int,string> $cardCodes id karty => kód (sku)
+     * @param array<int,array{card:int|string,stock_item_code:?string}> $storedLines id uloženého řádku => karta a snímek
+     */
+    private static function stockItemCodeSnapshot(array $item, array $cardCodes, array $storedLines): ?string
+    {
+        $cardId = (int) ($item['stock_item_id'] ?? 0);
+        if ($cardId <= 0) {
+            return null;
+        }
+        $stored = $storedLines[(int) ($item['id'] ?? 0)] ?? null;
+        if ($stored !== null && (int) $stored['card'] === $cardId && $stored['stock_item_code'] !== null) {
+            return $stored['stock_item_code'];
+        }
+        return self::sellerItemCode($cardCodes[$cardId] ?? null);
+    }
+
+    /**
+     * Kódy skladových karet firmy jedním dotazem.
+     *
+     * @param list<int> $ids
+     * @return array<int,string>
+     */
+    private function stockItemCodes(int $supplierId, array $ids): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, sku FROM stock_items WHERE supplier_id = ? AND id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')'
+        );
+        $stmt->execute([$supplierId, ...$ids]);
+        return array_map('strval', $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
+    }
+
     /** Kladné id z payloadu, jinak NULL (0, '', null i nesmysly padnou na NULL). */
     private static function positiveIdOrNull(mixed $value): ?int
     {
@@ -1437,27 +2217,261 @@ final class InvoiceRepository
         }
     }
 
+    /**
+     * Období časového rozlišení výnosu řádku (accrual_from/accrual_to, 384). Jen úplná
+     * a platná dvojice Y-m-d s from <= to; cokoli jiného = bez rozlišení. Validace na
+     * vstupu API ({@see \MyInvoice\Service\Validation\InvoiceValidation}) chybu vrací
+     * uživateli, tady je poslední pojistka pro interní cesty.
+     *
+     * @param array<string,mixed> $item
+     * @return array{0:?string,1:?string}
+     */
+    public static function accrualPeriod(array $item): array
+    {
+        $pair = \MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector::normalizePair(
+            $item['accrual_from'] ?? null,
+            $item['accrual_to'] ?? null,
+        );
+        return $pair !== null ? [$pair['from'], $pair['to']] : [null, null];
+    }
+
+    /**
+     * Slevové řádky pro výpočet před uložením, se stejným seskupením a
+     * zaokrouhlením jako replaceItems(). Staré systémové slevové řádky ignoruje.
+     *
+     * @param list<array<string,mixed>> $items normalized source rows, not generated discounts
+     * @return list<array{quantity:float,unit_price_without_vat:float,vat_rate_snapshot:float,item_kind:string}>
+     */
+    public function previewHeaderDiscountItems(array $items, float $discountPercent): array
+    {
+        $supportsOss = $this->supportsOssItemColumns();
+        $supportsManualReview = $this->supportsOssManualReview();
+        $vatRates = $this->loadVatRates();
+        $discountItems = [];
+        foreach (array_values($items) as $item) {
+            if (!is_array($item) || InvoiceItemKind::of($item) !== InvoiceItemKind::STANDARD) {
+                continue;
+            }
+            $rateId = (int) ($item['vat_rate_id'] ?? 0);
+            $oss = $supportsOss ? self::ossItemParams($item, $supportsManualReview) : [];
+            $discountItems[] = array_replace($item, [
+                'vat_rate_snapshot' => (float) ($vatRates[$rateId] ?? $item['vat_rate_snapshot'] ?? 0),
+                '_header_discount_oss_params' => $oss,
+            ]);
+        }
+        $groups = InvoiceHeaderDiscount::groups($discountItems, $supportsOss);
+        return InvoiceHeaderDiscount::calculationItems($groups, self::clampDiscountPercent($discountPercent));
+    }
+
+    /**
+     * Záloha odpočtového řádku (`advance_invoice_id`, čerpání záloh) přežije uložení položek
+     * (DELETE + INSERT). Řádek si smí ponechat jen zálohu, kterou už některý řádek faktury
+     * nesl: vazbu na jinou nebo cizí proformu klient nepodstrčí, nové čerpání vzniká jen
+     * čerpáním záloh ({@see \MyInvoice\Service\Invoice\AdvancePartialDrawdown}). Klient, který
+     * zálohu řádku nevrací (starší API, úprava položek přes MCP), ji dostane podle shodného
+     * popisu a sazby uloženého odpočtového řádku. Bez toho by faktura čerpající víc záloh
+     * po uložení ztratila čerpání a záporné řádky by se zaúčtovaly jako snížení výnosu.
+     *
+     * @param array<array-key,mixed> $items
+     * @return array<array-key,mixed>
+     */
+    public function carryAdvanceLinks(int $invoiceId, array $items): array
+    {
+        if (!$this->supportsAdvanceDraw()) {
+            return $items;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT advance_invoice_id, description, vat_rate_id FROM invoice_items
+              WHERE invoice_id = ? AND advance_invoice_id IS NOT NULL ORDER BY order_index, id'
+        );
+        $stmt->execute([$invoiceId]);
+        $pool = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $allowed = [];
+        foreach ($pool as $row) {
+            $allowed[(int) $row['advance_invoice_id']] = true;
+        }
+        $take = static function (array &$pool, ?int $advance, string $description, int $rateId): ?int {
+            foreach ($pool as $i => $row) {
+                if ((string) $row['description'] === $description && (int) $row['vat_rate_id'] === $rateId
+                    && ($advance === null || (int) $row['advance_invoice_id'] === $advance)) {
+                    unset($pool[$i]);
+                    return (int) $row['advance_invoice_id'];
+                }
+            }
+            return null;
+        };
+        $isDeduction = static fn (array $item): bool => !InvoiceItemKind::isText($item)
+            && ($item['item_kind'] ?? 'standard') !== 'discount'
+            && (float) ($item['unit_price_without_vat'] ?? 0) * (float) ($item['quantity'] ?? 1) < 0;
+        $pending = [];
+        foreach ($items as $k => $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $given = (int) ($item['advance_invoice_id'] ?? 0);
+            $item['advance_invoice_id'] = null;
+            if ($isDeduction($item)) {
+                if ($given > 0 && isset($allowed[$given])) {
+                    $item['advance_invoice_id'] = $given;
+                    $take($pool, $given, (string) ($item['description'] ?? ''), (int) ($item['vat_rate_id'] ?? 0));
+                } elseif (!array_key_exists('advance_invoice_id', (array) $items[$k])) {
+                    $pending[] = $k;
+                }
+            }
+            $items[$k] = $item;
+        }
+        foreach ($pending as $k) {
+            $items[$k]['advance_invoice_id'] = $take($pool, null, (string) ($items[$k]['description'] ?? ''), (int) ($items[$k]['vat_rate_id'] ?? 0));
+        }
+        return $items;
+    }
+
     public function replaceItems(int $invoiceId, array $items): void
     {
         $pdo = $this->db->pdo();
+        if (!$this->db->hasColumn('invoice_items', 'sales_quote_item_key') || QuoteInvoiceOrigin::rows($pdo, $invoiceId) === []) {
+            $this->writeItems($invoiceId, $items);
+            return;
+        }
 
+        $ownTransaction = !$pdo->inTransaction();
+        if ($ownTransaction) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $lock = $pdo->prepare('SELECT id FROM invoices WHERE id = ? FOR UPDATE');
+            $lock->execute([$invoiceId]);
+            $existing = $pdo->prepare('SELECT id FROM invoice_items WHERE invoice_id = ? FOR UPDATE');
+            $existing->execute([$invoiceId]);
+            $keys = QuoteInvoiceOrigin::keepKeys(
+                QuoteInvoiceOrigin::rows($pdo, $invoiceId, lock: true),
+                $items,
+                $existing->fetchAll(PDO::FETCH_COLUMN),
+            );
+            $this->writeItems($invoiceId, $items);
+            QuoteInvoiceOrigin::writeKeys($pdo, $invoiceId, $keys);
+            if ($ownTransaction) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    private function writeItems(int $invoiceId, array $items): void
+    {
+        $pdo = $this->db->pdo();
+
+        $supportsBilling = $this->supportsWorkReportBilling();
+        if ($supportsBilling) {
+            // Vazba výkazu je stabilní i po DELETE + INSERT. Z cizí faktury ji převzít nelze.
+            $reportStmt = $pdo->prepare('SELECT id FROM work_reports WHERE invoice_id = ?');
+            $reportStmt->execute([$invoiceId]);
+            $reportId = (int) ($reportStmt->fetchColumn() ?: 0);
+            $storedLinks = array_column($this->itemsFor($invoiceId), null, 'id');
+            $seenBillingKeys = [];
+            foreach ($items as &$item) {
+                $storedItem = $storedLinks[(int) ($item['id'] ?? 0)] ?? [];
+                foreach (['linked_work_report_id', 'work_report_billing_key'] as $key) {
+                    if (!array_key_exists($key, $item) && array_key_exists($key, $storedItem)) $item[$key] = $storedItem[$key];
+                }
+                if (!empty($item['linked_work_report_id']) && (int) $item['linked_work_report_id'] !== $reportId) {
+                    throw new \InvalidArgumentException('Výkaz položky nepatří této faktuře.');
+                }
+                $key = $item['work_report_billing_key'] ?? null;
+                if ($key !== null && (empty($item['linked_work_report_id']) || !preg_match('/^(fixed|band:[0-9]{1,3})$/D', (string) $key) || isset($seenBillingKeys[$key]))) {
+                    throw new \InvalidArgumentException('Neplatná nebo duplicitní vazba účtování výkazu.');
+                }
+                if ($key !== null) $seenBillingKeys[$key] = true;
+            }
+            unset($item);
+
+        }
+
+        // Textový řádek (InvoiceItemKind::TEXT) se zapisuje vždy vynulovaný: popis + sazba,
+        // nic dalšího. Normalizace před TimeBilling, ať z něj nevznikne časová položka.
         $items = array_map(
-            static fn (array $item): array => TimeBilling::normalizeInvoiceItem($item),
+            static fn (array $item): array => TimeBilling::normalizeInvoiceItem(InvoiceItemKind::normalize($item)),
             array_values($items),
         );
+
+        // Záloha odpočtového řádku (čerpání záloh): jen ta, kterou už řádky faktury nesly.
+        $items = $this->carryAdvanceLinks($invoiceId, $items);
 
         // Vazby na karty majetku (1177) se ověřují PŘED smazáním starých řádků — chybná vazba
         // tak nechá fakturu netknutou, místo aby ji nechala bez položek.
         $this->assertItemAssetLinks($invoiceId, $items);
         $owner = $pdo->prepare('SELECT supplier_id FROM invoices WHERE id = ?');
         $owner->execute([$invoiceId]);
+        $ownerId = (int) $owner->fetchColumn();
+        $supportsFees = $this->supportsRecyclingFees();
         $bad = (new \MyInvoice\Http\TenantReferenceGuard($this->db))->itemViolations(
-            (int) $owner->fetchColumn(), $items, ['stock_item_id', 'warehouse_id'],
+            $ownerId, $items, $supportsFees ? ['stock_item_id', 'warehouse_id', 'fee_type_id'] : ['stock_item_id', 'warehouse_id'],
         );
         if ($bad !== []) {
             throw new \InvalidArgumentException(\MyInvoice\Http\TenantReferenceGuard::message($bad));
         }
+        // Účet položky (F1, migrace 1948): v rozvrhu firmy, aktivní, mimo saldokonto.
+        // Ověří se PŘED smazáním starých řádků, chyba nechá fakturu netknutou.
+        $revenueAccounts = [];
+        $productDefaults = new \MyInvoice\Service\Accounting\Product\ProductPostingDefaults($this->db);
+        foreach ($items as $i => $item) {
+            if (InvoiceItemKind::of($item) !== InvoiceItemKind::STANDARD) {
+                continue;   // slevový řádek se generuje níž, účet dědí; textový žádný nemá
+            }
+            try {
+                $revenueAccounts[$i] = $productDefaults->validateIssuedItemAccount(
+                    $ownerId,
+                    $item['revenue_account_code'] ?? null,
+                );
+            } catch (\InvalidArgumentException $e) {
+                throw new \InvalidArgumentException('Položka ' . ($i + 1) . ': ' . $e->getMessage(), 0, $e);
+            }
+        }
+        // Protiúčet a předkontace řádku: jen tvar, PŘED smazáním starých řádků.
+        $postingFields = [];
+        foreach ($items as $i => $item) {
+            try {
+                $postingFields[$i] = InvoiceItemKind::of($item) === InvoiceItemKind::STANDARD
+                    ? ItemPostingAccounts::normalizeInput($item)
+                    : ['counter_account_code' => null, 'posting_rule_key' => null];
+            } catch (\InvalidArgumentException $e) {
+                throw new \InvalidArgumentException('Položka ' . ($i + 1) . ': ' . $e->getMessage(), 0, $e);
+            }
+        }
+        // Víceúčelový poukaz (§ 37c ZDPH) se při prodeji nedaní: nenulová sazba je chyba
+        // vstupu, nic se tiše nepřepočítává. Ověří se PŘED smazáním starých řádků.
+        $standardItems = array_filter($items, static fn (array $item): bool => InvoiceItemKind::of($item) === InvoiceItemKind::STANDARD);
+        $stockItemIds = array_map(static fn (array $item): int => (int) ($item['stock_item_id'] ?? 0), $standardItems);
+        $stockItemIds = array_values(array_unique(array_filter($stockItemIds, static fn (int $id): bool => $id > 0)));
+        $voucherCards = \MyInvoice\Service\Invoice\MultiPurposeVoucher::stockItemIds(
+            $pdo,
+            $ownerId,
+            $stockItemIds,
+        );
+        $vatRates = $this->loadVatRates();
+        foreach ($standardItems as $i => $item) {
+            if (isset($voucherCards[(int) ($item['stock_item_id'] ?? 0)])
+                && (int) round(abs((float) ($vatRates[(int) ($item['vat_rate_id'] ?? 0)] ?? 0)) * 100) !== 0) {
+                throw new \InvalidArgumentException('Položka ' . ($i + 1) . ': ' . \MyInvoice\Service\Invoice\MultiPurposeVoucher::TAXED_LINE_MESSAGE);
+            }
+        }
+        $cardCodes = $storedLines = [];
+        if ($stockItemIds !== []) {
+            $cardCodes = $this->stockItemCodes($ownerId, $stockItemIds);
+            $storedLinesStmt = $pdo->prepare(
+                'SELECT id, stock_item_id AS card, stock_item_code FROM invoice_items WHERE invoice_id = ? AND stock_item_code IS NOT NULL'
+            );
+            $storedLinesStmt->execute([$invoiceId]);
+            $storedLines = $storedLinesStmt->fetchAll(PDO::FETCH_UNIQUE | PDO::FETCH_ASSOC);
+        }
 
+        // Řádky výdejek ukazují na řádky dokladu (FK ON DELETE SET NULL) a DELETE níž by
+        // jejich vazbu vynuloval. Na ní stojí rezervace, prodeje karty i Intrastat.
+        $stockLinks = $this->stockLineLinks($invoiceId);
         $pdo->prepare('DELETE FROM invoice_items WHERE invoice_id = ?')->execute([$invoiceId]);
 
         $supportsOss = $this->supportsOssItemColumns();
@@ -1477,26 +2491,48 @@ final class InvoiceRepository
         if ($supportsManualReview) {
             $ossColumns[] = 'oss_needs_manual_review';
         }
+        // Výběr sériových čísel / šarží (2016) jde za OSS sloupce, slevové řádky ho nemají.
+        $supportsTracking = $this->supportsItemTracking();
+        if ($supportsTracking) {
+            $ossColumns[] = 'tracking_json';
+        }
+        // Ceníková cena a sleva řádku (2035), procento dopočítá LineDiscount.
+        $supportsLineDiscount = $this->supportsLineDiscount();
+        if ($supportsLineDiscount) {
+            $ossColumns[] = \MyInvoice\Service\Invoice\LineDiscount::LIST_COLUMN;
+            $ossColumns[] = \MyInvoice\Service\Invoice\LineDiscount::PERCENT_COLUMN;
+        }
+        $supportsManualPrice = $this->supportsManualPrice();
+        if ($supportsManualPrice) {
+            $ossColumns[] = 'manual_price';
+        }
+
+        if ($supportsBilling) array_push($ossColumns, 'linked_work_report_id', 'work_report_billing_key');
+        $supportsAdvanceDraw = $this->supportsAdvanceDraw();
+        if ($supportsAdvanceDraw) {
+            $ossColumns[] = 'advance_invoice_id';
+        }
 
         $stmt = $pdo->prepare(
             'INSERT INTO invoice_items
                 (invoice_id, description, quantity, duration_minutes, unit, unit_price_without_vat,
                  vat_rate_id, vat_rate_snapshot,
                  total_without_vat, total_vat, total_with_vat, order_index, item_kind, vat_classification_code,
-                 stock_item_id, warehouse_id, small_asset_id, asset_id'
+                 stock_item_id, warehouse_id, small_asset_id, asset_id, accrual_from, accrual_to, revenue_account_code, seller_item_code,
+                 counter_account_code, posting_rule_key, stock_item_code'
             . ($ossColumns !== [] ? ', ' . implode(', ', $ossColumns) : '')
-            . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?'
+            . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?'
             . str_repeat(', ?', count($ossColumns))
             . ')'
         );
 
-        $vatRates = $this->loadVatRates();
+        $textRateId = InvoiceItemKind::textRowRateId($items, $pdo, $vatRates);
 
         // Reverse charge + země klienta + jazyk + sleva — z hlavičky.
         //   Klasifikační kód: CZ klient → '1'/'2'/'3' (tuzemsko podle sazby)
         //                     EU klient s 0% → '22' (služby), non-EU s 0% → '26' (vývoz)
         $metaStmt = $pdo->prepare(
-            'SELECT i.reverse_charge, i.discount_percent, i.language, co.iso2,
+            'SELECT i.reverse_charge, i.discount_percent, i.language, co.iso2, i.status,
                     COALESCE(i.tax_date, i.issue_date) AS doc_date
                FROM invoices i
                JOIN clients c    ON c.id  = i.client_id
@@ -1506,6 +2542,8 @@ final class InvoiceRepository
         $metaStmt->execute([$invoiceId]);
         $meta = $metaStmt->fetch(PDO::FETCH_ASSOC) ?: ['reverse_charge' => 0, 'discount_percent' => 0, 'language' => 'cs', 'iso2' => 'CZ', 'doc_date' => null];
         $reverseCharge = (bool) $meta['reverse_charge'];
+        // Příznak „cenu zadá člověk" (2265) nese jen koncept, viz InvoiceAmountPolicy.
+        $isDraft = ($meta['status'] ?? 'draft') === 'draft';
         $countryIso = (string) ($meta['iso2'] ?? 'CZ');
         $discountPercent = self::clampDiscountPercent($meta['discount_percent'] ?? 0);
         $language = (string) ($meta['language'] ?? 'cs');
@@ -1516,14 +2554,46 @@ final class InvoiceRepository
         $docYear = !empty($meta['doc_date']) ? (int) substr((string) $meta['doc_date'], 0, 4) : (int) date('Y');
         $standardRate = $this->taxConstants->vatRateStandard($docYear);
 
-        // Slevu agregujeme po (vat_rate_id, vat_rate_snapshot, code) — báze = součet
-        // round(qty*price, 2) jednotlivých řádků (stejné zaokrouhlení jako InvoiceMath).
-        $discountGroups = [];
+        // Skupiny slevy připravuje společná čistá kalkulace, kterou používá i preflight limitů.
+        $discountSourceItems = [];
+        $newItemIds = [];
         $maxOrder = -1;
+        $accrualPeriods = [];
 
         foreach (array_values($items) as $i => $item) {
             // Systémové slevové řádky z UI ignorujeme — generují se z header pole níže.
             if (($item['item_kind'] ?? 'standard') === 'discount') {
+                continue;
+            }
+            if (InvoiceItemKind::isText($item)) {
+                // Textový řádek: jen popis na svém místě. Bez klasifikace, OSS, skladu,
+                // majetku, účtu a období; do slevy ani do období slevy nevstupuje.
+                $vatRateId = $textRateId;
+                $orderIndex = (int) ($item['order_index'] ?? $i);
+                $params = [
+                    $invoiceId, (string) $item['description'], 0.0, null, '', 0.0,
+                    $vatRateId, $vatRates[$vatRateId] ?? 0.0, $orderIndex, InvoiceItemKind::TEXT,
+                    null, null, null, null, null, null, null, null, null, null, null, null,
+                ];
+                if ($supportsOss) {
+                    $params = array_merge($params, self::ossItemParams($item, $supportsManualReview));
+                }
+                if ($supportsTracking) {
+                    $params[] = null;
+                }
+                if ($supportsLineDiscount) {
+                    array_push($params, null, null);
+                }
+                if ($supportsManualPrice) {
+                    $params[] = 0;
+                }
+                array_push($params, null, null);
+                if ($supportsAdvanceDraw) {
+                    $params[] = null;
+                }
+                $stmt->execute($params);
+                $newItemIds[$i] = (int) $pdo->lastInsertId();
+                $maxOrder = max($maxOrder, $orderIndex);
                 continue;
             }
             $vatRateId = (int) ($item['vat_rate_id'] ?? 0);
@@ -1537,8 +2607,13 @@ final class InvoiceRepository
             // `VatLedgerService` držet a s dosazenou '1' by cizí daň dopadla na ř. 1.
             // Shodně s importem ({@see \MyInvoice\Service\Import\InvoiceImportService}),
             // který tuhle větev řeší stejně; ručně zadaný kód má přednost i tady.
+            //
+            // Víceúčelový poukaz klasifikaci nenese NIKDY, ani ručně zadanou: jeho převod
+            // není plněním (§ 37c ZDPH) a do přiznání ani KH nepatří (MultiPurposeVoucher).
+            $isVoucher = isset($voucherCards[(int) ($item['stock_item_id'] ?? 0)]);
             $explicitCode = ($item['vat_classification_code'] ?? null) !== null;
             $code = match (true) {
+                $isVoucher                      => null,
                 $explicitCode                   => $item['vat_classification_code'],
                 !empty($item['oss_applicable']) => null,
                 default                         => self::defaultSaleClassificationCode(
@@ -1565,7 +2640,7 @@ final class InvoiceRepository
                 (string) ($item['description'] ?? ''),
                 (float) ($item['quantity'] ?? 1),
                 $item['duration_minutes'],
-                (string) ($item['unit'] ?? 'ks'),
+                (string) ($item['unit'] ?? self::DEFAULT_ITEM_UNIT),
                 (float) ($item['unit_price_without_vat'] ?? 0),
                 $vatRateId,
                 $rate,
@@ -1578,45 +2653,48 @@ final class InvoiceRepository
                 // Vazba na prodávanou kartu majetku (1177) — řídí výnosový účet i automat prodeje.
                 self::positiveIdOrNull($item['small_asset_id'] ?? null),
                 $assetId,
+                ...self::accrualPeriod($item),
+                $revenueAccounts[$i] ?? null,
+                self::sellerItemCode($item['seller_item_code'] ?? null),
+                // Protiúčet a předkontace řádku (zaúčtování při zadání faktury). Platnost
+                // účtů vůči osnově ověřuje PostingService při zaúčtování.
+                $postingFields[$i]['counter_account_code'],
+                $postingFields[$i]['posting_rule_key'],
+                self::stockItemCodeSnapshot($item, $cardCodes, $storedLines),
             ];
+            $accrualPeriods[implode('|', self::accrualPeriod($item))] = self::accrualPeriod($item);
             if ($supportsOss) {
                 $params = array_merge($params, self::ossItemParams($item, $supportsManualReview));
             }
+            if ($supportsTracking) {
+                $params[] = \MyInvoice\Service\Stock\InvoiceItemTracking::payloadJson($item);
+            }
+            if ($supportsLineDiscount) {
+                array_push($params, ...\MyInvoice\Service\Invoice\LineDiscount::columns($item));
+            }
+            if ($supportsManualPrice) {
+                // Příznak platí jen dokud cena chybí: první zadaná cena ho zhasne.
+                $params[] = $isDraft && !empty($item['manual_price']) && (float) ($item['unit_price_without_vat'] ?? 0) === 0.0 ? 1 : 0;
+            }
+            if ($supportsBilling) array_push($params, $item['linked_work_report_id'] ?? null, $item['work_report_billing_key'] ?? null);
+            if ($supportsAdvanceDraw) {
+                $params[] = self::positiveIdOrNull($item['advance_invoice_id'] ?? null);
+            }
             $stmt->execute($params);
+            $newItemIds[$i] = (int) $pdo->lastInsertId();
 
             $maxOrder = max($maxOrder, $orderIndex);
             if ($discountPercent > 0) {
-                $base = TimeBilling::invoiceAmount($item);
                 $oss = $supportsOss ? self::ossItemParams($item, $supportsManualReview) : [];
-                $key = $vatRateId . '|' . ($code ?? '');
-                if ($supportsOss) {
-                    $ossKey = $oss;
-                    $ossKey[6] = null;
-                    $ossKey[7] = null;
-                    $key .= '|' . implode('|', array_map(static fn ($v) => $v === null ? '' : (string) $v, $ossKey));
-                }
-                if (!isset($discountGroups[$key])) {
-                    $discountGroups[$key] = [
-                        'vat_rate_id' => $vatRateId,
-                        'snapshot'    => $rate,
-                        'code'        => $code,
-                        'base'        => 0.0,
-                    ];
-                    if ($supportsOss) {
-                        $discountGroups[$key]['oss'] = $oss;
-                    }
-                } elseif ($supportsOss) {
-                    foreach ([6, 7] as $amountIndex) {
-                        if ($oss[$amountIndex] !== null) {
-                            $discountGroups[$key]['oss'][$amountIndex] =
-                                (float) ($discountGroups[$key]['oss'][$amountIndex] ?? 0.0) + (float) $oss[$amountIndex];
-                        }
-                    }
-                }
-                $discountGroups[$key]['base'] += $base;
+                $discountSourceItems[] = array_replace($item, [
+                    'vat_rate_snapshot' => $rate,
+                    'vat_classification_code' => $code,
+                    '_header_discount_oss_params' => $oss,
+                ]);
             }
         }
 
+        $discountGroups = InvoiceHeaderDiscount::groups($discountSourceItems, $supportsOss);
         if ($discountPercent > 0 && $discountGroups !== []) {
             $this->materializeDiscountLines(
                 $stmt,
@@ -1626,8 +2704,119 @@ final class InvoiceRepository
                 $maxOrder + 1,
                 $language,
                 $supportsOss,
+                count($accrualPeriods) === 1 ? reset($accrualPeriods) : [null, null],
             );
         }
+        $this->relinkStockLines($invoiceId, $stockLinks);
+        if ($supportsFees) {
+            $this->writeRecyclingFeeLinks(array_values($items), $newItemIds);
+        }
+    }
+
+    /**
+     * Řádky recyklačního příspěvku (2408): typ, snímek sazby a vazba na řádek zboží se
+     * zapíšou po vložení všech řádků, protože id řádku zboží vzniká až tím INSERTem.
+     * Vazba přichází indexem v payloadu, nebo id uloženého řádku
+     * ({@see \MyInvoice\Service\Invoice\RecyclingFeeLines::parentIndexes()}).
+     *
+     * @param list<mixed> $items
+     * @param array<int,int> $newItemIds index v payloadu => nové id řádku
+     */
+    private function writeRecyclingFeeLinks(array $items, array $newItemIds): void
+    {
+        $links = \MyInvoice\Service\Invoice\RecyclingFeeLines::parentIndexes($items);
+        $stmt = null;
+        foreach ($items as $i => $item) {
+            if (!is_array($item) || !isset($newItemIds[$i]) || InvoiceItemKind::of($item) !== InvoiceItemKind::STANDARD) {
+                continue;
+            }
+            $cols = \MyInvoice\Service\Invoice\RecyclingFeeLines::feeColumns($item);
+            if ($cols === null) {
+                continue;
+            }
+            $stmt ??= $this->db->pdo()->prepare(
+                'UPDATE invoice_items SET fee_type_id = ?, fee_rate_basis = ?, fee_weight_kg = ?, fee_rate = ?,
+                        fee_rate_currency = ?, fee_exchange_rate = ?, parent_item_id = ?
+                  WHERE id = ?'
+            );
+            $parent = isset($links[$i]) ? ($newItemIds[$links[$i]] ?? null) : null;
+            $stmt->execute([...array_values($cols), $parent, $newItemIds[$i]]);
+        }
+    }
+
+    /**
+     * Řádky skladových dokladů navázané na řádky faktury, s pořadím skladového řádku
+     * mezi řádky se stejnou kartou, jednotkou a množstvím ({@see stockItemSlots()}).
+     *
+     * @return array<string,list<int>> slot => id řádků skladových dokladů
+     */
+    private function stockLineLinks(int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT l.id, l.invoice_item_id
+               FROM stock_document_lines l
+               JOIN invoice_items ii ON ii.id = l.invoice_item_id
+              WHERE ii.invoice_id = ?
+              ORDER BY l.id'
+        );
+        $stmt->execute([$invoiceId]);
+        $lines = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if ($lines === []) {
+            return [];
+        }
+        $slotOf = array_flip($this->stockItemSlots($invoiceId));
+        $links = [];
+        foreach ($lines as $line) {
+            $slot = $slotOf[(int) $line['invoice_item_id']] ?? null;
+            if ($slot !== null) {
+                $links[$slot][] = (int) $line['id'];
+            }
+        }
+        return $links;
+    }
+
+    /**
+     * Po DELETE + INSERT vrátí řádky skladových dokladů na nový řádek faktury ve stejném
+     * slotu. Řádek, který v novém dokladu nemá protějšek, zůstane bez vazby jako dřív;
+     * u vystavené faktury takovou úpravu odmítne {@see \MyInvoice\Service\Stock\IssuedInvoiceStockGuard}.
+     *
+     * @param array<string,list<int>> $links
+     */
+    private function relinkStockLines(int $invoiceId, array $links): void
+    {
+        if ($links === []) {
+            return;
+        }
+        $update = $this->db->pdo()->prepare('UPDATE stock_document_lines SET invoice_item_id = ? WHERE id = ?');
+        foreach ($this->stockItemSlots($invoiceId) as $slot => $itemId) {
+            foreach ($links[$slot] ?? [] as $lineId) {
+                $update->execute([$itemId, $lineId]);
+            }
+        }
+    }
+
+    /**
+     * Skladové řádky faktury podle slotu „karta|jednotka|množství#pořadí". Id řádků se
+     * při každé úpravě mění, slot zůstává, dokud se nezmění skladová část řádku.
+     *
+     * @return array<string,int> slot => invoice_items.id
+     */
+    private function stockItemSlots(int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, stock_item_id, unit, quantity FROM invoice_items
+              WHERE invoice_id = ? AND stock_item_id IS NOT NULL
+              ORDER BY order_index, id'
+        );
+        $stmt->execute([$invoiceId]);
+        $slots = [];
+        $seen = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $key = $row['stock_item_id'] . '|' . $row['unit'] . '|' . number_format((float) $row['quantity'], 3, '.', '');
+            $seen[$key] = ($seen[$key] ?? 0) + 1;
+            $slots[$key . '#' . $seen[$key]] = (int) $row['id'];
+        }
+        return $slots;
     }
 
     /**
@@ -1646,14 +2835,12 @@ final class InvoiceRepository
         int $startOrder,
         string $language,
         bool $supportsOss,
+        array $accrualPeriod = [null, null],
     ): void {
         $label = self::discountLabel($discountPercent, $language);
         $order = $startOrder;
-        foreach ($groups as $g) {
-            $disc = round($g['base'] * $discountPercent / 100.0, 2);
-            if ($disc == 0.0) {
-                continue;
-            }
+        foreach (InvoiceHeaderDiscount::discountGroups($groups, $discountPercent) as $g) {
+            $disc = (float) $g['discount'];
             $params = [
                 $invoiceId,
                 $label,
@@ -1672,6 +2859,17 @@ final class InvoiceRepository
                 null,
                 null,
                 null,
+                // Období časového rozlišení: sleva z hlavičky snižuje výnos všech řádků,
+                // takže jejich společné období zdědí; při různých obdobích zůstane bez něj.
+                ...$accrualPeriod,
+                // Výnosový účet (F1): sleva vlastní účet nemá, zaúčtování ji rozpustí do účtů
+                // zlevněných položek (IssuedDiscountAllocation).
+                null,
+                null,
+                // Protiúčet ani předkontaci sleva nemá, dědí je doklad.
+                null,
+                null,
+                null,   // snímek kódu karty: sleva kartu nemá
             ];
             if ($supportsOss && isset($g['oss']) && is_array($g['oss'])) {
                 $oss = $g['oss'];
@@ -1681,6 +2879,19 @@ final class InvoiceRepository
                     }
                 }
                 $params = array_merge($params, $oss);
+            }
+            if ($this->supportsItemTracking()) {
+                $params[] = null;   // slevový řádek nemá výběr sériových čísel
+            }
+            if ($this->supportsLineDiscount()) {
+                array_push($params, null, null);   // hlavičková sleva není sleva z ceníku
+            }
+            if ($this->supportsManualPrice()) {
+                $params[] = 0;
+            }
+            array_push($params, null, null);
+            if ($this->supportsAdvanceDraw()) {
+                $params[] = null;   // slevový řádek žádnou zálohu nečerpá
             }
             $stmt->execute($params);
         }
@@ -1790,6 +3001,23 @@ final class InvoiceRepository
             return null;
         }
         return mb_substr($s, 0, 190);
+    }
+
+    /**
+     * Platební VS vydané faktury (#249): prázdné → null (VS se odvodí z čísla dokladu),
+     * jinak jen číslice, max 10 znaků podle tuzemského platebního styku. Mezery se
+     * tolerují (kopírování z výpisu), cokoli jiného je chyba vstupu.
+     */
+    public static function normalizePaymentVariableSymbol(mixed $value): ?string
+    {
+        $vs = preg_replace('/\s+/', '', (string) ($value ?? '')) ?? '';
+        if ($vs === '') {
+            return null;
+        }
+        if (!preg_match('/^\d{1,10}$/', $vs)) {
+            throw new \InvalidArgumentException('Platební variabilní symbol smí obsahovat jen číslice, nejvýše 10.');
+        }
+        return $vs;
     }
 
     private static function normalizeSupplierOrderNumber(mixed $value): ?string
@@ -1902,6 +3130,76 @@ final class InvoiceRepository
         return $this->loadVatRates();
     }
 
+    /**
+     * Nestornované pokladní doklady navázané na fakturu (úhrada PPD, výplata VPD).
+     *
+     * @return list<array{id:int, register_id:int, doc_type:string, doc_number:string, issue_date:string, total_amount:float, status:string}>
+     */
+    public function cashDocumentsForInvoice(int $supplierId, int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id, register_id, doc_type, doc_number, issue_date, total_amount, status
+               FROM cash_documents
+              WHERE supplier_id = ? AND invoice_id = ? AND status <> 'reversed'
+              ORDER BY issue_date, id"
+        );
+        $stmt->execute([$supplierId, $invoiceId]);
+
+        return array_map(static fn(array $r): array => [
+            'id'           => (int) $r['id'],
+            'register_id'  => (int) $r['register_id'],
+            'doc_type'     => (string) $r['doc_type'],
+            'doc_number'   => (string) $r['doc_number'],
+            'issue_date'   => (string) $r['issue_date'],
+            'total_amount' => (float) $r['total_amount'],
+            'status'       => (string) $r['status'],
+        ], $stmt->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Dobropisy k faktuře pro detail, včetně konceptů a stornovaných (UI ukáže stav).
+     * Jen doklady téže firmy, jeden dotaz nad indexem (supplier_id, parent_invoice_id).
+     *
+     * @return list<array{id:int, varsymbol:?string, status:string, issue_date:string, total_with_vat:float, currency:string}>
+     */
+    public function creditNotesForInvoice(int $supplierId, int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT cn.id, cn.varsymbol, cn.status, cn.issue_date, cn.total_with_vat, cur.code AS currency
+               FROM invoices cn
+               JOIN currencies cur ON cur.id = cn.currency_id
+              WHERE cn.supplier_id = ? AND cn.parent_invoice_id = ? AND cn.invoice_type = 'credit_note'
+              ORDER BY cn.issue_date, cn.id"
+        );
+        $stmt->execute([$supplierId, $invoiceId]);
+
+        return array_map(static fn(array $r): array => [
+            'id'             => (int) $r['id'],
+            'varsymbol'      => $r['varsymbol'] === null ? null : (string) $r['varsymbol'],
+            'status'         => (string) $r['status'],
+            'issue_date'     => (string) $r['issue_date'],
+            'total_with_vat' => (float) $r['total_with_vat'],
+            'currency'       => (string) $r['currency'],
+        ], $stmt->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
+    /** `supplier.allow_refund_invoices` — viz {@see \MyInvoice\Service\Invoice\RefundDocument}. */
+    public function refundInvoicesEnabled(int $supplierId): bool
+    {
+        return \MyInvoice\Service\Invoice\RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId);
+    }
+
+    public function currencyCode(mixed $currencyId): ?string
+    {
+        if (!is_numeric($currencyId) || (int) $currencyId <= 0) {
+            return null;
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT code FROM currencies WHERE id = ?');
+        $stmt->execute([(int) $currencyId]);
+        $code = $stmt->fetchColumn();
+        return $code === false ? null : (string) $code;
+    }
+
     /** @return array<int, string> */
     public function vatRateCountryMap(): array
     {
@@ -1976,11 +3274,57 @@ final class InvoiceRepository
         return ((int) $r['is_eu'] === 1) && ((string) $r['iso2'] !== 'CZ');
     }
 
+    /**
+     * „Zbývá uhradit" vydané faktury v měně dokladu = `amount_to_pay − paid_total`.
+     *
+     * Dvě výjimky, obě ze stejného důvodu jako guard pohledávek v AGENTS.md: faktura
+     * nebo proforma s nulovým `amount_to_pay` (finální doklad k zaplacené proformě) není
+     * dlužná, a doklad `paid` bez jediné evidované platby (ruční „Uhrazeno", převzatá
+     * data) se bere jako uhrazený celý — stejně ho čte `InvoicePaymentService::paymentStatus()`.
+     */
+    private static function remainingSql(string $alias): string
+    {
+        $a = $alias . '.';
+        return "(CASE WHEN {$a}invoice_type IN ('invoice', 'proforma') AND {$a}amount_to_pay <= 0 THEN 0
+                      WHEN {$a}status = 'paid' AND ABS({$a}paid_total) < 0.005 THEN 0
+                      ELSE {$a}amount_to_pay - {$a}paid_total END)";
+    }
+
+    /**
+     * IČ odběratele, jak je uvedené na dokladu: `client_snapshot.ic` z okamžiku vystavení,
+     * pro koncept bez snapshotu nebo snapshot bez klíče `ic` živé IČ klienta. Stejné
+     * pravidlo jako DIČ ve {@see VatLedgerService::saleCounterpartyDicExpr()}, aby sloupce
+     * IČ a DIČ v seznamu popisovaly tentýž stav odběratele.
+     */
+    private function saleCounterpartyIcExpr(string $invoiceAlias, string $clientAlias): string
+    {
+        if (!$this->db->hasColumn('invoices', 'client_snapshot')) {
+            return "{$clientAlias}.ic";
+        }
+        if ($this->db->pdo()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+            return "CASE WHEN {$invoiceAlias}.client_snapshot IS NULL THEN {$clientAlias}.ic
+                         WHEN json_type({$invoiceAlias}.client_snapshot, '$.ic') IS NOT NULL
+                              THEN NULLIF(json_extract({$invoiceAlias}.client_snapshot, '$.ic'), '')
+                         ELSE {$clientAlias}.ic END";
+        }
+
+        return "CASE WHEN {$invoiceAlias}.client_snapshot IS NULL THEN {$clientAlias}.ic
+                     WHEN JSON_CONTAINS_PATH({$invoiceAlias}.client_snapshot, 'one', '$.ic')
+                          THEN NULLIF(JSON_VALUE({$invoiceAlias}.client_snapshot, '$.ic'), '')
+                     ELSE {$clientAlias}.ic END";
+    }
+
     private function castInvoice(array $row): array
     {
         $row['id']                  = (int) $row['id'];
+        if (array_key_exists('public_published_at', $row)) {
+            $row['public_published_at'] = self::publicPublishedAt($row['public_published_at']);
+        }
         $row['client_id']           = (int) $row['client_id'];
         $row['project_id']          = $row['project_id'] !== null ? (int) $row['project_id'] : null;
+        if (array_key_exists('project_billing_template_id', $row)) {
+            $row['project_billing_template_id'] = $row['project_billing_template_id'] !== null ? (int) $row['project_billing_template_id'] : null;
+        }
         $row['parent_invoice_id']   = isset($row['parent_invoice_id']) && $row['parent_invoice_id'] !== null ? (int) $row['parent_invoice_id'] : null;
         if (array_key_exists('recurring_template_id', $row)) {
             $row['recurring_template_id'] = $row['recurring_template_id'] !== null ? (int) $row['recurring_template_id'] : null;
@@ -1991,6 +3335,8 @@ final class InvoiceRepository
         // Vždy klíč vrátit, i na instalaci bez migrace 1170 — editor by jinak checkbox
         // po načtení dokladu tiše zrušil (undefined → false → uložení jako běžný doklad).
         $row['is_simplified']       = isset($row['is_simplified']) ? (bool) $row['is_simplified'] : false;
+        $row['hide_customer_on_pdf'] = isset($row['hide_customer_on_pdf']) ? (bool) $row['hide_customer_on_pdf'] : false;
+        $row['price_level_id']      = isset($row['price_level_id']) ? (int) $row['price_level_id'] : null;
         $row['prices_include_vat']  = isset($row['prices_include_vat']) ? (bool) $row['prices_include_vat'] : false;
         if (array_key_exists('income_tax_exempt', $row)) {
             $row['income_tax_exempt'] = (bool) $row['income_tax_exempt'];
@@ -1998,8 +3344,15 @@ final class InvoiceRepository
         if (array_key_exists('auto_send_reminders', $row)) {
             $row['auto_send_reminders'] = (bool) $row['auto_send_reminders'];
         }
-        foreach (['total_without_vat', 'total_vat', 'total_with_vat', 'rounding', 'advance_paid_amount', 'amount_to_pay', 'paid_total', 'discount_percent'] as $f) {
+        foreach (['total_without_vat', 'total_vat', 'total_with_vat', 'rounding', 'advance_paid_amount', 'amount_to_pay', 'paid_total', 'discount_percent', 'retention_percent', 'retention_amount'] as $f) {
             if (array_key_exists($f, $row) && $row[$f] !== null) $row[$f] = (float) $row[$f];
+        }
+        // Pozastávka (migrace 2409): odvozený stav pro API a UI, null u dokladu bez ní.
+        if (array_key_exists('retention_amount', $row) && array_key_exists('amount_to_pay', $row) && array_key_exists('status', $row)) {
+            $row['retention_state'] = \MyInvoice\Service\Invoice\InvoiceRetention::state($row);
+        }
+        if (array_key_exists('remaining_amount', $row) && $row['remaining_amount'] !== null) {
+            $row['remaining_amount'] = round((float) $row['remaining_amount'], 2);
         }
         // Odvozený platební stav (#89) — unpaid/partially_paid/paid/overpaid; NULL pro draft/cancelled.
         if (array_key_exists('paid_total', $row) && array_key_exists('amount_to_pay', $row) && array_key_exists('status', $row)) {
@@ -2009,6 +3362,8 @@ final class InvoiceRepository
             $row['exchange_rate'] = $row['exchange_rate'] !== null ? (float) $row['exchange_rate'] : null;
         }
         if (isset($row['client_reverse_charge'])) $row['client_reverse_charge'] = (bool) $row['client_reverse_charge'];
+        if (isset($row['client_is_walk_in'])) $row['client_is_walk_in'] = (bool) $row['client_is_walk_in'];
+        if (isset($row['client_simplified_only'])) $row['client_simplified_only'] = (bool) $row['client_simplified_only'];
         if (array_key_exists('reminder_count', $row)) $row['reminder_count'] = (int) $row['reminder_count'];
         if (array_key_exists('approval_reminder_count', $row)) {
             $row['approval_reminder_count'] = (int) $row['approval_reminder_count'];
@@ -2255,6 +3610,56 @@ final class InvoiceRepository
         return (string) $sel->fetchColumn();
     }
 
+    /** @return array{token:string, published_at:string, public_viewed_at:?string, first:bool}|null */
+    public function publishPublicLink(int $supplierId, int $invoiceId): ?array
+    {
+        $pdo = $this->db->pdo();
+        $own = !$pdo->inTransaction();
+        if ($own) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT public_token, public_published_at, public_viewed_at FROM invoices
+                  WHERE supplier_id = ? AND id = ? AND status NOT IN ('draft', 'cancelled') FOR UPDATE"
+            );
+            $stmt->execute([$supplierId, $invoiceId]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row === false) {
+                if ($own) {
+                    $pdo->commit();
+                }
+                return null;
+            }
+
+            $first = $row['public_published_at'] === null;
+            if ($first) {
+                $pdo->prepare(
+                    'UPDATE invoices SET public_token = COALESCE(public_token, ?), public_published_at = UTC_TIMESTAMP(6)
+                      WHERE supplier_id = ? AND id = ?'
+                )->execute([bin2hex(random_bytes(24)), $supplierId, $invoiceId]);
+                InvoiceWebhookEvents::publish($pdo, $invoiceId, InvoiceWebhookEvents::PUBLISHED);
+                $stmt->execute([$supplierId, $invoiceId]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            }
+            if ($own) {
+                $pdo->commit();
+            }
+            return ['token' => $row['public_token'], 'published_at' => self::publicPublishedAt($row['public_published_at']),
+                'public_viewed_at' => $row['public_viewed_at'], 'first' => $first];
+        } catch (\Throwable $e) {
+            if ($own && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    private static function publicPublishedAt(?string $value): ?string
+    {
+        return $value === null ? null : str_replace(' ', 'T', $value) . 'Z';
+    }
+
     /**
      * Zneplatní stávající veřejný odkaz vygenerováním nového tokenu (stará URL
      * přestane platit). public_viewed_at se resetuje — vztahuje se k aktuálnímu odkazu.
@@ -2286,10 +3691,10 @@ final class InvoiceRepository
     }
 
     /** Najde veřejně viditelnou fakturu podle public_token (web faktura), nebo null. */
-    public function findByPublicToken(string $token): ?array
+    public function findByPublicToken(string $token, bool $includeImportedCzk = false): ?array
     {
         $ref = $this->publicInvoiceRefByToken($token);
-        return $ref === null ? null : $this->find($ref['id']);
+        return $ref === null ? null : $this->find($ref['id'], $includeImportedCzk);
     }
 
     /** Zaznamená zobrazení web faktury klientem (poslední anonymní přístup). */
@@ -2450,12 +3855,25 @@ final class InvoiceRepository
         $row['quantity']               = (float) $row['quantity'];
         $row['duration_minutes']       = $row['duration_minutes'] !== null ? (int) $row['duration_minutes'] : null;
         $row['unit_price_without_vat'] = (float) $row['unit_price_without_vat'];
+        // Ceníková cena a sleva řádku (2035) jdou ven vždy, na starší instanci jako null.
+        $row['list_unit_price']        = isset($row['list_unit_price']) ? (float) $row['list_unit_price'] : null;
+        $row['line_discount_pct']      = isset($row['line_discount_pct']) ? (float) $row['line_discount_pct'] : null;
+        $row['manual_price']           = !empty($row['manual_price']);
         $row['vat_rate_snapshot']      = (float) $row['vat_rate_snapshot'];
         foreach (['total_without_vat', 'total_vat', 'total_with_vat'] as $f) {
             $row[$f] = (float) $row[$f];
         }
-        $row['linked_work_report_id'] = $row['linked_work_report_id'] !== null ? (int) $row['linked_work_report_id'] : null;
+        $row['linked_work_report_id'] = isset($row['linked_work_report_id']) ? (int) $row['linked_work_report_id'] : null;
+        $row['work_report_billing_key'] = $row['work_report_billing_key'] ?? null;
+        $row['advance_invoice_id'] = isset($row['advance_invoice_id']) ? (int) $row['advance_invoice_id'] : null;
         $row['item_kind'] = (string) ($row['item_kind'] ?? 'standard');
+        // Vybraná sériová čísla / šarže (2016) jdou ven jako seznam, prázdný bez výběru.
+        // Řádek bez karty (smazaná karta: FK ON DELETE SET NULL) výběr nenabízí, jinak
+        // by klient, který řádky jen vrací zpět, narazil na tracking_not_enabled.
+        $row['tracking_allocations'] = ($row['stock_item_id'] ?? null) !== null
+            ? \MyInvoice\Service\Stock\InvoiceItemTracking::decode(isset($row['tracking_json']) ? (string) $row['tracking_json'] : null)
+            : [];
+        unset($row['tracking_json']);
         if (array_key_exists('stock_item_id', $row)) {
             $row['stock_item_id'] = $row['stock_item_id'] !== null ? (int) $row['stock_item_id'] : null;
         }
@@ -2479,13 +3897,22 @@ final class InvoiceRepository
         if (array_key_exists('oss_needs_manual_review', $row)) {
             $row['oss_needs_manual_review'] = (bool) $row['oss_needs_manual_review'];
         }
+        if (array_key_exists('fee_type_id', $row)) {
+            foreach (['fee_type_id', 'parent_item_id'] as $field) {
+                $row[$field] = $row[$field] !== null ? (int) $row[$field] : null;
+            }
+            foreach (['fee_weight_kg', 'fee_rate', 'fee_exchange_rate'] as $field) {
+                $row[$field] = $row[$field] !== null ? (float) $row[$field] : null;
+            }
+        }
         return $row;
     }
 
     private function buildVatBreakdown(array $items): array
     {
         $bd = [];
-        foreach ($items as $item) {
+        // Textový řádek nezakládá řádek rekapitulace (InvoiceItemKind).
+        foreach (InvoiceItemKind::amountLines($items) as $item) {
             $rate = (float) $item['vat_rate_snapshot'];
             $key = number_format($rate, 2, '.', '');
             if (!isset($bd[$key])) {

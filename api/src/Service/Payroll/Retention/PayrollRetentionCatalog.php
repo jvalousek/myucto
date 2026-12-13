@@ -237,10 +237,15 @@ final class PayrollRetentionCatalog
                 'payroll_inputs',
                 'payroll_run_employments',
                 'payroll_run_persons',
+                'payroll_run_exclusions',
+                // Odložení vztahu z řádného hlášení visí na revizi běhu (ne na
+                // řádku osoby), takže lhůtu běhu musí nést samo.
+                'payroll_jmhz_deferrals',
                 'payroll_net_results',
                 'payroll_annual_settlement_outcomes',
             ],
-            'employment_tables' => [],
+            'employment_tables' => ['payroll_termination_floor_proofs', 'payroll_standby_floor_proofs', 'payroll_hourly_wage_claims', 'payroll_hourly_wage_materializations',
+                'payroll_hourly_time_entitlements', 'payroll_hourly_time_entitlement_revisions', 'payroll_hourly_included_consumption'],
             'note' => 'Povinnost VÉST mzdový list plyne z § 38j zákona č. 586/1992 Sb.; '
                 . 'lhůtu pro jeho uschování stanoví až předpis o sociálním zabezpečení, '
                 . 'a to pro účely důchodového pojištění. Je to nejdelší lhůta v celé '
@@ -311,6 +316,9 @@ final class PayrollRetentionCatalog
                 'payroll_jmhz_ordinary_evidence_snapshots',
                 'payroll_jmhz_ordinary_evidence_idempotency_claims',
                 'payroll_person_social_jurisdictions',
+                // Důchodové údaje osoby: zdroj kódu D a odečtených dob ELDP.
+                'payroll_person_pension_age',
+                'payroll_person_pensions',
                 'payroll_person_foreign_permits',
                 'payroll_person_external_ids',
                 'payroll_employment_external_ids',
@@ -424,6 +432,7 @@ final class PayrollRetentionCatalog
                 'payroll_registration_identity_snapshots',
                 'payroll_employment_exit_revisions',
                 'payroll_identity_resolution_tasks',
+                'payroll_wage_statement_revisions',
             ],
             'employment_tables' => [],
             'note' => 'Vlastní kategorie, ne přílepek k evidenci pracovní doby: § 96 věta '
@@ -563,6 +572,8 @@ final class PayrollRetentionCatalog
                 'payroll_overtime_consents',
                 'payroll_jmhz_work_month_revisions',
                 'payroll_time_month_import_summaries',
+                'payroll_time_month_manual_summaries',
+                'payroll_hourly_evidence_revisions',
             ],
             'note' => 'Zmrazená revize pracovního měsíce pro JMHZ patří sem, a ne pod '
                 . 'evidenci pro důchodové pojištění: nese fond pracovní doby, evidenční dny '
@@ -599,6 +610,7 @@ final class PayrollRetentionCatalog
                 'payroll_enforcement_person_month_evidence',
                 'payroll_insolvency_payment_instructions',
                 'payroll_enforcement_xmlzam_requests',
+                'payroll_enforcement_termination_notices',
                 'payroll_deduction_agreements',
             ],
             'employment_tables' => [],

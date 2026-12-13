@@ -38,7 +38,7 @@ final class CrmJmhzUnsentActionItemTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             $this->crm = $c->get(CrmAggregationService::class);
         } catch (\Throwable $e) {
@@ -108,6 +108,21 @@ final class CrmJmhzUnsentActionItemTest extends TestCase
         $this->submission('PPZ_2026', 'ready', 'health_portal', 'production');
 
         self::assertNull($this->item());
+    }
+
+    public function testHistoricalDismissalHidesOnlyExistingSubmissions(): void
+    {
+        $this->submission('JMHZ', 'ready', 'vrep_apep', 'production');
+        self::assertSame(1, $this->item()['count'] ?? null);
+
+        $this->crm->dismissActionItem($this->supplierId, $this->userId, self::ITEM_TYPE, 'historical');
+        self::assertNull($this->item());
+
+        $this->submission('JMHZ', 'ready', 'vrep_apep', 'production');
+        self::assertSame(1, $this->item()['count'] ?? null);
+
+        $this->crm->restoreActionItem($this->supplierId, $this->userId, self::ITEM_TYPE);
+        self::assertSame(2, $this->item()['count'] ?? null);
     }
 
     /** Testovací podání nikdo podávat nemusí. */

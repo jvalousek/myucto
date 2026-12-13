@@ -4,13 +4,23 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Sickness;
 
+use MyInvoice\Repository\Payroll\EldpStatementRepository;
+use MyInvoice\Repository\Payroll\PayrollEmployerIdentifierSql;
 use MyInvoice\Repository\Payroll\PayrollSicknessCaseRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
+use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
+use MyInvoice\Service\Payroll\Submission\PayrollDispatchGate;
 use MyInvoice\Service\Payroll\Cssz\CsszSchemaCatalog;
+use MyInvoice\Service\Payroll\Migration\PayrollTakeoverReader;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
+use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Service\Payroll\Submission\Isds\PayrollIsdsSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzSoftwareIdentification;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionCalendar;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 
@@ -28,10 +38,11 @@ use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentit
  *    PŘEDÁNÍ územní správě sociálního zabezpečení; připravené XML není
  *    předané podání a případ se proto na `ready` neposune na `accepted`.
  *
- * Kanál je `isds`. Je to jediný kanál, který je pro tyhle dvě agendy doložený
- * až do tvaru zprávy — viz {@see SicknessChannelCatalog}. VREP/APEP ČSSZ
- * přijímá, ale identifikátor třídy podání pro NEMPRI a HZUPN nemáme
- * v připnutém protokolu, takže se neotevírá.
+ * Podání se připravuje na kanál `isds` — viz {@see SicknessChannelCatalog}.
+ * Druhý doložený kanál je VREP/APEP (Class `CSSZ_NEM_PRI`); odesílá ho
+ * {@see \MyInvoice\Service\Payroll\Submission\Vrep\CsszFormVrepTransportService}
+ * a kanál podání si přepíše až při odeslání. Oba kanály se vzájemně hlídají:
+ * podání, které odešlo přes VREP, se do datové schránky nezařadí a naopak.
  *
  * Doložený kanál ale musí být i PRŮCHODNÝ. Dokud {@see enqueueDataBox()}
  * neexistovalo, končilo podání ve stavu `ready` a účetní ho neměla kde odeslat:
@@ -69,6 +80,16 @@ final readonly class SicknessSubmissionService
         private PayrollSubmissionRepository $submissionRepository,
         private JmhzSoftwareIdentification $software,
         private PayrollIsdsSubmissionService $dataBox,
+        private SicknessPayloadFactory $payloads,
+        private NempriDecisivePeriodResolver $decisivePeriods,
+        private NempriPaymentConnectionResolver $paymentConnections,
+        private PayrollTakeoverReader $takeover,
+        private PayrollHistoricalPeriodService $historical,
+        private PayrollSensitiveData $sensitiveData,
+        private NempriPayrollMonthReader $payrollMonths,
+        private EldpStatementRepository $revisions,
+        private SicknessInsuredContactReader $insuredContacts,
+        private PayrollSubmissionTransportAttemptRepository $attempts,
     ) {}
 
     /**
@@ -269,16 +290,28 @@ final readonly class SicknessSubmissionService
     ): array {
         $this->channels->assertDispatchable($this->channels->dispatchChannel());
         $row = $this->caseService->requireCase($supplierId, $environment, $caseId);
-        $column = $document === SicknessDocumentKind::Nempri
-            ? 'nempri_submission_id'
-            : 'hzupn_submission_id';
-        $submissionId = $row[$column] === null ? 0 : (int) $row[$column];
+        $column = $document->submissionColumn();
+        $submissionId = ($row[$column] ?? null) === null ? 0 : (int) $row[$column];
         if ($submissionId <= 0) {
             throw new SicknessException(
                 'sickness_submission_not_prepared',
                 'Podání ještě není připravené, takže není co odeslat.'
                     . ' Nejdřív u případu zvolte Připravit.',
             );
+        }
+        // Podání, které už odešlo přes VREP (nebo možná odešlo), se do datové
+        // schránky nezařadí: u ČSSZ by vzniklo podruhé. Pravidla jsou tatáž
+        // jako ve frontě podání ({@see PayrollDispatchGate}).
+        foreach ($this->attempts->listForSubmission($supplierId, $environment, $submissionId) as $attempt) {
+            $reason = PayrollDispatchGate::possiblyDeliveredReason($attempt);
+            if ($reason === null && !PayrollDispatchGate::attemptAllowsRetry($attempt)) {
+                $reason = 'Podání už bylo odesláno přes VREP (pokus č. '
+                    . (int) ($attempt['attempt_no'] ?? 0) . '). Datovou schránkou'
+                    . ' se znovu neodesílá, u ČSSZ by vzniklo jako duplicita.';
+            }
+            if ($reason !== null) {
+                throw new SicknessException('sickness_submission_sent_via_vrep', $reason);
+            }
         }
 
         $queued = $this->dataBox->enqueue(
@@ -341,29 +374,135 @@ final readonly class SicknessSubmissionService
                 'Ze zrušeného případu se podání nepřipravuje.',
             );
         }
+        if ($document === SicknessDocumentKind::NempriTransfer && !SicknessCaseService::transferNoticeRequired($row)) {
+            throw new SicknessException(
+                'nempri_transfer_not_required',
+                'Druhé oznámení NEMPRI ke dni převedení se u tohoto případu nepodává. Podává se jen '
+                . 'u zaměstnankyně převedené na jinou práci z důvodu těhotenství, mateřství nebo kojení '
+                . 'v dřívějším kalendářním měsíci, než vznikla sociální událost (§ 19 odst. 6 zákona '
+                . 'č. 187/2006 Sb.). Převedení a jeho důvod se vyplňují u případu.',
+            );
+        }
+        if (SicknessCaseService::documentStatus($row, $document) === SicknessDocumentStatus::Predecessor) {
+            throw new SicknessException(
+                'sickness_document_handled_by_predecessor',
+                $document->shortLabel() . ' k této události podal předchozí mzdový program, '
+                . 'MyÚčto ho znovu nepodává. Druhé podání téže věci by ČSSZ odmítla. Nepodal-li '
+                . 'ho předchozí program, vraťte ho u případu tlačítkem Předchozí program nepodal.',
+            );
+        }
         $kind = SicknessBenefitKind::from((string) $row['benefit_kind']);
         $employmentId = (int) $row['employment_id'];
         $incapacityFrom = (string) $row['incapacity_from'];
         $incapacityTo = $this->nullableText($row['incapacity_to'] ?? null);
-        $context = $this->caseService->requireContext(
-            $supplierId,
-            $employmentId,
-            $incapacityFrom,
+        if ($document->isNempri()) {
+            $legacy = $kind->legacyFormProblem(
+                $incapacityFrom,
+                $this->nullableText($row['maternity_care_reason'] ?? null) !== null,
+            );
+            if ($legacy !== null) {
+                throw new SicknessException($legacy['code'], $legacy['message']);
+            }
+        }
+        $context = PayrollEmployerIdentifierSql::resolveVariableSymbol(
+            $this->caseService->requireContext(
+                $supplierId,
+                $employmentId,
+                $incapacityFrom,
+            ),
+            $environment,
         );
         $identity = $this->identities->sensitiveIdentityAt(
             $supplierId,
             (int) $row['employee_id'],
             $incapacityFrom,
         );
+        // Jméno a příjmení platné v den provádění zápisu (Všeobecné zásady
+        // NEMPRI, sekce B), ne k rozhodnému dni: změní-li zaměstnanec po vzniku
+        // události příjmení, ČSSZ ho ztotožňuje podle současného. Ostatní údaje
+        // identity zůstávají ke dni události.
+        $current = $this->identities->sensitiveIdentityAt(
+            $supplierId,
+            (int) $row['employee_id'],
+            PayrollSubmissionCalendar::today(),
+        );
+        $identity['identity']['first_name'] = $current['identity']['first_name'];
+        $identity['identity']['last_name'] = $current['identity']['last_name'];
 
-        if ($document === SicknessDocumentKind::Nempri) {
-            if (!$kind->isSerializable()) {
+        // Odpracovaná celá směna v den vzniku posouvá první den neschopnosti
+        // (§ 26 odst. 3) a počátek podpůrčí doby ošetřovného (§ 40 odst. 1),
+        // a tím okno 14 dnů i lhůty, stejně jako v seznamu případů a v hlídači.
+        $workedFirstDay = SicknessDeadlinePolicy::firstDayShiftDefersSupport($kind)
+            && SicknessCaseService::firstDayFullyWorked($row);
+        if ($document->isNempri()) {
+            if (!$this->deadlines->nempriRequired($kind, $incapacityFrom, $incapacityTo, 0, $workedFirstDay)) {
                 throw new SicknessException(
-                    $kind->unsupportedReasonCode(),
-                    $kind->unsupportedReason(),
+                    'nempri_within_wage_compensation_window',
+                    'Neschopnost nebo karanténa nepřesáhla 14 kalendářních dnů. Celou ji '
+                    . 'kryje náhrada mzdy (§ 192 zákoníku práce), nemocenské náleží až od '
+                    . '15. dne (§ 26 odst. 1 zák. č. 187/2006 Sb.), takže se ČSSZ nic '
+                    . 'nepředává. Trvá-li neschopnost déle, opravte v případu den skončení.',
                 );
             }
-            $payload = $this->nempriPayload($row, $kind, $context, $identity);
+            // Událost po skončení vztahu jen v ochranné lhůtě (§ 15); mimo ni
+            // nárok z tohoto vztahu nevznikl a zaměstnavatel nic nepředává.
+            $this->caseService->assertEventCovered($kind, $incapacityFrom, $context, $row);
+            $this->caseService->assertLongTermCareNotRefused($kind, $row);
+            /*
+             * Chybějící údaje případu se hlásí NAJEDNOU. Dřív náhled spadl na
+             * prvním (pravděpodobný příjem), po doplnění na dalším (číslo
+             * rozhodnutí) a účetní opravovala a zkoušela náhled pořád dokola.
+             */
+            [$payload, $missing] = $this->nempriPayload(
+                $supplierId,
+                $environment,
+                $caseId,
+                $row,
+                $kind,
+                $context,
+                $identity,
+                $document,
+            );
+            // Číslo rozhodnutí podle druhu dávky (povinnost, zákaz i tvar) se
+            // ohlídá hned, stejným pravidlem jako ve validátoru věty, a hlásí
+            // se spolu s ostatními chybami případu; validátor ho jinak vidí
+            // až u hotové věty.
+            $problem = $kind->decisionNumberProblem(
+                $this->decisionNumberForCheck($row),
+                $kind->hasApplication()
+                    && $this->nullableText($row['maternity_care_reason'] ?? null) !== null,
+                SicknessPayloadFactory::nempriForeignCase($row),
+            );
+            if ($problem !== null) {
+                $missing[] = new SicknessException($problem['code'], $problem['message']);
+            }
+            // U DPP oznámení nese započitatelný příjem z měsíce události
+            // (`prijemMalyRozsah`); kvůli němu se ostatně čeká na konec měsíce.
+            if (($context['relation_type'] ?? null) === 'dpp'
+                && ($row['small_scope_income_minor'] ?? null) === null
+            ) {
+                $missing[] = new SicknessException(
+                    'nempri_small_scope_income_missing',
+                    'Zaměstnanec pracuje na dohodu o provedení práce, takže oznámení nese započitatelný '
+                    . 'příjem z kalendářního měsíce, v němž sociální událost vznikla. Doplňte ho '
+                    . 'u případu (Příjem ze zaměstnání malého rozsahu nebo DPP).',
+                );
+            }
+            if ($missing !== [] || $payload === null) {
+                // `problems` nese každou chybu zvlášť s jejím upřesněním, aby
+                // obrazovka nabídla proklik ke každé, ne jen k první.
+                throw new SicknessException(
+                    $missing[0]->validationCode,
+                    implode("\n", array_map(
+                        static fn (SicknessException $exception): string => $exception->getMessage(),
+                        $missing,
+                    )),
+                    ['problems' => array_map(
+                        static fn (SicknessException $exception): array => $exception->problem(),
+                        $missing,
+                    )],
+                );
+            }
             $xml = $this->nempriSerializer->serialize($payload);
             $this->validator->validateNempri($payload, $xml);
             $window = $this->deadlines->forNempri(
@@ -371,12 +510,37 @@ final readonly class SicknessSubmissionService
                 $incapacityFrom,
                 $incapacityTo,
                 $this->nullableText($row['payroll_payment_date'] ?? null),
+                (bool) ($row['lone_caregiver'] ?? false),
+                $workedFirstDay,
+                SicknessDeadlinePolicy::awaitsEventMonthIncome($context, $row),
             );
         } else {
-            $payload = $this->hzupnPayload($row, $context, $identity);
+            $notRequired = $this->deadlines->hzupnNotRequired(
+                $kind,
+                $incapacityFrom,
+                $incapacityTo,
+                $this->nullableText($context['end_date'] ?? null),
+                $workedFirstDay,
+            );
+            if ($notRequired !== null) {
+                throw new SicknessException($notRequired['code'], $notRequired['message']);
+            }
+            $manifest = $this->schemas->manifestFor(CsszSchemaCatalog::HZUPN20);
+            $payload = $this->payloads->hzupn(
+                $row,
+                $context,
+                $identity,
+                $manifest['payload_version'],
+                $this->software->productName,
+                $this->software->productVersion,
+            );
             $xml = $this->hzupnSerializer->serialize($payload);
             $this->validator->validateHzupn($payload, $xml, $incapacityFrom);
-            $window = $this->deadlines->forHzupn($incapacityFrom, $incapacityTo);
+            $window = $this->deadlines->forHzupn(
+                $incapacityFrom,
+                $incapacityTo,
+                $this->nullableText($row['returned_on'] ?? null),
+            );
         }
 
         return [
@@ -397,126 +561,253 @@ final readonly class SicknessSubmissionService
     }
 
     /**
+     * Obsah věty NEMPRI. Mapování dělá čistá {@see SicknessPayloadFactory};
+     * tady se jen načte a odhalí to, co k němu potřebuje databázi: dítě nebo
+     * ošetřovanou osobu, rozhodné období z převzatých mezd a způsob výplaty
+     * mzdy.
+     *
+     * Rozhodné období, způsob výplaty a údaje vztahu a osoby jsou na sobě
+     * nezávislé a opravují se na různých místech (mzdový běh, karta osoby,
+     * podmínky vztahu). Chyba jednoho proto nezakryje ostatní: vrací se
+     * všechny najednou a věta jen tehdy, když žádná není.
+     *
      * @param array<string,mixed> $row
      * @param array<string,mixed> $context
      * @param array<string,mixed> $identity
+     * @return array{0:?NempriXmlPayload,1:list<SicknessException>}
      */
     private function nempriPayload(
+        int $supplierId,
+        string $environment,
+        int $caseId,
         array $row,
         SicknessBenefitKind $kind,
         array $context,
         array $identity,
-    ): NempriXmlPayload {
+        SicknessDocumentKind $document = SicknessDocumentKind::Nempri,
+    ): array {
         $manifest = $this->schemas->manifestFor(CsszSchemaCatalog::NEMPRI25);
+        $employeeId = (int) $row['employee_id'];
+        $eventOn = (string) $row['incapacity_from'];
+        // Ošetřovné a dlouhodobé ošetřovné bez akce vznik (jen trvání nebo
+        // ukončení) rozhodné období ani platební spojení nenesou: DV NEMPRI25
+        // je u nich zakazuje. Způsob výplaty se proto ani nezjišťuje — dřív
+        // podání zaměstnance bez účtu spadlo na údaji, který věta nesmí mít.
+        $startsClaim = !$kind->hasActions() || (bool) ($row['action_start'] ?? true);
+        // Druhé oznámení ke dni převedení je táž věta s jiným rozhodným dnem
+        // a s větou pro územní správu v dalším sdělení (NempriTransferNotice).
+        $transferredOn = null;
+        if ($document === SicknessDocumentKind::NempriTransfer) {
+            $transferredOn = NempriTransferNotice::transferDate(
+                $kind,
+                $row,
+                $this->nullableText($context['end_date'] ?? null),
+            );
+            if ($transferredOn === null) {
+                throw new SicknessException(
+                    'nempri_transfer_not_required',
+                    'Druhé oznámení ke dni převedení se podle údajů případu nepodává: chybí převedení '
+                    . 'z důvodu těhotenství, mateřství nebo kojení, nebo leží ve stejném měsíci jako '
+                    . 'rozhodný den, takže by neslo totéž rozhodné období jako první oznámení.',
+                );
+            }
+            $row['additional_note'] = NempriTransferNotice::note(
+                $this->nullableText($row['additional_note'] ?? null),
+            );
+        }
 
-        return new NempriXmlPayload(
-            benefitKind: $kind,
-            osszCode: (int) $row['ossz_code'],
-            correction: (bool) $row['correction'],
-            decisionNumber: $this->nullableText($row['decision_number'] ?? null),
-            foreignCase: (bool) $row['foreign_case'],
-            insuredFirstName: $this->requiredIdentity($identity, 'first_name'),
-            insuredLastName: $this->requiredIdentity($identity, 'last_name'),
-            insuredBirthNumber: $this->requireBirthNumber($identity),
-            insuredPhone: null,
-            insuredEmail: null,
-            employerVariableSymbol: $this->variableSymbol($context),
-            employerIdentificationNumber: $this->nullableText(
-                $context['employer_business_id'] ?? null,
-            ),
-            employerName: (string) ($context['employer_name'] ?? ''),
-            employmentFrom: (string) ($context['start_date'] ?? ''),
-            employmentTo: $this->nullableText($context['end_date'] ?? null),
-            activityCode: $this->activityCode($context),
-            workedOnDecisiveDay: (bool) $row['worked_on_decisive_day'],
-            hoursWorked: $this->decimal($row['hours_worked'] ?? null),
-            dailyWorkingHours: $this->decimal($row['daily_working_hours'] ?? null),
-            smallScopeIncomeMinor: $row['small_scope_income_minor'] === null
-                ? null
-                : (int) $row['small_scope_income_minor'],
-            receivesPension: (bool) $row['receives_pension'],
-            pensionKind: $this->nullableText($row['pension_kind'] ?? null),
-            isStudent: (bool) $row['is_student'],
-            withinSchoolHolidays: $row['within_school_holidays'] === null
-                ? null
-                : (bool) $row['within_school_holidays'],
-            firstEmploymentFreeTime: (bool) $row['first_employment_free_time'],
-            unpaidLeave: (bool) $row['unpaid_leave'],
-            unpaidLeaveFrom: $this->nullableText($row['unpaid_leave_from'] ?? null),
-            unpaidLeaveTo: $this->nullableText($row['unpaid_leave_to'] ?? null),
-            startsMaternity: $row['starts_maternity'] === null
-                ? null
-                : (bool) $row['starts_maternity'],
-            childBirthDate: $this->nullableText($row['child_birth_date'] ?? null),
-            transferredOtherWork: (bool) $row['transferred_other_work'],
-            transferredOn: $this->nullableText($row['transferred_on'] ?? null),
-            enforcement: (bool) $row['enforcement'],
-            insolvency: (bool) $row['insolvency'],
-            additionalNote: $this->nullableText($row['additional_note'] ?? null),
-            productName: $this->software->productName,
-            productVersion: $this->software->productVersion,
-            payloadVersion: $manifest['payload_version'],
+        $problems = [];
+        $attempt = static function (callable $part) use (&$problems): mixed {
+            try {
+                return $part();
+            } catch (SicknessException $exception) {
+                $problems[] = $exception;
+
+                return null;
+            }
+        };
+        $caredPerson = $kind->hasApplication()
+            ? $attempt(fn (): ?NempriPerson => $this->caredPerson($supplierId, $employeeId, $row))
+            : null;
+        $decisivePeriod = $startsClaim
+            ? $attempt(fn (): NempriDecisivePeriod => $this->decisivePeriod($supplierId, $environment, $caseId, $row, $context, $transferredOn))
+            : null;
+        $paymentConnection = $startsClaim
+            ? $attempt(fn (): ?NempriPaymentConnection => $this->paymentConnection($supplierId, $employeeId, $eventOn))
+            : null;
+        $payload = $attempt(fn (): NempriXmlPayload => $this->payloads->nempri(
+            $row,
+            $kind,
+            $context,
+            $identity,
+            $manifest['payload_version'],
+            $this->software->productName,
+            $this->software->productVersion,
+            $caredPerson,
+            $decisivePeriod,
+            $paymentConnection,
+            $this->insuredContacts->forEmployee($supplierId, $employeeId),
+        ));
+
+        return [$problems === [] ? $payload : null, $problems];
+    }
+
+    /**
+     * Dítě nebo ošetřovaná osoba. Z evidence vyživovaných osob se bere jméno,
+     * datum narození a rodné číslo (odhalené jen pro tohle podání); osoba mimo
+     * evidenci nese jen jméno a datum narození, které účetní opsala z žádosti.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function caredPerson(int $supplierId, int $employeeId, array $row): ?NempriPerson
+    {
+        $dependantId = (int) ($row['cared_dependant_id'] ?? 0);
+        if ($dependantId > 0) {
+            $dependant = $this->cases->dependant($supplierId, $employeeId, $dependantId);
+            if ($dependant === null) {
+                throw new SicknessException(
+                    'nempri_cared_person_not_found',
+                    'Vybraná vyživovaná osoba u zaměstnance už není. Vyberte ji u případu znovu.',
+                );
+            }
+            [$first, $last] = self::splitName($dependant);
+            $ciphertext = $dependant['birth_number_ciphertext'] ?? null;
+
+            return new NempriPerson(
+                $first,
+                $last,
+                // Evidence vyživovaných osob drží RČ jako RRMMDD/XXXX,
+                // NEMPRI (`rodneCislo`) bere jen číslice.
+                is_string($ciphertext) && $ciphertext !== ''
+                    ? \MyInvoice\Service\Payroll\CzechBirthNumber::forSubmission(
+                        $this->sensitiveData->reveal(
+                            $ciphertext,
+                            PayrollSensitiveField::PERSONAL_IDENTIFIER,
+                            $supplierId,
+                            $dependantId,
+                            PayrollRevealPurpose::SUBMISSION_CSSZ_SICKNESS,
+                        ),
+                    )
+                    : null,
+                $this->nullableText($dependant['birth_date'] ?? null),
+            );
+        }
+        $first = $this->nullableText($row['cared_first_name'] ?? null);
+        $last = $this->nullableText($row['cared_last_name'] ?? null);
+        if ($first === null && $last === null) {
+            return null;
+        }
+
+        return new NempriPerson(
+            (string) $first,
+            (string) $last,
+            null,
+            $this->nullableText($row['cared_birth_date'] ?? null),
         );
     }
 
     /**
+     * @param array<string,mixed> $dependant
+     * @return array{0:string,1:string}
+     */
+    private static function splitName(array $dependant): array
+    {
+        $given = trim((string) ($dependant['given_name'] ?? ''));
+        $family = trim((string) ($dependant['family_name'] ?? ''));
+        if ($given !== '' && $family !== '') {
+            return [$given, $family];
+        }
+        // Starší záznamy mají jen celé jméno. Poslední slovo je příjmení —
+        // stejná konvence jako v evidenci osob; nesedí-li, účetní doplní
+        // jméno a příjmení zvlášť na kartě vyživované osoby.
+        $parts = preg_split('/\s+/u', trim((string) ($dependant['full_name'] ?? ''))) ?: [];
+        $last = (string) array_pop($parts);
+
+        return [implode(' ', $parts), $last];
+    }
+
+    /**
+     * Rozhodné období věty. Rozhodný den je den vzniku sociální události,
+     * u události v ochranné lhůtě den po skončení zaměstnání (§ 19 odst. 11).
+     * Druhé oznámení převedené těhotné, matky nebo kojící zaměstnankyně nese
+     * období ke dni převedení (§ 19 odst. 6); výhodnější z obou vybere územní
+     * správa. Platební spojení se dál řídí dnem události.
+     *
      * @param array<string,mixed> $row
      * @param array<string,mixed> $context
-     * @param array<string,mixed> $identity
+     * @param ?string $transferredOn den převedení u druhého oznámení
      */
-    private function hzupnPayload(
+    private function decisivePeriod(
+        int $supplierId,
+        string $environment,
+        int $caseId,
         array $row,
         array $context,
-        array $identity,
-    ): HzupnXmlPayload {
-        $manifest = $this->schemas->manifestFor(CsszSchemaCatalog::HZUPN20);
-        $issuedOn = $this->nullableText($row['issued_on'] ?? null);
-        if ($issuedOn === null) {
-            throw new SicknessException(
-                'hzupn_issue_date_missing',
-                'Hlášení musí nést den vystavení (dokument/datumVystaveni). Doplňte ho u případu.',
+        ?string $transferredOn = null,
+    ): NempriDecisivePeriod {
+        $employmentStart = SicknessPayloadFactory::employmentFrom($context);
+        $decisiveDate = $transferredOn ?? NempriDecisivePeriodResolver::decisiveDate(
+            (string) $row['incapacity_from'],
+            $this->nullableText($context['end_date'] ?? null),
+        );
+        $employmentId = (int) $row['employment_id'];
+        $sources = new NempriDecisiveSources(
+            function (int $year) use ($supplierId, $employmentId): array {
+                $months = [];
+                foreach ($this->takeover->forEmployment($supplierId, $employmentId, $year)->months as $month) {
+                    if ($month->employmentId === $employmentId) {
+                        $months[] = $month;
+                    }
+                }
+
+                return $months;
+            },
+            fn (int $year): array => $this->payrollMonths->months(
+                $supplierId,
+                $employmentId,
+                $this->revisions->revisionsForYear($supplierId, $year),
+            ),
+            $this->cases->decisiveMonths($supplierId, $environment, $caseId),
+        );
+        $probable = $row['probable_income_czk'] ?? null;
+
+        return $this->decisivePeriods->resolve(
+            $decisiveDate,
+            $employmentStart,
+            $this->historical->startPeriod($supplierId),
+            $sources,
+            $probable === null || $probable === '' ? null : (int) $probable,
+        );
+    }
+
+    private function paymentConnection(
+        int $supplierId,
+        int $employeeId,
+        string $onDate,
+    ): ?NempriPaymentConnection {
+        $target = $this->cases->payoutTarget($supplierId, $employeeId, $onDate);
+        $plaintext = null;
+        if ($target['account'] !== null) {
+            $plaintext = $this->sensitiveData->reveal(
+                $target['account']['ciphertext'],
+                PayrollSensitiveField::BANK_ACCOUNT,
+                $supplierId,
+                $target['account']['id'],
+                PayrollRevealPurpose::SUBMISSION_CSSZ_SICKNESS,
             );
+            $hash = bin2hex($this->sensitiveData->lookupHash(
+                $plaintext,
+                PayrollSensitiveField::BANK_ACCOUNT,
+                $supplierId,
+            ));
+            if (!hash_equals($target['account']['hash'], $hash)) {
+                throw new \RuntimeException('Otisk výplatního účtu neodpovídá ciphertextu.');
+            }
         }
 
-        return new HzupnXmlPayload(
-            // Podání zaměstnavatele. Hlášení osoby dobrovolně nemocensky
-            // pojištěné je tentýž tiskopis, ale podává ho pojištěnec sám —
-            // aplikace ho za něj sestavovat nesmí.
-            employerReport: true,
-            personReport: false,
-            foreignCase: (bool) $row['foreign_case'],
-            confirmationNumber: $this->nullableText($row['decision_number'] ?? null),
-            osszCode: (int) $row['ossz_code'],
-            osszName: null,
-            issuedOn: $issuedOn,
-            correction: (bool) $row['correction'],
-            insuredFirstName: $this->requiredIdentity($identity, 'first_name'),
-            insuredLastName: $this->requiredIdentity($identity, 'last_name'),
-            insuredTitle: null,
-            insuredBirthNumber: $identity['identifiers']['birth_number']
-                ?? $identity['identifiers']['ecp']
-                ?? null,
-            insuredBirthDate: $this->nullableText(
-                $identity['identity']['birth_date'] ?? null,
-            ),
-            employerName: (string) ($context['employer_name'] ?? ''),
-            employerIdentificationNumber: $this->nullableText(
-                $context['employer_business_id'] ?? null,
-            ),
-            employerVariableSymbol: $this->variableSymbol($context),
-            returnedToWork: $row['returned_to_work'] === null
-                ? null
-                : (bool) $row['returned_to_work'],
-            returnReason: $this->nullableText($row['return_reason'] ?? null),
-            returnedOn: $this->nullableText($row['returned_on'] ?? null),
-            hoursWorkedLastDay: $this->decimal($row['hours_worked_last_day'] ?? null),
-            shiftHoursLastDay: $this->decimal($row['shift_hours_last_day'] ?? null),
-            workIntervals: is_array($row['work_days'] ?? null)
-                ? array_values($row['work_days'])
-                : [],
-            productName: $this->software->productName,
-            productVersion: $this->software->productVersion,
-            payloadVersion: $manifest['payload_version'],
+        return $this->paymentConnections->resolve(
+            $target['payout_method'],
+            $plaintext,
         );
     }
 
@@ -556,7 +847,7 @@ final readonly class SicknessSubmissionService
             $sourceHash,
             $window->earliestNotificationOn,
             $window->dueOn,
-            $window->calendarBasis,
+            $window->obligationCalendarBasis(),
             $window->rulesetId,
             $window->rulesetHash,
             'sickness:' . $environment . ':' . $sourceHash,
@@ -575,14 +866,13 @@ final readonly class SicknessSubmissionService
         int $submissionId,
     ): void {
         $row = $this->caseService->requireCase($supplierId, $environment, $caseId);
-        $column = $document === SicknessDocumentKind::Nempri
-            ? 'nempri_submission_id'
-            : 'hzupn_submission_id';
-        $changes = [$column => $submissionId];
-        if (SicknessCaseStatus::from((string) $row['status'])
-            === SicknessCaseStatus::Draft
-        ) {
-            $changes['status'] = SicknessCaseStatus::Prepared->value;
+        // Společný stav případu se odvozuje (`prepared` z vazby na podání),
+        // takže se tu nezapisuje. Nové podání po odmítnutí vrací tiskopis do
+        // stavu „čeká na doručení".
+        $changes = [$document->submissionColumn() => $submissionId];
+        if (SicknessCaseService::documentStatus($row, $document) === SicknessDocumentStatus::Rejected) {
+            $changes[$document->statusColumn()] = SicknessDocumentStatus::Pending->value;
+            $changes[$document->rejectionReasonColumn()] = null;
         }
         if (!$this->cases->update(
             $supplierId,
@@ -598,84 +888,17 @@ final readonly class SicknessSubmissionService
         }
     }
 
-    /** @param array<string,mixed> $context */
-    private function variableSymbol(array $context): string
-    {
-        $raw = $context['employer_variable_symbol'] ?? null;
-        $digits = preg_replace('/\D/', '', is_string($raw) ? $raw : '') ?? '';
-        if ($digits === '') {
-            throw new SicknessException(
-                'sickness_variable_symbol_missing',
-                'Firma nemá vyplněný variabilní symbol ČSSZ. Doplňte ho v Nastavení → Firma '
-                . 'a podání připravte znovu.',
-            );
-        }
-
-        // Doplnit zleva nulami NELZE: obě XSD mají variabilní symbol jako typ N
-        // s pevnou délkou 10 a vzorem `[1-9][0-9]*`, takže nula na začátku je
-        // tvrdá chyba. Symbol se proto předává tak, jak je, a neplatný odhalí
-        // validátor s vlastním důvodovým kódem.
-        return $digits;
-    }
-
-    /** @param array<string,mixed> $context */
-    private function activityCode(array $context): string
-    {
-        $code = $context['activity_code'] ?? null;
-        if (!is_string($code) || trim($code) === '') {
-            throw new SicknessException(
-                'nempri_activity_code_missing',
-                'Pracovní vztah nemá ke dni vzniku sociální události vyplněný druh činnosti. '
-                . 'NEMPRI ho vyžaduje (zamestnani/druhCinnosti) — doplňte ho v podmínkách vztahu.',
-            );
-        }
-
-        return strtoupper(trim($code));
-    }
-
-    /** @param array<string,mixed> $identity */
-    private function requiredIdentity(array $identity, string $key): string
-    {
-        $value = $identity['identity'][$key] ?? null;
-        if (!is_string($value) || $value === '') {
-            throw new SicknessException(
-                'sickness_identity_incomplete',
-                'Osoba nemá k rozhodnému dni doplněné jméno, příjmení a datum narození. '
-                . 'Bez nich ČSSZ podání nepřijme.',
-            );
-        }
-
-        return $value;
-    }
-
-    /** @param array<string,mixed> $identity */
-    private function requireBirthNumber(array $identity): string
-    {
-        $value = $identity['identifiers']['birth_number']
-            ?? $identity['identifiers']['ecp']
-            ?? null;
-        if (!is_string($value) || $value === '') {
-            throw new SicknessException(
-                'nempri_birth_number_missing',
-                'NEMPRI vyžaduje rodné číslo nebo evidenční číslo pojištěnce '
-                . '(pojistenec/rodneCislo je povinný prvek). Doplňte ho na kartě osoby.',
-            );
-        }
-
-        return $value;
-    }
-
     /**
-     * Desetinné číslo pro XSD. DECIMAL z MariaDB přichází jako `8.00`; pro
-     * `xs:double` je to platná hodnota, takže se jen ořízne prázdný řetězec.
+     * Číslo rozhodnutí tak, jak ho nese věta (velká písmena, bez mezer
+     * okolo): {@see SicknessPayloadFactory} ho normalizuje stejně.
+     *
+     * @param array<string,mixed> $row
      */
-    private function decimal(mixed $value): ?string
+    private function decisionNumberForCheck(array $row): ?string
     {
-        if ($value === null || $value === '') {
-            return null;
-        }
+        $number = $this->nullableText($row['decision_number'] ?? null);
 
-        return (string) $value;
+        return $number === null ? null : strtoupper($number);
     }
 
     private function nullableText(mixed $value): ?string

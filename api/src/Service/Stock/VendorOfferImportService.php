@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Stock;
 
+use MyInvoice\Support\LocaleNumber;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockItemRepository;
 use MyInvoice\Repository\StockItemVendorRepository;
 use MyInvoice\Service\Accounting\Codebooks\AbstractCodebookImportService;
 use MyInvoice\Service\Eshop\Pricing\PriceRecomputeDispatcher;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use PDO;
 
 /**
@@ -294,6 +296,9 @@ final class VendorOfferImportService extends AbstractCodebookImportService
             if ($e !== null) {
                 return [[], $e];
             }
+            if (!UnitPricePrecision::isWithinPrecision($v)) {
+                return [[], 'Nákupní cena smí mít nejvýše šest desetinných míst: „' . $v . '".'];
+            }
             $out['purchase_price'] = $v;
         }
         if ($has('currency')) {
@@ -394,7 +399,7 @@ final class VendorOfferImportService extends AbstractCodebookImportService
         if ($raw === '') {
             return [null, null];
         }
-        $s = str_replace([' ', "\u{00A0}", ','], ['', '', '.'], $raw);
+        $s = LocaleNumber::parse($raw) ?? '';
         if (!preg_match('/^\d+(\.\d+)?$/', $s)) {
             return [null, 'Neplatná hodnota „' . $label . '": „' . $raw . '".'];
         }

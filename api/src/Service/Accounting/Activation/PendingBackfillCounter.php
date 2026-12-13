@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Activation;
 
 use MyInvoice\Infrastructure\Database\Connection;
-use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
 
 final class PendingBackfillCounter
 {
@@ -19,32 +19,28 @@ final class PendingBackfillCounter
 
         $stmt = $pdo->prepare(
             "SELECT COUNT(*) FROM cash_documents
-              WHERE supplier_id = ? AND status = 'posted' AND journal_entry_id IS NULL{$cashDate}"
+              WHERE supplier_id = ? AND status = 'posted' AND journal_entry_id IS NULL{$cashDate}
+                AND " . OpeningBalanceDocuments::notInOpeningSql('cash', 'cash_documents')
         );
         $stmt->execute($from !== null ? [$supplierId, $from] : [$supplierId]);
         $cashDocuments = (int) $stmt->fetchColumn();
 
-        $invoiceTypePlaceholders = implode(',', array_fill(0, count(PostingService::POSTABLE_ISSUED_INVOICE_TYPES), '?'));
+        // Rozsah sdílí s během doúčtování ({@see DocumentBackfill::scopeSql()}); kontrola
+        // úplnosti aktivace na shodě obou stran stojí.
         $stmt = $pdo->prepare(
             "SELECT COUNT(*) FROM invoices i
-              WHERE i.supplier_id = ? AND i.status NOT IN ('draft','cancelled')
-                AND i.invoice_type IN ({$invoiceTypePlaceholders}){$docDate}
-                AND NOT EXISTS (SELECT 1 FROM journal_entries je
-                                 WHERE je.supplier_id = i.supplier_id AND je.source_type = 'invoice'
-                                   AND je.source_id = i.id AND je.reversed_by IS NULL)"
+              WHERE i.supplier_id = ?{$docDate}
+                AND " . DocumentBackfill::scopeSql('invoice', 'i') . "
+                AND NOT " . DocumentPostingGroup::activePostingExistsSql("'invoice'", 'i.id', 'i.supplier_id', false)
         );
-        $invoiceParams = array_merge([$supplierId], PostingService::POSTABLE_ISSUED_INVOICE_TYPES);
-        if ($from !== null) $invoiceParams[] = $from;
-        $stmt->execute($invoiceParams);
+        $stmt->execute($from !== null ? [$supplierId, $from] : [$supplierId]);
         $invoices = (int) $stmt->fetchColumn();
 
         $stmt = $pdo->prepare(
             "SELECT COUNT(*) FROM purchase_invoices pi
-              WHERE pi.supplier_id = ? AND pi.status IN ('received','booked','paid'){$docDate}
-                AND pi.document_kind <> 'advance'
-                AND NOT EXISTS (SELECT 1 FROM journal_entries je
-                                 WHERE je.supplier_id = pi.supplier_id AND je.source_type = 'purchase_invoice'
-                                   AND je.source_id = pi.id AND je.reversed_by IS NULL)"
+              WHERE pi.supplier_id = ?{$docDate}
+                AND " . DocumentBackfill::scopeSql('purchase_invoice', 'pi') . "
+                AND NOT " . DocumentPostingGroup::activePostingExistsSql("'purchase_invoice'", 'pi.id', 'pi.supplier_id', false)
         );
         $stmt->execute($from !== null ? [$supplierId, $from] : [$supplierId]);
         $purchaseInvoices = (int) $stmt->fetchColumn();
@@ -54,6 +50,7 @@ final class PendingBackfillCounter
                       FROM bank_transactions bt
                       JOIN bank_statements bs ON bs.id = bt.statement_id
                      WHERE bt.source = 'statement' AND bt.match_status <> 'ignored'{$bankFrom}
+                       AND " . \MyInvoice\Service\Bank\BankTransactionPostingScope::noMigrationReviewSql('bt') . "
                        AND NOT EXISTS (SELECT 1 FROM journal_entries je
                                         WHERE je.supplier_id = ? AND je.source_type = 'bank'
                                           AND je.source_id = bt.id AND je.reversed_by IS NULL)
@@ -97,6 +94,12 @@ final class PendingBackfillCounter
             'bank_transactions' => $bankTransactions,
             'settlements' => $settlements,
             'total' => $cashDocuments + $invoices + $purchaseInvoices + $bankTransactions + $settlements,
+            // Doúčtování dokladů (úloha {@see \MyInvoice\Service\Accounting\PostingBackfillJobService})
+            // zpracuje jen faktury. Pohyby banky, pokladní doklady a zápočty čekají na zaúčtování
+            // jinou cestou (fronta banky, pokladna, průvodce aktivací). Bez rozdělení stránka
+            // hlásila „3 bankovních pohybů" a zároveň neměla co spustit.
+            'backfill_total' => $invoices + $purchaseInvoices,
+            'manual_total' => $cashDocuments + $bankTransactions + $settlements,
         ];
     }
 }

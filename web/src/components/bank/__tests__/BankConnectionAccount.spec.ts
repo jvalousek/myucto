@@ -41,6 +41,24 @@ beforeEach(() => {
 })
 
 describe('Bank connection account', () => {
+  it('banku určuje kód banky účtu: zobrazí ji jen pro čtení, ostatní banky nenabízí', async () => {
+    const other = { ...provider, code: 'moneta', label: 'MONETA Money Bank', bank_codes: ['0600'] }
+    const wrapper = await open({ connection: null })
+    expect(wrapper.find('select').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="connection-provider"]').text()).toBe('Test')
+    expect(wrapper.text()).not.toContain(other.label)
+    wrapper.unmount()
+  })
+
+  it('uložené spojení jiné banky, než odpovídá kódu banky účtu, nahradí poskytovatel podle kódu', async () => {
+    const wrapper = await open({ connection: { ...connection, provider: 'moneta' } })
+    expect(wrapper.get('[data-testid="connection-provider"]').text()).toBe('Test')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(m.save).toHaveBeenCalledWith(3, expect.objectContaining({ provider: 'test' }))
+    wrapper.unmount()
+  })
+
   it('explains an empty CSOB file response without treating existing duplicate files as missing', async () => {
     m.sync.mockResolvedValueOnce({ status: 'success', imported_statement_id: null, import_result: { transactions: 0, matched: 0 }, period: { from: '2026-01-01', to: '2026-01-31' } })
     const wrapper = mount(BankConnectionAccount, {
@@ -57,6 +75,25 @@ describe('Bank connection account', () => {
     await wrapper.findAll('form')[1]!.trigger('submit')
     await flushPromises()
     expect(wrapper.text()).not.toContain('bank_connection.csob_no_files')
+  })
+
+  it.each([
+    ['csob', 'invalid_response', 'last_failed_csob_response'],
+    ['csob', 'invalid_token', 'last_failed'],
+    ['fio', 'invalid_response', 'last_failed'],
+    ['kb_plus', 'invalid_response', 'last_failed_kb_plus'],
+    ['csob', 'statement_reconciliation_required', 'last_failed_reconciliation'],
+  ])('shows the last sync error for %s / %s', (code, error, expected) => {
+    const wrapper = mount(BankConnectionAccount, {
+      props: {
+        account,
+        connection: { ...connection, provider: code, last_sync_error_code: error },
+        providers: [{ ...provider, code }],
+        canWrite: false,
+      },
+    })
+
+    expect(wrapper.findAll('p').map(p => p.text())).toContain(`bank_connection.${expected}`)
   })
 
   it('opens the account targeted by an action item without starting an import', () => {
@@ -107,6 +144,24 @@ describe('Bank connection account', () => {
     expect(m.save).toHaveBeenCalledExactlyOnceWith(3, { provider: 'csob', enabled: true,
       credentials: { contract_number: '10000001', certificate: 'AQID', password: '' } })
     expect(wrapper.text()).not.toContain('synthetic.pfx')
+  })
+
+  it('připojí Raiffeisenbank jen certifikátem, Client ID aplikace je nepovinné', async () => {
+    const wrapper = mount(BankConnectionAccount, {
+      props: { account: { ...account, bank_code: '5500' }, connection: null, canWrite: true,
+        providers: [{ ...provider, code: 'raiffeisenbank', bank_codes: ['5500'] }] },
+      global: { stubs: { DateInput: true, RouterLink: true } },
+    })
+    await wrapper.find('button').trigger('click')
+    expect(wrapper.text()).toContain('bank_connection.client_id_optional')
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [{ name: 'synthetic.p12', size: 3, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }] })
+    await input.trigger('change')
+    await flushPromises()
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(m.save).toHaveBeenCalledExactlyOnceWith(3, { provider: 'raiffeisenbank', enabled: true,
+      credentials: { client_id: '', certificate: 'AQID', password: '' } })
   })
   it('shows a retained connection row without its token as disconnected', async () => {
     const wrapper = await open({ connection: { ...connection, enabled: false, has_token: false } })
@@ -169,6 +224,38 @@ describe('Bank connection account', () => {
     await wrapper.find('button').trigger('click')
     expect((wrapper.find('input[type="password"]').element as HTMLInputElement).value).toBe('')
   })
+  it('shows KB progress while waiting and a readable error instead of the raw HTTP 500', async () => {
+    vi.useFakeTimers()
+    try {
+      let reject: (reason: unknown) => void = () => {}
+      m.sync.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+      const wrapper = mount(BankConnectionAccount, {
+        props: { account, connection: { ...connection, provider: 'kb_plus' }, canWrite: true,
+          providers: [{ ...provider, code: 'kb_plus' }] },
+        global: { stubs: { DateInput: true, RouterLink: true, KbPlusOnboarding: true } },
+      })
+      await wrapper.find('button').trigger('click')
+      const form = wrapper.findAll('form')[1]!
+      await form.trigger('submit')
+      vi.advanceTimersByTime(3000)
+      await wrapper.vm.$nextTick()
+
+      expect(form.find('button[type="submit"]').text()).toContain('common.loading')
+      expect(wrapper.find('[data-testid="sync-progress"]').text()).toBe('bank_connection.kb_plus_sync_progress')
+
+      reject({ message: 'Request failed with status code 500', response: { status: 500, data: '<html>IIS</html>' } })
+      await flushPromises()
+
+      expect(form.find('button[type="submit"]').text()).toContain('bank_connection.sync')
+      expect(form.find('button[type="submit"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.find('[data-testid="sync-progress"]').exists()).toBe(false)
+      expect(wrapper.find('[role="alert"]').text()).toBe('bank_connection.error_server_kb_plus')
+      expect(wrapper.text()).not.toContain('Request failed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows reconciliation evidence and retries only after an explicit confirmation', async () => {
     vi.useFakeTimers()
     try {

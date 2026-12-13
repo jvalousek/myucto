@@ -31,6 +31,9 @@ final class KontrolniHlaseniAction
         private readonly IpMatcher $ipMatcher,
         private readonly \MyInvoice\Service\Report\TaxSubmissionArchiver $archiver,
         private readonly \MyInvoice\Service\Currency\MissingExchangeRateFiller $rateFiller,
+        // Rozdíly proti podanému KH — podklad pro rozhodnutí o opravném hlášení.
+        private readonly \MyInvoice\Service\Report\KhEvidenceService $evidence,
+        private readonly \MyInvoice\Service\Report\VatCrossCheckService $crossCheck,
     ) {}
 
     /**
@@ -46,6 +49,12 @@ final class KontrolniHlaseniAction
 
     /** Varianty, které smí (a musí) nést č.j. výzvy správce daně. */
     private const KH_VYZVA_VARIANTS = ['nasledne', 'nasledne_opravne', 'vyzva_nulove', 'vyzva_potvrzeni'];
+
+    /**
+     * Varianty, u kterých má smysl datum zjištění (§ 101f odst. 2) — jen následné hlášení.
+     * Rychlá odpověď na výzvu ho nemá kam dát (builder ji staví bez sekcí).
+     */
+    private const KH_D_ZJIST_VARIANTS = ['nasledne', 'nasledne_opravne'];
 
     public function preview(Request $request, Response $response): Response
     {
@@ -67,10 +76,42 @@ final class KontrolniHlaseniAction
         } catch (\Throwable $e) {
             return ReportBuildError::toJson($response, $e);
         }
+        // Rozdíly proti podanému KH. Rychlá odpověď na výzvu oddíly nemá, není co porovnat.
+        // Fail-open: je to podklad k rozhodnutí, ne součást výkazu, a jeho selhání nesmí
+        // shodit náhled.
+        $postFiling = ['has_filing' => false, 'snapshot_available' => false, 'submission' => null, 'documents' => []];
+        if (!in_array($variant, ['vyzva_nulove', 'vyzva_potvrzeni'], true)) {
+            try {
+                $postFiling = $this->evidence->postFilingChanges($supplierId, $year, $month, $period ?? 'monthly', (string) $result['xml']);
+            } catch (\Throwable) {
+            }
+        }
+
         return Json::ok($response, [
             'summary'  => $result['summary'],
             'warnings' => $result['warnings'],
+            'cross_check' => $this->approvalCheck($supplierId, $year, $month, $period, $variant),
+            'post_filing_changes' => $postFiling,
         ]);
+    }
+
+    /**
+     * Přijaté doklady ve schvalování a DIČ protistran tuzemských oddílů (tytéž nálezy jako
+     * v náhledu přiznání DPH). Rychlá odpověď na výzvu oddíly A/B nemá, tam kontrola nedává
+     * smysl. Fail-open: čtecí kontrola nesmí shodit náhled ani podání.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function approvalCheck(int $supplierId, int $year, int $month, string $period, string $variant): array
+    {
+        if (in_array($variant, ['vyzva_nulove', 'vyzva_potvrzeni'], true)) {
+            return [];
+        }
+        try {
+            return $this->crossCheck->khCheck($supplierId, $year, $month, $period);
+        } catch (\Throwable) {
+            return [];
+        }
     }
 
     public function download(Request $request, Response $response): Response
@@ -94,7 +135,7 @@ final class KontrolniHlaseniAction
             // s B8/HIGH#1 (readonly download nemutuje) jen s WRITE oprávněním; READ-only
             // nebo když ČNB kurz nezná → tvrdá chyba 422.
             if (!empty($result['missing_rates'])) {
-                if (RequestAuthorization::allows($request, 'reports.export', AccessLevel::WRITE)) {
+                if (RequestAuthorization::allowsReadSideEffects($request, 'reports.export')) {
                     $this->rateFiller->fill($supplierId, $result['missing_rates']);
                     $result = $this->builder->build($supplierId, $year, $month, $period, $variant, $dZjist, $cJedVyzvy);
                 }
@@ -111,13 +152,40 @@ final class KontrolniHlaseniAction
         $forma = (string) ($result['summary']['khdph_forma'] ?? 'B');
         $userId = (int) ($user['id'] ?? 0);
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
+
+        // Stejná brána jako u přiznání DPH: blokující nález (samovyměření ve schvalování,
+        // neplatné DIČ protistrany) → 409 s daty, s ?acknowledge_mismatch=1 projde a vědomé
+        // potvrzení se zaloguje.
+        $crossCheck = $this->approvalCheck($supplierId, $year, $month, $period, $variant);
+        if ($this->crossCheck->hasBlockingMismatch($crossCheck)) {
+            $acknowledged = in_array((string) ($request->getQueryParams()['acknowledge_mismatch'] ?? ''), ['1', 'true'], true);
+            if (!$acknowledged) {
+                return Json::error(
+                    $response,
+                    'vat_cross_check_mismatch',
+                    'Kontrola kontrolního hlášení našla blokující nález ('
+                        . implode(', ', array_map(
+                            static fn (array $f): string => (string) $f['label'],
+                            array_values(array_filter($crossCheck, static fn (array $f): bool => !empty($f['blocking']))),
+                        ))
+                        . '). Zkontroluj doklady, nebo stáhni znovu s potvrzením (acknowledge_mismatch=1).',
+                    409,
+                    ['cross_check' => $crossCheck],
+                );
+            }
+            $this->logger->log('report.dphkh1_mismatch_acknowledged', $userId, null, null, [
+                'period'      => sprintf('%04d-%02d', $year, $month),
+                'cross_check' => $crossCheck,
+            ], $ip, $request->getHeaderLine('User-Agent'));
+        }
+
         $isQuarterly = $period === 'quarterly';
         $quarter = $isQuarterly ? (int) ceil($month / 3) : null;
         $archived = $this->archiver->archive(
             $supplierId, 'dphkh1', $year, $isQuarterly ? null : $month, $quarter,
             $result['xml'], $result['summary'], $userId ?: null,
             // readonly GET/download nesmí mutovat účetní stav (posun zámku) — dorevize B8, HIGH#1.
-            RequestAuthorization::allows($request, 'reports.export', AccessLevel::WRITE),
+            RequestAuthorization::allowsReadSideEffects($request, 'reports.export'),
             $forma,
         );
         $periodLabel = $isQuarterly ? sprintf('%04d-Q%d', $year, $quarter) : sprintf('%04d-%02d', $year, $month);
@@ -163,6 +231,13 @@ final class KontrolniHlaseniAction
         if (!$acceptsVyzva && $cJedVyzvy !== null) {
             return [$variant, null, null, 'Č.j. výzvy lze uvést jen u následného kontrolního hlášení '
                 . 'nebo u rychlé odpovědi na výzvu.'];
+        }
+        // Datum zjištění se u ostatních variant dřív tiše zahazovalo, zatímco č.j. výzvy
+        // vracelo chybu — nad stejnou třídou vstupu dvojí chování. Kdo ho pošle omylem
+        // k opravnému hlášení, má vědět, že se nepoužije.
+        if ($dZjist !== null && !in_array($variant, self::KH_D_ZJIST_VARIANTS, true)) {
+            return [$variant, null, null, 'Datum zjištění lze uvést jen u následného kontrolního '
+                . 'hlášení (§ 101f odst. 2).'];
         }
         return [$variant, $dZjist, $cJedVyzvy, null];
     }

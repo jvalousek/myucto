@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import DensityToggle from '@/components/ui/DensityToggle.vue'
+import FilterBar from '@/components/ui/FilterBar.vue'
+import { useDocumentDensity } from '@/composables/useDocumentDensity'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import { ref, computed, onMounted, onUnmounted, provide, watch, nextTick } from 'vue'
+import { useIsPhone } from '@/composables/useIsPhone'
 import { useRoute, RouterLink, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -15,18 +20,32 @@ import { apiErrorMessage } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
 import { formatAccountNumber } from '@/utils/bankAccount'
-import { statementClosingBalance, statementGpcUrl, statementGpcTitle, statementHasGpc } from '@/utils/bankStatement'
+import { statementClosingBalance, statementDownloadsWithMovements, statementGpcUrl, statementGpcTitle, statementHasGpc } from '@/utils/bankStatement'
+import Modal from '@/components/ui/Modal.vue'
 import { downloadApiFile } from '@/utils/downloadFile'
 import RuleHintBanner from '@/components/bank/RuleHintBanner.vue'
 import BankTransactionRow from '@/components/bank/BankTransactionRow.vue'
 import BankTransactionDialogs from '@/components/bank/BankTransactionDialogs.vue'
 import BankMatchModal from '@/components/bank/BankMatchModal.vue'
+import { bankAppearanceKey } from '@/components/bank/bankAppearance'
+import BankMovementWorkForm from '@/components/bank/BankMovementWorkForm.vue'
+import DocumentWorkView from '@/components/documents/DocumentWorkView.vue'
+import { useDocumentWorkRecord } from '@/composables/useDocumentWorkRecord'
+import DocumentWorkMenu from '@/components/documents/DocumentWorkMenu.vue'
+import type { DocumentWorkRow } from '@/components/documents/documentWorkRows'
 import BankCreatePurchaseModal from '@/components/bank/BankCreatePurchaseModal.vue'
 import BankRequestDocModal from '@/components/bank/BankRequestDocModal.vue'
-import type { PostResult } from '@/api/bankPosting'
+import { bankPostingApi, type PostResult } from '@/api/bankPosting'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
+import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import { useBankTransactionActions } from '@/composables/useBankTransactionActions'
+import { useBankTransactionSort } from '@/composables/useBankTransactionSort'
+import { useFillViewportHeight } from '@/composables/useFillViewportHeight'
+import { useScrollLoadMore } from '@/composables/useScrollLoadMore'
+import { useBankFilterMemory } from '@/composables/useBankFilterMemory'
 import { usePaneDom } from '@/composables/usePaneDom'
+import SortableTh from '@/components/ui/SortableTh.vue'
+import BankTransactionSortSelect from '@/components/bank/BankTransactionSortSelect.vue'
 
 const { t, locale } = useI18n()
 const toast = useToast()
@@ -34,6 +53,11 @@ const router = useRouter()
 const auth = useAuthStore()
 const supplierStore = useSupplierStore()
 const paneDom = usePaneDom()
+const workView = ref<InstanceType<typeof DocumentWorkView> | null>(null)
+const workTable = ref(true)
+const listBox = ref<HTMLElement | null>(null)
+const loadMoreTarget = ref<HTMLElement | null>(null)
+useFillViewportHeight(listBox, { enabled: workTable })
 
 // Stažení jde přes axios, aby nesl hlavičku X-Supplier-Id. Holý odkaz ji nepošle
 // a server by u výpisu jiné než výchozí firmy vrátil not_found.
@@ -45,7 +69,35 @@ async function downloadStatementFile(url: string | undefined, fallbackName: stri
     toast.error(apiErrorMessage(e))
   }
 }
-const isDoubleEntry = computed(() => auth.hasCommercialFeatures && supplierStore.currentSupplier?.accounting_mode === 'double_entry')
+const sendingUnmatched = ref(false)
+async function sendUnmatchedToClient() {
+  const id = Number(route.params.id)
+  sendingUnmatched.value = true
+  try {
+    const preview = await bankApi.unmatchedRecipients(id)
+    if (preview.count === 0) {
+      toast.error(t('bank.unmatched_export.empty'))
+      return
+    }
+    if (preview.to.length === 0) {
+      toast.error(t('bank.unmatched_export.no_recipients'))
+      return
+    }
+    if (!window.confirm(t('bank.unmatched_export.confirm', {
+      count: preview.count,
+      account: preview.account,
+      recipients: preview.to.join(', '),
+    }))) return
+    const result = await bankApi.sendUnmatched(id)
+    toast.success(t(result.deferred ? 'bank.unmatched_export.queued' : 'bank.unmatched_export.sent', { count: result.count }))
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    sendingUnmatched.value = false
+  }
+}
+const isDoubleEntry = computed(() => !auth.isClientRole && auth.hasCommercialFeatures && supplierStore.currentSupplier?.accounting_mode === 'double_entry'
+  && supplierStore.currentSupplier?.accounting_enabled !== false)
 
 // Počet transakcí s návrhem zaúčtování (pro chip v headeru) — počítá backend přes
 // VŠECHNY transakce výpisu, ne jen aktuálně načtenou stránku (viz transactions_meta).
@@ -59,14 +111,17 @@ function onTxPosted(payload: { result: PostResult; debit: string; credit: string
     hintTx.value = tx
     hintData.value = { count: payload.result.similar.count, debit: payload.debit, credit: payload.credit }
   }
-  load()
+  // Šetrné obnovení: zachová načtené stránky i pozici rolování (#272).
+  void refreshTransactions()
 }
 function closeHint() { hintTx.value = null; hintData.value = null }
 
 // Sdílená akční logika nad transakcí (match/ignore/unmatch/create/request-doc/…) —
 // extrahováno do BankTransactionRow.vue + useBankTransactionActions, ať ji sdílí
 // i „Všechny pohyby" (UnpostedTransactions.vue), #52.
-const bankActions = useBankTransactionActions({ reload: () => load(), refresh: () => refreshTransactions() })
+const bankActions = useBankTransactionActions({
+  reload: () => refreshTransactions(), refresh: () => refreshTransactions(), fallbackCurrency: () => statement.value?.currency,
+})
 
 // E-mailová avíza jsou měsíční agregát (statement_date = 1. den měsíce) → název měsíce.
 function monthLabel(dateStr: string): string {
@@ -77,6 +132,16 @@ function monthLabel(dateStr: string): string {
 
 const route = useRoute()
 const statement = ref<BankStatementDetail | null>(null)
+const confirmedPeriod = computed(() => {
+  const balance = statement.value?.balance_calculation
+  return balance?.fio_month_verified && balance.status === 'confirmed' ? balance : null
+})
+const openingBalance = computed(() =>
+  confirmedPeriod.value?.opening ?? statement.value?.prev_balance ?? statement.value?.balance_calculation?.opening
+)
+const closingBalance = computed(() =>
+  confirmedPeriod.value?.closing ?? (statement.value && statementClosingBalance(statement.value))
+)
 const loading = ref(true)
 const loadingMore = ref(false)
 const refreshing = ref(false)
@@ -100,8 +165,44 @@ function statusLabel(s: string): string {
 }
 const statusFilter = ref<string>('')
 const postingFilter = ref<PostingFilter | ''>(route.query.posting_status === 'unposted' ? 'unposted' : '')
+// Řazení podle sloupce — řadí server přes všechny stránky (stránkuje se tam).
+const txSort = useBankTransactionSort(['posted_at', 'amount', 'variable_symbol', 'counterparty', 'invoice', 'status'])
+useBankFilterMemory(() => `${supplierStore.currentSupplierId}:statement:${route.params.id}`, () => ({
+  status: statusFilter.value, posting: postingFilter.value, sort: txSort.selectValue.value,
+}), value => {
+  statusFilter.value = STATUS_OPTIONS.includes(value.status as never) ? value.status! : ''
+  postingFilter.value = route.query.posting_status === 'unposted' ? 'unposted'
+    : value.posting === 'unposted' || value.posting === 'posted' ? value.posting : ''
+  txSort.selectValue.value = typeof value.sort === 'string' ? value.sort : ''
+})
+useScrollLoadMore(loadMoreTarget, () => workTable.value && !loading.value && !loadingMore.value && !refreshing.value && txPage.value < txPages.value, () => load(false))
+function onListScroll(event: Event) {
+  const el = event.currentTarget as HTMLElement
+  if (workTable.value && el.scrollTop + el.clientHeight >= el.scrollHeight - 240 && !loading.value && !loadingMore.value && !refreshing.value && txPage.value < txPages.value) void load(false)
+}
+
 // Aktuálně načtené (a serverem filtrované) transakce — název ponechán kvůli šabloně.
 const filteredTransactions = computed<BankTransaction[]>(() => statement.value?.transactions ?? [])
+const { record: linkedWorkMovement, pending: workMovementLoading, refresh: refreshWorkMovement } = useDocumentWorkRecord<BankTransaction>(
+  filteredTransactions,
+  async id => {
+    const movement = await bankPostingApi.getMovement(id)
+    return movement.statement_id === Number(route.params.id) ? movement : null
+  },
+  currentStatementKey,
+)
+const preferredWorkRowId = computed(() => {
+  const id = linkedTxId()
+  return id !== null && filteredTransactions.value.some(tx => tx.id === id) ? id : null
+})
+const workRows = computed<DocumentWorkRow[]>(() => filteredTransactions.value.map(tx => ({
+  id: tx.id,
+  number: tx.variable_symbol || tx.description || tx.bank_ref || `#${tx.id}`,
+  partner: tx.counterparty_name,
+  date: formatDate(tx.posted_at),
+  amount: formatMoney(tx.amount, tx.currency ?? statement.value?.currency ?? 'CZK'),
+  status: statusLabel(tx.match_status),
+})))
 // Souhrn pro měsíční avízo-výpis: disponibilní zůstatek z nejnovějšího avíza,
 // které ho neslo (Creditas/Fio/RB), + součty příjmů/výdajů měsíce — počítá backend
 // přes VŠECHNY transakce výpisu (notice_summary), ne jen aktuálně načtenou stránku.
@@ -130,33 +231,36 @@ async function load(reset = true) {
 }
 async function loadPage(reset: boolean) {
   const generation = ++loadGeneration
+  const requestedPage = reset ? 1 : txPage.value + 1
   refreshing.value = false
   if (reset) {
     loading.value = true
     txPage.value = 1
   } else {
     loadingMore.value = true
-    txPage.value++
   }
   try {
     const statementId = Number(route.params.id)
     const status = statusFilter.value
     const posting = postingFilter.value
+    const sort = txSort.sort.value
     const [res, suggestionsResult] = await Promise.all([
       bankApi.get(statementId, {
-        page: txPage.value,
+        page: requestedPage,
         status: statusFilter.value ? (statusFilter.value as MatchStatus) : undefined,
         posting_status: postingFilter.value || undefined,
+        ...txSort.params.value,
       }),
       reset
         ? bankApi.matchSuggestions(statementId)
         : Promise.resolve(null),
     ])
-    if (generation !== loadGeneration || statementId !== Number(route.params.id) || status !== statusFilter.value || posting !== postingFilter.value) return
+    if (generation !== loadGeneration || statementId !== Number(route.params.id) || status !== statusFilter.value || posting !== postingFilter.value || sort !== txSort.sort.value) return
     const transactions = reset || !statement.value
       ? res.transactions
       : [...statement.value.transactions, ...res.transactions]
     statement.value = { ...res, transactions }
+    txPage.value = requestedPage
     if (suggestionsResult) {
       const map = new Map(suggestionsResult.suggestions
         .filter(s => s.status === 'pending')
@@ -179,7 +283,8 @@ async function refreshTransactions() {
   const status = statusFilter.value
   const posting = postingFilter.value
   const requestedPage = txPage.value
-  const params = { status: status ? status as MatchStatus : undefined, posting_status: posting || undefined }
+  const sort = txSort.sort.value
+  const params = { status: status ? status as MatchStatus : undefined, posting_status: posting || undefined, ...txSort.params.value }
   try {
     const [first, suggestions] = await Promise.all([
       bankApi.get(statementId, { ...params, page: 1 }), bankApi.matchSuggestions(statementId),
@@ -188,12 +293,13 @@ async function refreshTransactions() {
     const lastPage = Math.max(1, Math.min(requestedPage, first.transactions_meta.pages))
     const remaining = await Promise.all(Array.from({ length: lastPage - 1 }, (_, index) =>
       bankApi.get(statementId, { ...params, page: index + 2 })))
-    if (generation !== loadGeneration || statementId !== Number(route.params.id) || status !== statusFilter.value || posting !== postingFilter.value) return
+    if (generation !== loadGeneration || statementId !== Number(route.params.id) || status !== statusFilter.value || posting !== postingFilter.value || sort !== txSort.sort.value) return
     statement.value = { ...first, transactions: [first, ...remaining].flatMap(result => result.transactions) }
     txPage.value = lastPage
     txTotal.value = first.transactions_meta.total
     txPages.value = first.transactions_meta.pages
     bankActions.setSuggestions(new Map(suggestions.suggestions.filter(s => s.status === 'pending').map(s => [s.bank_transaction_id, s])))
+    refreshWorkMovement()
   } finally {
     if (generation === loadGeneration) {
       refreshing.value = false
@@ -203,50 +309,98 @@ async function refreshTransactions() {
   }
 }
 
-onMounted(() => { void load(true).then(highlightLinkedTx) })
+let linkedTxGeneration = 0
+let disposed = false
+let linkedStatementKey = ''
 
-/*
- * Přechod na JINÝ výpis přes odkaz „Druhá noha" mění jen parametr routy, takže
- * vue-router komponentu recykluje a `onMounted` se znovu nespustí. Bez tohohle
- * watcheru se přepsala URL, ale obsah zůstal ze starého výpisu — klik vypadal,
- * že nedělá vůbec nic.
- */
-watch(() => route.params.id, (id, previous) => {
-  if (id === previous) return
-  statement.value = null
-  load(true).then(highlightLinkedTx)
-})
-watch(() => route.query.tx, (id, previous) => {
-  if (id === previous || !statement.value) return
-  void highlightLinkedTx()
-})
-
-/**
- * `?tx=` z odkazu „Druhá noha" — doskroluje na protějšek a probleskne ho.
- * Bez toho uživatel přistál na výpisu, kde nešlo poznat, který ze čtyř řádků
- * je ten hledaný, a proklik vypadal k ničemu.
- */
-async function highlightLinkedTx(): Promise<void> {
+function linkedTxId(): number | null {
   const id = Number(route.query.tx)
-  if (!Number.isInteger(id) || id <= 0) return
-  while (!paneDom.querySelector<HTMLElement>(`[data-tx-id="${id}"]`) && txPage.value < txPages.value) {
-    if (refreshing.value) return
-    if (Number(route.query.tx) !== id) return
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+
+function wantsLinkedTxDetail(): boolean {
+  return route.query.detail === '1' && linkedTxId() !== null
+}
+
+function currentStatementKey(): string {
+  return `${supplierStore.currentSupplierId}:${route.params.id}`
+}
+
+async function loadLinkedStatement(): Promise<void> {
+  const generation = ++linkedTxGeneration
+  linkedStatementKey = currentStatementKey()
+  statement.value = null
+  bankActions.textDetail.value = null
+  // Odkaz na konkrétní pohyb musí fungovat i s dříve zapamatovaným filtrem.
+  if (wantsLinkedTxDetail()) {
+    statusFilter.value = ''
+    postingFilter.value = ''
+  }
+  try {
+    await load(true)
+    if (!disposed && generation === linkedTxGeneration) await highlightLinkedTx()
+  } catch (error) {
+    if (!disposed && generation === linkedTxGeneration) toast.error(apiErrorMessage(error))
+  }
+}
+
+async function focusLinkedTx(): Promise<void> {
+  const generation = ++linkedTxGeneration
+  bankActions.textDetail.value = null
+  try {
+    await highlightLinkedTx()
+  } catch (error) {
+    if (!disposed && generation === linkedTxGeneration) toast.error(apiErrorMessage(error))
+  }
+}
+
+onMounted(() => { void loadLinkedStatement() })
+
+// Router recykluje stránku výpisu i při navigaci uvnitř aplikačního panelu.
+// Celé načtení jen při změně výpisu; jiný pohyb téhož výpisu se jen dohledá.
+watch([() => route.params.id, () => route.query.tx, () => route.query.detail,
+  () => supplierStore.currentSupplierId], () => {
+  const sameStatement = statement.value !== null && linkedStatementKey === currentStatementKey()
+  const filtersHideDetail = wantsLinkedTxDetail() && (statusFilter.value !== '' || postingFilter.value !== '')
+  if (sameStatement && !filtersHideDetail) void focusLinkedTx()
+  else void loadLinkedStatement()
+})
+
+/** `?tx=` zvýrazní řádek; `&detail=1` navíc otevře jeho existující detail. */
+async function highlightLinkedTx(): Promise<void> {
+  const id = linkedTxId()
+  if (id === null) return
+  const generation = linkedTxGeneration
+  const statementId = route.params.id
+  const supplierId = supplierStore.currentSupplierId
+  const detail = route.query.detail
+  const isCurrent = () => !disposed && generation === linkedTxGeneration
+    && statementId === route.params.id && supplierId === supplierStore.currentSupplierId
+    && linkedTxId() === id && route.query.detail === detail
+  let tx = statement.value?.transactions.find(tx => tx.id === id)
+  while (!tx && txPage.value < txPages.value) {
+    if (!isCurrent() || refreshing.value) return
+    const previousPage = txPage.value
     await load(false)
-    await nextTick()
+    // Chyba či zneplatněný request nesmí vyvolat další hledání téže stránky.
+    if (!isCurrent() || txPage.value <= previousPage) return
+    tx = statement.value?.transactions.find(tx => tx.id === id)
   }
   await nextTick()
-  const row = paneDom.querySelector<HTMLElement>(`[data-tx-id="${id}"]`)
+  if (!isCurrent() || !tx) return
+  if (detail === '1') bankActions.textDetail.value = tx
+  const row = [...paneDom.querySelectorAll<HTMLElement>(`[data-work-row="${id}"], [data-tx-id="${id}"]`)]
+    .find(element => element.getClientRects().length > 0)
   if (!row) return
   row.scrollIntoView({ block: 'center', behavior: 'smooth' })
   row.classList.add('row-flash')
-  // Třídu je nutné sundat, jinak by se animace nespustila při druhém příchodu
-  // na tentýž řádek (CSS animace se přehraje jen při nasazení třídy).
   setTimeout(() => row.classList.remove('row-flash'), 2000)
 }
 
 // Změna filtru stavu spárování → reset na 1. stránku (server-side filtr).
-watch([statusFilter, postingFilter], () => {
+watch([statusFilter, postingFilter, txSort.sort, () => route.params.id, () => supplierStore.currentSupplierId], () => { loadGeneration++ }, { flush: 'sync' })
+onUnmounted(() => { disposed = true; loadGeneration++; linkedTxGeneration++ })
+watch([statusFilter, postingFilter, txSort.sort], () => {
   if (statement.value) load(true)
 })
 
@@ -282,10 +436,21 @@ async function onDeletePdf() {
   }
 }
 
-// Smazání avízo-výpisu (e-mailová bankovní avíza). Nabízí se jen když na něm
-// nezbývá žádná spárovaná položka — typicky poté, co párování převzal oficiální
-// GPC výpis. Backend mazání je admin-only a guarduje matched_count > 0.
+// Stažení z banky jsou za jednou akcí, u účtu s feedem jich jsou za měsíc desítky.
+// Prázdná se nenabízejí, duplicita je vždycky stažení s pohyby.
+const bankDownloads = computed(() => statementDownloadsWithMovements(statement.value))
+const bankDownloadsOpen = ref(false)
+function openBankDownload(id: number) {
+  bankDownloadsOpen.value = false
+  void router.push({ name: 'bank-detail', params: { id } })
+}
+
+// Smazání avízo-výpisu (e-mailová avíza, iDoklad) smí každý s bankou k zápisu, kdo
+// není klient — stejně jako backend. Backend ho odmítne, dokud na výpisu visí živě
+// spárovaná položka (typicky před převzetím oficiálním výpisem); tlačítko je pak
+// neaktivní s vysvětlením.
 const deletingStatement = ref(false)
+const noticeDeleteBlocked = computed(() => isVirtual.value && (statement.value?.matched_count ?? 0) > 0)
 async function onDeleteStatement() {
   if (!statement.value) return
   if (!confirm(t(statement.value.api_evidence ? 'bank.statement_delete_evidence_confirm' : 'bank.statement_delete_confirm'))) return
@@ -313,6 +478,9 @@ async function rematchStatement() {
       partial: r.newly_partial,
       remaining: r.still_unmatched,
     }))
+    // Nahrazená avíza jsou samostatná zpráva: netýkají se párování, ale toho, že ze
+    // seznamu zmizely duplicitní řádky - bez vysvětlení by to mátlo.
+    if (r.superseded > 0) toast.info(t('bank.rematch_superseded', { count: r.superseded }))
     await load()
   } catch (e: any) {
     toast.error(apiErrorMessage(e, t('bank.rematch_failed')))
@@ -343,9 +511,28 @@ const statementActions = computed<ActionItem[]>(() => {
       icon: 'cycle',
       tier: 'primary',
       variant: 'primary',
-      show: auth.canWrite('bank.match'),
+      show: !auth.isClientRole && auth.canWrite('bank.match'),
       disabled: rematching.value,
       run: () => { void rematchStatement() },
+    },
+    {
+      key: 'unmatched_export',
+      show: !auth.isClientRole,
+      label: t('bank.unmatched_export.download'),
+      icon: 'download',
+      tier: 'secondary',
+      run: () => { void downloadStatementFile(bankApi.unmatchedExportUrl(s.id), 'nesparovane-pohyby.xlsx') },
+    },
+    {
+      key: 'unmatched_send',
+      label: t('bank.unmatched_export.send'),
+      icon: 'send',
+      tier: 'secondary',
+      variant: 'primary',
+      show: !auth.isClientRole && auth.canWrite('bank'),
+      loading: sendingUnmatched.value,
+      disabled: sendingUnmatched.value,
+      run: () => { void sendUnmatchedToClient() },
     },
     {
       key: 'gpc',
@@ -374,19 +561,21 @@ const statementActions = computed<ActionItem[]>(() => {
       tier: 'overflow' as const,
       run: () => { void downloadStatementFile(bankApi.pdfUrl(pdf.id), pdf.pdf_name ?? 'vypis.pdf') },
     })),
-    ...(s.evidence_statements ?? []).map(source => ({
-      key: `evidence_statement_${source.id}`,
-      label: t('bank.evidence_statement', { name: source.file_name ?? String(source.id), count: source.transaction_count }),
-      icon: 'eye' as const,
-      tier: 'overflow' as const,
-      run: () => { void router.push({ name: 'bank-detail', params: { id: source.id } }) },
-    })),
+    {
+      key: 'bank_downloads',
+      label: t('bank.downloads_action', { count: bankDownloads.value.length }),
+      icon: 'eye',
+      tier: 'overflow',
+      show: !auth.isClientRole && bankDownloads.value.length > 0,
+      title: t('bank.downloads_hint'),
+      run: () => { bankDownloadsOpen.value = true },
+    },
     {
       key: 'pdf_upload',
       label: t('bank.pdf_upload'),
       icon: 'upload',
       tier: 'secondary',
-      show: auth.canWrite('bank.import') && !s.has_pdf && !isVirtual.value,
+      show: !auth.isClientRole && auth.canWrite('bank.import') && !s.has_pdf && !isVirtual.value,
       title: t('bank.pdf_upload_hint'),
       loading: uploadingPdf.value,
       run: () => pdfInput.value?.click(),
@@ -397,7 +586,7 @@ const statementActions = computed<ActionItem[]>(() => {
       icon: 'trash',
       tier: 'overflow',
       variant: 'danger',
-      show: auth.canWrite('bank.import') && s.has_pdf,
+      show: !auth.isClientRole && auth.canWrite('bank.import') && s.has_pdf,
       run: () => { void onDeletePdf() },
     },
     {
@@ -406,22 +595,31 @@ const statementActions = computed<ActionItem[]>(() => {
       icon: 'trash',
       tier: 'advanced',
       variant: 'danger',
-      show: auth.isCompanyAdminRole && (s.api_evidence === true || (isVirtual.value && s.matched_count === 0)),
+      show: !auth.isClientRole && (isVirtual.value ? auth.canWrite('bank') : auth.isCompanyAdminRole && s.api_evidence === true),
       title: t(s.api_evidence ? 'bank.statement_delete_evidence_hint' : 'bank.statement_delete_hint'),
-      disabled: deletingStatement.value,
+      disabled: deletingStatement.value || noticeDeleteBlocked.value,
+      disabledReason: noticeDeleteBlocked.value ? t('bank.statement_delete_has_matches') : undefined,
       loading: deletingStatement.value,
       run: () => { void onDeleteStatement() },
     },
   ]
 })
+useWindowRefresh(refreshTransactions)
+
+// Telefon: souhrn výpisu ve dvou sloupcích a dlouhé vysvětlení zůstatku za „Podrobnosti".
+const isPhone = useIsPhone()
+const balanceDetailsOpen = ref(false)
+const showBalanceDetails = computed(() => !isPhone.value || balanceDetailsOpen.value)
+const { control: densityControl, density: documentDensity } = useDocumentDensity('bank-statement')
+provide(bankAppearanceKey, densityControl)
 </script>
 
 <template>
   <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
-  <div v-else-if="statement">
+  <div v-else-if="statement" :data-document-density="documentDensity">
     <RouterLink to="/bank" class="text-sm text-neutral-600 hover:text-neutral-900">{{ t('bank.back') }}</RouterLink>
-    <h1 class="text-2xl font-semibold mt-1 flex items-center gap-2 flex-wrap">
+    <h1 data-density-title class="text-2xl font-semibold mt-1 flex items-center gap-2 flex-wrap">
       <span v-if="statement.source === 'email_notice'" :title="t('bank.email_notice_hint')"
         class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-neutral-100 text-neutral-500 font-medium">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>
@@ -443,52 +641,86 @@ const statementActions = computed<ActionItem[]>(() => {
       <span>· {{ statement.file_name }}</span>
     </p>
 
+    <!-- Import pohyby uložil, ale jejich zpracování (párování, zaúčtování) spadlo.
+         Opakované nahrání souboru je nezpracuje, dokončí je jen přepárování výpisu. -->
+    <div v-if="statement.processing_failed" role="alert" data-testid="statement-processing-failed"
+      class="mt-4 flex flex-wrap items-start gap-3 rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-sm">
+      <svg class="w-5 h-5 text-warning-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
+      <div class="flex-1 min-w-56">
+        <div class="font-semibold text-warning-800">{{ t('bank.processing_failed_title') }}</div>
+        <p class="text-neutral-700 mt-0.5">{{ t('bank.processing_failed_text', { count: statement.unprocessed_count ?? 0 }) }}</p>
+        <p v-if="statement.processing_error" class="text-xs text-neutral-500 mt-1 break-words">{{ t('bank.processing_failed_error', { error: statement.processing_error }) }}</p>
+      </div>
+      <button v-if="!auth.isClientRole && auth.canWrite('bank.match')" type="button" data-testid="statement-processing-rematch"
+        :class="btnFilled('warning')" class="whitespace-nowrap" :disabled="rematching" @click="rematchStatement">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
+        {{ rematching ? t('bank.rematch_running') : t('bank.rematch') }}
+      </button>
+    </div>
+
     <!-- Měsíční avízo-výpis: disponibilní zůstatek z nejnovějšího avíza (nesou ho
          Creditas/Fio/RB) + součty příjmů/výdajů měsíce spočtené z transakcí. -->
-    <div v-if="isVirtual && noticeSummary" class="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-4 mt-4 mb-4">
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.available_balance') }}</div>
-        <div class="text-lg font-mono font-semibold">
+    <div v-if="isVirtual && noticeSummary" data-density-grid class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 md:gap-4 mt-4 mb-4 max-md:grid-cols-2 max-md:gap-2">
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.available_balance') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all font-semibold">
           {{ noticeSummary.balance !== null ? formatMoney(noticeSummary.balance, statement.currency ?? 'CZK') : '—' }}
         </div>
       </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.available_balance_as_of') }}</div>
-        <div class="text-lg font-mono">
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.available_balance_as_of') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all">
           {{ noticeSummary.balanceAt !== null ? formatDate(noticeSummary.balanceAt) : '—' }}
         </div>
       </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.credit_total') }}</div>
-        <div class="text-lg font-mono text-success-600">+{{ formatMoney(noticeSummary.credit, statement.currency ?? 'CZK') }}</div>
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.credit_total') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all text-success-600">+{{ formatMoney(noticeSummary.credit, statement.currency ?? 'CZK') }}</div>
       </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.debit_total') }}</div>
-        <div class="text-lg font-mono text-danger-500">−{{ formatMoney(noticeSummary.debit, statement.currency ?? 'CZK') }}</div>
-      </div>
-    </div>
-
-    <div v-else-if="!isVirtual" class="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-4 mt-4 mb-4">
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.prev_balance') }}</div>
-        <div class="text-lg font-mono">{{ (statement.prev_balance ?? statement.balance_calculation?.opening) == null ? '-' : formatMoney(statement.prev_balance ?? statement.balance_calculation?.opening, statement.currency ?? 'CZK') }}</div>
-      </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.curr_balance') }}</div>
-        <div class="text-lg font-mono font-semibold">{{ (statementClosingBalance(statement)) == null ? '-' : formatMoney(statementClosingBalance(statement), statement.currency ?? 'CZK') }}</div>
-      </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.credit_total') }}</div>
-        <div class="text-lg font-mono text-success-600">+{{ formatMoney(statement.credit_total, statement.currency ?? 'CZK') }}</div>
-      </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm">
-        <div class="text-xs text-neutral-500 uppercase">{{ t('bank.debit_total') }}</div>
-        <div class="text-lg font-mono text-danger-500">−{{ formatMoney(Math.abs(statement.debit_total), statement.currency ?? 'CZK') }}</div>
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.debit_total') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all text-danger-500">−{{ formatMoney(noticeSummary.debit, statement.currency ?? 'CZK') }}</div>
       </div>
     </div>
 
-    <div v-if="statement.balance_calculation" class="mt-4 mb-4 rounded-lg border border-neutral-200 bg-surface p-4 text-sm" role="status">
-      <strong>{{ t(`bank.balance_${statement.balance_calculation.status}`) }}</strong>
+    <div v-else-if="!isVirtual" data-density-grid class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 md:gap-4 mt-4 mb-4 max-md:grid-cols-2 max-md:gap-2">
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.prev_balance') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all">{{ openingBalance == null ? '-' : formatMoney(openingBalance, statement.currency ?? 'CZK') }}</div>
+      </div>
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.curr_balance') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all font-semibold">{{ closingBalance == null ? '-' : formatMoney(closingBalance, statement.currency ?? 'CZK') }}</div>
+      </div>
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.credit_total') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all text-success-600">+{{ formatMoney(confirmedPeriod?.credit ?? statement.credit_total, statement.currency ?? 'CZK') }}</div>
+      </div>
+      <div data-density-card class="bg-surface border border-neutral-200 rounded-lg p-4 shadow-sm max-md:p-2.5">
+        <div class="text-xs text-neutral-500 uppercase max-md:text-[11px] max-md:leading-tight">{{ t('bank.debit_total') }}</div>
+        <div class="text-lg font-mono max-md:text-sm max-md:break-all text-danger-500">−{{ formatMoney(Math.abs(confirmedPeriod?.debit ?? statement.debit_total), statement.currency ?? 'CZK') }}</div>
+      </div>
+    </div>
+
+    <div v-if="statement.balance_calculation" data-density-card class="mt-4 mb-4 rounded-lg border border-neutral-200 bg-surface p-4 text-sm max-md:p-3" role="status">
+      <div v-if="isPhone" class="flex items-start justify-between gap-2">
+        <strong>{{ t(`bank.balance_${statement.balance_calculation.status}`) }}</strong>
+        <button type="button" data-test="balance-details-toggle" :aria-expanded="balanceDetailsOpen"
+          class="cursor-pointer shrink-0 min-h-10 px-2 -my-2 -mr-2 text-xs text-primary-600 inline-flex items-center"
+          @click="balanceDetailsOpen = !balanceDetailsOpen">
+          {{ balanceDetailsOpen ? t('bank.balance_details_hide') : t('bank.balance_details_show') }}
+        </button>
+      </div>
+      <strong v-else>{{ t(`bank.balance_${statement.balance_calculation.status}`) }}</strong>
+      <template v-if="isPhone && !balanceDetailsOpen">
+        <p v-if="statement.balance_calculation.status === 'mismatch'" class="text-danger-600 mt-1" data-test="balance-difference-short">
+          {{ t('bank.balance_difference_short', { amount: formatMoney(statement.balance_calculation.difference, statement.currency ?? 'CZK') }) }}
+        </p>
+        <p v-if="statement.balance_calculation.unexplained_difference" class="text-danger-600 mt-1" data-testid="balance-unexplained">
+          {{ t('bank.balance_difference_short', { amount: formatMoney(statement.balance_calculation.unexplained_difference, statement.currency ?? 'CZK') }) }}
+        </p>
+      </template>
+      <template v-if="showBalanceDetails">
       <p v-if="statement.balance_calculation.bank_statement_id" class="mt-1">
         <RouterLink :to="`/bank/${statement.balance_calculation.bank_statement_id}`" class="text-primary-600 underline">{{ t('bank.balance_bank_evidence') }}</RouterLink>
       </p>
@@ -498,7 +730,13 @@ const statementActions = computed<ActionItem[]>(() => {
       <p v-if="statement.balance_calculation.status === 'mismatch'" class="text-danger-600 mt-1">
         {{ t('bank.balance_difference', { amount: formatMoney(statement.balance_calculation.difference, statement.currency ?? 'CZK') }) }}
       </p>
+      <!-- Zůstatek z bankovního avíza proti součtu evidovaných pohybů: rozdíl znamená
+           nenačtený (nebo přebývající) pohyb a nesmí zůstat tichý. -->
+      <p v-if="statement.balance_calculation.unexplained_difference" class="text-danger-600 mt-1" data-testid="balance-unexplained">
+        {{ t('bank.balance_difference', { amount: formatMoney(statement.balance_calculation.unexplained_difference, statement.currency ?? 'CZK') }) }}
+      </p>
       <p class="text-neutral-500 mt-1">{{ t('bank.gpc_calculated_hint') }}</p>
+      </template>
     </div>
 
     <RuleHintBanner v-if="isDoubleEntry && hintTx && hintData" class="mt-4"
@@ -506,10 +744,9 @@ const statementActions = computed<ActionItem[]>(() => {
       :debit-account-code="hintData.debit" :credit-account-code="hintData.credit"
       @close="closeHint" @created="load" />
 
-    <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden mt-4">
-      <!-- Nadpis, dva filtry a lišta akcí se na mobilu do jedné řady nevejdou —
-           `flex-wrap` je nechá zalomit místo vytlačení mimo kartu. -->
-      <header class="px-4 md:px-5 py-3 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2 md:gap-3">
+    <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm mt-4"
+      :class="workTable ? 'overflow-hidden' : 'overflow-clip'">
+      <header class="px-4 md:px-5 py-3 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 flex flex-wrap items-center gap-2">
           {{ t('bank.transactions') }}
           ({{ txTotal }}<span v-if="statusFilter || postingFilter"> / {{ statement.transaction_count }}</span>)
@@ -517,47 +754,70 @@ const statementActions = computed<ActionItem[]>(() => {
             class="inline-flex items-center bg-warning-50 text-warning-600 rounded-full px-2 py-0.5 text-xs normal-case font-medium">
             {{ t('bank.posting.pending_chip', { count: pendingPostingCount }) }}
           </span>
+          <span v-if="isVirtual && (statement.superseded_count ?? 0) > 0" data-testid="statement-superseded-chip"
+            :title="t('bank.notice_superseded_hint')"
+            class="inline-flex items-center bg-neutral-100 text-neutral-500 rounded-full px-2 py-0.5 text-xs normal-case font-medium">
+            {{ t('bank.notice_superseded_chip', { count: statement.superseded_count }) }}
+          </span>
         </h2>
-        <div class="flex flex-wrap items-center gap-2">
+        <FilterBar embedded inline-mobile-actions :active-count="Number(Boolean(statusFilter)) + Number(Boolean(postingFilter))">
           <select v-model="statusFilter"
-            :title="t('bank.filter_status')"
-            class="h-8 px-2 text-xs border border-neutral-300 rounded-md text-neutral-700 bg-surface">
+            :title="t('bank.filter_status')" :aria-label="t('bank.filter_status')"
+            class="h-9 max-w-full rounded-md border border-neutral-300 bg-surface px-2 text-sm text-neutral-700">
             <option value="">{{ t('bank.filter_all') }}</option>
             <option v-for="s in STATUS_OPTIONS" :key="s" :value="s">{{ statusLabel(s) }}</option>
           </select>
           <select v-if="isDoubleEntry" v-model="postingFilter"
-            :title="t('bank.filter_posting')"
-            class="h-8 px-2 text-xs border border-neutral-300 rounded-md text-neutral-700 bg-surface">
+            :title="t('bank.filter_posting')" :aria-label="t('bank.filter_posting')"
+            class="h-9 max-w-full rounded-md border border-neutral-300 bg-surface px-2 text-sm text-neutral-700">
             <option value="">{{ t('bank.filter_posting_all') }}</option>
             <option value="unposted">{{ t('bank.filter_posting_unposted') }}</option>
             <option value="posted">{{ t('bank.filter_posting_posted') }}</option>
           </select>
-          <!-- Pět akcí v řadě porušovalo konvenci „max 3 a zbytek do …". ActionBar
-               cap řeší sám; nahrávání PDF jede přes skrytý input, protože položka
-               lišty je tlačítko, ne <label>. -->
-          <ActionBar :actions="statementActions" />
-          <input ref="pdfInput" type="file" accept=".pdf,application/pdf" class="hidden" @change="onPdfSelected" />
-        </div>
+          <!-- Mobilní karty nemají hlavičku tabulky — řazení přes výběr. -->
+          <BankTransactionSortSelect v-model="txSort.selectValue.value" class="max-w-full" :class="{ 'md:hidden': workTable }" :keys="txSort.keys" />
+          <template #actions>
+            <DensityToggle :ctrl="densityControl" document-appearance compact-trigger data-test="document-density-toggle" />
+            <DocumentWorkMenu page="bank-statement" compact-trigger :current-mode="workView?.mode" @change="workView?.changeMode($event)" />
+            <ActionBar :actions="statementActions" />
+            <input ref="pdfInput" type="file" accept=".pdf,application/pdf" class="hidden" @change="onPdfSelected" />
+          </template>
+        </FilterBar>
       </header>
+      <p v-if="!filteredTransactions.length" role="status" class="px-4 py-8 text-center text-sm text-neutral-500" data-test="statement-movements-empty">
+        {{ t(statusFilter || postingFilter ? 'bank.statement_no_matching_movements' : 'bank.statement_no_movements') }}
+      </p>
+      <DocumentWorkView v-show="filteredTransactions.length > 0 || !workTable" ref="workView" page="bank-statement" :get-rows="() => workRows" :loading="loading || workMovementLoading"
+        :preferred-row-id="preferredWorkRowId" :next-page="txPage < txPages ? () => load(false) : undefined"
+        :class="{ 'p-2 md:p-3': !workTable }" @table-mode="workTable = $event">
+        <template #form="{ id }">
+          <BankMovementWorkForm v-if="linkedWorkMovement?.id === id" :key="id" :transaction="linkedWorkMovement"
+            :actions="bankActions" :is-double-entry="isDoubleEntry" :fallback-currency="statement.currency" in-statement
+            @posted="onTxPosted" @changed="refreshTransactions" />
+          <p v-else role="status" class="text-sm text-neutral-500">{{ t(workMovementLoading ? 'common.loading' : 'common.document_work.empty_form') }}</p>
+        </template>
+      </DocumentWorkView>
+      <div v-show="workTable && filteredTransactions.length > 0">
       <!-- Desktop: tabulka -->
-      <div class="hidden md:block overflow-x-auto">
+      <div ref="listBox" class="hidden md:block overflow-auto scrollbar-slim" @scroll.passive="onListScroll">
       <table class="w-full text-sm table-sticky-first">
-        <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
+        <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide sticky top-0 z-20 shadow-sm">
           <tr>
-            <th class="px-3 py-2 text-left font-medium">{{ t('bank.date') }}</th>
-            <th class="px-3 py-2 text-right font-medium">{{ t('bank.amount') }}</th>
-            <th class="px-3 py-2 text-left font-medium">{{ t('bank.vs_ks') }}</th>
-            <th class="px-3 py-2 text-left font-medium">{{ t('bank.counterparty') }}</th>
-            <th class="px-3 py-2 text-left font-medium">{{ t('bank.invoice') }}</th>
-            <th class="px-3 py-2 text-center font-medium">{{ t('invoice.status_label') }}</th>
+            <SortableTh :label="t('bank.date')" sort-key="posted_at" :sort="txSort.sort.value" @toggle="txSort.toggle" />
+            <SortableTh :label="t('bank.amount')" sort-key="amount" :sort="txSort.sort.value" align="right" @toggle="txSort.toggle" />
+            <SortableTh :label="t('bank.vs_ks')" sort-key="variable_symbol" :sort="txSort.sort.value" @toggle="txSort.toggle" />
+            <SortableTh :label="t('bank.counterparty')" sort-key="counterparty" :sort="txSort.sort.value" @toggle="txSort.toggle" />
+            <SortableTh :label="t('bank.invoice')" sort-key="invoice" :sort="txSort.sort.value" @toggle="txSort.toggle" />
+            <SortableTh :label="t('invoice.status_label')" sort-key="status" :sort="txSort.sort.value" @toggle="txSort.toggle" />
+            <th v-if="isDoubleEntry" class="px-3 py-2">{{ t('bank.counter_account') }}</th>
             <th class="px-3 py-2 w-32"></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-neutral-100">
           <BankTransactionRow v-for="tx in filteredTransactions" :key="tx.id"
             layout="desktop" :tx="tx" :is-double-entry="isDoubleEntry"
-            :fallback-currency="statement.currency" :colspan="7" :actions="bankActions"
-            @posted="onTxPosted" @changed="load" />
+            :fallback-currency="statement.currency" :colspan="isDoubleEntry ? 8 : 7" :show-counter-account="isDoubleEntry" :actions="bankActions"
+            @posted="onTxPosted" @changed="refreshTransactions" />
         </tbody>
       </table>
       </div>
@@ -566,21 +826,45 @@ const statementActions = computed<ActionItem[]>(() => {
       <div class="md:hidden divide-y divide-neutral-100">
         <BankTransactionRow v-for="tx in filteredTransactions" :key="`m-${tx.id}`"
           layout="mobile" :tx="tx" :is-double-entry="isDoubleEntry"
-          :fallback-currency="statement.currency" :actions="bankActions"
-          @posted="onTxPosted" @changed="load" />
+          :fallback-currency="statement.currency" :show-counter-account="isDoubleEntry" :actions="bankActions"
+          @posted="onTxPosted" @changed="refreshTransactions" />
       </div>
 
-      <div v-if="txPage < txPages" class="text-center py-3 border-t border-neutral-200">
+      <div v-if="txPage < txPages" ref="loadMoreTarget" class="text-center border-t border-neutral-200 pointer-fine-hidden">
         <button @click="load(false)" :disabled="loadingMore || refreshing"
-          class="cursor-pointer h-9 px-4 text-sm border border-neutral-300 rounded-md hover:bg-neutral-50 disabled:opacity-50">
+          class="cursor-pointer my-3 h-9 px-4 text-sm border border-neutral-300 rounded-md hover:bg-neutral-50 disabled:opacity-50">
           {{ loadingMore ? t('common.loading_more') : t('common.load_more') }}
         </button>
+      </div>
       </div>
     </div>
 
     <BankTransactionDialogs :actions="bankActions" :fallback-currency="statement.currency" :own-account="statement.account_number" :own-bank-code="statement.bank_code" />
-    <BankMatchModal :actions="bankActions" :fallback-currency="statement.currency" />
+    <BankMatchModal v-if="workTable" :actions="bankActions" :fallback-currency="statement.currency" />
     <BankCreatePurchaseModal :actions="bankActions" />
     <BankRequestDocModal :actions="bankActions" />
+
+    <Modal v-if="bankDownloadsOpen" :title="t('bank.downloads_title')" width-class="max-w-lg" @close="bankDownloadsOpen = false">
+      <p class="text-sm text-neutral-500 mb-3">{{ t('bank.downloads_hint') }}</p>
+      <ul class="divide-y divide-neutral-200 max-h-96 overflow-y-auto" data-test="bank-downloads">
+        <li v-for="source in bankDownloads" :key="source.id" class="py-2 flex items-center justify-between gap-3 text-sm">
+          <span>
+            {{ source.statement_date ? formatDate(source.statement_date) : '—' }}
+            <span class="text-neutral-500">· {{ t('bank.downloads_movements', { count: source.transaction_count }) }}</span>
+          </span>
+          <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" @click="openBankDownload(source.id)">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" /></svg>
+            {{ t('bank.downloads_open') }}
+          </button>
+        </li>
+      </ul>
+    </Modal>
   </div>
 </template>
+
+<style scoped>
+:deep([data-work-row].row-flash),
+:deep(div[data-tx-id].row-flash) {
+  animation: row-flash 1.6s var(--ease-quiet) 1;
+}
+</style>

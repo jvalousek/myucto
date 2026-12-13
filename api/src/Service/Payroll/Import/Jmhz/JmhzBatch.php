@@ -41,6 +41,9 @@ final class JmhzBatch
     private array $notes = [];
     /** @var array<string,array{count:?int,ordinals:array<int,true>}> */
     private array $packages = [];
+    private ?JmhzEmploymentHistory $history = null;
+    /** @var array<string,string> klíč vztahu => nástup doložený exportem zaměstnanců ČSSZ */
+    private array $declaredStarts = [];
 
     /**
      * @param list<JmhzBatchItem> $items
@@ -123,8 +126,31 @@ final class JmhzBatch
         return $batch;
     }
 
+    /** Průběh vztahů nad platnými formuláři dávky (spočítá se jednou, konflikt ho zneplatní). */
+    public function history(): JmhzEmploymentHistory
+    {
+        return $this->history ??= JmhzEmploymentHistory::fromBatch($this);
+    }
+
+    /**
+     * Nástup vztahu, který dávce dokládá export zaměstnanců ČSSZ (začátek
+     * pojistného vztahu u vztahu přihlašovaného k nástupu). Má přednost před
+     * odhadem z prvního hlášeného měsíce.
+     */
+    public function declareStart(string $relationKey, string $on): void
+    {
+        $this->declaredStarts[$relationKey] = $on;
+        $this->history = null;
+    }
+
+    public function declaredStart(string $relationKey): ?string
+    {
+        return $this->declaredStarts[$relationKey] ?? null;
+    }
+
     public function markConflict(string $key): void
     {
+        $this->history = null;
         $this->states[$key] = self::CONFLICT;
         $this->notes[$key] = 'Za stejný měsíc je v dávce víc různých formulářů pro tentýž pracovní vztah. '
             . 'Nahrajte jen hlášení, které ČSSZ přijala; z těchto formulářů se nic nepřebírá.';

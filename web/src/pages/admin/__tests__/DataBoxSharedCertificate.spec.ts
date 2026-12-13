@@ -39,7 +39,7 @@ vi.mock('@/api/dataBox', () => ({
     saveCredential: m.saveCredential,
     recipients: m.recipients,
     outbox: m.outbox,
-    inbox: m.inbox,
+    browseInbox: m.inbox,
     mobileKeyProfile: m.mobileKeyProfile,
     unmatchedReceipts: m.unmatchedReceipts,
     defectNotices: m.defectNotices,
@@ -47,6 +47,11 @@ vi.mock('@/api/dataBox', () => ({
   },
 }))
 
+vi.mock('vue-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-router')>()),
+  useRoute: () => ({ query: {} }),
+  useRouter: () => ({ replace: vi.fn() }),
+}))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
 vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
@@ -56,6 +61,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => false, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -196,7 +203,27 @@ describe('výběr certifikátu ze sdíleného trezoru', () => {
       .toContain('databox.access.sharedCertificateExpired')
   })
 
+  it('firmě bez uloženého přístupu předvybere platný certifikát z trezoru', async () => {
+    const wrapper = await mountPage()
+
+    const select = wrapper.find('[data-test="databox-shared-certificate"]').element as HTMLSelectElement
+    expect(select.value).toBe('7')
+    expect((wrapper.find('[data-test="databox-cert-source-vault"]').element as HTMLInputElement).checked).toBe(true)
+
+    await fillIdentification(wrapper)
+    await save(wrapper)
+    expect((m.saveCredential.mock.calls[0][0] as FormData).get('credential_id')).toBe('7')
+  })
+
+  it('prošlý certifikát nepředvybere', async () => {
+    m.sharedCertificates.mockResolvedValue([expired])
+    const wrapper = await mountPage()
+
+    expect((wrapper.find('[data-test="databox-shared-certificate"]').element as HTMLSelectElement).value).not.toBe('8')
+  })
+
   it('bez vybraného certifikátu neuloží nic a řekne proč', async () => {
+    m.sharedCertificates.mockResolvedValue([expired])
     const wrapper = await mountPage()
 
     await fillIdentification(wrapper)
@@ -229,6 +256,9 @@ describe('výběr certifikátu ze sdíleného trezoru', () => {
 
     expect(wrapper.find('[data-test="databox-shared-certificate"]').exists()).toBe(false)
     expect(wrapper.find('input[type="file"]').exists()).toBe(true)
+    // Zablokovaná volba trezoru musí říct proč, jinak působí jako rozbitá.
+    expect(wrapper.find('[data-test="databox-shared-certificate-unavailable"]').text())
+      .toContain('databox.access.sharedCertificateEmpty')
   })
 
   it('osiřelý odkaz přizná karta, ne až odmítnuté podání', async () => {

@@ -9,6 +9,7 @@ use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Repository\VatCoefficientRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Invoice\MultiPurposeVoucher;
 use MyInvoice\Service\Tax\BadDebt\Section46Service;
 use MyInvoice\Service\Tax\BadDebt\Section74bService;
 
@@ -36,6 +37,10 @@ final class DphPriznaniBuilder
         private readonly VatDeductionAdjustmentService $deductionAdjustments,
         private readonly Section79Service $section79,
         private readonly \MyInvoice\Service\Tax\Vat\Section43Service $section43,
+        // Společná pravidla pro volbu typu podání (lhůta, základna opravy, perioda) —
+        // tatáž brána, jakou používá kontrolní hlášení. Dřív si na ně každé tvrzení
+        // odpovídalo po svém a přiznání jich půlku nekontrolovalo vůbec.
+        private readonly SubmissionVariantGuard $variantGuard,
     ) {}
 
     /**
@@ -48,6 +53,85 @@ final class DphPriznaniBuilder
         'opravne'            => 'O',
         'dodatecne'          => 'D',
         'dodatecne_opravne'  => 'E',
+    ];
+
+    /**
+     * Řádek přiznání → věta a atributy základu a daně v XML DPHDP3. Zdroj pravdy pro
+     * sestavení XML i pro tisk podaného přiznání ({@see TaxSubmissionPrintout}).
+     *
+     * @var array<string,array{veta:int,base:string,vat:?string,info_vat?:string}>
+     */
+    public const LINE_MAP = [
+        // Veta1 (výstup)
+        '1'  => ['veta' => 1, 'base' => 'obrat23',    'vat' => 'dan23'],
+        '2'  => ['veta' => 1, 'base' => 'obrat5',     'vat' => 'dan5'],
+        '3'  => ['veta' => 1, 'base' => 'p_zb23',     'vat' => 'dan_pzb23'],
+        '4'  => ['veta' => 1, 'base' => 'p_zb5',      'vat' => 'dan_pzb5'],
+        '5'  => ['veta' => 1, 'base' => 'p_sl23_e',   'vat' => 'dan_psl23_e'],
+        '6'  => ['veta' => 1, 'base' => 'p_sl5_e',    'vat' => 'dan_psl5_e'],
+        '7'  => ['veta' => 1, 'base' => 'dov_zb23',   'vat' => 'dan_dzb23'],
+        '8'  => ['veta' => 1, 'base' => 'dov_zb5',    'vat' => 'dan_dzb5'],
+        '10' => ['veta' => 1, 'base' => 'rez_pren23', 'vat' => 'dan_rpren23'],
+        '11' => ['veta' => 1, 'base' => 'rez_pren5',  'vat' => 'dan_rpren5'],
+        '12' => ['veta' => 1, 'base' => 'p_sl23_z',   'vat' => 'dan_psl23_z'],
+        '13' => ['veta' => 1, 'base' => 'p_sl5_z',    'vat' => 'dan_psl5_z'],
+        // Veta2 (oddíl C — ostatní plnění s nárokem na odpočet; jen základ, bez daně):
+        //   ř.20 dodání zboží do JČS · ř.21 služby do JČS (§9/1) · ř.22 vývoz (§66)
+        //   ř.23 dodání nového dopr. prostředku neregistrované osobě
+        //   ř.24 vybraná plnění (§ 110b odst. 2) — plnění v režimu OSS (VatLedgerService::
+        //        ossSelectedSupplyRows) i ručně klasifikovaná 24z
+        //   ř.25 RC dodavatel (§92a) · ř.26 ostatní plnění s nárokem na odpočet
+        '20' => ['veta' => 2, 'base' => 'dod_zb',      'vat' => null],
+        '21' => ['veta' => 2, 'base' => 'pln_sluzby',  'vat' => null],
+        '22' => ['veta' => 2, 'base' => 'pln_vyvoz',   'vat' => null],
+        '23' => ['veta' => 2, 'base' => 'dod_dop_nrg', 'vat' => null],
+        '24' => ['veta' => 2, 'base' => 'pln_zaslani', 'vat' => null],
+        '25' => ['veta' => 2, 'base' => 'pln_rez_pren','vat' => null],
+        '26' => ['veta' => 2, 'base' => 'pln_ost',     'vat' => null],
+        // Veta3 (oddíl C — doplňující údaje; jen základ, bez daně):
+        //   ř.30 pořízení zboží prostřední osobou · ř.31 dodání zboží prostřední osobou
+        //   (třístranný obchod § 17). Hodnota z ř.31 jde do souhrnného hlášení s kódem 2.
+        '30' => ['veta' => 3, 'base' => 'tri_pozb',   'vat' => null],
+        '31' => ['veta' => 3, 'base' => 'tri_dozb',   'vat' => null],
+        // ř.33 opr_verit (§46, věřitel) — INFORMATIVNÍ oprava výše daně u nedobytné
+        // pohledávky: oprava KLADNĚ, obnova po úhradě (§46e) ZÁPORNĚ (anotace XSD).
+        // Nese jen DPH (base slot), vat=null → mimo rekapitulaci ř.62/63; skutečný
+        // daňový efekt je na ř.1/2, kam ho míří correctionEntries().
+        '33' => ['veta' => 3, 'base' => 'opr_verit',  'vat' => null],
+        // ř.34 opr_dluz (§74b, dlužník) — INFORMATIVNÍ oprava odpočtu daně: snížení
+        // (odst. 1/3) KLADNĚ, obnova (odst. 2/4) ZÁPORNĚ. Nese jen DPH (base slot),
+        // vat=null → do rekapitulace ř.62/63 NEvstupuje (skutečný efekt je na ř.40/41).
+        '34' => ['veta' => 3, 'base' => 'opr_dluz',   'vat' => null],
+        // Veta5 (oddíl B — krácení nároku na odpočet §76):
+        //   ř.50 plnosv_kf = plnění osvobozená od daně bez nároku na odpočet (§51),
+        //   sloupec „S nárokem na odpočet" vstupující do koeficientu §76. Jen základ,
+        //   bez daně (osvobozené plnění daň nenese). Plný koeficient (koef_p20_*,
+        //   ř.52/53) se needituje — mimo rozsah, řeší účetní.
+        '50' => ['veta' => 5, 'base' => 'plnosv_kf',  'vat' => null],
+        // ř.51 — plnění s nárokem na odpočet vyloučená z koeficientu (§ 76/4),
+        // typicky prodej dlouhodobého majetku. Jde o doplňující údaj: stejné plnění
+        // zůstává současně na primárním ř.1/2 přes secondary mapping klasifikace.
+        '51' => ['veta' => 5, 'base' => 'pln_nkf',    'vat' => null],
+        '51b' => ['veta' => 5, 'base' => 'plnosv_nkf', 'vat' => null],
+        // Veta4 (odpočet)
+        '40' => ['veta' => 4, 'base' => 'pln23',      'vat' => 'odp_tuz23_nar'],
+        '41' => ['veta' => 4, 'base' => 'pln5',       'vat' => 'odp_tuz5_nar'],
+        '42' => ['veta' => 4, 'base' => 'dov_cu',     'vat' => 'odp_cu_nar'],
+        '43' => ['veta' => 4, 'base' => 'nar_zdp23',  'vat' => 'od_zdp23'],
+        '44' => ['veta' => 4, 'base' => 'nar_zdp5',   'vat' => 'od_zdp5'],
+        '47' => ['veta' => 4, 'base' => 'nar_maj',    'vat' => null, 'info_vat' => 'od_maj'],
+        // Veta4 — krácený odpočet § 76 (sloupec „Krácený odpočet", ř.40-44). Klíče
+        // 40k/41k/42k (tuzemsko, dovoz) a 43k/44k (zrcadlový odpočet samovyměření)
+        // vytváří VatLedgerService pro vat_deduction='reduced'. Základ jde do TÉHOŽ
+        // atributu jako plná verze (pln23/pln5/dov_cu/nar_zdp23/nar_zdp5 — jediný sdílený
+        // sloupec základu obou variant), daň do krácených atributů (odp_tuz23/odp_tuz5/
+        // odp_cu bez _nar, odkr_zdp23/odkr_zdp5). ř.45 krácenou variantu z klasifikací
+        // nemá (plní se z vlastní evidence).
+        '40k' => ['veta' => 4, 'base' => 'pln23',    'vat' => 'odp_tuz23'],
+        '41k' => ['veta' => 4, 'base' => 'pln5',     'vat' => 'odp_tuz5'],
+        '42k' => ['veta' => 4, 'base' => 'dov_cu',   'vat' => 'odp_cu'],
+        '43k' => ['veta' => 4, 'base' => 'nar_zdp23', 'vat' => 'odkr_zdp23'],
+        '44k' => ['veta' => 4, 'base' => 'nar_zdp5',  'vat' => 'odkr_zdp5'],
     ];
 
     /**
@@ -66,11 +150,11 @@ final class DphPriznaniBuilder
      *
      * ZÁMĚRNĚ VYNECHÁNO, ačkoli v $lineMap jsou:
      *   - '34' (opr_dluz, § 74b) — slot `base` u něj nese DAŇ, ne základ; plní ho interní
-     *     injekce applySection74bCorrections(). Uživatelem nastavená '34' by tam poslala
+     *     injekce correctionEntries() (§ 74b). Uživatelem nastavená '34' by tam poslala
      *     ZÁKLAD a daň zahodila → tiše CHYBNÁ hodnota v podaném XML, což je horší než
      *     chybějící řádek.
      *   - '33' (opr_verit, § 46) — stejná past jako '34', jen na věřitelské straně: slot
-     *     `base` nese DAŇ a plní ho interní injekce applySection46Corrections(). Oprava
+     *     `base` nese DAŇ a plní ho interní injekce correctionEntries() (§ 46). Oprava
      *     u nedobytné pohledávky se zadává přes {@see Section46Service}, ne klasifikací.
      *   - '40k'/'41k'/'42k' — krácený odpočet § 76; klíče si tvoří VatLedgerService sám
      *     podle vat_deduction='reduced', nenastavují se ručně.
@@ -95,6 +179,9 @@ final class DphPriznaniBuilder
      * @param ?string $dZjist datum zjištění důvodů pro dodatečné (Y-m-d) — povinné pro D/E.
      * @param ?string $reason důvody pro podání dodatečného přiznání (§ 141 odst. 5 DŘ) —
      *        jdou do textové přílohy VetaR (kod_sekce='D'); prázdné = doplní se obecný text.
+     * @param array<string,mixed>|null $scope období a režim z {@see returnScope()}; sestava DPH
+     *        podle dimenze předá svůj, aby srovnávací přiznání počítalo ve stejném režimu
+     *        (změna plátce na identifikovanou osobu uvnitř čtvrtletí).
      * @return array{xml: string, summary: array<string, mixed>, warnings: list<string>, missing_rates: list<array<string,mixed>>}
      */
     public function build(
@@ -105,6 +192,7 @@ final class DphPriznaniBuilder
         string $variant = 'radne',
         ?string $dZjist = null,
         ?string $reason = null,
+        ?array $scope = null,
     ): array {
         $forma = self::VARIANT_FORMA[$variant] ?? null;
         if ($forma === null) {
@@ -124,19 +212,11 @@ final class DphPriznaniBuilder
         } else {
             $dZjist = null;
         }
-        $supplier = $this->loadSupplier($supplierId);
-        // Default period z supplier.vat_period, fallback 'monthly'
-        if ($period === null) {
-            $period = (string) ($supplier['vat_period'] ?? 'monthly');
-        }
-        if (!in_array($period, ['monthly', 'quarterly'], true)) {
-            $period = 'monthly';
-        }
-        // Rozhodný stav plátcovství = POSLEDNÍ DEN období výkazu, ne dnešek (EPIC VH-04).
-        // První load výše slouží jen pro default periodicity; typ P/I, warning neplátce
-        // i gates korekcí §74b/§46/§43 níže se řídí supplierem se stavem k období
-        // (oba flagy z historie — migrace 1181 historizuje i identifikovanou osobu).
-        [$rangeStart, $statusDate] = $this->periodRange($year, $month, $period);
+        // Období, stav plátcovství k jeho konci a typ P/I určuje returnScope() (sdílí ho
+        // sestava DPH podle dimenze, aby počítala za totéž období jako přiznání).
+        $scope ??= $this->returnScope($supplierId, $year, $month, $period);
+        $rangeStart = $scope['range_start'];
+        $statusDate = $scope['status_date'];
         // §141 DŘ: důvody pro dodatečné přiznání nelze zjistit dřív, než období skončilo,
         // ani v budoucnu. Dřív se sem propsalo cokoli, co spolkl DateTimeImmutable —
         // a přitom právě tímhle datem běží lhůta pro podání.
@@ -165,14 +245,8 @@ final class DphPriznaniBuilder
                 );
             }
         }
-        $supplier = $this->loadSupplier($supplierId, $statusDate);
-        // Identifikovaná osoba (§ 6g–6l ZDPH, issue #94): přiznání typu 'I' —
-        // vyplňuje JEN samovyměření z přeshraničních přijatých plnění (ř. 3-6
-        // pořízení zboží / služby z EU, ř. 12-13 služby ze 3. zemí), vždy měsíčně,
-        // a jen za měsíce, kdy povinnost vznikla. BEZ nároku na odpočet (žádná
-        // Veta4 vč. zrcadlového ř. 43), bez tuzemských výstupů (ř. 1/2) i oddílu C
-        // (ř. 20-26 — služby do EU vykazuje jen v souhrnném hlášení).
-        $isIdentified = !$supplier['is_vat_payer'] && !empty($supplier['is_identified']);
+        $supplier = $scope['supplier'];
+        $isIdentified = $scope['identified'];
 
         $warnings = [];
         if ($isIdentified) {
@@ -195,19 +269,47 @@ final class DphPriznaniBuilder
             $warnings[] = 'Chybí DIČ tenanta.';
         }
 
-        if ($isIdentified && $period !== 'monthly') {
-            // IO má zdaňovací období VŽDY kalendářní měsíc (§ 99 se na ni nevztahuje,
-            // povinnost vzniká per měsíc dle § 101 odst. 5).
-            $period = 'monthly';
+        if ($scope['forced_monthly']) {
             $warnings[] = 'Identifikovaná osoba podává vždy za kalendářní měsíc — kvartální volba ignorována.';
         }
-
-        [$vatStart, $vatEnd] = $this->periodRange($year, $month, $period);
-        $vatRows = $this->ledger->rows($supplierId, $vatStart, $vatEnd, includeDrafts: false);
-        $lines = $this->mapper->projectDphLines($vatRows);
+        $period = $scope['period'];
+        [$vatStart, $vatEnd] = [$scope['start'], $scope['end']];
+        // returnRows = kanonické řádky + plnění v režimu OSS na ř. 24 (§ 110b odst. 2).
         // #238: doklady v cizí měně bez kurzu — NEházíme chybu, vrátíme je v
         // `missing_rates` a akce je při stažení doplní z ČNB (náhled jen varuje).
-        $missingRates = VatLedgerService::missingExchangeRateRows($vatRows);
+        // Sbírají se v témž průchodu řádků jako součty (řádky se čtou proudem).
+        $missingByDoc = [];
+        $documentRefs = [];
+        $zeroRateSales = [];
+        $vatRows = (function () use ($supplierId, $vatStart, $vatEnd, &$missingByDoc, &$documentRefs, &$zeroRateSales): \Generator {
+            foreach ($this->ledger->iterateReturnRows($supplierId, $vatStart, $vatEnd, includeDrafts: false) as $r) {
+                VatLedgerService::collectMissingExchangeRate($missingByDoc, $r);
+                self::collectDocumentRef($documentRefs, $r);
+                if (!empty($r['zero_rate_outside_return']) && $r['source'] === 'sale') {
+                    $number = (string) ($r['doc_number'] ?? '');
+                    $number = $number !== '' ? $number : '#' . $r['invoice_id'];
+                    $zeroRateSales[$number] = ($zeroRateSales[$number] ?? 0.0) + (float) $r['base_czk'];
+                }
+                yield $r;
+            }
+        })();
+        $projection = $this->mapper->dphLineProjection($vatRows);
+        $lines = $projection->lines();
+        // Položka 0 % na vydaném dokladu s kódem 1/2 do přiznání ani KH nevstupuje
+        // ({@see VatLedgerService::isZeroRateOnRateLine()}). Haléřové zaokrouhlení je v pořádku,
+        // větší částka bývá osvobozené plnění (ř. 50) se špatně zvoleným kódem.
+        foreach ($zeroRateSales as $number => $base) {
+            if (abs($base) >= 1.0) {
+                $warnings[] = sprintf(
+                    'Doklad %s obsahuje položky se sazbou 0 %% s kódem pro základní nebo sníženou sazbu (základ %s Kč). '
+                        . 'Do ř. 1/2 ani do KH nevstupují. Jde-li o osvobozené plnění, zvolte kód 3 (ř. 50), '
+                        . 'jinak „mimo" (mimo předmět daně).',
+                    $number,
+                    number_format($base, 2, ',', ' '),
+                );
+            }
+        }
+        $missingRates = array_values($missingByDoc);
         if ($missingRates !== []) {
             $warnings[] = 'Chybí kurz u dokladů v cizí měně: '
                 . implode(', ', VatLedgerService::missingExchangeRateLabels($missingRates))
@@ -215,41 +317,46 @@ final class DphPriznaniBuilder
         }
         $this->appendSalesDataWarnings($supplierId, $year, $month, $period, $warnings);
         if ($isIdentified) {
-            $lines = $this->filterLinesForIdentified($lines, $warnings);
+            $lines = self::filterLinesForIdentified($lines, $warnings);
         }
+        $accountingLines = array_intersect_key($projection->lines(wholeCzkMirror: false), $lines);
         $quarter = $period === 'quarterly' ? (int) ceil($month / 3) : null;
 
-        // § 74b ZDPH — evidované korekce odpočtu dlužníka za období (audit §2.5). Snížení
-        // (odst. 1/3): ř. 40/41 základ i daň ZÁPORNĚ + ř. 34 opr_dluz KLADNĚ; obnova
-        // (odst. 2/4): opačně. Řádek 34 je informativní (vat=null → mimo rekapitulaci ř.62/63),
-        // skutečný daňový efekt nese ř. 40/41 (vstupuje do ř. 46/63). Jen skuteční plátci —
-        // identifikovaná osoba odpočet nemá. Korekce se vždy míří do sloupce „V plné výši".
-        if (!$isIdentified && !empty($supplier['is_vat_payer'])) {
-            $this->applySection74bCorrections($lines, $supplierId, $year, $month, $period);
+        // OPRAVNÉ přiznání (§ 138 DŘ) nahrazuje dříve podané řádné — bez základny nemá co
+        // nahradit a správce daně ho nemá s čím spárovat. Dodatečné (D/E) si vlastní, bohatší
+        // kontrolu dělá {@see loadAmendmentBaseline()} níž, proto se sem pouští jen 'O'.
+        if ($forma === 'O') {
+            $this->variantGuard->requirePriorSubmission(
+                $forma,
+                $supplierId,
+                'dphdp3',
+                $year,
+                $quarter !== null ? null : $month,
+                $quarter,
+                ['B', 'O'],
+                'vat_no_prior_submission',
+                'Za dané období není evidováno podané řádné přiznání k DPH. Opravné přiznání '
+                    . '(§ 138 daňového řádu) nahrazuje dříve podané — první podání za období je '
+                    . 'vždy ŘÁDNÉ. Pokud jste řádné přiznání podali, označte jeho snapshot '
+                    . 'v Archivu podání jako podaný.',
+            );
         }
 
-        // § 46 ZDPH — evidované věřitelské opravy u nedobytné pohledávky. Zrcadlo § 74b
-        // s prohozenými stranami: oprava snižuje daň na VÝSTUPU, tedy ř. 1/2 základ i daň
-        // ZÁPORNĚ + informativní ř. 33 opr_verit KLADNĚ; obnova po úhradě (§ 46e) opačně.
-        // Identifikovaná osoba tuzemská zdanitelná plnění neuskutečňuje, takže se jí netýká.
-        if (!$isIdentified && !empty($supplier['is_vat_payer'])) {
-            $this->applySection46Corrections($lines, $supplierId, $year, $month, $period);
+        // Evidované opravy § 74b, § 46 a § 43 do řádků přiznání ({@see correctionEntries()}).
+        $corrections = $this->correctionEntries($supplierId, $year, $month, $period, $isIdentified, !empty($supplier['is_vat_payer']));
+        foreach ($corrections['entries'] as $entry) {
+            $this->addToLine($lines, $entry['line'], $entry['base'], $entry['vat'], $entry['label']);
+            $this->addToLine($accountingLines, $entry['line'], $entry['base'], $entry['vat'], $entry['label']);
+        }
+        array_push($warnings, ...$corrections['warnings']);
 
-            // § 43 ZDPH — oprava VÝŠE daně (chybná sazba, špatný výpočet). Na rozdíl od
-            // § 42 patří ZPĚTNĚ do období PŮVODNÍHO plnění, proto se načítá podle období,
-            // které se právě staví, a ne podle data opravného dokladu.
-            $s43 = $this->section43->periodCorrectionLines($supplierId, $year, $month, $period);
-            $this->addToLine($lines, '1', $s43['basic']['base'], $s43['basic']['vat'], 'Oprava výše daně §43 (21 %)');
-            $this->addToLine($lines, '2', $s43['reduced']['base'], $s43['reduced']['vat'], 'Oprava výše daně §43 (12 %)');
-
-            // § 43 odst. 1 opravu výslovně směruje do DODATEČNÉHO přiznání. Když se za
-            // totéž období staví řádné, oprava sice sedí věcně, ale podá se špatným
-            // typem podání — a to je vada, kterou by jinak nikdo nezachytil.
-            if (!$isAmendment && ($s43['basic']['vat'] != 0.0 || $s43['reduced']['vat'] != 0.0)) {
-                $warnings[] = 'Za toto období jsou evidované opravy výše daně podle § 43 ZDPH. '
-                    . 'Ty se podávají v DODATEČNÉM daňovém přiznání za období původního plnění '
-                    . '(§ 43 odst. 1) — zkontroluj typ podání.';
-            }
+        // § 43 odst. 1 opravu výslovně směruje do DODATEČNÉHO přiznání. Když se za
+        // totéž období staví řádné, oprava sice sedí věcně, ale podá se špatným
+        // typem podání — a to je vada, kterou by jinak nikdo nezachytil.
+        if (!$isAmendment && $corrections['s43_has_vat']) {
+            $warnings[] = 'Za toto období jsou evidované opravy výše daně podle § 43 ZDPH. '
+                . 'Ty se podávají v DODATEČNÉM daňovém přiznání za období původního plnění '
+                . '(§ 43 odst. 1) — zkontroluj typ podání.';
         }
 
         // <Pisemnost nazevSW verzeSW> > <DPHDP3 verzePis="03.01">
@@ -332,80 +439,12 @@ final class DphPriznaniBuilder
         //                                  nezapočte (viz guard níže). Zbytek ř.45
         //                                  (§ 75 odst. 4, § 77, § 77a) mimo rozsah.
         //   ř.46 odp_sum_nar             = součtový řádek odpočtu (ř.40-45, „V plné výši")
-        //   ř.47 nar_maj/—               = hodnota pořízeného majetku (doplňující údaj).
-        //                                  POZOR: XSD atributy od_maj/odkr_maj (daň v plné
-        //                                  i krácené výši) EXISTUJÍ — generátor je zatím
-        //                                  neplní, není to omezení formuláře.
-        $lineMap = [
-            // Veta1 (výstup)
-            '1'  => ['veta' => 1, 'base' => 'obrat23',    'vat' => 'dan23'],
-            '2'  => ['veta' => 1, 'base' => 'obrat5',     'vat' => 'dan5'],
-            '3'  => ['veta' => 1, 'base' => 'p_zb23',     'vat' => 'dan_pzb23'],
-            '4'  => ['veta' => 1, 'base' => 'p_zb5',      'vat' => 'dan_pzb5'],
-            '5'  => ['veta' => 1, 'base' => 'p_sl23_e',   'vat' => 'dan_psl23_e'],
-            '6'  => ['veta' => 1, 'base' => 'p_sl5_e',    'vat' => 'dan_psl5_e'],
-            '7'  => ['veta' => 1, 'base' => 'dov_zb23',   'vat' => 'dan_dzb23'],
-            '8'  => ['veta' => 1, 'base' => 'dov_zb5',    'vat' => 'dan_dzb5'],
-            '10' => ['veta' => 1, 'base' => 'rez_pren23', 'vat' => 'dan_rpren23'],
-            '11' => ['veta' => 1, 'base' => 'rez_pren5',  'vat' => 'dan_rpren5'],
-            '12' => ['veta' => 1, 'base' => 'p_sl23_z',   'vat' => 'dan_psl23_z'],
-            '13' => ['veta' => 1, 'base' => 'p_sl5_z',    'vat' => 'dan_psl5_z'],
-            // Veta2 (oddíl C — ostatní plnění s nárokem na odpočet; jen základ, bez daně):
-            //   ř.20 dodání zboží do JČS · ř.21 služby do JČS (§9/1) · ř.22 vývoz (§66)
-            //   ř.23 dodání nového dopr. prostředku neregistrované osobě · ř.24 zasílání zboží
-            //   ř.25 RC dodavatel (§92a) · ř.26 ostatní plnění s nárokem na odpočet
-            '20' => ['veta' => 2, 'base' => 'dod_zb',      'vat' => null],
-            '21' => ['veta' => 2, 'base' => 'pln_sluzby',  'vat' => null],
-            '22' => ['veta' => 2, 'base' => 'pln_vyvoz',   'vat' => null],
-            '23' => ['veta' => 2, 'base' => 'dod_dop_nrg', 'vat' => null],
-            '24' => ['veta' => 2, 'base' => 'pln_zaslani', 'vat' => null],
-            '25' => ['veta' => 2, 'base' => 'pln_rez_pren','vat' => null],
-            '26' => ['veta' => 2, 'base' => 'pln_ost',     'vat' => null],
-            // Veta3 (oddíl C — doplňující údaje; jen základ, bez daně):
-            //   ř.30 pořízení zboží prostřední osobou · ř.31 dodání zboží prostřední osobou
-            //   (třístranný obchod § 17). Hodnota z ř.31 jde do souhrnného hlášení s kódem 2.
-            '30' => ['veta' => 3, 'base' => 'tri_pozb',   'vat' => null],
-            '31' => ['veta' => 3, 'base' => 'tri_dozb',   'vat' => null],
-            // ř.33 opr_verit (§46, věřitel) — INFORMATIVNÍ oprava výše daně u nedobytné
-            // pohledávky: oprava KLADNĚ, obnova po úhradě (§46e) ZÁPORNĚ (anotace XSD).
-            // Nese jen DPH (base slot), vat=null → mimo rekapitulaci ř.62/63; skutečný
-            // daňový efekt je na ř.1/2, kam ho míří applySection46Corrections().
-            '33' => ['veta' => 3, 'base' => 'opr_verit',  'vat' => null],
-            // ř.34 opr_dluz (§74b, dlužník) — INFORMATIVNÍ oprava odpočtu daně: snížení
-            // (odst. 1/3) KLADNĚ, obnova (odst. 2/4) ZÁPORNĚ. Nese jen DPH (base slot),
-            // vat=null → do rekapitulace ř.62/63 NEvstupuje (skutečný efekt je na ř.40/41).
-            '34' => ['veta' => 3, 'base' => 'opr_dluz',   'vat' => null],
-            // Veta5 (oddíl B — krácení nároku na odpočet §76):
-            //   ř.50 plnosv_kf = plnění osvobozená od daně bez nároku na odpočet (§51),
-            //   sloupec „S nárokem na odpočet" vstupující do koeficientu §76. Jen základ,
-            //   bez daně (osvobozené plnění daň nenese). Plný koeficient (koef_p20_*,
-            //   ř.52/53) se needituje — mimo rozsah, řeší účetní.
-            '50' => ['veta' => 5, 'base' => 'plnosv_kf',  'vat' => null],
-            // ř.51 — plnění s nárokem na odpočet vyloučená z koeficientu (§ 76/4),
-            // typicky prodej dlouhodobého majetku. Jde o doplňující údaj: stejné plnění
-            // zůstává současně na primárním ř.1/2 přes secondary mapping klasifikace.
-            '51' => ['veta' => 5, 'base' => 'pln_nkf',    'vat' => null],
-            '51b' => ['veta' => 5, 'base' => 'plnosv_nkf', 'vat' => null],
-            // Veta4 (odpočet)
-            '40' => ['veta' => 4, 'base' => 'pln23',      'vat' => 'odp_tuz23_nar'],
-            '41' => ['veta' => 4, 'base' => 'pln5',       'vat' => 'odp_tuz5_nar'],
-            '42' => ['veta' => 4, 'base' => 'dov_cu',     'vat' => 'odp_cu_nar'],
-            '43' => ['veta' => 4, 'base' => 'nar_zdp23',  'vat' => 'od_zdp23'],
-            '44' => ['veta' => 4, 'base' => 'nar_zdp5',   'vat' => 'od_zdp5'],
-            '47' => ['veta' => 4, 'base' => 'nar_maj',    'vat' => null],
-            // Veta4 — krácený odpočet § 76 (sloupec „Krácený odpočet", ř.40-44). Klíče
-            // 40k/41k/42k (tuzemsko, dovoz) a 43k/44k (zrcadlový odpočet samovyměření)
-            // vytváří VatLedgerService pro vat_deduction='reduced'. Základ jde do TÉHOŽ
-            // atributu jako plná verze (pln23/pln5/dov_cu/nar_zdp23/nar_zdp5 — jediný sdílený
-            // sloupec základu obou variant), daň do krácených atributů (odp_tuz23/odp_tuz5/
-            // odp_cu bez _nar, odkr_zdp23/odkr_zdp5). ř.45 krácenou variantu z klasifikací
-            // nemá (plní se z vlastní evidence).
-            '40k' => ['veta' => 4, 'base' => 'pln23',    'vat' => 'odp_tuz23'],
-            '41k' => ['veta' => 4, 'base' => 'pln5',     'vat' => 'odp_tuz5'],
-            '42k' => ['veta' => 4, 'base' => 'dov_cu',   'vat' => 'odp_cu'],
-            '43k' => ['veta' => 4, 'base' => 'nar_zdp23', 'vat' => 'odkr_zdp23'],
-            '44k' => ['veta' => 4, 'base' => 'nar_zdp5',  'vat' => 'odkr_zdp5'],
-        ];
+        //   ř.47 nar_maj/od_maj          = hodnota pořízeného majetku a odpočet daně z něj
+        //                                  v plné výši (doplňující údaje). Daň je jen
+        //                                  informativní (`info_vat`), už je na ř.40-45 a do
+        //                                  ř.46/62/63 se znovu nepočítá. Krácený odpočet
+        //                                  (odkr_maj) generátor zatím neplní.
+        $lineMap = self::LINE_MAP;
 
         // Base i daň sčítáme NUMERICKY (ne string-set), protože krácené řádky 40k/41k/42k
         // (§ 76) míří na TENTÝŽ atribut základu (pln23/pln5/dov_cu) jako plná verze 40/41/42
@@ -446,6 +485,9 @@ final class DphPriznaniBuilder
             if ($m['vat'] !== null) {
                 $target[$m['vat']] = ($target[$m['vat']] ?? 0.0) + (float) $data['vat'];
             }
+            if (isset($m['info_vat']) && abs((float) $data['vat']) >= 0.005) {
+                $target[$m['info_vat']] = ($target[$m['info_vat']] ?? 0.0) + (float) $data['vat'];
+            }
             unset($target);
 
             // Rekapitulace jen z řádků, které NESOU daň (mají vat atribut). Řádky jen se
@@ -455,7 +497,7 @@ final class DphPriznaniBuilder
             if ($m['vat'] === null) {
                 continue;
             }
-            $lineVat = round($data['vat']);
+            $lineVat = (float) EpoAmount::wholeCzk((float) $data['vat']);
             if ($this->isOutputLine($lineKey)) {
                 $totalDanZdanitelne += $lineVat;
             } elseif (str_ends_with($lineKey, 'k')) {
@@ -528,11 +570,12 @@ final class DphPriznaniBuilder
         // zatím neřeší (viz VatDeductionAdjustmentService). Hodnota může být záporná.
         $upravOdp = 0.0;
         if ($isLastPeriodOfYear) {
-            $upravOdp = $this->deductionAdjustments->totalForReturn(
+            // Na celé Kč hned, ať ř. 63 = 46 + 52 + 53 + 60 sedí na vyplněné řádky.
+            $upravOdp = (float) EpoAmount::wholeCzk($this->deductionAdjustments->totalForReturn(
                 $supplierId,
                 $year,
                 $annualCoef !== null ? (int) $annualCoef['final_percent'] : null,
-            );
+            ));
             // POZOR: `uprav_odp` je atribut Veta6 (rekapitulace), NE Veta5. Na Veta5
             // ho XSD odmítne — ověřeno validací, ne odhadem.
         }
@@ -546,7 +589,8 @@ final class DphPriznaniBuilder
         // Řádek se dřív negeneroval vůbec (viz komentář u lineMap): klasifikace na něj
         // mířit nemůže, protože nejde o vlastnost dokladu, ale o jednorázovou událost
         // registrace. Proto se plní z vlastní evidence, ne z ledgeru dokladů.
-        $registrationCorrection = $this->section79->totalForReturn($supplierId, $vatStart, $vatEnd);
+        // Na celé Kč HNED: ř. 46 je součtem řádků tak, jak jsou vyplněné (viz ř. 43 v mapperu).
+        $registrationCorrection = (float) EpoAmount::wholeCzk($this->section79->totalForReturn($supplierId, $vatStart, $vatEnd));
         if ($registrationCorrection !== 0.0) {
             $veta4Raw['odp_rez_nar'] = $registrationCorrection;
             // ř.46 je součet ř.40–45 „V plné výši", takže korekce do něj patří — jinak by
@@ -572,6 +616,12 @@ final class DphPriznaniBuilder
         // ze kterých byla stanovena poslední známá daň." Základnou je POSLEDNÍ archivované
         // řádné/opravné (B/O) přiznání téhož období — parsujeme jeho SKUTEČNĚ podané XML,
         // ať se diff počítá proti tomu, co bylo odesláno, ne proti čerstvému přepočtu.
+        if (!$isAmendment) {
+            foreach (self::selfAssessmentDeductionRoundingNotes($veta4Raw, $year) as $note) {
+                $warnings[] = $note;
+            }
+        }
+
         $baseline = null;
         $referenceSubmissionId = null;
         if ($isAmendment) {
@@ -769,11 +819,17 @@ final class DphPriznaniBuilder
             'typ_platce'              => $isIdentified ? 'I' : 'P',
             'quarter'                 => $quarter,
             'lines'                   => $lines,
+            'accounting_vat_net'      => $this->mapper->dphSummaryTotals($accountingLines)['due'],
             'total_vat_output'        => round($totalDanZdanitelne, 2),
             'total_vat_input'         => round($totalDanOdpocitatelne, 2),
             'tax_due'                 => round($vlastniDan, 2),
             'is_excess_deduction'     => $vlastniDan < 0,
             'submission_deadline'     => $deadline,
+            // Podání v řádné lhůtě už evidované → karta termínu nehlásí prodlení. U dodatečného
+            // běží vlastní lhůta od zjištění, tam odpočet zůstává.
+            'filed_at'                => $isAmendment ? null : $this->variantGuard->filedAt(
+                $supplierId, 'dphdp3', $year, $quarter !== null ? null : $month, $quarter, ['B', 'O'],
+            ),
             // C7' — typ podání (řádné/opravné/dodatečné) + podklady dodatečného přiznání.
             'variant'                 => $variant,
             'dapdph_forma'            => $forma,
@@ -785,7 +841,7 @@ final class DphPriznaniBuilder
             'supplier_vat_period'     => (string) ($supplier['vat_period'] ?? ''),
             // Snapshot dokladů zahrnutých do podání. Fronta změn ho používá i po stornu
             // nebo přesunu DUZP, kdy doklad z aktuální projekce období úplně zmizí.
-            'document_refs'           => $this->documentRefs($supplierId, $vatRows),
+            'document_refs'           => $this->documentRefs($supplierId, $documentRefs),
             // § 76 krácený nárok na odpočet — informativně pro UI/summary.
             'vat_reduced_deduction'   => round($totalDanOdpKraceny, 2),   // odp_sum_kr (ř.46 krácený)
             'vat_coefficient_percent' => $provisionalPercent,             // zálohový koeficient (ř.52)
@@ -799,6 +855,31 @@ final class DphPriznaniBuilder
                 ]
                 : null,
         ];
+
+        // Volba typu podání proti lhůtě, proti už podanému období a proti registrované
+        // periodě plátce. Tytéž tři otázky řeší kontrolní hlášení — pravidlo i text proto
+        // drží společná brána, ne dvě nezávislé kopie (AGENTS.md § účetní vrstva).
+        array_push($warnings, ...SubmissionVariantGuard::deadlineWarnings(
+            $forma,
+            CzechWorkingDays::deadline($deadlineYear, $deadlineMonth),
+            'OPRAVNÉ přiznání',
+            'DODATEČNÉ přiznání',
+            '§ 138 DŘ',
+        ));
+        array_push($warnings, ...$this->variantGuard->alreadyFiledWarnings(
+            $forma,
+            $supplierId,
+            'dphdp3',
+            $year,
+            $quarter !== null ? null : $month,
+            $quarter,
+            'OPRAVNÉ přiznání (§ 138 DŘ)',
+            'DODATEČNÉ přiznání (§ 141 DŘ)',
+        ));
+        array_push($warnings, ...SubmissionVariantGuard::periodMismatchWarnings(
+            (string) $period,
+            (string) ($supplier['vat_period'] ?? ''),
+        ));
 
         return [
             'xml'      => $dom->saveXML() ?: '',
@@ -893,17 +974,26 @@ final class DphPriznaniBuilder
         $ossFilter = $this->db->hasColumn('invoice_items', 'oss_applicable')
             ? 'AND COALESCE(ii.oss_applicable, 0) = 0'
             : '';
+        // Textový řádek klasifikaci nemá záměrně, nic nevykazuje (InvoiceItemKind).
+        $textFilter = $this->db->hasColumn('invoice_items', 'item_kind')
+            ? "AND ii.item_kind <> 'text'"
+            : '';
+        // Prodej víceúčelového poukazu není předmětem daně záměrně: daní se až plnění
+        // při uplatnění poukazu (MultiPurposeVoucher). Nejde o zapomenutou klasifikaci.
         $unclassifiedZero = $this->db->pdo()->prepare(
             "SELECT DISTINCT i.varsymbol
                FROM invoices i
                JOIN invoice_items ii ON ii.invoice_id = i.id
+          " . MultiPurposeVoucher::stockJoinSql('ii', 'si', 'i.supplier_id') . "
               WHERE i.supplier_id = ?
+                AND NOT " . MultiPurposeVoucher::untaxedLineSql('ii', 'si') . "
                 AND i.status NOT IN ('draft', 'cancelled')
-                AND i.invoice_type <> 'proforma'
+                AND i.invoice_type NOT IN ('proforma','rent_calendar','advance_calendar')
                 AND COALESCE(i.tax_date, i.issue_date) BETWEEN ? AND ?
                 AND COALESCE(i.reverse_charge, 0) = 0
                 AND ii.vat_rate_snapshot = 0
                 {$ossFilter}
+                {$textFilter}
                 AND ii.vat_classification_code IS NULL
                 AND i.vat_classification_code IS NULL
            ORDER BY i.varsymbol"
@@ -934,6 +1024,89 @@ final class DphPriznaniBuilder
     }
 
     /**
+     * Období a režim přiznání: výchozí periodicita firmy, stav plátcovství k POSLEDNÍMU dni
+     * období (EPIC VH-04, oba příznaky z historie — migrace 1181 historizuje i identifikovanou
+     * osobu) a identifikovaná osoba (§ 6g–6l ZDPH, issue #94): přiznání typu 'I' vyplňuje
+     * JEN samovyměření z přeshraničních přijatých plnění (ř. 3–6, 12–13), BEZ nároku na
+     * odpočet, a vždy za kalendářní měsíc (§ 99 se na ni nevztahuje, povinnost vzniká per
+     * měsíc dle § 101 odst. 5) — kvartální volba se přepne na měsíc `$month`.
+     *
+     * Sdílí ho build() i sestava DPH podle dimenze, aby počítaly za totéž období a režim.
+     * `range_start`/`status_date` jsou hranice ZVOLENÉHO období (před přepnutím na měsíc).
+     *
+     * @return array{period:string, start:string, end:string, quarter:?int, range_start:string, status_date:string,
+     *               supplier:array<string,mixed>, identified:bool, payer:bool, forced_monthly:bool}
+     */
+    public function returnScope(int $supplierId, int $year, int $month, ?string $period = null): array
+    {
+        if ($period === null) {
+            $period = (string) ($this->loadSupplier($supplierId)['vat_period'] ?? 'monthly');
+        }
+        if (!in_array($period, ['monthly', 'quarterly'], true)) {
+            $period = 'monthly';
+        }
+        [$rangeStart, $statusDate] = $this->periodRange($year, $month, $period);
+        $supplier = $this->loadSupplier($supplierId, $statusDate);
+        $identified = !$supplier['is_vat_payer'] && !empty($supplier['is_identified']);
+        $forced = $identified && $period !== 'monthly';
+        if ($forced) {
+            $period = 'monthly';
+        }
+        [$start, $end] = $this->periodRange($year, $month, $period);
+        return [
+            'period' => $period, 'start' => $start, 'end' => $end,
+            'quarter' => $period === 'quarterly' ? (int) ceil($month / 3) : null,
+            'range_start' => $rangeStart, 'status_date' => $statusDate,
+            'supplier' => $supplier, 'identified' => $identified, 'payer' => (bool) $supplier['is_vat_payer'],
+            'forced_monthly' => $forced,
+        ];
+    }
+
+    /**
+     * Evidované opravy, které přiznání přičítá k řádkům DPHDP3, v pořadí, v jakém je
+     * build() přičítá ({@see addToLine()}: nulová oprava řádek nezaloží):
+     *
+     *   • § 74b ZDPH (dlužník) — snížení (odst. 1/3): ř. 40/41 základ i daň ZÁPORNĚ + ř. 34
+     *     opr_dluz KLADNĚ, obnova (odst. 2/4) opačně. Ř. 34 je informativní, efekt nese
+     *     ř. 40/41. Korekce míří do sloupce „V plné výši".
+     *   • § 46 ZDPH (věřitel, nedobytná pohledávka) — zrcadlo § 74b na výstupu: ř. 1/2
+     *     ZÁPORNĚ + informativní ř. 33 opr_verit KLADNĚ, obnova po úhradě (§ 46e) opačně.
+     *   • § 43 ZDPH — oprava VÝŠE daně do období PŮVODNÍHO plnění (načítá se podle období,
+     *     které se staví), řádek určuje Section43Service (vydaný ř. 1/2, přijatý ř. 40/41,
+     *     krácený 40k/41k) — stejný zdroj čte Kniha DPH i KH.
+     *
+     * Jen skuteční plátci; identifikovaná osoba odpočet ani tuzemská plnění nemá. Sdílí ho
+     * sestava DPH podle dimenze (řádek oprav bez vazby na položky dokladu).
+     *
+     * @return array{entries: list<array{line:string, base:float, vat:float, label:string, kind:string}>,
+     *               warnings: list<string>, s43_has_vat: bool}
+     */
+    public function correctionEntries(int $supplierId, int $year, int $month, string $period, bool $identified, bool $payer): array
+    {
+        $out = ['entries' => [], 'warnings' => [], 's43_has_vat' => false];
+        if ($identified || !$payer) {
+            return $out;
+        }
+        $entry = static fn (string $line, float $base, float $vat, string $label, string $kind): array
+            => ['line' => $line, 'base' => $base, 'vat' => $vat, 'label' => $label, 'kind' => $kind];
+        $s74b = $this->section74b->periodCorrectionLines($supplierId, $year, $month, $period);
+        $out['entries'][] = $entry('40', (float) $s74b['basic']['base'], (float) $s74b['basic']['vat'], 'Oprava odpočtu §74b (21 %)', 's74b');
+        $out['entries'][] = $entry('41', (float) $s74b['reduced']['base'], (float) $s74b['reduced']['vat'], 'Oprava odpočtu §74b (12 %)', 's74b');
+        $out['entries'][] = $entry('34', (float) $s74b['opr_dluz'], 0.0, 'Oprava odpočtu dlužníka §74b (ř. 34)', 's74b');
+        $s46 = $this->section46->periodCorrectionLines($supplierId, $year, $month, $period);
+        $out['entries'][] = $entry('1', (float) $s46['basic']['base'], (float) $s46['basic']['vat'], 'Oprava §46 nedobytná pohledávka (21 %)', 's46');
+        $out['entries'][] = $entry('2', (float) $s46['reduced']['base'], (float) $s46['reduced']['vat'], 'Oprava §46 nedobytná pohledávka (12 %)', 's46');
+        $out['entries'][] = $entry('33', (float) $s46['opr_verit'], 0.0, 'Oprava věřitele §46 (ř. 33)', 's46');
+        $s43 = $this->section43->periodCorrectionLines($supplierId, $year, $month, $period);
+        foreach ($s43['lines'] as $s43Line => $s43Sum) {
+            $out['entries'][] = $entry((string) $s43Line, (float) $s43Sum['base'], (float) $s43Sum['vat'], 'Oprava výše daně §43 (ř. ' . $s43Line . ')', 's43');
+            $out['s43_has_vat'] = $out['s43_has_vat'] || $s43Sum['vat'] != 0.0;
+        }
+        $out['warnings'] = array_values($s43['warnings']);
+        return $out;
+    }
+
+    /**
      * Řádky povolené identifikované osobě (§ 6g–6l, issue #94): jen samovyměření
      * z přeshraničních přijatých plnění. Cokoli jiného (tuzemské výstupy ř. 1/2,
      * oddíl C ř. 20-31, odpočty ř. 40+ vč. zrcadlového ř. 43 z RC mirroru) IO
@@ -947,13 +1120,16 @@ final class DphPriznaniBuilder
      * @param list<string> $warnings by-ref
      * @return array<string, array{base:float, vat:float, count:int, label:string}>
      */
-    private function filterLinesForIdentified(array $lines, array &$warnings): array
+    public static function filterLinesForIdentified(array $lines, array &$warnings): array
     {
         $allowed = ['3', '4', '5', '6', '12', '13'];
         // Zrcadlový odpočet ř. 43 (dphdp3_line_secondary klasifikací 23/24/25)
         // a navázaný doplňující ř. 47 vznikají u IO automaticky z klasifikace —
         // jejich vyřazení JE pointa režimu (IO nemá nárok na odpočet), žádný warning.
-        $silentDrop = ['43', '47'];
+        // Ř. 24 (vybraná plnění v OSS, § 110b odst. 2) je oddíl C „s nárokem na odpočet"
+        // — IO ho nevyplňuje a plnění v OSS má vlastní přiznání, takže ani tady není
+        // co opravovat.
+        $silentDrop = ['24', '43', '47'];
         $kept = [];
         foreach ($lines as $line => $data) {
             $key = (string) $line;
@@ -991,6 +1167,11 @@ final class DphPriznaniBuilder
     {
         $fullThreshold = (int) ($this->constants->forYear($year)['vat_coefficient_full_threshold_pct'] ?? 95);
         $yl = $this->mapper->aggregateForYear($supplierId, $year);
+        // Opravy § 43 jsou součástí řádků přiznání (ř. 1/2, ř. 40k/41k) za období původního
+        // plnění, takže patří i do ročních dat koeficientu a krácené daně ř. 53.
+        foreach ([3, 6, 9, 12] as $quarterEnd) {
+            $yl = $this->withSection43Lines($yl, $supplierId, $year, $quarterEnd, 'quarterly');
+        }
         $base = static fn (string $l): float => (float) ($yl[$l]['base'] ?? 0.0);
 
         $citatel = $base('1') + $base('2')
@@ -1001,7 +1182,9 @@ final class DphPriznaniBuilder
         if ($jmenovatel <= 0.0) {
             $final = 100; // žádná osvobozená plnění bez nároku (ř.50 = 0) → plný nárok
         } else {
-            $final = (int) ceil($citatel / $jmenovatel * 100.0); // § 76 odst. 5: nahoru na celé %
+            // § 76 odst. 5: nahoru na celé %. Podíl přesně 7 % dá ve float 7.000000000000001
+            // a holé ceil() by z něj udělalo 8 %; round(…, 6) vrací přesnou hodnotu podílu.
+            $final = (int) ceil(round($citatel / $jmenovatel * 100.0, 6));
             if ($final >= $fullThreshold) $final = 100;
             if ($final < 0)   $final = 0;
         }
@@ -1021,42 +1204,56 @@ final class DphPriznaniBuilder
     }
 
     /**
+     * Jeden řádek evidence do snapshotu dokladů podání ({@see documentRefs()}).
+     *
+     * @param array<string, array<string,mixed>> $refs by-ref, klíč = zdroj:id
+     * @param array<string,mixed> $row
+     */
+    private static function collectDocumentRef(array &$refs, array $row): void
+    {
+        if (($row['code'] ?? null) === null || ($row['dphdp3_line'] ?? null) === null) {
+            return;
+        }
+        $source = ($row['document_kind'] ?? null) === 'cash' ? 'cash' : (string) $row['source'];
+        $key = $source . ':' . (int) $row['invoice_id'];
+        $refs[$key] = [
+            'source'        => $source,
+            'invoice_id'    => (int) $row['invoice_id'],
+            'document_kind' => $row['document_kind'] !== null ? (string) $row['document_kind'] : null,
+            'status'        => (string) $row['status'],
+            'tax_date'      => $row['tax_date'] !== null ? (string) $row['tax_date'] : null,
+            'updated_at'    => null,
+            'total'         => (float) $row['document_total'],
+            'vat_lines'     => $refs[$key]['vat_lines'] ?? [],
+        ];
+        VatPostFilingChangesService::addVatLine($refs[$key]['vat_lines'], $row);
+    }
+
+    /**
+     * @param array<string, array<string,mixed>> $refs posbírané {@see collectDocumentRef()}
      * @return list<array{source:string, invoice_id:int, document_kind:?string, status:string,
      *                    tax_date:?string, updated_at:?string, total:float}>
      */
-    private function documentRefs(int $supplierId, array $rows): array
+    private function documentRefs(int $supplierId, array $refs): array
     {
-        $refs = [];
-        foreach ($rows as $row) {
-            if (($row['code'] ?? null) === null || ($row['dphdp3_line'] ?? null) === null) {
-                continue;
-            }
-            $source = ($row['document_kind'] ?? null) === 'cash' ? 'cash' : (string) $row['source'];
-            $key = $source . ':' . (int) $row['invoice_id'];
-            $refs[$key] = [
-                'source'        => $source,
-                'invoice_id'    => (int) $row['invoice_id'],
-                'document_kind' => $row['document_kind'] !== null ? (string) $row['document_kind'] : null,
-                'status'        => (string) $row['status'],
-                'tax_date'      => $row['tax_date'] !== null ? (string) $row['tax_date'] : null,
-                'updated_at'    => null,
-                'total'         => (float) $row['document_total'],
-            ];
-        }
         foreach (['sale' => 'invoices', 'purchase' => 'purchase_invoices', 'cash' => 'cash_documents'] as $source => $table) {
             $keys = array_keys(array_filter($refs, static fn (array $ref): bool => $ref['source'] === $source));
             if ($keys === []) {
                 continue;
             }
             $ids = array_map(static fn (string $key): int => (int) substr($key, strpos($key, ':') + 1), $keys);
-            $ph = implode(',', array_fill(0, count($ids), '?'));
-            $stmt = $this->db->pdo()->prepare(
-                "SELECT id, updated_at FROM {$table} WHERE supplier_id = ? AND id IN ({$ph})"
-            );
-            $stmt->execute([$supplierId, ...$ids]);
-            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-                $key = $source . ':' . (int) $row['id'];
-                $refs[$key]['updated_at'] = $row['updated_at'] !== null ? (string) $row['updated_at'] : null;
+            // Po dávkách: firma s desítkami tisíc dokladů v období by jedním IN
+            // přetekla limit 65 535 parametrů prepared statementu.
+            foreach (array_chunk($ids, 5000) as $chunk) {
+                $ph = implode(',', array_fill(0, count($chunk), '?'));
+                $stmt = $this->db->pdo()->prepare(
+                    "SELECT id, updated_at FROM {$table} WHERE supplier_id = ? AND id IN ({$ph})"
+                );
+                $stmt->execute([$supplierId, ...$chunk]);
+                foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    $key = $source . ':' . (int) $row['id'];
+                    $refs[$key]['updated_at'] = $row['updated_at'] !== null ? (string) $row['updated_at'] : null;
+                }
             }
         }
         ksort($refs);
@@ -1092,11 +1289,31 @@ final class DphPriznaniBuilder
         $periods = $quarterly ? [3, 6, 9, 12] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         foreach ($periods as $m) {
             $lines = $this->mapper->aggregateForDphPriznani($supplierId, $year, $m, $quarterly ? 'quarterly' : 'monthly');
+            // Ř. 52 období obsahuje i opravy § 43 na ř. 40k/41k, stejně jako v build().
+            $lines = $this->withSection43Lines($lines, $supplierId, $year, $m, $quarterly ? 'quarterly' : 'monthly');
             // Per-line round, shodně s build() ř.46 (odp_sum_kr) — viz computeAnnualCoefficient.
             $kr = self::reducedDeductionVat($lines);
             $sum += round($kr * $provisionalPercent / 100);
         }
         return $sum;
+    }
+
+    /**
+     * Přičte k agregátu řádků opravy § 43 za období ({@see Section43Service::periodCorrectionLines()},
+     * týž zdroj jako build()), ať roční koeficient i ř. 53 počítají se stejnými řádky jako podané
+     * přiznání.
+     *
+     * @param array<string, array<string,mixed>> $lines
+     * @return array<string, array<string,mixed>>
+     */
+    private function withSection43Lines(array $lines, int $supplierId, int $year, int $month, string $period): array
+    {
+        foreach ($this->section43->periodCorrectionLines($supplierId, $year, $month, $period)['lines'] as $line => $sum) {
+            $line = (string) $line;
+            $lines[$line]['base'] = (float) ($lines[$line]['base'] ?? 0.0) + $sum['base'];
+            $lines[$line]['vat'] = (float) ($lines[$line]['vat'] ?? 0.0) + $sum['vat'];
+        }
+        return $lines;
     }
 
     /**
@@ -1109,7 +1326,7 @@ final class DphPriznaniBuilder
     {
         $sum = 0.0;
         foreach (['40k', '41k', '42k', '43k', '44k'] as $key) {
-            $sum += round((float) ($lines[$key]['vat'] ?? 0.0));
+            $sum += EpoAmount::wholeCzk((float) ($lines[$key]['vat'] ?? 0.0));
         }
         return $sum;
     }
@@ -1137,57 +1354,11 @@ final class DphPriznaniBuilder
     }
 
     /**
-     * Přimíchá EVIDOVANÉ korekce §74b (dlužník) do projekce řádků DPHDP3 — ř. 40/41 (základ
-     * i daň) a informativní ř. 34 opr_dluz. Merge do TÉHOŽ agregátu jako běžný odpočet, aby
-     * sdílené sčítání i rekapitulace (round per řádek → ř. 46 = Σ ř. 40-45) zůstaly konzistentní.
-     * Znaménka určuje {@see Section74bService::periodCorrectionLines()} (snížení záporně na
-     * ř. 40/41 a kladně na ř. 34; obnova opačně). Přičítáme jen nenulové příspěvky.
-     *
-     * @param array<string, array{base:float, vat:float, count:int, label:string}> $lines by-ref
-     */
-    private function applySection74bCorrections(array &$lines, int $supplierId, int $year, int $month, string $period): void
-    {
-        $s74b = $this->section74b->periodCorrectionLines($supplierId, $year, $month, $period);
-        $add = static function (array &$lines, string $line, float $base, float $vat, string $label): void {
-            if (round($base, 2) == 0.0 && round($vat, 2) == 0.0) {
-                return;
-            }
-            if (!isset($lines[$line])) {
-                $lines[$line] = ['base' => 0.0, 'vat' => 0.0, 'count' => 0, 'label' => $label];
-            }
-            $lines[$line]['base'] += $base;
-            $lines[$line]['vat']  += $vat;
-        };
-        $add($lines, '40', $s74b['basic']['base'],   $s74b['basic']['vat'],   'Oprava odpočtu §74b (21 %)');
-        $add($lines, '41', $s74b['reduced']['base'], $s74b['reduced']['vat'], 'Oprava odpočtu §74b (12 %)');
-        // ř. 34 opr_dluz — informativní DPH (base slot, vat=0 → mimo rekapitulaci ř. 62/63).
-        $add($lines, '34', $s74b['opr_dluz'], 0.0, 'Oprava odpočtu dlužníka §74b (ř. 34)');
-    }
-
-    /**
-     * Přimíchá EVIDOVANÉ opravy § 46 (věřitel, nedobytná pohledávka) do projekce řádků —
-     * ř. 1/2 (základ i daň) a informativní ř. 33 opr_verit. Merge do TÉHOŽ agregátu jako
-     * běžná uskutečněná plnění, aby sdílené sčítání i rekapitulace zůstaly konzistentní.
-     * Znaménka určuje {@see Section46Service::periodCorrectionLines()}: oprava snižuje
-     * ř. 1/2 a zvyšuje ř. 33, obnova po úhradě (§ 46e) opačně.
-     *
-     * @param array<string, array{base:float, vat:float, count:int, label:string}> $lines by-ref
-     */
-    private function applySection46Corrections(array &$lines, int $supplierId, int $year, int $month, string $period): void
-    {
-        $s46 = $this->section46->periodCorrectionLines($supplierId, $year, $month, $period);
-        $this->addToLine($lines, '1', $s46['basic']['base'],   $s46['basic']['vat'],   'Oprava §46 nedobytná pohledávka (21 %)');
-        $this->addToLine($lines, '2', $s46['reduced']['base'], $s46['reduced']['vat'], 'Oprava §46 nedobytná pohledávka (12 %)');
-        // ř. 33 opr_verit — informativní DPH (base slot, vat=0 → mimo rekapitulaci ř. 62/63).
-        $this->addToLine($lines, '33', $s46['opr_verit'], 0.0, 'Oprava věřitele §46 (ř. 33)');
-    }
-
-    /**
      * Přičte evidovanou opravu k řádku přiznání. Nulová oprava řádek NEZALOŽÍ — prázdný
      * řádek by ve výkazu budil dojem, že se něco opravovalo.
      *
-     * Sdílí ho § 46 i § 43; obojí míří do týchž řádků 1/2 a musí se tam sčítat, ne
-     * přepisovat (za jedno období můžou nastat obě opravy najednou).
+     * Sdílí ho § 74b, § 46 i § 43 ({@see correctionEntries()}); míří do týchž řádků a musí
+     * se tam sčítat, ne přepisovat (za jedno období můžou nastat víc oprav najednou).
      *
      * @param array<string, array{base:float, vat:float, count:int, label:string}> $lines by-ref
      */
@@ -1204,11 +1375,12 @@ final class DphPriznaniBuilder
     }
 
     /**
-     * Formátování částky pro EPO XML — celé číslo Kč (zaokrouhleno).
+     * Formátování částky pro EPO XML — celé číslo Kč. Tiskopis 25 5401: „Údaje v daňovém
+     * přiznání se uvedou zaokrouhlené na celé koruny."
      */
     private function formatAmount(float $amount): string
     {
-        return (string) (int) round($amount);
+        return (string) EpoAmount::wholeCzk($amount);
     }
 
     /**
@@ -1244,7 +1416,7 @@ final class DphPriznaniBuilder
                 }
                 continue;
             }
-            $delta = round((float) ($new[$k] ?? 0.0)) - round((float) ($baseline[$k] ?? 0.0));
+            $delta = (float) (EpoAmount::wholeCzk((float) ($new[$k] ?? 0.0)) - EpoAmount::wholeCzk((float) ($baseline[$k] ?? 0.0)));
             if ($delta !== 0.0) {
                 $out[$k] = $delta;
             }
@@ -1271,6 +1443,60 @@ final class DphPriznaniBuilder
             }
         }
         return $out;
+    }
+
+    /**
+     * Upozornění na propustnou výtku EPO k ř. 43/44 (odpočet ze samovyměření).
+     *
+     * EPO ř. 43/44 kontroluje výpočtem ze ZÁKLADU řádku krát sazba, zaokrouhleným
+     * na celé Kč („Přesně vypočtená hodnota součtu daní na ř. 43 je …"). Aplikace
+     * tam ale záměrně vyplňuje součet daní přiznaných na ř. 3 až 13: nárok na
+     * odpočet je ve výši daně, kterou plátce na výstupu přiznal (§ 72 odst. 2,
+     * § 73 odst. 1 písm. b) ZDPH), a samovyměření se tak přesně vyruší. Součet
+     * zaokrouhlených daní a zaokrouhlený součet se mohou lišit o koruny, EPO pak
+     * vytkne propustnou chybu a podání přijme (ověřeno zkušebním podáním, #264).
+     * Hodnota se nemění, uživatel jen ví předem, co ho na portálu čeká.
+     *
+     * @param array<string,float> $veta4Raw
+     * @return list<string>
+     */
+    private static function selfAssessmentDeductionRoundingNotes(array $veta4Raw, int $year): array
+    {
+        $rows = ['43' => ['nar_zdp23', ['od_zdp23', 'odkr_zdp23'], 21]];
+        // Snížená sazba 12 % platí od 1. 1. 2024; dřív měl ř. 44 dvě sazby a jedním
+        // přepočtem ze základu ho ověřit nejde.
+        if ($year >= 2024) {
+            $rows['44'] = ['nar_zdp5', ['od_zdp5', 'odkr_zdp5'], 12];
+        }
+
+        $notes = [];
+        foreach ($rows as $line => [$baseAttr, $vatAttrs, $rate]) {
+            if (!isset($veta4Raw[$baseAttr])) {
+                continue;
+            }
+            $base = EpoAmount::wholeCzk((float) $veta4Raw[$baseAttr]);
+            $vat = 0;
+            foreach ($vatAttrs as $vatAttr) {
+                $vat += EpoAmount::wholeCzk((float) ($veta4Raw[$vatAttr] ?? 0.0));
+            }
+            $expected = EpoAmount::wholeCzk($base * $rate / 100);
+            if ($base === 0 || $vat === $expected) {
+                continue;
+            }
+            $notes[] = sprintf(
+                'Ř. %s: odpočet %s Kč je součet daně přiznané na ř. 3 až 13. EPO ho ověřuje '
+                    . 'výpočtem ze základu (%s Kč × %d %% = %s Kč) a kvůli zaokrouhlení jednotlivých '
+                    . 'řádků vytkne propustnou chybu. Podání přijme; odpočet ve výši přiznané daně je '
+                    . 'správně (§ 72 odst. 2 a § 73 odst. 1 písm. b) ZDPH), hodnotu neupravujte.',
+                $line,
+                number_format($vat, 0, ',', ' '),
+                number_format($base, 0, ',', ' '),
+                $rate,
+                number_format($expected, 0, ',', ' '),
+            );
+        }
+
+        return $notes;
     }
 
     /**

@@ -54,6 +54,12 @@ final class AutoPostingPolicyService implements TransferAutoPolicyInterface
      * chybí" — a ta věta přestane platit o pár vteřin později, aniž by ji kdokoli
      * přepsal. Po přepočtu se buď zaúčtuje, nebo aspoň dostane pravdivý důvod.
      *
+     * `already_paid_verify` je stejný případ z druhé strany: historickou úhradu zaplacené
+     * faktury {@see \MyInvoice\Service\Accounting\Bank\LegacyBankPaymentReconciler}
+     * naváže na pohyb teprve tehdy, když je předpis faktury zaúčtovaný. Pohyb vyhodnocený
+     * před zaúčtováním předpisu by jinak zůstal ve frontě navždy. Skutečná duplicita
+     * (dvě úhrady, víc plateb, rozdílná částka) rekonciliací neprojde a důvod zůstane.
+     *
      * Zbytek poznámek sem ZÁMĚRNĚ nepatří: `low_confidence`, `no_rule`, `anomaly`,
      * `rule_conflict` ani `duplicate_suspect` přepočet nezmění (chce to jiná vstupní
      * data, ne další zápis v deníku), `period_closed` řeší otevření období a odmítnutý
@@ -68,6 +74,7 @@ final class AutoPostingPolicyService implements TransferAutoPolicyInterface
     public const TRANSIENT_NOTES = [
         'liability_prescription_missing',
         'liability_prescription_short',
+        'already_paid_verify',
     ];
 
     /**
@@ -118,7 +125,10 @@ final class AutoPostingPolicyService implements TransferAutoPolicyInterface
         if ($in->crossCurrency) {
             return new PolicyDecision('blocked', 'cross_currency');
         }
+        // Pravidlo s cílovou ostatní položkou účtuje na její účet a úhradu k ní přiřadí,
+        // saldokonto tedy páruje stejně jako spárovaná platba (BankPostingRuleValidator::otherItemTarget).
         if ($in->operationType !== OperationType::BANK_PAYMENT_MATCHED
+            && ($in->rule['other_item_id'] ?? null) === null
             && ($this->hasPrefix($in->debitAccountCode, self::SALDO_PREFIXES)
                 || $this->hasPrefix($in->creditAccountCode, self::SALDO_PREFIXES))) {
             return new PolicyDecision('blocked', 'saldo_forbidden');
@@ -168,7 +178,14 @@ final class AutoPostingPolicyService implements TransferAutoPolicyInterface
             // stejně jako spárovaná platba či dedikovaný TransferPairService (ten vlastní
             // převody účtuje bez těchto brzd taky). Symetrie s guardem
             // {@see BankPostingService::assertFxResultAccounts} posvěcujícím 221↔221 vklad.
-            $needsTrackRecord = !$this->isInternalTransfer($in->debitAccountCode, $in->creditAccountCode);
+            //
+            // Pravidlo, které uživatel výslovně přepnul na automatiku (ruční povýšení nebo
+            // založení z konkrétního pohybu, `mode_set_manually_at`), historii použití ani
+            // rozsah částky nepotřebuje: uživatel tím převzal odpovědnost za automatiku.
+            // Strop, anomálie, denní limit, uzavřené období i úroveň automatiky typu
+            // operace platí dál.
+            $needsTrackRecord = !$this->isInternalTransfer($in->debitAccountCode, $in->creditAccountCode)
+                && ($rule['mode_set_manually_at'] ?? null) === null;
             if (($rule['mode'] ?? null) !== 'auto'
                 || ($needsTrackRecord && (
                     (int) ($rule['hit_count'] ?? 0) < 3
@@ -410,7 +427,7 @@ final class AutoPostingPolicyService implements TransferAutoPolicyInterface
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT
-                COALESCE(SUM(CASE WHEN l.side = 'credit' THEN l.amount ELSE -l.amount END), 0) AS balance,
+                COALESCE(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END), 0) AS balance,
                 MAX(CASE WHEN e.reversed_by IS NULL AND l.side = 'credit' THEN 1 ELSE 0 END) AS has_credit
                FROM journal_entry_lines l
                JOIN journal_entries e ON e.id = l.entry_id AND e.supplier_id = l.supplier_id

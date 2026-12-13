@@ -84,7 +84,7 @@ final class AtomicAuthTransitionTest extends TestCase
             );
             $stmt->execute([
                 'atomic-auth-' . bin2hex(random_bytes(8)) . '@example.invalid',
-                password_hash('Synthetic-test-password-42', PASSWORD_BCRYPT),
+                password_hash('Synthetic-test-password-42', PASSWORD_BCRYPT, ['cost' => 4]),
                 'Synthetic Atomic Auth Test',
                 'admin',
                 'cs',
@@ -203,6 +203,65 @@ final class AtomicAuthTransitionTest extends TestCase
 
         self::assertNotSame($first['session']['token'], $second['session']['token']);
         self::assertNotNull($this->sessions->load($second['session']['token']));
+    }
+
+    public function testEntraPasskeyLoginConsumesTicketAndCommitsExternalSessionTogether(): void
+    {
+        [$credentialId, $record] = $this->createCredential(4, 'Entra local MFA');
+        $identities = new \MyInvoice\Service\Auth\Oidc\ExternalIdentityRepository($this->db);
+        $identityId = $identities->link($this->userId, new \MyInvoice\Service\Auth\Oidc\ExternalIdentity(
+            'entra', 'https://issuer.example.invalid', null, 'synthetic-subject', null, null,
+        ), 'self');
+        $flows = new \MyInvoice\Service\Auth\Oidc\OidcFlowStore($this->db);
+        $binding = $flows::newBinding();
+        $ticket = $flows->createTicket('entra', $binding, $this->userId, $identityId, null);
+        $completed = $this->transitionFor($record->publicKeyCredentialId)->completeLogin(
+            $this->createLoginFlow(), ['rawId' => 'synthetic'], '127.0.0.1', 'PHPUnit', $this->userId, $ticket, $binding,
+        );
+        $session = $this->sessions->load($completed['session']['token']);
+        self::assertSame('oidc:entra', $session['auth_method']);
+        self::assertSame('strong', $session['assurance_level']);
+        self::assertSame($credentialId, $session['auth_credential_id']);
+        self::assertSame($identityId, (int) $session['external_identity_id']);
+        self::assertFalse($flows->consumeTicket($ticket));
+    }
+
+    public static function invalidSsoTickets(): array
+    {
+        return ['used' => ['used'], 'unlinked' => ['unlinked'], 'other_browser' => ['other_browser'], 'expired' => ['expired']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidSsoTickets')]
+    public function testInvalidEntraTicketCannotCommitPasskeySessionOrCounter(string $change): void
+    {
+        [$credentialId, $record] = $this->createCredential(4, 'Entra rejected MFA');
+        $identities = new \MyInvoice\Service\Auth\Oidc\ExternalIdentityRepository($this->db);
+        $identityId = $identities->link($this->userId, new \MyInvoice\Service\Auth\Oidc\ExternalIdentity(
+            'entra', 'https://issuer.example.invalid', null, 'synthetic-subject', null, null,
+        ), 'self');
+        $flows = new \MyInvoice\Service\Auth\Oidc\OidcFlowStore($this->db);
+        $binding = $flows::newBinding();
+        $ticket = $flows->createTicket('entra', $binding, $this->userId, $identityId, null);
+        if ($change === 'used') $flows->consumeTicket($ticket);
+        if ($change === 'unlinked') $identities->unlink($this->userId, $identityId);
+        if ($change === 'other_browser') $binding = $flows::newBinding();
+        if ($change === 'expired') {
+            $this->db->pdo()->prepare('UPDATE oidc_login_flows SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = ?')
+                ->execute([hash('sha256', $ticket)]);
+        }
+        $ceremony = $this->createLoginFlow();
+        try {
+            $this->transitionFor($record->publicKeyCredentialId)->completeLogin(
+                $ceremony, ['rawId' => 'synthetic'], '127.0.0.1', 'PHPUnit', $this->userId, $ticket, $binding,
+            );
+            self::fail('Neplatný SSO lístek nesmí dokončit přihlášení.');
+        } catch (OneTimeTokenException) {
+        }
+        self::assertSame(4, $this->credentials->findActiveForUserById($this->userId, $credentialId)?->record->counter);
+        $count = $this->db->pdo()->prepare('SELECT COUNT(*) FROM sessions WHERE user_id = ?');
+        $count->execute([$this->userId]);
+        self::assertSame(0, (int) $count->fetchColumn());
+        $this->assertCeremonyUsed($ceremony);
     }
 
     private function createLoginFlow(): string
@@ -591,7 +650,7 @@ final class AtomicAuthTransitionTest extends TestCase
                 ->execute(['2000-01-01 00:00:00.000000', hash('sha256', $grant, true)]);
         } elseif ($change === 'password_changed') {
             $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
-                ->execute([password_hash('Changed-synthetic-password-42', PASSWORD_BCRYPT), $this->userId]);
+                ->execute([password_hash('Changed-synthetic-password-42', PASSWORD_BCRYPT, ['cost' => 4]), $this->userId]);
         } elseif ($change === 'other_session') {
             $session = $this->sessions->create($this->userId, '127.0.0.1', 'Other');
         } elseif ($change === 'locked' || $change === 'revoked') {
@@ -637,7 +696,7 @@ final class AtomicAuthTransitionTest extends TestCase
         $session = $this->sessions->create($this->userId, '127.0.0.1', 'PHPUnit');
         $authorizedHash = $this->passwordHash();
         $this->db->pdo()->prepare('UPDATE users SET password_hash = ?, totp_secret = NULL WHERE id = ?')
-            ->execute([password_hash('Different-synthetic-password-42', PASSWORD_BCRYPT), $this->userId]);
+            ->execute([password_hash('Different-synthetic-password-42', PASSWORD_BCRYPT, ['cost' => 4]), $this->userId]);
 
         try {
             $this->protectedOperations->storePendingTotpSecret(
@@ -1249,6 +1308,7 @@ final class AtomicAuthTransitionTest extends TestCase
             $this->sessions,
             $this->stepUp,
             $this->proofs,
+            new \MyInvoice\Service\Auth\Oidc\OidcFlowStore($this->db),
         );
     }
 

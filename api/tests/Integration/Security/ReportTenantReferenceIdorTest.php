@@ -91,7 +91,7 @@ final class ReportTenantReferenceIdorTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $this->container = Bootstrap::buildApp()->getContainer();
+            $this->container = Bootstrap::buildContainer();
             $this->db  = $this->container->get(Connection::class);
             $this->pdo = $this->db->pdo();
         } catch (\Throwable $e) {
@@ -534,7 +534,7 @@ final class ReportTenantReferenceIdorTest extends TestCase
                 (supplier_id, client_id, varsymbol, invoice_type, issue_date, tax_date, due_date,
                  currency_id, status, total_without_vat, total_vat, total_with_vat, paid_total)
              VALUES (?, ?, ?, "invoice", ?, ?, ?, ?, "issued", 1000, 210, 1210, 0)'
-        )->execute([$supplierId, $clientId, '97' . $supplierId . '0' . random_int(100, 999), $date, $date, $date, $this->currencyId]);
+        )->execute([$supplierId, $clientId, '97' . $supplierId . '0' . random_int(10000000, 99999999), $date, $date, $date, $this->currencyId]);
 
         return (int) $this->pdo->lastInsertId();
     }

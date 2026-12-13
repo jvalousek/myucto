@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollEmployerPolicyAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -30,7 +29,7 @@ final class PayrollEmployerPolicyApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         self::assertInstanceOf(ContainerInterface::class, $container);
         $connection = $container->get(Connection::class);
         $action = $container->get(PayrollEmployerPolicyAction::class);
@@ -302,6 +301,29 @@ final class PayrollEmployerPolicyApiTest extends TestCase
             'validation_failed',
             $this->row($this->json($contradictory)['error'] ?? null)['code'],
         );
+    }
+
+    /**
+     * Šifrovaný e-mail (S/MIME) odesílání mzdových dokumentů neumí — brána
+     * odesílání ho odmítne. Politika s ním by zaměstnancům slibovala doručení,
+     * které se nestane, takže se uložit nesmí.
+     */
+    public function testUnimplementedSmimeChannelCannotBeSaved(): void
+    {
+        $response = $this->action->create(
+            $this->request('POST', $this->supplierId)->withParsedBody(
+                $this->payload([
+                    'delivery_channel' => 'smime_email',
+                    'delivery_verified_on' => '2026-01-01',
+                ]),
+            ),
+            new Response(),
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        $error = $this->row($this->json($response)['error'] ?? null);
+        self::assertSame('validation_failed', $error['code']);
+        self::assertStringContainsString('S/MIME', (string) $error['message']);
     }
 
     public function testValidationSessionPermissionAndDisabledModuleErrors(): void

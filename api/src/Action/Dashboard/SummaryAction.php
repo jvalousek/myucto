@@ -5,14 +5,22 @@ declare(strict_types=1);
 namespace MyInvoice\Action\Dashboard;
 
 use MyInvoice\Http\Json;
+use MyInvoice\Infrastructure\Cache\SupplierDataCache;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Service\Accounting\Activation\PendingBackfillCounter;
+use MyInvoice\Service\Accounting\Obligations\OtherItemForecastService;
+use MyInvoice\Service\Accounting\Obligations\ExistingObligationSourceService;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Invoice\OverduePolicy;
 use MyInvoice\Support\Sql\CzkAmountExpr;
 use MyInvoice\Support\Sql\PayablePredicate;
+use MyInvoice\Support\Sql\PurchaseCostSql;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
+use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\RetentionSql;
 
 /**
  * Agregace pro Dashboard:
@@ -38,59 +46,175 @@ final class SummaryAction
         private readonly \MyInvoice\Service\TaxEvidence\CashJournalService $cashJournal,
         private readonly PendingBackfillCounter $pendingBackfill,
         private readonly OverduePolicy $overduePolicy,
+        private readonly ExistingObligationSourceService $obligationSources,
+        private readonly SupplierDataCache $cache,
     ) {}
+
+    public function annualRevenueForecast(int $supplierId): array
+    {
+        $pdo = $this->db->pdo();
+        $year = (int) date('Y');
+        $isVatPayer = $this->fetchIsVatPayer($pdo, $supplierId);
+        return $this->revenueForecast($pdo, $year, $year - 1, $supplierId, $isVatPayer,
+            $this->revenueByYear($pdo, $supplierId, $isVatPayer));
+    }
+
+    /** Dílčí poskytovatelé sdílejí původní výpočty bez sestavení celého souhrnu. */
+    public function widgetMetric(string $metric, int $supplierId, bool $includeProjects = true, ?string $currency = null): array|int
+    {
+        $pdo = $this->db->pdo();
+        $currencyIds = null;
+        if ($currency !== null && in_array($metric, ['sales', 'purchases'], true)) {
+            $stmt = $pdo->prepare('SELECT id FROM currencies WHERE supplier_id=? AND code=? ORDER BY id');
+            $stmt->execute([$supplierId, $currency]);
+            $currencyIds = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+        }
+        return match ($metric) {
+            'sales' => $this->revenueStatistics($pdo, (int) date('Y'), (int) date('Y') - 1, $supplierId, $this->fetchIsVatPayer($pdo, $supplierId), $currencyIds)
+                + $this->salesStatistics($pdo, (int) date('Y'), $supplierId, $currencyIds),
+            'purchases' => $this->purchaseStatistics($pdo, (int) date('Y'), $supplierId, $this->fetchIsVatPayer($pdo, $supplierId), $currencyIds),
+            'overdue' => $this->overdue($pdo, $supplierId),
+            'upcoming' => $this->unpaidUpcoming($pdo, $supplierId),
+            'drafts' => $this->draftInvoices($pdo, $supplierId, $includeProjects),
+            'approvals' => $this->pendingApprovals($pdo, $supplierId),
+            'collections' => $this->cashflowForecast($pdo, $supplierId),
+            'due' => $this->dueBuckets($pdo, $supplierId),
+            'backfill' => $this->accountingBackfillPending($pdo, $supplierId),
+            'bank_posting' => $this->bankPostingPending($pdo, $supplierId),
+            'automation' => $this->automationAutoToday($pdo, $supplierId),
+            default => throw new \InvalidArgumentException('Neznámá metrika přehledu.'),
+        };
+    }
+
+    /** Celkové počty odpovídají přesně omezeným seznamům, nikoli jejich limitu. */
+    public function widgetInvoiceCount(string $kind, int $supplierId): int
+    {
+        $predicate = match ($kind) {
+            'overdue' => $this->overdueInvoiceSql(),
+            'upcoming' => $this->upcomingInvoiceSql(),
+            'drafts' => $this->recentDraftInvoiceSql(),
+            default => throw new \InvalidArgumentException('Neznámý seznam faktur.'),
+        };
+        $stmt = $this->db->pdo()->prepare('SELECT COUNT(*) FROM invoices i WHERE i.supplier_id=? AND ' . $predicate);
+        $stmt->execute([$supplierId]);
+        return (int) $stmt->fetchColumn();
+    }
 
     public function __invoke(Request $request, Response $response): Response
     {
+        $sid = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
+        $payroll = RequestAuthorization::allows($request, 'payroll.payments', AccessLevel::READ);
+        $reports = RequestAuthorization::allows($request, 'reports', AccessLevel::READ);
+        $part = $request->getQueryParams()['part'] ?? null;
+        $cacheKey = match ($part) {
+            'overview', 'statistics' => 'dashboard-summary:' . $part,
+            'cashflow' => 'dashboard-summary:cashflow:' . (int) $payroll . (int) $reports,
+            default => 'dashboard-summary:' . (int) $payroll . (int) $reports,
+        };
+
+        // Souhrn je jen z dat firmy; od uživatele se liší jen podle dvou oprávnění výše.
+        return Json::ok($response, $this->cache->remember(
+            $sid,
+            $cacheKey,
+            new \DateTimeImmutable('today'),
+            fn (): array => $this->summary($sid, $payroll, $reports, is_string($part) ? $part : null),
+        ));
+    }
+
+    /** @return array<string,mixed> */
+    private function summary(int $sid, bool $payroll, bool $reports, ?string $part = null): array
+    {
         $pdo = $this->db->pdo();
         $today = new \DateTimeImmutable('today');
+        if ($part === 'cashflow') {
+            return ['cashflow_forecast' => $this->receivablesForecast($pdo, $sid, $today, $payroll, $reports)];
+        }
+
         $year = (int) $today->format('Y');
         $prevYear = $year - 1;
-        $sid = (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
         $isVatPayer = $this->fetchIsVatPayer($pdo, $sid);
-        // revenueByYear počítáme jednou a sdílíme s forecastem (CAGR trend) — žádný druhý dotaz.
-        $revenueByYear = $this->revenueByYear($pdo, $sid, $isVatPayer);
+        $common = [
+            'kpi'                   => $this->kpi($pdo, $year, $prevYear, $sid, $isVatPayer),
+            'top_clients_12m'       => $this->topClientsRolling12m($pdo, $sid, $isVatPayer),
+            'revenue_by_month'      => $this->revenueByMonth($pdo, $sid, $isVatPayer),
+            'today'                 => $today->format('Y-m-d'),
+            'year'                  => $year,
+            'prev_year'             => $prevYear,
+            'is_vat_payer'          => $isVatPayer,
+        ];
+        if ($part === 'statistics') {
+            return $common + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer);
+        }
+
         $purchaseExists = $pdo->prepare('SELECT EXISTS (SELECT 1 FROM purchase_invoices WHERE supplier_id = ?)');
         $purchaseExists->execute([$sid]);
-
-        return Json::ok($response, [
+        $overview = $common + [
             'has_purchase_invoices'  => (bool) $purchaseExists->fetchColumn(),
-            'kpi'                    => $this->kpi($pdo, $year, $prevYear, $sid, $isVatPayer),
             'overdue'                => $this->overdue($pdo, $sid),
             'unpaid_upcoming'        => $this->unpaidUpcoming($pdo, $sid),
             'draft_invoices'         => $this->draftInvoices($pdo, $sid),
-            'top_clients_ytd'        => $this->topClients($pdo, $year, $sid, $isVatPayer),
-            'top_clients_prev_year'  => $this->topClients($pdo, $prevYear, $sid, $isVatPayer),
-            'top_clients_12m'        => $this->topClientsRolling12m($pdo, $sid, $isVatPayer),
-            'revenue_by_month'       => $this->revenueByMonth($pdo, $sid, $isVatPayer),
-            'revenue_breakdown_12m'  => $this->revenueBreakdown12m($pdo, $sid, $isVatPayer),
             'purchase_costs_by_month'=> $this->purchaseCostsByMonth($pdo, $sid, $isVatPayer),
-            'revenue_by_year'        => $revenueByYear,
-            'rolling_12m'            => $this->rolling12mRevenue($pdo, $sid, $isVatPayer),
-            'cashflow_ytd'           => $this->cashflowYtd($pdo, $year, $prevYear, $sid),
-            'payment_days_histogram' => $this->paymentDaysHistogram($pdo, $sid),
-            'vat_breakdown_12m'      => $isVatPayer ? $this->vatBreakdown12m($pdo, $sid) : [],
-            'cashflow_forecast'      => $this->cashflowForecast($pdo, $sid),
             'due_buckets'            => $this->dueBuckets($pdo, $sid),
-            'aging_report'           => $this->agingReport($pdo, $sid),
-            'revenue_forecast'       => $this->revenueForecast($pdo, $year, $prevYear, $sid, $isVatPayer, $revenueByYear),
-            'invoice_size_histogram' => $this->invoiceSizeHistogram($pdo, $sid, $isVatPayer),
-            'revenue_last_30d'       => $this->revenueLast30d($pdo, $sid, $isVatPayer),
-            'active_recurring_count' => $this->activeRecurringCount($pdo, $sid),
-            'active_clients_count'   => $this->activeClientsCount($pdo, $sid),
             'pending_approvals'      => $this->pendingApprovals($pdo, $sid),
             // Vyžádání chybějících dokladů od klienta (Fáze F, audit 2026-07).
             'document_requests_open' => $this->documentRequests->openCounts($sid),
             'bank_posting_pending'   => $this->bankPostingPending($pdo, $sid),
             'automation_auto_today'  => $this->automationAutoToday($pdo, $sid),
             'accounting_backfill_pending' => $this->accountingBackfillPending($pdo, $sid),
+        ];
+        if ($part === 'overview') {
+            return $overview;
+        }
+
+        return $overview + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer) + [
+            'cashflow_forecast' => $this->receivablesForecast($pdo, $sid, $today, $payroll, $reports),
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function statistics(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer): array
+    {
+        // revenueByYear počítáme jednou a sdílíme s forecastem (CAGR trend) — žádný druhý dotaz.
+        $revenueByYear = $this->revenueByYear($pdo, $sid, $isVatPayer);
+        return [
+            'top_clients_ytd'        => $this->topClients($pdo, $year, $sid, $isVatPayer),
+            'top_clients_prev_year'  => $this->topClients($pdo, $prevYear, $sid, $isVatPayer),
+            'revenue_breakdown_12m'  => $this->revenueBreakdown12m($pdo, $sid, $isVatPayer),
+            'revenue_by_year'        => $revenueByYear,
+            'rolling_12m'            => $this->rolling12mRevenue($pdo, $sid, $isVatPayer),
+            'cashflow_ytd'           => $this->cashflowYtd($pdo, $year, $prevYear, $sid),
+            'payment_days_histogram' => $this->paymentDaysHistogram($pdo, $sid),
+            'vat_breakdown_12m'      => $isVatPayer ? $this->vatBreakdown12m($pdo, $sid) : [],
+            'aging_report'           => $this->agingReport($pdo, $sid),
+            'revenue_forecast'       => $this->revenueForecast($pdo, $year, $prevYear, $sid, $isVatPayer, $revenueByYear),
+            'other_item_result_impact' => (new OtherItemForecastService($this->db))->resultImpact(
+                $sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)),
+            'invoice_size_histogram' => $this->invoiceSizeHistogram($pdo, $sid, $isVatPayer),
+            'revenue_last_30d'       => $this->revenueLast30d($pdo, $sid, $isVatPayer),
+            'active_recurring_count' => $this->activeRecurringCount($pdo, $sid),
+            'active_clients_count'   => $this->activeClientsCount($pdo, $sid),
             'flat_tax_threshold'     => $this->flatTaxThreshold($pdo, $year, $sid),
             'vat_registration_limits' => $this->vatRegistrationLimits($year),
-            'today'                  => $today->format('Y-m-d'),
-            'year'                   => $year,
-            'prev_year'              => $prevYear,
-            'is_vat_payer'           => $isVatPayer,
-        ]);
+        ];
+    }
+
+    private function receivablesForecast(\PDO $pdo, int $sid, \DateTimeImmutable $today, bool $payroll, bool $reports): array
+    {
+        $derived = [];
+        $forecastFrom = $today->format('Y-m-d');
+        $forecastTo = $today->modify('+90 days')->format('Y-m-d');
+        if ($payroll) {
+            $derived = $this->obligationSources->payrollLiabilities($sid, $forecastFrom, $forecastTo);
+            array_push($derived, ...$this->obligationSources->payrollForecasts($sid, $forecastFrom, $forecastTo));
+        }
+        if ($reports) {
+            array_push($derived, ...$this->obligationSources->taxForecasts($sid, $forecastFrom, $forecastTo));
+        }
+
+        return OtherItemForecastService::mergeSourceCumulative(
+            (new OtherItemForecastService($this->db))->mergeCumulative(
+                $this->cashflowForecast($pdo, $sid), $sid, 'receivable', 'in'),
+            $derived, 'receivable', 'in');
     }
 
     /** Počet aktivních (neaarchivovaných) zákazníků v rámci aktuálního dodavatele (bez čistých dodavatelů). */
@@ -185,9 +309,8 @@ final class SummaryAction
      */
     private function revenueBreakdown12m(\PDO $pdo, int $sid, bool $isVatPayer): array
     {
-        $rev = $this->revenueCol($isVatPayer);
         $sql = "SELECT i.revenue_category_id, rc.code, rc.label,
-                       SUM(" . CzkAmountExpr::amount($rev, 'i') . ") AS total,
+                       SUM(" . CzkAmountExpr::issuedRevenue($isVatPayer) . ") AS total,
                        COUNT(*) AS cnt
                   FROM invoices i
                   JOIN currencies cur ON cur.id = i.currency_id
@@ -316,7 +439,7 @@ final class SummaryAction
             $current = round((float) ($journal['totals']['prijem_danovy'] ?? 0) + (float) ($journal['totals']['prijem_osvobozeny'] ?? 0), 2);
         } else {
             $stmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(" . CzkAmountExpr::amount('i.total_with_vat', 'i') . "), 0) AS sum_czk
+            "SELECT COALESCE(SUM(" . CzkAmountExpr::issuedRevenue(false) . "), 0) AS sum_czk
                FROM invoices i
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -362,7 +485,8 @@ final class SummaryAction
      */
     private function costCol(bool $isVatPayer): string
     {
-        return $isVatPayer ? 'pi.total_without_vat' : 'pi.total_with_vat';
+        // Bez odpočtu zálohy z DDKP ({@see PurchaseCostSql}); dotaz připojuje deductionJoin.
+        return PurchaseCostSql::cost('pi', $isVatPayer);
     }
 
     /**
@@ -391,11 +515,19 @@ final class SummaryAction
 
     private function kpi(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer): array
     {
-        $overdueOperator = $this->overduePolicy->comparisonOperator();
+        return $this->revenueStatistics($pdo, $year, $prevYear, $sid, $isVatPayer)
+            + $this->salesStatistics($pdo, $year, $sid)
+            + $this->purchaseStatistics($pdo, $year, $sid, $isVatPayer);
+    }
+
+    /** Obrat a meziroční srovnání sdílí původní přehled i dílčí poskytovatel prodeje. */
+    private function revenueStatistics(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer, ?array $currencyIds = null): array
+    {
+        $currencyCondition = $currencyIds === null ? '' : ' AND i.currency_id IN (' . implode(',', $currencyIds ?: [0]) . ')';
         $rev = $this->revenueCol($isVatPayer);
         // Tentýž obrat ještě jednou, přepočtený na CZK — z něj se sečte `total_czk` (viz níže).
         // Jde o DALŠÍ SLOUPCE téhož dotazu, ne druhý průchod tabulkou.
-        $revCzk = CzkAmountExpr::amount($rev, 'i');
+        $revCzk = CzkAmountExpr::issuedRevenue($isVatPayer);
         // Obrat per měna pro YTD (letošní vs. minulý rok)
         // Záměrně počítáme i NEZAPLACENÉ faktury, pokud jsou vystavené (status: issued / sent / paid).
         // Dobropisy (credit_note) ZAHRNUJEME — mají záporné total_with_vat (viz CancelInvoiceAction),
@@ -433,7 +565,7 @@ final class SummaryAction
                                             THEN i.project_id END) AS prev_year_project_count
                   FROM invoices i
                   JOIN currencies cur ON cur.id = i.currency_id
-                 WHERE i.supplier_id = ?
+                 WHERE i.supplier_id = ? {$currencyCondition}
                    -- prevYear a year jsou po sobě jdoucí → půlotevřený rozsah = YEAR IN (year, prevYear)
                    AND i.effective_tax_date >= ? AND i.effective_tax_date < ?
                    AND i.status IN ('issued', 'sent', 'reminded', 'paid')
@@ -481,103 +613,6 @@ final class SummaryAction
             ];
         }
 
-        // Počet vystavených YTD — proformy se nezapočítávají (nejde o finální daňový doklad).
-        $stmt = $pdo->prepare(
-            "SELECT COUNT(*) FROM invoices
-              WHERE supplier_id = ?
-                AND effective_tax_date >= ? AND effective_tax_date < ?
-                AND status NOT IN ('draft', 'cancelled')
-                AND invoice_type IN ('invoice', 'credit_note', 'tax_document')"
-        );
-        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
-        $issuedCount = (int) $stmt->fetchColumn();
-
-        // Po splatnosti — počet a celkem k úhradě
-        $stmt = $pdo->prepare(
-            "SELECT cur.code AS currency, COUNT(*) AS cnt, SUM(i.amount_to_pay - i.paid_total) AS total
-               FROM invoices i
-               JOIN currencies cur ON cur.id = i.currency_id
-              WHERE i.supplier_id = ?
-                AND i.status IN ('issued','sent','reminded') AND i.due_date {$overdueOperator} CURDATE()
-                AND " . $this->receivableDocTypeSql() . "
-                AND " . $this->outstandingReceivableSql() . "
-              GROUP BY cur.code"
-        );
-        $stmt->execute([$sid]);
-        $overdue = $stmt->fetchAll(\PDO::FETCH_ASSOC);
-        $overduePerCurrency = array_map(fn (array $r) => [
-            'currency' => $r['currency'],
-            'count'    => (int) $r['cnt'],
-            'total'    => round((float) $r['total'], 2),
-        ], $overdue);
-        $overdueTotalCount = array_sum(array_column($overduePerCurrency, 'count'));
-
-        // Průměrná doba úhrady (paid_at - issue_date) ve dnech, pro letošní zaplacené
-        $stmt = $pdo->prepare(
-            "SELECT AVG(DATEDIFF(paid_at, issue_date)) FROM invoices
-              WHERE supplier_id = ? AND status = 'paid' AND paid_at IS NOT NULL
-                AND effective_tax_date >= ? AND effective_tax_date < ?"
-        );
-        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
-        $avgPaymentDays = $stmt->fetchColumn();
-        $avgPaymentDays = $avgPaymentDays !== null && $avgPaymentDays !== false
-            ? round((float) $avgPaymentDays, 1)
-            : null;
-
-        // Stav faktur YTD (počet) — pro fallback chart když není prev year
-        $stmt = $pdo->prepare(
-            "SELECT status, COUNT(*) AS cnt
-               FROM invoices
-              WHERE supplier_id = ?
-                AND effective_tax_date >= ? AND effective_tax_date < ?
-                AND invoice_type = 'invoice'
-              GROUP BY status"
-        );
-        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
-        $statusCounts = [];
-        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
-            $statusCounts[$r['status']] = (int) $r['cnt'];
-        }
-
-        // Přijaté faktury YTD — náklady (net pro plátce), počet, nezaplacené, po splatnosti
-        $costCol = $this->costCol($isVatPayer);
-        $stmt = $pdo->prepare(
-            "SELECT COUNT(*) AS cnt,
-                    COALESCE(SUM(" . CzkAmountExpr::amount($costCol, 'pi') . "), 0) AS costs_czk
-               FROM purchase_invoices pi
-          LEFT JOIN currencies cur ON cur.id = pi.currency_id
-              WHERE pi.supplier_id = ?
-                AND pi.status NOT IN ('draft', 'cancelled')" . $this->advanceCostExclude() . "
-                AND pi.effective_cost_date >= ? AND pi.effective_cost_date < ?"
-        );
-        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
-        $piRow = $stmt->fetch(\PDO::FETCH_ASSOC) ?: ['cnt' => 0, 'costs_czk' => 0];
-
-        $stmt = $pdo->prepare(
-            "SELECT COUNT(*) AS cnt,
-                    COALESCE(SUM(GREATEST(" . PayablePredicate::remainingExpression('pi') . ", 0)
-                    * " . CzkAmountExpr::rate('pi') . "), 0) AS unpaid_czk
-               FROM purchase_invoices pi
-          LEFT JOIN currencies cur ON cur.id = pi.currency_id
-              WHERE pi.supplier_id = ?
-                AND pi.status IN ('received', 'booked')" . PayablePredicate::excludeAdvanceVatDocument()
-                . PayablePredicate::excludeFullySettled()
-        );
-        $stmt->execute([$sid]);
-        $piUnpaid = $stmt->fetch(\PDO::FETCH_ASSOC) ?: ['cnt' => 0, 'unpaid_czk' => 0];
-
-        $today = date('Y-m-d');
-        $stmt = $pdo->prepare(
-            "SELECT COUNT(*) AS cnt
-               FROM purchase_invoices pi
-              WHERE pi.supplier_id = ?
-                AND pi.status IN ('received', 'booked')" . PayablePredicate::excludeAdvanceVatDocument()
-                . PayablePredicate::excludeFullySettled() . "
-                AND pi.due_date < ?"
-        );
-        $stmt->execute([$sid, $today]);
-        $piOverdueCount = (int) $stmt->fetchColumn();
-
         return [
             'per_currency'        => array_values($perCurrency),
             // Obrat napříč VŠEMI měnami, přepočtený kurzem dokladu. Per-měnové řady jsou
@@ -594,18 +629,120 @@ final class SummaryAction
                     ? round((($czkThisYear - $czkPrevYearYtd) / $czkPrevYearYtd) * 100, 1)
                     : null,
             ],
-            'issued_count_ytd'    => $issuedCount,
-            'overdue_count'       => $overdueTotalCount,
-            'overdue_per_currency'=> $overduePerCurrency,
-            'avg_payment_days'    => $avgPaymentDays,
-            'status_counts_ytd'   => $statusCounts,
-            // Přijaté faktury YTD
-            'purchase_count_ytd'  => (int) $piRow['cnt'],
-            'purchase_costs_ytd'  => round((float) $piRow['costs_czk'], 2),
-            'purchase_unpaid_count' => (int) $piUnpaid['cnt'],
-            'purchase_unpaid_total' => round((float) $piUnpaid['unpaid_czk'], 2),
-            'purchase_overdue_count' => $piOverdueCount,
         ];
+    }
+
+    /** Stejné počty a doba úhrady jako původní souhrn, bez načítání přijatých dokladů. */
+    private function salesStatistics(\PDO $pdo, int $year, int $sid, ?array $currencyIds = null): array
+    {
+        $currencyCondition = $currencyIds === null ? '' : ' AND currency_id IN (' . implode(',', $currencyIds ?: [0]) . ')';
+        // Počet vystavených YTD — proformy se nezapočítávají (nejde o finální daňový doklad).
+        $stmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM invoices
+              WHERE supplier_id = ? {$currencyCondition}
+                AND effective_tax_date >= ? AND effective_tax_date < ?
+                AND status NOT IN ('draft', 'cancelled')
+                AND invoice_type IN ('invoice', 'credit_note', 'tax_document')"
+        );
+        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
+        $issuedCount = (int) $stmt->fetchColumn();
+
+        // Po splatnosti — počet a celkem k úhradě
+        $stmt = $pdo->prepare(
+            "SELECT cur.code AS currency, COUNT(*) AS cnt,
+                    SUM(" . RetentionSql::overdueAmount('i', $this->overduePolicy->comparisonOperator()) . ") AS total
+               FROM invoices i
+               JOIN currencies cur ON cur.id = i.currency_id
+              WHERE i.supplier_id = ? {$currencyCondition}
+                AND " . $this->overdueInvoiceSql() . "
+              GROUP BY cur.code"
+        );
+        $stmt->execute([$sid]);
+        $overdue = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $overduePerCurrency = array_map(fn (array $r) => [
+            'currency' => $r['currency'],
+            'count'    => (int) $r['cnt'],
+            'total'    => round((float) $r['total'], 2),
+        ], $overdue);
+        $overdueTotalCount = array_sum(array_column($overduePerCurrency, 'count'));
+
+        // Průměrná doba úhrady (paid_at - issue_date) ve dnech, pro letošní zaplacené
+        $stmt = $pdo->prepare(
+            "SELECT AVG(DATEDIFF(paid_at, issue_date)) FROM invoices
+              WHERE supplier_id = ? {$currencyCondition} AND status = 'paid' AND paid_at IS NOT NULL
+                AND effective_tax_date >= ? AND effective_tax_date < ?"
+        );
+        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
+        $avgPaymentDays = $stmt->fetchColumn();
+        $avgPaymentDays = $avgPaymentDays !== null && $avgPaymentDays !== false
+            ? round((float) $avgPaymentDays, 1)
+            : null;
+
+        // Stav faktur YTD (počet) — pro fallback chart když není prev year
+        $stmt = $pdo->prepare(
+            "SELECT status, COUNT(*) AS cnt
+               FROM invoices
+              WHERE supplier_id = ? {$currencyCondition}
+                AND effective_tax_date >= ? AND effective_tax_date < ?
+                AND invoice_type = 'invoice'
+              GROUP BY status"
+        );
+        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
+        $statusCounts = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $statusCounts[$r['status']] = (int) $r['cnt'];
+        }
+
+        return ['issued_count_ytd' => $issuedCount, 'overdue_count' => $overdueTotalCount,
+            'overdue_per_currency' => $overduePerCurrency, 'avg_payment_days' => $avgPaymentDays,
+            'status_counts_ytd' => $statusCounts];
+    }
+
+    /** Původní nákladové a závazkové agregáty dashboardu, oddělené od vydaných dokladů. */
+    private function purchaseStatistics(\PDO $pdo, int $year, int $sid, bool $isVatPayer, ?array $currencyIds = null): array
+    {
+        $currencyCondition = $currencyIds === null ? '' : ' AND currency_id IN (' . implode(',', $currencyIds ?: [0]) . ')';
+        // Přijaté faktury YTD — náklady (net pro plátce), počet, nezaplacené, po splatnosti
+        $costCol = $this->costCol($isVatPayer);
+        $stmt = $pdo->prepare(
+            "SELECT COUNT(*) AS cnt,
+                    COALESCE(SUM(" . CzkAmountExpr::amount($costCol, 'pi') . "), 0) AS costs_czk
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $sid) . "
+          LEFT JOIN currencies cur ON cur.id = pi.currency_id
+              WHERE pi.supplier_id = ? {$currencyCondition}
+                AND pi.status NOT IN ('draft', 'cancelled')" . $this->advanceCostExclude() . "
+                AND pi.effective_cost_date >= ? AND pi.effective_cost_date < ?"
+        );
+        $stmt->execute([$sid, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1)]);
+        $piRow = $stmt->fetch(\PDO::FETCH_ASSOC) ?: ['cnt' => 0, 'costs_czk' => 0];
+
+        $stmt = $pdo->prepare(
+            "SELECT COUNT(*) AS cnt,
+                    COALESCE(SUM(GREATEST(" . PayablePredicate::remainingExpression('pi') . ", 0)
+                    * " . CzkAmountExpr::rate('pi') . "), 0) AS unpaid_czk
+               FROM purchase_invoices pi
+          LEFT JOIN currencies cur ON cur.id = pi.currency_id
+              WHERE pi.supplier_id = ? {$currencyCondition}
+                AND pi.status IN ('received', 'booked')" . PayablePredicate::excludeAdvanceVatDocument()
+                . PayablePredicate::excludeFullySettled()
+        );
+        $stmt->execute([$sid]);
+        $piUnpaid = $stmt->fetch(\PDO::FETCH_ASSOC) ?: ['cnt' => 0, 'unpaid_czk' => 0];
+
+        $overdueOperator = $this->overduePolicy->comparisonOperator();
+        $stmt = $pdo->prepare(
+            "SELECT COUNT(*) AS cnt
+               FROM purchase_invoices pi
+              WHERE pi.supplier_id = ? {$currencyCondition}
+                AND pi.status IN ('received', 'booked')" . PayablePredicate::excludeAdvanceVatDocument()
+                . PayablePredicate::excludeFullySettled() . "
+                AND pi.due_date {$overdueOperator} CURDATE()"
+        );
+        $stmt->execute([$sid]);
+        $piOverdueCount = (int) $stmt->fetchColumn();
+        return ['purchase_count_ytd' => (int) $piRow['cnt'], 'purchase_costs_ytd' => round((float) $piRow['costs_czk'], 2),
+            'purchase_unpaid_count' => (int) $piUnpaid['cnt'], 'purchase_unpaid_total' => round((float) $piUnpaid['unpaid_czk'], 2),
+            'purchase_overdue_count' => $piOverdueCount];
     }
 
     /**
@@ -624,8 +761,7 @@ final class SummaryAction
     {
         return " AND NOT (COALESCE(pi.document_kind, '') = 'advance'"
              . " AND (pi.status <> 'paid'"
-             . " OR EXISTS (SELECT 1 FROM purchase_invoices adv_s"
-             . " WHERE adv_s.advance_purchase_invoice_id = pi.id)))"
+             . ' OR ' . AdvanceSettledSql::purchase('pi') . '))'
              // DDKP (daňový doklad k platbě) není náklad — jen odpočet DPH ze zálohy (343/314);
              // náklad vzniká až u vyúčtovací faktury. Bezpodmínečně ven z nákladů.
              . " AND COALESCE(pi.document_kind, '') <> 'tax_document'";
@@ -643,8 +779,7 @@ final class SummaryAction
     {
         return "(i.invoice_type IN ('invoice','credit_note','tax_document')"
              . " OR (i.invoice_type = 'proforma'"
-             . " AND NOT EXISTS (SELECT 1 FROM invoices ch"
-             . " WHERE ch.parent_invoice_id = i.id AND ch.invoice_type = 'invoice')))";
+             . ' AND NOT ' . AdvanceSettledSql::proforma('i') . '))';
     }
 
     /**
@@ -661,6 +796,30 @@ final class SummaryAction
         return "(i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0)";
     }
 
+    private function overdueInvoiceSql(): string
+    {
+        $operator = $this->overduePolicy->comparisonOperator();
+
+        return "i.status IN ('issued','sent','reminded') AND i.due_date "
+            . $operator . ' CURDATE() AND '
+            . $this->receivableDocTypeSql() . ' AND ' . $this->outstandingReceivableSql()
+            . ' AND ' . RetentionSql::overdueGuard('i', $operator);
+    }
+
+    private function upcomingInvoiceSql(): string
+    {
+        return "i.status IN ('issued','sent','reminded') AND i.due_date >= CURDATE()
+            AND i.invoice_type IN ('invoice','credit_note','tax_document') AND " . $this->outstandingReceivableSql();
+    }
+
+    private function recentDraftInvoiceSql(): string
+    {
+        // Koncept daňového dokladu k platbě (#89) nemá výkaz práce. Starší převzaté koncepty sem také nepatří.
+        return "i.status = 'draft' AND i.invoice_type <> 'tax_document'
+            AND (i.issue_date >= DATE_SUB(CURDATE(), INTERVAL 2 MONTH)
+                OR (i.issue_date IS NULL AND i.created_at >= DATE_SUB(CURDATE(), INTERVAL 2 MONTH)))";
+    }
+
     /**
      * Náklady po měsících pro dashboard. Datum uznání je `effective_cost_date`
      * (= COALESCE(tax_date, issue_date), DUZP má přednost dle § 73) — TOTÉŽ, co používá
@@ -673,7 +832,7 @@ final class SummaryAction
         $costCol = $this->costCol($isVatPayer);
         $sql = "SELECT DATE_FORMAT(pi.effective_cost_date, '%Y-%m') AS ym,
                        SUM(" . CzkAmountExpr::amount($costCol, 'pi') . ") AS total
-                  FROM purchase_invoices pi
+                  FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $sid) . "
              LEFT JOIN currencies cur ON cur.id = pi.currency_id
                  WHERE pi.supplier_id = ?
                    AND pi.status NOT IN ('draft', 'cancelled')" . $this->advanceCostExclude() . "
@@ -698,19 +857,15 @@ final class SummaryAction
 
     private function overdue(\PDO $pdo, int $sid): array
     {
-        $overdueOperator = $this->overduePolicy->comparisonOperator();
         $sql = "SELECT i.id, i.varsymbol, i.invoice_type, i.client_id, cur.code AS currency,
-                       i.issue_date, i.due_date, (i.amount_to_pay - i.paid_total) AS amount_to_pay, i.status,
+                       i.issue_date, i.due_date, " . RetentionSql::overdueAmount('i', $this->overduePolicy->comparisonOperator()) . " AS amount_to_pay, i.status,
                        c.company_name AS client_company_name,
-                       DATEDIFF(CURDATE(), i.due_date) AS days_overdue
+                       DATEDIFF(CURDATE(), " . RetentionSql::overdueSince('i') . ") AS days_overdue
                   FROM invoices i
                   JOIN clients c ON c.id = i.client_id
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
-                   AND i.status IN ('issued','sent','reminded')
-                   AND i.due_date {$overdueOperator} CURDATE()
-                   AND " . $this->receivableDocTypeSql() . "
-                   AND " . $this->outstandingReceivableSql() . "
+                   AND " . $this->overdueInvoiceSql() . "
                  ORDER BY i.due_date ASC
                  LIMIT 20";
         $stmt = $pdo->prepare($sql);
@@ -728,10 +883,7 @@ final class SummaryAction
                   JOIN clients c ON c.id = i.client_id
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
-                   AND i.status IN ('issued','sent','reminded')
-                   AND i.due_date >= CURDATE()
-                   AND i.invoice_type IN ('invoice','credit_note','tax_document')
-                   AND " . $this->outstandingReceivableSql() . "
+                   AND " . $this->upcomingInvoiceSql() . "
                  ORDER BY i.due_date ASC
                  LIMIT 20";
         $stmt = $pdo->prepare($sql);
@@ -745,21 +897,19 @@ final class SummaryAction
      * Vrací firmu + zakázku (projekt) + tlačítko Výkaz vede na editaci dokladu.
      * @return list<array<string,mixed>>
      */
-    private function draftInvoices(\PDO $pdo, int $sid): array
+    private function draftInvoices(\PDO $pdo, int $sid, bool $includeProjects = true): array
     {
+        $projectColumns = $includeProjects ? 'i.project_id, p.name AS project_name' : 'NULL AS project_id, NULL AS project_name';
+        $projectJoin = $includeProjects ? 'LEFT JOIN projects p ON p.id = i.project_id' : '';
         $sql = "SELECT i.id, i.varsymbol, i.invoice_type, i.client_id, cur.code AS currency,
-                       i.issue_date, i.total_with_vat, i.project_id,
-                       c.company_name AS client_company_name,
-                       p.name AS project_name
+                       i.issue_date, i.total_with_vat, {$projectColumns},
+                       c.company_name AS client_company_name
                   FROM invoices i
                   JOIN clients c ON c.id = i.client_id
                   JOIN currencies cur ON cur.id = i.currency_id
-             LEFT JOIN projects p ON p.id = i.project_id
+             {$projectJoin}
                  WHERE i.supplier_id = ?
-                   AND i.status = 'draft'
-                   -- Koncept daňového dokladu k přijaté platbě (#89) sem nepatří —
-                   -- nemá výkaz práce, vystavuje se z detailu zálohy/platby.
-                   AND i.invoice_type != 'tax_document'
+                   AND " . $this->recentDraftInvoiceSql() . "
                  ORDER BY i.updated_at DESC, i.id DESC
                  LIMIT 24";
         $stmt = $pdo->prepare($sql);
@@ -780,11 +930,9 @@ final class SummaryAction
 
     private function topClients(\PDO $pdo, int $year, int $sid, bool $isVatPayer): array
     {
-        $rev = $this->revenueCol($isVatPayer);
-        // Přepočet na CZK přes i.exchange_rate (CNB k DUZP). CZK řádky multiplier 1.
         // Grupujeme jen po klientovi (ne per currency) — multi-currency klient se neroztrhne
         // a ranking je správný (1000 EUR > 20 000 CZK).
-        $revCzk = CzkAmountExpr::amount($rev, 'i');
+        $revCzk = CzkAmountExpr::issuedRevenue($isVatPayer);
         $sql = "SELECT c.id, c.company_name,
                        SUM($revCzk) AS total_czk,
                        GROUP_CONCAT(DISTINCT cur.code ORDER BY cur.code SEPARATOR ',') AS currencies,
@@ -894,10 +1042,9 @@ final class SummaryAction
      */
     private function topClientsRolling12m(\PDO $pdo, int $sid, bool $isVatPayer): array
     {
-        $rev = $this->revenueCol($isVatPayer);
         // Stejné jako topClients() — CZK přepočet + grupování po klientovi pro správný ranking
         // napříč měnami (1000 EUR > 20 000 CZK).
-        $revCzk = CzkAmountExpr::amount($rev, 'i');
+        $revCzk = CzkAmountExpr::issuedRevenue($isVatPayer);
         $sql = "SELECT c.id, c.company_name,
                        SUM($revCzk) AS total_czk,
                        GROUP_CONCAT(DISTINCT cur.code ORDER BY cur.code SEPARATOR ',') AS currencies,
@@ -1108,20 +1255,24 @@ final class SummaryAction
      */
     private function cashflowForecast(\PDO $pdo, int $sid): array
     {
+        // Pozastávka je samostatná splátka se svou splatností ({@see RetentionSql::trancheJoin()}).
+        $due = RetentionSql::trancheDueDate('i');
+        $amt = RetentionSql::trancheOutstanding('i');
         $sql = "SELECT cur.code AS currency,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS in_30,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS in_60,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 90 DAY) THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS in_90,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) THEN 1 ELSE 0 END) AS count_30,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) THEN 1 ELSE 0 END) AS count_60,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 90 DAY) THEN 1 ELSE 0 END) AS count_90
-                  FROM invoices i
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) THEN {$amt} ELSE 0 END) AS in_30,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) THEN {$amt} ELSE 0 END) AS in_60,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 90 DAY) THEN {$amt} ELSE 0 END) AS in_90,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) THEN 1 ELSE 0 END) AS count_30,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 60 DAY) THEN 1 ELSE 0 END) AS count_60,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 90 DAY) THEN 1 ELSE 0 END) AS count_90
+                  FROM invoices i" . RetentionSql::trancheJoin('i') . "
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
                    AND i.status IN ('issued','sent','reminded')
                    AND i.invoice_type IN ('invoice','credit_note','tax_document')
-                   AND i.due_date >= CURDATE()
+                   AND {$due} >= CURDATE()
                    AND " . $this->outstandingReceivableSql() . "
+                   AND " . RetentionSql::trancheOpen('i') . "
                  GROUP BY cur.code";
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$sid]);
@@ -1146,20 +1297,24 @@ final class SummaryAction
      */
     private function dueBuckets(\PDO $pdo, int $sid): array
     {
+        // Pozastávka je samostatná splátka se svou splatností ({@see RetentionSql::trancheJoin()}).
+        $due = RetentionSql::trancheDueDate('i');
+        $amt = RetentionSql::trancheOutstanding('i');
         $sql = "SELECT cur.code AS currency,
-                       SUM(CASE WHEN i.due_date = CURDATE() THEN 1 ELSE 0 END) AS today_count,
-                       SUM(CASE WHEN i.due_date = CURDATE() THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS today_total,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL (6 - WEEKDAY(CURDATE())) DAY) THEN 1 ELSE 0 END) AS week_count,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL (6 - WEEKDAY(CURDATE())) DAY) THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS week_total,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND LAST_DAY(CURDATE()) THEN 1 ELSE 0 END) AS month_count,
-                       SUM(CASE WHEN i.due_date BETWEEN CURDATE() AND LAST_DAY(CURDATE()) THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS month_total
-                  FROM invoices i
+                       SUM(CASE WHEN {$due} = CURDATE() THEN 1 ELSE 0 END) AS today_count,
+                       SUM(CASE WHEN {$due} = CURDATE() THEN {$amt} ELSE 0 END) AS today_total,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL (6 - WEEKDAY(CURDATE())) DAY) THEN 1 ELSE 0 END) AS week_count,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL (6 - WEEKDAY(CURDATE())) DAY) THEN {$amt} ELSE 0 END) AS week_total,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND LAST_DAY(CURDATE()) THEN 1 ELSE 0 END) AS month_count,
+                       SUM(CASE WHEN {$due} BETWEEN CURDATE() AND LAST_DAY(CURDATE()) THEN {$amt} ELSE 0 END) AS month_total
+                  FROM invoices i" . RetentionSql::trancheJoin('i') . "
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
                    AND i.status IN ('issued','sent','reminded')
                    AND i.invoice_type IN ('invoice','credit_note','tax_document')
-                   AND i.due_date >= CURDATE()
+                   AND {$due} >= CURDATE()
                    AND " . $this->outstandingReceivableSql() . "
+                   AND " . RetentionSql::trancheOpen('i') . "
                  GROUP BY cur.code";
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$sid]);
@@ -1182,23 +1337,27 @@ final class SummaryAction
      */
     private function agingReport(\PDO $pdo, int $sid): array
     {
+        // Pozastávka je samostatná splátka se svou splatností ({@see RetentionSql::trancheJoin()}).
+        $due = RetentionSql::trancheDueDate('i');
+        $amt = RetentionSql::trancheOutstanding('i');
         $sql = "SELECT cur.code AS currency,
-                       SUM(CASE WHEN i.due_date >= CURDATE() THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS current_amt,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 1 AND 30 THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS b1_30,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 31 AND 60 THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS b31_60,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 61 AND 90 THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS b61_90,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) > 90 THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS b90_plus,
-                       SUM(CASE WHEN i.due_date >= CURDATE() THEN 1 ELSE 0 END) AS current_n,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 1 AND 30 THEN 1 ELSE 0 END) AS b1_30_n,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 31 AND 60 THEN 1 ELSE 0 END) AS b31_60_n,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) BETWEEN 61 AND 90 THEN 1 ELSE 0 END) AS b61_90_n,
-                       SUM(CASE WHEN i.due_date < CURDATE() AND DATEDIFF(CURDATE(), i.due_date) > 90 THEN 1 ELSE 0 END) AS b90_plus_n
-                  FROM invoices i
+                       SUM(CASE WHEN ({$due} IS NULL OR {$due} >= CURDATE()) THEN {$amt} ELSE 0 END) AS current_amt,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 1 AND 30 THEN {$amt} ELSE 0 END) AS b1_30,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 31 AND 60 THEN {$amt} ELSE 0 END) AS b31_60,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 61 AND 90 THEN {$amt} ELSE 0 END) AS b61_90,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) > 90 THEN {$amt} ELSE 0 END) AS b90_plus,
+                       SUM(CASE WHEN ({$due} IS NULL OR {$due} >= CURDATE()) THEN 1 ELSE 0 END) AS current_n,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 1 AND 30 THEN 1 ELSE 0 END) AS b1_30_n,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 31 AND 60 THEN 1 ELSE 0 END) AS b31_60_n,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) BETWEEN 61 AND 90 THEN 1 ELSE 0 END) AS b61_90_n,
+                       SUM(CASE WHEN {$due} < CURDATE() AND DATEDIFF(CURDATE(), {$due}) > 90 THEN 1 ELSE 0 END) AS b90_plus_n
+                  FROM invoices i" . RetentionSql::trancheJoin('i') . "
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
                    AND i.status IN ('issued','sent','reminded')
                    AND " . $this->receivableDocTypeSql() . "
                    AND " . $this->outstandingReceivableSql() . "
+                   AND " . RetentionSql::trancheOpen('i') . "
                  GROUP BY cur.code";
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$sid]);
@@ -1363,10 +1522,9 @@ final class SummaryAction
      */
     private function invoiceSizeHistogram(\PDO $pdo, int $sid, bool $isVatPayer): array
     {
-        $rev = $isVatPayer ? 'total_without_vat' : 'total_with_vat';
         // CZK pojistka jako ve zbytku kódu: bez ní by se korunová faktura se zbloudilým
         // `exchange_rate` vynásobila kurzem. Ostatních ~45 kurzových výrazů ji má.
-        $sql = "SELECT " . CzkAmountExpr::amount($rev, 'i') . " AS size_czk
+        $sql = "SELECT " . CzkAmountExpr::issuedRevenue($isVatPayer) . " AS size_czk
                   FROM invoices i
              LEFT JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?

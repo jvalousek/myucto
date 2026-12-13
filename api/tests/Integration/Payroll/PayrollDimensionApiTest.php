@@ -6,7 +6,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollDimensionAction;
 use MyInvoice\Action\Payroll\PayrollEmploymentDimensionAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -33,7 +32,7 @@ final class PayrollDimensionApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         self::assertInstanceOf(ContainerInterface::class, $container);
         $connection = $container->get(Connection::class);
         $dimensionAction = $container->get(PayrollDimensionAction::class);
@@ -167,6 +166,9 @@ final class PayrollDimensionApiTest extends TestCase
         );
         self::assertSame(201, $first->getStatusCode());
         $firstAssignment = $this->row($this->json($first)['dimension'] ?? null);
+        self::assertSame('cost_center', $firstAssignment['dimension_type'] ?? null);
+        self::assertSame('CC-A', $firstAssignment['dimension_code'] ?? null);
+        self::assertSame($ccOne['name'], $firstAssignment['dimension_name'] ?? null);
 
         $overlap = $this->assignmentAction->create(
             $this->request('POST', $this->supplierId)->withParsedBody([

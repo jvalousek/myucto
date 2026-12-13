@@ -75,6 +75,9 @@ final class PayrollComponentDefaults
             'rows' => [
                 ['MZDA_MESICNI', 'Základní měsíční mzda', 'base_wage', 'monetary', 'regular', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['MZDA_HODINOVA', 'Základní hodinová mzda', 'hourly_wage', 'monetary', 'regular', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
+                ['MZDA_HODINOVA_ZAKLAD', 'Mzda za odpracovanou dobu', 'hourly_wage', 'monetary', 'regular', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
+                ['MZDA_DOSAZENA_PRESCAS', 'Dosažená mzda za přesčas', 'hourly_wage', 'monetary', 'regular', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
+                ['DOPLATEK_MINIMALNI_MZDA', 'Doplatek do minimální mzdy', 'hourly_wage', 'monetary', 'regular', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['MZDA_UKOLOVA', 'Úkolová mzda', 'task_wage', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['ODMENA', 'Odměna', 'bonus', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['PREMIE_PRIPLATKY', 'Prémie a příplatky', 'premium', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
@@ -111,6 +114,15 @@ final class PayrollComponentDefaults
                 ['PRIPLATEK_NOCNI', 'Příplatek za noční práci', 'premium', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['PRIPLATEK_VIKEND', 'Příplatek za práci v sobotu a v neděli', 'premium', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['PRIPLATEK_ZTIZENE_PROSTREDI', 'Příplatek za práci ve ztíženém pracovním prostředí', 'premium', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
+                // Odměna za pracovní pohotovost (§ 140 ZP). Není mzdou za práci
+                // ani příplatkem § 114 až § 118, proto druh `allowance` a v JMHZ
+                // vlastní atribut 10343 mimo mzdu zúčtovanou 10328. Zdaňuje se,
+                // je vyměřovacím základem obou pojistných a podléhá exekučním
+                // srážkám jako příjem postavený naroveň mzdě
+                // ({@see \MyInvoice\Service\Payroll\Garnishment\GarnishableIncomeKind::StandbyRemuneration}).
+                // Průměrný výdělek ji zahrnuje stejně jako příplatky; kdo to má
+                // sjednané jinak, přeřadí to na složce.
+                ['ODMENA_POHOTOVOST', 'Odměna za pracovní pohotovost', 'allowance', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['PROVIZE', 'Provize', 'commission', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['NAHRADA_MZDY', 'Náhrada mzdy', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
                 // Dovolená není odpracovaná doba ani část základní mzdy: za dobu
@@ -129,15 +141,60 @@ final class PayrollComponentDefaults
                 // odpracovanou dobou není; zahrnout ji by znamenalo počítat
                 // průměr z průměru.
                 ['NAHRADA_MZDY_DOVOLENA', 'Náhrada mzdy za dovolenou', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
-                // Náhrada mzdy při DPN je zákonem osvobozená a není vyměřovacím
-                // základem pojistného. JMHZ a exekuční model zůstávají shodné
+                // Proplacená nebo vrácená náhrada za dovolenou zadaná částkou,
+                // mimo čerpání z knihy dovolené (převod z jiného programu, PAMICA
+                // J07/J10). Vrácení (§ 147 odst. 1 písm. e) ZP) je záporná částka
+                // běžného měsíce ({@see \MyInvoice\Service\Payroll\Absence\VacationCompensationReturn}).
+                // Klasifikace i kolonka 10338 jako u náhrady za dovolenou.
+                ['NAHRADA_MZDY_DOVOLENA_VYROVNANI', 'Proplacená / vrácená náhrada za dovolenou', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                // Náhrady mzdy s vlastní kolonkou měsíčního hlášení: za svátek
+                // (§ 115 odst. 3 ZP, 10339), při překážkách na straně
+                // zaměstnavatele (§ 207 až § 210 ZP, 10340) a na straně
+                // zaměstnance (§ 191 až § 206 ZP kromě DPN, 10341). Obecná
+                // NAHRADA_MZDY je nerozliší, takže se dosud vykazovaly jen
+                // v úhrnu 10337 a detail zůstával prázdný. Klasifikace je shodná
+                // s obecnou náhradou mzdy.
+                ['NAHRADA_MZDY_SVATEK', 'Náhrada mzdy za svátek', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                ['NAHRADA_MZDY_VOLNO_ZA_SVATEK', 'Náhrada mzdy za náhradní volno za svátek', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                ['NAHRADA_MZDY_PREKAZKY_ZAMESTNAVATEL', 'Náhrada mzdy při překážkách na straně zaměstnavatele', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                ['NAHRADA_MZDY_PREKAZKY_ZAMESTNANEC', 'Náhrada mzdy při překážkách na straně zaměstnance', 'compensation', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                // Náhrada mzdy při DPN a karanténě je od daně OSVOBOZENÁ podle
+                // § 6 odst. 9 písm. p) ZDP (do 31. 12. 2023 písm. t), viz NSS
+                // 6 Ads 216/2023), a to do výše minimálního nároku § 192 odst. 2
+                // ZP. Není to omyl, ač se to tak čte: zdanit by ji znamenalo
+                // přeplatit daň. Jen nadstandardní část podle § 192 odst. 3 ZP
+                // je zdanitelná, proto ji ruční vstup na tuhle složku nepustí
+                // ({@see \MyInvoice\Repository\Payroll\PayrollInputRepository}).
+                // Osvobozený příjem není vyměřovacím základem pojistného (§ 5
+                // odst. 1 z. č. 589/1992 Sb., § 3 odst. 1 z. č. 592/1992 Sb.).
+                // JMHZ a exekuční model zůstávají shodné
                 // s obecnou náhradou mzdy; jejich odlišný režim by vyžadoval
                 // samostatné zákonné pravidlo, které tento katalog neodhaduje.
                 ['NAHRADA_MZDY_DPN', 'Náhrada mzdy při DPN', 'compensation', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'included', 'included', 'included', null, 'statutory_exempt'],
                 ['ODSTUPNE', 'Odstupné', 'severance', 'monetary', 'one_off', 'included', 'excluded', 'excluded', 'excluded', 'included', 'included', 'included', null, null],
+                // Jednorázová náhrada při skončení pracovního poměru pro
+                // pracovní úraz nebo nemoc z povolání (§ 271ca ZP, 12× průměr).
+                // Daň ANO: § 4 odst. 1 písm. d) bod 6 ZDP ji z osvobození
+                // náhrad výslovně vylučuje, je to příjem podle § 6. Pojistné NE:
+                // náhrada škody podle zákoníku práce není vyměřovacím základem
+                // (§ 5 odst. 2 písm. a) z. č. 589/1992 Sb., § 3 odst. 2 písm. a)
+                // z. č. 592/1992 Sb.). Průměrný výdělek NE (není to mzda za práci).
+                // Srážkám podléhá jako „obdobné plnění poskytnuté v souvislosti
+                // se skončením" (§ 299 odst. 1 písm. g) o. s. ř.), proto druh
+                // `severance` — srážky se z ní počítají po násobcích stejně jako
+                // z odstupného. V JMHZ patří do úhrnu zúčtovaného příjmu, ne do
+                // rozpadu mzdy; zařazení je stejně jako u odstupného na účetní.
+                ['NAHRADA_271CA', 'Jednorázová náhrada při skončení (§ 271ca ZP)', 'severance', 'monetary', 'one_off', 'included', 'excluded', 'excluded', 'excluded', 'included', 'included', 'included', null, null],
                 ['NAHRADA_KONKURENCNI_DOLOZKA', 'Náhrada za konkurenční doložku', 'competitive_clause', 'monetary', 'one_off', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', null, null],
                 ['DOPLATEK_MZDY', 'Doplatek mzdy za minulé období', 'backpay', 'monetary', 'one_off', 'included', 'included', 'included', 'included', 'included', 'included', 'included', null, null],
                 ['NEPENEZNI_PRIJEM', 'Nepeněžní příjem', 'non_cash', 'non_monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                // Zdanitelná část závodního stravování: hodnota jídla nad osvobozený limit
+                // § 6 odst. 9 písm. b) ZDP. Klasifikace je shodná s obecným nepeněžním
+                // příjmem (zdaňuje se, vstupuje do obou vyměřovacích základů, nevyplácí se),
+                // ale má vlastní kód, aby mohla mít výchozí zařazení do JMHZ. Obecný
+                // NEPENEZNI_PRIJEM ho mít nesmí: nese i plnění, která do úhrnu zúčtované
+                // mzdy nepatří, a default by je tam tiše přidal všem firmám.
+                ['STRAVOVANI_ZDANITELNE', 'Zdanitelná část stravování', 'non_cash', 'non_monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
                 // § 6 odst. 9 písm. b) ZDP. Limit je ZA SMĚNU (70 % horní hranice
                 // stravného za cestu 5 až 12 hodin), ne za rok — roční strop složky
                 // ho nevyjádří, proto ho drží koš `meal_per_shift`: ruleset dá
@@ -156,6 +213,26 @@ final class PayrollComponentDefaults
                 // a {@see PayrollExemptionBasis::NotSubjectToTax}) a do 10286
                 // se nezapočítává.
                 ['PRISPEVEK_STRAVOVANI', 'Příspěvek na stravování', 'benefit_meal', 'monetary', 'regular', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'included', 'included', 'meal_per_shift', 'periodic_benefit_limit'],
+                // Příspěvek na stravování převzatý z jiného mzdového programu (PAMICA
+                // Z21 „Stravenkový paušál"), rozdělený už ZDROJEM na osvobozenou část
+                // a nadlimitní část. Limit za směnu tam spočítal program, který směny
+                // evidoval; MyÚčto je u měsíce převzatého souhrnem nemá
+                // ({@see PayrollMealShiftEvidenceService} by z prázdné docházky
+                // spočítal nula nároků a zdanil celý příspěvek). Proto vlastní
+                // jednorázová složka bez koše: osvobozená část je tu už doložená
+                // rozpadem zdroje, stejně jako CESTOVNI_NAHRADA_LIMIT nese rozpad
+                // vyúčtování cesty. Podklad `statutory_exempt` = § 6 odst. 9 ZDP,
+                // nic se nedopočítává. Ruční vstup ji nezaloží
+                // ({@see \MyInvoice\Repository\Payroll\PayrollInputRepository}),
+                // jinak by obešla limit za směnu.
+                // JMHZ: do 10286 i 10289 jako PRISPEVEK_STRAVOVANI, bez kolonky v rozpadu.
+                ['PRISPEVEK_STRAVOVANI_PREVZATY', 'Příspěvek na stravování - osvobozená část', 'benefit_meal', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'included', 'included', null, 'statutory_exempt'],
+                // Peněžitý příspěvek na stravování nad limit § 6 odst. 9 písm. b) ZDP
+                // (a příspěvek poskytnutý bez osvobození, PAMICA Z21a): běžný zdanitelný
+                // příjem a vyměřovací základ obou pojistných. Na rozdíl od
+                // STRAVOVANI_ZDANITELNE se vyplácí, proto `monetary`. Průměrný výdělek
+                // ani tady nezahrnuje, stejně jako osvobozenou část.
+                ['PRISPEVEK_STRAVOVANI_ZDANITELNY', 'Příspěvek na stravování - zdanitelná část', 'benefit_meal', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
                 // § 6 odst. 9 písm. i) ZDP — hodnota přechodného ubytování do
                 // 3 500 Kč měsíčně. Osvobozeno je jen NEPENĚŽNÍ plnění, jen mimo
                 // pracovní cestu a jen tehdy, není-li obec přechodného ubytování
@@ -170,12 +247,28 @@ final class PayrollComponentDefaults
                 // (1 % / 0,5 % / 0,25 % vstupní ceny měsíčně), ne osvobozený
                 // benefit — žádný roční strop osvobození neexistuje.
                 ['SOUKROME_VOZIDLO', 'Soukromé užití vozidla', 'benefit_vehicle', 'non_monetary', 'regular', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
-                ['PRISPEVEK_PENZE_ZIVOTNI', 'Příspěvek na penzijní a životní produkty', 'benefit_pension', 'monetary', 'regular', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', 'old_age_savings', null],
+                // Příspěvek zaměstnavatele na penzijní a životní produkty se
+                // ZAMĚSTNANCI NEVYPLÁCÍ: § 6 odst. 9 písm. m) ZDP osvobozuje
+                // „příjem v podobě příspěvku uhrazeného zaměstnavatelem na daňově
+                // podporované produkty spoření na stáří jeho zaměstnance nebo na
+                // daňově podporované pojištění dlouhodobé péče, jehož pojistníkem
+                // je jeho zaměstnanec, do úhrnné výše 50000 Kč ročně“. Plnění jde
+                // penzijní společnosti nebo pojišťovně, proto `non_monetary`
+                // (stejně jako PRISPEVEK_RIZIKOVE_SPORENI): do čisté mzdy
+                // k výplatě nevstupuje a nadlimitní část se zdaní a pojistí
+                // z peněžní mzdy. Jako `monetary` se příspěvek přičetl k výplatě
+                // a zaměstnanec ho dostal na účet. Zaúčtování nákladu a závazku
+                // vůči instituci určuje předkontace složky; bez ní je složka
+                // účetně neutrální a náklad vzniká platbou instituci.
+                ['PRISPEVEK_PENZE_ZIVOTNI', 'Příspěvek na penzijní a životní produkty', 'benefit_pension', 'non_monetary', 'regular', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', 'old_age_savings', null],
                 // § 6 odst. 9 písm. m) ZDP sdílí 50 000 Kč s příspěvkem na produkty
                 // spoření na stáří, ale jde-li o jinou formu podpory dlouhodobé péče
                 // než pojištění, spadá jinam. Zařazení tenhle číselník neurčí, takže
                 // limit zůstává prázdný a vyplní ho účetní.
-                ['PRISPEVEK_DLOUHODOBA_PECE', 'Příspěvek na dlouhodobou péči', 'benefit_care', 'monetary', 'regular', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', null, null],
+                // Nepeněžní ze stejného důvodu jako příspěvek na penzijní produkty:
+                // výchozí zařazení do JMHZ je 10418 (pojištění dlouhodobé péče)
+                // a pojistné platí zaměstnavatel pojišťovně.
+                ['PRISPEVEK_DLOUHODOBA_PECE', 'Příspěvek na dlouhodobou péči', 'benefit_care', 'non_monetary', 'regular', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', null, null],
                 // Vzdělávání má DVA různé režimy: odborný rozvoj související
                 // s předmětem činnosti zaměstnavatele je podle § 6 odst. 9 písm. a)
                 // ZDP osvobozený BEZ limitu, ostatní vzdělávání spadá pod strop
@@ -197,6 +290,65 @@ final class PayrollComponentDefaults
                 // zdanitelný příjem ze závislé činnosti a vstupuje do vyměřovacích základů.
                 ['CESTOVNI_NAHRADA_LIMIT', 'Cestovní náhrada do zákonného limitu', 'travel_reimbursement', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'excluded', 'included', null, 'not_subject_to_tax'],
                 ['CESTOVNI_NAHRADA_NADLIMIT', 'Nadlimitní cestovní náhrada', 'travel_reimbursement', 'monetary', 'one_off', 'included', 'included', 'included', 'excluded', 'included', 'included', 'included', null, null],
+                // Odpočet poskytnuté zálohy při vyúčtování cesty (§ 183 ZP) —
+                // ZÁPORNÁ částka. Záloha není příjem ani jeho snížení: nesmí
+                // pohnout žádným základem ani výkazem, jen výplatou. Proto je
+                // všude `excluded` a daňově stojí vedle nezdaněné náhrady, proti
+                // které se započítává. Účetní protiúčet (pohledávka za
+                // zaměstnancem, 335) doplní mzdový můstek podle kódu složky.
+                ['CESTOVNI_NAHRADA_ZALOHA', 'Odpočet zálohy na pracovní cestu', 'travel_reimbursement', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'excluded', 'excluded', null, 'not_subject_to_tax'],
+                // Náhrada výdajů převzatá z jiného mzdového programu (PAMICA „Náhrada
+                // nezdaněná"), kterou zdroj vyplatil nad čistou mzdu jako plnění, které
+                // není předmětem daně (§ 6 odst. 7 ZDP): mimo hrubou mzdu, vyměřovací
+                // základy i úhrny JMHZ 10286 a 10289, stejně jako přijatá hlášení zdroje.
+                // Jaký výdaj nahrazuje (opotřebení nářadí, práce z domova, cesta), export
+                // nevede; posouzení udělal zdrojový program. Druh `other`, ne cestovní
+                // náhrada, ať se neúčtuje jako cestovné. Ruční vstup ji nezaloží
+                // ({@see \MyInvoice\Repository\Payroll\PayrollInputRepository}): vlastní
+                // náhrady výdajů jdou přes cestovní náhrady, kde se limit dokládá.
+                ['NAHRADA_VYDAJU_PREVZATA', 'Náhrada výdajů nepodléhající dani - převzatá', 'other', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'excluded', 'included', null, 'not_subject_to_tax'],
+            ],
+        ],
+        // ── Zákon č. 180/2026 Sb. (novela ZDP), účinnost 1. 1. 2027 ─────────────
+        //
+        // Změnilo se právo, proto NOVÁ VERZE (viz hlavička). Kódy, které tu nejsou,
+        // platí dál ve verzi 2026. Verze se založí až s rulesetem daně z příjmů
+        // 2027, který zná limit koše rekreace — do té doby ji {@see versions()}
+        // přeskočí celou.
+        [
+            'valid_from' => '2027-01-01',
+            'rows' => [
+                // § 6 odst. 9 písm. d) bod 2 od 2027 BEZ limitu. Rekreace a zájezd
+                // z bodu vypadly do bodu 3 s vlastním limitem, proto se složka
+                // přejmenovává: rekreaci sem zařadit nelze.
+                ['REKREACE_VOLNY_CAS', 'Volnočasový benefit (kultura, sport, knihy, předškolní zařízení)', 'benefit_recreation', 'non_monetary', 'one_off', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', 'non_cash_leisure', null],
+                // § 6 odst. 9 písm. d) bod 3 — rekreace a zájezd, 20 000 Kč za
+                // zdaňovací období. Podmínky formy a zdroje plnění (nepeněžní, FKSP,
+                // sociální fond, zisk po zdanění, nedaňový náklad) aplikace z dat
+                // nepozná, proto stejně jako bod 1 a 2 ruční posouzení.
+                ['REKREACE_ZAJEZD', 'Rekreace a zájezd', 'benefit_recreation', 'non_monetary', 'one_off', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', 'recreation', null],
+                // § 6 odst. 9 písm. d) bod 4 — příspěvek na osobní asistenci,
+                // pečovatelskou službu, tísňovou péči, odlehčovací službu, ranou péči,
+                // centrum denních služeb nebo denní stacionář, jsou-li komunitního
+                // charakteru a poskytované na základě oprávnění podle zákona
+                // o sociálních službách. Bez limitu; podmínky posoudí účetní.
+                ['KOMUNITNI_SOCIALNI_SLUZBY', 'Příspěvek na komunitní sociální služby', 'benefit_care', 'non_monetary', 'one_off', 'manual_review', 'manual_review', 'manual_review', 'excluded', 'manual_review', 'manual_review', 'included', null, null],
+                // § 6 odst. 7 písm. f) — plnění v rámci péče o zdraví zaměstnanců
+                // v rozsahu přílohy č. 4 ZDP „se nepovažuje za příjem a není
+                // předmětem daně". Není tedy ani vyměřovacím základem pojistného
+                // (§ 5 odst. 1 z. č. 589/1992 Sb., § 3 odst. 1 z. č. 592/1992 Sb.)
+                // a do JMHZ nepatří, stejně jako CESTOVNI_NAHRADA_LIMIT. Limit nemá.
+                ['PECE_O_ZDRAVI_PRILOHA4', 'Péče o zdraví zaměstnanců (příloha č. 4 ZDP)', 'benefit_health', 'non_monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'excluded', 'included', null, 'not_subject_to_tax'],
+                // § 6 odst. 9 písm. g) a odst. 19 — spropitné ze stravovacích
+                // služeb, které zaměstnanci vyplácí zaměstnavatel (je jeho plátcem).
+                // Osvobozené za měsíc do podílu 7 % tržeb ze stravovacích služeb
+                // (koš `food_service_tips`, strop z evidence firmy); nadlimitní část
+                // odbaví složka `.nadlimit` jako běžný zdanitelný příjem a vyměřovací
+                // základ. Mzdou podle § 109 ZP není (plnění od hosta, ne odměna za
+                // práci od zaměstnavatele), proto mimo průměrný výdělek; srážky ze
+                // mzdy ze stejného důvodu jako u příspěvku na stravování ne. Do JMHZ
+                // patří jako osvobozený příjem ze závislé činnosti.
+                ['SPROPITNE', 'Spropitné ze stravovacích služeb', 'other', 'monetary', 'one_off', 'exempt', 'excluded', 'excluded', 'excluded', 'excluded', 'included', 'included', 'food_service_tips', 'periodic_benefit_limit'],
             ],
         ],
     ];
@@ -230,6 +382,68 @@ final class PayrollComponentDefaults
         }
 
         return array_keys($codes);
+    }
+
+    /**
+     * Druh, četnost a daňové zacházení výchozí složky podle poslední verze, nebo
+     * `null`, když kód do výchozího číselníku nepatří. Pro volající, kteří složku
+     * jen pojmenují (profil importu) a zakládá ji číselník sám.
+     *
+     * @return array{component_kind:string, frequency_kind:string, tax_treatment:string, jmhz_treatment:string}|null
+     */
+    public static function classification(string $code): ?array
+    {
+        $found = null;
+        foreach (self::VERSIONS as $version) {
+            foreach ($version['rows'] as $row) {
+                if ($row[0] === $code) {
+                    $found = ['component_kind' => $row[2], 'frequency_kind' => $row[4], 'tax_treatment' => $row[5], 'jmhz_treatment' => $row[10]];
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Klasifikace výchozí složky podle poslední verze ve tvaru definice složky, nebo
+     * `null`, když kód do výchozího číselníku nepatří. Pro import, který složku
+     * zakládá k dřívějšímu dni, než od kdy výchozí číselník platí (převod staršího
+     * roku): bez ní by ji založil s obecným zdanitelným zacházením.
+     *
+     * @return array<string,?string>|null
+     */
+    public static function template(string $code): ?array
+    {
+        $found = null;
+        foreach (self::VERSIONS as $version) {
+            foreach ($version['rows'] as $row) {
+                if ($row[0] === $code) {
+                    $found = $row;
+                }
+            }
+        }
+        if ($found === null) {
+            return null;
+        }
+
+        return [
+            'name' => $found[1],
+            'component_kind' => $found[2],
+            'value_kind' => $found[3],
+            'frequency_kind' => $found[4],
+            'tax_treatment' => $found[5],
+            'social_participation_treatment' => $found[6],
+            'social_treatment' => $found[6],
+            'health_participation_treatment' => $found[7],
+            'health_treatment' => $found[7],
+            'average_earning_treatment' => $found[8],
+            'enforcement_treatment' => $found[9],
+            'jmhz_treatment' => $found[10],
+            'statistics_treatment' => $found[11],
+            'exemption_basket' => $found[12],
+            'exemption_basis' => $found[13],
+        ];
     }
 
     /**
@@ -327,9 +541,21 @@ final class PayrollComponentDefaults
                 "Zákonný koš osvobození {$value} neexistuje.",
             );
         }
-        $limit = $this->rulesets
-            ->forDate(PayrollRulesetDomain::IncomeTax, $validFrom)
-            ->parameter($basket->rulesetKey())
+        $year = (int) substr($validFrom, 0, 4);
+        if (!$basket->existsIn($year)) {
+            throw new PayrollRulesetException(
+                "Zákonný koš osvobození {$value} pro rok {$year} neexistuje.",
+            );
+        }
+        // Ruleset roku musí existovat vždy; bez číselného limitu (§ 6 odst. 9
+        // písm. d) bod 2 od 2027) v něm ale není co ověřovat.
+        $incomeTax = $this->rulesets->forDate(PayrollRulesetDomain::IncomeTax, $validFrom);
+        $key = $basket->rulesetKey();
+        if ($key === null || $basket->isUnlimited($year)) {
+            return $basket;
+        }
+        $limit = $incomeTax
+            ->parameter($key)
             ->value;
         if (!is_int($limit)) {
             throw new PayrollRulesetException(

@@ -10,7 +10,13 @@ use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\ClientEmailContactRepository;
 use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\ClientRepository;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\AdvancePaidAccount;
+use MyInvoice\Service\Accounting\PartnerSettlementAccount;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Ares\ClientBankAccountRegistrySynchronizer;
+use MyInvoice\Service\Client\ClientDisplayName;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Stock\StockException;
@@ -29,6 +35,8 @@ final class CreateClientAction
         private readonly ClientBankAccountRepository $bankAccounts,
         private readonly ClientBankAccountRegistrySynchronizer $bankAccountRegistry,
         private readonly StockPriceLevelService $priceLevels,
+        private readonly AdvancePaidAccount $advanceAccounts,
+        private readonly PartnerSettlementAccount $settlementAccounts,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
@@ -51,6 +59,7 @@ final class CreateClientAction
         if (!empty($errors)) {
             return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $errors]);
         }
+        $body = ClientDisplayName::fill($body);
         // Cenová hladina (1833) jen když ji tělo obsahuje; ověřit PŘED založením karty.
         $priceLevelId = null;
         if (array_key_exists('price_level_id', $body)) {
@@ -61,6 +70,32 @@ final class CreateClientAction
             }
         }
         try {
+            $advanceAccounts = array_filter(
+                $this->advanceAccounts->vendorSettingsFromBody($supplierId, $body),
+                static fn (?string $code): bool => $code !== null,
+            );
+        } catch (PostingException $e) {
+            return UpdateClientAction::accountError($response, $e);
+        }
+        if ($advanceAccounts !== [] && !RequestAuthorization::allows($request, 'accounting', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403, [
+                'fields' => array_fill_keys(array_keys($advanceAccounts), ['Účty záloh na kartě dodavatele mění jen účetní.']),
+            ]);
+        }
+        try {
+            $settlementAccounts = array_filter(
+                $this->settlementAccounts->partnerSettingsFromBody($supplierId, $body),
+                static fn (?string $code): bool => $code !== null,
+            );
+        } catch (PostingException $e) {
+            return UpdateClientAction::accountError($response, $e);
+        }
+        if ($settlementAccounts !== [] && !RequestAuthorization::allows($request, 'accounting', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403, [
+                'fields' => array_fill_keys(array_keys($settlementAccounts), [UpdateClientAction::SETTLEMENT_FORBIDDEN]),
+            ]);
+        }
+        try {
             $id = $this->repo->create($body, $supplierId);
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'integrity_violation', $e->getMessage(), 400);
@@ -68,6 +103,8 @@ final class CreateClientAction
         if ($priceLevelId !== null) {
             $this->repo->setPriceLevel($id, $supplierId, $priceLevelId);
         }
+        $this->repo->setAdvancePaidAccounts($id, $supplierId, $advanceAccounts);
+        $this->repo->setPartnerSettlementAccounts($id, $supplierId, $settlementAccounts);
 
         // E-mailové kontakty dle účelu (#86) — replace-all, validuje repo.
         if (isset($body['email_contacts']) && is_array($body['email_contacts'])) {

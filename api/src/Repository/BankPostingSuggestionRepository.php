@@ -4,10 +4,17 @@ declare(strict_types=1);
 
 namespace MyInvoice\Repository;
 
+use MyInvoice\Service\Ai\AiConfidence;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\DbErrorLogger;
 use MyInvoice\Service\Bank\BankTransactionPostingScope;
+use MyInvoice\Service\Bank\BankTransactionSort;
+use MyInvoice\Service\Bank\NonInvoiceBankTransactionScope;
+use MyInvoice\Service\Bank\OtherItemPaymentMatchReader;
 use MyInvoice\Service\Bank\PurchasePaymentMatchReader;
+use MyInvoice\Service\Bank\StatementAccountLabel;
+use MyInvoice\Service\DocumentList\DocumentListInsights;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use PDO;
 use PDOException;
 
@@ -26,7 +33,7 @@ final class BankPostingSuggestionRepository
     private const COLS = 'id, supplier_id, bank_transaction_id, rule_id, source, debit_account_code,
         credit_account_code, amount, description, status, note, journal_entry_id, reviewed_by,
         reviewed_at, confidence, detector, operation_type, tax_advance_schedule_id,
-        ai_reasoning, ai_model, ai_provider, ai_prompt_version, batch_id,
+        ai_reasoning, ai_model, ai_provider, ai_prompt_version, ai_raw_confidence, batch_id,
         snoozed_until, snooze_reason, snoozed_by, created_at';
 
     public function __construct(private readonly Connection $db) {}
@@ -52,8 +59,8 @@ final class BankPostingSuggestionRepository
                     (supplier_id, bank_transaction_id, rule_id, source, debit_account_code,
                      credit_account_code, amount, description, status, note, confidence, detector,
                      operation_type, tax_advance_schedule_id, ai_reasoning, ai_model,
-                     ai_provider, ai_prompt_version)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                     ai_provider, ai_prompt_version, ai_raw_confidence)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             )->execute([
                 $data['supplier_id'],
                 $data['bank_transaction_id'],
@@ -73,6 +80,7 @@ final class BankPostingSuggestionRepository
                 $data['ai_model'] ?? null,
                 $data['ai_provider'] ?? null,
                 $data['ai_prompt_version'] ?? null,
+                $data['ai_raw_confidence'] ?? null,
             ]));
             return ['id' => (int) $pdo->lastInsertId(), 'created' => true];
         } catch (PDOException $e) {
@@ -559,9 +567,19 @@ final class BankPostingSuggestionRepository
      *
      * @return array{items:list<array<string,mixed>>, total:int}
      */
-    public function paginate(int $supplierId, string $status, ?string $account, int $limit, int $offset): array
+    public function paginate(int $supplierId, string $status, ?string $account, int $limit, int $offset, ?string $aiBand = null): array
     {
         $where = ['s.supplier_id = ?'];
+        // Pásmo AI návrhu: „review" = KNN/LLM návrh pod prahem návrhu (ke kontrole),
+        // „confident" = vše ostatní. Surová jistota chybí jen u starých řádků, ty se
+        // dopočítají ze škálované.
+        $reviewSql = 's.source IN ("knn","llm") AND COALESCE(s.ai_raw_confidence, s.confidence / '
+            . AiConfidence::STORED_CAP . ', 0) < ' . AiConfidence::SUGGEST_RAW;
+        if ($aiBand === 'review') {
+            $where[] = $reviewSql;
+        } elseif ($aiBand === 'confident') {
+            $where[] = 'NOT (' . $reviewSql . ')';
+        }
         $params = [$supplierId];
         if ($status === 'needs_input') {
             $where[] = 's.status IN ("needs_input","blocked")';
@@ -588,7 +606,7 @@ final class BankPostingSuggestionRepository
         $sql = "SELECT s.id, s.source, s.rule_id, s.debit_account_code, s.credit_account_code,
                        s.amount, s.status, s.note, s.journal_entry_id, s.confidence, s.detector,
                        s.operation_type, s.tax_advance_schedule_id, s.ai_reasoning, s.ai_model,
-                       s.ai_provider, s.ai_prompt_version, s.created_at,
+                       s.ai_provider, s.ai_prompt_version, s.ai_raw_confidence, s.created_at,
                        bt.id AS tx_id, bt.posted_at AS tx_posted_at, bt.amount AS tx_amount, bt.currency AS tx_currency,
                        bt.counterparty_account, bt.counterparty_bank, bt.counterparty_name, bt.description AS tx_description,
                        bt.variable_symbol, bt.constant_symbol, bt.specific_symbol,
@@ -657,6 +675,12 @@ final class BankPostingSuggestionRepository
                 'ai_model'             => $r['ai_model'] === null ? null : (string) $r['ai_model'],
                 'ai_provider'          => $r['ai_provider'] === null ? null : (string) $r['ai_provider'],
                 'ai_prompt_version'    => $r['ai_prompt_version'] === null ? null : (string) $r['ai_prompt_version'],
+                'ai_raw_confidence'    => $r['ai_raw_confidence'] === null ? null : (float) $r['ai_raw_confidence'],
+                'ai_confidence_band'   => in_array((string) $r['source'], self::AI_SOURCES, true)
+                    ? AiConfidence::band($r['ai_raw_confidence'] !== null
+                        ? (float) $r['ai_raw_confidence']
+                        : ($r['confidence'] === null ? null : (float) $r['confidence'] / AiConfidence::STORED_CAP))
+                    : null,
                 'journal_entry_id'    => $r['journal_entry_id'] === null ? null : (int) $r['journal_entry_id'],
                 'document_no'         => $r['document_no'] === null ? null : (string) $r['document_no'],
                 'period_closed'       => (bool) $r['period_closed'],
@@ -682,57 +706,26 @@ final class BankPostingSuggestionRepository
      * @return array{items:list<array<string,mixed>>, total:int}
      */
     /**
-     * @param array{year?:?int, q?:?string, scope?:string, account?:?string} $filters
-     *   year    — kalendářní rok pohybu (NULL = všechny),
-     *   q       — fulltext přes protistranu, VS, popis a číslo účtu,
-     *   scope   — 'unposted' (výchozí, jen nezaúčtované) | 'all' (všechny pohyby na všech účtech).
-     *   account — náš zdrojový účet (bs.account_number, normalizováno stejně jako u BankStatementAction::list).
+     * @param array{year?:?int, q?:?string, scope?:string, status?:?string, account?:?string, sort?:?string, direction?:?string} $filters
+     *   year      — kalendářní rok pohybu (NULL = všechny),
+     *   q         — fulltext přes protistranu, VS, popis a číslo účtu,
+     *   scope     — 'unposted' (výchozí, jen nezaúčtované) | 'all' (všechny pohyby na všech účtech).
+     *   status    — stav spárování v scope 'all'; nespárované vynechávají vyřízené pohyby bez faktury.
+     *   account   — náš zdrojový účet (bs.account_number, normalizováno stejně jako u BankStatementAction::list).
+     *   sort      — sloupec řazení z whitelistu {@see BankTransactionSort::KEYS} (jinak datum),
+     *   direction — asc | desc (výchozí desc, nejnovější nahoře).
+     *   id        — jediný pohyb (detail `GET /bank-transactions/{id}`).
      */
     public function paginateUnposted(int $supplierId, int $limit, int $offset, array $filters = []): array
     {
-        $unpostedOnly = ($filters['scope'] ?? 'unposted') !== 'all';
-        $scopeSql = "bt.source = 'statement'
-            AND bt.match_status <> 'ignored'"
-            . ($unpostedOnly ? "
-            AND NOT " . BankTransactionPostingScope::existsSql($supplierId, 'bt.id') : '') . "
-            AND (
-                " . BankStatementOwnershipResolver::sql() . "
-                OR EXISTS (SELECT 1 FROM invoice_payments ip
-                            WHERE ip.supplier_id = ? AND ip.bank_transaction_id = bt.id)
-                OR EXISTS (SELECT 1 FROM payment_matches pm
-                            WHERE pm.supplier_id = ? AND pm.bank_transaction_id = bt.id)
-                OR EXISTS (SELECT 1 FROM invoices i
-                            WHERE i.supplier_id = ? AND i.id = bt.matched_invoice_id)
-            )";
-        // SEC-01: vlastnictví výpisu rozhoduje bs.supplier_id (legacy NULL jen při
-        // jednoznačném vlastníkovi účtu), ne pouhá shoda čísla účtu.
-        $scopeParams = BankStatementOwnershipResolver::params($supplierId);
-        array_push($scopeParams, $supplierId, $supplierId, $supplierId);
-
-        $year = isset($filters['year']) && (int) $filters['year'] > 0 ? (int) $filters['year'] : null;
-        if ($year !== null) {
-            $scopeSql .= ' AND YEAR(bt.posted_at) = ?';
-            $scopeParams[] = $year;
-        }
-        $account = isset($filters['account']) ? trim((string) $filters['account']) : '';
-        if ($account !== '') {
-            $scopeSql .= " AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''), '[^0-9]', ''))
-                              = TRIM(LEADING '0' FROM REGEXP_REPLACE(?, '[^0-9]', ''))";
-            $scopeParams[] = $account;
-        }
-        $q = isset($filters['q']) ? trim((string) $filters['q']) : '';
-        if ($q !== '') {
-            // Escape wildcardů, ať uživatelský vstup nedělá slow-query ani nečekanou shodu.
-            $like = '%' . addcslashes($q, '%_\\') . '%';
-            $digits = preg_replace('/\D/', '', $q) ?? '';
-            $scopeSql .= " AND (bt.counterparty_name LIKE ? OR bt.description LIKE ?
-                             OR bt.counterparty_account LIKE ? OR bt.variable_symbol LIKE ?"
-                . ($digits !== '' ? " OR REPLACE(CAST(ABS(bt.amount) AS CHAR), '.00', '') = ?" : '') . ')';
-            array_push($scopeParams, $like, $like, $like, $like);
-            if ($digits !== '') {
-                $scopeParams[] = $digits;
-            }
-        }
+        [$scopeSql, $scopeParams] = $this->movementScope($supplierId, $filters);
+        $sort = BankTransactionSort::fromQuery(
+            ['sort' => $filters['sort'] ?? null, 'direction' => $filters['direction'] ?? null],
+            BankTransactionSort::KEYS,
+            'posted_at',
+            'desc',
+        );
+        $orderBy = BankTransactionSort::orderBySql($sort['key'], $sort['dir'], $supplierId);
         $pdo = $this->db->pdo();
 
         $countStmt = $pdo->prepare(
@@ -743,9 +736,47 @@ final class BankPostingSuggestionRepository
         );
         $countStmt->execute($scopeParams);
         $total = (int) $countStmt->fetchColumn();
-        if ($limit === 0 || $total === 0) {
-            return ['items' => [], 'total' => $total];
+        $insights = [];
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            $data = DocumentListInsights::read($pdo, $documentQuery,
+                'bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id', $scopeSql, $scopeParams);
+            if ($data !== []) $insights = ['insights' => $data];
         }
+        if ($limit === 0 || $total === 0) {
+            return ['items' => [], 'total' => $total] + $insights;
+        }
+
+        // Spárovaná přijatá faktura = nejstarší párování pohybu. Korelované MIN jde po
+        // idx_pm_tx jen pro řádky, které dotaz čte; odvozená tabulka s GROUP BY dřív
+        // seskupovala celé payment_matches instance při každém požadavku.
+        $purchaseJoins = "LEFT JOIN payment_matches pm
+                 ON pm.id = (SELECT MIN(pmx.id) FROM payment_matches pmx WHERE pmx.bank_transaction_id = bt.id)
+          LEFT JOIN purchase_invoices p ON p.id = pm.purchase_invoice_id AND p.supplier_id = {$supplierId}";
+
+        // Nejdřív jen id stránky. Sloupce s poddotazy na řádek (účet, období, spárované
+        // doklady) se pak počítají jen pro ni, ne pro celý rozsah před řazením a LIMIT.
+        // Řazení podle faktury potřebuje JOINy `i` a `p` už tady; obojí jsou vazby 1:1,
+        // počet ani pořadí řádků proti původnímu dotazu nemění.
+        $sortJoins = $sort['key'] === 'invoice'
+            ? "LEFT JOIN invoices i ON i.id = bt.matched_invoice_id AND i.supplier_id = {$supplierId}
+          {$purchaseJoins}"
+            : '';
+        $pageStmt = $pdo->prepare(
+            "SELECT bt.id
+               FROM bank_transactions bt
+               JOIN bank_statements bs ON bs.id = bt.statement_id
+          {$sortJoins}
+              WHERE {$scopeSql}
+              ORDER BY {$orderBy}
+              LIMIT {$limit} OFFSET {$offset}"
+        );
+        $pageStmt->execute($scopeParams);
+        $pageIds = array_map('intval', $pageStmt->fetchAll(PDO::FETCH_COLUMN));
+        if ($pageIds === []) {
+            return ['items' => [], 'total' => $total] + $insights;
+        }
+        $pageIn = implode(',', $pageIds);
 
         // account_number/bank_code/account_label = NÁŠ zdrojový účet výpisu (bs.*), stejný
         // vzor jako BankStatementAction::detail/list — bank_code autoritativně z currencies
@@ -758,7 +789,7 @@ final class BankPostingSuggestionRepository
                     COALESCE(bt.currency, bs.currency, 'CZK') AS currency,
                     bt.variable_symbol, bt.constant_symbol, bt.specific_symbol,
                     bt.counterparty_account, bt.counterparty_bank, bt.counterparty_name,
-                    bt.description, bt.bank_ref, bt.match_status, bt.ignore_note, bt.matched_invoice_id, bt.matched_at,
+                    bt.description, bt.bank_ref, bt.match_status, bt.ignore_note, bt.ignore_origin, i.id AS matched_invoice_id, bt.matched_at,
                     bs.account_number,
                     COALESCE(
                       (SELECT cur.bank_code FROM currencies cur
@@ -769,12 +800,7 @@ final class BankPostingSuggestionRepository
                         LIMIT 1),
                       bs.bank_code
                     ) AS bank_code,
-                    (SELECT cur.label FROM currencies cur
-                      WHERE cur.supplier_id = ?
-                        AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(cur.account_number, ''), '[^0-9]', ''))
-                          = TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''),  '[^0-9]', ''))
-                        AND (bs.bank_code IS NULL OR cur.bank_code IS NULL OR cur.bank_code = bs.bank_code)
-                      LIMIT 1) AS account_label,
+                    " . StatementAccountLabel::sql('bs') . " AS account_label,
                     (
                         NOT EXISTS (
                             SELECT 1 FROM accounting_periods ap
@@ -790,28 +816,28 @@ final class BankPostingSuggestionRepository
                     ) AS period_closed,
                     i.varsymbol AS matched_varsymbol, i.amount_to_pay AS matched_invoice_amount,
                     c.company_name AS matched_client_name,
-                    pm.purchase_invoice_id AS matched_purchase_invoice_id,
+                    p.id AS matched_purchase_invoice_id,
                     COALESCE(NULLIF(p.vendor_invoice_number, ''), p.varsymbol) AS matched_purchase_ref,
                     vc.company_name AS matched_vendor_name
                FROM bank_transactions bt
                JOIN bank_statements bs ON bs.id = bt.statement_id
-          LEFT JOIN invoices i ON i.id = bt.matched_invoice_id
-          LEFT JOIN clients c ON c.id = i.client_id
-          LEFT JOIN (SELECT bank_transaction_id, MIN(id) AS min_id
-                       FROM payment_matches GROUP BY bank_transaction_id) pmx
-                 ON pmx.bank_transaction_id = bt.id
-          LEFT JOIN payment_matches pm ON pm.id = pmx.min_id
-          LEFT JOIN purchase_invoices p ON p.id = pm.purchase_invoice_id
-          LEFT JOIN clients vc ON vc.id = p.vendor_id
-              WHERE {$scopeSql}
-              ORDER BY bt.posted_at DESC, bt.id DESC
-              LIMIT {$limit} OFFSET {$offset}"
+          LEFT JOIN invoices i ON i.id = bt.matched_invoice_id AND i.supplier_id = {$supplierId}
+          LEFT JOIN clients c ON c.id = i.client_id AND c.supplier_id = i.supplier_id
+          {$purchaseJoins}
+          LEFT JOIN clients vc ON vc.id = p.vendor_id AND vc.supplier_id = p.supplier_id
+              WHERE bt.id IN ({$pageIn})"
         );
-        $stmt->execute(array_merge(
-            [$supplierId, $supplierId, $supplierId, $supplierId],
-            $scopeParams,
-        ));
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $stmt->execute([$supplierId, $supplierId, $supplierId, $supplierId]);
+        $rowsById = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $rowsById[(int) $row['id']] = $row;
+        }
+        $rows = [];
+        foreach ($pageIds as $pageId) {
+            if (isset($rowsById[$pageId])) {
+                $rows[] = $rowsById[$pageId];
+            }
+        }
 
         // Sloučená úhrada (split): jedna transakce může mít platby na VÍCE vystavených
         // faktur (migrace 0119) — stejný dopočet jako BankStatementAction::detail().
@@ -824,8 +850,8 @@ final class BankPostingSuggestionRepository
                         i.varsymbol, i.invoice_type, c.company_name AS client_name
                    FROM invoice_payments p
                    JOIN invoices i ON i.id = p.invoice_id
-              LEFT JOIN clients c ON c.id = i.client_id
-                  WHERE p.bank_transaction_id IN ({$ph})
+              LEFT JOIN clients c ON c.id = i.client_id AND c.supplier_id = i.supplier_id
+                  WHERE i.supplier_id = {$supplierId} AND p.bank_transaction_id IN ({$ph})
                ORDER BY p.id"
             );
             $mp->execute($txIds);
@@ -841,7 +867,9 @@ final class BankPostingSuggestionRepository
         }
 
         $matchedPurchasesByTx = PurchasePaymentMatchReader::byTransactions($pdo, $supplierId, $txIds);
-        $items = array_map(static function (array $row) use ($matchedByTx, $matchedPurchasesByTx): array {
+        $matchedOtherItemsByTx = \MyInvoice\Service\Bank\OtherItemPaymentMatchReader::byTransactions($pdo, $supplierId, $txIds);
+        $matchedMembershipByTx = OtherItemPaymentMatchReader::membershipByTransactions($pdo, $supplierId, $txIds);
+        $items = array_map(static function (array $row) use ($matchedByTx, $matchedPurchasesByTx, $matchedOtherItemsByTx, $matchedMembershipByTx): array {
             return [
                 'id' => (int) $row['id'],
                 'source' => (string) $row['transaction_source'],
@@ -866,8 +894,14 @@ final class BankPostingSuggestionRepository
                 'matched_vendor_name' => $row['matched_vendor_name'] === null ? null : (string) $row['matched_vendor_name'],
                 'matched_invoices' => $matchedByTx[(int) $row['id']] ?? [],
                 'matched_purchase_invoices' => $matchedPurchasesByTx[(int) $row['id']] ?? [],
+                'matched_other_items' => $matchedOtherItemsByTx[(int) $row['id']] ?? [],
+                'matched_membership_claims' => array_map(static function (array $claim): array {
+                    unset($claim['pairing_id'], $claim['entry_id']);
+                    return $claim;
+                }, $matchedMembershipByTx[(int) $row['id']] ?? []),
                 'match_status' => (string) $row['match_status'],
                 'ignore_note' => $row['ignore_note'] === null ? null : (string) $row['ignore_note'],
+                'ignore_origin' => $row['ignore_origin'] === null ? null : (string) $row['ignore_origin'],
                 'matched_at' => $row['matched_at'] === null ? null : (string) $row['matched_at'],
                 'account_number' => (string) $row['account_number'],
                 'bank_code' => $row['bank_code'] === null ? null : (string) $row['bank_code'],
@@ -879,12 +913,179 @@ final class BankPostingSuggestionRepository
             ];
         }, $rows);
 
-        return ['items' => $items, 'total' => $total];
+        return ['items' => $items, 'total' => $total] + $insights;
     }
 
+    /**
+     * Počet pohybů fronty „K zaúčtování" — týž rozsah jako {@see paginateUnposted()}.
+     *
+     * Rozsah firmy je OR přes vlastnictví výpisu a tři vazby na faktury a platby. Takový
+     * OR index nepoužije, takže jediný COUNT prošel všechny pohyby instance — přehled
+     * firem ho volá za každou firmu, u 54 firem to byly skoro dvě sekundy. Proto se
+     * kandidáti berou po větvích, každá jde po indexu, a na každou se uplatní celý
+     * původní rozsah. Větve dohromady pokryjí každý řádek rozsahu, UNION odstraní
+     * duplicity, výsledek je tedy stejný jako u paginateUnposted().
+     */
     public function unpostedCount(int $supplierId): int
     {
-        return $this->paginateUnposted($supplierId, 0, 0)['total'];
+        [$scopeSql, $scopeParams] = $this->transactionScope($supplierId, true);
+        $drivers = [
+            ['bs.supplier_id = ?', [$supplierId]],
+            ['bs.supplier_id IS NULL', []],
+            ['bt.id IN (SELECT dip.bank_transaction_id FROM invoice_payments dip WHERE dip.supplier_id = ?)', [$supplierId]],
+            ['bt.id IN (SELECT dpm.bank_transaction_id FROM payment_matches dpm WHERE dpm.supplier_id = ?)', [$supplierId]],
+            ['bt.matched_invoice_id IN (SELECT di.id FROM invoices di WHERE di.supplier_id = ?)', [$supplierId]],
+        ];
+        $branches = [];
+        $params = [];
+        foreach ($drivers as [$driverSql, $driverParams]) {
+            $branches[] = "SELECT bt.id
+                             FROM bank_transactions bt
+                             JOIN bank_statements bs ON bs.id = bt.statement_id
+                            WHERE {$driverSql} AND {$scopeSql}";
+            array_push($params, ...$driverParams, ...$scopeParams);
+        }
+
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COUNT(*) FROM (' . implode("\n UNION \n", $branches) . ') unposted'
+        );
+        $stmt->execute($params);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Id pohybů seznamu „Všechny pohyby" / „K zaúčtování" se stejnými filtry jako
+     * {@see paginateUnposted()}, nejvýš `$limit`, a jejich celkový počet. Výběr
+     * „všech N podle filtru" hromadné akce; vždy jen pohyby z výpisů firmy
+     * (`strict_ownership`), ne cizí pohyby spárované s jejími doklady.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{ids:list<int>, total:int}
+     */
+    public function listIds(int $supplierId, array $filters, int $limit): array
+    {
+        [$scopeSql, $scopeParams] = $this->movementScope($supplierId, ['strict_ownership' => true] + $filters);
+        if ($limit <= 0) {
+            return ['ids' => [], 'total' => 0];
+        }
+        $pdo = $this->db->pdo();
+        // Bez řazení: výběr jen sbírá id (volající je seřadí) a dotaz skončí po `$limit`
+        // shodách. Celkový počet se počítá, jen když výběr limit přesáhl (hláška o počtu).
+        $limit = (int) $limit;
+        $stmt = $pdo->prepare("SELECT bt.id FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id
+                                WHERE {$scopeSql} LIMIT {$limit}");
+        $stmt->execute($scopeParams);
+        $ids = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+        if (count($ids) < $limit) {
+            return ['ids' => $ids, 'total' => count($ids)];
+        }
+        $count = $pdo->prepare("SELECT COUNT(*) FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id WHERE {$scopeSql}");
+        $count->execute($scopeParams);
+        return ['ids' => $ids, 'total' => (int) $count->fetchColumn()];
+    }
+
+    /**
+     * WHERE seznamu pohybů podle filtrů {@see paginateUnposted()}.
+     *
+     * @param array<string,mixed> $filters
+     * @return array{0:string, 1:list<mixed>}
+     */
+    private function movementScope(int $supplierId, array $filters): array
+    {
+        $unpostedOnly = ($filters['scope'] ?? 'unposted') !== 'all';
+        [$scopeSql, $scopeParams] = $this->transactionScope($supplierId, $unpostedOnly);
+        // Klientský bankovní přehled vyžaduje vlastnictví výpisu i při poškozené
+        // vazbě na vlastní doklad. Účetní fronta si ponechává rozsah pro opravy vazeb.
+        if (!empty($filters['strict_ownership'])) {
+            // Výpisy firmy (a starší bez firmy, o kterých rozhodne vlastník účtu) vybere index
+            // podle firmy; pohyby se pak čtou jen z nich, ne napříč všemi firmami.
+            $scopeSql = '(bs.supplier_id = ? OR bs.supplier_id IS NULL) AND ' . $scopeSql
+                . ' AND ' . BankStatementOwnershipResolver::sql();
+            $scopeParams = [$supplierId, ...$scopeParams, ...BankStatementOwnershipResolver::params($supplierId)];
+        }
+
+        $status = $unpostedOnly ? null : ($filters['status'] ?? null);
+        if (in_array($status, ['unmatched', 'auto_exact', 'auto_partial', 'manual', 'ignored'], true)) {
+            $scopeSql .= ' AND bt.match_status = ?';
+            $scopeParams[] = $status;
+            if ($status === 'unmatched') {
+                $scopeSql .= ' AND NOT ' . NonInvoiceBankTransactionScope::sql($supplierId, 'bt.id');
+            }
+        }
+
+        $posting = $filters['posting_status'] ?? null;
+        if (!$unpostedOnly && in_array($posting, ['unposted', 'posted'], true)) {
+            $scopeSql .= ' AND ' . ($posting === 'unposted' ? 'NOT ' : '')
+                . BankTransactionPostingScope::existsSql($supplierId, 'bt.id');
+        }
+
+        if (isset($filters['id']) && (int) $filters['id'] > 0) {
+            $scopeSql .= ' AND bt.id = ?';
+            $scopeParams[] = (int) $filters['id'];
+        }
+
+        $year = isset($filters['year']) && (int) $filters['year'] > 0 ? (int) $filters['year'] : null;
+        if ($year !== null) {
+            // Rozsah, ne YEAR(): podmínka na sloupci nesmí bránit indexu podle data.
+            $scopeSql .= ' AND bt.posted_at >= ? AND bt.posted_at < ?';
+            array_push($scopeParams, sprintf('%04d-01-01', $year), sprintf('%04d-01-01', $year + 1));
+        }
+        $account = isset($filters['account']) ? trim((string) $filters['account']) : '';
+        if ($account !== '') {
+            $scopeSql .= " AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''), '[^0-9]', ''))
+                              = TRIM(LEADING '0' FROM REGEXP_REPLACE(?, '[^0-9]', ''))";
+            $scopeParams[] = $account;
+        }
+        $q = isset($filters['q']) ? trim((string) $filters['q']) : '';
+        if ($q !== '') {
+            // Escape wildcardů, ať uživatelský vstup nedělá slow-query ani nečekanou shodu.
+            $like = '%' . addcslashes($q, '%_\\') . '%';
+            $amount = \MyInvoice\Service\Bank\BankAmountSearch::normalize($q);
+            $scopeSql .= " AND (bt.counterparty_name LIKE ? OR bt.description LIKE ?
+                             OR bt.counterparty_account LIKE ? OR bt.variable_symbol LIKE ?"
+                . ($amount !== null ? ' OR ABS(bt.amount) = CAST(? AS DECIMAL(18,2))' : '') . ')';
+            array_push($scopeParams, $like, $like, $like, $like);
+            if ($amount !== null) {
+                $scopeParams[] = $amount;
+            }
+        }
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            [$sql, $extra] = $documentQuery->predicate($supplierId);
+            if ($sql !== '') {
+                $scopeSql .= ' AND ' . $sql;
+                array_push($scopeParams, ...$extra);
+            }
+        }
+        return [$scopeSql, $scopeParams];
+    }
+
+    /**
+     * Rozsah pohybů firmy pro frontu „K zaúčtování" i „Všechny pohyby".
+     *
+     * @return array{0:string, 1:list<mixed>}
+     */
+    private function transactionScope(int $supplierId, bool $unpostedOnly): array
+    {
+        $scopeSql = "bt.source = 'statement'
+            " . ($unpostedOnly ? "AND bt.match_status <> 'ignored'
+            AND NOT " . BankTransactionPostingScope::existsSql($supplierId, 'bt.id') : '') . "
+            AND (
+                " . BankStatementOwnershipResolver::sql() . "
+                OR EXISTS (SELECT 1 FROM invoice_payments ip
+                            WHERE ip.supplier_id = ? AND ip.bank_transaction_id = bt.id)
+                OR EXISTS (SELECT 1 FROM payment_matches pm
+                            WHERE pm.supplier_id = ? AND pm.bank_transaction_id = bt.id)
+                OR EXISTS (SELECT 1 FROM invoices i
+                            WHERE i.supplier_id = ? AND i.id = bt.matched_invoice_id)
+            )";
+        // SEC-01: vlastnictví výpisu rozhoduje bs.supplier_id (legacy NULL jen při
+        // jednoznačném vlastníkovi účtu), ne pouhá shoda čísla účtu.
+        $scopeParams = BankStatementOwnershipResolver::params($supplierId);
+        array_push($scopeParams, $supplierId, $supplierId, $supplierId);
+
+        return [$scopeSql, $scopeParams];
     }
 
     /**
@@ -1004,6 +1205,9 @@ final class BankPostingSuggestionRepository
         $r['journal_entry_id'] = $r['journal_entry_id'] === null ? null : (int) $r['journal_entry_id'];
         $r['reviewed_by'] = $r['reviewed_by'] === null ? null : (int) $r['reviewed_by'];
         $r['confidence'] = $r['confidence'] === null ? null : (float) $r['confidence'];
+        if (array_key_exists('ai_raw_confidence', $r)) {
+            $r['ai_raw_confidence'] = $r['ai_raw_confidence'] === null ? null : (float) $r['ai_raw_confidence'];
+        }
         $r['tax_advance_schedule_id'] = $r['tax_advance_schedule_id'] === null ? null : (int) $r['tax_advance_schedule_id'];
         $r['snoozed_by'] = $r['snoozed_by'] === null ? null : (int) $r['snoozed_by'];
         return $r;

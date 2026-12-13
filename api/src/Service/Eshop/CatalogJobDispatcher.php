@@ -15,6 +15,7 @@ final class CatalogJobDispatcher
     public const HANDLERS = [
         'price_recompute' => CatalogPriceJobService::class,
         'stock_valuation' => StockValuationJobService::class,
+        'stock_value_trend' => \MyInvoice\Service\Stock\StockValueTrendService::class,
         'stock_cycle_prepare' => \MyInvoice\Service\Stock\CycleCountService::class,
         'sales_order_expiry' => \MyInvoice\Service\Stock\SalesOrderExpiryJobService::class,
         'catalog_bulk_preview' => CatalogBulkWorker::class,
@@ -26,6 +27,9 @@ final class CatalogJobDispatcher
         'catalog_import_media' => Import\CatalogMediaImportWorker::class,
         'stock_opening_import_stage' => \MyInvoice\Service\Stock\OpeningStockImportWorker::class,
         'stock_opening_import_apply' => \MyInvoice\Service\Stock\OpeningStockImportWorker::class,
+        'stock_history_import_stage' => \MyInvoice\Service\Stock\StockHistoryImportWorker::class,
+        'stock_history_import_apply' => \MyInvoice\Service\Stock\StockHistoryImportWorker::class,
+        'stock_history_import_rollback' => \MyInvoice\Service\Stock\StockHistoryImportWorker::class,
         'price_matrix_preview' => PriceMatrixWorker::class,
         'price_matrix_apply' => PriceMatrixWorker::class,
         'product_content_transfer_preview' => ProductContentTransferWorker::class,

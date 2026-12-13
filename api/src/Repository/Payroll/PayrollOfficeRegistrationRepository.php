@@ -39,7 +39,7 @@ final class PayrollOfficeRegistrationRepository
         string $effectiveFrom,
         string $symbol,
         string $sourceReference,
-        int $actorUserId,
+        ?int $actorUserId,
     ): array {
         $pdo = $this->db->pdo();
         $ownsTransaction = !$pdo->inTransaction();
@@ -53,6 +53,16 @@ final class PayrollOfficeRegistrationRepository
             $office->execute([$supplierId, $officeId]);
             if ($office->fetchColumn() === false) {
                 throw new \OutOfBoundsException('Mzdová účtárna neexistuje.');
+            }
+            // Pod zámkem účtárny: souběžné přidání čeká, kontrola i INSERT vidí týž stav.
+            $latest = $pdo->prepare(
+                'SELECT MAX(effective_from) FROM payroll_office_registration_versions
+                  WHERE supplier_id = ? AND office_id = ?',
+            );
+            $latest->execute([$supplierId, $officeId]);
+            $latestFrom = $latest->fetchColumn();
+            if (is_string($latestFrom) && $latestFrom >= $effectiveFrom) {
+                throw new PayrollOfficeRegistrationConflictException($latestFrom);
             }
             $insert = $pdo->prepare(
                 'INSERT INTO payroll_office_registration_versions

@@ -193,6 +193,54 @@ final class BankPaymentOrderSubmissionServiceTest extends TestCase
         ];
     }
 
+    public function testCertainlyRejectedSubmissionIsSentAgainInTheSameRecord(): void
+    {
+        $connector = new SubmissionConnector(static fn (): array => ['accepted' => true, 'reference' => 'SYNTHETIC-RETRY', 'status' => 'import_started']);
+        $h = $this->readyHarness($connector);
+        $rejected = $this->submission('rejected', 'payment_rejected');
+        $h['submissions']->method('find')->willReturnOnConsecutiveCalls($rejected, $rejected, $this->submission('import_started'));
+        $h['submissions']->expects(self::never())->method('begin');
+        $h['submissions']->expects(self::once())->method('restartRejected')
+            ->with(1, 901, 501, 101, 'fio', hash('sha256', 'SYNTHETIC-ABO'), 7, 'purchase_invoice')
+            ->willReturn(['created' => true, 'submission' => $this->submission('unknown', 'submission_started')]);
+        $h['submissions']->expects(self::once())->method('accept')->with(1, 901, 'SYNTHETIC-RETRY', 'import_started');
+        $this->executeCredentialCallback($h['calls']);
+
+        $result = $h['service']->submit(1, 501, 101, 7);
+
+        self::assertTrue($result['created']);
+        self::assertSame(1, $connector->submitCalls);
+    }
+
+    public function testRejectedSubmissionWithAcceptedItemsIsNeverSentAgain(): void
+    {
+        $connector = new SubmissionConnector();
+        $h = $this->harness($connector);
+        $h['registry']->method('get')->willReturn($connector);
+        $existing = $this->submission('rejected', 'payment_rejected', 1, 1);
+        $h['submissions']->method('find')->willReturn($existing);
+        $h['calls']->expects(self::never())->method('withConnectionLock');
+        $h['submissions']->expects(self::never())->method('restartRejected');
+
+        $result = $h['service']->submit(1, 501, 101, 7);
+
+        self::assertFalse($result['created']);
+        self::assertSame(0, $connector->submitCalls);
+    }
+
+    public function testRejectedStagedSubmissionIsNeverSentAgain(): void
+    {
+        $staged = new StagedSubmissionConnector();
+        $h = $this->harness(new SubmissionConnector());
+        $h['registry']->method('get')->willReturn($staged);
+        $h['submissions']->method('find')->willReturn(['provider' => 'csas'] + $this->submission('rejected', 'payment_rejected'));
+        $h['calls']->expects(self::never())->method('withConnectionLock');
+        $h['submissions']->expects(self::never())->method('restartRejected');
+
+        self::assertFalse($h['service']->submit(1, 501, 101, 7)['created']);
+        self::assertSame(0, $staged->calls);
+    }
+
     public function testExistingSubmissionReturnsDuplicateWithoutLockOrHttp(): void
     {
         $connector = new SubmissionConnector();
@@ -228,6 +276,141 @@ final class BankPaymentOrderSubmissionServiceTest extends TestCase
         self::assertSame(0, $connector->submitCalls);
     }
 
+    #[DataProvider('foreignItems')]
+    public function testForeignOrNonCzkItemIsRejectedBeforeAnyAttemptOrBankCall(array $item): void
+    {
+        $connector = new SubmissionConnector();
+        $h = $this->harness($connector);
+        $h['connections']->method('findWithCredentialById')->willReturn($this->connection());
+        $h['calls']->method('withConnectionLock')->willReturnCallback(static fn (int $s, int $c, callable $cb): mixed => $cb());
+        $h['orders']->method('find')->willReturn(['items' => [$item]] + $this->order());
+        $h['orders']->method('allItemsStillPayable')->willReturn(true);
+        $h['secrets']->method('validateKey')->willReturn(null);
+        $h['secrets']->method('decryptFor')->willReturn('synthetic-token');
+        $h['registry']->method('get')->willReturn($connector);
+        $h['registry']->method('supportsBankCode')->willReturn(true);
+        $h['submissions']->method('find')->willReturn(null);
+        $h['submissions']->expects(self::never())->method('begin');
+        $h['paymentOrders']->expects(self::never())->method('download');
+
+        try {
+            $h['service']->submit(1, 501, 101, 7);
+            self::fail('Zahraniční nebo cizoměnová položka nesmí do banky.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('payment_order_not_domestic', $e->errorCode);
+        }
+        self::assertSame(0, $connector->submitCalls);
+    }
+
+    public static function foreignItems(): iterable
+    {
+        yield 'SEPA jen s IBAN' => [['payee_account_number' => null, 'payee_bank_code' => null, 'payee_iban' => 'DE89370400440532013000', 'currency' => 'CZK']];
+        yield 'cizí IBAN u čísla účtu' => [['payee_account_number' => '1000000005', 'payee_bank_code' => '0100', 'payee_iban' => 'SK3112000000198742637541', 'currency' => 'CZK']];
+        yield 'EUR položka' => [['payee_account_number' => '1000000005', 'payee_bank_code' => '0100', 'payee_iban' => null, 'currency' => 'EUR']];
+    }
+
+    public function testArchivedOrderIsRejectedBeforeAnyAttempt(): void
+    {
+        $connector = new SubmissionConnector();
+        $h = $this->readyHarness($connector);
+        $this->executeCredentialCallback($h['calls']);
+        $orders = $this->createMock(PaymentOrderRepository::class);
+        $orders->method('find')->willReturn(['archived_at' => '2026-10-22 10:00:00'] + $this->order());
+        $orders->method('allItemsStillPayable')->willReturn(true);
+        $paymentOrders = $this->createMock(PaymentOrderService::class);
+        $paymentOrders->expects(self::never())->method('download');
+        $service = new BankPaymentOrderSubmissionService($h['engine'], $orders, $paymentOrders);
+        $h['submissions']->method('find')->willReturn(null);
+        $h['submissions']->expects(self::never())->method('begin');
+
+        try {
+            $service->submit(1, 501, 101, 7);
+            self::fail('Archivovaný příkaz nesmí do banky.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('payment_order_no_longer_payable', $e->errorCode);
+        }
+        self::assertSame(0, $connector->submitCalls);
+    }
+
+    public function testInterruptedSubmissionOfArchivedOrderIsClosedWithoutBankCall(): void
+    {
+        $connector = new StagedSubmissionConnector();
+        $h = $this->readyHarness(new SubmissionConnector());
+        $h['registry'] = $this->createMock(BankConnectorRegistry::class);
+        $h['registry']->method('get')->willReturn($connector);
+        $h['registry']->method('supportsBankCode')->willReturn(true);
+        $engine = new BankPaymentSubmissionService($h['connections'], $h['submissions'], $h['registry'], $h['calls'], $h['secrets']);
+        $orders = $this->createMock(PaymentOrderRepository::class);
+        $orders->method('find')->willReturn(['archived_at' => '2026-10-22 10:00:00'] + $this->order());
+        $service = new BankPaymentOrderSubmissionService($engine, $orders, $this->createMock(PaymentOrderService::class));
+        $h['submissions']->method('find')->willReturn($this->submission('creating'));
+        $h['submissions']->expects(self::once())->method('fail')->with(1, 901, 'unknown', 'payment_order_no_longer_payable');
+
+        try {
+            $service->submit(1, 501, 101, 7);
+            self::fail('Přerušené odeslání archivovaného příkazu se nesmí dokončit.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('payment_order_no_longer_payable', $e->errorCode);
+        }
+        self::assertSame(0, $connector->calls);
+    }
+
+    #[DataProvider('transientResumeCodes')]
+    public function testTransientPreflightFailureOnResumeKeepsCreating(string $code): void
+    {
+        $connector = new StagedSubmissionConnector();
+        $h = $this->readyHarness(new SubmissionConnector());
+        $h['registry'] = $this->createMock(BankConnectorRegistry::class);
+        $h['registry']->method('get')->willReturn($connector);
+        $h['registry']->method('supportsBankCode')->willReturn(true);
+        $connector->capabilityFailure = $code === 'submission_failed';
+        $secrets = $this->createMock(SecretEncryption::class);
+        $secrets->method('validateKey')->willReturn($code === 'encryption_key_unavailable' ? 'missing' : null);
+        $secrets->method('decryptFor')->willReturn('synthetic-token');
+        $engine = new BankPaymentSubmissionService($h['connections'], $h['submissions'], $h['registry'], $h['calls'], $secrets);
+        $service = new BankPaymentOrderSubmissionService($engine, $h['orders'], $h['paymentOrders']);
+        $h['submissions']->method('find')->willReturn($this->submission('creating'));
+        $h['submissions']->expects(self::never())->method('fail');
+
+        try {
+            $service->submit(1, 501, 101, 7);
+            self::fail('Přechodná chyba se vrací uživateli.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame($code, $e->errorCode);
+        }
+        self::assertSame(0, $connector->calls);
+    }
+
+    public static function transientResumeCodes(): iterable
+    {
+        yield 'šifrovací klíč' => ['encryption_key_unavailable'];
+        yield 'ověření schopnosti napojení' => ['submission_failed'];
+    }
+
+    public function testInvalidAboBecomesValidationErrorInsteadOfServerError(): void
+    {
+        $connector = new SubmissionConnector();
+        $h = $this->harness($connector);
+        $h['connections']->method('findWithCredentialById')->willReturn($this->connection());
+        $h['calls']->method('withConnectionLock')->willReturnCallback(static fn (int $s, int $c, callable $cb): mixed => $cb());
+        $h['orders']->method('find')->willReturn($this->order());
+        $h['orders']->method('allItemsStillPayable')->willReturn(true);
+        $h['paymentOrders']->method('download')->willThrowException(new \RuntimeException('ABO/KPC export je možný jen pro CZK příkazy.'));
+        $h['secrets']->method('validateKey')->willReturn(null);
+        $h['secrets']->method('decryptFor')->willReturn('synthetic-token');
+        $h['registry']->method('get')->willReturn($connector);
+        $h['registry']->method('supportsBankCode')->willReturn(true);
+        $h['submissions']->method('find')->willReturn(null);
+        $h['submissions']->expects(self::never())->method('begin');
+
+        try {
+            $h['service']->submit(1, 501, 101, 7);
+            self::fail('Neplatné ABO musí skončit validační chybou.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('payment_order_invalid', $e->errorCode);
+        }
+    }
+
     /** @return array<string,mixed> */
     private function readyHarness(SubmissionConnector $connector): array
     {
@@ -254,6 +437,7 @@ final class BankPaymentOrderSubmissionServiceTest extends TestCase
         $orders = $this->createMock(PaymentOrderRepository::class);
         $paymentOrders = $this->createMock(PaymentOrderService::class);
         $registry = $this->createMock(BankConnectorRegistry::class);
+        $paymentOrders->method('registryReviewStillValid')->willReturn(true);
         $calls = $this->createMock(BankConnectorCallGuard::class);
         $secrets = $this->createMock(SecretEncryption::class);
 
@@ -316,6 +500,7 @@ final class BankPaymentOrderSubmissionServiceTest extends TestCase
             'payer_bank_code' => '2010',
             'mark_paid' => false,
             'payment_date' => date('Y-m-d'),
+            'items' => [['payee_account_number' => '1000000005', 'payee_bank_code' => '0100', 'payee_iban' => null, 'currency' => 'CZK']],
         ];
     }
 
@@ -339,6 +524,40 @@ final class BankPaymentOrderSubmissionServiceTest extends TestCase
             'created_at' => '2026-09-07 12:00:00',
             'submitted_at' => null,
         ];
+    }
+}
+
+final class StagedSubmissionConnector implements \MyInvoice\Service\Bank\Connector\StagedBankPaymentConnector, BankPaymentCapabilityProvider
+{
+    public int $calls = 0;
+    public bool $capabilityFailure = false;
+
+    public function provider(): string { return 'csas'; }
+
+    public function canSubmitPaymentOrder(#[\SensitiveParameter] string $credential): bool
+    {
+        if ($this->capabilityFailure) throw new BankConnectorException(BankConnectorException::REMOTE_UNAVAILABLE, 'synthetic');
+        return true;
+    }
+
+    public function downloadStatement(#[\SensitiveParameter] string $token, string $from, string $to): string
+    {
+        throw new \LogicException('Výpis se v testu odeslání nestahuje.');
+    }
+
+    public function assertPaymentOrder(#[\SensitiveParameter] string $token, #[\SensitiveParameter] string $abo): void {}
+
+    public function submitPaymentOrder(#[\SensitiveParameter] string $token, #[\SensitiveParameter] string $abo): array
+    {
+        $this->calls++;
+        throw new \LogicException('Bez evidence se neodesílá.');
+    }
+
+    public function submitStagedPaymentOrder(#[\SensitiveParameter] string $token, #[\SensitiveParameter] string $abo,
+        \MyInvoice\Service\Bank\Connector\BankPaymentSubmissionJournal $journal): array
+    {
+        $this->calls++;
+        throw new \LogicException('Pokračování nemělo dojít k bance.');
     }
 }
 

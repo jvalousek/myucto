@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Payroll\Run;
 final class PayrollRunIssueGuidance
 {
     private const RULES = [
+        'payout_rule_missing' => ['Chybí výplatní pravidlo pro čistou mzdu (údaj na kartě zaměstnance, ne nastavení firmy). Výpočet ani schválení to nezastaví, pravidlo je potřeba jen pro přípravu plateb v aplikaci. Na kartě zaměstnance v části Výplata / účty doplňte výplatní pravidlo, nebo ho doplňte hromadně z karet osob tlačítkem v kontrole před během. Oprava po schválení znamená opravnou revizi a nový výpočet běhu.', 'accounts'],
         'duplicate_id' => ['Pohledávka je v podkladu srážek uvedena vícekrát. Zkontrolujte evidenci pohledávek; pokud duplicita není v agendě vidět, předejte uloženou revizi správci.', 'enforcement'],
         'enforcement_ruleset_incomplete' => ['Pravidla pro výpočet exekučních srážek jsou neúplná. Správce musí ověřit a doplnit platnou sadu pravidel pro rok výplaty.', 'rulesets'],
         'concurrent_priority_enforcement_with_insolvency_requires_manual_review' => ['Současně je evidována insolvence a přednostní exekuce. V agendě Insolvence ověřte podle doručených rozhodnutí, zda pokračovat v exekuci a komu srážku odvádět.', 'insolvency'],
@@ -22,6 +23,11 @@ final class PayrollRunIssueGuidance
         'part_time_discount_weekly_working_time_missing' => ['Pro slevu zaměstnavatele chybí sjednaná týdenní pracovní doba. Doplňte ji v účinných podmínkách pracovního vztahu.', 'employment'],
         'part_time_discount_employment_length_missing' => ['Pro slevu zaměstnavatele chybí délka pracovního poměru v měsíci. Na kartě vztahu ověřte počátek a konec pracovního poměru.', 'employment'],
         'employer_rate_category_unverified' => ['Není ověřena kategorie sazby sociálního pojistného zaměstnavatele. Na kartě vztahu doložte zařazení práce do odpovídající kategorie.', 'employment'],
+        'dpp_annual_hours_exceeded' => ['Na dohodách o provedení práce odpracoval zaměstnanec u firmy za rok víc než 300 hodin (§ 75 zákoníku práce), započtené jsou i hodiny převzaté z předchozího programu. Práci nad limit nelze konat na DPP — na kartě zaměstnance uzavřete dohodu o pracovní činnosti nebo pracovní poměr.', 'employment'],
+        'dpp_annual_hours_approaching' => ['Na dohodách o provedení práce se zaměstnanec u firmy blíží ročnímu limitu 300 hodin (§ 75 zákoníku práce), dosáhl prahu upozornění včetně hodin převzatých z předchozího programu. Výpočet běží dál; naplánujte zbývající hodiny, nebo včas na kartě zaměstnance uzavřete dohodu o pracovní činnosti nebo pracovní poměr.', 'employment'],
+        'dpp_annual_hours_manual_review_required' => ['Ruční podklad pracovní doby je neúplný nebo neschválený; roční limit 300 hodin DPP (§ 75 zákoníku práce) nelze ověřit. V podkladech hodin doložte skutečně odpracovanou dobu a schvalte měsíc.', 'time'],
+        'dpc_weekly_average_manual_review_required' => ['Ruční podklad pracovní doby je neúplný nebo neschválený; průměrný týdenní rozsah DPČ nelze ověřit. V podkladech hodin doložte skutečně odpracovanou dobu a schvalte měsíc.', 'time'],
+        'dpc_weekly_average_exceeded' => ['Na dohodě o pracovní činnosti pracuje zaměstnanec v průměru víc než polovinu stanovené týdenní pracovní doby (§ 76 odst. 2 zákoníku práce, posuzuje se za dobu dohody, nejdéle 52 týdnů). V dalších týdnech rozsah práce snižte, nebo na kartě zaměstnance uzavřete pracovní poměr.', 'employment'],
         'agriculture_dpp_discount_requires_manual_review' => ['Je požadována sleva sociálního pojistného u zemědělské DPP, kterou automatický výpočet neumí ověřit. Ověřte nárok na kartě vztahu a předejte jej správci k odbornému posouzení.', 'employment'],
         'risky_savings_pension_company_missing|risky_savings_product_reference_missing' => ['Pro příspěvek na spoření chybí penzijní společnost nebo číslo produktu zaměstnance. Doplňte je v evidenci příspěvku za rizikovou práci.', 'risky_savings'],
         'statutory_input_incomplete' => ['Zákonný výpočet nebyl dokončen a uložený výsledek neobsahuje konkrétní příčinu. Předejte správci číslo tohoto běhu a revize, aby ověřil podklady výpočtu. Částky nedoplňujte odhadem.', 'runs'],
@@ -30,8 +36,13 @@ final class PayrollRunIssueGuidance
         'duplicate_employment_reference|duplicate_employment_relationship_reference|employment_person_mismatch|employment_reference_invalid|employment_snapshot_invalid' => ['Uložený podklad mzdy obsahuje neplatný nebo duplicitní pracovní vztah, případně vztah jiné osoby. Předejte správci číslo běhu a revize k ověření vazeb.', 'runs'],
         'statutory_evidence_snapshot_missing_or_mismatched|health_evidence_mapping_failed|social_evidence_mapping_failed|tax_evidence_mapping_failed' => ['Zákonná evidence v uložené revizi chybí nebo neodpovídá zaměstnanci a období. Zkontrolujte aktuální zákonnou evidenci; po opravě založte novou revizi. Pokud evidence sedí, předejte běh správci.', 'statutory'],
         'tax_evidence_invalid' => ['Daňové podklady obsahují neplatnou hodnotu. V zákonné evidenci zkontrolujte platnost prohlášení, rezidenci a uplatněné slevy; pokud údaje odpovídají dokladům, předejte revizi správci.', 'statutory'],
-        'ruleset_not_active|enforcement_ruleset_not_effective_for_whole_year|unsupported_tax_year|risky_savings_ruleset_invalid' => ['Pro datum výpočtu není dostupná platná schválená sada mzdových pravidel. Správce musí v agendě Pravidla mezd ověřit podporu roku a platnost sady. Datum mzdy neměňte jen kvůli obejití kontroly.', 'rulesets'],
-        'invalid_payroll_period|payment_date_outside_ruleset_2026' => ['Období mzdy nebo datum výplaty není platné pro výpočet srážek. Ověřte období a datum výplaty ve mzdovém běhu; správné datum mimo podporované období předejte správci.', 'runs'],
+        // Obě příčiny znamenají totéž: pro rok výplaty není sada exekučních
+        // srážek (nezabavitelné částky se vyhlašují nařízením vlády na každý
+        // rok). Jedna věta, aby u osoby nevznikly dva řádky a žádný neradil
+        // měnit datum výplaty.
+        'enforcement_ruleset_not_effective_for_whole_year|payment_date_outside_ruleset_2026' => ['Pro rok výplaty chybí pravidla exekučních srážek (nezabavitelné částky z nařízení vlády na tento rok). Týká se jen zaměstnance se srážkou (exekuce, insolvence nebo dohoda o srážkách); zaměstnanci bez srážky se spočítají a nic se jim nesráží. Do doplnění pravidel běh s touto osobou nejde schválit. Správce je doplní v agendě Pravidla mezd, doména Exekuční srážky. Datum výplaty kvůli tomu neměňte.', 'rulesets'],
+        'ruleset_not_active|unsupported_tax_year|risky_savings_ruleset_invalid' => ['Pro datum výpočtu není dostupná platná schválená sada mzdových pravidel. Správce musí v agendě Pravidla mezd ověřit podporu roku a platnost sady. Datum mzdy neměňte jen kvůli obejití kontroly.', 'rulesets'],
+        'invalid_payroll_period' => ['Období mzdy nebo datum výplaty není platné pro výpočet srážek. Ověřte období a datum výplaty ve mzdovém běhu; správné datum mimo podporované období předejte správci.', 'runs'],
         'negative_assessment_base_requires_period_revision|negative_participation_income_requires_period_revision|negative_relationship_tax_base|prior_period_tax_correction_requires_revision' => ['Záporný základ nebo oprava příjmu z minulého období vyžaduje opravnou revizi původního mzdového běhu. Opravu nezadávejte jako běžný příjem aktuálního měsíce.', 'runs'],
         'foreign_regime_requires_non_applicable_czech_insurer_snapshot' => ['Zaměstnanec je evidován v zahraničním pojištění, ale současně má českou zdravotní pojišťovnu pro odvod. V zákonné evidenci opravte tento rozpor podle doloženého státu pojištění.', 'statutory'],
         'foster_reward_only_exception_relationships_mismatch' => ['Výjimka zdravotního pojištění pro samotnou odměnu pěstouna neodpovídá evidovaným vztahům. Zkontrolujte souběžná zaměstnání a podklad pro výjimku v zákonné evidenci.', 'statutory'],
@@ -49,24 +60,31 @@ final class PayrollRunIssueGuidance
         'risky_savings_assessment_base_missing' => ['Pro příspěvek za rizikovou práci chybí ověřený vyměřovací základ nebo platný uložený podklad. Nejprve dokončete kontrolu pojistného v tomto mzdovém běhu. Pokud je výpočet úplný, předejte revizi správci.', 'runs'],
         'risky_savings_claim_date_invalid' => ['Datum uplatnění nároku na příspěvek za rizikovou práci není platné. V Mzdových složkách na záložce Rizikové spoření doplňte skutečné datum uplatnění.', 'risky_savings'],
         'risky_savings_payment_target_invalid|risky_savings_payment_target_changed' => ['Údaje pro platbu příspěvku na spoření chybí nebo se změnily proti schválenému podkladu. V Mzdových složkách na záložce Rizikové spoření ověřte poskytovatele a platební údaje a připravte novou revizi.', 'risky_savings'],
-        'payroll_component_missing' => ['Chybí schválená mzdová složka. V měsíčních vstupech doplňte a schvalte složku pro uvedený pracovní vztah.', 'inputs'],
+        'payroll_component_missing' => ['Chybí schválená mzdová složka. V měsíčních vstupech doplňte a schvalte složku pro uvedený pracovní vztah. Pokud vztah trvá a příjem v měsíci opravdu nevznikl, zadejte u základní složky 0 Kč — za vztah se podá nulové hlášení JMHZ.', 'inputs'],
         'payroll_component_invalid|component_mapping_failed|component_treatment_unverified|income_component_tax_treatment_unverified' => ['Mzdová složka nemá platné nebo ověřené zařazení do daně a pojistného. V číselníku Mzdové složky opravte její daňové a pojistné zacházení.', 'components'],
         'component_amount_invalid' => ['Částka mzdové složky není platná. V měsíčních vstupech opravte částku a znovu ji schvalte.', 'inputs'],
         'negative_component_requires_revision|prior_period_component_requires_revision' => ['Vstup obsahuje zápornou částku nebo částku za jiné období. Opravte příslušný původní mzdový běh opravnou revizí; částku nepřidávejte jako běžný příjem tohoto měsíce.', 'runs'],
-        'annual_accumulator_missing' => ['Chybí počáteční nebo průběžné roční součty zaměstnance. V zákonné evidenci doplňte návazné roční základy a daňové součty podle předchozích mezd.', 'statutory'],
-        'annual_accumulator_invalid' => ['Roční součty zaměstnance nejsou platné nebo neodpovídají návazným mzdám. Zkontrolujte počáteční stavy a předchozí schválené měsíce.', 'statutory'],
+        'annual_accumulator_missing' => ['Chybí počáteční roční úhrny zaměstnance (pojistné a daň za měsíce, které jste zpracovali jinde nebo před nástupem). Na kartě jeho hlavního pracovního vztahu (když žádný hlavní nemá, třeba po skončení dohody, na kartě posledního vztahu) je doplňte v části Počáteční stavy; u nového zaměstnance bez dřívější mzdy stačí uložit nulový stav.', 'opening_balances'],
+        'annual_accumulator_invalid' => ['Roční úhrny zaměstnance nejsou platné nebo neodpovídají návazným mzdám. Na kartě jeho hlavního pracovního vztahu zkontrolujte Počáteční stavy a předchozí schválené měsíce.', 'opening_balances'],
         'employment_term_missing|employment_relationship_missing' => ['Pro období mzdy chybí účinné podmínky pracovního vztahu. Na kartě vztahu doplňte podmínky s odpovídající platností.', 'employment'],
         'employment_dates_invalid|relationship_kind_or_dates_invalid' => ['Datum začátku nebo konce pracovního vztahu není platné. Na kartě vztahu opravte jeho časovou platnost.', 'employment'],
         'relationship_kind_missing|relationship_kind_unsupported|relationship_mapping_failed' => ['Druh pracovního vztahu není zadaný nebo jej výpočet neumí zpracovat. Zkontrolujte druh vztahu; je-li správný, požádejte správce o doplnění podpory tohoto druhu.', 'employment'],
         'participation_override_unsupported|tax_regime_override_unsupported' => ['Ruční přepsání účasti na pojištění nebo daňového režimu není podpořené. Na kartě vztahu zkontrolujte podmínky a použijte doloženou zákonnou evidenci místo ručního přepsání.', 'employment'],
-        'post_termination_income_attribution_unverified|income_month_attribution_unverified' => ['U příjmu po skončení vztahu není ověřeno období, do kterého patří. V měsíčních vstupech doplňte původní období příjmu a ověřte jeho přiřazení.', 'inputs'],
-        'health_coverage_evidence_missing|health_coverage_evidence_invalid|health_coverage_evidence_conflict' => ['Chybí platné zdravotní pojištění nebo se jeho období překrývají. V zákonné evidenci opravte intervaly pojištění tak, aby jednoznačně pokrývaly měsíc mzdy.', 'statutory'],
+        'post_termination_income_attribution_unverified' => ['Příjem je zúčtovaný až po skončení pracovního vztahu. Jde-li o doplatek po skončení zaměstnání, potvrďte na kartě vztahu v části Odložený příjem tento měsíc zúčtování. Jiný odložený příjem podejte opravným hlášením na ePortálu ČSSZ.', 'deferred_income'],
+        'post_termination_deferred_income_retroactive_participation_unsupported' => ['Odložený příjem po skončení vztahu, jehož účast na pojištění stojí na výši příjmu (dohoda, zaměstnání malého rozsahu, člen orgánu), může spolu s příjmem posledního měsíce výkonu zpětně založit účast na pojištění. Pak je nutné opravit hlášení za poslední měsíc výkonu (doba a vyměřovací základ důchodového pojištění) a opravu kvůli nemocenskému pojištění je třeba zaslat vždy. To aplikace nesestaví: měsíční hlášení i opravu za tento vztah podejte ručně přes ePortál ČSSZ.', 'deferred_income'],
+        'post_termination_annual_settlement_agreement_unsupported' => ['Roční zúčtování po skončení (odložený příjem typu 4) aplikace sama vykáže jen u pracovního poměru. U dohody o provedení práce nebo o pracovní činnosti mzdový běh měsíc bez příjmu nespočítá. Potvrzení typu 4 u dohody zrušte a hlášení za ni podejte ručně přes ePortál ČSSZ.', 'deferred_income'],
+        'income_month_attribution_unverified' => ['U příjmu po skončení vztahu není ověřeno období, do kterého patří. V měsíčních vstupech doplňte původní období příjmu a ověřte jeho přiřazení.', 'inputs'],
+        'health_coverage_evidence_missing' => ['Chybí zdravotní pojištění (pojišťovna) a osobě vzniká účast na pojištění. Doplňte ho v zákonné evidenci, u více osob přes Zdravotní pojišťovny hromadně.', 'statutory'],
+        'health_coverage_evidence_invalid|health_coverage_evidence_conflict' => ['Zdravotní pojištění není platné nebo se jeho období překrývají. V zákonné evidenci opravte intervaly pojištění tak, aby jednoznačně pokrývaly měsíc mzdy.', 'statutory'],
         'health_insurer_evidence_unverified|health_insurer_snapshot_unverified' => ['Není ověřena zdravotní pojišťovna zaměstnance. V zákonné evidenci potvrďte pojišťovnu a její platnost pro měsíc mzdy.', 'statutory'],
         'health_jurisdiction_evidence_unverified|health_insurance_jurisdiction_unverified' => ['Není ověřeno, ve kterém státě je zaměstnanec zdravotně pojištěn. V zákonné evidenci doplňte příslušnost k pojištění a doložte ji.', 'statutory'],
         'health_minimum_reduction_invalid|health_minimum_reduction_unverified|health_minimum_reductions_invalid|minimum_reduction_unverified' => ['Snížení minima zdravotního pojištění není platně doložené. V zákonné evidenci opravte důvod a počet dnů snížení minima pro daný měsíc.', 'statutory'],
         'health_minimum_responsibility_invalid|health_minimum_responsibility_unverified|minimum_top_up_responsibility_unverified' => ['Není určeno nebo ověřeno, kdo hradí doplatek zdravotního pojištění do minima. V zákonné evidenci potvrďte odpovědnost zaměstnance nebo zaměstnavatele.', 'statutory'],
+        'minimum_top_up_cause_mixed' => ['Vyměřovací základ zdravotního pojištění je pod minimem a v měsíci je zároveň překážka na straně zaměstnavatele se sníženou náhradou (prostoj, povětrnostní vlivy, částečná nezaměstnanost) i neplacená nepřítomnost zaměstnance. Doplatek za překážku hradí zaměstnavatel (§ 3 odst. 10 zák. č. 592/1992 Sb.), za neplacenou nepřítomnost zaměstnanec, a výpočet ho neodhaduje. V zákonné evidenci zaměstnance u zdravotního pojištění zapište za tento měsíc, kdo doplatek hradí.', 'statutory'],
         'health_other_employer_evidence_invalid|selected_top_up_employer_unverified' => ['Podklady od dalšího zaměstnavatele pro minimum zdravotního pojištění nejsou ověřené. V zákonné evidenci doplňte potvrzení o příjmu a zaměstnavateli, který provede doplatek.', 'statutory'],
         'social_a1_evidence_conflict|social_a1_evidence_unverified' => ['Doklad A1 není ověřený nebo odporuje evidované příslušnosti k sociálnímu pojištění. V zákonné evidenci opravte stát a platnost dokladu A1.', 'statutory'],
+        'social_a1_expired' => ['Doklad A1 končí dřív než zahraniční příslušnost k sociálnímu pojištění v počítaném měsíci. V zákonné evidenci osoby doplňte platnost nového A1, nebo ukončete zahraniční příslušnost dnem konce A1 a od dalšího dne zapište českou.', 'statutory'],
+        'social_jurisdiction_term_conflict' => ['Podmínky pracovního vztahu uvádějí jiný režim, stát nebo platnost A1 než zákonná evidence osoby, podle které se počítá pojistné. Na kartě vztahu v podmínkách sjednoťte účast na sociálním pojištění, stát cizích předpisů a platnost A1 se zákonnou evidencí osoby.', 'employment'],
         'social_jurisdiction_evidence_invalid|social_jurisdiction_evidence_missing|social_jurisdiction_evidence_unverified|social_security_jurisdiction_unverified' => ['Chybí platná a ověřená příslušnost k sociálnímu pojištění. V zákonné evidenci doplňte stát pojištění, období platnosti a jeho doložení.', 'statutory'],
         'working_pensioner_discount_evidence_invalid|working_pensioner_discount_evidence_missing|working_pensioner_discount_evidence_unverified|working_pensioner_discount_unverified' => ['Sleva pracujícího důchodce není platně doložená. V zákonné evidenci doplňte a ověřte nárok a datum, od kterého zaměstnanec slevu uplatňuje.', 'statutory'],
         'tax_declaration_term_conflict|tax_declaration_conflict' => ['Údaje o daňovém prohlášení si odporují. V zákonné evidenci opravte platnost a podpis prohlášení, aby pro měsíc mzdy platil jediný doložený stav.', 'statutory'],
@@ -75,14 +93,16 @@ final class PayrollRunIssueGuidance
         'tax_credit_evidence_invalid|tax_credit_evidence_unverified|disability_credit_conflict' => ['Podklady pro osobní slevu na dani nejsou platné nebo si odporují. V zákonné evidenci opravte druh slevy, dobu nároku a příslušný doklad.', 'statutory'],
         'tax_child_evidence_invalid|tax_child_evidence_unverified|tax_child_order_conflict|tax_child_shared_household_unverified' => ['Daňové zvýhodnění na dítě není jednoznačně doložené. U vyživovaných osob ověřte nárok, společnou domácnost, pořadí dítěte a období uplatnění.', 'dependants'],
         'tax_component_exemption_evidence_missing|income_component_exemption_evidence_unverified' => ['Osvobození mzdového příjmu od daně není doložené. V měsíčních vstupech doplňte podklad osvobození; bez něj příjem nelze považovat za osvobozený.', 'inputs'],
-        'other_withholding_eligibility_unverified' => ['Není ověřena účast na nemocenském pojištění z odměny. V podmínkách pracovního vztahu ji potvrďte podle skutečného nároku; ovlivňuje použití srážkové daně.', 'employment'],
+        'other_withholding_eligibility_unverified' => ['Kontrola pochází ze starší revize výpočtu, kdy se srážková daň řídila ověřením účasti na nemocenském pojištění z odměny. Dnes ji výpočet určuje sám podle druhu vztahu a úhrnu příjmů od plátce; mzdový běh přepočítejte.', 'runs'],
         'relationship_tax_classification_conflict' => ['Daňové zařazení pracovního vztahu si odporuje s jeho druhem nebo účastí na pojištění. Na kartě vztahu opravte tyto údaje.', 'employment'],
         'net_pay_result_missing_or_unverified|insurance_or_tax_result_requires_manual_review' => ['Čistou mzdu zatím nelze použít, protože výpočet daně nebo pojistného nebyl dokončen. Nejprve opravte konkrétní kontroly zákonného výpočtu v tomto mzdovém běhu.', 'runs'],
         'claim_register_evidence_incomplete' => ['Evidence pohledávek není úplná. V agendě Exekuce doplňte všechny doručené pohledávky a potvrďte úplnost jejich evidence.', 'enforcement'],
         'dependants_evidence_incomplete' => ['Evidence vyživovaných osob není úplná. Na kartě zaměstnance doplňte osoby započítávané do nezabavitelné částky a ověřte jejich nárok.', 'dependants'],
         'spouse_allowance_evidence_incomplete|spouse_quarter_pension_evidence_unknown' => ['Není doložen nárok na započtení manžela či partnera do nezabavitelné částky. U vyživovaných osob ověřte příslušný důchod a jeho platnost v rozhodném období.', 'dependants'],
         'income_register_evidence_incomplete' => ['Evidence příjmů pro srážky není úplná. V agendě Exekuce doplňte všechny příjmy zaměstnance a potvrďte úplnost podkladů.', 'enforcement'],
-        'severance_period_split_required' => ['Odstupné není rozděleno na měsíce, za které náleží. V podkladech příjmů pro exekuci doplňte rozdělení odstupného před výpočtem srážky.', 'enforcement'],
+        'severance_period_split_required' => ['U odstupného chybí počet násobků průměrného výdělku, ze kterých se podle § 299 odst. 4 o. s. ř. počítají srážky zvlášť. V kartě Skončení vztahu zadejte počet násobků u odstupného (případně u vstupu odstupného jako množství) a přepočítejte běh.', 'termination'],
+        'severance_multiple_other_income_unresolved' => ['Povinný má v době poskytování odstupného jiný příjem (§ 299 odst. 4 věta druhá o. s. ř.) a násobky za ty měsíce se sčítají s ním. V kartě Skončení vztahu potvrďte, že nezabavitelnou částku za tyto měsíce započítává nový plátce, nebo opravte den vzniku jiného příjmu.', 'termination'],
+        'severance_with_court_determined_insolvency_installment' => ['Odstupné se vyplácí povinnému v oddlužení se soudem určenou měsíční splátkou. Jak splátku uplatnit na násobky odstupného, určuje výrok soudu — v agendě Insolvence ověřte rozhodnutí a srážku z odstupného proveďte podle pokynu insolvenčního správce.', 'insolvency'],
         'kind_requires_manual_review' => ['Druh příjmu vyžaduje ruční posouzení srážek. V agendě Exekuce ověřte, zda a v jaké výši tento příjem podléhá srážkám.', 'enforcement'],
         'multiple_income_payers_require_separate_calculation|multiple_payers_protected_amount_decision_missing|multiple_payers_protected_amount_decision_not_verified' => ['Zaměstnanec má více plátců příjmu a chybí ověřené rozdělení nezabavitelné částky. V agendě Exekuce doplňte rozhodnutí určující částku pro tohoto zaměstnavatele.', 'enforcement'],
         'protected_amount_override_without_multiple_payers|protected_amount_decision_verified_without_multiple_payers' => ['Je zadáno rozdělení nezabavitelné částky, ale není evidováno více plátců příjmu. V agendě Exekuce opravte tento rozpor podle rozhodnutí.', 'enforcement'],
@@ -102,6 +122,19 @@ final class PayrollRunIssueGuidance
         'court_determined_insolvency_amount_missing' => ['Chybí soudem určená výše insolvenční srážky. V agendě Insolvence doplňte částku podle platného rozhodnutí.', 'insolvency'],
         'insolvency_alert_cannot_redirect_payment' => ['Insolvence je vedena pouze jako upozornění, které neopravňuje přesměrovat platbu. V agendě Insolvence ověřte rozhodnutí a nastavte odpovídající režim.', 'insolvency'],
         'court_determined_amount_without_insolvency' => ['Je zadána soudem určená insolvenční srážka bez aktivní insolvence. V agendě Insolvence opravte režim nebo chybnou částku.', 'insolvency'],
+    ];
+
+    /**
+     * Sekce zákonné evidence, do které proklik doskočí (`field=statutory.<sekce>`).
+     * Podle ní karta běhu pozná, že nález vyřeší hromadné doplnění výchozích
+     * údajů; ostatní nálezy se zákonnou evidencí ho nenabízejí.
+     */
+    private const STATUTORY_SECTIONS = [
+        'tax_declaration_evidence_missing|tax_declaration_evidence_unverified|tax_declaration_unverified' => 'tax_declarations',
+        'tax_residence_evidence_missing|tax_residence_evidence_unverified|tax_residence_unverified' => 'tax_residences',
+        'social_jurisdiction_evidence_invalid|social_jurisdiction_evidence_missing|social_jurisdiction_evidence_unverified|social_security_jurisdiction_unverified' => 'social_jurisdictions',
+        'working_pensioner_discount_evidence_invalid|working_pensioner_discount_evidence_missing|working_pensioner_discount_evidence_unverified|working_pensioner_discount_unverified' => 'social_discount_claims',
+        'health_coverage_evidence_missing|health_coverage_evidence_invalid|health_coverage_evidence_conflict|health_insurer_evidence_unverified|health_insurer_snapshot_unverified|health_jurisdiction_evidence_unverified|health_insurance_jurisdiction_unverified|foreign_regime_requires_non_applicable_czech_insurer_snapshot' => 'health_coverages',
     ];
 
     public static function describe(string $issue, ?int $employeeId = null, ?int $employmentId = null): array
@@ -132,7 +165,8 @@ final class PayrollRunIssueGuidance
             'support' => '/admin/support',
             'inputs' => '/payroll/quick-inputs',
             'time' => '/payroll/time',
-            'components' => '/payroll/components',
+            // Bez `tab` otevře stránka Mzdové vstupy, ne číselník.
+            'components' => '/payroll/components?tab=catalog',
             'risky_savings' => '/payroll/components?tab=risky_savings',
             'runs' => '/payroll/runs',
             'rulesets' => '/payroll/rulesets',
@@ -145,15 +179,25 @@ final class PayrollRunIssueGuidance
             $query = [];
             if ($employeeId !== null) $query['person'] = $employeeId;
             if ($employmentId !== null) $query['employment'] = $employmentId;
-            if ($target !== 'employment') $query['panel'] = $target === 'dependants' ? 'dependants' : 'statutory_evidence';
+            if ($target !== 'employment') $query['panel'] = in_array($target, ['dependants', 'deferred_income', 'termination', 'opening_balances', 'accounts'], true) ? $target : 'statutory_evidence';
+            if ($target === 'statutory') {
+                foreach (self::STATUTORY_SECTIONS as $codes => $section) {
+                    if (array_intersect(explode('|', $codes), $parts) !== []) {
+                        $query['field'] = 'statutory.' . $section;
+                        break;
+                    }
+                }
+            }
             if ($target === 'employment') {
                 $query['panel'] = 'employment_terms';
                 if (in_array('part_time_discount_weekly_working_time_missing', $parts, true)) $query['field'] = 'weekly_hours';
-                elseif (in_array('other_withholding_eligibility_unverified', $parts, true)) $query['field'] = 'other_withholding_eligibility';
                 elseif (in_array('employer_rate_category_unverified', $parts, true)) $query['field'] = 'social_employer_rate_category';
                 elseif (array_intersect(['part_time_discount_unverified', 'part_time_discount_relationship_kind_unsupported', 'part_time_discount_may_select_only_one_relationship_per_person'], $parts) !== []) $query['field'] = 'social_part_time_discount_reason';
             }
             if ($query !== []) $path .= '?' . http_build_query($query);
+        } elseif ($target === 'components') {
+            $componentId = self::reference($issue, 'component');
+            if ($componentId !== null) $path .= '&component=' . $componentId;
         } elseif ($target === 'risky_savings') {
             if ($employeeId !== null) $path .= '&person=' . $employeeId;
             if ($employmentId !== null) $path .= '&employment=' . $employmentId;

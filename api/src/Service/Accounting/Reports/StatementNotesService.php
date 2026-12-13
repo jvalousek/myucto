@@ -164,6 +164,10 @@ final class StatementNotesService
         private readonly EntityCategoryService $categories,
         private readonly AccountingSupplierSettingsRepository $settings,
         private readonly AccountingPeriodRepository $periods,
+        private readonly FinancialStatementService $statements,
+        private readonly StatementSupplementPolicy $frameworks,
+        private readonly DeferredTax504Statement $deferredTax,
+        private readonly AverageEmployeesService $employees,
     ) {}
 
     /**
@@ -176,25 +180,56 @@ final class StatementNotesService
      *   missing:list<string>, complete:bool
      * }
      */
-    public function build(int $supplierId, int $periodId): array
+    public function build(int $supplierId, int $periodId, bool $includeSuggestions = false): array
     {
         $period = $this->periods->findById($supplierId, $periodId);
         if ($period === null) {
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
         }
         $fiscalYear = (int) $period['fiscal_year'];
-        $category = $this->categoryFor($supplierId, $periodId);
-        $scopes = self::scopesFor($category, $this->isAudited($supplierId));
+        $is504 = $this->frameworks->framework($supplierId, $periodId) === 'cz_504';
+        $categoryInfo504 = $is504 ? $this->categories->evaluate($supplierId, $periodId) : null;
+        [$category, $categoryError] = $is504
+            ? [(string) $categoryInfo504['category'], null]
+            : $this->evaluatedCategory($supplierId, $periodId);
+        $full504 = $is504 && ($this->isAudited($supplierId) || $categoryInfo504['scope'] === 'full' || !in_array($category, ['micro', 'small'], true));
+        $definitions = $is504 ? StatementNotes504Definition::sections() : self::SECTIONS;
+        $scopes = $is504 ? ($full504 ? ['all', 'full504'] : ['all']) : self::scopesFor($category, $this->isAudited($supplierId));
         $storedRows = $this->storedRows($supplierId, $fiscalYear);
         $stored = [];
         foreach ($storedRows as $key => $row) {
             $stored[$key] = $row['content'];
         }
-        $auto = $this->autoValues($supplierId, $fiscalYear, $category);
+        $auto = $this->autoValues($supplierId, $fiscalYear, $category, $period);
+        if ($is504) $auto = $this->auto504($auto, $period);
+        $draft = !$is504 && $includeSuggestions
+            && in_array($period['status'], ['open', 'closing', 'closed', 'reviewed'], true);
+        $needsDetails = $draft && $categoryError === null && !isset($stored['balance_pl_details']);
+        $usesTaxOffset = !$is504 && $this->settings->taxAuthorityOffsetAppliesIn($supplierId, $fiscalYear);
+        $balance = null;
+        if ($needsDetails || $usesTaxOffset) {
+            try {
+                $balance = $this->statements->balanceSheet($supplierId, $periodId, (string) $period['ends_on'], 'full');
+            } catch (ReportException) {
+            }
+        }
+        $offsetText = $usesTaxOffset ? self::taxAuthorityOffsetText($balance) : null;
+        $suggestions = [];
+        if ($draft) {
+            $suggestions['accounting_principles'] = $offsetText;
+            $suggestions['fx_policy'] = match ($this->settings->getFxRateMode($supplierId)) {
+                'fixed_monthly' => 'V nastavení MyÚčta je pro přepočet dokladů zadán pevný měsíční kurz.',
+                'fixed_annual' => 'V nastavení MyÚčta je pro přepočet dokladů zadán pevný roční kurz.',
+                default => null,
+            };
+        }
+        if ($needsDetails && $balance !== null) {
+            $suggestions['balance_pl_details'] = $this->statementDetailsSuggestion($supplierId, $periodId, $balance);
+        }
 
         $sections = [];
         $missing = [];
-        foreach (self::SECTIONS as $key => $def) {
+        foreach ($definitions as $key => $def) {
             if (!in_array($def['scope'], $scopes, true)) {
                 continue;
             }
@@ -209,22 +244,27 @@ final class StatementNotesService
                 'key'     => $key,
                 'label'   => $def['label'],
                 'legal'   => $def['legal'],
-                'hint'    => $def['hint'] ?? null,
+                'hint'    => $key === 'accounting_principles' && $offsetText !== null
+                    ? 'Rozvaha vykazuje daňové pohledávky a závazky vůči finančnímu úřadu souhrnně, v příloze to uveďte: „' . $offsetText . '"'
+                    : ($def['hint'] ?? null),
                 'scope'   => $def['scope'],
                 'auto'    => $def['auto'],
                 'content' => $content,
+                'suggestion' => $filled ? null : ($suggestions[$key] ?? null),
                 'filled'  => $filled,
                 // Rok, ze kterého je text převzatý a účetní ho ještě nepotvrdila.
                 'carried_over_from_year' => $storedRows[$key]['carried_over_from_year'] ?? null,
             ];
         }
 
+        if ($is504 && ($deferredNote = $this->deferredTax->note($supplierId, $period)) !== null) $sections[] = $deferredNote;
+
         // Nabídka převzetí: má smysl jen tehdy, když loni něco vyplněného je a letos
         // je aspoň jedna neautomatická sekce prázdná.
         $previous = $this->storedRows($supplierId, $fiscalYear - 1);
         $carryOverAvailable = 0;
         foreach ($previous as $key => $row) {
-            if (!isset(self::SECTIONS[$key]) || self::SECTIONS[$key]['auto'] || trim($row['content']) === '') {
+            if (!isset($definitions[$key]) || $definitions[$key]['auto'] || trim($row['content']) === '') {
                 continue;
             }
             if (trim((string) ($stored[$key] ?? '')) === '') {
@@ -232,7 +272,8 @@ final class StatementNotesService
             }
         }
 
-        return [
+        return ($is504 ? ['accounting_framework' => 'cz_504', 'legal_basis' => StatementNotes504Definition::LEGAL,
+            'scope' => $full504 ? 'full' : 'small', 'period' => ['id' => $periodId, 'starts_on' => $period['starts_on'], 'ends_on' => $period['ends_on']]] : []) + [
             'fiscal_year'    => $fiscalYear,
             'category'       => $category,
             'category_label' => self::categoryLabel($category),
@@ -260,15 +301,35 @@ final class StatementNotesService
      * Ručně vyplněný text se NEPŘEPISUJE: účetní ho mohla vědomě upřesnit a automatika
      * by ho tiše přebila. Zmrazí se jen sekce, které vlastní text nemají.
      *
+     * Když kategorii účetní jednotky nejde určit, sekce s kategorií se NEZMRAZÍ (náhled
+     * smí ukázat nejužší rozsah, ale zmražený text by se už nikdy nepřepsal) a metoda
+     * po zmražení ostatních sekcí skončí výjimkou. Uzávěrka pak hlásí varování a schválení
+     * zmražení zopakuje ({@see ensureFrozen()}).
+     *
      * @return int počet zmražených sekcí
+     * @throws ReportException `statement_notes_category_unknown`
      */
     public function freezeAutoValues(int $supplierId, int $fiscalYear, int $periodId, ?int $userId = null): int
     {
         $stored = $this->stored($supplierId, $fiscalYear);
-        $auto = $this->autoValues($supplierId, $fiscalYear, $this->categoryFor($supplierId, $periodId));
+        $is504 = $this->frameworks->framework($supplierId, $periodId) === 'cz_504';
+        $categoryError = null;
+        if ($is504) {
+            $category = (string) $this->categories->evaluate($supplierId, $periodId)['category'];
+        } else {
+            [$category, $categoryError] = $this->evaluatedCategory($supplierId, $periodId);
+        }
+        $period = $this->periods->findById($supplierId, $periodId);
+        $auto = $this->autoValues($supplierId, $fiscalYear, $category, $period);
+        if ($is504) {
+            $auto = $this->auto504($auto, $period);
+        }
 
         $frozen = 0;
         foreach ($auto as $key => $content) {
+            if ($categoryError !== null && $key === 'entity_category') {
+                continue;
+            }
             $existing = $stored[$key] ?? null;
             if (($existing !== null && trim($existing) !== '') || trim((string) $content) === '') {
                 continue;
@@ -276,8 +337,32 @@ final class StatementNotesService
             $this->saveSection($supplierId, $fiscalYear, $key, (string) $content, $userId);
             $frozen++;
         }
+        if ($categoryError !== null) {
+            throw new ReportException(
+                'statement_notes_category_unknown',
+                'Kategorii účetní jednotky se nepodařilo určit, sekce přílohy s kategorií zůstala nezmražená (' . $categoryError . ').',
+            );
+        }
 
         return $frozen;
+    }
+
+    /**
+     * Dozmrazí automatické sekce přílohy období před zákonným schválením. Uzavření knih
+     * je zmrazit mělo, ale jeho selhání knihy nezastaví. Zmražení je idempotentní:
+     * uložený text se nepřepisuje, doplní se jen chybějící sekce.
+     *
+     * @return int počet nově zmražených sekcí
+     * @throws ReportException když zmražení ani teď nejde (schválení se pak odmítne)
+     */
+    public function ensureFrozen(int $supplierId, int $periodId, ?int $userId = null): int
+    {
+        $period = $this->periods->findById($supplierId, $periodId);
+        if ($period === null) {
+            throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
+        }
+
+        return $this->freezeAutoValues($supplierId, (int) $period['fiscal_year'], $periodId, $userId);
     }
 
     /**
@@ -302,13 +387,14 @@ final class StatementNotesService
      */
     public function carryOverFromPreviousYear(int $supplierId, int $fiscalYear, ?int $userId): array
     {
+        $definitions = $this->definitionsForYear($supplierId, $fiscalYear);
         $sourceYear = $fiscalYear - 1;
         $previous = $this->storedRows($supplierId, $sourceYear);
         $current = $this->storedRows($supplierId, $fiscalYear);
 
         $copied = [];
         foreach ($previous as $key => $row) {
-            if (!isset(self::SECTIONS[$key]) || self::SECTIONS[$key]['auto']) {
+            if (!isset($definitions[$key]) || $definitions[$key]['auto']) {
                 continue;
             }
             $existing = $current[$key]['content'] ?? '';
@@ -336,7 +422,8 @@ final class StatementNotesService
         ?int $carriedOverFromYear = null,
     ): void
     {
-        if (!isset(self::SECTIONS[$key])) {
+        $definitions = $this->definitionsForYear($supplierId, $fiscalYear);
+        if (!isset($definitions[$key])) {
             throw new \InvalidArgumentException('Neznámá sekce přílohy: ' . $key);
         }
         $content = $content !== null && trim($content) !== '' ? $content : null;
@@ -414,7 +501,7 @@ final class StatementNotesService
      *
      * @return array<string,string>
      */
-    private function autoValues(int $supplierId, int $fiscalYear, string $category): array
+    private function autoValues(int $supplierId, int $fiscalYear, string $category, ?array $period = null): array
     {
         $out = [];
 
@@ -436,27 +523,123 @@ final class StatementNotesService
         $out['entity_category'] = 'Kategorie účetní jednotky: ' . self::categoryLabel($category)
             . ($this->isAudited($supplierId) ? '; podléhá povinnému auditu.' : '; nepodléhá povinnému auditu.');
 
-        // Průměrný přepočtený počet zaměstnanců je dnes ruční číslo z nastavení výkaznictví.
-        // Dopočet z mzdového modulu neexistuje (`payroll_employees` nenese úvazek), takže
-        // se sem tahá ta hodnota, kterou jednotka uvádí i pro kategorizaci — jiné číslo
-        // na dvou místech závěrky by byl rozpor.
-        $avg = $this->settings->get($supplierId)['avg_employees'] ?? null;
-        if ($avg !== null && (int) $avg > 0) {
-            $out['average_employees'] = 'Průměrný přepočtený počet zaměstnanců v období: ' . (int) $avg . '.';
+        // Stejný údaj jako pro kategorizaci a DPPO ({@see AverageEmployeesService}) — jiné číslo
+        // na dvou místech závěrky by byl rozpor. Nepotvrzený návrh ze mzdové evidence se do
+        // přílohy nepropisuje: sekce zůstane chybějící, dokud ho účetní nepotvrdí.
+        if ($period !== null) {
+            $avg = $this->employees->forPeriod($supplierId, $period, false);
+            if ($avg['value'] !== null && $avg['source'] !== AverageEmployeesService::SOURCE_PAYROLL) {
+                $out['average_employees'] = 'Průměrný přepočtený počet zaměstnanců v období: '
+                    . AverageEmployeesService::number($avg['value']) . '.';
+            }
         }
 
         return $out;
     }
 
-    private function categoryFor(int $supplierId, int $periodId): string
+    private function statementDetailsSuggestion(int $supplierId, int $periodId, array $balance): ?string
+    {
+        $checks = $balance['checks'];
+        if (!$checks['balanced'] || !$checks['profit_matches'] || $checks['unmapped_accounts'] !== []
+            || $checks['negative_net_rows'] !== []) {
+            return null;
+        }
+
+        try {
+            $income = $this->statements->incomeStatement($supplierId, $periodId, $balance['as_of'], 'full');
+        } catch (ReportException) {
+            return null;
+        }
+        if (!$income['checks']['profit_matches'] || $income['checks']['unmapped_accounts'] !== []) {
+            return null;
+        }
+
+        $assets = array_column($balance['assets'], 'net', 'row_code');
+        $liabilities = array_column($balance['liabilities'], 'amount', 'row_code');
+        $amounts = [
+            'Aktiva celkem (netto)' => $checks['assets_net'],
+            'Stálá aktiva (netto)' => $assets['B.'] ?? null,
+            'Vlastní kapitál' => $liabilities['P.A.'] ?? null,
+            'Rezervy' => $liabilities['P.B.'] ?? null,
+            'Závazky' => $liabilities['P.C.'] ?? null,
+            'Čistý obrat' => $income['checks']['net_turnover'],
+            'Výsledek hospodaření za účetní období' => $income['checks']['profit_current'],
+        ];
+        $lines = [];
+        foreach ($amounts as $label => $amount) {
+            if ($amount !== null && (float) $amount !== 0.0) {
+                $lines[] = $label . ': ' . self::formatAmount((float) $amount);
+            }
+        }
+
+        return $lines === [] ? null : 'Podklady k ' . date('j. n. Y', strtotime($balance['as_of'])) . ":\n" . implode("\n", $lines);
+    }
+
+    private static function taxAuthorityOffsetText(?array $balance): string
+    {
+        $text = 'Pohledávky a závazky vůči finančnímu úřadu (daň z příjmů, daň z přidané hodnoty a ostatní daně) '
+            . 'se splatností do jednoho roku jsou v rozvaze vykázány souhrnně podle § 58 odst. 2 vyhlášky č. 500/2002 Sb.';
+        $amounts = $balance['checks']['tax_authority_offset'] ?? null;
+        if (isset($amounts['current'], $amounts['previous'])) {
+            $text .= sprintf(
+                ' Souhrnně vykázaná částka činí %s v běžném a %s v minulém účetním období.',
+                self::formatAmount((float) $amounts['current']),
+                self::formatAmount((float) $amounts['previous']),
+            );
+        }
+        return $text;
+    }
+
+    private static function formatAmount(float $amount): string
+    {
+        return number_format($amount, 2, ',', ' ') . ' Kč';
+    }
+
+    private function definitionsForYear(int $supplierId, int $fiscalYear): array
+    {
+        $period = $this->periods->findByYear($supplierId, $fiscalYear);
+        return $period !== null && $this->frameworks->framework($supplierId, (int) $period['id']) === 'cz_504'
+            ? StatementNotes504Definition::sections() : self::SECTIONS;
+    }
+
+    private function auto504(array $auto, array $period): array
+    {
+        $date = static fn (string $value): string => (new \DateTimeImmutable($value))->format('d.m.Y');
+        return ['n504_identification' => $auto['entity_identification'] ?? '',
+            'n504_category' => $auto['entity_category'] ?? '',
+            'n504_period' => 'Účetní období od ' . $date($period['starts_on']) . ' do ' . $date($period['ends_on']) . '.'];
+    }
+
+    /**
+     * Kategorie účetní jednotky pro přílohu. Bez dat pro kategorizaci se náhled drží
+     * nejužšího rozsahu (nadsadit povinnosti jednotce, o které nic nevíme, by přílohu
+     * jen zaplevelilo); druhý prvek pak nese důvod, aby se náhradní kategorie nezmrazila.
+     *
+     * @return array{0:string, 1:?string} kategorie, chyba vyhodnocení (null = vyhodnoceno)
+     */
+    private function evaluatedCategory(int $supplierId, int $periodId): array
     {
         try {
-            return (string) ($this->categories->evaluate($supplierId, $periodId)['category'] ?? 'micro');
-        } catch (\Throwable) {
-            // Bez dat pro kategorizaci se drž nejužšího rozsahu — nadsadit povinnosti
-            // jednotce, o které nic nevíme, by přílohu jen zaplevelilo.
-            return 'micro';
+            return [(string) ($this->categories->evaluate($supplierId, $periodId)['category'] ?? 'micro'), null];
+        } catch (\Throwable $e) {
+            return ['micro', $e->getMessage() . self::conflictingAccountsHint($e)];
         }
+    }
+
+    /**
+     * Nesoulad čistého obratu mezi druhovým a účelovým členěním nese v kontextu konkrétní
+     * účty ({@see NetTurnoverReadService}). Bez nich hláška při schválení závěrky říká jen
+     * „ověřte nastavení" a účetní neví, který účet hledat.
+     */
+    private static function conflictingAccountsHint(\Throwable $e): string
+    {
+        for ($cur = $e; $cur !== null; $cur = $cur->getPrevious()) {
+            if ($cur instanceof ReportException && is_array($cur->context['accounts'] ?? null) && $cur->context['accounts'] !== []) {
+                $codes = array_slice(array_map(static fn (array $a): string => (string) $a['account_code'], $cur->context['accounts']), 0, 10);
+                return ' Účty s rozdílem: ' . implode(', ', $codes) . '.';
+            }
+        }
+        return '';
     }
 
     private function isAudited(int $supplierId): bool

@@ -7,6 +7,7 @@ namespace MyInvoice\Tests\Integration\Bank;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Bank\StatementMatcher;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Bank\Match\MatchSuggestionException;
 use MyInvoice\Service\Bank\Match\MatchSuggestionService;
 use MyInvoice\Service\Invoice\FinalFromProformaCreator;
@@ -54,7 +55,7 @@ final class StatementMatcherVarsymbolTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             // Mailer null: párování nesmí v testu posílat reálné e-maily.
             $this->matcher = new StatementMatcher(
@@ -106,6 +107,8 @@ final class StatementMatcherVarsymbolTest extends TestCase
         // Smaž testovací výpisy (cascade smaže i jejich transakce) a faktury podle markeru.
         $pdo->prepare("DELETE FROM bank_statements WHERE file_name LIKE ?")
             ->execute(['%' . self::FILE_MARKER . '%']);
+        $pdo->prepare('DELETE FROM other_items WHERE supplier_id = ? AND title = ?')
+            ->execute([$this->supplierId, self::FILE_MARKER]);
         $placeholders = implode(',', array_fill(0, count(self::TEST_VARSYMBOLS), '?'));
         // Nejdřív finály (parent_invoice_id != NULL), pak zbytek — kvůli FK na parent.
         $pdo->prepare("DELETE FROM invoices WHERE supplier_id = ? AND varsymbol IN ($placeholders) AND parent_invoice_id IS NOT NULL")
@@ -165,6 +168,49 @@ final class StatementMatcherVarsymbolTest extends TestCase
 
         $status = $this->db->pdo()->query("SELECT status FROM invoices WHERE id = {$this->invoiceId}")->fetchColumn();
         self::assertSame('paid', $status, 'Spárovaná faktura má být označená jako zaplacená.');
+    }
+
+    public function testAllocatedOtherItemPaymentCannotAlsoPayInvoiceInSingleOrBatchMatch(): void
+    {
+        $this->seed('2099000099', '2099000099', 500.00);
+        $this->allocateOtherItemPayment(500.00);
+
+        $single = $this->matcher->match($this->transactionId);
+        $batch = $this->matcher->matchBatch([$this->transactionId])[$this->transactionId];
+
+        self::assertSame('other_item_allocated', $single['reason'] ?? null);
+        self::assertSame('other_item_allocated', $batch['reason'] ?? null);
+        self::assertSame('unmatched', $single['status'] ?? null);
+        self::assertSame('unmatched', $batch['status'] ?? null);
+        self::assertSame('issued', $this->db->pdo()->query('SELECT status FROM invoices WHERE id = ' . $this->invoiceId)->fetchColumn());
+        self::assertSame(0, (int) $this->db->pdo()->query('SELECT COUNT(*) FROM invoice_payments WHERE bank_transaction_id = ' . $this->transactionId)->fetchColumn());
+    }
+
+    public function testLockedTransactionClaimRejectsOtherItemAllocation(): void
+    {
+        $this->seed('2099000099', '2099000099', 500.00);
+        $this->allocateOtherItemPayment(500.00);
+        $pdo = $this->db->pdo();
+        $pdo->beginTransaction();
+        try {
+            self::assertFalse((new \ReflectionMethod($this->matcher, 'claimTransaction'))
+                ->invoke($this->matcher, $pdo, $this->transactionId));
+        } finally {
+            $pdo->rollBack();
+        }
+    }
+
+    private function allocateOtherItemPayment(float $amount): void
+    {
+        $pdo = $this->db->pdo();
+        $day = $this->date->format('Y-m-d');
+        $pdo->prepare('INSERT INTO other_items (supplier_id, side, title, issued_on, due_on, amount, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$this->supplierId, 'receivable', self::FILE_MARKER, $day, $day, $amount, 'confirmed']);
+        $itemId = (int) $pdo->lastInsertId();
+        $pdo->prepare('INSERT INTO other_item_allocations (supplier_id, other_item_id, bank_transaction_id, amount, payment_on)
+            VALUES (?, ?, ?, ?, ?)')
+            ->execute([$this->supplierId, $itemId, $this->transactionId, $amount, $day]);
     }
 
     public function testLeadingZeroVsStillMatches(): void
@@ -290,6 +336,23 @@ final class StatementMatcherVarsymbolTest extends TestCase
             $proformaId,
             (int) $pdo->query("SELECT matched_invoice_id FROM bank_transactions WHERE id = {$this->transactionId}")->fetchColumn()
         );
+    }
+
+    public function testIndexedMatchKeyEqualsNormalizer(): void
+    {
+        if (!$this->db->hasColumn('invoices', 'varsymbol_match_key')) {
+            $this->markTestSkipped('Schéma bez migrace 2010.');
+        }
+        $pdo = $this->db->pdo();
+        foreach (['2099-00042', 'A209900042', '2099000099'] as $varsymbol) {
+            $this->seed($varsymbol, $varsymbol, 10.00);
+            self::assertSame(
+                VariableSymbolNormalizer::matchKey($varsymbol),
+                (string) $pdo->query("SELECT varsymbol_match_key FROM invoices WHERE id = {$this->invoiceId}")->fetchColumn(),
+                "Klíč sloupce a normalizátoru se pro „{$varsymbol}\" musí shodovat, jinak párování doklad nenajde.",
+            );
+            $this->cleanup();
+        }
     }
 
     public function testWrongVsDoesNotMatch(): void

@@ -72,6 +72,7 @@ final class SouhrnneHlaseniBuilder
         private readonly VatLedgerService $ledger,
         // Archiv podání — stav, který ve VIES vznikl řádným hlášením a předchozími následnými.
         private readonly TaxSubmissionRepository $submissions,
+        private readonly SubmissionVariantGuard $variantGuard,
     ) {}
 
     /**
@@ -310,8 +311,21 @@ final class SouhrnneHlaseniBuilder
                     : sprintf('%04d-%02d', $year, $month),
                 'rows_count'          => $totalRows,
                 'total_amount'        => round($totalAmount, 2),
+                // Součet řádků PŘED zaokrouhlením (v haléřích) = to, co sčítá DPHDP3 ř. 20+21+31.
+                // Rozdíl proti total_amount je jen zaokrouhlení po řádcích (viz formatAmount),
+                // UI ho vysvětluje, aby nevypadal jako chyba. Následné hlášení nese jen opravné
+                // řádky, takže tam srovnání s přiznáním nedává smysl.
+                'total_amount_exact'  => $isFollowUp ? null : round(array_sum(array_map(
+                    static fn (array $r): float => (float) $r['amount'],
+                    $rows,
+                )), 2),
                 'rows'                => $rows,
                 'submission_deadline' => $deadline,
+                // Řádné hlášení už evidované → karta termínu nehlásí prodlení. Následné má
+                // vlastní lhůtu od zjištění, tam odpočet zůstává.
+                'filed_at'            => $isFollowUp ? null : $this->variantGuard->filedAt(
+                    $supplierId, 'dphshv', $year, $quarter !== null ? null : $month, $quarter, ['R'],
+                ),
                 'variant'             => $variant,
                 'shvies_forma'        => $forma,
                 'is_follow_up'        => $isFollowUp,
@@ -498,6 +512,17 @@ final class SouhrnneHlaseniBuilder
     }
 
     /**
+     * Vstupuje řádek vydaného dokladu do souhrnného hlášení? Kód plnění 20/31/22
+     * a odběratel z jiného členského státu EU. Totéž pravidlo používá vynucená
+     * úprava faktury přes API token ({@see \MyInvoice\Action\Invoice\UpdateInvoiceAction}).
+     */
+    public static function entersSummaryReport(?string $code, ?string $countryIso2, bool $countryIsEu): bool
+    {
+        return $code !== null && isset(self::VAT_CODE_TO_SH_TYPE[$code])
+            && $countryIsEu && $countryIso2 !== null && $countryIso2 !== 'CZ';
+    }
+
+    /**
      * Sebere EU dodávky (vystavené faktury s VAT kódem 20/22 + EU klient s DIČ).
      * Agreguje per (k_stat, vat_id, sh_type).
      *
@@ -522,25 +547,21 @@ final class SouhrnneHlaseniBuilder
         $result = [];
         $missingSeen = [];
         $missingVatSeen = [];
-        foreach ($this->ledger->rows($supplierId, $start, $end, includeDrafts: false) as $r) {
+        foreach ($this->ledger->iterateRows($supplierId, $start, $end, includeDrafts: false) as $r) {
             if ($r['source'] !== 'sale') continue;
             $code = $r['code'];
-            if ($code === null || !isset(self::VAT_CODE_TO_SH_TYPE[$code])) continue;
-            if (!$r['country_is_eu'] || $r['country_iso2'] === 'CZ' || $r['country_iso2'] === null) continue;
+            if (!self::entersSummaryReport($code, $r['country_iso2'], (bool) $r['country_is_eu'])) continue;
 
-            // c_vat = DIČ BEZ prefixu země (strhne jen prefix odpovídající zemi, ne
-            // libovolná 2 písmena — FR má alfanumerickou vnitrostátní část; GR→EL).
-            // Používáme sdílenou (a proti VIES ověřenou) normalizaci z KH. Issue #238.
+            // k_stat = stát, který DIČ přidělil (prefix DIČ má přednost před zemí adresy),
+            // c_vat = DIČ BEZ TOHOTO prefixu (XSD: „bez kódu státu"). Obojí určuje jedna
+            // sdílená funkce — dřív se k_stat bral z prefixu, ale strhával se jen prefix
+            // země ADRESY, takže při rozdílu šlo `k_stat="PL" c_vat="PL…"`. Řecko EL/GR,
+            // alfanumerická francouzská národní část a DIČ bez prefixu viz euVatRegistration().
             $rawDic = trim((string) ($r['counterparty_dic'] ?? ''));
-            // Stát, který DIČ přidělil: prefix DIČ má přednost před zemí adresy.
             $addressStat = KontrolniHlaseniBuilder::khCountryCode((string) $r['country_iso2']);
-            $prefix = strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', $rawDic) ?? '', 0, 2));
-            // Prefix se překládá stejně jako země adresy: Řecko má ISO „GR", ale pro DPH/VIES
-            // se používá „EL" — a to platí i tehdy, když je DIČ v kartě zapsané s GR.
-            $kStat = preg_match('/^[A-Z]{2}$/', $prefix) === 1
-                ? KontrolniHlaseniBuilder::khCountryCode($prefix)
-                : $addressStat;
-            $vatId = KontrolniHlaseniBuilder::cleanEuVatId($rawDic, (string) $r['country_iso2']);
+            $registration = KontrolniHlaseniBuilder::euVatRegistration($rawDic, (string) $r['country_iso2']);
+            $kStat = $registration['k_stat'];
+            $vatId = $registration['vat_id'];
             if ($vatId === '') {
                 // Dřív se takový řádek tiše vypustil: dodávka zmizela ze souhrnného hlášení,
                 // ale na ř. 20/21 přiznání zůstala — rozdíl, na který nic neupozornilo.
@@ -638,15 +659,21 @@ final class SouhrnneHlaseniBuilder
     /**
      * Hodnota plnění v celých korunách — zaokrouhlení na plnou částku, tedy OD NULY.
      *
-     * Kladná hodnota nahoru (dosavadní chování, drží ho i test). Záporná hodnota ale
-     * `ceil()` zaokrouhloval SMĚREM K NULE, takže dobropis do JČS podhodnotil — správně
-     * musí jít dolů, aby se opravovaná částka nezmenšila. Že se u kladných řádků
-     * zaokrouhluje nahoru a ne matematicky, je převzatý předpoklad: souhrnné hlášení se
-     * tím systematicky rozchází s ř. 20+21 přiznání (haléře, matematické zaokrouhlení)
-     * a čím víc protistran, tím větší rozdíl — stojí za ověření proti pokynům k SH.
+     * Nahoru to předepisuje sama struktura EPO: popis atributu `pln_hodnota` v DPHSHV
+     * (api/xsd/dphshv.xsd, shodně s živým https://adisspr.mfcr.cz/adis/jepo/schema/dphshv_epo2.xsd)
+     * říká „Celková hodnota plnění se zaokrouhlí na celé koruny nahoru. Celková hodnota
+     * plnění musí být vždy celé číslo." a doslova totéž stojí v pokynech k tiskopisu SH
+     * (25 5525 vzor č. 7, „Celková hodnota plnění v Kč"). Zaokrouhluje se celková hodnota
+     * řádku (stát × DIČ × kód plnění, dobropisy v ní záporně), kdežto přiznání (DPHDP3
+     * ř. 20, 21, 31) sčítá haléře a zaokrouhluje až součet. Součet SH proto může přiznání
+     * převýšit až o 1 Kč na řádek a není to chyba; VatCrossCheckService kvůli tomu
+     * porovnává nezaokrouhlené řádky.
+     *
+     * Záporná hodnota (dobropis do JČS převyšuje dodávky) jde od nuly, aby se opravovaná
+     * částka nezmenšila. Směr u záporné hodnoty pokyny ani struktura EPO neupravují.
      */
     private function formatAmount(float $amount): string
     {
-        return (string) (int) ($amount < 0 ? floor($amount) : ceil($amount));
+        return (string) EpoAmount::wholeCzkUp($amount);
     }
 }

@@ -1,8 +1,10 @@
+import type { DocumentListFilterParams, DocumentListInsights } from './documentList'
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 
 /** `supplier_id` aktivní firmy pro odkazy otevírané mimo axios (prefix `?` nebo `&`). */
 function supplierQuery(prefix: '?' | '&'): string {
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   return sid && /^\d+$/.test(sid) ? `${prefix}supplier_id=${sid}` : ''
 }
 
@@ -44,6 +46,9 @@ export interface CashRegister {
   is_default: boolean; is_active: boolean
   /** L-3: pokladna má vlastní číselnou řadu PPD/VPD; false = společná řada firmy. */
   own_series?: boolean
+  /** Počáteční stav valutové pokladny ve valutě k začátku dne `opening_foreign_date`. */
+  opening_foreign_amount?: number | null
+  opening_foreign_date?: string | null
   documents_count: number
   balance: number; balance_date: string   // v list i detail response (O12 — bez /balance endpointu)
   balance_foreign?: number | null          // duální zůstatek valutové pokladny (§11); null u CZK
@@ -52,17 +57,22 @@ export interface CashRegister {
 
 export interface CashRegisterPayload {
   name: string; account_code: string; currency_code?: string; is_default?: boolean; own_series?: boolean
+  opening_foreign_amount?: string | number | null; opening_foreign_date?: string | null
 }
 
 export interface CashDocument {
   id: number; supplier_id: number; register_id: number
   doc_type: CashDocType; purpose: CashPurpose
   doc_number: string | null               // null jen u draftu (FE v1 drafty nezobrazuje)
+  /** Řada z číselníku: na konceptu volba, u čísla nová řada (null = dosavadní PPD/VPD). */
+  number_series_id?: number | null
   issue_date: string; tax_date: string | null
   partner_name: string | null; partner_ic: string | null; partner_dic: string | null
   description: string
   total_amount: number; currency_code: string
   fx_rate?: number; amount_foreign?: number | null   // valutová pokladna (§11): total_amount = CZK ekvivalent
+  /** Korunová úhrada cizoměnového dokladu: uhrazená částka v měně hrazeného dokladu. */
+  settled_document_amount?: number | null
   vat_mode: 'none' | 'vat'; vat_lines: CashVatLine[]
   invoice_id: number | null; invoice_number?: string | null
   purchase_invoice_id: number | null; purchase_invoice_number?: string | null
@@ -76,14 +86,18 @@ export interface CashDocument {
 
 export interface CreateCashDocumentPayload {
   register_id: number; doc_type: CashDocType; purpose: CashPurpose
-  issue_date: string; tax_date?: string
+  /** Řada z číselníku (víc řad v jedné pokladně); vynechané = beze změny, null = výchozí řada. */
+  number_series_id?: number | null
+  issue_date: string; tax_date?: string | null
   description: string; total_amount: number
-  amount_foreign?: number | null; fx_rate?: number   // valutová pokladna — částka v cizí měně + volitelný ruční kurz
-  partner_name?: string; partner_ic?: string; partner_dic?: string
+  amount_foreign?: number | null; fx_rate?: number | null   // valutová pokladna — částka v cizí měně + volitelný ruční kurz
+  partner_name?: string | null; partner_ic?: string | null; partner_dic?: string | null
   vat_mode?: 'none' | 'vat'; vat_lines?: CashVatLine[]
-  invoice_id?: number; purchase_invoice_id?: number
-  rule_key?: string; counter_account_code?: string
+  invoice_id?: number | null; purchase_invoice_id?: number | null
+  rule_key?: string | null; counter_account_code?: string | null
   post?: boolean                          // default true — create+post v 1 transakci (O2)
+  /** EET: zařízení pro tržbu, když pokladna žádné namapované nemá. */
+  eet_device_id?: number | null
 }
 
 export interface CashDocumentCreateResult {
@@ -105,12 +119,13 @@ export interface CashDocumentDeleteResult {
   deleted_entry_ids?: number[]
 }
 
-export interface CashDocumentFilters {
+export interface CashDocumentFilters extends DocumentListFilterParams {
   register_id?: number; doc_type?: CashDocType; purpose?: CashPurpose
   status?: CashDocumentStatus; from?: string; to?: string; q?: string
   page?: number; per_page?: number
 }
 export interface CashDocumentListResponse {
+  insights?: DocumentListInsights
   items: CashDocument[]; total: number; page: number; per_page: number
 }
 
@@ -121,11 +136,21 @@ export interface UnpaidDocumentOption {
   id: number; kind: 'invoice' | 'purchase_invoice'; number: string
   partner_name: string; total: number; paid: number; remaining: number
   currency_code: string; issued_on: string
+  /** IČ a DIČ odběratele (FV) nebo dodavatele (PF) z evidence klientů. */
+  partner_ic?: string | null
+  partner_dic?: string | null
   /** Zálohová faktura — úhrada se účtuje jako přijatá záloha (211/324), ne na saldokonto 311. */
   is_proforma?: boolean
   invoice_type?: string
   /** Přijatá faktura: běžná / daňový doklad k záloze (DDKP). */
   document_kind?: string | null
+  /**
+   * Cizoměnový doklad hrazený korunami: kurz dokladu, zbytek přepočtený tímto kurzem
+   * a kurzová tolerance v Kč, ve které koruny uhradí celý zbytek. U korunového chybí.
+   */
+  exchange_rate?: number
+  remaining_czk?: number
+  czk_tolerance?: number
 }
 
 export interface CashBookItem {
@@ -140,6 +165,8 @@ export interface CashBookFilters {
   from: string; to: string
   q?: string; doc_type?: CashDocType | ''; purpose?: CashPurpose | ''
   page?: number; per_page?: number
+  /** `desc` = od nejnovějšího; zůstatek řádku zůstává chronologický. PDF ho nebere. */
+  sort_dir?: 'asc' | 'desc'
 }
 export interface CashBookReport {
   register: CashRegister; opening_balance: number; items: CashBookItem[]
@@ -182,12 +209,16 @@ export const cashApi = {
   updateDocument: (id: number, p: CreateCashDocumentPayload) =>
     api.put<CashDocument>(`/accounting/cash-documents/${id}`, p).then(r => r.data),
   // Zaúčtování draftu (přidělí číslo řady a založí deníkový zápis).
-  postDocument: (id: number) =>
-    api.post<CashDocumentPostResult>(`/accounting/cash-documents/${id}/post`).then(r => r.data),
+  postDocument: (id: number, eetDeviceId?: number | null) =>
+    api.post<CashDocumentPostResult>(`/accounting/cash-documents/${id}/post`,
+      eetDeviceId ? { eet_device_id: eetDeviceId } : undefined).then(r => r.data),
   // Storno vrací varování stejně jako zaúčtování (posunutý protizápis, záporná pokladna).
-  reverseDocument: (id: number, reason: string, entryDate?: string) =>
+  reverseDocument: (id: number, reason: string, entryDate?: string, eetCorrectionReason?: string) =>
     api.post<{ reversal_entry_id: number | null; warnings: string[] }>(
-      `/accounting/cash-documents/${id}/reverse`, { reason, entry_date: entryDate }).then(r => r.data),
+      `/accounting/cash-documents/${id}/reverse`,
+      eetCorrectionReason
+        ? { reason, entry_date: entryDate, eet_correction_reason: eetCorrectionReason }
+        : { reason, entry_date: entryDate }).then(r => r.data),
   // force=1 → smaže doklad i s účetními zápisy (bez force jen draft).
   deleteDocument: (id: number, force = false) =>
     api.delete<CashDocumentDeleteResult>(`/accounting/cash-documents/${id}`,

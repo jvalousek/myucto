@@ -14,10 +14,12 @@ use MyInvoice\Repository\Payroll\PayrollTimeValue;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Demo\DemoMode;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\Component\PayrollComponentJmhzMappingDefaults;
 use MyInvoice\Service\Payroll\Component\PayrollComponentJmhzTargetCatalog;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzComponentSourceRule;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -34,6 +36,7 @@ final class PayrollComponentJmhzMappingsAction
         private readonly PayrollModuleAccess $access,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly DemoMode $demo,
     ) {}
 
     public function targets(Request $request, Response $response): Response
@@ -62,14 +65,22 @@ final class PayrollComponentJmhzMappingsAction
         // specifikace se instaluje teprve při zápisu mapování), takže dřív by
         // nebylo na co mapovat. Účetní tak vidí předvyplněný stav rovnou tady
         // a může ho přepsat; doplňuje se jen tam, kde ještě žádná volba není.
-        foreach ($this->mappingDefaults->apply($supplierId) as $default) {
-            $this->audit($request, 'payroll.component_jmhz_mapping.default_applied', $default, null);
+        // Ukázka je jen ke čtení, tam se předvyplnění neukládá.
+        if (!$this->demo->enabled()) {
+            foreach ($this->mappingDefaults->apply($supplierId) as $default) {
+                $this->audit($request, 'payroll.component_jmhz_mapping.default_applied', $default, null);
+            }
         }
         $mappings = $this->mappings->listForSupplier($supplierId);
+        $unverified = $this->mappingDefaults->unverifiedBonusDefaults($supplierId);
         $items = [];
         foreach ($this->components->list($supplierId) as $component) {
             $componentId = PayrollTimeValue::int($component['id'] ?? null, 'component_id');
-            $items[] = $this->responsePayload($component, $mappings[$componentId] ?? null);
+            $items[] = $this->responsePayload(
+                $component,
+                $mappings[$componentId] ?? null,
+                isset($unverified[$componentId]),
+            );
         }
 
         return Json::ok($response, ['items' => $items]);
@@ -91,6 +102,7 @@ final class PayrollComponentJmhzMappingsAction
         return Json::ok($response, $this->responsePayload(
             $component,
             $this->mappings->find($supplierId, $componentId),
+            $this->mappingDefaults->unverifiedBonusDefaults($supplierId, [$componentId]) !== [],
         ));
     }
 
@@ -118,6 +130,7 @@ final class PayrollComponentJmhzMappingsAction
         }
         try {
             $expectedVersion = $this->optionalVersion($body['row_version'] ?? null);
+            $unverifiedBefore = $this->mappingDefaults->unverifiedBonusDefaults($supplierId, [$componentId]) !== [];
             $mapping = $this->saveMapping(
                 $request,
                 $supplierId,
@@ -125,6 +138,13 @@ final class PayrollComponentJmhzMappingsAction
                 $targetId,
                 $expectedVersion,
             );
+            if ($unverifiedBefore
+                && $this->mappingDefaults->unverifiedBonusDefaults($supplierId, [$componentId]) === []
+            ) {
+                // Potvrzení výchozího zařazení stejným cílem obsah nemění, ale
+                // je to rozhodnutí účetní a má být dohledatelné.
+                $this->audit($request, 'payroll.component_jmhz_mapping.default_confirmed', $mapping, $mapping);
+            }
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         } catch (\OutOfBoundsException $e) {
@@ -136,7 +156,11 @@ final class PayrollComponentJmhzMappingsAction
                 'current_row_version' => $e->currentVersion,
             ]);
         }
-        return Json::ok($response, $this->responsePayload($component, $mapping));
+        return Json::ok($response, $this->responsePayload(
+            $component,
+            $mapping,
+            $this->mappingDefaults->unverifiedBonusDefaults($supplierId, [$componentId]) !== [],
+        ));
     }
 
     /** @param array<string,string> $args */
@@ -170,7 +194,7 @@ final class PayrollComponentJmhzMappingsAction
 
     private function authorize(Request $request, Response $response, AccessLevel $level): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -217,13 +241,19 @@ final class PayrollComponentJmhzMappingsAction
      * @param array<string,mixed>|null $mapping
      * @return array<string,mixed>
      */
-    private function responsePayload(array $component, ?array $mapping): array
+    private function responsePayload(array $component, ?array $mapping, bool $bonusRegularityUnverified = false): array
     {
         $treatment = PayrollTimeValue::string($component['jmhz_treatment'] ?? null, 'jmhz_treatment');
         $active = $mapping !== null
             && PayrollTimeValue::bool($mapping['is_active'] ?? null, 'is_active');
         $status = match ($treatment) {
-            'included' => $active ? 'configured' : 'missing',
+            'included' => $active
+                ? 'configured'
+                : (JmhzComponentSourceRule::belongsOutsideWageBreakdown(
+                    $treatment,
+                    $component['tax_treatment'] ?? null,
+                    $component['component_kind'] ?? null,
+                ) ? 'outside_breakdown' : 'missing'),
             'manual_review' => 'manual_review',
             default => 'excluded',
         };
@@ -244,6 +274,10 @@ final class PayrollComponentJmhzMappingsAction
                     PayrollTimeValue::string($component['tax_treatment'] ?? null, 'tax_treatment'),
                 )
                 : null,
+            // Neblokující upozornění: zařazení odměny do nepravidelných (10331)
+            // vytvořilo dřívější výchozí pravidlo a účetní ho neověřila. Uložením
+            // zařazení (i stejného) upozornění zmizí.
+            'review_hint' => $bonusRegularityUnverified ? 'bonus_regularity_unverified' : null,
         ];
     }
 

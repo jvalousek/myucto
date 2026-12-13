@@ -14,6 +14,11 @@ final class PayrollAccountingDefaults
         'partner_gross_credit' => ['code' => '366', 'type' => 'liability'],
         'statutory_gross_debit' => ['code' => '523', 'type' => 'expense'],
         'statutory_gross_credit' => ['code' => '366', 'type' => 'liability'],
+        // Odměna za výkon funkce jednatele, který NENÍ společníkem: věřitelem je
+        // jako zaměstnanec, takže 523/331. U společníka (příznak vztahu
+        // `statutory_partner`) zůstává 523/366 ze `statutory_gross_credit`.
+        // Nenastavená (prázdná) předkontace = dosavadní zápis 523/366 pro všechny.
+        'statutory_nonpartner_gross_credit' => ['code' => '331', 'type' => 'liability'],
         'employer_insurance_debit' => ['code' => '524', 'type' => 'expense'],
         // Sociální a zdravotní pojištění MÁ KAŽDÉ SVOU ANALYTIKU.
         //
@@ -91,6 +96,18 @@ final class PayrollAccountingDefaults
         // Analytiky doplnila do osnovy migrace 1658.
         'other_deductions_credit' => ['code' => '379.100', 'type' => 'liability'],
         'enforcement_deductions_credit' => ['code' => '379.200', 'type' => 'liability'],
+        // Paušální náhrada nákladů plátce mzdy (§ 270 odst. 2 o. s. ř., § 3
+        // nař. vlády č. 595/2006 Sb., 50 Kč měsíčně). Zaměstnanci se srazí
+        // CELÁ částka a účtuje se na 379.200, oprávněnému se ale posílá jen
+        // sražené MÍNUS paušál — paušál si plátce odečte a nechá. Bez převodu
+        // na výnos zůstával na 379.200 každý měsíc zůstatek 50 Kč, který se
+        // žádnou platbou nevyrovnal (379.200 nikdy nevyšlo na nulu).
+        //
+        // Výnos plátce, ne mzda ani refundace nákladu: náhrada nákladů spojených
+        // s prováděním srážek, směrná osnova ji řadí do ostatních provozních
+        // výnosů (648). Výchozí hodnotu dostane jen firma, která 648 v osnově
+        // má; jinak zůstává nenastavená a účtuje se jako dřív.
+        'enforcement_fee_revenue_credit' => ['code' => '648', 'type' => 'revenue'],
         // Protiúčet zápočtu čisté mzdy na účet společníka (331/366 MD / 365 D).
         // Firemní default; konkrétní analytiku (365.100…) drží výplatní pravidlo
         // osoby, viz PayrollPartnerSettlement.
@@ -144,6 +161,15 @@ final class PayrollAccountingDefaults
         // vyvedla a do rozdělení srážek pustila účet, který se nesráží —
         // rozbor je v migraci 1618.
         'travel_expense_debit' => ['code' => '512', 'type' => 'expense'],
+        // Zákonné pojištění odpovědnosti zaměstnavatele (vyhl. 125/1993 Sb.).
+        // Pojistné si zaměstnavatel počítá sám a pojišťovna žádný doklad
+        // nevystavuje, takže předpis vzniká spolu se čtvrtletním závazkem
+        // ({@see \MyInvoice\Service\Payroll\Payment\PayrollAccidentInsurancePosting}).
+        // Není to mzda ani zákonné sociální pojištění (524) — je to pojistné,
+        // proto 548. Závazek vůči pojistiteli má vlastní analytiku 379.400,
+        // stejně jako ostatní věřitelé na 379 (Ú-14).
+        'accident_insurance_debit' => ['code' => '548', 'type' => 'expense'],
+        'accident_insurance_credit' => ['code' => '379.400', 'type' => 'liability'],
     ];
 
     /**
@@ -167,7 +193,52 @@ final class PayrollAccountingDefaults
         'travel_expense_debit',
         'withholding_tax_credit',
         'enforcement_deductions_credit',
+        'enforcement_fee_revenue_credit',
+        'accident_insurance_debit',
+        'accident_insurance_credit',
+        'statutory_nonpartner_gross_credit',
     ];
+
+    /**
+     * Předkontace, kterou firma smí nechat NENASTAVENOU (prázdný řetězec).
+     *
+     * Výnos z paušálu plátce mzdy potřebuje účet, který stávající firma
+     * v osnově mít nemusí. Vynutit výchozí 648 by takové firmě zablokovalo
+     * uložení nastavení mezd („Účet 648 neexistuje"); nenastavený klíč se proto
+     * do snapshotu běhu vůbec nezmrazí a účtuje se přesně jako dřív (viz
+     * SNAPSHOT_GATED_ACCOUNTS).
+     *
+     * @var list<string>
+     */
+    public const NULLABLE_ACCOUNTS = [
+        'enforcement_fee_revenue_credit',
+        'statutory_nonpartner_gross_credit',
+    ];
+
+    /**
+     * Nenastavitelná předkontace, kterou klient, který ji neposlal, NEZAPNE.
+     *
+     * U výnosu z paušálu plátce mzdy se chybějící klíč doplní výchozím účtem,
+     * má-li ho firma v osnově. Závazek odměny jednatele by tím ale stávající firmě
+     * při prvním uložení nastavení jiným klientem (import, převod) tiše přesunul
+     * z 366 na 331. Nastavuje se proto jen výslovně; nově zakládané firmě ji
+     * předvyplní formulář nastavení ({@see \MyInvoice\Repository\Payroll\PayrollEmployerSettingsRepository}).
+     *
+     * @var list<string>
+     */
+    public const EXPLICIT_ONLY_ACCOUNTS = [
+        'statutory_nonpartner_gross_credit',
+    ];
+
+    public static function isExplicitOnly(string $key): bool
+    {
+        return in_array($key, self::EXPLICIT_ONLY_ACCOUNTS, true);
+    }
+
+    public static function isNullable(string $key): bool
+    {
+        return in_array($key, self::NULLABLE_ACCOUNTS, true);
+    }
 
     /**
      * Účet, na kterém předkontace {@see SNAPSHOT_GATED_ACCOUNTS} SEDĚLA, než
@@ -224,6 +295,13 @@ final class PayrollAccountingDefaults
         // by spadlo na kontrolu cílového otisku.
         'enforcement_deductions_credit',
         'risky_savings_credit',
+        // Paušál plátce mzdy se dosud neúčtoval zvlášť vůbec — zůstával na
+        // závazku 379.200. Převod na výnos by zápis dřív schválené revize
+        // ZMĚNIL, takže platí jen pro snapshot, který klíč nese.
+        'enforcement_fee_revenue_credit',
+        // Odměna jednatele se dosud účtovala vždy proti 366; 331 u jednatele,
+        // který není společníkem, platí jen pro snapshot, který klíč nese.
+        'statutory_nonpartner_gross_credit',
     ];
 
     /** Výchozí účet klíče, nebo `null` u neznámého klíče. */
@@ -266,12 +344,18 @@ final class PayrollAccountingDefaults
         return self::PRE_SPLIT_ACCOUNTS[$key] ?? null;
     }
 
-    /** @return array<string,string> */
+    /**
+     * Výchozí sada předkontací. Předkontace {@see EXPLICIT_ONLY_ACCOUNTS} v ní
+     * nejsou: změnily by zápis, který firma odjakživa dělá, takže se zapínají jen
+     * výslovně (nově zakládané firmě je nabídne formulář nastavení).
+     *
+     * @return array<string,string>
+     */
     public static function codes(): array
     {
         return array_map(
             static fn (array $definition): string => $definition['code'],
-            self::ACCOUNTS,
+            array_diff_key(self::ACCOUNTS, array_flip(self::EXPLICIT_ONLY_ACCOUNTS)),
         );
     }
 
@@ -339,6 +423,35 @@ final class PayrollAccountingDefaults
             'employer_insurance_debit' => 'employer_insurance_debit',
             'employer_insurance_credit' => 'social_insurance_credit',
         ];
+    }
+
+    /**
+     * Závazkový účet hrubé odměny pracovního vztahu.
+     *
+     * U výkonu funkce (`statutory_body`) jednatele, který není společníkem, je to
+     * `statutory_nonpartner_gross_credit` — ale jen když ho zmrazená sada
+     * předkontací nese. Bez klíče (dřívější snapshot, firma, která předkontaci
+     * nenastavila) zůstává `statutory_gross_credit` jako dřív.
+     *
+     * @param array<string,mixed> $configuredAccounts surová sada ze snapshotu
+     * @param array<string,string> $accounts doplněná sada předkontací
+     * @param array<string,mixed> $employment zmrazený pracovní vztah
+     */
+    public static function relationGrossCredit(
+        string $relationType,
+        array $configuredAccounts,
+        array $accounts,
+        array $employment,
+    ): string {
+        $default = self::forRelation($relationType, $accounts)['gross_credit'];
+        if ($relationType !== 'statutory_body'
+            || ($employment['statutory_partner'] ?? false) === true
+            || !self::snapshotAllowsSplit($configuredAccounts, 'statutory_nonpartner_gross_credit')
+        ) {
+            return $default;
+        }
+
+        return self::account($accounts, 'statutory_nonpartner_gross_credit');
     }
 
     /** @param array<string,mixed> $accounts */

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
 import { HEALTH_INSURERS } from '@/utils/healthInsurers'
@@ -12,6 +13,7 @@ import {
 import {
   payrollApi,
   type PayrollHealthPaymentOverview,
+  type PayrollJmhzPreparationGate,
   type PayrollJmhzPvpojOffice,
   type PayrollJmhzPvpojPreview,
   type PayrollRegzelEnvironment,
@@ -22,21 +24,31 @@ import {
   type PayrollSubmissionOverviewItem,
 } from '@/api/payroll'
 import DateInput from '@/components/ui/DateInput.vue'
+import PayrollSubmissionSubject from '@/components/payroll/PayrollSubmissionSubject.vue'
+import PayrollSubmissionManualAcceptance from '@/components/payroll/PayrollSubmissionManualAcceptance.vue'
+import { useAuthStore } from '@/stores/auth'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
+import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
-import MobileKeySendButton from '@/components/submission/MobileKeySendButton.vue'
-import MobileKeyBatchSendButton from '@/components/submission/MobileKeyBatchSendButton.vue'
+import IsdsSendMethods from '@/components/submission/IsdsSendMethods.vue'
+import IsdsBatchSendMethods from '@/components/submission/IsdsBatchSendMethods.vue'
 import PayrollJmhzOrdinaryEvidencePanel from './PayrollJmhzOrdinaryEvidencePanel.vue'
 import PayrollJmhzXmlDryRunPanel from './PayrollJmhzXmlDryRunPanel.vue'
 import PayrollJmhzDispatchPanel from './PayrollJmhzDispatchPanel.vue'
 import { btnFilledSm, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
-import { formatDate, formatDateTime, formatPeriod } from '@/composables/useFormat'
+import { formatDate, formatDateTime, formatPeriod, formatUtcDate } from '@/composables/useFormat'
 import { payrollWorkingPeriod } from './payrollComponentsUi'
+import { healthOverviewRemediation } from './payrollRemediation'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 import { usePayrollLabels } from '@/composables/usePayrollLabels'
+import ProductionSendConfirmDialog from '@/components/payroll/ProductionSendConfirmDialog.vue'
+import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import { healthPaymentStatus, localToday } from './healthPaymentStatus'
 
 /*
  * `mode` je zároveň `agenda_group` pro server. Skupina `other` je záchytná:
@@ -46,7 +58,11 @@ import { usePayrollLabels } from '@/composables/usePayrollLabels'
  */
 const props = defineProps<{
   mode: PayrollSubmissionAgendaGroup
+  submissionId?: number | null
+  focusOrdinaryEvidence?: boolean
+  embedded?: boolean
 }>()
+const emit = defineEmits<{ 'close-submission': [] }>()
 
 const { locale, t } = useI18n()
 const {
@@ -61,9 +77,18 @@ const {
   validationStageLabel,
   verificationStatusLabel,
 } = usePayrollLabels()
+const {
+  request: sendConfirmRequest,
+  confirmProductionSend,
+  settle: settleSendConfirm,
+} = useProductionSendConfirm()
 const loading = ref(true)
 const error = ref('')
 const healthError = ref('')
+// Proklik k chybě přípravy přehledu ZP (číslo plátce, platební účet pojišťovny).
+const healthErrorCode = ref<string | null>(null)
+const healthErrorRemediation = computed(() =>
+  healthError.value === '' ? null : healthOverviewRemediation(healthErrorCode.value))
 
 /**
  * Nadpis karty je název pojišťovny, ne její kód — „111" účetní s pojišťovnou
@@ -76,10 +101,14 @@ function healthInsurerTitle(code: string): string {
 
   return insurer?.name ?? t('payroll.submissions.overview.health_insurer', { code })
 }
-const period = ref(payrollWorkingPeriod())
+// Záložka ZP předává sdílené období; jinde si panel drží vlastní.
+const period = defineModel<string>('period', { default: () => payrollWorkingPeriod() })
 const environment = defineModel<PayrollRegzelEnvironment>('environment', {
   default: 'production',
 })
+const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
+const auth = useAuthStore()
+const canWriteSubmissions = computed(() => auth.canWrite('payroll.submissions'))
 // Server filtruje podle `agenda_group`, takže `items` je rovnou to, co panel
 // ukazuje — žádné doufiltrovávání na klientovi.
 const items = ref<PayrollSubmissionOverviewItem[]>([])
@@ -101,6 +130,12 @@ const EMPTY_DEADLINE_SUMMARY: Record<PayrollSubmissionDeadlinePhase, number> = {
 const deadlineSummary = ref<Record<PayrollSubmissionDeadlinePhase, number>>({
   ...EMPTY_DEADLINE_SUMMARY,
 })
+/** Povinnosti období, které ještě nemají řádek v evidenci (měsíční přehled je hlásí „Nepřipraveno"). */
+const unpreparedSummary = ref<Record<PayrollSubmissionDeadlinePhase, number>>({
+  ...EMPTY_DEADLINE_SUMMARY,
+})
+/** Proč hlášení JMHZ za zvolené období teď nejde zmrazit ani odeslat (ze serveru). */
+const jmhzPreparationGate = ref<PayrollJmhzPreparationGate | null>(null)
 const healthOverviews = ref<PayrollHealthPaymentOverview[]>([])
 const jmhzPreviews = ref<PayrollJmhzPvpojPreview[]>([])
 const jmhzApprovedRuns = ref<PayrollRun[]>([])
@@ -110,14 +145,15 @@ const sendingHealthKey = ref<string | null>(null)
 const healthQueuedByKey = ref<Record<string, HealthIsdsEnqueueResult>>({})
 const healthMobileKeySentKey = ref<string | null>(null)
 /**
- * Hromadné odeslání: transportní kanál je vlastnost FIRMY, ne jednotlivého
- * podání, takže se u vybraných karet chová stejně — buď u všech projde brána,
- * nebo u všech Mobilní klíč, nebo u všech zůstane ruční cesta.
+ * Hromadné odeslání: vybrané přehledy se zařadí do fronty datové schránky
+ * a odešlou jedním přihlášením zvoleným způsobem (`IsdsBatchSendMethods`) —
+ * stejný výběr jako u jedné karty, jen brána schvaluje každý koncept zvlášť.
  */
 const selectedHealthKeys = ref<Set<string>>(new Set())
 const healthBatchBusy = ref(false)
 const healthBatchError = ref('')
 const healthBatchQueuedIds = ref<number[]>([])
+const healthBatchTransport = ref<HealthIsdsEnqueueResult['transport'] | null>(null)
 const healthBatchSentResults = ref<MobileKeyBatchItemResult[] | null>(null)
 const downloadingJmhzKey = ref<string | null>(null)
 const jmhzError = ref('')
@@ -135,8 +171,11 @@ const jmhzBlockedOffices = ref<Array<{
   message: string
 }>>([])
 const detail = ref<PayrollSubmissionDetail | null>(null)
+const detailPanel = ref<HTMLElement | null>(null)
 const detailLoadingId = ref<number | null>(null)
 const detailError = ref('')
+/* Detail se kreslí u svého řádku, takže je potřeba vědět, který to je. */
+const expandedId = ref<number | null>(null)
 const downloadingArtifactId = ref<number | null>(null)
 const artifactDownloadError = ref('')
 
@@ -149,6 +188,19 @@ const COLUMNS: ColumnDef[] = [
   { key: 'actions', labelKey: 'common.actions', required: true },
 ]
 const tbl = useTablePrefs('payroll-submission-overview', COLUMNS)
+const detailColspan = computed(() => COLUMNS.filter(column => tbl.isVisible(column.key)).length)
+/*
+ * Detail patří pod rozkliknutý řádek, ne za celou stránkovanou tabulku — u řádku
+ * uprostřed seznamu by se otevřel pod ohybem stránky. Panel je jeden, takže se
+ * přenáší do hostitele toho rozvržení, které je právě vidět: v tabulce
+ * rozbalovací řádek, na mobilu vnitřek karty. Práh 768 px = Tailwind `md`.
+ */
+const desktopLayout = useMediaQuery('(min-width: 768px)')
+const desktopDetailHost = ref<HTMLElement[]>([])
+const mobileDetailHost = ref<HTMLElement[]>([])
+const detailHost = computed<HTMLElement | null>(
+  () => (desktopLayout.value ? desktopDetailHost.value[0] : mobileDetailHost.value[0]) ?? null,
+)
 
 /*
  * Karty stojí na serverovém `deadline_summary`, ne na načtené stránce — souhrn
@@ -156,13 +208,30 @@ const tbl = useTablePrefs('payroll-submission-overview', COLUMNS)
  */
 const counts = computed(() => {
   const phases = deadlineSummary.value
+  const unprepared = unpreparedSummary.value
+  // Nepřipravená povinnost (bez řádku v evidenci) je taky povinnost období.
+  // Bez ní souhrn ukazoval „Celkem 0", zatímco řádek nad ním hlásil měsíc
+  // jako „Nepřipraveno".
+  const unpreparedOpen = unprepared.not_open + unprepared.open + unprepared.due_soon + unprepared.due_today
+  const unpreparedAttention = unprepared.overdue + unprepared.action_required
   return {
-    total: total.value,
-    open: phases.not_open + phases.open + phases.due_soon + phases.due_today,
+    total: total.value + unpreparedOpen + unpreparedAttention,
+    open: phases.not_open + phases.open + phases.due_soon + phases.due_today + unpreparedOpen,
     submitted: phases.awaiting_result,
     fulfilled: phases.fulfilled,
-    attention: phases.overdue + phases.action_required,
+    attention: phases.overdue + phases.action_required + unpreparedAttention,
   }
+})
+
+// Souhrn po termínu platí za celé období, stránka nese jen 50 řádků.
+function unpreparedOverdue(item: PayrollSubmissionOverviewItem): boolean {
+  return item.latest_submission === null
+    && (item.deadline?.is_overdue === true || item.deadline?.phase === 'overdue')
+}
+
+const unpreparedOverdueCount = computed(() => {
+  const onPage = items.value.filter(unpreparedOverdue).length
+  return onPage === 0 ? 0 : Math.max(deadlineSummary.value.overdue, onPage)
 })
 
 function statusClass(status: string): string {
@@ -321,6 +390,26 @@ function healthOverviewKey(overview: PayrollHealthPaymentOverview): string {
   return `${overview.revision_id}:${overview.insurer.code}`
 }
 
+/**
+ * Povinnost PPZ ke kartě pojišťovny (stejný předmět jako u přípravy:
+ * `payroll_run:{běh}:{pojišťovna}`). Když už je podaná, karta nenabízí
+ * „Podat datovkou" znovu — druhé podání by u pojišťovny založilo duplicitu.
+ */
+function healthFiling(overview: PayrollHealthPaymentOverview): { fulfilled: boolean; submittedAt: string | null } | null {
+  const subject = `payroll_run:${overview.run_id}:${overview.insurer.code}`
+  const item = items.value.find(candidate =>
+    candidate.agenda_code === 'PPZ_2026' && candidate.subject_reference === subject,
+  )
+  if (!item) return null
+  const latest = item.latest_submission
+  const sent = latest !== null
+    && ['submitted', 'processing', 'accepted', 'partially_accepted'].includes(latest.status)
+  if (item.status !== 'fulfilled' && !sent) return null
+  return { fulfilled: item.status === 'fulfilled', submittedAt: latest?.submitted_at ?? null }
+}
+
+const today = localToday()
+
 function readableBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} kB`
@@ -329,11 +418,26 @@ function readableBytes(bytes: number): string {
 
 async function openDetail(item: PayrollSubmissionOverviewItem) {
   if (!item.latest_submission || detailLoadingId.value !== null) return
+  if (expandedId.value === item.id) {
+    closeDetail(true)
+    return
+  }
+  await openSubmission(item.latest_submission.id, item.id)
+}
+
+async function openSubmission(submissionId: number, obligationId: number | null = null) {
   detailError.value = ''
   artifactDownloadError.value = ''
-  detailLoadingId.value = item.latest_submission.id
+  expandedId.value = obligationId
+  detail.value = null
+  detailLoadingId.value = submissionId
   try {
-    detail.value = await payrollApi.submissionDetail(item.latest_submission.id)
+    detail.value = await payrollApi.submissionDetail(submissionId)
+    expandedId.value = detail.value.submission.obligation_id
+    if (obligationId === null) {
+      await nextTick()
+      detailPanel.value?.scrollIntoView?.({ block: 'start' })
+    }
   } catch (exception) {
     detail.value = null
     detailError.value = apiErrorMessage(
@@ -343,6 +447,20 @@ async function openDetail(item: PayrollSubmissionOverviewItem) {
   } finally {
     detailLoadingId.value = null
   }
+}
+
+/** Detail podání po ručním přijetí: přenačte se seznam i otevřený detail. */
+async function afterManualAcceptance(item: PayrollSubmissionOverviewItem | undefined) {
+  await load()
+  if (item && expandedId.value !== item.id) await openDetail(item)
+}
+
+function closeDetail(clearRequest = false) {
+  if (clearRequest) emit('close-submission')
+  expandedId.value = null
+  detail.value = null
+  detailError.value = ''
+  artifactDownloadError.value = ''
 }
 
 async function downloadArtifact(
@@ -369,6 +487,7 @@ async function downloadArtifact(
 async function loadHealthOverviews() {
   healthOverviews.value = []
   healthError.value = ''
+  healthErrorCode.value = null
   if (props.mode !== 'health') return
   try {
     const runs = await payrollApi.runs(period.value)
@@ -379,6 +498,14 @@ async function loadHealthOverviews() {
       payrollApi.healthPaymentOverviews(run.revision_id!),
     ))
     healthOverviews.value = responses.flatMap(response => response.items)
+    // Nesestavitelná pojišťovna nezastaví výpis ostatních, jen se ohlásí.
+    healthError.value = responses
+      .flatMap(response => response.failures ?? [])
+      .map(failure => t('payroll.submissions.overview.health_insurer_failed', {
+        insurer: failure.insurer_code,
+        message: failure.message,
+      }))
+      .join(' ')
   } catch (exception) {
     healthError.value = apiErrorMessage(
       exception,
@@ -480,6 +607,11 @@ async function downloadJmhz(preview: PayrollJmhzPvpojPreview) {
   }
 }
 
+function healthErrorCodeOf(exception: unknown): string | null {
+  const code = (exception as { response?: { data?: { error?: { code?: unknown } } } })?.response?.data?.error?.code
+  return typeof code === 'string' ? code : null
+}
+
 async function prepareHealth(overview: PayrollHealthPaymentOverview): Promise<HealthPreparedOverview> {
   return payrollHealthNotificationApi.preparePaymentOverview(
     overview.revision_id,
@@ -505,6 +637,7 @@ async function officialHealthArtifact(prepared: HealthPreparedOverview) {
 
 async function downloadHealth(overview: PayrollHealthPaymentOverview) {
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchError.value = ''
   downloadingHealthKey.value = healthOverviewKey(overview)
   try {
@@ -516,15 +649,22 @@ async function downloadHealth(overview: PayrollHealthPaymentOverview) {
       exception,
       t('payroll.submissions.overview.health_download_failed'),
     )
+    healthErrorCode.value = healthErrorCodeOf(exception)
   } finally {
     downloadingHealthKey.value = null
   }
 }
 
 async function sendHealthViaDataBox(overview: PayrollHealthPaymentOverview) {
+  const confirmed = await confirmProductionSend(
+    environment.value,
+    t('payroll.production_send.health_overview', { insurer: overview.insurer.code }),
+  )
+  if (!confirmed) return
   // Jednotlivé a dávkové odeslání jsou dvě větve téhož; kdyby si každá držela
   // vlastní hlášku, zůstaly by na stránce viset dvě identické červené lišty.
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchError.value = ''
   const key = healthOverviewKey(overview)
   sendingHealthKey.value = key
@@ -540,28 +680,25 @@ async function sendHealthViaDataBox(overview: PayrollHealthPaymentOverview) {
     )
     if (queued.transport.automatic) {
       const gateway = await dataBoxApi.gatewayStartPayroll(queued.outbox_id)
-      window.location.assign(gateway.redirect_url)
+      navigateFullPage(gateway.redirect_url)
       return
     }
-    // `mobile_key` NENÍ totéž jako „ručně" — nabídne se tlačítko rovnou tady,
-    // ne jen přesměrování do fronty, kde by účetní musela hledat, co dál.
-    if (queued.transport.channel === 'mobile_key') {
-      healthQueuedByKey.value = { ...healthQueuedByKey.value, [key]: queued }
-      return
-    }
-    window.location.assign(queued.outbox_url)
+    // Způsoby odeslání se nabídnou rovnou tady, ne jen přesměrováním do fronty,
+    // kde by účetní musela hledat, co dál.
+    healthQueuedByKey.value = { ...healthQueuedByKey.value, [key]: queued }
   } catch (exception) {
     healthError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.health_send_failed'),
     )
+    healthErrorCode.value = healthErrorCodeOf(exception)
   } finally {
     sendingHealthKey.value = null
   }
 }
 
-function healthMobileKeySent(overview: PayrollHealthPaymentOverview) {
-  healthMobileKeySentKey.value = healthOverviewKey(overview)
+function healthMobileKeySent(overview: PayrollHealthPaymentOverview, dispatched: boolean) {
+  if (dispatched) healthMobileKeySentKey.value = healthOverviewKey(overview)
 }
 
 function toggleHealthSelection(overview: PayrollHealthPaymentOverview) {
@@ -573,18 +710,24 @@ function toggleHealthSelection(overview: PayrollHealthPaymentOverview) {
 }
 
 /**
- * Zařadí do fronty všechny vybrané přehledy a podle SPOLEČNÉHO kanálu (viz
- * komentář u `selectedHealthKeys`) buď rovnou otevře bránu, nebo nabídne
- * dávkové odeslání Mobilním klíčem, nebo pošle na ruční frontu.
+ * Zařadí do fronty všechny vybrané přehledy a nabídne jejich odeslání jedním
+ * přihlášením (viz komentář u `selectedHealthKeys`).
  */
 async function sendSelectedHealthViaDataBox() {
   const selected = healthOverviews.value.filter(overview =>
     selectedHealthKeys.value.has(healthOverviewKey(overview)),
   )
   if (selected.length === 0) return
+  const confirmed = await confirmProductionSend(
+    environment.value,
+    t('payroll.production_send.health_batch', { count: selected.length }),
+  )
+  if (!confirmed) return
   healthBatchError.value = ''
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchQueuedIds.value = []
+  healthBatchTransport.value = null
   healthBatchSentResults.value = null
   healthBatchBusy.value = true
   try {
@@ -600,17 +743,8 @@ async function sendSelectedHealthViaDataBox() {
     if (queued.length === 0) {
       throw new Error('health_batch_nothing_ready')
     }
-    const first = queued[0]!
-    if (first.transport.automatic) {
-      const gateway = await dataBoxApi.gatewayStartPayroll(first.outbox_id)
-      window.location.assign(gateway.redirect_url)
-      return
-    }
-    if (first.transport.channel === 'mobile_key') {
-      healthBatchQueuedIds.value = queued.map(item => item.outbox_id)
-      return
-    }
-    window.location.assign(first.outbox_url)
+    healthBatchTransport.value = queued[0]!.transport
+    healthBatchQueuedIds.value = queued.map(item => item.outbox_id)
   } catch (exception) {
     healthBatchError.value = apiErrorMessage(
       exception,
@@ -627,12 +761,17 @@ function healthBatchSent(results: MobileKeyBatchItemResult[]) {
   selectedHealthKeys.value = new Set()
 }
 
+/*
+ * Kostra se ukazuje jen při PRVNÍM načtení. Při přepnutí prostředí nebo
+ * měsíce zůstává obsah stát (zašedlý), jinak se stránka na okamžik zkrátí
+ * na výšku kostry a prohlížeč uživatele odscrolluje nahoru (Q8-49).
+ */
+const loadedOnce = ref(false)
+
 async function load() {
   loading.value = true
   error.value = ''
-  detail.value = null
-  detailError.value = ''
-  artifactDownloadError.value = ''
+  closeDetail()
   try {
     const response = await payrollApi.submissionOverview(
       environment.value,
@@ -642,6 +781,8 @@ async function load() {
     items.value = response.items
     total.value = response.total
     deadlineSummary.value = response.deadline_summary
+    unpreparedSummary.value = { ...EMPTY_DEADLINE_SUMMARY, ...(response.unprepared_deadline_summary ?? {}) }
+    jmhzPreparationGate.value = response.jmhz_preparation_gate ?? null
     await Promise.all([
       loadHealthOverviews(),
       loadJmhzPreviews(),
@@ -650,6 +791,8 @@ async function load() {
     items.value = []
     total.value = 0
     deadlineSummary.value = { ...EMPTY_DEADLINE_SUMMARY }
+    unpreparedSummary.value = { ...EMPTY_DEADLINE_SUMMARY }
+    jmhzPreparationGate.value = null
     healthOverviews.value = []
     jmhzPreviews.value = []
     jmhzApprovedRuns.value = []
@@ -659,7 +802,9 @@ async function load() {
     )
   } finally {
     loading.value = false
+    loadedOnce.value = true
   }
+  if (props.submissionId) await openSubmission(props.submissionId)
 }
 
 function goToPage(nextPage: number) {
@@ -672,7 +817,15 @@ watch([environment, period, () => props.mode], () => {
   offset.value = 0
   void load()
 })
+watch(() => props.submissionId, id => {
+  if (id && !loading.value) void openSubmission(id)
+})
 onMounted(load)
+// Po odeslání v jiném okně (datová schránka, fronta) se obsah jen zašedne
+// a přepíše; rozbalený detail ani rozdělaná akce se nezavírají.
+useWindowRefresh(load, () => !loading.value && expandedId.value === null && settlingId.value === null
+  && sendingHealthKey.value === null && !healthBatchBusy.value && externalFilingItem.value === null
+  && healthBatchTransport.value === null, { partial: true })
 </script>
 
 <template>
@@ -707,7 +860,7 @@ onMounted(load)
         </button>
       </div>
 
-      <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div v-if="!embedded" class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
         <label class="block text-sm font-medium text-neutral-700">
           {{ t('payroll.submissions.overview.period') }}
           <input
@@ -717,7 +870,7 @@ onMounted(load)
             data-test="submission-overview-period"
           >
         </label>
-        <div class="block text-sm font-medium text-neutral-700">
+        <div v-if="submissionTestAllowed" class="block text-sm font-medium text-neutral-700">
           {{ t('payroll.submissions.overview.environment') }}
           <div class="mt-1">
             <EnvironmentSwitch
@@ -739,11 +892,246 @@ onMounted(load)
       {{ error }}
     </p>
 
-    <div v-if="loading" class="grid grid-cols-2 gap-3 lg:grid-cols-5">
+    <div v-if="loading && !loadedOnce" class="grid grid-cols-2 gap-3 lg:grid-cols-5">
       <div v-for="index in 5" :key="index" class="h-20 animate-pulse rounded-xl bg-neutral-100" />
     </div>
 
     <template v-else>
+      <!-- Karty pojišťoven (co odeslat) stojí nahoře: jsou to akce měsíce. -->
+      <section
+        v-if="mode === 'health'"
+        class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
+        data-test="health-payment-overviews"
+      >
+        <div class="border-b border-neutral-200 p-4 sm:p-6">
+          <h2 class="text-lg font-semibold text-neutral-900">
+            {{ t('payroll.submissions.overview.health_title') }}
+          </h2>
+          <p class="mt-1 text-sm text-neutral-500">
+            {{ t('payroll.submissions.overview.health_description') }}
+          </p>
+        </div>
+
+        <div
+          v-if="healthError"
+          class="m-4 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
+          role="alert"
+          data-test="health-overview-error"
+        >
+          <p>{{ healthError }}</p>
+          <RouterLink
+            v-if="healthErrorRemediation"
+            :to="healthErrorRemediation.path"
+            class="mt-2 whitespace-nowrap"
+            :class="btnOutlineSm('warning')"
+            data-test="health-overview-error-remediation"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.edit" />
+            </svg>
+            {{ t(healthErrorRemediation.actionKey) }}
+          </RouterLink>
+        </div>
+
+        <div v-if="healthOverviews.length === 0 && !healthError" class="p-6 text-sm text-neutral-500">
+          {{ t('payroll.submissions.overview.health_empty') }}
+        </div>
+
+        <div
+          v-if="healthOverviews.length > 1"
+          class="flex flex-wrap items-center gap-3 border-b border-neutral-200 bg-neutral-50 px-4 py-3"
+          data-test="health-batch-toolbar"
+        >
+          <span class="text-sm text-neutral-600">
+            {{ t('payroll.submissions.overview.mobile_key_batch.selected', { count: selectedHealthKeys.size }) }}
+          </span>
+          <button
+            type="button"
+            :class="[btnFilledSm('primary'), 'whitespace-nowrap']"
+            :disabled="selectedHealthKeys.size === 0 || healthBatchBusy"
+            data-test="health-batch-send"
+            @click="sendSelectedHealthViaDataBox"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.send" />
+            </svg>
+            {{ t('payroll.submissions.overview.mobile_key_batch.send_isds', { count: selectedHealthKeys.size }) }}
+          </button>
+        </div>
+        <p
+          v-if="healthBatchError"
+          class="m-4 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
+          role="alert"
+          data-test="health-batch-error"
+        >
+          {{ healthBatchError }}
+        </p>
+        <div
+          v-if="healthBatchQueuedIds.length"
+          class="m-4 rounded-lg border border-primary-200 bg-primary-50/40 p-3"
+          data-test="health-batch-databox"
+        >
+          <IsdsBatchSendMethods
+            :key="healthBatchQueuedIds.join(',')"
+            :outbox-ids="healthBatchQueuedIds"
+            environment="production"
+            :transport="healthBatchTransport"
+            :gateway-start="dataBoxApi.gatewayStartPayroll"
+            @sent="healthBatchSent"
+          />
+        </div>
+        <p
+          v-if="healthBatchSentResults"
+          class="m-4 rounded-lg border border-success-500/30 bg-success-50 p-3 text-sm text-success-800"
+          data-test="health-batch-sent-result"
+        >
+          {{ t('payroll.submissions.overview.mobile_key_batch.sent_summary', {
+            dispatched: healthBatchSentResults.filter(item => item.dispatched).length,
+            total: healthBatchSentResults.length,
+          }) }}
+        </p>
+
+        <div v-if="healthOverviews.length" class="grid grid-cols-1 gap-3 p-4 lg:grid-cols-2">
+          <article
+            v-for="overview in healthOverviews"
+            :key="healthOverviewKey(overview)"
+            class="rounded-lg border border-neutral-200 p-4"
+          >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="flex items-start gap-2">
+                <input
+                  v-if="healthOverviews.length > 1 && !healthFiling(overview)"
+                  type="checkbox"
+                  class="mt-1"
+                  :checked="selectedHealthKeys.has(healthOverviewKey(overview))"
+                  :aria-label="t('payroll.submissions.overview.mobile_key_batch.select')"
+                  data-test="health-overview-select"
+                  @change="toggleHealthSelection(overview)"
+                >
+                <div>
+                  <h3 class="font-semibold text-neutral-900">
+                    {{ healthInsurerTitle(overview.insurer.code) }}
+                  </h3>
+                  <p class="mt-1 text-xs text-neutral-500">
+                    {{ t('payroll.submissions.overview.health_insurer_code', { code: overview.insurer.code }) }} ·
+                    {{ formatPeriod(overview.period) }} ·
+                    {{ t('payroll.submissions.overview.health_people', { count: overview.totals.person_count }) }} ·
+                    {{ t('payroll.submissions.overview.health_run_revision', {
+                      run: overview.run_id,
+                      revision: overview.revision_no,
+                    }) }}
+                  </p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  :class="btnOutlineSm('neutral')"
+                  :disabled="downloadingHealthKey === healthOverviewKey(overview) || sendingHealthKey === healthOverviewKey(overview)"
+                  data-test="health-overview-download"
+                  @click="downloadHealth(overview)"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.download" />
+                  </svg>
+                  {{ t('payroll.submissions.overview.health_download_official') }}
+                </button>
+                <span
+                  v-if="healthFiling(overview)"
+                  class="inline-flex items-center gap-1 rounded-full bg-success-50 px-2.5 py-1 text-xs font-medium text-success-700"
+                  data-test="health-overview-filed"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.check" />
+                  </svg>
+                  {{ healthFiling(overview)!.submittedAt
+                    ? t('payroll.submissions.overview.health_filed_on', { date: formatUtcDate(healthFiling(overview)!.submittedAt!) })
+                    : t('payroll.submissions.overview.health_filed') }}
+                </span>
+                <button
+                  v-else-if="!healthQueuedByKey[healthOverviewKey(overview)] && healthMobileKeySentKey !== healthOverviewKey(overview)"
+                  type="button"
+                  :class="btnFilledSm('primary')"
+                  :disabled="sendingHealthKey === healthOverviewKey(overview) || downloadingHealthKey === healthOverviewKey(overview)"
+                  data-test="health-overview-send-isds"
+                  @click="sendHealthViaDataBox(overview)"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path :d="ICONS.send" />
+                  </svg>
+                  {{ t('payroll.submissions.overview.health_send_isds') }}
+                </button>
+              </div>
+            </div>
+            <p
+              v-if="healthMobileKeySentKey === healthOverviewKey(overview)"
+              class="mt-3 text-sm font-medium text-success-800"
+              data-test="health-overview-mobile-key-sent"
+            >
+              {{ t('databox.outbox.mobileKey.sent') }}
+            </p>
+            <IsdsSendMethods
+              v-else-if="healthQueuedByKey[healthOverviewKey(overview)]"
+              class="mt-3"
+              :outbox-id="healthQueuedByKey[healthOverviewKey(overview)]!.outbox_id"
+              environment="production"
+              :transport="healthQueuedByKey[healthOverviewKey(overview)]!.transport"
+              :gateway-start="dataBoxApi.gatewayStartPayroll"
+              @sent="(dispatched: boolean) => healthMobileKeySent(overview, dispatched)"
+            />
+            <dl class="mt-4 grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_base') }}</dt>
+                <dd class="mt-0.5 font-medium text-neutral-900">
+                  {{ formatMinor(overview.totals.assessment_base_minor_units) }}
+                </dd>
+              </div>
+              <div>
+                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_total') }}</dt>
+                <dd class="mt-0.5 font-medium text-neutral-900">
+                  {{ formatMinor(overview.totals.total_contribution_minor_units) }}
+                </dd>
+              </div>
+              <div
+                v-if="healthPaymentStatus(overview.payment_reconciliation, today)"
+                class="col-span-2"
+                data-test="health-payment-status"
+              >
+                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_payment_state') }}</dt>
+                <template v-for="status in [healthPaymentStatus(overview.payment_reconciliation, today)!]" :key="status.kind">
+                  <dd v-if="status.kind === 'awaiting'" class="mt-0.5 font-medium text-neutral-800">
+                    {{ t('payroll.submissions.overview.health_payment_awaiting', {
+                      date: formatDate(status.dueOn),
+                      amount: formatMinor(status.amountMinor),
+                    }) }}
+                  </dd>
+                  <dd v-else-if="status.kind === 'overdue'" class="mt-0.5 font-medium text-warning-700">
+                    {{ t('payroll.submissions.overview.health_payment_overdue', {
+                      date: formatDate(status.dueOn),
+                      amount: formatMinor(status.amountMinor),
+                    }) }}
+                  </dd>
+                  <dd v-else-if="status.kind === 'mismatch'" class="mt-0.5 font-medium text-danger-700">
+                    {{ t('payroll.submissions.overview.health_payment_mismatch', {
+                      settled: formatMinor(status.settledMinor),
+                      expected: formatMinor(status.expectedMinor),
+                    }) }}
+                    <span class="mt-0.5 block text-xs font-normal text-neutral-600">
+                      {{ status.liabilityDiffers
+                        ? t('payroll.submissions.overview.health_payment_mismatch_liability')
+                        : t('payroll.submissions.overview.health_payment_mismatch_bank') }}
+                    </span>
+                  </dd>
+                  <dd v-else class="mt-0.5 font-medium text-success-700">
+                    {{ t('payroll.submissions.overview.health_payment_settled') }}
+                  </dd>
+                </template>
+              </div>
+            </dl>
+          </article>
+        </div>
+      </section>
+
       <dl class="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div
           v-for="entry in (['total', 'open', 'submitted', 'fulfilled', 'attention'] as const)"
@@ -753,11 +1141,27 @@ onMounted(load)
           <dt class="text-xs font-medium text-neutral-500">
             {{ t(`payroll.submissions.overview.summary.${entry}`) }}
           </dt>
-          <dd class="mt-1 text-2xl font-semibold text-neutral-900">
+          <dd class="mt-1 text-2xl font-semibold text-neutral-900" :data-test="`submission-summary-${entry}`">
             {{ counts[entry] }}
           </dd>
         </div>
       </dl>
+
+      <!--
+        Desítky povinností po termínu bez podání (typicky přihlášky dohod
+        podané dřív jiným programem) se po jedné neodškrtávají: hromadné
+        „vyřízeno mimo aplikaci" je v panelu Zákonné termíny na přehledu mezd.
+      -->
+      <p
+        v-if="unpreparedOverdueCount > 1"
+        class="flex flex-wrap items-center gap-2 rounded-xl border border-warning-500/30 bg-warning-50 p-4 text-sm text-warning-700"
+        data-test="submission-bulk-external-hint"
+      >
+        <span>{{ t('payroll.submissions.overview.bulk_external_hint', { count: unpreparedOverdueCount }) }}</span>
+        <RouterLink :to="{ name: 'payroll-dashboard', hash: '#payroll-deadlines' }" :class="btnOutlineSm('neutral')" data-test="submission-bulk-external-link">
+          {{ t('payroll.submissions.overview.bulk_external_action') }}
+        </RouterLink>
+      </p>
 
       <p
         v-if="settleError"
@@ -779,7 +1183,7 @@ onMounted(load)
             <DensityToggle :ctrl="tbl" />
           </div>
           <div class="hidden overflow-x-auto md:block">
-            <table class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+            <table v-column-labels="tbl" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
               <thead>
                 <tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
                   <th v-if="tbl.isVisible('agenda')" class="px-4 py-3">{{ t('payroll.submissions.overview.agenda') }}</th>
@@ -791,9 +1195,17 @@ onMounted(load)
                 </tr>
               </thead>
               <tbody class="divide-y divide-neutral-100">
-                <tr v-for="item in items" :key="item.id">
+                <template v-for="item in items" :key="item.id">
+                <tr :class="expandedId === item.id ? 'bg-payroll-50/50' : ''">
                   <td v-if="tbl.isVisible('agenda')" class="px-4 py-3 font-medium text-neutral-900">{{ submissionAgendaLabel(item.agenda_code) }}</td>
-                  <td v-if="tbl.isVisible('subject')" class="px-4 py-3 text-neutral-700">{{ item.subject_label ?? '—' }}</td>
+                  <td v-if="tbl.isVisible('subject')" class="px-4 py-3 text-neutral-700">
+                    <PayrollSubmissionSubject
+                      v-if="item.subject_label || item.subject_employee_id"
+                      :label="item.subject_label"
+                      :employee-id="item.subject_employee_id"
+                    />
+                    <template v-else>—</template>
+                  </td>
                   <td v-if="tbl.isVisible('due_on')" class="px-4 py-3 text-neutral-700">
                     <span class="block">{{ formatDate(item.due_on) }}</span>
                     <span
@@ -811,11 +1223,20 @@ onMounted(load)
                       {{ t('payroll.submissions.overview.no_authority_result') }}
                     </span>
                   </td>
-                  <td v-if="tbl.isVisible('channel')" class="px-4 py-3 text-neutral-700">{{ submissionChannelLabel(item.preferred_channel) }}</td>
+                  <td v-if="tbl.isVisible('channel')" class="px-4 py-3 text-neutral-700">{{ submissionChannelLabel(item.dispatch_channel ?? item.planned_channel ?? item.preferred_channel) }}</td>
                   <td v-if="tbl.isVisible('status')" class="px-4 py-3">
                     <span class="rounded-full px-2.5 py-1 text-xs font-medium" :class="statusClass(item.status)">
                       {{ submissionStatusLabel(item.status) }}
                     </span>
+                    <div v-if="item.manual_acceptance && item.latest_submission" class="mt-2">
+                      <PayrollSubmissionManualAcceptance
+                        :environment="environment"
+                        :submission-id="item.latest_submission.id"
+                        :submission-status="item.latest_submission.status"
+                        :agenda-code="item.agenda_code"
+                        :summary="item.manual_acceptance"
+                      />
+                    </div>
                   </td>
                   <td v-if="tbl.isVisible('actions')" class="px-4 py-3 text-right">
                     <div class="flex flex-wrap items-center justify-end gap-2">
@@ -854,7 +1275,9 @@ onMounted(load)
                         <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                           <path :d="ICONS.doc" />
                         </svg>
-                        {{ t('payroll.submissions.overview.detail_action') }}
+                        {{ expandedId === item.id
+                          ? t('payroll.submissions.overview.detail_hide')
+                          : t('payroll.submissions.overview.detail_action') }}
                       </button>
                       <!--
                         Povinnost bez podání je otevřený úkol, ne prázdné pole.
@@ -866,7 +1289,7 @@ onMounted(load)
                       -->
                       <RouterLink
                         v-else
-                        :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' } }"
+                        :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' }, query: { period } }"
                         :class="btnOutlineSm('neutral')"
                         data-test="submission-not-prepared"
                       >
@@ -878,21 +1301,39 @@ onMounted(load)
                     </div>
                   </td>
                 </tr>
+                <tr v-if="expandedId === item.id">
+                  <td :colspan="detailColspan" class="bg-neutral-50 px-4 py-4">
+                    <div ref="desktopDetailHost" />
+                  </td>
+                </tr>
+                </template>
               </tbody>
             </table>
           </div>
         </template>
 
         <div v-if="items.length" class="grid grid-cols-1 gap-3 p-4 md:hidden">
-          <article v-for="item in items" :key="item.id" class="rounded-lg border border-neutral-200 p-4">
+          <article v-for="item in items" :key="item.id" class="rounded-lg border border-neutral-200 p-4" :class="expandedId === item.id ? 'bg-payroll-50/50' : ''">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h3 class="font-semibold text-neutral-900">{{ submissionAgendaLabel(item.agenda_code) }}</h3>
-                <p v-if="item.subject_label" class="mt-1 text-xs text-neutral-500">{{ item.subject_label }}</p>
+                <p v-if="item.subject_label || item.subject_employee_id" class="mt-1 text-xs text-neutral-500">
+                  <PayrollSubmissionSubject :label="item.subject_label" :employee-id="item.subject_employee_id" />
+                </p>
               </div>
-              <span class="rounded-full px-2.5 py-1 text-xs font-medium" :class="statusClass(item.status)">
-                {{ submissionStatusLabel(item.status) }}
-              </span>
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <span class="rounded-full px-2.5 py-1 text-xs font-medium" :class="statusClass(item.status)">
+                  {{ submissionStatusLabel(item.status) }}
+                </span>
+                <PayrollSubmissionManualAcceptance
+                  v-if="item.manual_acceptance && item.latest_submission"
+                  :environment="environment"
+                  :submission-id="item.latest_submission.id"
+                  :submission-status="item.latest_submission.status"
+                  :agenda-code="item.agenda_code"
+                  :summary="item.manual_acceptance"
+                />
+              </div>
             </div>
             <dl class="mt-3 grid grid-cols-2 gap-3 text-xs">
               <div>
@@ -915,7 +1356,7 @@ onMounted(load)
               </div>
               <div>
                 <dt class="text-neutral-500">{{ t('payroll.submissions.overview.channel_label') }}</dt>
-                <dd class="mt-0.5 text-neutral-800">{{ submissionChannelLabel(item.preferred_channel) }}</dd>
+                <dd class="mt-0.5 text-neutral-800">{{ submissionChannelLabel(item.dispatch_channel ?? item.planned_channel ?? item.preferred_channel) }}</dd>
               </div>
             </dl>
             <button
@@ -959,11 +1400,13 @@ onMounted(load)
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path :d="ICONS.doc" />
               </svg>
-              {{ t('payroll.submissions.overview.detail_action') }}
+              {{ expandedId === item.id
+                ? t('payroll.submissions.overview.detail_hide')
+                : t('payroll.submissions.overview.detail_action') }}
             </button>
             <RouterLink
               v-else
-              :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' } }"
+              :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' }, query: { period } }"
               class="mt-4"
               :class="btnOutline('neutral')"
               data-test="submission-not-prepared"
@@ -973,6 +1416,7 @@ onMounted(load)
               </svg>
               {{ t('payroll.submissions.overview.not_prepared_action') }}
             </RouterLink>
+            <div v-if="expandedId === item.id" ref="mobileDetailHost" class="-mx-4 -mb-4 mt-4 border-t border-neutral-200 bg-neutral-50 px-4 py-4" />
           </article>
         </div>
 
@@ -985,9 +1429,10 @@ onMounted(load)
         />
       </section>
 
+      <Teleport v-if="detailError || detail" :to="detailHost" :disabled="!detailHost">
       <p
         v-if="detailError"
-        class="rounded-xl border border-danger-500/30 bg-danger-50 p-4 text-sm text-danger-700"
+        class="mb-4 rounded-xl border border-danger-500/30 bg-danger-50 p-4 text-sm text-danger-700"
         role="alert"
         data-test="submission-detail-error"
       >
@@ -996,6 +1441,7 @@ onMounted(load)
 
       <section
         v-if="detail"
+        ref="detailPanel"
         class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
         data-test="submission-detail"
       >
@@ -1016,11 +1462,28 @@ onMounted(load)
               </span>
             </div>
             <p class="mt-1 text-sm text-neutral-500">
-              <template v-if="detail.submission.subject_label">{{ detail.submission.subject_label }} · </template>
+              <template v-if="detail.submission.subject_label || detail.submission.subject_employee_id">
+                <PayrollSubmissionSubject
+                  :label="detail.submission.subject_label"
+                  :employee-id="detail.submission.subject_employee_id"
+                /> ·
+              </template>
               {{ formatDate(detail.submission.period_start) }} – {{ formatDate(detail.submission.period_end) }}
             </p>
+            <div class="mt-2" data-test="submission-detail-manual-acceptance">
+              <PayrollSubmissionManualAcceptance
+                :environment="environment"
+                :submission-id="detail.submission.id"
+                :submission-status="detail.submission.status"
+                :agenda-code="detail.submission.agenda_code"
+                :summary="items.find(row => row.id === expandedId)?.manual_acceptance ?? null"
+                :can-write="canWriteSubmissions"
+                detailed
+                @accepted="afterManualAcceptance(items.find(row => row.id === expandedId))"
+              />
+            </div>
           </div>
-          <button type="button" :class="btnOutline('neutral')" @click="detail = null">
+          <button type="button" :class="btnOutline('neutral')" @click="closeDetail(true)">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path :d="ICONS.x" />
             </svg>
@@ -1149,7 +1612,7 @@ onMounted(load)
                   class="mt-2 text-xs text-neutral-600"
                   data-test="submission-issue-remediation"
                 >
-                  {{ submissionIssueRemediation(issue.validation_stage) }}
+                  {{ submissionIssueRemediation(issue.validation_stage, issue.issue_code) }}
                 </p>
                 <details class="mt-2 text-xs text-neutral-500" data-test="submission-issue-technical">
                   <summary class="cursor-pointer">{{ t('payroll.submissions.overview.issue_technical') }}</summary>
@@ -1182,6 +1645,7 @@ onMounted(load)
           </article>
         </div>
       </section>
+      </Teleport>
 
       <section
         v-if="mode === 'jmhz'"
@@ -1310,11 +1774,13 @@ onMounted(load)
       <PayrollJmhzOrdinaryEvidencePanel
         v-if="mode === 'jmhz'"
         :runs="jmhzApprovedRuns"
+        :focus-requested="focusOrdinaryEvidence"
       />
 
       <PayrollJmhzXmlDryRunPanel
         v-if="mode === 'jmhz'"
         :runs="jmhzApprovedRuns"
+        :environment="environment"
       />
 
       <PayrollJmhzDispatchPanel
@@ -1322,192 +1788,10 @@ onMounted(load)
         :environment="environment"
         :previews="jmhzPreviews"
         :obligations="items"
+        :preparation-gate="jmhzPreparationGate"
         @refresh="load"
       />
 
-      <section
-        v-if="mode === 'health'"
-        class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
-        data-test="health-payment-overviews"
-      >
-        <div class="border-b border-neutral-200 p-4 sm:p-6">
-          <h2 class="text-lg font-semibold text-neutral-900">
-            {{ t('payroll.submissions.overview.health_title') }}
-          </h2>
-          <p class="mt-1 text-sm text-neutral-500">
-            {{ t('payroll.submissions.overview.health_description') }}
-          </p>
-        </div>
-
-        <p
-          v-if="healthError"
-          class="m-4 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
-          role="alert"
-          data-test="health-overview-error"
-        >
-          {{ healthError }}
-        </p>
-
-        <div v-if="healthOverviews.length === 0 && !healthError" class="p-6 text-sm text-neutral-500">
-          {{ t('payroll.submissions.overview.health_empty') }}
-        </div>
-
-        <div
-          v-if="healthOverviews.length > 1"
-          class="flex flex-wrap items-center gap-3 border-b border-neutral-200 bg-neutral-50 px-4 py-3"
-          data-test="health-batch-toolbar"
-        >
-          <span class="text-sm text-neutral-600">
-            {{ t('payroll.submissions.overview.mobile_key_batch.selected', { count: selectedHealthKeys.size }) }}
-          </span>
-          <button
-            type="button"
-            :class="btnFilledSm('primary')"
-            :disabled="selectedHealthKeys.size === 0 || healthBatchBusy"
-            data-test="health-batch-send"
-            @click="sendSelectedHealthViaDataBox"
-          >
-            {{ t('payroll.submissions.overview.mobile_key_batch.action', { count: selectedHealthKeys.size }) }}
-          </button>
-        </div>
-        <p
-          v-if="healthBatchError"
-          class="m-4 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
-          role="alert"
-          data-test="health-batch-error"
-        >
-          {{ healthBatchError }}
-        </p>
-        <div
-          v-if="healthBatchQueuedIds.length"
-          class="m-4 rounded-lg border border-primary-200 bg-primary-50/40 p-3"
-          data-test="health-batch-mobile-key"
-        >
-          <MobileKeyBatchSendButton
-            :outbox-ids="healthBatchQueuedIds"
-            environment="production"
-            @sent="healthBatchSent"
-          />
-        </div>
-        <p
-          v-if="healthBatchSentResults"
-          class="m-4 rounded-lg border border-success-500/30 bg-success-50 p-3 text-sm text-success-800"
-          data-test="health-batch-sent-result"
-        >
-          {{ t('payroll.submissions.overview.mobile_key_batch.sent_summary', {
-            dispatched: healthBatchSentResults.filter(item => item.dispatched).length,
-            total: healthBatchSentResults.length,
-          }) }}
-        </p>
-
-        <div v-if="healthOverviews.length" class="grid grid-cols-1 gap-3 p-4 lg:grid-cols-2">
-          <article
-            v-for="overview in healthOverviews"
-            :key="healthOverviewKey(overview)"
-            class="rounded-lg border border-neutral-200 p-4"
-          >
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="flex items-start gap-2">
-                <input
-                  v-if="healthOverviews.length > 1"
-                  type="checkbox"
-                  class="mt-1"
-                  :checked="selectedHealthKeys.has(healthOverviewKey(overview))"
-                  :aria-label="t('payroll.submissions.overview.mobile_key_batch.select')"
-                  data-test="health-overview-select"
-                  @change="toggleHealthSelection(overview)"
-                >
-                <div>
-                  <h3 class="font-semibold text-neutral-900">
-                    {{ healthInsurerTitle(overview.insurer.code) }}
-                  </h3>
-                  <p class="mt-1 text-xs text-neutral-500">
-                    {{ t('payroll.submissions.overview.health_insurer_code', { code: overview.insurer.code }) }} ·
-                    {{ formatPeriod(overview.period) }} ·
-                    {{ t('payroll.submissions.overview.health_people', { count: overview.totals.person_count }) }} ·
-                    {{ t('payroll.submissions.overview.health_run_revision', {
-                      run: overview.run_id,
-                      revision: overview.revision_no,
-                    }) }}
-                  </p>
-                </div>
-              </div>
-              <div class="flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  :class="btnOutlineSm('neutral')"
-                  :disabled="downloadingHealthKey === healthOverviewKey(overview) || sendingHealthKey === healthOverviewKey(overview)"
-                  data-test="health-overview-download"
-                  @click="downloadHealth(overview)"
-                >
-                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                    <path :d="ICONS.download" />
-                  </svg>
-                  {{ t('payroll.submissions.overview.health_download_official') }}
-                </button>
-                <button
-                  v-if="!healthQueuedByKey[healthOverviewKey(overview)] && healthMobileKeySentKey !== healthOverviewKey(overview)"
-                  type="button"
-                  :class="btnFilledSm('primary')"
-                  :disabled="sendingHealthKey === healthOverviewKey(overview) || downloadingHealthKey === healthOverviewKey(overview)"
-                  data-test="health-overview-send-isds"
-                  @click="sendHealthViaDataBox(overview)"
-                >
-                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                    <path :d="ICONS.send" />
-                  </svg>
-                  {{ t('payroll.submissions.overview.health_send_isds') }}
-                </button>
-              </div>
-            </div>
-            <p
-              v-if="healthMobileKeySentKey === healthOverviewKey(overview)"
-              class="mt-3 text-sm font-medium text-success-800"
-              data-test="health-overview-mobile-key-sent"
-            >
-              {{ t('databox.outbox.mobileKey.sent') }}
-            </p>
-            <MobileKeySendButton
-              v-else-if="healthQueuedByKey[healthOverviewKey(overview)]"
-              class="mt-3"
-              :outbox-id="healthQueuedByKey[healthOverviewKey(overview)]!.outbox_id"
-              environment="production"
-              @sent="healthMobileKeySent(overview)"
-            />
-            <dl class="mt-4 grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_base') }}</dt>
-                <dd class="mt-0.5 font-medium text-neutral-900">
-                  {{ formatMinor(overview.totals.assessment_base_minor_units) }}
-                </dd>
-              </div>
-              <div>
-                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_total') }}</dt>
-                <dd class="mt-0.5 font-medium text-neutral-900">
-                  {{ formatMinor(overview.totals.total_contribution_minor_units) }}
-                </dd>
-              </div>
-              <div>
-                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_bank_settled') }}</dt>
-                <dd class="mt-0.5 font-medium text-neutral-900">
-                  {{ formatMinor(overview.payment_reconciliation?.bank_settled_minor ?? 0) }}
-                </dd>
-              </div>
-              <div>
-                <dt class="text-neutral-500">{{ t('payroll.submissions.overview.health_payment_state') }}</dt>
-                <dd
-                  class="mt-0.5 font-medium"
-                  :class="(overview.payment_reconciliation?.closing_blocked ?? true) ? 'text-danger-700' : 'text-success-700'"
-                >
-                  {{ (overview.payment_reconciliation?.closing_blocked ?? true)
-                    ? t('payroll.submissions.overview.health_payment_blocked')
-                    : t('payroll.submissions.overview.health_payment_settled') }}
-                </dd>
-              </div>
-            </dl>
-          </article>
-        </div>
-      </section>
     </template>
   </section>
 
@@ -1567,4 +1851,10 @@ onMounted(load)
         </div>
       </div>
     </div>
+  <ProductionSendConfirmDialog
+    v-if="sendConfirmRequest"
+    :message="sendConfirmRequest.message"
+    @confirm="settleSendConfirm(true)"
+    @cancel="settleSendConfirm(false)"
+  />
 </template>

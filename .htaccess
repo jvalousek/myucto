@@ -30,7 +30,10 @@ Options -Indexes -MultiViews
     # `api/vendor.prod/` (produkční autoloader) a holé `vendor(/|$)` ho nematchne
     # (dostane '.', ne '/'). Pokrývá i `private.bak/`, `db.old/` apod. Suffix se
     # kotví na tečku, takže legitimní `/dbxyz` zůstává dostupné.
-    RewriteRule ^(private|db|log|source|storage|tools|cmd|docker|web/(src|shared|node_modules)|node_modules|api/(src|vendor|templates|tests|bin))(?:\.[^/]*)?(/|$) - [F,L]
+    # [NC]: na souborovém systému bez rozlišení velikosti písmen (macOS, některé
+    # NAS a síťové svazky) by jinak `/Storage/…` nebo `/PRIVATE/…` prošlo.
+    RewriteRule ^(private|db|log|source|storage|tools|cmd|docker|web/(src|shared|node_modules)|node_modules|api/(src|vendor|templates|tests|bin))(?:\.[^/]*)?(/|$) - [F,L,NC]
+    RewriteRule ^mcp/ - [F,L,NC]
 
     # 2b) Blokovat cfg.php, tooling manifesty a zdrojové dokumenty.
     # `(?:(?:api|web)/)?` — `api/composer.json` a `api/composer.lock` jsou reálné
@@ -105,6 +108,8 @@ Options -Indexes -MultiViews
     RewriteCond %{REQUEST_FILENAME} !-d
     RewriteRule ^api/(.*)$ api/public/index.php [L,QSA]
 
+    RewriteRule ^(mcp|oauth/(authorize|token|register)|\.well-known/oauth-(protected-resource(?:/mcp)?|authorization-server))/?$ api/public/index.php [L,QSA]
+
     # 4) SPA fallback (vše co není reálný soubor a není /api/* → front controller).
     # Front controller ověří hostname proti supplier_domains a teprve potom vydá
     # web/dist/index.html; neznámý Host tak nedostane ani vstupní HTML aplikace.
@@ -123,7 +128,7 @@ Options -Indexes -MultiViews
 <IfModule mod_headers.c>
     Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
     Header always set X-Content-Type-Options "nosniff"
-    Header always set X-Frame-Options "DENY"
+    Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "same-origin"
     Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), publickey-credentials-create=(self), publickey-credentials-get=(self), accelerometer=(self \"https://challenges.cloudflare.com\"), gyroscope=(self \"https://challenges.cloudflare.com\"), magnetometer=(self \"https://challenges.cloudflare.com\"), xr-spatial-tracking=(self \"https://challenges.cloudflare.com\")"
     Header always set Cross-Origin-Opener-Policy "same-origin"
@@ -131,7 +136,7 @@ Options -Indexes -MultiViews
     # CSP: doplněno unpkg.com (Swagger UI) + cdn.redoc.ly (Redoc) + cdn.jsdelivr.net (Scalar)
     # pro /api/docs, /api/reference a /api/scalar.
     # Sladěno s web.config (IIS). worker-src 'self' blob: je nutné pro Swagger UI tryItOut request snippety.
-    Header always set Content-Security-Policy "default-src 'self'; img-src 'self' data: blob: https://validator.swagger.io https://cdn.redoc.ly https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://unpkg.com https://cdn.redoc.ly https://cdn.jsdelivr.net; worker-src 'self' blob:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https://unpkg.com https://cdn.redoc.ly https://cdn.jsdelivr.net; frame-src 'self' blob: https://challenges.cloudflare.com chrome-extension: moz-extension:; object-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+    Header always set Content-Security-Policy "default-src 'self'; img-src 'self' data: blob: https://validator.swagger.io https://cdn.redoc.ly https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://unpkg.com https://cdn.redoc.ly https://cdn.jsdelivr.net; worker-src 'self' blob:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https://ags.cuzk.gov.cz/arcgis/rest/services/RUIAN/MapServer/ https://unpkg.com https://cdn.redoc.ly https://cdn.jsdelivr.net; frame-src 'self' blob: https://challenges.cloudflare.com chrome-extension: moz-extension:; object-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
     Header unset Server
     Header unset X-Powered-By
 </IfModule>
@@ -159,7 +164,7 @@ Options -Indexes -MultiViews
 # takže používáme rewrite-env trick: nastavíme proměnnou NOCACHE pro /api/*
 # a PWA soubory a Header Cache-Control podle ní pošleme.
 <IfModule mod_rewrite.c>
-    RewriteCond %{REQUEST_URI} ^/api/
+    RewriteCond %{REQUEST_URI} ^/(api/|mcp/?$|oauth/|\.well-known/oauth-)
     RewriteRule ^ - [E=NOCACHE:1]
 </IfModule>
 <IfModule mod_headers.c>

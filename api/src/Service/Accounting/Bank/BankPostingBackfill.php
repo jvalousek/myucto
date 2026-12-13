@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Bank;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Accounting\TakenOverRecord;
 use PDO;
 
 /**
@@ -36,6 +38,9 @@ use PDO;
  */
 final class BankPostingBackfill
 {
+    /** Strop jmenovitého seznamu přeskočených pohybů v reportu; počítadla jdou dál. */
+    private const MAX_REPORTED_ITEMS = 200;
+
     public function __construct(
         private readonly Connection $db,
         private readonly BankPostingService $service,
@@ -56,7 +61,9 @@ final class BankPostingBackfill
      *   candidates:int, posted:int, suggested:int, skipped:int,
      *   reconciled_legacy:int, normalized_full:int,
      *   skip_reasons:array<string,int>, suggest_reasons:array<string,int>,
-     *   errors:list<array{tx_id:int, reason:string, message:string}>
+     *   errors:list<array{tx_id:int, reason:string, message:string}>,
+     *   items:list<array{tx_id:int, statement_id:int, posted_at:string, amount:float, currency:string,
+     *     counterparty_name:string, variable_symbol:string, reason:string, message:string}>
      * }
      */
     public function run(
@@ -97,11 +104,12 @@ final class BankPostingBackfill
             'skip_reasons'     => [],
             'suggest_reasons'  => [],
             'errors'           => [],
+            'items'            => [],
         ];
 
         // Dry-run: engine zapisuje, na konci vše zahodíme. Nested-safe: pokud žádná
         // transakce neběží, otevřeme vlastní; pokud běží (např. test), izolujeme
-        // SAVEPOINTem a rollbacknem jen k němu (vnější transakci nezrušíme).
+        // SAVEPOINTem a při běžném dokončení rollbacknem jen k němu.
         $ownTx = $dryRun && !$pdo->inTransaction();
         $useSavepoint = $dryRun && $pdo->inTransaction();
         if ($ownTx) {
@@ -122,18 +130,18 @@ final class BankPostingBackfill
 
                 // Bez --rules jen spárované platby (applyRules větev se přeskočí).
                 if (!$isMatched && !$withRules) {
-                    $this->tallySkip($report, 'rules_disabled');
+                    $this->tallySkip($report, 'rules_disabled', $row);
                     continue;
                 }
 
                 // Zavřené / neexistující období → skip bez suggestion (frontu nezaplavit).
                 $period = $this->periods->findForDate($supplierId, (string) $row['posted_at']);
                 if ($period === null) {
-                    $this->tallySkip($report, 'no_period');
+                    $this->tallySkip($report, 'no_period', $row);
                     continue;
                 }
                 if ((string) ($period['status'] ?? 'open') !== 'open') {
-                    $this->tallySkip($report, 'period_closed');
+                    $this->tallySkip($report, 'period_closed', $row);
                     continue;
                 }
 
@@ -163,14 +171,17 @@ final class BankPostingBackfill
                     if (($reconciled || $normalized) && $res['action'] !== 'posted') {
                         $reason = (string) ($res['reason'] ?? 'unknown');
                         $this->finishCandidateTransaction($candidateTx, false);
-                        $this->tallySkip($report, 'reconcile_not_posted:' . $reason);
+                        $this->tallySkip($report, 'reconcile_not_posted:' . $reason, $row, (string) ($res['message'] ?? ''));
                         $this->tallyError($report, $txId, $reason, (string) ($res['message'] ?? ''));
                         continue;
                     }
                     $this->finishCandidateTransaction($candidateTx, true);
                 } catch (\Throwable $e) {
+                    if (TransactionFailure::aborted($e)) {
+                        throw $e;
+                    }
                     $this->finishCandidateTransaction($candidateTx, false);
-                    $this->tallySkip($report, 'reconcile_error');
+                    $this->tallySkip($report, 'reconcile_error', $row, $e->getMessage());
                     $this->tallyError($report, $txId, 'reconcile_error', $e->getMessage());
                     continue;
                 }
@@ -183,12 +194,15 @@ final class BankPostingBackfill
                         $report['normalized_full']++;
                     }
                 }
-                $this->tally($report, $res, $txId);
+                $this->tally($report, $res, $txId, $row);
             }
+        } catch (\Throwable $e) {
+            TransactionFailure::rollbackIfAborted($pdo, $e);
+            throw $e;
         } finally {
-            if ($ownTx) {
+            if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
-            } elseif ($useSavepoint) {
+            } elseif ($useSavepoint && $pdo->inTransaction()) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT bpbf_dry');
             }
         }
@@ -205,7 +219,9 @@ final class BankPostingBackfill
     {
         $hasFrom = $from !== null && $from !== '';
         $fromSql = $hasFrom ? ' AND bt.posted_at >= ?' : '';
-        $sql = "SELECT bt.id, bt.amount, bt.match_status, bt.posted_at,
+        $sql = "SELECT bt.id, bt.amount, bt.match_status, bt.posted_at, bt.statement_id,
+                       COALESCE(NULLIF(bt.currency, ''), bs.currency) AS currency,
+                       bt.counterparty_name, bt.variable_symbol,
                        (EXISTS (SELECT 1 FROM invoice_payments alloc_ip
                                  WHERE alloc_ip.supplier_id = ? AND alloc_ip.bank_transaction_id = bt.id)
                         OR EXISTS (SELECT 1 FROM payment_matches alloc_pm
@@ -216,6 +232,10 @@ final class BankPostingBackfill
                   JOIN bank_statements bs ON bs.id = bt.statement_id
                  WHERE bt.source = 'statement'
                    AND bt.match_status <> 'ignored'
+                   AND " . \MyInvoice\Service\Bank\BankTransactionPostingScope::noMigrationReviewSql('bt') . "
+                   -- Pohyb se zápisem převzatým z jiného programu zaúčtoval zdroj; dávka
+                   -- ho nedorovnává ani nepřeúčtovává ({@see TakenOverRecord}).
+                   AND NOT " . TakenOverRecord::liveBankEntrySql((string) $supplierId, 'bt.id') . "
                    AND (
                        " . \MyInvoice\Repository\BankStatementOwnershipResolver::sql() . "
                        OR EXISTS (SELECT 1 FROM invoice_payments ip
@@ -238,7 +258,7 @@ final class BankPostingBackfill
                        -- bere i 'auto_exact'/'manual' a ruční párování confidence nemá).
                        -- Shodu obou stran hlídá BankPostingBackfillCandidatesTest.
                        OR (
-                           bt.match_status IN ('auto_partial', 'auto_exact', 'manual') AND bt.amount < 0
+                           bt.match_status IN ('auto_partial', 'auto_exact', 'manual') AND bt.amount <> 0
                            AND EXISTS (
                                SELECT 1
                                  FROM payment_matches pm
@@ -248,20 +268,27 @@ final class BankPostingBackfill
                                 WHERE pm.supplier_id = ? AND pm.bank_transaction_id = bt.id
                                   AND pm.invoice_id IS NULL AND pm.purchase_invoice_id IS NOT NULL
                                   AND pm.match_type IN ('auto', 'manual')
+                                  -- odchozí úhrada faktury, nebo příchozí vratka dobropisu
+                                  AND ((bt.amount < 0 AND pi.amount_to_pay > 0) OR (bt.amount > 0 AND pi.amount_to_pay < 0))
                                   AND (
                                       (
                                           UPPER(pic.code) = UPPER(COALESCE(NULLIF(bt.currency, ''), NULLIF(bs.currency, '')))
-                                          -- ruční párování nemá confidence (NULL) — důkazem je člověk, ne skóre
-                                          AND (pm.match_type = 'manual' OR COALESCE(pm.match_confidence, 0) >= 70)
-                                          AND ABS(ABS(bt.amount) - pi.amount_to_pay) <= ?
+                                          -- ruční párování nemá confidence (NULL) — důkazem je člověk, ne skóre;
+                                          -- pohyb přesně na částku k úhradě z dokladu (amount_to_pay + rounding) taky
+                                          AND (pm.match_type = 'manual' OR COALESCE(pm.match_confidence, 0) >= 70
+                                               OR (ABS(COALESCE(pi.rounding, 0)) >= 0.005
+                                                   AND ABS(ABS(bt.amount) - ABS(pi.amount_to_pay + COALESCE(pi.rounding, 0))) < 0.005))
+                                          AND ABS(ABS(bt.amount) - ABS(pi.amount_to_pay)) <= ?
                                       )
                                       OR (
-                                          UPPER(pic.code) <> UPPER(COALESCE(NULLIF(bt.currency, ''), NULLIF(bs.currency, '')))
+                                          bt.amount < 0
+                                          AND UPPER(pic.code) <> UPPER(COALESCE(NULLIF(bt.currency, ''), NULLIF(bs.currency, '')))
                                           AND (pm.match_type = 'manual' OR COALESCE(pm.match_confidence, 0) >= 60)
                                           AND UPPER(COALESCE(NULLIF(bt.currency, ''), NULLIF(bs.currency, ''))) = 'CZK'
                                           AND UPPER(pic.code) <> 'CZK' AND pi.exchange_rate > 0
                                           AND ABS(ABS(bt.amount) - pi.amount_to_pay * pi.exchange_rate)
-                                              <= GREATEST(?, pi.amount_to_pay * pi.exchange_rate * ?)
+                                              <= GREATEST(?, pi.amount_to_pay * pi.exchange_rate
+                                                             * CASE WHEN bt.card_last4 IS NOT NULL THEN ? ELSE ? END)
                                       )
                                   )
                                   AND ABS(pm.amount - ABS(bt.amount)) < 0.005
@@ -283,6 +310,7 @@ final class BankPostingBackfill
                 $supplierId,
                 FxPaymentSettlement::AMOUNT_TOLERANCE,
                 FxPaymentSettlement::AMOUNT_TOLERANCE,
+                FxPaymentSettlement::CARD_MATCH_TOLERANCE_PCT,
                 FxPaymentSettlement::MATCH_TOLERANCE_PCT,
                 $supplierId,
             ],
@@ -332,7 +360,9 @@ final class BankPostingBackfill
     private function discoverLegacyIncomingInvoice(int $supplierId, int $txId): ?int
     {
         $pdo = $this->db->pdo();
-        $normalizedInvoiceVs = "TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(i.varsymbol, ''), '[^0-9]', ''))";
+        // Efektivní platební VS faktury (#249): samostatný payment_variable_symbol,
+        // jinak číslo dokladu — stejně jako VariableSymbolNormalizer::forInvoicePayment().
+        $normalizedInvoiceVs = "TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(NULLIF(i.payment_variable_symbol, ''), i.varsymbol, ''), '[^0-9]', ''))";
         $normalizedTxVs = "TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(bt.variable_symbol, ''), '[^0-9]', ''))";
         $stmt = $pdo->prepare(
             "SELECT i.id
@@ -373,7 +403,7 @@ final class BankPostingBackfill
               WHERE other.source = 'statement' AND other.amount > 0
                 AND other.matched_invoice_id IS NULL AND other.match_status = 'unmatched'
                 AND TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(other.variable_symbol, ''), '[^0-9]', ''))
-                    = TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(i.varsymbol, ''), '[^0-9]', ''))
+                    = TRIM(LEADING '0' FROM REGEXP_REPLACE(COALESCE(NULLIF(i.payment_variable_symbol, ''), i.varsymbol, ''), '[^0-9]', ''))
                 AND UPPER(cur.code) = UPPER(COALESCE(NULLIF(other.currency, ''), other_bs.currency))
                 AND ABS(ip.amount - other.amount) <= 0.05
                 AND ABS(DATEDIFF(DATE(other.posted_at), ip.paid_on)) <= 31
@@ -420,7 +450,7 @@ final class BankPostingBackfill
      * @param array{action:string, reason?:string, message?:string} $res
      * @param array<string,mixed> $report
      */
-    private function tally(array &$report, array $res, int $txId): void
+    private function tally(array &$report, array $res, int $txId, array $row): void
     {
         switch ($res['action']) {
             case 'posted':
@@ -433,16 +463,36 @@ final class BankPostingBackfill
                 break;
             default:
                 $reason = (string) ($res['reason'] ?? 'unknown');
-                $this->tallySkip($report, $reason);
+                $this->tallySkip($report, $reason, $row, (string) ($res['message'] ?? ''));
                 $this->tallyError($report, $txId, $reason, (string) ($res['message'] ?? ''));
         }
     }
 
-    /** @param array<string,mixed> $report */
-    private function tallySkip(array &$report, string $reason): void
+    /**
+     * Vedle počítadla se přeskočený pohyb uloží i jmenovitě (bez `already_posted`, ten
+     * je v pořádku), aby report ukázal, KTERÝ pohyb zůstal nezaúčtovaný a proč.
+     *
+     * @param array<string,mixed> $report
+     * @param array<string,mixed>|null $row kandidát z {@see candidates()}
+     */
+    private function tallySkip(array &$report, string $reason, ?array $row = null, string $message = ''): void
     {
         $report['skipped']++;
         $report['skip_reasons'][$reason] = ($report['skip_reasons'][$reason] ?? 0) + 1;
+        if ($row === null || count($report['items']) >= self::MAX_REPORTED_ITEMS) {
+            return;
+        }
+        $report['items'][] = [
+            'tx_id'             => (int) $row['id'],
+            'statement_id'      => (int) ($row['statement_id'] ?? 0),
+            'posted_at'         => substr((string) ($row['posted_at'] ?? ''), 0, 10),
+            'amount'            => (float) ($row['amount'] ?? 0),
+            'currency'          => (string) ($row['currency'] ?? ''),
+            'counterparty_name' => mb_substr(trim((string) ($row['counterparty_name'] ?? '')), 0, 120),
+            'variable_symbol'   => (string) ($row['variable_symbol'] ?? ''),
+            'reason'            => $reason,
+            'message'           => mb_substr($message, 0, 300),
+        ];
     }
 
     /**

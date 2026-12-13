@@ -127,12 +127,34 @@ export interface AdminUser {
   email: string
   name: string
   role_id: number
-  role: RoleSummary
+  /** permission_score = součet úrovní práv role; seznam podle něj řadí skupiny rolí od nejvyšších práv. */
+  role: RoleSummary & { permission_score?: number }
   is_superadmin?: boolean
   locale: 'cs' | 'en'
   is_active: boolean
   created_at: string
   last_login_at: string | null
+  mfa?: {
+    totp: boolean
+    passkeys: number
+    /** Nepoužité záložní kódy; `null` u účtu bez MFA. */
+    recovery_codes_remaining?: number | null
+    recovery_codes_low?: boolean
+    /** Přihlášení záložním kódem za posledních 30 dní. */
+    recovery_logins_recent?: number
+    last_recovery_login_at?: string | null
+  }
+  /** Napojený účet organizace; jen při vynuceném přihlášení přes poskytovatele, jinak null. */
+  sso_identity?: { provider: string | null; email: string | null; display_name: string | null; last_used_at: string | null } | null
+  /** Firmy, ke kterým má uživatel přístup: superadmin všechny, správce instance technický rozsah, ostatní členství. */
+  access?: AdminUserAccess
+}
+
+export interface AdminUserAccess {
+  all: boolean
+  technical: boolean
+  /** role je přepsaná role uživatele v dané firmě, null = platí role účtu. */
+  suppliers: Array<{ id: number; name: string; role: { id: number; name: string } | null }>
 }
 
 /** Epic F0 — membership uživatel ↔ firma (user_suppliers). role null = zdědit globální users.role. */
@@ -191,7 +213,48 @@ export interface AdminBankRuleTemplateCatalog {
   }>
 }
 
+export interface TechnicalSupplierScope {
+  all_suppliers: boolean
+  supplier_ids: number[]
+  suppliers: Array<{ supplier_id: number; name: string }>
+}
+
+export interface LicenseUsageUser {
+  id: number
+  name: string
+  email: string
+  role: { id: number | null; name: string | null; type: string | null }
+  companies: number
+}
+
+export interface LicenseUsageBucket {
+  count: number
+  tokens: number
+  users: LicenseUsageUser[]
+}
+
+export interface LicenseUsageWriteTokens {
+  counted: boolean
+  tokens: number
+  seats: number
+  payroll_users: number
+  companies: Array<{ supplier_id: number; supplier_name: string | null; tokens: number; payroll: boolean }>
+  multi: Array<{ kind: 'api' | 'mcp'; id: number; name: string; user_name: string; user_email: string; companies: number; payroll: boolean }>
+}
+
+export interface LicenseUsage {
+  active_users: number
+  seats: number
+  read_only: number
+  payroll: { users: number; employees: number }
+  accounting_office: boolean
+  seat_split: { single_company: LicenseUsageBucket; office: LicenseUsageBucket } | null
+  write_tokens: LicenseUsageWriteTokens
+}
+
 export const adminApi = {
+  getTechnicalSuppliers: (id: number) => api.get<TechnicalSupplierScope>(`/admin/users/${id}/technical-suppliers`).then(r => r.data),
+  setTechnicalSuppliers: (id: number, scope: Pick<TechnicalSupplierScope, 'all_suppliers' | 'supplier_ids'>) => api.put<TechnicalSupplierScope>(`/admin/users/${id}/technical-suppliers`, scope).then(r => r.data),
   activityLog: (params: { action?: string; user_id?: number; entity_type?: string; entity_id?: number; limit?: number; offset?: number } = {}) =>
     api.get<ActivityLogResponse>('/admin/activity-log', { params }).then(r => r.data),
 
@@ -209,15 +272,22 @@ export const adminApi = {
 
   // Users
   listUsers: () => api.get<AdminUser[]>('/admin/users').then(r => r.data),
+  licenseUsage: () => api.get<LicenseUsage>('/admin/users/license-usage').then(r => r.data),
   /** `password` je nepovinné — bez něj se uživateli pošle odkaz na nastavení hesla. */
   createUser: (payload: { email: string; name: string; role_id: number; locale?: 'cs' | 'en'; password?: string }) =>
     api.post<AdminUser & { invite_sent?: boolean }>('/admin/users', payload).then(r => r.data),
   updateUser: (id: number, payload: Partial<{ name: string; role_id: number; locale: 'cs' | 'en'; is_active: boolean; password: string }>) =>
     api.put<AdminUser>(`/admin/users/${id}`, payload).then(r => r.data),
   deleteUser: (id: number) => api.delete(`/admin/users/${id}`),
+  purgeUser: (id: number) => api.delete(`/admin/users/${id}/permanent`),
   /** Pošle existujícímu uživateli jednorázový odkaz na nastavení hesla. */
   sendUserPasswordLink: (id: number) =>
     api.post<{ ok: boolean }>(`/admin/users/${id}/password-link`).then(r => r.data),
+  /** Superadmin resetuje MFA jinému uživateli; `stepUpToken` je proof vlastního MFA pro `user.mfa_reset:{id}`. */
+  resetUserMfa: (id: number, reason: string, stepUpToken: string) =>
+    api.post<{ ok: boolean; mail_sent: boolean; passkeys_revoked: number; sessions_invalidated: number; totp_was_enabled: boolean }>(
+      `/admin/users/${id}/mfa-reset`, { reason, step_up_token: stepUpToken },
+    ).then(r => r.data),
   // Epic F0 — přiřazení firem uživateli (prázdné = bez omezení, vidí všechny firmy)
   listUserSuppliers: (id: number) =>
     api.get<UserSupplierAssignment[]>(`/admin/users/${id}/suppliers`).then(r => r.data),
@@ -370,7 +440,8 @@ export interface CronJobsResponse {
   /** Úlohy, které instalace nehlídá, protože nemají co dělat: skript => důvod. */
   inactive?: Record<string, string> | []
   server_time: string
-  install?: CronInstallContext
+  /** Ve spravovaném provozu null: cesty serveru nájemníkovi nepatří. */
+  install?: CronInstallContext | null
   schedule?: CronScheduleContext
 }
 
@@ -401,7 +472,6 @@ export interface ApprovalInboxItem {
   total_with_vat: number
   amount_to_pay: number
   approval_status: 'none' | 'requested' | 'approved' | 'rejected'
-  approval_token: string | null
   approval_token_expires_at: string | null
   approval_requested_at: string | null
   approval_decided_at: string | null

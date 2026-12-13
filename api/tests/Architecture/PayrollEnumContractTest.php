@@ -66,6 +66,7 @@ final class PayrollEnumContractTest extends TestCase
      *  - `enum:FQCN`        — hodnoty řetězcového enumu (`::cases()`)
      *  - `enum-names:FQCN`  — JMÉNA případů (číselný enum, jehož jména jdou po drátě)
      *  - `const:FQCN::NAME` — pole v konstantě třídy
+     *  - `keys:FQCN::NAME`  — KLÍČE asociativního pole v konstantě třídy (i soukromé)
      *  - `consts:FQCN`      — všechny veřejné řetězcové konstanty třídy
      *  - `policy:klíč`      — položka katalogu {@see PayrollEmployerPolicyService}
      *  - `db:tabulka.sloupec` — finální podoba ENUM sloupce podle migrací
@@ -73,6 +74,89 @@ final class PayrollEnumContractTest extends TestCase
      * @var array<string,string>
      */
     private const UNION_DOMAIN = [
+        // Kroky a stavy průvodce měsícem (GET /payroll/month-guide)
+        'payroll.ts::PayrollMonthGuideStepKey'
+            => 'const:MyInvoice\Service\Payroll\Run\PayrollMonthGuide::STEP_KEYS',
+        'payroll.ts::PayrollMonthGuideStepState'
+            => 'const:MyInvoice\Service\Payroll\Run\PayrollMonthGuide::STATES',
+        'payroll.ts::PayrollQuickHoursStatus'
+            => 'const:MyInvoice\Repository\Payroll\PayrollQuickInputRepository::HOURS_STATUSES',
+        // Skupiny hodinové evidence, které server umí posoudit automatickou nulou
+        'payroll.ts::PayrollHourlyAutomaticKey'
+            => 'const:MyInvoice\Service\Payroll\PayrollHourlyEntitlementContextLoader::SELECTION_KEYS',
+        // Zaokrouhlení krácené mzdy a náhrad v nastavení zaměstnavatele
+        'payroll.ts::PayrollWageRounding'
+            => 'enum:MyInvoice\Service\Payroll\Calculation\PayrollWageRounding',
+        // Řazení přehledu osob ve spočítaném běhu (`sort` z URL)
+        'payroll.ts::PayrollRunPeopleSortKey'
+            => 'const:MyInvoice\Repository\Payroll\PayrollRunPeopleRepository::SORT_KEYS',
+        // Zaúčtování mzdového předpisu souhrnně, nebo po zaměstnancích
+        'payroll.ts::PayrollPostingGranularity'
+            => 'const:MyInvoice\Service\Payroll\PayrollEmployerSettingsValidator::POSTING_GRANULARITIES',
+        // Varianta ručního potvrzení přijetí podání (beze změny / upraveno ČSSZ)
+        'payroll.ts::PayrollSubmissionManualAcceptanceVariant'
+            => 'const:MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptanceService::VARIANTS',
+        // Výzvy a žádosti v důchodovém pojištění (ELDP na výzvu, § 38a, § 42, § 37)
+        'payroll.ts::PayrollPensionRequestKind'
+            => 'db:payroll_pension_requests.request_kind',
+        'payroll.ts::PayrollPensionRequestLegacyKind'
+            => 'db:payroll_pension_requests.legacy_kind',
+        'payroll.ts::PayrollPensionRequester'
+            => 'db:payroll_pension_requests.requester',
+        // Druh dokumentu personálního spisu
+        'payrollPersonnel.ts::PersonnelDocumentCategory'
+            => 'const:MyInvoice\Repository\Payroll\PayrollPersonnelFileRepository::CATEGORIES',
+        // Ke komu se váže trvalé skrytí mzdového varování po osobách
+        'payroll.ts::PayrollWarningSubjectType'
+            => 'const:MyInvoice\Service\Payroll\Run\PayrollWarningSuppressionCatalog::SUBJECT_TYPES',
+        // Kam vede proklik z hlášky přípravy registrace (chybějící údaj, upozornění)
+        'payroll.ts::PayrollRegistrationProblemTarget'
+            => 'const:MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityRequirements::TARGETS',
+        // Návrh kontací z převzatého zaúčtování (přechod z jiného mzdového programu)
+        'payrollPostingMap.ts::PayrollPostingMapSource'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollPostingMapProposalStore::SOURCES',
+        'payrollPostingMap.ts::PayrollPostingMapStatus'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollPostingMapProposalBuilder::STATUSES',
+        // Srovnání převzatých mezd s vlastním přepočtem (přechod z jiného mzdového programu)
+        'payrollMigrationReconciliation.ts::PayrollMigrationSource'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollMigrationReferenceTotalsWriter::SOURCES',
+        'payrollMigrationReconciliation.ts::PayrollMigrationCellStatus'
+            => 'const:MyInvoice\Service\Payroll\Report\PayrollMigrationReconciliationBuilder::STATUSES',
+        'payrollMigrationReconciliation.ts::PayrollMigrationRowMetric'
+            => 'const:MyInvoice\Service\Payroll\Report\PayrollMigrationReconciliationBuilder::ROW_METRICS',
+        // Dvojice kontroly převzatých mezd proti obratům mzdových účtů v deníku.
+        'payrollMigrationReconciliation.ts::PayrollTakeoverAccountingMetric'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverAccountingCheck::METRICS',
+        // Veličiny kontroly shody počátečních stavů s převzatými mzdami.
+        'payrollTakeover.ts::TakeoverLayerMetric'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverLayerCheck::METRIC_NAMES',
+        // Veličiny porovnání převzaté mzdy s přijatým hlášením JMHZ předchozího programu.
+        'payrollTakeover.ts::TakeoverJmhzFormMetric'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverJmhzFormCheck::METRIC_NAMES',
+        // Kódy porušení invariantů převzetí (brána G2) na Kontrole převzetí.
+        'payrollTakeover.ts::TakeoverInvariantCode'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverInvariants::CODES',
+        // Odkud je měsíc roku přechodu. `none` je díra v roce, ne prázdná hodnota —
+        // klient, který ji nezná, by ji nakreslil jako „v pořádku".
+        'payrollMigrationReconciliation.ts::PayrollTakeoverPresence'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverYear::PRESENCES',
+        // Převzatý mzdový běh roku přechodu (PAM-17/PAM-18). Druh běhu je to,
+        // podle čeho se pozná zrcadlo cizího výpočtu — klient, který hodnotu
+        // nezná, by převzatý běh nakreslil jako spočítaný.
+        'payrollTakeoverRuns.ts::PayrollTakeoverPresence'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollTakeoverYear::PRESENCES',
+        'payroll.ts::PayrollRunKind'
+            => 'enum:MyInvoice\Service\Payroll\Run\PayrollRunKind',
+        'payrollTakeoverRuns.ts::PayrollTakeoverEvidenceKind'
+            => 'db:payroll_takeover_payment_evidence.evidence_kind',
+        // Kam dávka odešla před zahozením; podle toho se žádá potvrzení zrušení v bance.
+        'payrollPayments.ts::PayrollPaymentBatchHandoverState'
+            => 'db:payroll_payment_batch_discards.handover_state',
+        // `reported` = zdroj sám doložil platbu, `derived` = jen součet složek
+        // převzaté mzdy. Smazat ten rozdíl v klientovi znamená vydávat dopočet
+        // za doklad.
+        'payrollTakeoverRuns.ts::PayrollTakeoverEvidenceCertainty'
+            => 'db:payroll_takeover_payment_evidence.certainty',
         // Zákonné příplatky § 114 až § 118 ZP
         'payroll.ts::PayrollSurchargeKind'
             => 'enum:MyInvoice\Service\Payroll\Time\Surcharge\PayrollSurchargeKind',
@@ -113,12 +197,40 @@ final class PayrollEnumContractTest extends TestCase
             => 'const:MyInvoice\Service\Payroll\Import\Registration\RegistrationImportVocabulary::OPENING_BALANCE_STATUSES',
         'payrollImports.ts::RegistrationAverageStatus'
             => 'const:MyInvoice\Service\Payroll\Import\Registration\RegistrationImportVocabulary::AVERAGE_STATUSES',
+        'payrollImports.ts::RegistrationTakeoverStatus'
+            => 'const:MyInvoice\Service\Payroll\Import\Registration\RegistrationImportVocabulary::TAKEOVER_STATUSES',
+        'payrollImports.ts::RegistrationApplyOutcome'
+            => 'const:MyInvoice\Service\Payroll\Import\Registration\RegistrationImportVocabulary::APPLY_OUTCOMES',
         'payrollImports.ts::AttendanceUnit'
             => 'const:MyInvoice\Service\Payroll\Import\Attendance\AttendanceMeaning::UNITS',
         'payrollImports.ts::AttendanceMeaning'
             => 'const:MyInvoice\Service\Payroll\Import\Attendance\AttendanceMeaning::ALL',
         'payrollImports.ts::AttendanceMatchStatus'
             => 'const:MyInvoice\Service\Payroll\Import\Attendance\AttendanceMeaning::MATCH_STATUSES',
+        'payrollImports.ts::AgreementImportStatus'
+            => 'const:MyInvoice\Service\Payroll\Import\Agreement\AgreementImportService::STATUSES',
+        'payrollImports.ts::AgreementImportOutcome'
+            => 'const:MyInvoice\Service\Payroll\Import\Agreement\AgreementImportService::OUTCOMES',
+        'payrollImports.ts::AgreementRelationType'
+            => 'const:MyInvoice\Service\Payroll\Import\Agreement\AgreementImportService::RELATION_TYPES',
+        'payroll.ts::PayrollAgreementAnnualHoursStatus'
+            => 'const:MyInvoice\Service\Payroll\Time\PayrollAgreementAnnualHours::STATUSES',
+        'payroll.ts::PayrollDeclarationSignState'
+            => 'const:MyInvoice\Service\Payroll\PayrollTaxDeclarationBulkSign::STATES',
+        'payroll.ts::PayrollDeclarationSignChange'
+            => 'const:MyInvoice\Service\Payroll\PayrollTaxDeclarationBulkSign::CHANGES',
+        'payroll.ts::PayrollDeclarationEffectiveBasis'
+            => 'const:MyInvoice\Service\Payroll\IncomeTax\TaxDeclarationEffectiveMonth::BASES',
+        'payroll.ts::PayrollBulkClosureGroup'
+            => 'const:MyInvoice\Service\Payroll\PayrollEmploymentBulkClosure::GROUPS',
+        'payroll.ts::PayrollBulkClosureAction'
+            => 'const:MyInvoice\Service\Payroll\PayrollEmploymentBulkClosure::ACTIONS',
+        'payroll.ts::PayrollTermsBulkMode'
+            => 'const:MyInvoice\Service\Payroll\PayrollEmploymentTermsBulkEdit::MODES',
+        'payroll.ts::PayrollRunReadinessBulkKind'
+            => 'const:MyInvoice\Service\Payroll\Run\PayrollRunReadinessService::BULK_ACTION_KINDS',
+        'payrollImports.ts::AttendanceSampleKey'
+            => 'const:MyInvoice\Service\Payroll\Import\Attendance\AttendanceSampleProfiles::KEYS',
         'payrollImports.ts::AttendanceProfileComponentKind'
             => 'const:MyInvoice\Service\Payroll\Import\Attendance\AttendanceProfileComponents::KINDS',
         'payrollImports.ts::PohodaOicRowStatus'
@@ -129,6 +241,10 @@ final class PayrollEnumContractTest extends TestCase
             => 'const:MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService::DUTY_KINDS',
         'payroll.ts::PayrollDeadlineSource'
             => 'const:MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService::SOURCES',
+        // Formuláře ČSSZ odesílané přes VREP mimo JMHZ a registrace. Agendu, kterou
+        // klient nezná, by stav odeslání nevykreslil vůbec.
+        'payroll.ts::PayrollCsszFormAgenda'
+            => 'keys:MyInvoice\Service\Payroll\Submission\Vrep\CsszFormVrepTransportService::DOCUMENTS',
         // Fronta odchozích podání: kudy umí aplikace agendu odeslat.
         'payroll.ts::PayrollSubmissionDispatchMode'
             => 'const:MyInvoice\Service\Payroll\Submission\PayrollDispatchCapabilityCatalog::MODES',
@@ -144,6 +260,8 @@ final class PayrollEnumContractTest extends TestCase
             => 'const:MyInvoice\Service\Payroll\TaxStatement\TaxStatementService::FORMS',
         'payrollRulesets.ts::PayrollRulesetOutlookSeverity'
             => 'const:MyInvoice\Service\Payroll\Ruleset\PayrollRulesetYearOutlook::SEVERITIES',
+        'payrollRulesets.ts::PayrollRulesetReviewCategory'
+            => 'const:MyInvoice\Service\Payroll\Ruleset\PayrollRuleParameterCatalog::REVIEW_CATEGORIES',
         'payroll.ts::PayrollForeignPermitKind'
             => 'db:payroll_person_foreign_permits.permit_kind',
         'payroll.ts::PayrollForeignPermitStatus'
@@ -199,6 +317,9 @@ final class PayrollEnumContractTest extends TestCase
             => 'const:MyInvoice\Repository\Payroll\PayrollQuickInputRepository::COMPONENT_CELL_SOURCES',
         'payroll.ts::PayrollQuickComponentMode'
             => 'const:MyInvoice\Repository\Payroll\PayrollQuickInputRepository::COMPONENT_CELL_MODES',
+        // Stav běhu, ve kterém je mzda vztahu za měsíc uzavřená.
+        'payroll.ts::PayrollQuickClosedRunStatus'
+            => 'const:MyInvoice\Service\Payroll\PayrollClosedRunGuard::FINISHED_STATUSES',
         // Proč rozklad pojistného není k dispozici. Každý důvod má na obrazovce
         // vlastní větu — nová hodnota bez věty by se projevila prázdnou kartou.
         'payrollInsurance.ts::PayrollInsuranceUnavailableReason' =>
@@ -218,12 +339,15 @@ final class PayrollEnumContractTest extends TestCase
         'payroll.ts::PayrollEmploymentStatus'        => 'db:payroll_employments.status',
         'payroll.ts::PayrollRelationType'
             => 'enum:MyInvoice\Service\Payroll\Employment\PayrollRelationType',
+        'payroll.ts::PayrollRemunerationType'
+            => 'db:payroll_employment_terms.remuneration_type',
+        'payroll.ts::PayrollRemunerationBasisKind'
+            => 'db:payroll_employment_terms.remuneration_basis_kind',
         'payroll.ts::PayrollMealEntitlementBasis'    => 'db:payroll_employments.meal_entitlement_basis',
         'payroll.ts::PayrollTaxRegime'               => 'db:payroll_employment_terms.tax_regime',
-        // Doména sloupce je ÚZKO tři hodnoty; PHP enum OtherWithholdingEligibility
-        // má navíc `automatic`, protože to není volba uživatele, ale zařazení,
-        // které si výpočet odvodí z druhu vztahu. Klient tu čtvrtou hodnotu
-        // nesmí nabízet — proto se páruje sloupec, ne enum.
+        // Sloupec z migrace 1403 do výpočtu daně už nevstupuje (§ 6 odst. 4
+        // písm. b) ZDP rozhoduje úhrnem příjmů, ne účastí na pojištění), ale
+        // API ho dál nese a historie změn ho vypisuje.
         'payroll.ts::PayrollOtherWithholdingEligibility'
             => 'db:payroll_employment_terms.other_withholding_eligibility',
         // Stejný důvod jako výše: PHP enum SocialEmployerRateCategory má navíc
@@ -268,9 +392,14 @@ final class PayrollEnumContractTest extends TestCase
         'payroll.ts::PayrollComponentInclusion'    => 'enum:MyInvoice\Service\Payroll\Component\PayrollComponentInclusion',
         'payroll.ts::PayrollInputStatus'           => 'db:payroll_inputs.status',
         'payroll.ts::PayrollInputSourceKind'       => 'db:payroll_inputs.source_kind',
+        // Seskupení výpisu vstupů — server jiné hodnoty odmítne (422), takže
+        // klient nesmí nabídnout ani o jednu navíc.
+        'payroll.ts::PayrollInputGroupBy'
+            => 'const:MyInvoice\Repository\Payroll\PayrollInputFilter::GROUP_BY',
         'payroll.ts::PayrollRecurringCalculationKind' => 'db:payroll_recurring_components.calculation_kind',
         'payroll.ts::PayrollRecurringAllocationRule'  => 'db:payroll_recurring_components.allocation_rule',
         'payroll.ts::PayrollTimeCategory'          => 'db:payroll_time_entries.category',
+        'payroll.ts::PayrollTimeWorkSource'        => 'db:payroll_time_months.work_source',
         // Zákazy a vyrovnávací období u přesčasu (§ 93 odst. 4, § 240 odst. 3).
         // Sloupce jsou VARCHAR s CHECK, ne ENUM, protože doména je právní výčet
         // vázaný na ustanovení — páruje se proto konstanta domény, ne sloupec.
@@ -296,6 +425,22 @@ final class PayrollEnumContractTest extends TestCase
         // zákoníku práce. Doménu drží doklad, protože právě on ji tiskne.
         'payroll.ts::PayrollTerminationReasonKind'
             => 'const:MyInvoice\Service\Payroll\Document\AverageEarningsCertificateDocumentData::TERMINATION_REASONS',
+        // Záznam o skončení vztahu na kartě vztahu: způsob a zákonný důvod drží
+        // PayrollTerminationReason (z něj se odvozuje kód pro Úřad práce u A2),
+        // vztah pozůstalého jen sloupec tabulky.
+        'payroll.ts::PayrollTerminationMethod'
+            => 'const:MyInvoice\Service\Payroll\Termination\PayrollTerminationReason::METHODS',
+        'payroll.ts::PayrollTerminationGround'
+            => 'const:MyInvoice\Service\Payroll\Termination\PayrollTerminationReason::GROUNDS',
+        'payroll.ts::PayrollTerminationSurvivorRelationship'
+            => 'db:payroll_employment_survivors.relationship',
+        // Riziková práce, dočasné přidělení a odložený příjem v měsíčním hlášení.
+        'payroll.ts::PayrollAssignmentUserKind'
+            => 'db:payroll_employment_terms.jmhz_assignment_user_kind',
+        'payroll.ts::PayrollRiskCategorizationCode'
+            => 'db:payroll_employment_terms.jmhz_risk_categorization_code',
+        'payrollDeferredIncome.ts::PayrollDeferredIncomeType'
+            => 'db:payroll_employment_deferred_incomes.deferred_type',
 
         // Roční zúčtování (§ 38ch ZDP). Všech šest hodnot chodí po drátě —
         // stav evidence i důvod odmítnutí musí obrazovka umět vypsat větou.
@@ -309,6 +454,21 @@ final class PayrollEnumContractTest extends TestCase
             => 'enum:MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementAnnualClaims',
         'payroll.ts::PayrollAnnualSettlementCaregiverStatus'
             => 'db:payroll_annual_settlement_requests.other_household_caregiver_status',
+        // Ročně uplatňované položky (§ 15, § 35 odst. 4) a osoby pro slevu na
+        // manžela — formulář evidence i rozpis výsledku.
+        'payroll.ts::PayrollAnnualDeductionKind'
+            => 'enum:MyInvoice\Service\Payroll\AnnualSettlement\AnnualNonTaxableKind',
+        'payroll.ts::PayrollAnnualDependantRelation'
+            => 'db:payroll_dependants.relation',
+        // Spropitné ze stravovacích služeb (§ 6 odst. 9 písm. g) — způsob rozdělení.
+        'payrollBenefitBaskets.ts::FoodServiceTipAllocationMode'
+            => 'db:payroll_food_service_tip_months.allocation_mode',
+        // Sleva za umístění dítěte (§ 35bd odst. 6) — druh předškolního zařízení.
+        'payroll.ts::PayrollAnnualPreschoolFacilityKind'
+            => 'enum:MyInvoice\Service\Payroll\AnnualSettlement\AnnualPreschoolFacilityKind',
+        // Průvodce postupem po 20. dni (nulové opravné hlášení + REGZEC).
+        'payroll.ts::PayrollJmhzPost20Situation'
+            => 'keys:MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPost20GuideService::SITUATIONS',
         'payroll.ts::PayrollAnnualSettlementOutcome'
             => 'enum:MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementOutcome',
         'payroll.ts::PayrollAnnualSettlementBlocker'
@@ -347,11 +507,23 @@ final class PayrollEnumContractTest extends TestCase
         'payroll.ts::PayrollSubmissionInboxProblemKind'     => 'db:payroll_submission_inbox_items.problem_kind',
         'payroll.ts::PayrollSubmissionInboxEscalationLevel' => 'db:payroll_submission_inbox_items.escalation_level',
         'payroll.ts::PayrollJmhzTransportStatus'      => 'db:payroll_submission_transport_attempts.status',
+        // Kam UI pošle nález hlášení a stav odloženého vztahu.
+        'payroll.ts::PayrollJmhzRemediationKind'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\JmhzBlockerCatalog::KINDS',
+        'payroll.ts::PayrollJmhzExternalRootMode'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\JmhzExternalCorrectionRootService::MODES',
+        'payroll.ts::PayrollJmhzDeferralState'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeferralService::STATES',
         'payroll.ts::PayrollJmhzImportedProtocolKind' => 'db:payroll_imported_jmhz_protocols.protocol_kind',
         'payroll.ts::PayrollJmhzControlOutcome'
             => 'enum:MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlOutcome',
         'payroll.ts::PayrollJmhzProtocolStatus'
             => 'enum-names:MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzSubmissionStatus',
+        // Náprava chyby z protokolu ČSSZ (FAQ 9. 6. 2026, Katalog kontrol 1.4.2.10).
+        'payroll.ts::PayrollJmhzProtocolRemediationCode'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolRemediationCatalog::CODES',
+        'payroll.ts::PayrollJmhzProtocolRemediationSource'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolRemediationCatalog::SOURCES',
         // Skupina agend přehledu podání: klasifikaci dělá SQL v repozitáři,
         // protože se podle ní filtruje stránka i souhrny. Frontend ji jen čte.
         'payroll.ts::PayrollSubmissionAgendaGroup'
@@ -399,6 +571,23 @@ final class PayrollEnumContractTest extends TestCase
         // podání s různým právním základem, ne dvě fáze jednoho.
         'payrollSicknessCases.ts::PayrollSicknessDocumentKind'
             => 'enum:MyInvoice\Service\Payroll\Submission\Sickness\SicknessDocumentKind',
+        // Důvod péče u ošetřovného. Každá hodnota je jiný prvek věty
+        // (`onemocnela`, `narizenaKarantena`, …), takže neznámá by se ztratila.
+        'payrollSicknessCases.ts::PayrollSicknessCareReason'
+            => 'const:MyInvoice\Service\Payroll\Submission\Sickness\NempriBenefitApplication::CARE_REASONS',
+        // Rozhodnutí zaměstnavatele o dlouhodobé péči (§ 191a ZP).
+        'payrollSicknessCases.ts::PayrollLongTermCareConsent'
+            => 'const:MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseService::LONG_TERM_CARE_CONSENTS',
+        // Stav jednoho podání (NEMPRI, HZUPN). Přijetí NEMPRI nesmí zamknout
+        // HZUPN, proto má každé podání vlastní stav a akce.
+        'payrollSicknessCases.ts::PayrollSicknessDocumentStatus'
+            => 'enum:MyInvoice\Service\Payroll\Submission\Sickness\SicknessDocumentStatus',
+        // Původ případu: MyÚčto, nebo předchozí mzdový program.
+        'payrollSicknessCases.ts::PayrollSicknessCaseSource'
+            => 'const:MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseService::SOURCES',
+        // Důvod převedení na jinou práci (§ 19 odst. 6 zák. č. 187/2006 Sb.).
+        'payrollSicknessCases.ts::PayrollSicknessTransferReason'
+            => 'const:MyInvoice\Service\Payroll\Submission\Sickness\SicknessCaseService::TRANSFER_REASONS',
 
         // Politiky zaměstnavatele
         'payroll.ts::PayrollBusinessDayRule'     => 'policy:payday_business_day_rule',
@@ -409,13 +598,23 @@ final class PayrollEnumContractTest extends TestCase
 
         // Ostatní moduly
         'payrollAbsences.ts::AbsenceType' => 'db:payroll_absences.absence_type',
+        'payrollAbsences.ts::ObstacleKind'
+            => 'enum:MyInvoice\Service\Payroll\Absence\PayrollObstacleKind',
 
         'payrollDeductions.ts::DeductionAgreementStatus'
             => 'enum:MyInvoice\Service\Payroll\Net\DeductionAgreementStatus',
         'payrollDeductions.ts::DeductionAgreementCommand'
             => 'enum:MyInvoice\Service\Payroll\Net\DeductionAgreementCommand',
         'payrollDeductions.ts::DeductionAgreementKind' => 'db:payroll_deduction_agreements.deduction_kind',
+        'payrollDeductions.ts::DeductionLegalBasis' => 'db:payroll_deduction_agreements.legal_basis',
+        'payrollDeductions.ts::DeductionJmhzTarget' => 'db:payroll_deduction_agreements.jmhz_target',
+        'payroll.ts::PayrollWorkInjuryCompensationPayer'
+            => 'db:payroll_employment_terminations.work_injury_compensation_payer',
+        'payroll.ts::PayrollEmploymentCertificateDeductionSourceKind'
+            => 'const:MyInvoice\Service\Payroll\Document\EmploymentCertificateDeduction::SOURCE_KINDS',
 
+        'payrollEnforcement.ts::EnforcementBulkMissing'
+            => 'const:MyInvoice\Service\Payroll\Garnishment\EnforcementBulkActivationService::MISSING',
         'payrollEnforcement.ts::EnforcementCaseStatus'
             => 'enum:MyInvoice\Service\Payroll\Garnishment\EnforcementCaseStatus',
         'payrollEnforcement.ts::EnforcementCaseCommand'
@@ -423,6 +622,9 @@ final class PayrollEnumContractTest extends TestCase
         'payrollEnforcement.ts::EnforcementClaimCategory'
             => 'enum:MyInvoice\Service\Payroll\Garnishment\ClaimCategory',
         'payrollEnforcement.ts::EnforcementCaseKind' => 'db:payroll_enforcement_cases.case_kind',
+        // Způsob odeslání oznámení o skončení poměru (§ 295 odst. 2 o. s. ř.).
+        'payrollEnforcement.ts::EnforcementTerminationNoticeChannel'
+            => 'db:payroll_enforcement_termination_notices.sent_channel',
         // Doložení důchodu, které od 1. 1. 2025 podmiňuje čtvrtinu na
         // manžela/partnera (nař. vlády č. 441/2024 Sb.). Hodnota chodí po drátě
         // OBĚMA směry: klient ji u manžela posílá při zakládání vyživované osoby
@@ -472,6 +674,8 @@ final class PayrollEnumContractTest extends TestCase
         'payrollTravel.ts::TravelFuelKind'      => 'enum:MyInvoice\Service\Payroll\Travel\TravelFuelKind',
         'payrollTravel.ts::TravelItemKind'      => 'enum:MyInvoice\Service\Payroll\Travel\TravelExpenseItemKind',
         'payrollTravel.ts::TravelTripStatus'    => 'db:payroll_business_trips.status',
+        'payrollTravel.ts::TravelAdvanceSettlement'
+            => 'db:payroll_business_trips.advance_settlement',
     ];
 
     /**
@@ -485,6 +689,16 @@ final class PayrollEnumContractTest extends TestCase
      * @var array<string,string>
      */
     private const CLIENT_ONLY_UNIONS = [
+        'payrollAbsences.ts::LeaveAbsenceDecision' =>
+            'Parametr hromadného výpočtu nároku na dovolenou (`absence_decisions`: druh '
+            . 'absence => include/exclude), ne uložený stav. Platí jen pro dávku, zapisuje se '
+            . 'do zdůvodnění nároku; server ho čte v PayrollAbsenceAction a '
+            . 'AutomaticLeaveEntitlementService::calculateBatch().',
+        'payroll.ts::PayrollRegistrationMode' =>
+            'Parametr požadavku přípravy registrace (`registration_mode`), ne '
+            . 'uložený stav: `auto` = rozhodne resolver, `full` = plná registrace '
+            . 'A1 před nástupem. Server ho čte v PayrollRegistrationAction::'
+            . 'fullRegistrationRequested() a jinou hodnotu odmítne.',
         'payroll.ts::PayrollQuickSurchargeKind' =>
             'Vědomá PODMNOŽINA PayrollSurchargeKind: druhy, které jde zadat ručně '
             . 'v rychlém měsíčním vstupu. Přesčas (§ 114) v ní chybí schválně — má '
@@ -562,6 +776,10 @@ final class PayrollEnumContractTest extends TestCase
      * @var array<string,string>
      */
     private const I18N_DOMAIN = [
+        'payroll.jmhz_protocol_help.source'
+            => 'const:MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolRemediationCatalog::SOURCES',
+        'payroll.migration_reconciliation.source_name'
+            => 'const:MyInvoice\Service\Payroll\Migration\PayrollMigrationReferenceTotalsWriter::SOURCES',
         'payroll.runs.status'   => 'enum:MyInvoice\Service\Payroll\Run\PayrollRunStatus',
         'payroll.runs.commands' => 'enum:MyInvoice\Service\Payroll\Run\PayrollRunCommand',
         'payroll.runs.outcome'  => 'consts:MyInvoice\Service\Payroll\Run\PayrollRunCommandOutcome',
@@ -661,6 +879,11 @@ final class PayrollEnumContractTest extends TestCase
         'payroll.deductions.status'      => 'enum:MyInvoice\Service\Payroll\Net\DeductionAgreementStatus',
         'payroll.deductions.commands'    => 'enum:MyInvoice\Service\Payroll\Net\DeductionAgreementCommand',
         'payroll.deductions.kinds'       => 'db:payroll_deduction_agreements.deduction_kind',
+        'payroll.deductions.legal_basis' => 'db:payroll_deduction_agreements.legal_basis',
+        'payroll.people.termination.work_injury.payers'
+            => 'db:payroll_employment_terminations.work_injury_compensation_payer',
+        'payroll.people.exit_documents.source_kind'
+            => 'const:MyInvoice\Service\Payroll\Document\EmploymentCertificateDeduction::SOURCE_KINDS',
         'payroll.deductions.change_kind' => 'db:payroll_deduction_agreement_versions.change_kind',
         'payroll.deductions.ledger_kind' => 'db:payroll_deduction_ledger.event_kind',
 
@@ -725,7 +948,7 @@ final class PayrollEnumContractTest extends TestCase
         \MyInvoice\Service\Payroll\HealthInsurance\HealthParticipationStatus::class,
         \MyInvoice\Service\Payroll\IncomeTax\EmploymentRelationshipKind::class,
         \MyInvoice\Service\Payroll\IncomeTax\IncomeTaxComponentTreatment::class,
-        \MyInvoice\Service\Payroll\IncomeTax\OtherWithholdingEligibility::class,
+        \MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime::class,
         \MyInvoice\Service\Payroll\IncomeTax\TaxCalculationStatus::class,
         \MyInvoice\Service\Payroll\IncomeTax\TaxCorrectionTreatment::class,
         \MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind::class,
@@ -771,6 +994,8 @@ final class PayrollEnumContractTest extends TestCase
         \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzOfficialExampleClassification::class,
         \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzOfficialExampleValidationResult::class,
         \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenarioSelectionKind::class,
+        // Ročník specifikace volí server; klient dostává jen kód blokace.
+        \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion::class,
         \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolErrorOrigin::class,
         \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolKind::class,
         \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolPartKind::class,
@@ -842,6 +1067,20 @@ final class PayrollEnumContractTest extends TestCase
                 . 'Legitimní rozdíl (čistě klientský stav) patří do CLIENT_ONLY_UNIONS i s důvodem.',
             implode("\n  ", $offences),
         ));
+    }
+
+    /** Zdroj převzatých mezd musí přijmout finální DB schéma i klient. */
+    public function testPayrollMigrationSourcesMirrorDatabaseEnum(): void
+    {
+        $expected = $this->domain('const:MyInvoice\Service\Payroll\Migration\PayrollMigrationReferenceTotalsWriter::SOURCES');
+        $actual = $this->columnDomain('payroll_migration_reference_totals.source');
+        sort($expected);
+        sort($actual);
+
+        self::assertNotEmpty($actual);
+        self::assertContains('jmhz', $actual);
+        self::assertContains('stereo_nx', $actual);
+        self::assertSame($expected, $actual);
     }
 
     /**
@@ -1056,6 +1295,7 @@ final class PayrollEnumContractTest extends TestCase
             'enum' => $this->enumValues($argument),
             'enum-names' => $this->enumNames($argument),
             'const' => $this->classConstant($argument),
+            'keys' => $this->classConstantKeys($argument),
             'consts' => $this->stringConstants($argument),
             'policy' => $this->policyDomain($argument),
             'db' => $this->columnDomain($argument),
@@ -1096,6 +1336,18 @@ final class PayrollEnumContractTest extends TestCase
         $value = (new \ReflectionClass($fqcn))->getConstant($name);
 
         return is_array($value) ? array_values(array_filter($value, 'is_string')) : [];
+    }
+
+    /** @return list<string> */
+    private function classConstantKeys(string $reference): array
+    {
+        [$fqcn, $name] = explode('::', $reference, 2);
+        if (!class_exists($fqcn)) {
+            return [];
+        }
+        $value = (new \ReflectionClass($fqcn))->getConstant($name);
+
+        return is_array($value) ? array_values(array_filter(array_keys($value), 'is_string')) : [];
     }
 
     /** @return list<string> */

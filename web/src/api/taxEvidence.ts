@@ -15,6 +15,8 @@ export type CashBucket =
   | 'transfer' | 'private' | 'nezarazeno'
 
 export interface CashJournalRow {
+  /** Zdrojový výpis bankovního pohybu; u ostatních zdrojů null. */
+  bank_statement_id?: number | null
   source_type: string
   source_id: number
   invoice_id: number | null
@@ -34,6 +36,41 @@ export interface CashJournalRow {
   blocking: boolean
   /** Cizoměnový pohyb bez kurzu ke dni úhrady — není oceněn (income/expense = 0). */
   fx_rate_missing: boolean
+  /** Peněžní prostředek pohybu: pokladna, banka, GoPay, nebo úhrada bez fyzického pohybu. */
+  instrument: CashJournalInstrument
+  /** Bankovní výplata nebo pohyb vyúčtování GoPay — zařazení určuje vyúčtování. */
+  gopay_clearing_id: number | null
+  /** Poznámky pohybu (připnuté první). */
+  notes?: CashJournalNoteBrief[]
+  /** Entita pro přílohy (document_links), u pohybu GoPay null. */
+  attachment_entity?: 'cash_document' | 'bank_transaction' | 'invoice_payment' | 'purchase_invoice' | null
+  attachment_count?: number
+}
+
+export interface CashJournalNoteBrief {
+  id: number
+  body: string
+  pinned: boolean
+}
+
+export interface CashJournalNote extends CashJournalNoteBrief {
+  source_type: string
+  source_id: number
+  created_by: number | null
+  created_by_name: string | null
+  created_at: string
+  updated_by: number | null
+  updated_by_name: string | null
+  updated_at: string | null
+}
+
+export type CashJournalInstrument = 'cash' | 'bank' | 'gopay' | 'virtual'
+
+export interface CashJournalBalance {
+  instrument: CashJournalInstrument
+  opening: number
+  movement: number
+  closing: number
 }
 
 export interface CashJournalTotals {
@@ -69,6 +106,7 @@ export interface CashJournalChecks {
     partial_payments: number
     cash_sales_without_invoice: number
     virtual_leg: number
+    credit_note_offsets: number
   }
   explained_total: number
   residual: number
@@ -76,12 +114,17 @@ export interface CashJournalChecks {
 }
 
 export interface CashJournalReport {
+  classification: CashBucket | null
+  total_rows: number
+  filtered_rows: number
+  blocking_unclassified_count: number
   from: string
   to: string
   year: number
   is_vat_payer: boolean
   opening_balance: number
   closing_balance: number
+  balances: CashJournalBalance[]
   rows: CashJournalRow[]
   totals: CashJournalTotals
   checks: CashJournalChecks
@@ -89,6 +132,7 @@ export interface CashJournalReport {
 }
 
 export interface CashJournalParams {
+  classification?: CashBucket | ''
   year?: number
   from?: string
   to?: string
@@ -162,6 +206,14 @@ export interface ReceivablesPayablesReport {
 export const taxEvidenceApi = {
   cashJournal: (params: CashJournalParams) =>
     api.get<CashJournalReport>('/tax-evidence/cash-journal', { params }).then(r => r.data),
+  movementNotes: (source: string, id: number) =>
+    api.get<{ notes: CashJournalNote[] }>(`/tax-evidence/cash-journal/notes/${source}/${id}`).then(r => r.data.notes),
+  createMovementNote: (source: string, id: number, body: string, pinned = false) =>
+    api.post<{ notes: CashJournalNote[] }>(`/tax-evidence/cash-journal/notes/${source}/${id}`, { body, pinned }).then(r => r.data.notes),
+  updateMovementNote: (source: string, id: number, noteId: number, data: { body?: string; pinned?: boolean }) =>
+    api.patch<{ notes: CashJournalNote[] }>(`/tax-evidence/cash-journal/notes/${source}/${id}/${noteId}`, data).then(r => r.data.notes),
+  deleteMovementNote: (source: string, id: number, noteId: number) =>
+    api.delete<{ notes: CashJournalNote[] }>(`/tax-evidence/cash-journal/notes/${source}/${id}/${noteId}`).then(r => r.data.notes),
   closing: (year: number) => api.get<TaxEvidenceClosing>(`/tax-evidence/closing/${year}`).then(r => r.data),
   saveClosing: (year: number, data: Partial<TaxEvidenceClosing>, rowVersion: number) =>
     api.put<TaxEvidenceClosing>(`/tax-evidence/closing/${year}`, { ...data, row_version: rowVersion }).then(r => r.data),
@@ -184,6 +236,72 @@ export const taxEvidenceApi = {
     api.get<TransitionReport>('/tax-evidence/transition-report', {
       params: { as_of: asOf, direction },
     }).then(r => r.data),
+  taxEstimate: (year: number) =>
+    api.get<TaxEstimate>('/tax-evidence/tax-estimate', { params: { year } }).then(r => r.data),
+}
+
+// ── Odhad daně a pojistného OSVČ během roku ─────────────────────────────────
+export type ExpenseMode = 'actual' | 'pausal'
+
+export interface TaxEstimateInsurance {
+  assessment_base: number
+  min_base: number
+  insurance: number
+  monthly_advance: number
+  participates?: boolean
+}
+
+export interface TaxEstimateVariant {
+  mode: ExpenseMode
+  expense_rate: number
+  income: number
+  expenses: number
+  s7_base: number
+  tax_base: number
+  tax_before_credits: number
+  credits: number
+  child_benefit: number
+  tax: number
+  tax_advances: number
+  social: TaxEstimateInsurance
+  health: TaxEstimateInsurance
+  total_burden: number
+  warnings: string[]
+}
+
+export interface TaxEstimateAdvance {
+  paid: number
+  source: 'return' | 'schedules' | 'none'
+  remaining: number
+}
+
+export interface TaxEstimate {
+  applicable: boolean
+  reason: 'taxpayer_po' | 'missing_tax_constants' | null
+  year: number
+  as_of?: string
+  year_closed?: boolean
+  return_status?: 'none' | 'draft' | 'final'
+  selected_mode?: ExpenseMode
+  recommended_mode?: ExpenseMode | null
+  has_activities?: boolean
+  flat_tax_band?: string
+  is_secondary?: boolean
+  sources?: {
+    income: number
+    cash_journal_expenses: number | null
+    confirmed_depreciation: number | null
+    disposal_residuals: number | null
+    pending_depreciation: number
+    planned_depreciation: number | null
+    increase: number
+    decrease: number
+  }
+  pausal?: { rate: number; cap: number; cap_reached: boolean }
+  variants?: Partial<Record<ExpenseMode, TaxEstimateVariant>>
+  advances?: Record<'tax' | 'social' | 'health', TaxEstimateAdvance>
+  settlement?: Record<'tax' | 'social' | 'health', number>
+  warnings?: string[]
 }
 
 // ── Přechodový můstek § 7b ↔ § 24 ZDP ───────────────────────────────────────

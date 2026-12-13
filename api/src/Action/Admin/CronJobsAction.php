@@ -174,6 +174,7 @@ final class CronJobsAction
             // korektně zjistil, že nemá co dělat. Proto se do last_ok_at počítá.
             $lastOkAt = $last['last_ok_at'] ?? null;
             $ageSec = $lastOkAt !== null ? $now - (int) strtotime((string) $lastOkAt) : null;
+            $lastTickAt = $last['last_tick_at'] ?? null;
 
             [$health, $healthSource] = CronHealth::evaluate(
                 $ageSec,
@@ -182,6 +183,7 @@ final class CronJobsAction
                 in_array($script, $gatedScripts, true),
                 $dispatcherAlive,
                 $installAgeSec,
+                $lastTickAt !== null ? $now - (int) strtotime((string) $lastTickAt) : null,
             );
 
             if (in_array($health, [CronHealth::OVERDUE, CronHealth::OVERDUE_AND_FAILING, CronHealth::NEVER_RAN], true)) {
@@ -244,7 +246,9 @@ final class CronJobsAction
             // režimu plánování: ty nejsou neaktivní, jen se plánují jinak.
             'inactive'    => $inactive,
             'server_time' => date('c'),
-            'install'     => $this->installContext(),
+            // Návod k naplánování úloh nese cesty serveru. Ve spravovaném provozu
+            // úlohy plánuje provozovatel a jeho rozložení serveru nájemníkovi nepatří.
+            'install'     => $gate->isManagedInstallation() ? null : $this->installContext(),
             'schedule'    => $this->scheduleContext($pdo) + [
                 // Stejné pravidlo jako kontrola prostředí: stojí-li plánovač,
                 // je to jeden problém, ne seznam zaseklých úloh.
@@ -293,7 +297,7 @@ final class CronJobsAction
         $dataDir = is_string($dataDir) && trim($dataDir) !== '' ? trim($dataDir) : null;
         // V Docker image plánuje úlohy vestavěný cron generovaný z CronCatalog
         // (DockerCrontabGenerator) — admin tam nemá co nastavovat, jen ověřit.
-        $isDocker = is_file('/.dockerenv') || is_file(DockerCrontabGenerator::WRAPPER);
+        $isDocker = DockerCrontabGenerator::runningInContainer();
 
         $windows = PHP_OS_FAMILY === 'Windows';
         $sep = $windows ? '\\' : '/';
@@ -320,13 +324,16 @@ final class CronJobsAction
     {
         $binary = PHP_BINARY;
         $base = basename($binary);
-        if (!preg_match('/^php-(cgi|fpm)(\d[\d.]*)?(\.exe)?$/i', $base)) {
+        if (!preg_match('/^php-(cgi|fpm)(\d[\d.]*)?(\.exe)?$/i', $base, $m)) {
             return $binary;
         }
         $dir = dirname($binary);
-        foreach (['php.exe', 'php'] as $candidate) {
+        // Verzovaný sourozenec (php-fpm8.5 → php8.5) má přednost: na Debianu s více
+        // verzemi PHP bývá nesufixované `php` jiná (starší) verze.
+        $candidates = ($m[2] ?? '') !== '' ? ['php' . $m[2], 'php.exe', 'php'] : ['php.exe', 'php'];
+        foreach ($candidates as $candidate) {
             $path = $dir . DIRECTORY_SEPARATOR . $candidate;
-            if (is_file($path)) {
+            if (\MyInvoice\Support\OpenBasedir::isFile($path)) {
                 return $path;
             }
         }

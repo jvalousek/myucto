@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Cron;
 
 use MyInvoice\Infrastructure\Config\Config;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
 use MyInvoice\Service\System\ManagedModeGuard;
 use PDO;
 use Throwable;
@@ -52,6 +53,8 @@ final class CronJobGate
     public const INACTIVE_DISABLED_BY_CONFIG = 'disabled_by_config';
     /** Úloha dává smysl jen ve spravovaném provozu, a ten tu není zapnutý. */
     public const INACTIVE_MANAGED_ONLY = 'managed_only';
+    /** Úloha je vědomě volitelná a tahle instalace si ji v konfiguraci nezapnula. */
+    public const INACTIVE_NOT_ENABLED = 'not_enabled';
     /**
      * Volitelná úloha nemá u téhle instalace co obsluhovat: žádné bankovní
      * napojení, IMAP schránka, podání čekající na stav… Od FEATURE_OFF se liší
@@ -61,12 +64,18 @@ final class CronJobGate
 
     /** Aspoň jedno zapnuté bankovní napojení s tokenem. */
     public const USAGE_BANK_CONNECTIONS = 'bank_connections';
+    /** Aspoň jedno auto přiřazené k účtu u zdroje automatického stavu tachometru. */
+    public const USAGE_ODOMETER_SOURCE = 'odometer_source';
     /** Aspoň jedna zapnutá IMAP schránka bankovních avíz. */
     public const USAGE_BANK_EMAIL_NOTICES = 'bank_email_notices';
     /** Fronta katalogových úloh nebo napojení e-shopu. */
     public const USAGE_CATALOG = 'catalog';
+    public const USAGE_CLOUD_PURCHASE_INBOX = 'cloud_purchase_inbox';
+    public const USAGE_WEBHOOK_ENDPOINTS = 'webhook_endpoints';
     /** Přímé podání EPO čekající na stav. */
     public const USAGE_EPO_PENDING = 'epo_pending';
+    /** Tržba EET čekající na odeslání nebo opakování. */
+    public const USAGE_EET_PENDING = 'eet_pending';
     /** Mzdové podání čekající na protokol ČSSZ nebo na uzavření transakce. */
     public const USAGE_JMHZ_TRANSPORT = 'jmhz_transport';
     /** Aspoň jedna firma se zapnutým automatickým stahováním objednávek ze Shoptetu. */
@@ -83,10 +92,14 @@ final class CronJobGate
      * @var array<string,array{class-string,string}>
      */
     private const USAGE_PROBES = [
+        self::USAGE_CLOUD_PURCHASE_INBOX => [CronPreflight::class, 'hasCloudPurchaseInbox'],
         self::USAGE_BANK_CONNECTIONS   => [CronPreflight::class, 'hasBankConnections'],
         self::USAGE_BANK_EMAIL_NOTICES => [CronPreflight::class, 'hasBankEmailNoticeAccounts'],
+        self::USAGE_ODOMETER_SOURCE      => [CronPreflight::class, 'hasOdometerSourceConnections'],
         self::USAGE_CATALOG            => [CronPreflight::class, 'hasCatalogWorkerUse'],
+        self::USAGE_WEBHOOK_ENDPOINTS  => [CronPreflight::class, 'hasWebhookEndpoint'],
         self::USAGE_EPO_PENDING        => [CronPreflight::class, 'hasPendingEpoAttempts'],
+        self::USAGE_EET_PENDING        => [CronPreflight::class, 'hasEetDispatchWork'],
         self::USAGE_JMHZ_TRANSPORT     => [CronPreflight::class, 'hasOpenJmhzTransport'],
         self::USAGE_SHOPTET_ORDERS     => [CronPreflight::class, 'hasShoptetAutoFetch'],
     ];
@@ -223,8 +236,34 @@ final class CronJobGate
      */
     public function schedulableBlockReason(array $job): ?string
     {
+        $script = (string) ($job['script'] ?? '');
+        if (!PayrollInstanceAvailability::allows($this->config)
+            && (($job['requires_feature'] ?? null) === self::FEATURE_PAYROLL
+                || str_starts_with($script, 'cron-payroll-') || str_starts_with($script, 'cron-jmhz-'))) {
+            return self::INACTIVE_FEATURE_OFF;
+        }
         if (($job['requires_managed'] ?? false) === true && !$this->isManagedInstallation()) {
             return self::INACTIVE_MANAGED_ONLY;
+        }
+
+        // Úloha, kterou si instalace musí vědomě zapnout. Na rozdíl od `requires_config`
+        // tu nejde o chybějící adresář, ale o to, že výchozí odpověď je NE — typicky
+        // hlídač cizích zdrojů, jehož nález umí zpracovat jen ten, kdo vydává aktualizace.
+        // `managed_implies_flag`: ve spravovaném provozu je úloha povinná, flag
+        // je jen volba self-hostu.
+        $flag = $job['requires_config_flag'] ?? null;
+        if ($flag !== null && ($job['managed_implies_flag'] ?? false) === true && $this->isManagedInstallation()) {
+            $flag = null;
+        }
+        if ($flag !== null) {
+            try {
+                $enabled = (bool) $this->config->get((string) $flag, false);
+            } catch (Throwable) {
+                $enabled = false;
+            }
+            if (!$enabled) {
+                return self::INACTIVE_NOT_ENABLED;
+            }
         }
 
         $key = $job['requires_config'] ?? null;
@@ -392,10 +431,20 @@ final class CronJobGate
             return $this->usageCache[$usage] = true;
         }
         try {
+            if ($usage === self::USAGE_CLOUD_PURCHASE_INBOX && $this->config->get('purchase_invoice.cloud_inbox.enabled', false)
+                && $this->config->get('purchase_invoice.cloud_inbox.sources', []) !== []) {
+                return $this->usageCache[$usage] = true;
+            }
+
             return $this->usageCache[$usage] = (bool) $probe($this->pdo);
         } catch (Throwable) {
             return $this->usageCache[$usage] = true; // fail-open
         }
+    }
+
+    public function hasCloudPurchaseInboxWork(): bool
+    {
+        return $this->isInUse(self::USAGE_CLOUD_PURCHASE_INBOX);
     }
 
     private function anySupplierHasAiOptIn(): bool

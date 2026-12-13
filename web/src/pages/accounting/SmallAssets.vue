@@ -17,6 +17,7 @@ import {
 } from '@/api/smallAssets'
 import { invoicesApi, type InvoiceListItem } from '@/api/invoices'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
 import Modal from '@/components/ui/Modal.vue'
@@ -33,6 +34,10 @@ const toast = useToast()
 const pageId = useId()
 
 const canWrite = computed(() => auth.canWrite('accounting'))
+// Daňová evidence vede drobný majetek jen jako evidenci věcí; výdaj nese peněžní deník při
+// úhradě, takže rozpis účtu 501 podle data plnění tam nedává smysl (API ho odmítne).
+const supplierStore = useSupplierStore()
+const isTaxEvidence = computed(() => supplierStore.currentSupplier?.accounting_mode === 'tax_evidence')
 
 // ── seznam ──────────────────────────────────────────────────────────────────
 const items = ref<SmallAsset[]>([])
@@ -284,7 +289,7 @@ async function searchInvoices() {
 
 function pickInvoice(inv: InvoiceListItem) {
   sellForm.sale_invoice_id = inv.id
-  selectedInvoiceLabel.value = `${inv.varsymbol || '#' + inv.id} — ${inv.client_company_name}`
+  selectedInvoiceLabel.value = `${inv.varsymbol || '#' + inv.id} - ${inv.client_company_name}`
   invoiceResults.value = []
 }
 
@@ -664,7 +669,7 @@ onMounted(async () => {
         </div>
         <div>
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.small_assets.col_unit_price') }}</label>
-          <input v-model.number="form.unit_price" type="number" step="0.01" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface" />
+          <input v-model.number="form.unit_price" type="number" step="any" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface" />
           <p class="text-xs text-neutral-400 mt-1">{{ t('accounting.small_assets.unit_price_hint') }}</p>
         </div>
         <div>
@@ -741,7 +746,7 @@ onMounted(async () => {
               <li v-for="inv in invoiceResults" :key="inv.id">
                 <button @click="pickInvoice(inv)" class="w-full text-left px-2 py-1.5 text-sm hover:bg-neutral-50">
                   <span class="font-medium">{{ inv.varsymbol || '#' + inv.id }}</span>
-                  <span class="text-neutral-500"> — {{ inv.client_company_name }}</span>
+                  <span class="text-neutral-500"> - {{ inv.client_company_name }}</span>
                   <span class="text-neutral-400"> · {{ formatMoney(inv.total_with_vat) }}</span>
                 </button>
               </li>
@@ -819,7 +824,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="border border-neutral-200 rounded-lg p-3">
+      <div v-if="!isTaxEvidence" class="border border-neutral-200 rounded-lg p-3">
         <h3 class="text-sm font-medium mb-1">{{ t('accounting.small_assets.report_breakdown') }}</h3>
         <p class="text-xs text-neutral-500 mb-2">{{ t('accounting.small_assets.report_breakdown_hint') }}</p>
         <div class="flex flex-wrap items-end gap-2">

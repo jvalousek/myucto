@@ -1,22 +1,33 @@
 <script setup lang="ts">
+import PdfAppearanceSettings from '@/components/settings/PdfAppearanceSettings.vue'
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { settingsApi, type Supplier, type SelfCopyType, type SelfCopyMode, type NumberSeriesSide, type NaceCode, type NaceResolved, type VatStatusHistoryEntry, type VatStatusCollision, type VatStatusSavePayload, type VatStatusState, type VatRegistrationCheck, type VatStatusS79Suggest, type TaxRepresentationHistoryEntry, type TaxRepresentationSavePayload } from '@/api/settings'
+import { settingsApi, type Supplier, type SelfCopyType, type SelfCopyMode, type NumberSeriesSide, type NaceCode, type NaceResolved, type VatStatusHistoryEntry, type VatStatusCollision, type VatStatusSavePayload, type VatStatusState, type VatRegistrationCheck, type VatStatusS79Suggest, type TaxRepresentationHistoryEntry, type TaxRepresentationSavePayload, type TaxRepresentationCode, TAX_REPRESENTATION_CODES, type InvoiceCounterType } from '@/api/settings'
 import { adminApi, type SampleDataStatus } from '@/api/admin'
-import { closingSettingsApi, type AccountingClosingSettings } from '@/api/closing'
-import { isCoveredByParent, toggleTurnoverRow } from '@/utils/netTurnoverRows'
+import { closingSettingsApi, type AccountingClosingSettings, type NetTurnoverHints } from '@/api/closing'
+import { isCoveredByParent, isTurnoverRowVisible, toggleTurnoverRow } from '@/utils/netTurnoverRows'
+import { formatMoney } from '@/composables/useFormat'
 import { clientsApi } from '@/api/clients'
 import { useSupplierStore } from '@/stores/supplier'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { useDemoMode } from '@/composables/useDemoMode'
-import { renderVarsymbolTemplate, hasCounterPlaceholder, templatesCollide } from '@/utils/varsymbol'
-import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import { templatesCollide } from '@/utils/varsymbol'
+import { normalizeInputBrackets, numberTemplateState, type NumberTemplateOptions } from '@/utils/numberTemplate'
+import InvoiceDefaultsFields from '@/components/settings/InvoiceDefaultsFields.vue'
+import { ICONS, btnFilled, btnOutline, btnOutlineSm } from '@/components/ui/buttonStyles'
 import AutomationPolicyBox from '@/components/settings/AutomationPolicyBox.vue'
-import SearchableSelect from '@/components/ui/SearchableSelect.vue'
+import CompanyEmailTemplates from '@/components/settings/CompanyEmailTemplates.vue'
+import CompanyProfileBox from '@/components/settings/CompanyProfileBox.vue'
+import NaceCodeSelect from '@/components/settings/NaceCodeSelect.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import SupplierDomainsSettings from '@/components/settings/SupplierDomainsSettings.vue'
+import InvoiceCounterField from '@/components/settings/InvoiceCounterField.vue'
+import NumberSeriesSettings from '@/components/settings/NumberSeriesSettings.vue'
+import AccountingFrameworkSettings from '@/components/settings/AccountingFrameworkSettings.vue'
+import PurchaseApprovalWorkflowSettings from '@/components/settings/PurchaseApprovalWorkflowSettings.vue'
+import TaxOfficeFields from '@/components/settings/TaxOfficeFields.vue'
 import { appIsoDate } from '@/utils/date'
 import DateInput from '@/components/ui/DateInput.vue'
 
@@ -40,17 +51,46 @@ function syncSupplierStore(s: Supplier) {
     default_payment_due_days: s.default_payment_due_days,
     default_payment_due_unit: s.default_payment_due_unit,
     default_prices_include_vat: s.default_prices_include_vat,
+    default_rounding_mode: s.default_rounding_mode ?? 'auto',
+    allow_refund_invoices: s.allow_refund_invoices ?? false,
+    simplified_hide_customer_default: s.simplified_hide_customer_default ?? false,
+    invoice_pdf_show_line_discount: s.invoice_pdf_show_line_discount ?? false,
+    default_note_below_items_enabled: s.default_note_below_items_enabled ?? false,
+    default_note_below_items_cs: s.default_note_below_items_cs ?? null,
+    default_note_below_items_en: s.default_note_below_items_en ?? null,
     auto_send_reminders: s.auto_send_reminders,
     payment_thanks_enabled: s.payment_thanks_enabled,
     payment_thanks_default_checked: s.payment_thanks_default_checked,
     stock_enabled: s.stock_enabled ?? false,
     accounting_enabled: s.accounting_enabled ?? true,
-    payroll_enabled: s.payroll_enabled ?? false,
+    payroll_enabled: !auth.payrollModuleDisabled && s.payroll_enabled === true,
+    dimensions_enabled: s.dimensions_enabled ?? false,
+    dashboard_work_reports: s.dashboard_work_reports ?? true,
+    tags_enabled: s.tags_enabled ?? false,
   })
 }
 
 const supplier = ref<Supplier | null>(null)
 const loading = ref(true)
+const isDecreeDerived = computed(() => {
+  const s = supplier.value
+  const mode = s?.accounting_mode ?? 'tax_evidence'
+  if (mode !== originalAccountingMode.value) return mode === 'double_entry'
+  return s?.tax_accounting_decree_is_derived ?? mode === 'double_entry'
+})
+const displayedAccountingDecree = computed(() => {
+  const s = supplier.value
+  if (s?.tax_accounting_decree_is_derived && s.tax_accounting_decree_effective) return s.tax_accounting_decree_effective
+  return s?.accounting_framework === 'cz_504' ? '504' : '500'
+})
+
+function updateAccountingFramework(state: Pick<Supplier, 'id' | 'accounting_framework' | 'accounting_framework_history' | 'tax_accounting_decree_effective' | 'tax_accounting_decree_is_derived'>) {
+  if (!supplier.value || supplier.value.id !== state.id) return
+  supplier.value.accounting_framework = state.accounting_framework
+  supplier.value.accounting_framework_history = state.accounting_framework_history
+  supplier.value.tax_accounting_decree_effective = state.tax_accounting_decree_effective
+  supplier.value.tax_accounting_decree_is_derived = state.tax_accounting_decree_is_derived
+}
 
 // Přiznání k dani z příjmů — číselníky odpovídají PHP SSOT
 // (MyInvoice\Service\Tax\Return\TaxpayerTypeCodebook, migrace 1782). Popisky
@@ -58,8 +98,13 @@ const loading = ref(true)
 const TAXPAYER_CODES = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] as const
 const ACCOUNTING_DECREES = ['500', '501', '502', '503', '504', '325', '410'] as const
 const ENTITY_STATUSES = ['normal', 'liquidation', 'insolvency', 'transformation'] as const
-type SettingsTab = 'company' | 'documents' | 'accounting'
-const tabs: SettingsTab[] = ['company', 'documents', 'accounting']
+type SettingsTab = 'company' | 'documents' | 'numbering' | 'number-series' | 'accounting' | 'email-templates' | 'purchase-approval'
+const tabs = computed<SettingsTab[]>(() => {
+  const visible: SettingsTab[] = ['company', 'documents', 'numbering', 'number-series', 'accounting']
+  if (!auth.isClientRole && auth.canWrite('settings.company.write')) visible.push('purchase-approval')
+  if (auth.canWrite('settings.email_templates')) visible.push('email-templates')
+  return visible
+})
 // Na záložku se dá odkázat zvenčí (?tab=accounting) — odjinud v aplikaci sem
 // vedou rady typu „zapněte účetnictví v Nastavení", a ty musí skončit u toho
 // přepínače, ne na první záložce.
@@ -76,14 +121,15 @@ function tabFromQuery(q: unknown): SettingsTab {
   if (v === 'advanced') {
     return 'accounting'
   }
-  return tabs.includes(v as SettingsTab) ? v as SettingsTab : 'company'
+  return tabs.value.includes(v as SettingsTab) ? v as SettingsTab : 'company'
 }
 const tab = ref<SettingsTab>(tabFromQuery(router.currentRoute.value.query.tab))
+const tabUsesSupplierSave = computed(() => ['company', 'documents', 'numbering', 'accounting'].includes(tab.value))
 
-watch(() => router.currentRoute.value.query.tab, q => { tab.value = tabFromQuery(q) })
+watch(() => [router.currentRoute.value.query.tab, tabs.value] as const, ([q]) => { tab.value = tabFromQuery(q) })
 
 function switchTab(v: SettingsTab) {
-  if (tab.value === v) return
+  if (!tabs.value.includes(v) || tab.value === v) return
   tab.value = v
   void router.replace({ query: { ...router.currentRoute.value.query, tab: v } })
 }
@@ -122,6 +168,9 @@ async function loadCommercialRegister() {
   crLoading.value = true
   try {
     const r = await clientsApi.lookupAres(ic)
+    if (r.found && /^\d{3}$/.test(String(r.data?.legal_form ?? '')) && supplier.value) {
+      supplier.value.legal_form = String(r.data?.legal_form)
+    }
     if (r.found && r.data?.commercial_register && supplier.value) {
       supplier.value.commercial_register = r.data.commercial_register
       toast.success(t('settings.commercial_register_loaded'))
@@ -139,65 +188,75 @@ async function loadCommercialRegister() {
   }
 }
 
-// Live preview pro číslování faktur — okamžitá zpětná vazba pod každým polem.
-// Chybějící counter → červený error; jinak „Náhled: JD2026-01".
-function validateAndPreview(template: string | null) {
-  const tmpl = (template ?? '').trim()
-  if (tmpl === '') return { error: '', preview: '' }
-  if (!hasCounterPlaceholder(tmpl)) return { error: t('settings.numbering_must_have_counter'), preview: '' }
-  return { error: '', preview: renderVarsymbolTemplate(tmpl, new Date(), 1) }
+const PP: NumberTemplateOptions = { allowPp: true }
+// Live validace a náhled tvaru čísla pod každým polem (sdílená pravidla z utils/numberTemplate,
+// zrcadlo backendu): chyba červeně, u platného tvaru náhled čísla pro dnešek a čítač 1.
+function validateAndPreview(template: string | null, opts: NumberTemplateOptions = {}) {
+  const r = numberTemplateState(t, template, opts)
+  return { error: r.error, preview: r.preview, warning: r.warning }
 }
-// Výchozí splatnost — UI preset ('7' / '14' / 'month' / 'custom') je odvozen z dvojice
-// (default_payment_due_days, default_payment_due_unit). 'month' znamená přesně 1 kalendářní
-// měsíc (days=1, unit='month'); 'custom' nechá volný číselný input v dnech.
-type DuePreset = '7' | '14' | 'month' | 'custom'
-// 'custom' musí být „sticky" i když hodnota náhodou odpovídá presetu (7/14) — jinak
-// by getter spadl zpět na preset a číselný input by se nikdy neukázal.
-const dueCustom = ref(false)
-const dueSelectValue = computed<DuePreset>({
-  get() {
-    if (!supplier.value) return '7'
-    if (dueCustom.value) return 'custom'
-    const d = supplier.value.default_payment_due_days
-    const u = supplier.value.default_payment_due_unit
-    if (u === 'month' && d === 1) return 'month'
-    if (u === 'days' && d === 7)  return '7'
-    if (u === 'days' && d === 14) return '14'
-    return 'custom'
-  },
-  set(v: DuePreset) {
-    if (!supplier.value) return
-    dueCustom.value = (v === 'custom')
-    if (v === '7') {
-      supplier.value.default_payment_due_days = 7
-      supplier.value.default_payment_due_unit = 'days'
-    } else if (v === '14') {
-      supplier.value.default_payment_due_days = 14
-      supplier.value.default_payment_due_unit = 'days'
-    } else if (v === 'month') {
-      supplier.value.default_payment_due_days = 1
-      supplier.value.default_payment_due_unit = 'month'
-    } else {
-      supplier.value.default_payment_due_unit = 'days'
-      // days zachovat — pokud byl 7/14 user dostane editovatelnou hodnotu k úpravě
-    }
-  },
-})
-
+const issuedPeriod = computed<NumberTemplateOptions>(() => ({ period: supplier.value?.invoice_number_period ?? null }))
+/** Rok či měsíc chybí k období řady: u vydaných dokladů jen varování, období se může měnit zvlášť. */
+function issuedWarning(template: string | null | undefined): string {
+  return validateAndPreview(template ?? null, issuedPeriod.value).warning
+}
 const invoicePreview        = computed(() => validateAndPreview(supplier.value?.invoice_number_format ?? null).preview)
 const invoiceFormatError    = computed(() => validateAndPreview(supplier.value?.invoice_number_format ?? null).error)
 const proformaPreview       = computed(() => validateAndPreview(supplier.value?.proforma_number_format ?? null).preview)
 const proformaFormatError   = computed(() => validateAndPreview(supplier.value?.proforma_number_format ?? null).error)
 const creditNotePreview     = computed(() => validateAndPreview(supplier.value?.credit_note_number_format ?? null).preview)
 const creditNoteFormatError = computed(() => validateAndPreview(supplier.value?.credit_note_number_format ?? null).error)
-const purchasePreview       = computed(() => validateAndPreview(supplier.value?.purchase_invoice_number_format ?? null).preview)
-const purchaseFormatError   = computed(() => validateAndPreview(supplier.value?.purchase_invoice_number_format ?? null).error)
+// Zjednodušené daňové doklady (migrace 2037): prázdné pole = řada faktur, žádný fallback.
+const simplifiedPreview     = computed(() => validateAndPreview(supplier.value?.simplified_number_format ?? null).preview)
+const simplifiedFormatError = computed(() => validateAndPreview(supplier.value?.simplified_number_format ?? null).error)
+const hasSimplifiedSeries   = computed(() => (supplier.value?.simplified_number_format ?? '').trim() !== '')
+// Přijaté faktury nemají cfg fallback: prázdné pole = vestavěná šablona (náhled ji ukáže).
+const purchasePreview       = computed(() => validateAndPreview(
+  (supplier.value?.purchase_invoice_number_format ?? '').trim() || supplier.value?.cfg_varsymbol_fallback?.purchase || '{PP}{YY}{MM}{CCC}', PP,
+).preview)
+const purchaseFormatError   = computed(() => validateAndPreview(supplier.value?.purchase_invoice_number_format ?? null, PP).error)
+
+// Řady přijatých dokladů podle typu (migrace 2001). Výchozí šablony zrcadlí
+// PurchaseNumberSeries::KIND_DEFAULT_TEMPLATES na backendu.
+const PURCHASE_SERIES_KINDS = [
+  { kind: 'receipt', field: 'purchase_receipt_number_format', fallback: 'UC{YY}{MM}{CCC}' },
+  { kind: 'credit_note', field: 'purchase_credit_note_number_format', fallback: 'DD{YY}{MM}{CCC}' },
+  { kind: 'advance', field: 'purchase_advance_number_format', fallback: 'ZD{YY}{MM}{CCC}' },
+  { kind: 'tax_document', field: 'purchase_tax_document_number_format', fallback: 'DZ{YY}{MM}{CCC}' },
+] as const
+type PurchaseSeriesField = typeof PURCHASE_SERIES_KINDS[number]['field']
+// Datum pro měsíc a rok čísla přijatých dokladů (PurchaseNumberingDate::BASES na backendu).
+const PURCHASE_NUMBERING_BASES = ['issue', 'received', 'tax'] as const
+const purchaseByKind = computed(() => supplier.value?.purchase_invoice_numbering === 'by_kind')
+function purchaseSeriesCheck(field: PurchaseSeriesField, fallback: string) {
+  const own = (supplier.value?.[field] ?? '').trim()
+  const result = validateAndPreview(own === '' ? fallback : own, PP)
+  return { error: own === '' ? '' : result.error, preview: result.preview }
+}
+
+/** Chyby tvaru čísla ve všech polích číslování; dokud nějaká je, nejde uložit. */
+const numberingErrors = computed(() => [
+  invoiceFormatError.value, proformaFormatError.value, creditNoteFormatError.value, simplifiedFormatError.value,
+  purchaseFormatError.value,
+  ...(purchaseByKind.value ? PURCHASE_SERIES_KINDS.map((s) => purchaseSeriesCheck(s.field, s.fallback).error) : []),
+].filter(Boolean))
+
+// Navázání na rozjetou číselnou řadu (issue #74) — kdo přechází z jiného software,
+// potřebuje, aby první doklad tady dostal číslo, kterým jeho řada pokračuje. Samotné
+// pole je ve sdílené komponentě InvoiceCounterField (stejný prvek má i řada klienta
+// a kategorie tržby); tady se jen dopočítá EFEKTIVNÍ šablona, protože prázdné pole
+// jede na cfg fallback úplně stejně jako na backendu.
+function counterTemplate(type: InvoiceCounterType): string {
+  if (type === 'simplified') return (supplier.value?.simplified_number_format ?? '').trim()
+  const own = (supplier.value?.[`${type}_number_format`] ?? '').trim()
+  return own !== '' ? own : (supplier.value?.cfg_varsymbol_fallback?.[type] ?? '')
+}
 
 // MZ-03: identifikátory odvodů zaměstnavatele drží mzdový modul jen tehdy, když je
 // zapnutý. U vypnutých Mezd (i u OSVČ) zůstávají legacy pole na firmě jediným zdrojem —
 // čte je detekce odvodů v bance a šablony bankovních pravidel.
 const employerIdentifiersInPayroll = computed(() =>
-  supplier.value?.taxpayer_type === 'po' && supplier.value?.payroll_enabled === true)
+  !auth.payrollModuleDisabled && supplier.value?.taxpayer_type === 'po' && supplier.value?.payroll_enabled === true)
 
 // Featura G (private/REAL_data_followup_UX.md) — preventivní varování na kolizi VS
 // mezi číselnými řadami. Dva zdroje:
@@ -208,7 +267,7 @@ const employerIdentifiersInPayroll = computed(() =>
 // Sloučeno a odduplikováno podle (typ/klient) páru, ať se stejná kolize neukáže dvakrát.
 interface SeriesWarning { key: string; aLabel: string; bLabel: string }
 
-function numberSeriesTypeLabel(type: 'invoice' | 'proforma' | 'credit_note'): string {
+function numberSeriesTypeLabel(type: NumberSeriesSide['type']): string {
   return t(`settings.numbering_type_${type}`)
 }
 
@@ -236,10 +295,12 @@ const numberSeriesWarnings = computed<SeriesWarning[]>(() => {
     const trimmed = (tpl ?? '').trim()
     return trimmed !== '' ? trimmed : (fallback ?? '')
   }
-  const live: Array<{ type: 'invoice' | 'proforma' | 'credit_note'; template: string }> = [
+  const live: Array<{ type: NumberSeriesSide['type']; template: string }> = [
     { type: 'invoice', template: effective(supplier.value?.invoice_number_format, fb?.invoice) },
     { type: 'proforma', template: effective(supplier.value?.proforma_number_format, fb?.proforma) },
     { type: 'credit_note', template: effective(supplier.value?.credit_note_number_format, fb?.credit_note) },
+    // Bez vlastní šablony zjednodušené doklady žádnou samostatnou řadu nemají.
+    { type: 'simplified', template: (supplier.value?.simplified_number_format ?? '').trim() },
   ]
   for (let i = 0; i < live.length; i++) {
     for (let j = i + 1; j < live.length; j++) {
@@ -290,37 +351,25 @@ function selfCopyFallbackLabel(ct: SelfCopyType): string {
 // Audit 2026-07 (G5): stav accounting_mode při načtení — potřeba k detekci
 // přechodu tax_evidence → double_entry v saveSupplier() (confirm dialog).
 const originalAccountingMode = ref<'tax_evidence' | 'double_entry' | null>(null)
+// Začátek účetního roku se posílá jen při změně: backend změnu proti existujícím obdobím odmítne.
+const originalFiscalStartMonth = ref<number>(1)
+// Podoba výkazu práce se posílá jen při změně: server vrací výsledné volby, a kdyby je
+// formulář posílal pokaždé, z firmy bez nastavení (NULL) by se stala výslovná hodnota.
+const originalWorkReportDisplay = ref('')
+const workReportDisplayKey = (options: Supplier['work_report_display_options']) =>
+  JSON.stringify((['compact', 'date', 'hours', 'rate', 'amount'] as const)
+    .map(key => options?.[key] ?? (key !== 'compact')))
+const FISCAL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const
 
-// ── CZ-NACE našeptávač nad číselníkem ČINNOSTI ─────────────────────────────
-const naceItems = ref<NaceCode[]>([])
-const naceLoading = ref(false)
 const naceResolved = ref<NaceResolved | null>(null)
-
-const naceOptions = computed(() =>
-  naceItems.value.map(i => ({ value: i.code, label: `${i.display} — ${i.name}` })))
-
-// Vybraná hodnota bývá mimo aktuální výsledky hledání (načtení stránky, po filtru),
-// proto ji SearchableSelect dostává zvlášť — jinak by pole vypadalo prázdné.
-const naceSelected = computed(() => {
-  const code = supplier.value?.cz_nace_code
-  if (!code) return null
+const naceSelectedLabel = computed(() => {
   const r = naceResolved.value
-  return { value: code, label: r?.name ? `${r.display} — ${r.name}` : code }
+  return r?.name ? `${r.display} - ${r.name}` : undefined
 })
 
-async function searchNace(q: string) {
-  naceLoading.value = true
-  try {
-    naceItems.value = await settingsApi.searchNaceCodes(q, 25)
-  } catch {
-    naceItems.value = []
-  } finally { naceLoading.value = false }
-}
-
-function pickNace(code: string | null) {
+function pickNace(code: string | null, hit?: NaceCode) {
   if (!supplier.value) return
   supplier.value.cz_nace_code = code
-  const hit = code !== null ? naceItems.value.find(i => i.code === code) : undefined
   // Našeptávač nabízí jen kódy platné k dnešku, takže vybraný je vždy `active`.
   // Stav ručně uloženého kódu dopočítá backend a vrátí ho v `cz_nace_resolved`.
   naceResolved.value = code === null || !hit
@@ -332,10 +381,14 @@ async function load() {
   loading.value = true
   try {
     supplier.value = await settingsApi.getSupplier()
+    supplier.value.public_isdoc_enabled ??= false
+    supplier.value.email_attach_isdoc ??= false
     // Stav uloženého CZ-NACE proti číselníku počítá backend — expirovaný kód je
     // tak vidět hned při načtení, ne až z náhledu přiznání.
     naceResolved.value = supplier.value.cz_nace_resolved ?? null
     originalAccountingMode.value = supplier.value.accounting_mode ?? 'tax_evidence'
+    originalFiscalStartMonth.value = supplier.value.fiscal_year_start_month ?? 1
+    originalWorkReportDisplay.value = workReportDisplayKey(supplier.value.work_report_display_options)
   } finally { loading.value = false }
   loadSampleStatus()
   loadVatRegistrationCheck()
@@ -355,6 +408,64 @@ async function loadReporting() {
   catch { reporting.value = null }
 }
 onMounted(loadReporting)
+
+// ── Výnosy obchodního modelu: nezávazná nápověda ───────────────────────────
+// Devatenáct zaškrtávátek bez jakéhokoli vodítka je rozhodnutí, na které se
+// nedá odpovědět. Napoví proto zapsaná činnost (CZ-NACE) a obraty řádků —
+// řádek, na kterém firma nemá ani korunu, není o čem rozhodovat.
+//
+// Podle KATEGORIE účetní jednotky by to nešlo: čistý obrat je jedním z kritérií,
+// ze kterých se kategorie (mikro/malá/střední/velká) teprve určuje, takže by
+// o obratu rozhodovalo to, co z obratu vychází.
+const turnoverHints = ref<NetTurnoverHints | null>(null)
+const showRowsWithoutAmount = ref(false)
+
+async function loadTurnoverHints() {
+  try { turnoverHints.value = await closingSettingsApi.netTurnoverHints() }
+  catch { turnoverHints.value = null }
+}
+onMounted(loadTurnoverHints)
+
+function turnoverAmount(type: TurnoverType, code: string): number | null {
+  const amounts = turnoverHints.value?.amounts?.[type]
+  return amounts && Object.hasOwn(amounts, code) ? amounts[code]! : null
+}
+
+function turnoverRowVisible(type: TurnoverType, code: string): boolean {
+  return isTurnoverRowVisible({
+    checked: turnoverChecked(type, code),
+    amount: turnoverAmount(type, code),
+    amountsAvailable: turnoverHints.value?.amounts_available === true,
+    showAll: showRowsWithoutAmount.value,
+  })
+}
+
+function turnoverVisibleOptions(type: TurnoverType) {
+  const options = reporting.value?.net_turnover_extra_row_options?.[type] ?? []
+  return options.filter(opt => turnoverRowVisible(type, opt.code))
+}
+
+function turnoverHiddenCount(type: TurnoverType): number {
+  const options = reporting.value?.net_turnover_extra_row_options?.[type] ?? []
+  return options.length - turnoverVisibleOptions(type).length
+}
+
+/** Navržené řádky, které ještě nejsou zvolené — jen ty má smysl nabízet doplnit. */
+function turnoverSuggestionPending(type: TurnoverType): string[] {
+  const suggested = turnoverHints.value?.suggested_rows?.[type] ?? []
+  return suggested.filter(code => !turnoverChecked(type, code))
+}
+
+const turnoverSuggestionCount = computed(
+  () => TURNOVER_TYPES.reduce((sum, type) => sum + turnoverSuggestionPending(type).length, 0),
+)
+
+/** Zaškrtne návrh. Neukládá — ukládá se se zbytkem záložky jedním Uložit. */
+function applyTurnoverSuggestion() {
+  for (const type of TURNOVER_TYPES) {
+    for (const code of turnoverSuggestionPending(type)) onTurnoverToggle(type, code, true)
+  }
+}
 
 function turnoverSelected(type: TurnoverType): string[] {
   return reporting.value?.net_turnover_extra_rows?.[type] ?? []
@@ -425,7 +536,7 @@ async function saveSupplier() {
   if (!supplier.value) return
   // Klient-side guard pro varsymbol formáty — stejná pravidla jako backend, ale uživatel
   // dostane okamžitou zpětnou vazbu (hláška u pole) místo toastu, který zmizí.
-  const errs = [invoiceFormatError.value, proformaFormatError.value, creditNoteFormatError.value].filter(Boolean)
+  const errs = numberingErrors.value
   if (errs.length > 0) {
     toast.error(errs[0])
     return
@@ -463,21 +574,40 @@ async function saveSupplier() {
       web: supplier.value.web,
       tagline: supplier.value.tagline,
       commercial_register: supplier.value.commercial_register,
-      default_payment_due_days: supplier.value.default_payment_due_days,
-      default_payment_due_unit: supplier.value.default_payment_due_unit,
+      legal_form: supplier.value.legal_form ?? null,
       default_prices_include_vat: supplier.value.default_prices_include_vat,
-      default_hourly_rate: supplier.value.default_hourly_rate,
+      default_rounding_mode: supplier.value.default_rounding_mode ?? 'auto',
+      allow_refund_invoices: supplier.value.allow_refund_invoices ?? false,
+      credit_note_auto_offset: supplier.value.credit_note_auto_offset ?? false,
+      dashboard_work_reports: supplier.value.dashboard_work_reports ?? true,
+      tags_enabled: supplier.value.tags_enabled ?? false,
+      ...(auth.canWrite('settings.invoice_defaults') ? {
+        default_payment_due_days: supplier.value.default_payment_due_days,
+        default_payment_due_unit: supplier.value.default_payment_due_unit,
+        default_hourly_rate: supplier.value.default_hourly_rate,
+        default_note_below_items_enabled: supplier.value.default_note_below_items_enabled ?? false,
+        default_note_below_items_cs: supplier.value.default_note_below_items_cs ?? null,
+        default_note_below_items_en: supplier.value.default_note_below_items_en ?? null,
+      } : {}),
       auto_send_reminders: supplier.value.auto_send_reminders,
       reminder_days_after_due: supplier.value.reminder_days_after_due,
       payment_thanks_enabled: supplier.value.payment_thanks_enabled,
       payment_thanks_auto_send: supplier.value.payment_thanks_auto_send,
       payment_thanks_default_checked: supplier.value.payment_thanks_default_checked,
       payment_thanks_attach_paid_pdf: supplier.value.payment_thanks_attach_paid_pdf,
+      payment_thanks_max_age_days: supplier.value.payment_thanks_max_age_days,
       self_copy: supplier.value.self_copy ?? null,
       auto_generate_recurring: supplier.value.auto_generate_recurring,
       embed_isdoc: supplier.value.embed_isdoc,
-      invoice_qr_include_due_date: supplier.value.invoice_qr_include_due_date,
-      purchase_invoice_qr_include_due_date: supplier.value.purchase_invoice_qr_include_due_date,
+      public_isdoc_enabled: supplier.value.public_isdoc_enabled ?? false,
+      email_attach_isdoc: supplier.value.email_attach_isdoc ?? false,
+      // Datum přijetí u importovaných přijatých dokladů (migrace 1848) — chybějící
+      // hodnota (nedoběhlá migrace) se posílá jako výchozí, ne prázdná.
+      purchase_import_received_at: supplier.value.purchase_import_received_at ?? 'issue_date',
+      ...(auth.canWrite('settings.payment_qr') ? {
+        invoice_qr_include_due_date: supplier.value.invoice_qr_include_due_date,
+        purchase_invoice_qr_include_due_date: supplier.value.purchase_invoice_qr_include_due_date,
+      } : {}),
       proforma_payment_document: supplier.value.proforma_payment_document,
       pohoda_account_code: supplier.value.pohoda_account_code,
       pohoda_centre_code: supplier.value.pohoda_centre_code,
@@ -487,13 +617,46 @@ async function saveSupplier() {
       invoice_number_format: supplier.value.invoice_number_format,
       proforma_number_format: supplier.value.proforma_number_format,
       credit_note_number_format: supplier.value.credit_note_number_format,
+      // Chybějící hodnota (nedoběhlá migrace 2037) se neposílá, aby uložení nespadlo.
+      ...(supplier.value.simplified_hide_customer_default !== undefined ? {
+        simplified_number_format: supplier.value.simplified_number_format ?? null,
+        simplified_hide_customer_default: supplier.value.simplified_hide_customer_default,
+      } : {}),
       purchase_invoice_number_format: supplier.value.purchase_invoice_number_format,
+      // Chybějící hodnota (nedoběhlá migrace 2001) se neposílá, aby uložení nespadlo.
+      ...(supplier.value.purchase_invoice_numbering !== undefined ? {
+        purchase_invoice_numbering: supplier.value.purchase_invoice_numbering,
+        purchase_receipt_number_format: supplier.value.purchase_receipt_number_format ?? null,
+        purchase_credit_note_number_format: supplier.value.purchase_credit_note_number_format ?? null,
+        purchase_advance_number_format: supplier.value.purchase_advance_number_format ?? null,
+        purchase_tax_document_number_format: supplier.value.purchase_tax_document_number_format ?? null,
+      } : {}),
+      // Chybějící hodnota (nedoběhlá migrace 2336) se neposílá.
+      ...(supplier.value.purchase_numbering_date_basis !== undefined ? {
+        purchase_numbering_date_basis: supplier.value.purchase_numbering_date_basis,
+      } : {}),
       invoice_number_period: supplier.value.invoice_number_period,
       // Sklad (Epic SKLAD) — nezávislé na accounting_mode.
-      stock_enabled: supplier.value.stock_enabled ?? false,
-      stock_auto_issue: supplier.value.stock_auto_issue ?? true,
-      stock_in_transit_from: supplier.value.stock_in_transit_from ?? 'sent',
-      invoice_pdf_show_base_qty: supplier.value.invoice_pdf_show_base_qty ?? true,
+      ...(!auth.stockModuleDisabled ? {
+        stock_enabled: supplier.value.stock_enabled ?? false,
+        stock_auto_issue: supplier.value.stock_auto_issue ?? true,
+        stock_in_transit_from: supplier.value.stock_in_transit_from ?? 'sent',
+      } : {}),
+      ...(auth.canWrite('settings.branding') ? {
+        invoice_pdf_monochrome: supplier.value.invoice_pdf_monochrome ?? false,
+        invoice_pdf_show_issued_by: supplier.value.invoice_pdf_show_issued_by ?? false,
+        invoice_pdf_show_base_qty: supplier.value.invoice_pdf_show_base_qty ?? true,
+        invoice_pdf_show_line_discount: supplier.value.invoice_pdf_show_line_discount ?? false,
+        invoice_pdf_compact_items: supplier.value.invoice_pdf_compact_items ?? false,
+        invoice_pdf_compact_header: supplier.value.invoice_pdf_compact_header ?? false,
+        invoice_pdf_bank_in_footer: supplier.value.invoice_pdf_bank_in_footer ?? false,
+        invoice_pdf_bank_always: supplier.value.invoice_pdf_bank_always ?? false,
+        invoice_pdf_show_item_code: supplier.value.invoice_pdf_show_item_code ?? false,
+        invoice_pdf_hide_item_with_vat: supplier.value.invoice_pdf_hide_item_with_vat ?? false,
+        ...(workReportDisplayKey(supplier.value.work_report_display_options) !== originalWorkReportDisplay.value
+          ? { work_report_display_options: supplier.value.work_report_display_options ?? null }
+          : {}),
+      } : {}),
       // Tax settings (EPO výkazy DPH/KH)
       // Účetní režim posíláme jen když ho uživatel opravdu přepnul. Server na
       // něm má navěšenou historii režimu i kontrolu právní formy, takže
@@ -505,10 +668,21 @@ async function saveSupplier() {
       // „Vést účetnictví" (1179) — opt-out účetní nadstavby v menu; na licenci bez vlivu.
       accounting_enabled: supplier.value.accounting_enabled ?? true,
       // „Vést mzdy" (1187, opt-in od 1290) — výchozí vypnuto jako sklad; licence bez vlivu.
-      payroll_enabled: supplier.value.payroll_enabled ?? false,
+      ...(!auth.payrollModuleDisabled ? { payroll_enabled: supplier.value.payroll_enabled ?? false } : {}),
+      // Firma → Dimenze (1860) — opt-in analytického členění dokladů a deníku.
+      dimensions_enabled: supplier.value.dimensions_enabled ?? false,
       // Auto-post hook (A2) — auto-zaúčtování FV/PF; účinek jen v double_entry.
       auto_post_invoices: supplier.value.auto_post_invoices ?? false,
       auto_post_purchases: supplier.value.auto_post_purchases ?? false,
+      auto_match_other_items: supplier.value.auto_match_other_items ?? false,
+      // Účet závazku pro účtenky (2204) — jen v podvojném účetnictví, kde ho pole ukazuje.
+      ...(supplier.value.accounting_mode === 'double_entry'
+        ? {
+            receipt_payable_account_code: (supplier.value.receipt_payable_account_code ?? '').trim() || null,
+            // Účet závazku pro zahraniční dodavatele (2353), vedle účtu pro účtenky.
+            foreign_payable_account_code: (supplier.value.foreign_payable_account_code ?? '').trim() || null,
+          }
+        : {}),
       taxpayer_type: (supplier.value as any).taxpayer_type ?? null,
       vat_period: (supplier.value as any).vat_period ?? null,
       flat_tax_band: (supplier.value as any).flat_tax_band ?? 'none',
@@ -530,19 +704,27 @@ async function saveSupplier() {
       // Doplňky pro DPH/KH XML VetaP
       street_number_pop: (supplier.value as any).street_number_pop ?? null,
       street_number_orient: (supplier.value as any).street_number_orient ?? null,
+      person_title: supplier.value.person_title ?? null,
       opr_jmeno: (supplier.value as any).opr_jmeno ?? null,
       opr_prijmeni: (supplier.value as any).opr_prijmeni ?? null,
       opr_postaveni: (supplier.value as any).opr_postaveni ?? null,
-      cssz_vsdp: (supplier.value as any).cssz_vsdp ?? null,
-      cssz_ossz_code: (supplier.value as any).cssz_ossz_code ?? null,
-      health_insurance_number: (supplier.value as any).health_insurance_number ?? null,
+      // Osobní identifikátory chodí jen s právem měnit nastavení firmy; bez nich je
+      // neposílat, jinak by uložení přepsalo uloženou hodnotu prázdnou.
+      ...('health_insurance_number' in supplier.value ? {
+        cssz_vsdp: (supplier.value as any).cssz_vsdp ?? null,
+        cssz_ossz_code: (supplier.value as any).cssz_ossz_code ?? null,
+        health_insurance_number: (supplier.value as any).health_insurance_number ?? null,
+      } : {}),
       // Vědomé příznaky poplatníka pro přiznání k dani z příjmů (migrace 1782).
       // Prázdný typ poplatníka se posílá jako '' → backend uloží NULL (= neurčeno),
       // což je jiný stav než výslovně potvrzená „1".
       epo_taxpayer_code: (supplier.value as any).epo_taxpayer_code ?? '',
       tax_entity_status: (supplier.value as any).tax_entity_status ?? 'normal',
       tax_entity_status_date: (supplier.value as any).tax_entity_status_date ?? null,
-      tax_accounting_decree: (supplier.value as any).tax_accounting_decree ?? '500',
+      ...(isDecreeDerived.value ? {} : { tax_accounting_decree: supplier.value.tax_accounting_decree ?? '500' }),
+      ...((supplier.value.fiscal_year_start_month ?? 1) !== originalFiscalStartMonth.value
+        ? { fiscal_year_start_month: supplier.value.fiscal_year_start_month ?? 1 }
+        : {}),
       tax_investment_incentive: (supplier.value as any).tax_investment_incentive ?? false,
       tax_atad_cfc: (supplier.value as any).tax_atad_cfc ?? false,
       tax_public_benefit: (supplier.value as any).tax_public_benefit ?? false,
@@ -552,6 +734,8 @@ async function saveSupplier() {
     syncSupplierStore(supplier.value)
     await saveReporting()
     originalAccountingMode.value = supplier.value.accounting_mode ?? 'tax_evidence'
+    originalFiscalStartMonth.value = supplier.value.fiscal_year_start_month ?? 1
+    originalWorkReportDisplay.value = workReportDisplayKey(supplier.value.work_report_display_options)
     if (handOffToActivation) {
       // Uloženo je vše kromě režimu; ten přepne až průvodce po doúčtování.
       toast.info(t('activation.error.backfill_required'))
@@ -753,10 +937,10 @@ function vatCollisionLabel(c: VatStatusCollision): string {
   return t('settings.vat_status.collision_tax_submission', { form: c.form_code ?? '', period })
 }
 
-// ── Zastoupení daňovým poradcem (§29/2 DŘ) ──────────────────────────────────
+// ── Zastoupení a podepisující osoba u správce daně ──────────────────────────
 // Stejný vzor jako Plátcovství DPH výše (VH-01): CRUD historie je okamžitá akce
 // přes API, NE součást společného Uložit. Bez retro-guardu (viz migrace 1662 —
-// zastoupení nic neúčtuje, jen dan_por/pln_moc/zast_* v XML přiznání).
+// zastoupení nic neúčtuje, jen věta P podání a dan_por/pln_moc u poradce).
 const TAX_REP_BASELINE_DATE = '1900-01-01'
 const taxRepHistory = computed<TaxRepresentationHistoryEntry[]>(() => supplier.value?.tax_representation_history ?? [])
 const taxRepCurrent = computed<TaxRepresentationHistoryEntry | null>(() => {
@@ -767,16 +951,33 @@ const taxRepCurrent = computed<TaxRepresentationHistoryEntry | null>(() => {
 const taxRepCurrentLabel = computed(() => {
   const current = taxRepCurrent.value
   if (!current || !current.represented) return t('settings.tax_representation.state_none')
-  return current.type === 'P'
-    ? (current.company_name ?? '')
-    : `${current.first_name ?? ''} ${current.last_name ?? ''}`.trim()
+  return taxRepEntryLabel(current)
 })
+
+function taxRepEntryLabel(entry: TaxRepresentationHistoryEntry): string {
+  const name = entry.type === 'P'
+    ? (entry.company_name ?? '')
+    : `${entry.first_name ?? ''} ${entry.last_name ?? ''}`.trim()
+  return entry.code ? `${name} (${entry.code})` : name
+}
 
 const taxRepFormOpen = ref(false)
 const taxRepFormEditingId = ref<number | null>(null)
 const taxRepFormDate = ref(todayIso())
 const taxRepFormRepresented = ref(false)
 const taxRepFormType = ref<'F' | 'P'>('F')
+const taxRepFormCode = ref<TaxRepresentationCode>('4b')
+const taxRepFormBirthDate = ref('')
+const taxRepFormSignerFirstName = ref('')
+const taxRepFormSignerLastName = ref('')
+const taxRepFormSignerPosition = ref('')
+const taxRepCodeOptions = computed(() => TAX_REPRESENTATION_CODES[taxRepFormType.value])
+// Kód přípustný jen u jednoho typu (4b, 4c, 7a) se při změně typu nahradí výchozím.
+watch(taxRepFormType, (type) => {
+  if (!TAX_REPRESENTATION_CODES[type].includes(taxRepFormCode.value)) {
+    taxRepFormCode.value = TAX_REPRESENTATION_CODES[type][0]
+  }
+})
 const taxRepFormFirstName = ref('')
 const taxRepFormLastName = ref('')
 const taxRepFormCompanyName = ref('')
@@ -791,6 +992,11 @@ function openTaxRepForm(entry?: TaxRepresentationHistoryEntry) {
   taxRepFormDate.value = entry ? entry.effective_from : todayIso()
   taxRepFormRepresented.value = entry?.represented ?? false
   taxRepFormType.value = entry?.type ?? 'F'
+  taxRepFormCode.value = entry?.code ?? TAX_REPRESENTATION_CODES[taxRepFormType.value][0]
+  taxRepFormBirthDate.value = entry?.birth_date ?? ''
+  taxRepFormSignerFirstName.value = entry?.signer_first_name ?? ''
+  taxRepFormSignerLastName.value = entry?.signer_last_name ?? ''
+  taxRepFormSignerPosition.value = entry?.signer_position ?? ''
   taxRepFormFirstName.value = entry?.first_name ?? ''
   taxRepFormLastName.value = entry?.last_name ?? ''
   taxRepFormCompanyName.value = entry?.company_name ?? ''
@@ -818,11 +1024,16 @@ async function submitTaxRepForm() {
     represented: taxRepFormRepresented.value,
     ...(taxRepFormRepresented.value ? {
       type: taxRepFormType.value,
+      code: taxRepFormCode.value,
       first_name: taxRepFormType.value === 'F' ? (taxRepFormFirstName.value.trim() || null) : null,
       last_name: taxRepFormType.value === 'F' ? (taxRepFormLastName.value.trim() || null) : null,
       company_name: taxRepFormType.value === 'P' ? (taxRepFormCompanyName.value.trim() || null) : null,
       ico: taxRepFormType.value === 'P' ? (taxRepFormIco.value.trim() || null) : null,
       ev_number: taxRepFormEvNumber.value.trim() || null,
+      birth_date: taxRepFormType.value === 'F' ? (taxRepFormBirthDate.value.trim() || null) : null,
+      signer_first_name: taxRepFormType.value === 'P' ? (taxRepFormSignerFirstName.value.trim() || null) : null,
+      signer_last_name: taxRepFormType.value === 'P' ? (taxRepFormSignerLastName.value.trim() || null) : null,
+      signer_position: taxRepFormType.value === 'P' ? (taxRepFormSignerPosition.value.trim() || null) : null,
       power_of_attorney_granted_on: taxRepFormPoaDate.value.trim() || null,
     } : {}),
     note: taxRepFormNote.value.trim() || null,
@@ -869,7 +1080,7 @@ async function confirmTaxRepDelete() {
         <h1 class="text-2xl font-semibold">{{ t('settings.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('settings.subtitle') }}</p>
       </div>
-      <button v-if="!loading && supplier" type="button" @click="saveSupplier" :class="btnFilled('primary')">
+      <button v-if="!loading && supplier && tabUsesSupplierSave" type="button" @click="saveSupplier" :disabled="numberingErrors.length > 0" :class="btnFilled('primary')">
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
         {{ t('settings.save_supplier') }}
       </button>
@@ -893,6 +1104,9 @@ async function confirmTaxRepDelete() {
     <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
     <div v-else-if="supplier" class="space-y-6">
+      <CompanyEmailTemplates v-if="tab === 'email-templates' && auth.canWrite('settings.email_templates')" />
+      <PurchaseApprovalWorkflowSettings v-if="tab === 'purchase-approval'" />
+      <NumberSeriesSettings v-if="tab === 'number-series'" />
       <!-- Supplier -->
       <section v-if="tab === 'company' || tab === 'documents'" class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-4">
@@ -960,24 +1174,16 @@ async function confirmTaxRepDelete() {
               class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
             <p class="text-xs text-neutral-500 mt-1">{{ t('settings.commercial_register_hint') }}</p>
           </div>
+          <div id="settings-legal-form">
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.legal_form') }}</label>
+            <input v-model="supplier.legal_form" type="text" inputmode="numeric" maxlength="3" pattern="\d{3}"
+              :placeholder="t('settings.legal_form_placeholder')" data-testid="settings-legal-form"
+              class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm" />
+            <p class="text-xs text-neutral-500 mt-1">{{ t('settings.legal_form_hint') }}</p>
+          </div>
           </template>
           <template v-else>
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.default_due_label') }}</label>
-            <div class="flex gap-2">
-              <select v-model="dueSelectValue" class="h-10 px-2 border border-neutral-300 rounded-md text-sm bg-surface" :class="dueSelectValue === 'custom' ? 'w-40' : 'w-full'">
-                <option value="7">{{ t('settings.default_due_preset_7') }}</option>
-                <option value="14">{{ t('settings.default_due_preset_14') }}</option>
-                <option value="month">{{ t('settings.default_due_preset_month') }}</option>
-                <option value="custom">{{ t('settings.default_due_preset_custom') }}</option>
-              </select>
-              <div v-if="dueSelectValue === 'custom'" class="flex items-center gap-2 flex-1">
-                <input v-model.number="supplier.default_payment_due_days" type="number" min="0" class="w-24 h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
-                <span class="text-sm text-neutral-500">{{ t('settings.default_due_custom_days_suffix') }}</span>
-              </div>
-            </div>
-            <p v-if="dueSelectValue === 'month'" class="text-xs text-neutral-500 mt-1">{{ t('settings.default_due_month_hint') }}</p>
-          </div>
+          <InvoiceDefaultsFields v-if="auth.canWrite('settings.invoice_defaults')" class="md:col-span-2" :model-value="supplier" />
           <div v-if="supplier.is_vat_payer" class="md:col-span-2">
             <label class="flex items-center gap-2 text-sm">
               <input v-model="supplier.default_prices_include_vat" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
@@ -985,7 +1191,47 @@ async function confirmTaxRepDelete() {
             </label>
             <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.default_prices_include_vat_hint') }}</p>
           </div>
-          <div class="md:col-span-2 border-t border-neutral-200 pt-4 space-y-3">
+          <div v-if="supplier.is_vat_payer && supplier.simplified_hide_customer_default !== undefined" class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.simplified_hide_customer_default" type="checkbox" class="rounded border-neutral-300 text-primary-600" data-test="simplified-hide-customer-default" />
+              <span class="font-medium">{{ t('settings.simplified_hide_customer_default') }}</span>
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.simplified_hide_customer_default_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.default_rounding_mode') }}</label>
+            <select v-model="supplier.default_rounding_mode" class="w-full md:w-1/2 h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm" data-test="default-rounding-mode">
+              <option value="auto">{{ t('invoice.rounding.auto') }}</option>
+              <option value="none">{{ t('invoice.rounding.none') }}</option>
+              <option value="whole_czk">{{ t('invoice.rounding.whole_czk') }}</option>
+              <option value="whole_czk_card">{{ t('invoice.rounding.whole_czk_card') }}</option>
+            </select>
+            <p class="text-xs text-neutral-500 mt-1">{{ t('settings.default_rounding_mode_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.allow_refund_invoices" type="checkbox" class="rounded border-neutral-300 text-primary-600" data-test="allow-refund-invoices" />
+              <span class="font-medium">{{ t('refundInvoice.settings_label') }}</span>
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('refundInvoice.settings_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.dashboard_work_reports" type="checkbox" class="rounded border-neutral-300 text-primary-600" data-test="dashboard-work-reports" />
+              <span class="font-medium">{{ t('settings.dashboard_work_reports') }}</span>
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.dashboard_work_reports_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.tags_enabled" type="checkbox" class="rounded border-neutral-300 text-primary-600" data-test="tags-enabled" />
+              <span class="font-medium">{{ t('settings.tags_enabled') }}</span>
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.tags_enabled_hint') }}</p>
+          </div>
+          <PdfAppearanceSettings v-if="auth.canWrite('settings.branding')" class="md:col-span-2" :model-value="supplier" part="main"
+            @change="Object.assign(supplier, $event)" />
+          <div v-if="auth.canWrite('settings.payment_qr')" class="md:col-span-2 border-t border-neutral-200 pt-4 space-y-3">
             <div>
               <h3 class="text-sm font-semibold text-neutral-700">{{ t('settings.payment_qr_due_date_title') }}</h3>
               <p class="text-xs text-neutral-500 mt-1">{{ t('settings.payment_qr_due_date_hint') }}</p>
@@ -1004,10 +1250,6 @@ async function confirmTaxRepDelete() {
                 <span class="block text-xs text-neutral-500 mt-0.5">{{ t('settings.purchase_invoice_qr_include_due_date_hint') }}</span>
               </span>
             </label>
-          </div>
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.default_hourly_rate') }} ({{ supplier.default_currency }})</label>
-            <input v-model.number="supplier.default_hourly_rate" type="number" step="0.000001" min="0" class="w-full h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
           </div>
           <div class="md:col-span-2">
             <label class="flex items-center gap-2 text-sm">
@@ -1044,6 +1286,15 @@ async function confirmTaxRepDelete() {
                 <input v-model="supplier.payment_thanks_auto_send" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
                 {{ t('settings.payment_thanks_auto_send') }}
               </label>
+              <div v-if="supplier.payment_thanks_auto_send" class="ml-6">
+                <label class="flex flex-wrap items-center gap-2 text-sm">
+                  {{ t('settings.payment_thanks_max_age_days') }}
+                  <input v-model.number="supplier.payment_thanks_max_age_days" type="number" min="0" max="365"
+                         class="w-24 h-10 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
+                  <span class="text-neutral-500">{{ t('settings.reminder_days_unit') }}</span>
+                </label>
+                <p class="text-xs text-neutral-500 mt-1">{{ t('settings.payment_thanks_max_age_days_hint') }}</p>
+              </div>
               <label class="flex items-center gap-2 text-sm">
                 <input v-model="supplier.payment_thanks_default_checked" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
                 {{ t('settings.payment_thanks_default_checked') }}
@@ -1103,6 +1354,29 @@ async function confirmTaxRepDelete() {
             <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.embed_isdoc_hint') }}</p>
           </div>
           <div class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.public_isdoc_enabled" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
+              {{ t('settings.public_isdoc_enabled') }}
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.public_isdoc_enabled_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.email_attach_isdoc" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
+              {{ t('settings.email_attach_isdoc') }}
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.email_attach_isdoc_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.purchase_import_received_at') }}</label>
+            <select v-model="supplier.purchase_import_received_at"
+                    class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+              <option value="issue_date">{{ t('settings.purchase_import_received_at_document') }}</option>
+              <option value="import_date">{{ t('settings.purchase_import_received_at_import') }}</option>
+            </select>
+            <p class="text-xs text-neutral-500 mt-1">{{ t('settings.purchase_import_received_at_hint') }}</p>
+          </div>
+          <div class="md:col-span-2">
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('settings.proforma_payment_document') }}</label>
             <select v-model="supplier.proforma_payment_document"
                     class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
@@ -1112,6 +1386,16 @@ async function confirmTaxRepDelete() {
             </select>
             <p class="text-xs text-neutral-500 mt-1">{{ t('settings.proforma_payment_document_hint') }}</p>
           </div>
+          <div v-if="supplier.accounting_mode === 'double_entry'" class="md:col-span-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="supplier.credit_note_auto_offset" type="checkbox" class="rounded border-neutral-300 text-primary-600" data-test="credit-note-auto-offset" />
+              <span class="font-medium">{{ t('settings.credit_note_auto_offset') }}</span>
+            </label>
+            <p class="text-xs text-neutral-500 mt-1 ml-6">{{ t('settings.credit_note_auto_offset_hint') }}</p>
+          </div>
+          <!-- Nestandardní vzhled PDF až na úplném konci záložky. -->
+          <PdfAppearanceSettings v-if="auth.canWrite('settings.branding')" class="md:col-span-2 border-t border-neutral-200 pt-4" :model-value="supplier" part="nonstandard"
+            @change="Object.assign(supplier, $event)" />
           </template>
         </div>
 
@@ -1138,8 +1422,8 @@ async function confirmTaxRepDelete() {
       </section>
       <SupplierDomainsSettings v-else-if="tab === 'company' && auth.domainsFeatureEnabled && auth.canRead('settings.domains')" />
 
-      <!-- Číslování faktur — samostatný box -->
-      <section v-if="tab === 'documents'" class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
+      <!-- Číslování faktur — samostatná záložka -->
+      <section v-if="tab === 'numbering'" class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-4">{{ t('settings.numbering_section') }}</h2>
         <div>
           <h3 class="sr-only">{{ t('settings.numbering_section') }}</h3>
@@ -1160,10 +1444,11 @@ async function confirmTaxRepDelete() {
             </ul>
             <p class="text-xs text-warning-600 mt-1">{{ t('settings.numbering_collision_hint') }}</p>
           </div>
+          <h3 class="text-sm font-semibold text-neutral-700 mt-4 mb-2">{{ t('settings.numbering_issued_title') }}</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.invoice_number_format') }}</label>
-              <input v-model="supplier.invoice_number_format" type="text"
+              <input :value="supplier.invoice_number_format" @input="supplier.invoice_number_format = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false"
                 :placeholder="supplier.cfg_varsymbol_fallback?.invoice || '{YY}{MM}{CCC}'" maxlength="60"
                 class="w-full h-9 px-3 border rounded-md text-sm font-mono"
                 :class="invoiceFormatError ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
@@ -1171,7 +1456,10 @@ async function confirmTaxRepDelete() {
               <p v-else-if="invoicePreview" class="text-xs text-success-600 mt-1">
                 {{ t('settings.numbering_preview') }}: <code class="font-mono font-semibold">{{ invoicePreview }}</code>
               </p>
+              <p v-if="invoicePreview && issuedWarning(supplier.invoice_number_format)" class="text-xs text-warning-600 mt-1">{{ issuedWarning(supplier.invoice_number_format) }}</p>
               <p v-else class="text-xs text-neutral-400 mt-1">{{ t('settings.numbering_preview') }}: {{ t('settings.numbering_preview_fallback') }}</p>
+              <InvoiceCounterField type="invoice" :template="counterTemplate('invoice')"
+                :period="supplier.invoice_number_period" />
             </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.invoice_number_period') }}</label>
@@ -1184,7 +1472,7 @@ async function confirmTaxRepDelete() {
             </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.proforma_number_format') }}</label>
-              <input v-model="supplier.proforma_number_format" type="text"
+              <input :value="supplier.proforma_number_format" @input="supplier.proforma_number_format = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false"
                 :placeholder="supplier.cfg_varsymbol_fallback?.proforma || '9{YY}{MM}{CCC}'" maxlength="60"
                 class="w-full h-9 px-3 border rounded-md text-sm font-mono"
                 :class="proformaFormatError ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
@@ -1192,11 +1480,14 @@ async function confirmTaxRepDelete() {
               <p v-else-if="proformaPreview" class="text-xs text-success-600 mt-1">
                 {{ t('settings.numbering_preview') }}: <code class="font-mono font-semibold">{{ proformaPreview }}</code>
               </p>
+              <p v-if="proformaPreview && issuedWarning(supplier.proforma_number_format)" class="text-xs text-warning-600 mt-1">{{ issuedWarning(supplier.proforma_number_format) }}</p>
               <p v-else class="text-xs text-neutral-400 mt-1">{{ t('settings.numbering_preview') }}: {{ t('settings.numbering_preview_fallback') }}</p>
+              <InvoiceCounterField type="proforma" :template="counterTemplate('proforma')"
+                :period="supplier.invoice_number_period" />
             </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.credit_note_number_format') }}</label>
-              <input v-model="supplier.credit_note_number_format" type="text"
+              <input :value="supplier.credit_note_number_format" @input="supplier.credit_note_number_format = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false"
                 :placeholder="supplier.cfg_varsymbol_fallback?.credit_note || '7{YY}{MM}{CCC}'" maxlength="60"
                 class="w-full h-9 px-3 border rounded-md text-sm font-mono"
                 :class="creditNoteFormatError ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
@@ -1204,11 +1495,52 @@ async function confirmTaxRepDelete() {
               <p v-else-if="creditNotePreview" class="text-xs text-success-600 mt-1">
                 {{ t('settings.numbering_preview') }}: <code class="font-mono font-semibold">{{ creditNotePreview }}</code>
               </p>
+              <p v-if="creditNotePreview && issuedWarning(supplier.credit_note_number_format)" class="text-xs text-warning-600 mt-1">{{ issuedWarning(supplier.credit_note_number_format) }}</p>
               <p v-else class="text-xs text-neutral-400 mt-1">{{ t('settings.numbering_preview') }}: {{ t('settings.numbering_preview_fallback') }}</p>
+              <InvoiceCounterField type="credit_note" :template="counterTemplate('credit_note')"
+                :period="supplier.invoice_number_period" />
+            </div>
+            <div data-test="simplified-number-format">
+              <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.simplified_number_format') }}</label>
+              <input :value="supplier.simplified_number_format" @input="supplier.simplified_number_format = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false"
+                :placeholder="supplier.invoice_number_format || supplier.cfg_varsymbol_fallback?.invoice || ''" maxlength="60"
+                :disabled="supplier.simplified_hide_customer_default === undefined"
+                class="w-full h-9 px-3 border rounded-md text-sm font-mono disabled:opacity-60"
+                :class="simplifiedFormatError ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
+              <p v-if="simplifiedFormatError" class="text-xs text-danger-500 mt-1">{{ simplifiedFormatError }}</p>
+              <p v-else-if="simplifiedPreview" class="text-xs text-success-600 mt-1">
+                {{ t('settings.numbering_preview') }}: <code class="font-mono font-semibold">{{ simplifiedPreview }}</code>
+              </p>
+              <p v-if="simplifiedPreview && issuedWarning(supplier.simplified_number_format)" class="text-xs text-warning-600 mt-1">{{ issuedWarning(supplier.simplified_number_format) }}</p>
+              <p class="text-xs text-neutral-400 mt-1">{{ t('settings.simplified_number_format_hint') }}</p>
+              <InvoiceCounterField v-if="hasSimplifiedSeries" type="simplified" :template="counterTemplate('simplified')"
+                :period="supplier.invoice_number_period" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Přijaté doklady: jedna řada (dosavadní chování) nebo řada podle typu dokladu -->
+        <div class="mt-6 pt-5 border-t border-neutral-200" data-test="purchase-numbering">
+          <h3 class="text-sm font-semibold text-neutral-700 mb-1">{{ t('settings.purchase_numbering.title') }}</h3>
+          <p class="text-xs text-neutral-500 mb-3">{{ t('settings.purchase_numbering.intro') }}</p>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.purchase_numbering.mode') }}</label>
+              <select v-model="supplier.purchase_invoice_numbering" data-test="purchase-numbering-mode"
+                :disabled="supplier.purchase_invoice_numbering === undefined"
+                class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface disabled:opacity-60">
+                <option value="shared">{{ t('settings.purchase_numbering.mode_shared') }}</option>
+                <option value="by_kind">{{ t('settings.purchase_numbering.mode_by_kind') }}</option>
+              </select>
+              <p class="text-xs text-neutral-400 mt-1">
+                {{ purchaseByKind ? t('settings.purchase_numbering.mode_by_kind_hint') : t('settings.purchase_numbering.mode_shared_hint') }}
+              </p>
             </div>
             <div>
-              <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.purchase_invoice_number_format') }}</label>
-              <input v-model="supplier.purchase_invoice_number_format" type="text"
+              <label class="block text-xs font-medium text-neutral-700 mb-1">
+                {{ purchaseByKind ? t('settings.purchase_numbering.kind.invoice') : t('settings.purchase_invoice_number_format') }}
+              </label>
+              <input :value="supplier.purchase_invoice_number_format" @input="supplier.purchase_invoice_number_format = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false"
                 :placeholder="supplier.cfg_varsymbol_fallback?.purchase || '{PP}{YY}{MM}{CCC}'" maxlength="60"
                 class="w-full h-9 px-3 border rounded-md text-sm font-mono"
                 :class="purchaseFormatError ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
@@ -1219,7 +1551,32 @@ async function confirmTaxRepDelete() {
               <p v-else class="text-xs text-neutral-400 mt-1">{{ t('settings.numbering_preview') }}: {{ t('settings.numbering_preview_fallback') }}</p>
               <p class="text-xs text-neutral-400 mt-1">{{ t('settings.purchase_invoice_number_format_hint') }}</p>
             </div>
+            <div class="md:col-span-2" data-test="purchase-numbering-date">
+              <label class="block text-xs font-medium text-neutral-700 mb-1" for="purchase-numbering-date-basis">{{ t('settings.purchase_numbering.date_basis') }}</label>
+              <select id="purchase-numbering-date-basis" v-model="supplier.purchase_numbering_date_basis" data-test="purchase-numbering-date-basis"
+                :disabled="supplier.purchase_numbering_date_basis === undefined"
+                class="w-full md:w-1/2 h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface disabled:opacity-60">
+                <option v-for="b in PURCHASE_NUMBERING_BASES" :key="b" :value="b">{{ t(`settings.purchase_numbering.date_basis_option.${b}`) }}</option>
+              </select>
+              <p class="text-xs text-neutral-400 mt-1">{{ t('settings.purchase_numbering.date_basis_hint') }}</p>
+            </div>
+            <template v-if="purchaseByKind">
+              <div v-for="s in PURCHASE_SERIES_KINDS" :key="s.kind" :data-test="`purchase-series-${s.kind}`">
+                <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t(`settings.purchase_numbering.kind.${s.kind}`) }}</label>
+                <input :value="supplier[s.field]" @input="supplier[s.field] = normalizeInputBrackets($event)" type="text" autocomplete="off" spellcheck="false" :placeholder="s.fallback" maxlength="60"
+                  class="w-full h-9 px-3 border rounded-md text-sm font-mono"
+                  :class="purchaseSeriesCheck(s.field, s.fallback).error ? 'border-danger-500 bg-danger-50' : 'border-neutral-300'" />
+                <p v-if="purchaseSeriesCheck(s.field, s.fallback).error" class="text-xs text-danger-500 mt-1">{{ purchaseSeriesCheck(s.field, s.fallback).error }}</p>
+                <p v-else class="text-xs text-success-600 mt-1">
+                  {{ t('settings.numbering_preview') }}: <code class="font-mono font-semibold">{{ purchaseSeriesCheck(s.field, s.fallback).preview }}</code>
+                </p>
+              </div>
+            </template>
           </div>
+          <p class="text-xs text-neutral-500 mt-3">
+            {{ t('settings.purchase_numbering.renumber_hint') }}
+            <RouterLink to="/purchase-invoices/renumber" class="text-primary-600 hover:underline">{{ t('nav.purchase_renumber') }}</RouterLink>
+          </p>
         </div>
 
       </section>
@@ -1237,7 +1594,7 @@ async function confirmTaxRepDelete() {
           <div>
             <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-700">{{ t('settings.licensed_modules.title') }}</h2>
             <p class="text-xs text-neutral-600 mt-1 max-w-3xl">
-              {{ t('settings.licensed_modules.hint') }}
+              {{ !auth.payrollModuleDisabled ? t('settings.licensed_modules.hint') : t('settings.licensed_modules.hint_without_payroll') }}
               <span v-if="licenseTrialDaysLeft !== null" class="font-medium">
                 {{ t('settings.licensed_modules.trial_left', { days: licenseTrialDaysLeft }) }}
               </span>
@@ -1294,18 +1651,15 @@ async function confirmTaxRepDelete() {
         </div>
       </section>
 
-      <section class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
+      <AccountingFrameworkSettings
+        v-if="supplier.accounting_enabled !== false && supplier.accounting_mode === 'double_entry'"
+        :supplier="supplier"
+        :can-change="auth.hasCommercialFeatures"
+        @updated="updateAccountingFramework"
+      />
+
+      <section v-if="!auth.payrollModuleDisabled" class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-4">{{ t('settings.payroll_enabled.title') }}</h2>
-        <!-- Beta upozornění stojí NAD přepínačem záměrně: mzdy počítají odvody
-             a podání, kde chyba stojí penále, takže se o stavu modulu musí
-             uživatel dozvědět dřív, než ho zapne, ne až v nápovědě pod ním. -->
-        <p class="mb-4 rounded-md border border-warning-300 bg-warning-50 px-3 py-2 text-xs text-warning-800">
-          {{ t('settings.payroll_enabled.beta_warning') }}
-          {{ t('settings.payroll_enabled.beta_report') }}
-          <a href="https://github.com/radekhulan/myucto" target="_blank" rel="noopener"
-             class="underline font-medium">github.com/radekhulan/myucto</a>.
-          {{ t('settings.payroll_enabled.beta_report_thanks') }}
-        </p>
         <label class="flex items-start gap-2" :class="auth.hasPayrollFeatures || supplier.payroll_enabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'">
           <input v-model="supplier.payroll_enabled" type="checkbox" :disabled="!auth.hasPayrollFeatures && !supplier.payroll_enabled" class="mt-0.5 rounded border-neutral-300 text-payroll-600" />
           <span>
@@ -1322,10 +1676,23 @@ async function confirmTaxRepDelete() {
         </RouterLink>
       </section>
 
+      <!-- Firma → Dimenze (migrace 1860) — opt-in; číselník typů a hodnot je v menu Firma. -->
+      <section class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm" data-test="settings-dimensions">
+        <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-4">{{ t('settings.dimensions_enabled.title') }}</h2>
+        <label class="flex items-start gap-2" :class="auth.hasCommercialFeatures || supplier.dimensions_enabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'">
+          <input v-model="supplier.dimensions_enabled" type="checkbox" :disabled="!auth.hasCommercialFeatures && !supplier.dimensions_enabled" class="mt-0.5 rounded border-neutral-300" />
+          <span>
+            <span class="font-medium">{{ t('settings.dimensions_enabled.label') }}</span>
+            <p class="text-xs text-neutral-500 mt-0.5">{{ t('settings.dimensions_enabled.hint') }}</p>
+          </span>
+        </label>
+        <p v-if="!auth.hasCommercialFeatures" class="mt-3 text-xs text-warning-700">{{ t('dimensions.license_hint') }}</p>
+      </section>
+
       <!-- Sklad (Epic SKLAD) — samostatný box, nezávislé na accounting_mode.
            Bez licence se NESKRÝVÁ, jen zamkne: schovaný přepínač vypadá jako
            chybějící funkce, ne jako funkce za licencí. -->
-      <section class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
+      <section v-if="!auth.stockModuleDisabled" class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm" data-test="settings-stock">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-4">
           {{ t('stock.settings.enable_label') }}
         </h2>
@@ -1342,14 +1709,6 @@ async function confirmTaxRepDelete() {
             <span>
               <span class="font-medium">{{ t('stock.settings.auto_issue_label') }}</span>
               <p class="text-xs text-neutral-500 mt-0.5">{{ t('stock.settings.auto_issue_hint') }}</p>
-            </span>
-          </label>
-          <label v-if="supplier.stock_enabled" class="flex items-start gap-2 cursor-pointer ml-6">
-            <input :checked="supplier.invoice_pdf_show_base_qty ?? true" @change="supplier.invoice_pdf_show_base_qty = ($event.target as HTMLInputElement).checked"
-              type="checkbox" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
-            <span>
-              <span class="font-medium">{{ t('stock.settings.pdf_base_qty_label') }}</span>
-              <p class="text-xs text-neutral-500 mt-0.5">{{ t('stock.settings.pdf_base_qty_hint') }}</p>
             </span>
           </label>
           <div v-if="supplier.stock_enabled" class="ml-6">
@@ -1426,7 +1785,26 @@ async function confirmTaxRepDelete() {
                   <span class="block text-xs text-neutral-500">{{ t('settings.auto_post_purchases_hint') }}</span>
                 </span>
               </label>
+              <div class="max-w-md pt-2" data-test="settings-receipt-payable">
+                <label for="receipt-payable-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.receipt_payable_account') }}</label>
+                <input id="receipt-payable-account" v-model="supplier.receipt_payable_account_code" type="text" maxlength="10" inputmode="numeric" placeholder="321"
+                  class="w-40 h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
+                <p class="text-xs text-neutral-500 mt-1">{{ t('settings.receipt_payable_account_hint') }}</p>
+              </div>
+              <div class="max-w-md pt-2" data-test="settings-foreign-payable">
+                <label for="foreign-payable-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.foreign_payable_account') }}</label>
+                <input id="foreign-payable-account" v-model="supplier.foreign_payable_account_code" type="text" maxlength="10" inputmode="numeric" placeholder="321"
+                  class="w-40 h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
+                <p class="text-xs text-neutral-500 mt-1">{{ t('settings.foreign_payable_account_hint') }}</p>
+              </div>
             </div>
+            <label class="md:col-span-2 flex items-start gap-2 cursor-pointer" data-test="settings-auto-match-other-items">
+              <input v-model="supplier.auto_match_other_items" type="checkbox" class="mt-0.5 rounded border-neutral-300 text-primary-600" />
+              <span>
+                <span class="text-sm text-neutral-800">{{ t('settings.auto_match_other_items') }}</span>
+                <span class="block text-xs text-neutral-500">{{ t('settings.auto_match_other_items_hint') }}</span>
+              </span>
+            </label>
             <AutomationPolicyBox
               v-if="auth.hasCommercialFeatures && supplier.accounting_mode === 'double_entry'"
               class="md:col-span-2"
@@ -1593,17 +1971,7 @@ async function confirmTaxRepDelete() {
               </select>
               <p class="text-xs text-neutral-500 mt-1">{{ t('settings.flat_tax_hint') }}</p>
             </div>
-            <div>
-              <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.financial_office_code') }}</label>
-              <input v-model="supplier.financial_office_code" type="text" maxlength="8" placeholder="451"
-                class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
-              <p class="text-xs text-neutral-500 mt-1">{{ t('settings.financial_office_hint') }}</p>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.workplace_code') }}</label>
-              <input v-model="supplier.workplace_code" type="text" maxlength="8"
-                class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
-            </div>
+            <TaxOfficeFields v-model:office="supplier.financial_office_code" v-model:workplace="supplier.workplace_code" />
             <!-- Přiznání k dani z příjmů — údaje, které aplikace z účetnictví odvodit
                  neumí (migrace 1782). Blokují přiznání, které by o poplatníkovi tvrdilo
                  nepravdu; nálezy se ukazují u přiznání (UnsupportedCaseDetector). -->
@@ -1616,19 +1984,35 @@ async function confirmTaxRepDelete() {
                   <select v-model="(supplier as any).epo_taxpayer_code" class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
                     <option value="">{{ t('settings.income_tax_profile.taxpayer_code_unset') }}</option>
                     <option v-for="code in TAXPAYER_CODES" :key="code" :value="code">
-                      {{ code }} — {{ t('settings.income_tax_profile.taxpayer_code_' + code) }}
+                      {{ code }} - {{ t('settings.income_tax_profile.taxpayer_code_' + code) }}
                     </option>
                   </select>
                   <p class="text-xs text-neutral-500 mt-1">{{ t('settings.income_tax_profile.taxpayer_code_hint') }}</p>
                 </div>
-                <div v-if="supplier.taxpayer_type !== 'fo'">
-                  <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.income_tax_profile.accounting_decree') }}</label>
-                  <select v-model="(supplier as any).tax_accounting_decree" class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
-                    <option v-for="decree in ACCOUNTING_DECREES" :key="decree" :value="decree">
-                      {{ decree }} — {{ t('settings.income_tax_profile.accounting_decree_' + decree) }}
+                <div v-if="supplier.taxpayer_type !== 'fo'" data-test="fiscal-year-start">
+                  <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.fiscal_year_start.label') }}</label>
+                  <select v-model.number="supplier.fiscal_year_start_month" class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+                    <option v-for="m in FISCAL_MONTHS" :key="m" :value="m">
+                      {{ m === 1 ? t('settings.fiscal_year_start.calendar') : t('settings.fiscal_year_start.month_' + m) }}
                     </option>
                   </select>
-                  <p class="text-xs text-neutral-500 mt-1">{{ t('settings.income_tax_profile.accounting_decree_hint') }}</p>
+                  <p class="text-xs text-neutral-500 mt-1">{{ t('settings.fiscal_year_start.hint') }}</p>
+                  <p class="text-xs text-neutral-500 mt-1" data-test="first-period-start-hint">
+                    {{ t('settings.fiscal_year_start.first_period_hint') }}
+                    <RouterLink to="/accounting/periods" class="text-primary-600 hover:underline">{{ t('settings.fiscal_year_start.first_period_link') }}</RouterLink>
+                  </p>
+                </div>
+                <div v-if="supplier.taxpayer_type !== 'fo'">
+                  <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.income_tax_profile.accounting_decree') }}</label>
+                  <p v-if="isDecreeDerived" data-test="derived-accounting-decree" class="text-sm">
+                    {{ displayedAccountingDecree }} - {{ t('settings.income_tax_profile.accounting_decree_' + displayedAccountingDecree) }}
+                  </p>
+                  <select v-else v-model="supplier.tax_accounting_decree" class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+                    <option v-for="decree in ACCOUNTING_DECREES" :key="decree" :value="decree">
+                      {{ decree }} - {{ t('settings.income_tax_profile.accounting_decree_' + decree) }}
+                    </option>
+                  </select>
+                  <p class="text-xs text-neutral-500 mt-1">{{ t(isDecreeDerived ? 'settings.income_tax_profile.accounting_decree_derived_hint' : 'settings.income_tax_profile.accounting_decree_hint') }}</p>
                 </div>
                 <div>
                   <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.income_tax_profile.entity_status') }}</label>
@@ -1717,8 +2101,10 @@ async function confirmTaxRepDelete() {
                       </td>
                       <td class="py-1.5 pr-3">
                         <template v-if="!entry.represented">{{ t('settings.tax_representation.state_none') }}</template>
-                        <template v-else-if="entry.type === 'P'">{{ entry.company_name }}</template>
-                        <template v-else>{{ entry.first_name }} {{ entry.last_name }}</template>
+                        <template v-else>
+                          {{ entry.type === 'P' ? entry.company_name : `${entry.first_name ?? ''} ${entry.last_name ?? ''}` }}
+                          <span v-if="entry.code" class="block text-xs text-neutral-500">{{ entry.code }} – {{ t(`settings.tax_representation.code.${entry.code}`) }}</span>
+                        </template>
                       </td>
                       <td class="py-1.5 pr-3 text-neutral-500">{{ entry.note || '—' }}</td>
                       <td class="py-1.5 text-right whitespace-nowrap">
@@ -1768,10 +2154,33 @@ async function confirmTaxRepDelete() {
                         <option value="P">{{ t('settings.tax_representation.type_p') }}</option>
                       </select>
                     </div>
+                    <div class="md:col-span-2">
+                      <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_code') }}</label>
+                      <select v-model="taxRepFormCode" class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
+                        <option v-for="code in taxRepCodeOptions" :key="code" :value="code">
+                          {{ code }} – {{ t(`settings.tax_representation.code.${code}`) }}
+                        </option>
+                      </select>
+                      <p class="text-xs text-neutral-500 mt-1">
+                        {{ taxRepFormCode === '4b' || taxRepFormCode === '4c'
+                          ? t('settings.tax_representation.code_hint_advisor')
+                          : t('settings.tax_representation.code_hint_other') }}
+                      </p>
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
                     <div>
-                      <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_ev_number') }}</label>
+                      <label class="block text-xs font-medium text-neutral-700 mb-1">
+                        {{ t('settings.tax_representation.form_ev_number') }}
+                        <span v-if="taxRepFormCode !== '4b'" class="font-normal text-neutral-400">{{ t('common.optional') }}</span>
+                      </label>
                       <input v-model="taxRepFormEvNumber" type="text" maxlength="36"
                         class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
+                    </div>
+                    <div v-if="taxRepFormType === 'F'">
+                      <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_birth_date') }}</label>
+                      <DateInput v-model="taxRepFormBirthDate"
+                        class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
                     </div>
                     <div>
                       <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_poa_date') }}</label>
@@ -1779,6 +2188,7 @@ async function confirmTaxRepDelete() {
                         class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
                     </div>
                   </div>
+                  <p v-if="taxRepFormType === 'F'" class="text-xs text-neutral-500 mt-1">{{ t('settings.tax_representation.identity_hint') }}</p>
                   <div v-if="taxRepFormType === 'F'" class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
                     <div>
                       <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_first_name') }}</label>
@@ -1803,6 +2213,27 @@ async function confirmTaxRepDelete() {
                         class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
                     </div>
                   </div>
+                  <template v-if="taxRepFormType === 'P'">
+                    <p class="text-xs font-medium text-neutral-700 mt-3">{{ t('settings.tax_representation.signer_title') }}</p>
+                    <p class="text-xs text-neutral-500 mt-0.5">{{ t('settings.tax_representation.signer_hint') }}</p>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
+                      <div>
+                        <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_signer_first_name') }}</label>
+                        <input v-model="taxRepFormSignerFirstName" type="text" maxlength="20"
+                          class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
+                      </div>
+                      <div>
+                        <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_signer_last_name') }}</label>
+                        <input v-model="taxRepFormSignerLastName" type="text" maxlength="36"
+                          class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
+                      </div>
+                      <div>
+                        <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.tax_representation.form_signer_position') }}</label>
+                        <input v-model="taxRepFormSignerPosition" type="text" maxlength="40"
+                          class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
+                      </div>
+                    </div>
+                  </template>
                 </template>
                 <div class="flex justify-end gap-2 mt-3">
                   <button type="button" @click="closeTaxRepForm" :disabled="taxRepSaving" :class="btnOutline('neutral')">
@@ -1820,7 +2251,9 @@ async function confirmTaxRepDelete() {
                  kanonickým zdrojem mzdový modul — ale jen dokud běží: s vypnutými Mzdami by
                  VS zaměstnavatele neměl kde bydlet, a detekce odvodů v bance i šablony
                  pravidel pak čtou zpátky tahle pole. -->
-            <template v-if="!employerIdentifiersInPayroll">
+            <!-- Server identifikátory posílá jen tomu, kdo smí nastavení firmy měnit
+                 (SupplierResponseFields); bez nich se blok nezobrazí prázdný. -->
+            <template v-if="!employerIdentifiersInPayroll && 'health_insurance_number' in supplier">
               <div>
                 <label class="block text-xs font-medium text-neutral-700 mb-1">
                   {{ supplier.taxpayer_type === 'po' ? t('settings.cssz_vsdp_employer') : t('settings.cssz_vsdp') }}
@@ -1840,12 +2273,12 @@ async function confirmTaxRepDelete() {
                 <input v-model="supplier.health_insurance_number" type="text" maxlength="20"
                   class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm font-mono" />
               </div>
-              <p v-if="supplier.taxpayer_type === 'po'"
+              <p v-if="!auth.payrollModuleDisabled && supplier.taxpayer_type === 'po'"
                 class="md:col-span-2 rounded-md border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600">
                 {{ t('settings.payroll_employer_identifiers_legacy_hint') }}
               </p>
             </template>
-            <p v-else class="md:col-span-2 rounded-md border border-payroll-500/30 bg-payroll-50 px-3 py-2 text-xs text-neutral-600">
+            <p v-else-if="!auth.payrollModuleDisabled" class="md:col-span-2 rounded-md border border-payroll-500/30 bg-payroll-50 px-3 py-2 text-xs text-neutral-600">
               {{ t('settings.payroll_employer_identifiers_hint') }}
             </p>
             <div>
@@ -1854,15 +2287,12 @@ async function confirmTaxRepDelete() {
                    ARES eviduje klasifikaci ještě podle NACE rev. 2, kdežto číselník EPO
                    je od 1. 1. 2026 na rev. 2.1 — prefill z ARES tak často přinese kód,
                    na který portál hlásí propustnou chybu 30, a tady se najde nástupce. -->
-              <SearchableSelect
+              <NaceCodeSelect
                 :model-value="supplier.cz_nace_code ?? null"
-                remote
-                :loading="naceLoading"
-                :options="naceOptions"
-                :selected-option="naceSelected"
+                :selected-label="naceSelectedLabel"
+                :aria-label="t('settings.cz_nace_code')"
                 :placeholder="t('settings.cz_nace_placeholder')"
                 :no-results-label="t('settings.cz_nace_no_results')"
-                @search="searchNace"
                 @update:model-value="pickNace"
               />
               <!-- Stav uloženého kódu proti číselníku. Nic z toho neblokuje uložení
@@ -1904,9 +2334,14 @@ async function confirmTaxRepDelete() {
             </div>
           </div>
 
-          <h4 class="text-xs font-semibold uppercase tracking-wide text-neutral-500 mt-5 mb-2">{{ t('settings.opr_section') }}</h4>
-          <p class="text-xs text-neutral-500 mb-3">{{ t('settings.opr_hint') }}</p>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <h4 id="settings-signer" class="text-xs font-semibold uppercase tracking-wide text-neutral-500 mt-5 mb-2">{{ t(supplier.taxpayer_type !== 'po' ? 'settings.person_section' : 'settings.opr_section') }}</h4>
+          <p class="text-xs text-neutral-500 mb-3">{{ t(supplier.taxpayer_type !== 'po' ? 'settings.person_hint' : 'settings.opr_hint') }}</p>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3" data-test="tax-person-details">
+            <div v-if="supplier.taxpayer_type !== 'po'">
+              <label class="block text-xs font-medium text-neutral-700 mb-1" for="person-title">{{ t('settings.person_title') }}</label>
+              <input id="person-title" v-model="supplier.person_title" type="text" maxlength="10"
+                class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
+            </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.opr_jmeno') }}</label>
               <input v-model="supplier.opr_jmeno" type="text" maxlength="60"
@@ -1917,7 +2352,7 @@ async function confirmTaxRepDelete() {
               <input v-model="supplier.opr_prijmeni" type="text" maxlength="60"
                 class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="supplier.taxpayer_type === 'po' || supplier.opr_postaveni">
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('settings.opr_postaveni') }}</label>
               <input v-model="supplier.opr_postaveni" type="text" maxlength="60" placeholder="jednatel"
                 class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm" />
@@ -1965,18 +2400,58 @@ async function confirmTaxRepDelete() {
         <h2 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-2">{{ t('settings.net_turnover.section') }}</h2>
         <p class="text-sm text-neutral-700 font-medium">{{ t('settings.net_turnover.title') }}</p>
         <p class="text-xs text-neutral-500 mt-1 mb-3">{{ t('settings.net_turnover.hint') }}</p>
+
+        <!-- Návrh podle zapsané činnosti. Nic nezaškrtává sám: úsudek o obchodním
+             modelu je na účetní jednotce a uvádí se v příloze (§ 1a odst. 2 ZoÚ). -->
+        <div v-if="turnoverHints?.suggestion_reason && turnoverSuggestionCount > 0"
+          class="mb-3 rounded-md border border-primary-500/30 bg-primary-50 px-3 py-2">
+          <p class="text-xs text-neutral-700">
+            <span class="font-medium">{{ t('settings.net_turnover.suggestion_title') }}</span>
+            <span v-if="turnoverHints.nace" class="ml-1 font-mono">{{ turnoverHints.nace.display }}</span>
+            <span v-if="turnoverHints.nace?.name"> - {{ turnoverHints.nace.name }}</span>
+          </p>
+          <p class="text-xs text-neutral-600 mt-1">{{ t(`settings.net_turnover.reason.${turnoverHints.suggestion_reason}`) }}</p>
+          <div class="mt-2 flex flex-wrap items-center gap-3">
+            <button type="button" :class="btnOutlineSm('primary')" data-test="net-turnover-apply-suggestion"
+              @click="applyTurnoverSuggestion">
+              <span class="whitespace-nowrap">{{ t('settings.net_turnover.suggestion_apply', { count: turnoverSuggestionCount }) }}</span>
+            </button>
+            <span class="text-xs text-neutral-500">{{ t('settings.net_turnover.suggestion_binding') }}</span>
+          </div>
+        </div>
+
+        <label v-if="turnoverHints?.amounts_available"
+          class="mb-3 flex items-center gap-2 text-xs text-neutral-600 cursor-pointer">
+          <input v-model="showRowsWithoutAmount" type="checkbox" data-test="net-turnover-show-all" />
+          {{ t('settings.net_turnover.show_rows_without_amount') }}
+          <span v-if="turnoverHints.period" class="text-neutral-400">
+            {{ t('settings.net_turnover.amount_period', { year: turnoverHints.period.fiscal_year }) }}
+          </span>
+        </label>
+
         <div v-for="type in TURNOVER_TYPES" :key="type" class="mb-3">
           <span class="block text-xs font-medium text-neutral-600 mb-1">{{ t(`settings.net_turnover.${type}`) }}</span>
           <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
-            <label v-for="opt in reporting.net_turnover_extra_row_options[type]" :key="opt.code"
+            <label v-for="opt in turnoverVisibleOptions(type)" :key="opt.code"
               class="flex items-start gap-2 cursor-pointer">
               <input type="checkbox" class="mt-0.5"
                 :checked="turnoverChecked(type, opt.code)"
                 :disabled="turnoverCovered(type, opt.code)"
                 @change="onTurnoverToggle(type, opt.code, ($event.target as HTMLInputElement).checked)" />
-              <span><span class="font-mono">{{ opt.code }}</span> {{ opt.label }}</span>
+              <span>
+                <span class="font-mono">{{ opt.code }}</span> {{ opt.label }}
+                <span v-if="turnoverAmount(type, opt.code) !== null" class="ml-1 text-xs"
+                  :class="turnoverAmount(type, opt.code) === 0 ? 'text-neutral-400' : 'text-neutral-500'">
+                  {{ turnoverAmount(type, opt.code) === 0
+                    ? t('settings.net_turnover.no_amount')
+                    : formatMoney(turnoverAmount(type, opt.code)) }}
+                </span>
+              </span>
             </label>
           </div>
+          <p v-if="turnoverHiddenCount(type) > 0" class="text-xs text-neutral-400 mt-1">
+            {{ t('settings.net_turnover.hidden_rows', { count: turnoverHiddenCount(type) }) }}
+          </p>
         </div>
       </section>
 
@@ -2012,6 +2487,8 @@ async function confirmTaxRepDelete() {
 
       </section>
 
+      <CompanyProfileBox v-if="tab === 'accounting'" />
+
       <!-- Ukázková data — jen pokud nějaká evidovaná existují (issue #162) -->
       <section v-if="tab === 'accounting' && sampleStatus?.has" class="bg-surface border border-warning-500/40 rounded-lg p-5 shadow-sm">
         <h2 class="text-sm font-semibold uppercase tracking-wide text-warning-600 mb-2">{{ t('settings.sample_data.title') }}</h2>
@@ -2024,8 +2501,8 @@ async function confirmTaxRepDelete() {
         </button>
       </section>
 
-      <div class="flex justify-end border-t border-neutral-200 pt-4">
-        <button type="button" @click="saveSupplier" :class="btnFilled('primary')">
+      <div v-if="tabUsesSupplierSave" class="flex flex-wrap justify-end border-t border-neutral-200 pt-4">
+        <button type="button" @click="saveSupplier" :disabled="numberingErrors.length > 0" :class="btnFilled('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
           {{ t('settings.save_supplier') }}
         </button>

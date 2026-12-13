@@ -10,6 +10,7 @@ use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -42,7 +43,7 @@ final class PayrollJmhzSubmissionFreezeAction
             return $denied;
         }
         $body = (array) ($request->getParsedBody() ?? []);
-        $environment = $body['environment'] ?? 'test';
+        $environment = $body['environment'] ?? 'production';
         if (!in_array($environment, ['test', 'production'], true)) {
             return $this->invalid($response, 'Prostředí musí být test nebo production.');
         }
@@ -70,6 +71,16 @@ final class PayrollJmhzSubmissionFreezeAction
                 $environment,
                 $this->userId($request),
                 $officeId,
+                ($body['confirm_late_discount'] ?? false) === true,
+                ($body['confirm_registration_settling'] ?? false) === true,
+            );
+        } catch (JmhzXmlException $exception) {
+            return Json::error(
+                $response,
+                JmhzSubmissionBridgeService::clientErrorCode($exception),
+                $exception->getMessage(),
+                409,
+                $exception->clientDetails(),
             );
         } catch (\DomainException $exception) {
             return Json::error($response, 'conflict', $exception->getMessage(), 409);
@@ -84,7 +95,7 @@ final class PayrollJmhzSubmissionFreezeAction
 
     private function authorize(Request $request, Response $response): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

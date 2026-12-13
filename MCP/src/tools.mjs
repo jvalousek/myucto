@@ -14,6 +14,26 @@
  * Vynucuje to i server ({@see \MyInvoice\Middleware\ApiScopeMiddleware}), takže
  * i kdyby sem někdo zápisový nástroj přidal, dostane 403.
  *
+ * Výjimkou jsou KONCEPTY OSTATNÍCH POHLEDÁVEK A ZÁVAZKŮ
+ * (other-item-tools.mjs): založení, úprava a smazání konceptu, splátkový
+ * kalendář a opakování bez automatického účtování. Do deníku se tím nic
+ * nezapisuje. Přiřazení úhrady k ostatní položce (allocate_other_item_payment) jen
+ * spáruje existující platbu. Potvrzení a zaúčtování, storno, přeúčtování, odpárování úhrad,
+ * generování opakování ani zapnutí automatického účtování v katalogu nejsou
+ * a server je tokenu odmítne (`BEARER_WRITE_EXCEPTIONS` je výčet metoda + cesta).
+ * Druhou výjimkou jsou ANALYTICKÉ ÚČTY OSNOVY (create_analytic_account,
+ * update_analytic_account): koncept potřebuje analytiku dřív, než ho účetní
+ * zaúčtuje, a založení účtu nic neúčtuje. Syntetiku a mazání účtu server
+ * tokenu odmítne. Třetí jsou DIMENZE KONCEPTU vydané a přijaté faktury
+ * (set_invoice_dimensions, set_purchase_invoice_dimensions): koncept nemá
+ * v deníku nic, co by se přerazítkovalo.
+ *
+ * Storno ani zrušení storna ZAÚČTOVANÉ faktury (cancel_invoice, cancel_purchase_invoice,
+ * uncancel_invoice) MCP neprovede: stornovalo by nebo mazalo zápis v deníku. Odmítne
+ * ho nástroj i server (`SessionOnlyAccountingAct`). Automatické zaúčtování při
+ * vystavení a přijetí, které si firma zapnula, je volba firmy a probíhá stejně jako
+ * z aplikace.
+ *
  * E-SHOP A SKLAD JSOU NAOPAK OBOUSMĚRNÉ — katalog zboží, číselníky, ceny,
  * dodavatelé, média, sklady, skladové doklady i inventury se dají přes API
  * i zapisovat. Zápis do skladu není daňový úkon: pohyb jde vždy dohledat ve
@@ -28,6 +48,61 @@
  *                      (viz {@see confirmed}) a hlásí se jako destructiveHint.
  */
 
+import { NOT_IN_CLIENT_CATALOG } from './api-contracts.mjs';
+import { ACCOUNTING_CONTEXT_TOOLS } from './accounting-context-tools.mjs';
+import { PROPERTY_ACCOUNTING_READ_TOOLS } from './property-accounting-read-tools.mjs';
+import { PROPERTY_UNIT_LEGAL_ROLE_TOOLS } from './property-unit-legal-role-tools.mjs';
+import { NONPROFIT_RESOURCE_TOOLS } from './nonprofit-resource-tools.mjs';
+import { NONPROFIT_MEMBERSHIP_READ_TOOLS } from './nonprofit-membership-read-tools.mjs';
+import { DIMENSION_TOOLS, DIMENSION_FILTER, dimensionQuery } from './dimension-tools.mjs';
+import { AUDIT_TOOLS } from './audit-tools.mjs';
+import {
+  INVOICE_TOOLS, PAYMENT_SCHEDULE_INPUT, withPaymentSchedule, checkCreatedSchedule,
+} from './invoice-tools.mjs';
+import { PURCHASE_TOOLS } from './purchase-tools.mjs';
+import { OTHER_ITEM_TOOLS } from './other-item-tools.mjs';
+import {
+  CONFIRM, DOCUMENT_ENTITY_TYPES, PAYMENT_METHODS, PAYMENT_METHOD_HELP, changed, confirmed, merged,
+  nullIfEmpty, requireConfirm, seg,
+} from './tool-shared.mjs';
+import { FILE_TOOLS } from './file-tools.mjs';
+import { BANK_TOOLS } from './bank-tools.mjs';
+import { CLIENT_TOOLS } from './client-tools.mjs';
+import { ACCOUNTING_READ_TOOLS } from './accounting-read-tools.mjs';
+// Faktury: číselníky a dimenze konceptu (track mcp-fix).
+import { CODEBOOK_TOOLS } from './codebook-tools.mjs';
+import { DOCUMENT_DIMENSION_TOOLS } from './document-dimension-tools.mjs';
+
+import { API_INVOICES_TOOLS } from './invoices-api-tools.mjs';
+
+import { API_BANK_TOOLS } from './bank-api-tools.mjs';
+
+import { API_PURCHASE_TOOLS } from './purchase-api-tools.mjs';
+
+
+
+import { API_DOCUMENTS_TOOLS } from './documents-api-tools.mjs';
+
+import { API_LOGBOOK_TOOLS } from './logbook-api-tools.mjs';
+
+import { API_ACCOUNTING_TOOLS } from './accounting-api-tools.mjs';
+
+import { API_ASSETS_TOOLS } from './assets-api-tools.mjs';
+
+import { API_REPORTS_TOOLS } from './reports-api-tools.mjs';
+
+import { API_OTHER_ITEMS_TOOLS } from './other-items-api-tools.mjs';
+
+import { API_CODEBOOKS_TOOLS } from './codebooks-api-tools.mjs';
+
+import { API_SUPPLIERS_TOOLS } from './suppliers-api-tools.mjs';
+
+import { API_PROPERTY_TOOLS } from './property-api-tools.mjs';
+
+import { API_NONPROFIT_TOOLS } from './nonprofit-api-tools.mjs';
+
+import { API_STOCK_TOOLS } from './stock-api-tools.mjs';
+
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 const int = (description, extra = {}) => ({ type: 'integer', description, ...extra });
 const num = (description, extra = {}) => ({ type: 'number', description, ...extra });
@@ -40,6 +115,20 @@ const schema = (properties = {}, required = []) => ({
   required,
   additionalProperties: false,
 });
+
+const ACCOUNT_CODE_RE = /^[0-9A-Za-z.]{3,10}$/;
+
+/**
+ * Syntetický účet, pod který analytika patří: 378.800 → 378, 378800 → 378.
+ * Server bere `parent_code` doslova a neexistující rodič vrátí 404.
+ */
+function analyticParentCode(a) {
+  if (a.parent_code !== undefined) return a.parent_code;
+  const code = String(a.account_code ?? '');
+  if (code.includes('.')) return code.slice(0, code.indexOf('.'));
+  if (/^\d{4,}$/.test(code)) return code.slice(0, 3);
+  throw new Error('NEPROVEDENO: z čísla účtu nejde poznat syntetický účet; zadej `parent_code`, např. 378.');
+}
 
 const PAGING = {
   page: int('Stránka, od 1.', { minimum: 1 }),
@@ -56,49 +145,8 @@ const WINDOW = {
 // Pojistka nevratných operací
 // ────────────────────────────────────────────────────────────────────────────
 
-/**
- * Potvrzovací parametr pro mazání a další nevratné kroky.
- *
- * Zavedeno kvůli tomu, že katalog e-shopu je poprvé zapisovatelný z jazykového
- * modelu. Model si dokáže domyslet, že „ukliď staré štítky" znamená mazání,
- * ale nemá jak vědět, co na štítku visí. Vzor je stejný jako u `allow_duplicate`
- * v `create_client`: bez výslovného souhlasu se operace neprovede.
- */
-const CONFIRM = bool(
-  'Potvrzení nevratné operace. Bez `true` se NIC nesmaže — nástroj jen vrátí, '
-  + 'čeho by se změna týkala. Ten výpis ukaž uživateli a zavolej nástroj znovu '
-  + 's `confirm: true` teprve po jeho souhlasu.',
-);
-
-/**
- * Bez potvrzení operaci zastaví a místo provedení vrátí, čeho se týká.
- *
- * @param {string} action co by se stalo, např. „Smazat se má kategorie"
- * @param {string} label  konkrétní záznam, ať uživatel nevidí jen číslo
- */
-function requireConfirm(a, action, label) {
-  if (a.confirm === true) return;
-  throw new Error(
-    `NEPROVEDENO — chybí potvrzení. ${action}: ${label}.\n`
-    + 'Operace je nevratná. Ukaž to uživateli a teprve po jeho souhlasu zavolej '
-    + 'nástroj znovu s `confirm: true`.',
-  );
-}
-
-/**
- * Načte dotčený záznam a bez potvrzení ho vrátí jako náhled místo provedení.
- *
- * První volání tak funguje jako suchý běh: uživatel vidí konkrétní záznam
- * z databáze, ne jen agentův odhad, co se asi smaže. Zároveň se tím ověří,
- * že záznam vůbec existuje a patří téhle firmě.
- *
- * @param {(row: any) => string} label krátký popis záznamu do hlášky
- */
-async function confirmed(c, a, tool, { path, action, label }) {
-  const current = await c.get(path, null, tool);
-  requireConfirm(a, action, label(current));
-  return current;
-}
+// CONFIRM, requireConfirm, confirmed, changed a merged žijí v tool-shared.mjs,
+// aby je mohly sdílet i doménové katalogy bez cyklického importu.
 
 /** Popisek záznamu do potvrzovací hlášky — kód a název tak, jak je vidí uživatel. */
 const nameOf = (row, fallbackId) => {
@@ -107,24 +155,6 @@ const nameOf = (row, fallbackId) => {
   const text = [code, name].filter(Boolean).join(' — ');
   return text || `#${row?.id ?? fallbackId ?? '?'}`;
 };
-
-/**
- * Tělo požadavku jen z předaných parametrů.
- *
- * Zdroje e-shopu a skladu dělají partial update (chybějící klíč = beze změny),
- * takže posílat `undefined` klíče by znamenalo rozdíl mezi „neměň" a „vynuluj"
- * setřít — a model, který chce upravit jen název, by tiše smazal EAN.
- */
-const changed = (a, keys) => Object.fromEntries(
-  keys.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]),
-);
-
-/** Složí úplný PUT payload: zadané hodnoty mají přednost, ostatní se převezmou. */
-const merged = (current, a, keys) => Object.fromEntries(
-  keys
-    .filter((k) => a[k] !== undefined || current?.[k] !== undefined)
-    .map((k) => [k, a[k] !== undefined ? a[k] : current[k]]),
-);
 
 const PROJECT_FIELDS = [
   'client_id', 'name', 'status', 'currency_id', 'hourly_rate', 'payment_due_days',
@@ -262,13 +292,13 @@ async function resolveHourlyRate(client, { projectId, clientId }, tool) {
   const source = [];
 
   if (projectId) {
-    const project = await client.get(`/projects/${projectId}`, null, tool);
+    const project = await client.get(`/projects/${seg(projectId)}`, null, tool);
     const rate = Number(project?.hourly_rate ?? 0);
     if (rate > 0) return { rate, from: `zakázka „${project.name ?? projectId}"` };
     source.push('zakázka nemá sazbu');
   }
   if (clientId) {
-    const c = await client.get(`/clients/${clientId}`, null, tool);
+    const c = await client.get(`/clients/${seg(clientId)}`, null, tool);
     const rate = Number(c?.hourly_rate ?? 0);
     if (rate > 0) return { rate, from: `odběratel „${c.company_name ?? clientId}"` };
     source.push('odběratel nemá sazbu');
@@ -332,7 +362,7 @@ async function resolveDraftInvoice(client, args, tool) {
     clientId = found[0].id;
   }
 
-  // Výkaz jde uložit jen do konceptu — vystavený doklad je uzamčený.
+  // Výkaz i položky jde měnit jen u konceptu — vystavený doklad je uzamčený.
   const grouped = await client.get('/invoices', {
     per_page: 200,
     filter: { status: 'draft', client_id: clientId, project_id: projectId },
@@ -341,7 +371,7 @@ async function resolveDraftInvoice(client, args, tool) {
   const drafts = rows(grouped).flatMap((g) => g.invoices ?? [g]);
   if (drafts.length === 0) {
     throw new Error(
-      `Pro „${needle}" není žádný koncept faktury, do kterého by šlo výkaz zapsat. `
+      `Pro „${needle}" není žádný koncept faktury, který by šlo upravit. `
       + 'Založte koncept v aplikaci, nebo použijte `create_invoice`.',
     );
   }
@@ -356,7 +386,265 @@ async function resolveDraftInvoice(client, args, tool) {
   return { invoiceId: Number(drafts[0].id), projectId, clientId };
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Úprava konceptu faktury
+//
+// PUT /invoices/{id} přepisuje sloupce hlavičky tím, co přijde (chybějící pole
+// by vynuloval nebo nahradil výchozí hodnotou odběratele), a položky nahrazuje
+// celé (DELETE + INSERT). Nástroje proto vždy posílají kompletní hlavičku
+// a všechny položky sloučené ze současného stavu, stejně jako editor v aplikaci.
+// ────────────────────────────────────────────────────────────────────────────
+
+/** Pole hlavičky, která editor posílá zpět; bez nich by je PUT přepsal. */
+const INVOICE_HEADER_FIELDS = [
+  'invoice_type', 'client_id', 'project_id', 'issue_date', 'tax_date', 'due_date',
+  'currency_id', 'reverse_charge', 'is_simplified', 'price_level_id', 'prices_include_vat',
+  'income_tax_exempt', 'income_tax_exempt_reason', 'language', 'supplier_order_number',
+  'payment_variable_symbol', 'note_above_items', 'note_below_items', 'advance_paid_amount',
+  'discount_percent', 'payment_method', 'rounding_mode', 'auto_send_reminders', 'varsymbol',
+  'vat_classification_code', 'revenue_category', 'revenue_category_id', 'calendar_contract_ref',
+];
+
+/**
+ * Změna některého z těchto polí mění daňové zařazení řádků (tuzemsko / EU / OSS,
+ * přenesená povinnost, rok sazby). Klasifikaci a OSS sloupce položek pak musí
+ * server odvodit znovu, jinak by na dokladu zůstaly kódy pro starý stav.
+ */
+const INVOICE_TAX_CONTEXT = ['invoice_type', 'client_id', 'issue_date', 'tax_date', 'reverse_charge'];
+
+const INVOICE_ITEM_OSS_FIELDS = [
+  'oss_applicable', 'oss_consumer_country', 'oss_rate_type', 'oss_supply_type',
+  'oss_exchange_rate', 'oss_exchange_rate_date', 'oss_taxable_amount_return',
+  'oss_vat_amount_return', 'oss_original_period', 'oss_needs_manual_review',
+];
+
+/**
+ * Všechna pole řádku, která server při náhradě položek přijímá (`InvoiceRepository::replaceItems`,
+ * DELETE + INSERT). Co tu chybí, to úprava konceptu přes MCP na řádku smaže. Ceníková cena
+ * (`list_unit_price`) jde zpět i po změně ceny, procento slevy dopočítá server. `id` řádku
+ * server neukládá, ale páruje podle něj vazbu na výkaz práce a výběr sériových čísel.
+ *
+ * Úplnost hlídá test `item-field-coverage.test.mjs` proti sloupcům `invoice_items`
+ * v `db/schema.snapshot.json`: nový sloupec tabulky test shodí, dokud ho někdo nepřidá
+ * sem, nebo vědomě mezi sloupce, které dopočítává server.
+ */
+export const INVOICE_ITEM_FIELDS = [
+  'id', 'item_kind', 'description', 'quantity', 'duration_minutes', 'unit', 'unit_price_without_vat',
+  'list_unit_price', 'manual_price', 'vat_rate_id', 'order_index', 'vat_classification_code',
+  'stock_item_id', 'warehouse_id', 'small_asset_id', 'asset_id', 'accrual_from', 'accrual_to',
+  'tracking_allocations', 'revenue_account_code', 'counter_account_code', 'posting_rule_key',
+  'seller_item_code', 'linked_work_report_id', 'work_report_billing_key', 'advance_invoice_id', ...INVOICE_ITEM_OSS_FIELDS,
+  // Řádek recyklačního příspěvku: typ, vazba na řádek zboží a snímek sazby (migrace 2408).
+  'fee_type_id', 'parent_item_id', 'fee_rate_basis', 'fee_weight_kg', 'fee_rate', 'fee_rate_currency', 'fee_exchange_rate',
+];
+
+/**
+ * Účetní a daňová pole položky vydané faktury, která jde zadat nebo změnit. Účet položky
+ * ověří server proti osnově firmy (`ProductPostingDefaults::validateIssuedItemAccount`).
+ */
+const INVOICE_ITEM_ACCOUNTING = {
+  revenue_account_code: str(
+    'Účet položky (Dal), typicky výnos 6xx, u přefakturace i rozvahový nebo nákladový. Bez zadání '
+    + 'se vezme účet zboží, kategorie nebo předkontace dokladu. Seznam účtů vrátí `chart_of_accounts`.',
+    { maxLength: 10 },
+  ),
+  counter_account_code: str(
+    'Protiúčet řádku (MD), pohledávka, typicky 311. Na jednom dokladu smí být jen jeden protiúčet.',
+    { maxLength: 10 },
+  ),
+  posting_rule_key: str('Předkontace řádku: `key` z `list_posting_rules`. Doplní účty, které řádek sám nemá.', { maxLength: 64 }),
+  vat_classification_code: str(
+    'Kód členění pro přiznání DPH a kontrolní hlášení: `code` z `list_vat_classifications` (strana `sales`), '
+    + 'např. 1m (prodej dlouhodobého majetku) nebo 26 (vývoz). Zadávej jen na výslovný pokyn; bez něj ho '
+    + 'server odvodí ze sazby, odběratele a přenesené povinnosti.',
+  ),
+};
+const INVOICE_ITEM_ACCOUNTING_KEYS = Object.keys(INVOICE_ITEM_ACCOUNTING);
+
+/** Slevové řádky generuje server z `discount_percent`; zpět se neposílají. */
+const isDiscountRow = (item) => (item?.item_kind ?? 'standard') === 'discount';
+
+/** Textový řádek (`item_kind: "text"`) nese jen popis, bez částky. */
+const isTextRow = (item) => item?.item_kind === 'text';
+
+/** Položky dokladu bez systémových slevových řádků, v pořadí jako na dokladu. */
+export const invoiceLines = (invoice) => (invoice?.items ?? []).filter((item) => !isDiscountRow(item));
+
+/** Načte doklad a ověří, že je to koncept; vystavený se opravuje jinak. */
+export async function loadDraftInvoice(c, invoiceId, tool) {
+  const invoice = await c.get(`/invoices/${seg(invoiceId)}`, null, tool);
+  if (invoice?.status !== 'draft') {
+    throw new Error(
+      `Faktura #${invoiceId}${invoice?.varsymbol ? ` (${invoice.varsymbol})` : ''} není koncept `
+      + `(stav „${invoice?.status ?? '?'}"), proto ji nelze upravit. Vystavený doklad se opravuje `
+      + 'opravným daňovým dokladem (dobropisem), nebo se stornuje: `cancel_invoice`.',
+    );
+  }
+  return invoice;
+}
+
+/**
+ * Řádek tak, jak ho vrátil server, připravený k odeslání zpět.
+ *
+ * Nezměněné řádky si nesou všechna skrytá pole (časové rozlišení, sklad, majetek,
+ * OSS, pořadí). `rederive` je zahodí jen tam, kde by po změně sazby nebo daňového
+ * kontextu hlavičky lhala; server je pak dopočítá stejně jako u nové položky.
+ */
+export function lineForPut(item, { rederive = false } = {}) {
+  const out = {};
+  for (const key of INVOICE_ITEM_FIELDS) {
+    if (item[key] !== undefined) out[key] = item[key];
+  }
+  if (rederive) {
+    delete out.vat_classification_code;
+    for (const key of INVOICE_ITEM_OSS_FIELDS) delete out[key];
+  }
+  return out;
+}
+
+/**
+ * Najde řádek podle `item_id`, nebo podle pořadí (1 = první položka, slevové
+ * řádky se nepočítají). Pořadí odpovídá tomu, jak položky vidí uživatel.
+ */
+function pickInvoiceLine(lines, a) {
+  if (a.item_id !== undefined) {
+    const index = lines.findIndex((item) => Number(item.id) === Number(a.item_id));
+    if (index < 0) throw new Error(`Položka #${a.item_id} na dokladu není.`);
+    return index;
+  }
+  if (a.row !== undefined) {
+    const row = Number(a.row);
+    if (!(row >= 1 && row <= lines.length)) {
+      throw new Error(`Doklad má ${lines.length} položek, položka ${a.row} neexistuje.`);
+    }
+    return row - 1;
+  }
+  throw new Error('Zadejte `item_id`, nebo pořadí položky `row` (od 1). Obojí vrátí `get_invoice`.');
+}
+
+/**
+ * Kompletní PUT payload konceptu: hlavička ze současného stavu přebitá změnami
+ * a celý seznam položek. Měna se mění kódem (`currency`), server k ní načte kurz.
+ *
+ * Odvozené hodnoty hlavičky se po změně vstupu neposílají, jinak by uložená
+ * hodnota přebila přepočet: kód členění DPH hlavičky po změně daňového kontextu
+ * (`rederive`, server ho odvodí znovu, `UpdateInvoiceAction::mergeStoredHeader`)
+ * a starý text kategorie tržby po změně `revenue_category_id`.
+ */
+export function draftPayload(invoice, changes, lines, { rederive = false } = {}) {
+  const header = merged(invoice, changes, INVOICE_HEADER_FIELDS);
+  if (changes.currency !== undefined) {
+    // Explicitní null: server pak měnu dohledá podle kódu (InvoiceDefaults) místo toho,
+    // aby doplnil uloženou (`UpdateInvoiceAction::mergeStoredHeader`); bez něj byla změna měny tichý no-op.
+    header.currency_id = null;
+    header.currency = changes.currency;
+  }
+  if (rederive && changes.vat_classification_code === undefined) delete header.vat_classification_code;
+  if (changes.revenue_category_id !== undefined) delete header.revenue_category;
+  for (const key of INVOICE_OPTIONAL_HEADER_FIELDS) {
+    if (changes[key] !== undefined) header[key] = changes[key];
+  }
+  return { ...header, items: lines };
+}
+
+/**
+ * Sloupce hlavičky, které server zapisuje jen s klíčem v těle a jinak je nechá být.
+ * Posílají se proto jen při změně.
+ */
+const INVOICE_OPTIONAL_HEADER_FIELDS = [
+  'exchange_rate', 'number_series_id', 'branding_profile_id', 'cash_register_id', 'hide_customer_on_pdf',
+];
+
+/**
+ * Pole hlavičky vydané faktury společná pro `create_invoice` a `update_invoice`.
+ * Číselníky k ID: `list_number_series`, `list_price_levels`, `list_cash_registers`,
+ * `list_branding_profiles`, `list_revenue_categories`, `list_vat_classifications`.
+ */
+const INVOICE_HEADER_INPUT = {
+  payment_method: str(PAYMENT_METHOD_HELP, { enum: PAYMENT_METHODS }),
+  cash_register_id: int(
+    'Jen `payment_method: "cash"`: pokladna (`list_cash_registers`), do které se platba inkasuje. Po vystavení '
+    + 'z ní vznikne příjmový pokladní doklad. 0 volbu zruší.',
+    { minimum: 0 },
+  ),
+  number_series_id: int(
+    'Číselná řada dokladu (`list_number_series` s `document: "invoices"`). Bez zadání výchozí řada; '
+    + 'číslo se přidělí při vystavení.',
+    { minimum: 1 },
+  ),
+  price_level_id: int('Cenová hladina dokladu (`list_price_levels`). 0 = hladina odběratele.', { minimum: 0 }),
+  branding_profile_id: int(
+    'Brandingový profil (logo, hlavička, bankovní účet na PDF), `list_branding_profiles`. 0 = výchozí identita firmy.',
+    { minimum: 0 },
+  ),
+  is_simplified: bool('Zjednodušený daňový doklad (§ 30 ZDPH, do 10 000 Kč s DPH). U nového nemusí mít odběratele.'),
+  hide_customer_on_pdf: bool('Nevypisovat odběratele na PDF (jen u zjednodušeného dokladu).'),
+  rounding_mode: str(
+    'Zaokrouhlení celkové částky: `auto` = na koruny jen u hotovosti, `none` = bez zaokrouhlení, '
+    + '`whole_czk` = na celé koruny kromě platby kartou, `whole_czk_card` = na celé koruny i u karty.',
+    { enum: ['auto', 'none', 'whole_czk', 'whole_czk_card'] },
+  ),
+  vat_classification_code: str(
+    'Kód členění DPH hlavičky (`list_vat_classifications`, strana `sales`). Jen na výslovný pokyn; '
+    + 'bez něj ho server odvodí z položek, odběratele a přenesené povinnosti.',
+  ),
+  auto_send_reminders: bool('Posílat k dokladu automatické upomínky po splatnosti.'),
+  income_tax_exempt: bool('Příjem osvobozený od daně z příjmů (nezahrne se do základu daně).'),
+  income_tax_exempt_reason: str('Důvod osvobození, např. paragraf zákona.', { maxLength: 255 }),
+  supplier_order_number: str('Číslo objednávky odběratele.', { maxLength: 100 }),
+  payment_variable_symbol: str('Variabilní symbol pro platbu, liší-li se od čísla dokladu (jen číslice).', { maxLength: 10 }),
+  note_above_items: str('Poznámka nad položkami.'),
+  retention_mode: str(
+    'Pozastávka, jen u faktury (`invoice_type: "invoice"`) a jen na výslovný pokyn: `percent` = procento '
+    + 'z Celkem s DPH, `amount` = pevná částka, `none` pozastávku odebere. Nemění základ, DPH ani součty; '
+    + 'PDF ukáže „K úhradě nyní" a QR platba je jen na tuto část. Musí být kladná a menší než částka k úhradě.',
+    { enum: ['percent', 'amount', 'none'] },
+  ),
+  retention_percent: num('Procento pozastávky pro `retention_mode: "percent"`.', { exclusiveMinimum: 0, exclusiveMaximum: 100 }),
+  retention_amount: num('Pevná pozastávka v měně dokladu pro `retention_mode: "amount"`.', { exclusiveMinimum: 0 }),
+  retention_due_date: str('Splatnost pozastávky (RRRR-MM-DD), nejdříve splatnost dokladu. Prázdný text = do dokončení díla.'),
+  retention_note: str('Poznámka k pozastávce na PDF, např. odkaz na smlouvu.', { maxLength: 255 }),
+};
+const INVOICE_HEADER_INPUT_KEYS = Object.keys(INVOICE_HEADER_INPUT);
+
+/** Pozastávka: `none` a prázdné texty znamenají pro server null. */
+function retentionNulls(body) {
+  if (body.retention_mode === 'none') body.retention_mode = null;
+  for (const key of ['retention_due_date', 'retention_note']) {
+    if (body[key] === '') body[key] = null;
+  }
+  return body;
+}
+
+/** Nula v ID číselníku znamená „bez volby"; server čeká null. */
+function zeroIdsToNull(body) {
+  for (const key of ['project_id', 'revenue_category_id', 'price_level_id', 'branding_profile_id', 'cash_register_id']) {
+    if (body[key] === 0) body[key] = null;
+  }
+  return body;
+}
+
+/** Hotovostní pokladna bez platby v hotovosti by nikdy nic nezaúčtovala. */
+function checkCashRegister(paymentMethod, cashRegisterId) {
+  if (cashRegisterId != null && cashRegisterId !== 0 && paymentMethod !== 'cash') {
+    throw new Error('Pokladna (`cash_register_id`) patří jen k platbě v hotovosti (`payment_method: "cash"`).');
+  }
+}
+
+/** Výsledek úpravy: co se změnilo a doklad tak, jak ho po uložení vrátil server. */
+export const draftResult = (invoiceId, summary, saved) => ({ invoice_id: invoiceId, ...summary, invoice: saved });
+
 /** Název výkazu podle období dokladu — stejný tvar, jaký nabízí aplikace. */
+function workReportLine(item) {
+  return {
+    description: item.description,
+    work_date: item.work_date ?? null,
+    hours: Number(item.hours),
+    rate: Number(item.rate),
+    ...(item.duration_minutes == null ? {} : { duration_minutes: Number(item.duration_minutes) }),
+  };
+}
+
 function defaultReportTitle(invoice) {
   const period = String(invoice?.tax_date || invoice?.issue_date || '').slice(0, 7);
   return period ? `Výkaz práce ${period}` : 'Výkaz práce';
@@ -448,11 +736,62 @@ const STOCK_DOC_LINES = arrayOf(
     qty: num('Množství v měrné jednotce karty. Vždy kladné, směr pohybu určuje `doc_type`.', { exclusiveMinimum: 0 }),
     unit_cost: num('Pořizovací cena za MJ bez DPH. Jen u příjemky (`receipt`) — u výdeje a převodky si ji doplní zaúčtování.'),
     extra_cost: num('Vedlejší pořizovací náklady rozpočítané na řádek (doprava, clo). Jen u příjemky.'),
-    note: str('Poznámka k řádku.'),
+    fill_intrastat: {
+      type: 'boolean',
+      description: 'Po zaúčtování doplní na kartu chybějící kód KN8 a zemi původu ze zdrojového řádku přijaté faktury. Nastavení vyžaduje právo upravovat skladové karty.',
+    },
+    note: str('Poznámka k řádku.', { type: ['string', 'null'] }),
+    source_description: str('Popis ze zdrojového dokladu.', { type: ['string', 'null'] }),
+    source_qty: num('Množství ze zdrojového dokladu.', { type: ['number', 'null'], exclusiveMinimum: 0 }),
+    tracking_allocations: arrayOf('Rozdělení množství mezi šarže, sériová čísla a skladové lokace.', {
+      quantity: num('Množství v alokaci.', { exclusiveMinimum: 0 }),
+      stock_tracking_unit_id: int('ID existující šarže nebo sériového kusu.', { type: ['integer', 'null'], minimum: 1 }),
+      unit_code: str('Kód měrné jednotky alokace.', { maxLength: 20 }),
+      serial_number: str('Sériové číslo.', { type: ['string', 'null'], maxLength: 184 }),
+      lot_code: str('Kód šarže.', { type: ['string', 'null'], maxLength: 100 }),
+      expires_on: str('Datum expirace.', { type: ['string', 'null'], format: 'date' }),
+      location_id: int('Zdrojová lokace.', { type: ['integer', 'null'], minimum: 1 }),
+      location_to_id: int('Cílová lokace.', { type: ['integer', 'null'], minimum: 1 }),
+    }, ['quantity'], { maxItems: 10000 }),
+    invoice_item_id: int('ID zdrojového řádku vydané faktury.', { type: ['integer', 'null'], minimum: 1 }),
+    purchase_order_line_id: int('ID řádku nákupní objednávky, ke kterému se příjem počítá.', { type: ['integer', 'null'], minimum: 1 }),
+    purchase_invoice_item_id: int('ID zdrojového řádku přijaté faktury, ze kterého příjemka vznikla.', { type: ['integer', 'null'], minimum: 1 }),
+    remember_seller_code: {
+      type: 'boolean',
+      description: 'Po zaúčtování uloží ke kartě dodavatelský kód ze zdrojového řádku přijaté faktury a odebere ho z ostatních karet téhož dodavatele. Nastavení vyžaduje právo upravovat skladové karty.',
+    },
   },
   ['stock_item_id', 'qty'],
   { minItems: 1 },
 );
+
+const STOCK_DOC_LINE_FIELDS = Object.keys(STOCK_DOC_LINES.items.properties);
+const STOCK_DOC_SOURCE_FIELDS = [
+  'invoice_item_id', 'purchase_invoice_item_id', 'purchase_order_line_id', 'source_description', 'source_qty',
+];
+
+function mergeStockDocumentLines(current, proposed) {
+  if (!Array.isArray(current)) throw new Error('Detail skladového dokladu neobsahuje řádky. Změna se neprovedla.');
+  const byId = new Map(current.map((line) => [line.id, line]));
+  const seen = new Set();
+  const lines = proposed.map(({ id, ...input }) => {
+    if (id === undefined) return input;
+    const stored = byId.get(id);
+    if (!stored || seen.has(id)) throw new Error(`Řádek #${id} na dokladu chybí nebo byl zadán vícekrát. Načtěte znovu get_stock_document.`);
+    if (stored.stock_item_id !== input.stock_item_id) {
+      throw new Error(`Řádek #${id} patří k jiné skladové kartě. Pro novou kartu zadejte nový řádek bez ID.`);
+    }
+    seen.add(id);
+    return merged(stored, input, STOCK_DOC_LINE_FIELDS);
+  });
+  for (const line of current) {
+    if (seen.has(line.id)) continue;
+    if (line.tracking_allocations?.length || STOCK_DOC_SOURCE_FIELDS.some((key) => line[key] != null)) {
+      throw new Error(`Chybí řádek #${line.id}, který má zdrojovou vazbu nebo alokaci. Zahrňte jej s původním ID z get_stock_document.`);
+    }
+  }
+  return lines;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Číselníky e-shopu
@@ -478,6 +817,8 @@ function codebookTools({ names, titles, descriptions, path, fields, required, li
   return [
     {
       name: names.list,
+      api: false,
+      apiReason: NOT_IN_CLIENT_CATALOG,
       title: titles.list,
       description: descriptions.list,
       inputSchema: schema({
@@ -489,14 +830,18 @@ function codebookTools({ names, titles, descriptions, path, fields, required, li
     },
     {
       name: names.get,
+      api: false,
+      apiReason: NOT_IN_CLIENT_CATALOG,
       title: titles.get,
       description: descriptions.get,
       inputSchema: schema({ id: idField }, ['id']),
       write: false,
-      run: (c, a, tool) => c.get(`${path}/${a.id}`, null, tool),
+      run: (c, a, tool) => c.get(`${path}/${seg(a.id)}`, null, tool),
     },
     {
       name: names.create,
+      api: false,
+      apiReason: NOT_IN_CLIENT_CATALOG,
       title: titles.create,
       description: descriptions.create,
       inputSchema: schema(fields, required),
@@ -505,21 +850,25 @@ function codebookTools({ names, titles, descriptions, path, fields, required, li
     },
     {
       name: names.update,
+      api: false,
+      apiReason: NOT_IN_CLIENT_CATALOG,
       title: titles.update,
       description: descriptions.update,
       inputSchema: schema({ id: idField, ...fields }, ['id']),
       write: true,
-      run: (c, a, tool) => c.put(`${path}/${a.id}`, changed(a, Object.keys(fields)), tool),
+      run: (c, a, tool) => c.put(`${path}/${seg(a.id)}`, changed(a, Object.keys(fields)), tool),
     },
     {
       name: names.delete,
+      api: false,
+      apiReason: NOT_IN_CLIENT_CATALOG,
       title: titles.delete,
       description: descriptions.delete,
       inputSchema: schema({ id: idField, confirm: CONFIRM }, ['id']),
       write: true,
       destructive: true,
       run: async (c, a, tool) => {
-        const target = `${path}/${a.id}`;
+        const target = `${path}/${seg(a.id)}`;
         const was = await confirmed(c, a, tool, {
           path: target,
           action: descriptions.deleteAction,
@@ -532,11 +881,45 @@ function codebookTools({ names, titles, descriptions, path, fields, required, li
 }
 
 export const TOOLS = [
+  ...ACCOUNTING_CONTEXT_TOOLS,
+  ...PROPERTY_ACCOUNTING_READ_TOOLS,
+  ...PROPERTY_UNIT_LEGAL_ROLE_TOOLS,
+  ...NONPROFIT_RESOURCE_TOOLS,
+  ...NONPROFIT_MEMBERSHIP_READ_TOOLS,
+  ...DIMENSION_TOOLS,
+  ...AUDIT_TOOLS,
+  ...INVOICE_TOOLS,
+  ...PURCHASE_TOOLS,
+  ...OTHER_ITEM_TOOLS,
+  ...FILE_TOOLS,
+  // Banka, karta partnera, dokumenty a čtení účetnictví mimo faktury (rozšíření katalogu).
+  ...BANK_TOOLS,
+  ...CLIENT_TOOLS,
+  ...ACCOUNTING_READ_TOOLS,
+  ...CODEBOOK_TOOLS,
+  ...DOCUMENT_DIMENSION_TOOLS,
+  ...API_STOCK_TOOLS,
+  ...API_NONPROFIT_TOOLS,
+  ...API_PROPERTY_TOOLS,
+  ...API_SUPPLIERS_TOOLS,
+  ...API_CODEBOOKS_TOOLS,
+  ...API_OTHER_ITEMS_TOOLS,
+  ...API_REPORTS_TOOLS,
+  ...API_ASSETS_TOOLS,
+  ...API_ACCOUNTING_TOOLS,
+  ...API_LOGBOOK_TOOLS,
+  ...API_DOCUMENTS_TOOLS,
+  ...API_PURCHASE_TOOLS,
+  ...API_BANK_TOOLS,
+  ...API_INVOICES_TOOLS,
   // ──────────────────────────────────────────────────────────────────────────
   // Diagnostika
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'whoami',
+    api: [
+      ['GET', '/api/auth/api-me'],
+    ],
     title: 'Ověření připojení',
     description:
       'Ověří API token a vrátí, pod jakým uživatelem, rolí a firmou (supplier) se volá '
@@ -548,10 +931,14 @@ export const TOOLS = [
   },
   {
     name: 'list_suppliers',
+    api: [
+      ['GET', '/api/suppliers'],
+    ],
     title: 'Seznam firem',
     description:
-      'Firmy (supplier), ke kterým má token přístup. Když je token vázaný na jednu firmu, '
-      + 'vrátí jen ji. ID použij v proměnné MYUCTO_SUPPLIER_ID, pokud chceš pracovat s jinou firmou.',
+      'Firmy (supplier), ke kterým má uživatel aktuálně přístup. Starší token vázaný '
+      + 'na jednu firmu vrátí jen ji. U vzdáleného MCP použij ID jako supplier_id v dalších nástrojích; '
+      + 'u lokálního .mjs lze nastavit MYUCTO_SUPPLIER_ID.',
     inputSchema: schema(),
     write: false,
     run: (c, _a, tool) => c.get('/suppliers', null, tool),
@@ -562,6 +949,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_payroll_people',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam zaměstnanců',
     description:
       'Najde zaměstnance a vrátí lehký přehled jejich pracovních vztahů. '
@@ -582,13 +971,17 @@ export const TOOLS = [
   },
   {
     name: 'create_payroll_person',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit zaměstnance',
     description:
       'Založí osobu i její první pracovní vztah. Slouží k onboardingu z jiné '
       + 'agendy — z personálního systému, z docházky, ze skriptu. Nová osoba do '
       + 'mzdy sama nevstoupí: mzdový běh, schválení a podání zůstávají jen pro '
       + 'webové rozhraní. `monthly_gross` je v KORUNÁCH, na rozdíl od '
-      + '`change_payroll_salary`, které pracuje v haléřích.',
+      + '`change_payroll_salary`, které pracuje v haléřích. Bez výslovného režimu zůstává '
+      + '`remuneration_type` NULL (dosavadní chování); nástroj režim nemění. Hodinové '
+      + 'podmínky se nastavují na kartě pracovního vztahu ve webu.',
     inputSchema: schema({
       full_name: str('Celé jméno tak, jak má být na mzdových dokladech.', { minLength: 2, maxLength: 200 }),
       first_name: str('Křestní jméno; bez něj se odvodí z `full_name`.', { maxLength: 100 }),
@@ -619,22 +1012,32 @@ export const TOOLS = [
   },
   {
     name: 'get_payroll_person',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail zaměstnance a sjednané mzdy',
     description:
       'Vrátí osobu a všechny pracovní vztahy. `monthly_gross_minor` je aktuálně '
-      + 'sjednaná měsíční hrubá mzda v haléřích; `terms` obsahují její historické podmínky.',
+      + 'sjednaná měsíční hrubá mzda v haléřích; u hodinového vztahu je NULL. `terms` '
+      + 'obsahují historii, `remuneration_type` NULL/monthly/hourly (NULL zachovává dosavadní '
+      + 'chování), `hourly_rate_minor` a druh podkladu `remuneration_basis_kind` s označením '
+      + '`remuneration_basis`. Sjednaná sazba je oddělená od průměrného a pravděpodobného '
+      + 'hodinového výdělku; ze sazby ani úvazku se měsíční mzda neodvozuje.',
     inputSchema: schema({ employee_id: int('ID zaměstnance.') }, ['employee_id']),
     write: false,
-    run: (c, a, tool) => c.get(`/payroll/people/${a.employee_id}`, null, tool),
+    run: (c, a, tool) => c.get(`/payroll/people/${seg(a.employee_id)}`, null, tool),
   },
   {
     name: 'change_payroll_salary',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Změnit sjednanou mzdu',
     description:
       'Změní měsíční hrubou mzdu pracovního vztahu. `new_terms` založí novou verzi '
       + 'od `effective_from`, takže starší období zachovají původní mzdu. `correction` opraví '
       + 'chybnou částku v aktuální verzi bez změny účinnosti; server ji odmítne, pokud už byla '
-      + 'verze použita ve mzdovém běhu. Nástroj nesmí měnit ostatní pracovní podmínky.',
+      + 'verze použita ve mzdovém běhu. U hodinového vztahu nástroj změnu měsíční mzdy '
+      + 'odmítne; sazbu upravte na kartě vztahu. NULL režim zachová dosavadní chování. '
+      + 'Nástroj nesmí měnit režim odměňování ani ostatní pracovní podmínky.',
     inputSchema: schema({
       employee_id: int('ID zaměstnance.'),
       employment_id: int('ID pracovního vztahu, jehož mzda se mění.'),
@@ -647,8 +1050,11 @@ export const TOOLS = [
     }, ['employee_id', 'employment_id', 'change_kind', 'monthly_gross_minor', 'reason']),
     write: true,
     run: async (c, a, tool) => {
-      const detail = await c.get(`/payroll/people/${a.employee_id}`, null, tool);
+      const detail = await c.get(`/payroll/people/${seg(a.employee_id)}`, null, tool);
       const employment = payrollEmploymentFrom(detail, a.employment_id);
+      if (employment.terms?.[0]?.remuneration_type === 'hourly') {
+        throw new Error('Tento vztah má hodinové odměňování. Nástroj mění pouze měsíční mzdu; sjednanou hodinovou sazbu a podmínky upravte na kartě pracovního vztahu.');
+      }
       const body = {
         row_version: employment.row_version,
         monthly_gross_minor: a.monthly_gross_minor,
@@ -656,16 +1062,18 @@ export const TOOLS = [
       };
       if (a.change_kind === 'new_terms') {
         if (!a.effective_from) throw new Error('Pro změnu mzdy je povinné effective_from.');
-        return c.put(`/payroll/employments/${a.employment_id}/terms`, {
+        return c.put(`/payroll/employments/${seg(a.employment_id)}/terms`, {
           ...body,
           effective_from: a.effective_from,
         }, tool);
       }
-      return c.patch(`/payroll/employments/${a.employment_id}/terms/current`, body, tool);
+      return c.patch(`/payroll/employments/${seg(a.employment_id)}/terms/current`, body, tool);
     },
   },
   {
     name: 'list_payroll_components',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam mzdových složek',
     description:
       'Vrátí mzdové složky a jejich ID pro zadání odměny, srážky nebo jiného měsíčního vstupu.',
@@ -675,6 +1083,8 @@ export const TOOLS = [
   },
   {
     name: 'list_payroll_inputs',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Měsíční mzdové vstupy',
     description: 'Rozpracované, schválené i uzamčené vstupy mzdy za měsíc. Nástroj je pouze čte.',
     inputSchema: schema({
@@ -703,6 +1113,8 @@ export const TOOLS = [
   },
   {
     name: 'create_payroll_input',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zadat mzdový vstup',
     description:
       'Založí odměnu, srážku nebo jinou mzdovou složku jako koncept. ID složky zjisti přes '
@@ -733,6 +1145,8 @@ export const TOOLS = [
   },
   {
     name: 'update_payroll_input',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit mzdový vstup',
     description:
       'Upraví existující mzdový vstup ve stavu `draft`. Po schválení nebo uzamčení ho server odmítne.',
@@ -748,23 +1162,26 @@ export const TOOLS = [
       quantity_milliunits: int('Množství v tisícinách jednotky.'),
       source_kind: str('Původ vstupu.', { enum: ['manual', 'correction'] }),
       external_id: str('Volitelný idempotentní identifikátor externího systému.'),
-    }, ['id', 'row_version', 'employee_id', 'employment_id', 'component_id', 'period', 'amount_minor']),
+    }, ['id', 'row_version']),
     write: true,
-    run: (c, a, tool) => c.put(`/payroll/inputs/${a.id}`, {
+    // Vynechaný argument zůstane uložený (PUT je částečný), proto bez `?? null`.
+    run: (c, a, tool) => c.put(`/payroll/inputs/${seg(a.id)}`, {
       row_version: a.row_version,
       employee_id: a.employee_id,
       employment_id: a.employment_id,
       component_id: a.component_id,
       period: a.period,
-      source_period: a.source_period ?? null,
+      source_period: a.source_period,
       amount_minor: a.amount_minor,
-      quantity_milliunits: a.quantity_milliunits ?? null,
-      source_kind: a.source_kind ?? 'manual',
-      external_id: a.external_id ?? null,
+      quantity_milliunits: a.quantity_milliunits,
+      source_kind: a.source_kind,
+      external_id: a.external_id,
     }, tool),
   },
   {
     name: 'list_payroll_runs',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam mzdových běhů',
     description:
       'Najde mzdové běhy a jejich aktuální revize. Pouze čtení: MCP neumí běh vytvořit, '
@@ -783,6 +1200,8 @@ export const TOOLS = [
   },
   {
     name: 'get_payroll_salary_result',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Výsledek mzdy zaměstnance',
     description:
       'Vrátí vypočtený rozpad mzdy konkrétního zaměstnance. Lze zadat přímo `revision_id`, '
@@ -806,7 +1225,7 @@ export const TOOLS = [
         if (!revisionId) throw new Error(`Pro období ${a.period} není dostupná vypočtená revize mzdy.`);
       }
       const result = await c.get(
-        `/payroll/revisions/${revisionId}/net-results/${a.employee_id}`,
+        `/payroll/revisions/${seg(revisionId)}/net-results/${seg(a.employee_id)}`,
         null,
         tool,
       );
@@ -815,6 +1234,8 @@ export const TOOLS = [
   },
   {
     name: 'get_payroll_time_month',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Docházka za měsíc',
     description: 'Vrátí směny, zápisy docházky, součty a stav přesčasových limitů. Nic neschvaluje.',
     inputSchema: schema({
@@ -835,6 +1256,8 @@ export const TOOLS = [
   },
   {
     name: 'save_payroll_time_entry',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zadat docházku nebo přesčas',
     description:
       'Uloží versionovaný záznam docházky. Pro přesčas nastav `category: overtime`. '
@@ -871,6 +1294,8 @@ export const TOOLS = [
   },
   {
     name: 'list_payroll_absences',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam absencí',
     description: 'Absence, dovolené a DPN v zadaném období.',
     inputSchema: schema({
@@ -891,6 +1316,8 @@ export const TOOLS = [
   },
   {
     name: 'list_payroll_average_earnings',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Průměrné výdělky pro náhrady',
     description:
       'Vrátí snapshoty průměrného hodinového výdělku. Jejich ID je povinné pro DPN, '
@@ -901,6 +1328,8 @@ export const TOOLS = [
   },
   {
     name: 'create_payroll_absence',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zadat absenci nebo neschopenku',
     description:
       'Založí absenci ve stavu `requested`. Pro neschopenku použij `dpn`. DPN, dovolená '
@@ -941,6 +1370,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'search_clients',
+    api: [
+      ['GET', '/api/clients'],
+    ],
     title: 'Hledat odběratele',
     description:
       'Najde odběratele/dodavatele podle názvu, IČO nebo e-mailu. Používej k získání '
@@ -957,14 +1389,19 @@ export const TOOLS = [
   },
   {
     name: 'get_client',
+    api: [
+      ['GET', '/api/clients/{id}'],
+    ],
     title: 'Detail odběratele',
     description: 'Kompletní karta odběratele včetně fakturačních údajů a splatnosti.',
     inputSchema: schema({ id: int('ID odběratele.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/clients/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/clients/${seg(a.id)}`, null, tool),
   },
   {
     name: 'lookup_company_in_ares',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Vyhledat firmu v ARES',
     description:
       'Načte údaje firmy z rejstříku ARES podle IČO — název, adresu, DIČ, právní formu '
@@ -979,6 +1416,11 @@ export const TOOLS = [
   },
   {
     name: 'create_client',
+    api: [
+      ['POST', '/api/clients'],
+      ['POST', '/api/clients/lookup-ares'],
+      ['GET', '/api/clients'],
+    ],
     title: 'Založit odběratele',
     description:
       'Založí nového odběratele (nebo dodavatele). Typické zadání: '
@@ -986,11 +1428,14 @@ export const TOOLS = [
       + 'KDYŽ ZADÁŠ `ic`, ÚDAJE SE DOTÁHNOU Z ARES — název, adresa, DIČ i registrace '
       + 'k DPH. Cokoli vyplníš ručně má přednost před tím, co vrátí ARES.\n\n'
       + 'Bez IČO je nutné vyplnit `company_name`, `street`, `city` a `zip`.\n\n'
+      + 'Drobný zákazník (`simplified_only: true`, např. stálý zákazník z prodejny) stačí se '
+      + 'jménem a e-mailem nebo telefonem, adresa ani IČO nejsou potřeba. Plátce mu ale smí '
+      + 'vystavit jen zjednodušený daňový doklad (§ 30 ZDPH) do 10 000 Kč s DPH.\n\n'
       + 'Před založením se kontroluje, jestli odběratel se stejným IČO nebo DIČ už '
       + 'neexistuje — pokud ano, nic se nevytvoří a vrátí se odkaz na stávající '
       + 'kartu. Vědomý duplicitní zápis povolíš přes `allow_duplicate`.',
     inputSchema: schema({
-      ic: str('IČO (8 číslic). Když je vyplněné, zbytek se dotáhne z ARES.'),
+      ic: str('IČO (8 číslic). Když je vyplněné, zbytek se dotáhne z ARES. U zahraničního partnera (`country_iso2` jiné než CZ) identifikátor jeho země, bez ARES.'),
       company_name: str('Firma nebo jméno. Povinné, pokud se nedotáhne z ARES.'),
       street: str('Ulice a číslo popisné.'),
       city: str('Město.'),
@@ -1004,19 +1449,24 @@ export const TOOLS = [
       is_customer: bool('Je odběratel (výchozí ano).'),
       is_vendor: bool('Je i dodavatel (výchozí ne).'),
       note: str('Interní poznámka.'),
+      simplified_only: bool('Drobný zákazník bez adresy — jen zjednodušené daňové doklady (§ 30 ZDPH).'),
       allow_duplicate: bool('Založit i když už odběratel se stejným IČO/DIČ existuje.'),
     }),
     write: true,
     run: async (c, a, tool) => {
-      const ic = String(a.ic ?? '').replace(/\D/g, '');
-      if (a.ic && ic.length !== 8) {
+      // IČO o 8 číslicích a ARES jen u tuzemského partnera (stejně jako Validation::icError
+      // v API); zahraniční partner nese identifikátor své země a ten ověří API.
+      const country = String(a.country_iso2 ?? '').trim().toUpperCase();
+      const domestic = country === '' || country === 'CZ';
+      const ic = domestic ? String(a.ic ?? '').replace(/\D/g, '') : String(a.ic ?? '').trim();
+      if (domestic && a.ic && ic.length !== 8) {
         throw new Error(`IČO musí mít 8 číslic, dostal jsem „${a.ic}".`);
       }
 
       // ── ARES ────────────────────────────────────────────────────────────
       let ares = null;
-      let aresNote = 'nepoužit (IČO nezadáno)';
-      if (ic !== '') {
+      let aresNote = domestic ? 'nepoužit (IČO nezadáno)' : 'nepoužit (zahraniční partner)';
+      if (ic !== '' && domestic) {
         try {
           const res = await c.post('/clients/lookup-ares', { ic }, tool);
           if (res?.found === false || !res?.data) {
@@ -1052,12 +1502,17 @@ export const TOOLS = [
         is_customer: a.is_customer !== false,
         is_vendor: a.is_vendor === true,
         note: a.note ?? '',
+        simplified_only: a.simplified_only === true,
       };
       if (a.hourly_rate !== undefined) payload.hourly_rate = Number(a.hourly_rate);
       // ARES je pro CZ autoritativní zdroj registrace k DPH.
       if (ares && typeof ares.is_vat_payer === 'boolean') payload.is_vat_payer = ares.is_vat_payer;
 
-      const missing = ['company_name', 'street', 'city', 'zip'].filter((f) => payload[f] === '');
+      if (payload.simplified_only && payload.main_email === '' && !payload.phone) {
+        throw new Error('Drobný zákazník musí mít e-mail nebo telefon.');
+      }
+      const required = payload.simplified_only ? ['company_name'] : ['company_name', 'street', 'city', 'zip'];
+      const missing = required.filter((f) => payload[f] === '');
       if (missing.length > 0) {
         throw new Error(
           `Chybí povinné údaje: ${missing.join(', ')}. `
@@ -1089,10 +1544,15 @@ export const TOOLS = [
   },
   {
     name: 'update_client',
+    api: [
+      ['GET', '/api/clients/{id}'],
+      ['PUT', '/api/clients/{id}'],
+      ['POST', '/api/clients/lookup-ares'],
+    ],
     title: 'Upravit odběratele',
     description:
       'Změní údaje existujícího odběratele. Uveď jen to, co se má změnit — zbytek '
-      + 'karty se zachová (nástroj si ji načte a pošle zpět kompletní).\n\n'
+      + 'karty se zachová.\n\n'
       + '`refresh_from_ares: true` znovu natáhne název, adresu a DIČ z rejstříku '
       + 'podle IČO na kartě. Ručně zadané hodnoty mají i tady přednost před tím, '
       + 'co vrátí ARES. Plátcovství DPH (`is_vat_payer`) se mění VÝHRADNĚ '
@@ -1105,7 +1565,7 @@ export const TOOLS = [
       city: str('Město.'),
       zip: str('PSČ.'),
       country_iso2: str('Kód země, dvě písmena.', { minLength: 2, maxLength: 2 }),
-      ic: str('IČO (8 číslic).'),
+      ic: str('IČO (8 číslic), u zahraničního partnera identifikátor jeho země.'),
       dic: str('DIČ.'),
       is_vat_payer: bool('Plátce DPH. Bez zadání se stávající hodnota na kartě nemění.'),
       main_email: str('Hlavní e-mail pro zasílání dokladů.'),
@@ -1116,10 +1576,11 @@ export const TOOLS = [
       is_customer: bool('Je odběratel.'),
       is_vendor: bool('Je dodavatel.'),
       note: str('Interní poznámka.'),
+      simplified_only: bool('Drobný zákazník bez adresy — jen zjednodušené daňové doklady (§ 30 ZDPH). Vypnutí vyžaduje adresu.'),
     }, ['id']),
     write: true,
     run: async (c, a, tool) => {
-      const current = await c.get(`/clients/${a.id}`, null, tool);
+      const current = await c.get(`/clients/${seg(a.id)}`, null, tool);
       if (!current?.id) throw new Error(`Odběratel #${a.id} nenalezen.`);
 
       let ares = null;
@@ -1138,36 +1599,19 @@ export const TOOLS = [
         }
       }
 
-      // Pořadí priorit: zadání uživatele → ARES → současný stav karty.
-      // Server validuje celý payload (company_name, street, city, zip jsou povinné),
-      // takže neposíláme jen změněná pole, ale kompletní kartu.
-      const pick = (key, aresKey = key) => a[key] ?? ares?.[aresKey] ?? current[key];
+      const payload = changed(a, [
+        'company_name', 'street', 'city', 'zip', 'country_iso2', 'ic', 'dic', 'main_email', 'phone',
+        'language', 'hourly_rate', 'is_customer', 'is_vendor', 'is_vat_payer', 'note', 'simplified_only',
+      ]);
+      for (const key of ['company_name', 'street', 'city', 'zip', 'country_iso2', 'dic']) {
+        if (payload[key] === undefined && ares?.[key] !== undefined) payload[key] = ares[key];
+      }
+      if (a.payment_due_days !== undefined) {
+        payload.payment_due_default = a.payment_due_days;
+        payload.payment_due_unit = 'days';
+      }
 
-      const payload = {
-        company_name: pick('company_name'),
-        street: pick('street'),
-        city: pick('city'),
-        zip: pick('zip'),
-        country_iso2: pick('country_iso2') || 'CZ',
-        ic: a.ic ?? current.ic ?? '',
-        dic: pick('dic'),
-        main_email: a.main_email ?? current.main_email ?? '',
-        phone: a.phone ?? current.phone ?? null,
-        language: a.language ?? current.language ?? 'cs',
-        currency_default_id: current.currency_default_id,
-        is_customer: a.is_customer ?? current.is_customer,
-        is_vendor: a.is_vendor ?? current.is_vendor,
-        // Jen explicitně poslaná hodnota — refresh_from_ares plátcovství NEPŘEPISUJE
-        // (tichá změna flagu by se propsala do nových dokladů; stávající nesou snapshot).
-        is_vat_payer: a.is_vat_payer ?? current.is_vat_payer,
-        note: a.note ?? current.note ?? '',
-      };
-      if (a.hourly_rate !== undefined) payload.hourly_rate = Number(a.hourly_rate);
-      else if (current.hourly_rate !== undefined) payload.hourly_rate = current.hourly_rate;
-      if (a.payment_due_days !== undefined) payload.payment_due_days = Number(a.payment_due_days);
-      else if (current.payment_due_days !== undefined) payload.payment_due_days = current.payment_due_days;
-
-      const updated = await c.put(`/clients/${a.id}`, payload, tool);
+      const updated = await c.put(`/clients/${seg(a.id)}`, payload, tool);
       return { ares: aresNote, client: updated };
     },
   },
@@ -1177,6 +1621,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_invoices',
+    api: [
+      ['GET', '/api/invoices'],
+    ],
     title: 'Seznam vystavených faktur',
     description:
       'Vystavené doklady seskupené po měsících. Filtruje se přes stav, typ, odběratele, '
@@ -1194,7 +1641,24 @@ export const TOOLS = [
       date_to: date('Doklady do tohoto data (RRRR-MM-DD).'),
       currency: str('Kód měny, např. CZK nebo EUR.'),
       unpaid_only: bool('Jen neuhrazené doklady.'),
-      overdue: bool('Jen doklady po splatnosti.'),
+      overdue: bool('Jen doklady po splatnosti. Faktura s pozastávkou jen tehdy, když po splatnosti zbývá neuhrazená část.'),
+      retention: str('Faktury s pozastávkou: `open` = s neuhrazenou pozastávkou, `any` = všechny.', { enum: ['open', 'any'] }),
+      include_dimensions: bool('Přidat dimenze dokladů; vyžaduje právo číst účetnictví.'),
+      unpaid_as_of: date('Historický stav neuhrazených dokladů k datu.'),
+      booked: bool('Zaúčtované (true) nebo dosud nezaúčtované účtovatelné doklady (false).'),
+      revenue_category_id: str('Kategorie tržeb, ID oddělená čárkou; none = bez kategorie.'),
+      revenue_category_exclude: str('Vyloučené kategorie tržeb, ID oddělená čárkou; none = bez kategorie.'),
+      oss_review: str('Doklady vyžadující posouzení OSS.', { enum: ['domestic', 'oss', 'any'] }),
+      group_by_month: bool('Seskupit po měsících. Výchozí ano.'),
+      include_vat_breakdown: bool('Přidat rozpis DPH.'),
+      include_posting_accounts: bool('Přidat předkontace účetních účtů.'),
+      include_kh: bool('Přidat části kontrolního hlášení.'),
+      include_vat_classification: bool('Přidat členění plnění z evidence DPH a skutečné řádky přiznání.'),
+      sort_key: str('Řazení podle sloupce.', { enum: [
+        'number', 'client', 'type', 'issued', 'due', 'amount', 'status', 'paid_at', 'payment_method', 'booked_at',
+        'amount_czk', 'base', 'vat', 'total', 'project', 'sent_at', 'paid_total', 'remaining_amount',
+      ] }),
+      sort_dir: str('Směr řazení, výchozí sestupně.', { enum: ['asc', 'desc'] }),
       ...PAGING,
     }),
     write: false,
@@ -1202,6 +1666,8 @@ export const TOOLS = [
       q: a.query,
       page: a.page,
       per_page: a.per_page,
+      sort_key: a.sort_key,
+      sort_dir: a.sort_dir,
       filter: {
         status: a.status,
         type: a.type,
@@ -1214,11 +1680,26 @@ export const TOOLS = [
         currency: a.currency,
         unpaid_only: a.unpaid_only,
         overdue: a.overdue,
+        retention: a.retention,
+        include_dimensions: a.include_dimensions === undefined ? undefined : a.include_dimensions ? 1 : 0,
+        unpaid_as_of: a.unpaid_as_of,
+        booked: a.booked === undefined ? undefined : a.booked ? 1 : 0,
+        revenue_category_id: a.revenue_category_id,
+        revenue_category_exclude: a.revenue_category_exclude,
+        oss_review: a.oss_review,
+        group_by_month: a.group_by_month === undefined ? undefined : a.group_by_month ? 1 : 0,
+        include_vat_breakdown: a.include_vat_breakdown === undefined ? undefined : a.include_vat_breakdown ? 1 : 0,
+        include_posting_accounts: a.include_posting_accounts === undefined ? undefined : a.include_posting_accounts ? 1 : 0,
+        include_kh: a.include_kh === undefined ? undefined : a.include_kh ? 1 : 0,
+        include_vat_classification: a.include_vat_classification === undefined ? undefined : a.include_vat_classification ? 1 : 0,
       },
     }, tool),
   },
   {
     name: 'list_unpaid_invoices',
+    api: [
+      ['GET', '/api/invoices'],
+    ],
     title: 'Nezaplacené faktury',
     description:
       'Přehled neuhrazených vystavených dokladů — volitelně jen ty po splatnosti. '
@@ -1242,66 +1723,127 @@ export const TOOLS = [
   },
   {
     name: 'get_invoice',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+    ],
     title: 'Detail faktury',
     description: 'Hlavička, položky, rozpis DPH, stav úhrady a historie dokladu.',
     inputSchema: schema({ id: int('ID faktury.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/invoices/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}`, null, tool),
   },
   {
     name: 'list_invoice_payments',
+    api: [
+      ['GET', '/api/invoices/{id}/payments'],
+    ],
     title: 'Úhrady faktury',
     description: 'Zaevidované úhrady konkrétního dokladu (částka, datum, zdroj).',
     inputSchema: schema({ id: int('ID faktury.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/invoices/${a.id}/payments`, null, tool),
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/payments`, null, tool),
   },
   {
     name: 'create_invoice',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['POST', '/api/invoices'],
+    ],
     title: 'Vytvořit fakturu (koncept)',
     description:
       'Založí NOVÝ DOKLAD JAKO KONCEPT. Číslo dokladu se přiděluje až při vystavení '
       + '(`issue_invoice`), takže je pořád možné koncept zkontrolovat nebo smazat.\n\n'
       + 'Před voláním si zjisti `client_id` (`search_clients`) a `vat_rate_id` '
       + '(`list_vat_rates`). Ceny položek se zadávají BEZ DPH, pokud nenastavíš '
-      + '`prices_include_vat`.',
+      + '`prices_include_vat`. Číselníky k dalším polím: `list_number_series`, `list_revenue_categories`, '
+      + '`list_price_levels`, `list_cash_registers`, `list_branding_profiles`, `list_posting_rules`, '
+      + '`list_vat_classifications`.\n\n'
+      + 'Zjednodušený daňový doklad (`is_simplified: true`) nemusí mít odběratele, server ho naváže na '
+      + 'koncového zákazníka. Dobropis (`credit_note`) vzniká k vystavenému dokladu a vyžaduje '
+      + '`parent_invoice_id`; obvykle je jednodušší `cancel_invoice` s `mode: "credit_note"`, který položky '
+      + 'zkopíruje se zápornými částkami.\n\n'
+      + 'Splátkový kalendář k nájmu (§ 31 ZDPH) je `invoice_type: "rent_calendar"`, vyžaduje '
+      + '`calendar_contract_ref` a splátky mají vlastní DUZP (`tax_date` v řádku rozpisu). Platební kalendář '
+      + 'záloh, typicky energie (§ 31a ZDPH), je `invoice_type: "advance_calendar"` a DUZP nemá. Rozpis plateb '
+      + 'je v `payment_schedule`; součty základu, DPH i celkové částky musí sedět na doklad, jinak ho nepůjde '
+      + 'vystavit. Rozpis jde doplnit i později přes `set_invoice_payment_schedule`. Kalendář v cizí měně '
+      + 'vystavit nejde. Při vystavení vznikne ke každé splátce interní doklad, na kterém běží úhrady.',
     inputSchema: schema({
-      client_id: int('ID odběratele.'),
+      client_id: int('ID odběratele. Povinné, kromě zjednodušeného dokladu (`is_simplified`) a dobropisu (převezme ho z opravované faktury).'),
       items: {
         type: 'array',
-        description: 'Fakturované položky, alespoň jedna.',
+        description: 'Fakturované položky, alespoň jedna. Mezi ně lze vložit textový řádek '
+          + '(`item_kind: "text"`, jen `description`); do částek ani DPH nevstupuje.',
         minItems: 1,
         items: schema({
+          item_kind: str('„text" = textový řádek jen s popisem; jinak běžná položka.', { enum: ['standard', 'text'] }),
           description: str('Text položky.'),
-          quantity: num('Množství. Nesmí být nula.'),
+          quantity: num('Množství. Nesmí být nula. U běžné položky povinné.'),
           unit: str('Měrná jednotka, výchozí "ks".'),
-          unit_price_without_vat: num('Jednotková cena bez DPH.'),
-          vat_rate_id: int('ID sazby DPH — viz `list_vat_rates`.'),
+          unit_price_without_vat: num('Jednotková cena bez DPH. U běžné položky povinná.'),
+          vat_rate_id: int('ID sazby DPH, viz `list_vat_rates`. U běžné položky povinné.'),
           stock_item_id: int('Volitelná vazba na skladovou kartu.'),
           warehouse_id: int('Sklad k výdeji; jen spolu se `stock_item_id`.'),
-        }, ['description', 'quantity', 'unit_price_without_vat', 'vat_rate_id']),
+          accrual_from: date('Časové rozlišení výnosu od (RRRR-MM-DD), jen spolu s `accrual_to`.'),
+          accrual_to: date('Časové rozlišení výnosu do (RRRR-MM-DD).'),
+          ...INVOICE_ITEM_ACCOUNTING,
+        }, ['description']),
       },
       invoice_type: str('Typ dokladu, výchozí "invoice".', {
-        enum: ['invoice', 'proforma', 'credit_note', 'cancellation'],
+        enum: ['invoice', 'proforma', 'credit_note', 'rent_calendar', 'advance_calendar'],
       }),
+      parent_invoice_id: int('Jen `credit_note`: vystavený doklad, který dobropis opravuje. Povinné.', { minimum: 1 }),
+      payment_schedule: PAYMENT_SCHEDULE_INPUT,
+      calendar_contract_ref: str('Jen `rent_calendar`: nájemní smlouva, ke které splátkový kalendář patří (§ 31 ZDPH). Bez ní ho nepůjde vystavit.', { maxLength: 190 }),
       project_id: int('Zakázka; musí patřit odběrateli.'),
       issue_date: date('Datum vystavení (výchozí dnes).'),
       due_date: date('Datum splatnosti (výchozí podle nastavení odběratele).'),
-      tax_date: date('Datum zdanitelného plnění. U proformy se ignoruje.'),
+      tax_date: date('Datum zdanitelného plnění. U proformy a kalendáře se ignoruje.'),
       currency: str('Kód měny, např. CZK. Výchozí je měna odběratele.'),
+      exchange_rate: num('Ruční kurz místo kurzu ČNB (Kč za jednotku měny). Jen na výslovný pokyn.', { exclusiveMinimum: 0 }),
       language: str('Jazyk dokladu.', { enum: ['cs', 'en'] }),
       prices_include_vat: bool('Ceny položek jsou včetně DPH (DPH se dopočítá shora).'),
       reverse_charge: bool('Přenesená daňová povinnost.'),
       discount_percent: num('Sleva z celé faktury v procentech (0–100). Slevovou položku NEposílej v `items`.', { minimum: 0, maximum: 100 }),
-      payment_method: str('Způsob úhrady.', { enum: ['bank_transfer', 'card', 'cash', 'other'] }),
-      note: str('Poznámka na dokladu.'),
-      varsymbol: str('Ruční variabilní symbol; jinak se přidělí automaticky při vystavení.'),
-    }, ['client_id', 'items']),
+      revenue_category_id: int('Kategorie tržby (`list_revenue_categories`). Bez zadání ji doplní server podle zakázky nebo pravidel.'),
+      note: str('Poznámka pod položkami.'),
+      varsymbol: str('Ruční číslo dokladu; jinak se přidělí automaticky při vystavení.'),
+      ...INVOICE_HEADER_INPUT,
+    }, ['items']),
     write: true,
-    run: (c, a, tool) => c.post('/invoices', a, tool),
+    run: async (c, a, tool) => {
+      const body = retentionNulls(zeroIdsToNull(withPaymentSchedule({ ...a })));
+      checkCashRegister(body.payment_method, body.cash_register_id);
+      if (body.invoice_type === 'credit_note') {
+        if (body.parent_invoice_id === undefined) {
+          throw new Error(
+            'Dobropis musí odkazovat na opravovaný doklad (`parent_invoice_id`), jinak nepůjde do kontrolního '
+            + 'hlášení ani k zápočtu. Nejjednodušší je `cancel_invoice` s `mode: "credit_note"` u původního dokladu.',
+          );
+        }
+        const parent = await c.get(`/invoices/${seg(body.parent_invoice_id)}`, null, tool);
+        if (!['issued', 'sent', 'reminded', 'paid'].includes(parent?.status) || parent?.invoice_type === 'credit_note') {
+          throw new Error(`Doklad #${body.parent_invoice_id} není vystavená faktura, dobropis k němu založit nejde.`);
+        }
+        if (body.client_id !== undefined && Number(body.client_id) !== Number(parent.client_id)) {
+          throw new Error('Dobropis musí mít stejného odběratele jako opravovaný doklad.');
+        }
+        body.client_id ??= parent.client_id;
+      } else if (body.parent_invoice_id !== undefined) {
+        throw new Error('`parent_invoice_id` patří jen dobropisu (`invoice_type: "credit_note"`).');
+      }
+      if (body.client_id === undefined && body.is_simplified !== true) {
+        throw new Error('Zadejte odběratele (`client_id`, viz `search_clients`). Bez něj jde založit jen zjednodušený doklad (`is_simplified: true`).');
+      }
+      if (body.currency !== undefined) body.currency = String(body.currency).trim().toUpperCase();
+      return checkCreatedSchedule(body, await c.post('/invoices', body, tool));
+    },
   },
   {
     name: 'issue_invoice',
+    api: [
+      ['POST', '/api/invoices/{id}/issue'],
+    ],
     title: 'Vystavit fakturu',
     description:
       'Vystaví koncept — přidělí číslo dokladu a uzamkne ho pro editaci. '
@@ -1309,10 +1851,296 @@ export const TOOLS = [
       + 'Vystavuj až po potvrzení uživatelem.',
     inputSchema: schema({ id: int('ID konceptu faktury.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/invoices/${a.id}/issue`, {}, tool),
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/issue`, {}, tool),
+  },
+  {
+    name: 'update_invoice',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['PUT', '/api/invoices/{id}'],
+      ['GET', '/api/projects'],
+      ['GET', '/api/clients'],
+      ['GET', '/api/invoices'],
+    ],
+    title: 'Upravit hlavičku konceptu faktury',
+    description:
+      'Změní hlavičku KONCEPTU faktury (odběratele, data, splatnost, měnu, kurz, jazyk, způsob úhrady, '
+      + 'pokladnu, číselnou řadu, cenovou hladinu, branding, zaokrouhlení, poznámky, zakázku, slevu…). '
+      + 'Zadaná pole se změní, ostatní zůstanou, položky beze změny včetně účtů a předkontací. Na položky '
+      + 'jsou `add_invoice_item`, `update_invoice_item` a `remove_invoice_item`.\n\n'
+      + 'Doklad určíš `invoice_id`, nebo názvem odběratele (`client`) či zakázky (`project`). '
+      + 'Když má odběratel víc konceptů, nástroj nehádá a vypíše je.\n\n'
+      + 'Po změně odběratele, DUZP, data vystavení nebo přenesené povinnosti server znovu odvodí členění DPH '
+      + 'hlavičky i položek. Po změně měny nebo data načte kurz ČNB (ruční kurz zadej `exchange_rate`). '
+      + 'Součty a DPH přepočítá server; vrátí upravený doklad. Vystavenou fakturu nástroj odmítne: ta se '
+      + 'opravuje dobropisem nebo stornem (`cancel_invoice`).',
+    inputSchema: schema({
+      invoice_id: int('ID konceptu faktury. Když chybí, dohledá se podle `client` / `project`.'),
+      client: str('Název odběratele, alternativa k `invoice_id`.'),
+      project: str('Název zakázky, alternativa k `invoice_id`.'),
+      client_id: int('Nový odběratel konceptu (`search_clients`). Zakázka jiného odběratele se z dokladu odebere.', { minimum: 1 }),
+      issue_date: date('Datum vystavení.'),
+      due_date: date('Datum splatnosti. „Posuň o 14 dní" si spočítej z `get_invoice`.'),
+      tax_date: date('Datum zdanitelného plnění (DUZP).'),
+      currency: str('Kód měny, např. EUR. Kurz se po změně měny načte znovu z ČNB.', { minLength: 3, maxLength: 3 }),
+      exchange_rate: num('Ruční kurz místo kurzu ČNB. Zadávej jen na výslovný pokyn.', { exclusiveMinimum: 0 }),
+      language: str('Jazyk dokladu.', { enum: ['cs', 'en'] }),
+      note: str('Poznámka pod položkami. Prázdný text poznámku smaže.'),
+      project_id: int('Zakázka; musí patřit odběrateli. 0 zakázku z dokladu odebere.', { minimum: 0 }),
+      discount_percent: num('Sleva z celé faktury v procentech (0–100); slevový řádek dopočítá server.', { minimum: 0, maximum: 100 }),
+      prices_include_vat: bool(
+        'Ceny položek jsou včetně DPH. POZOR: čísla na položkách zůstanou stejná, změní se '
+        + 'jen jejich význam, takže se změní celková částka. Ověř si to s uživatelem.',
+      ),
+      reverse_charge: bool('Přenesená daňová povinnost.'),
+      varsymbol: str('Ruční číslo dokladu; prázdný text = přidělí se při vystavení.'),
+      revenue_category_id: int('Kategorie tržby (`list_revenue_categories`). 0 kategorii z dokladu odebere.', { minimum: 0 }),
+      invoice_type: str('Typ konceptu. Rozpis plateb kalendáře nastaví `set_invoice_payment_schedule`.', {
+        enum: ['invoice', 'proforma', 'credit_note', 'rent_calendar', 'advance_calendar'],
+      }),
+      calendar_contract_ref: str('Jen `rent_calendar`: nájemní smlouva, ke které splátkový kalendář patří (§ 31 ZDPH).', { maxLength: 190 }),
+      ...INVOICE_HEADER_INPUT,
+    }),
+    write: true,
+    run: async (c, a, tool) => {
+      const { invoiceId } = await resolveDraftInvoice(c, a, tool);
+      const invoice = await loadDraftInvoice(c, invoiceId, tool);
+
+      const changes = changed(a, [
+        'client_id', 'issue_date', 'due_date', 'tax_date', 'exchange_rate', 'language',
+        'project_id', 'discount_percent', 'prices_include_vat', 'reverse_charge', 'varsymbol',
+        'invoice_type', 'revenue_category_id', 'calendar_contract_ref', ...INVOICE_HEADER_INPUT_KEYS,
+      ]);
+      if (a.note !== undefined) changes.note_below_items = a.note;
+      zeroIdsToNull(changes);
+      retentionNulls(changes);
+      for (const key of ['vat_classification_code', 'income_tax_exempt_reason', 'supplier_order_number', 'payment_variable_symbol']) {
+        if (changes[key] !== undefined) changes[key] = nullIfEmpty(changes[key]);
+      }
+      const currencyCode = a.currency !== undefined ? String(a.currency).trim().toUpperCase() : undefined;
+      if (currencyCode !== undefined && currencyCode !== String(invoice.currency ?? '').toUpperCase()) {
+        changes.currency = currencyCode;
+      }
+      if (Object.keys(changes).length === 0) {
+        throw new Error('Není co měnit. Zadejte aspoň jedno pole hlavičky, které se liší od dokladu.');
+      }
+      checkCashRegister(changes.payment_method ?? invoice.payment_method,
+        changes.cash_register_id !== undefined ? changes.cash_register_id : null);
+      if (changes.invoice_type === 'credit_note' && !invoice.parent_invoice_id) {
+        throw new Error(
+          'Koncept nemá vazbu na opravovaný doklad, dobropis z něj udělat nejde. Dobropis k vystavené faktuře '
+          + 'založí `cancel_invoice` s `mode: "credit_note"`.',
+        );
+      }
+      if (changes.client_id !== undefined && Number(changes.client_id) !== Number(invoice.client_id)
+        && changes.project_id === undefined) {
+        // Zakázka patří odběrateli; server by ji u jiného odběratele odmítl.
+        changes.project_id = null;
+      }
+
+      const rederive = INVOICE_TAX_CONTEXT.some(
+        (key) => changes[key] !== undefined && changes[key] !== invoice[key],
+      );
+      const recalculate = rederive || ['discount_percent', 'prices_include_vat', 'currency', 'price_level_id']
+        .some((key) => changes[key] !== undefined);
+      const payload = recalculate
+        ? draftPayload(invoice, changes, invoiceLines(invoice).map((item) => lineForPut(item, { rederive })), { rederive })
+        : changes;
+
+      const saved = await c.put(`/invoices/${seg(invoiceId)}`, payload, tool);
+      return draftResult(invoiceId, { changed: changes }, saved);
+    },
+  },
+  {
+    name: 'add_invoice_item',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['PUT', '/api/invoices/{id}'],
+      ['GET', '/api/projects'],
+      ['GET', '/api/clients'],
+      ['GET', '/api/invoices'],
+    ],
+    title: 'Přidat položku na koncept faktury',
+    description:
+      'Přidá položku na KONCEPT faktury, např. „přidej na koncept pro ACME dopravu, 1 ks, 350 Kč". '
+      + 'Existující položky zůstanou beze změny, včetně skrytých údajů (účty a předkontace, časové '
+      + 'rozlišení, sklad, OSS, vazba na výkaz, dimenze).\n\n'
+      + 'S `kind: "text"` přidá TEXTOVÝ ŘÁDEK mezi položky (nadpis, poznámka k části dokladu): '
+      + 'stačí `description`, množství, cenu ani sazbu nezadávej. Do částek ani DPH nevstupuje.\n\n'
+      + 'Doklad určíš `invoice_id`, nebo názvem odběratele (`client`) či zakázky (`project`); '
+      + 'při víc konceptech nástroj nehádá a vypíše je.\n\n'
+      + 'Sazbu DPH NEHÁDEJ: `vat_rate_id` je povinné (seznam vrátí `list_vat_rates`). '
+      + 'Cena je bez DPH, pokud doklad nemá `prices_include_vat`; pak je s DPH.\n\n'
+      + 'Zboží se skladovou kartou, která nese recyklační příspěvek (typ poplatku s `is_recycling_fee`), '
+      + 'dostane pod sebe řádek příspěvku sám (server ho doplní, množství drží se zbožím). Řádek příspěvku '
+      + 'nese `fee_type_id` a `parent_item_id`; odebrání zboží odebere i jeho příspěvek.',
+    inputSchema: schema({
+      invoice_id: int('ID konceptu faktury. Když chybí, dohledá se podle `client` / `project`.'),
+      client: str('Název odběratele, alternativa k `invoice_id`.'),
+      project: str('Název zakázky, alternativa k `invoice_id`.'),
+      kind: str('Druh řádku: „item" = položka s cenou (výchozí), „text" = jen textový řádek.', { enum: ['item', 'text'] }),
+      description: str('Text položky.'),
+      quantity: num('Množství. Nesmí být nula. U položky povinné.'),
+      unit: str('Měrná jednotka, výchozí „ks".'),
+      unit_price_without_vat: num('Jednotková cena (bez DPH, u dokladu s `prices_include_vat` s DPH). U položky povinná.'),
+      vat_rate_id: int('ID sazby DPH, viz `list_vat_rates`. U položky povinné.'),
+      position: int('Pořadí, na které se položka vloží (1 = první). Výchozí je na konec.', { minimum: 1 }),
+      accrual_from: date('Časové rozlišení od (RRRR-MM-DD).'),
+      accrual_to: date('Časové rozlišení do (RRRR-MM-DD).'),
+      stock_item_id: int('Volitelná vazba na skladovou kartu.'),
+      warehouse_id: int('Sklad k výdeji; jen spolu se `stock_item_id`.'),
+      ...INVOICE_ITEM_ACCOUNTING,
+    }, ['description']),
+    write: true,
+    run: async (c, a, tool) => {
+      const text = a.kind === 'text';
+      if (String(a.description ?? '').trim() === '') throw new Error('Zadejte text položky.');
+      const quantity = Number(a.quantity);
+      if (!text) {
+        if (!Number.isFinite(quantity) || quantity === 0) throw new Error('Množství nesmí být nula.');
+        if (a.unit_price_without_vat === undefined || !Number.isFinite(Number(a.unit_price_without_vat))) {
+          throw new Error('Zadejte jednotkovou cenu položky (`unit_price_without_vat`).');
+        }
+        if (a.vat_rate_id === undefined) throw new Error('Zadejte sazbu DPH (`vat_rate_id`), viz `list_vat_rates`.');
+      }
+
+      const { invoiceId } = await resolveDraftInvoice(c, a, tool);
+      const invoice = await loadDraftInvoice(c, invoiceId, tool);
+      const lines = invoiceLines(invoice).map((item) => lineForPut(item));
+
+      const added = text
+        ? { item_kind: 'text', description: String(a.description).trim() }
+        : {
+          description: String(a.description).trim(),
+          quantity,
+          unit: String(a.unit ?? 'ks').trim() || 'ks',
+          unit_price_without_vat: Number(a.unit_price_without_vat),
+          vat_rate_id: a.vat_rate_id,
+          ...changed(a, ['accrual_from', 'accrual_to', 'stock_item_id', 'warehouse_id', ...INVOICE_ITEM_ACCOUNTING_KEYS]),
+        };
+      const at = a.position !== undefined ? Math.min(Number(a.position), lines.length + 1) - 1 : lines.length;
+      lines.splice(at, 0, added);
+      // Pořadí se počítá znovu, ať nová položka nesdílí `order_index` s tou, za kterou se vložila.
+      lines.forEach((line, index) => { line.order_index = index; });
+
+      const saved = await c.put(`/invoices/${seg(invoiceId)}`, draftPayload(invoice, {}, lines), tool);
+      return draftResult(invoiceId, { added: { ...added, row: at + 1 } }, saved);
+    },
+  },
+  {
+    name: 'update_invoice_item',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['PUT', '/api/invoices/{id}'],
+    ],
+    title: 'Upravit položku konceptu faktury',
+    description:
+      'Změní jednu položku KONCEPTU faktury, např. „změň cenu druhé položky na 1 800 Kč". '
+      + 'Položku určíš `item_id`, nebo pořadím `row` (1 = první, jak je vidí uživatel; '
+      + 'slevový řádek se nepočítá). Oboje vrátí `get_invoice`.\n\n'
+      + 'Změní se jen zadaná pole. Ostatní pole položky (účty, předkontace, časové rozlišení, sklad, '
+      + 'OSS, vazba na výkaz) i ostatní položky zůstanou. Sazbu DPH měň jen na výslovný pokyn; daňové '
+      + 'zařazení řádku pak server odvodí znovu. Účet, protiúčet, předkontaci nebo kód členění DPH '
+      + 'zrušíš prázdným textem (server pak použije výchozí).',
+    inputSchema: schema({
+      invoice_id: int('ID konceptu faktury.'),
+      item_id: int('ID položky.'),
+      row: int('Pořadí položky, od 1. Alternativa k `item_id`.', { minimum: 1 }),
+      description: str('Nový text položky.'),
+      quantity: num('Nové množství. Nesmí být nula.'),
+      unit: str('Nová měrná jednotka.'),
+      unit_price_without_vat: num('Nová jednotková cena (bez DPH, u dokladu s `prices_include_vat` s DPH).'),
+      vat_rate_id: int('Nová sazba DPH, viz `list_vat_rates`. Jen na výslovný pokyn.'),
+      accrual_from: str('Časové rozlišení od (RRRR-MM-DD); prázdný text ho zruší.'),
+      accrual_to: str('Časové rozlišení do (RRRR-MM-DD); prázdný text ho zruší.'),
+      ...INVOICE_ITEM_ACCOUNTING,
+    }, ['invoice_id']),
+    write: true,
+    run: async (c, a, tool) => {
+      const changes = changed(a, [
+        'description', 'quantity', 'unit', 'unit_price_without_vat', 'vat_rate_id',
+        'accrual_from', 'accrual_to', ...INVOICE_ITEM_ACCOUNTING_KEYS,
+      ]);
+      if (Object.keys(changes).length === 0) throw new Error('Není co měnit. Zadejte aspoň jedno pole položky.');
+      if (changes.quantity !== undefined && !(Number(changes.quantity) !== 0)) {
+        throw new Error('Množství nesmí být nula.');
+      }
+
+      const invoice = await loadDraftInvoice(c, a.invoice_id, tool);
+      const items = invoiceLines(invoice);
+      const index = pickInvoiceLine(items, a);
+      const before = items[index];
+      if (isTextRow(before) && Object.keys(changes).some((key) => key !== 'description')) {
+        throw new Error('Textový řádek nese jen text, změnit jde jen `description`.');
+      }
+
+      const rateChanged = changes.vat_rate_id !== undefined && Number(changes.vat_rate_id) !== Number(before.vat_rate_id);
+      const lines = items.map((item, i) => lineForPut(item, {
+        rederive: i === index && rateChanged && changes.vat_classification_code === undefined,
+      }));
+      const line = lines[index];
+      for (const key of ['accrual_from', 'accrual_to', ...INVOICE_ITEM_ACCOUNTING_KEYS]) {
+        if (changes[key] !== undefined) changes[key] = nullIfEmpty(changes[key]);
+      }
+      Object.assign(line, changes);
+      if (changes.unit !== undefined && changes.unit !== before.unit) {
+        line.duration_minutes = null;
+      } else if (changes.quantity !== undefined && line.duration_minutes != null) {
+        // U časové položky platí délka v minutách a množství z ní server dopočítá.
+        line.duration_minutes = Math.round(Number(changes.quantity) * 60);
+      }
+
+      const saved = await c.put(`/invoices/${seg(a.invoice_id)}`, draftPayload(invoice, {}, lines), tool);
+      return draftResult(Number(a.invoice_id), {
+        row: index + 1,
+        before: { description: before.description, quantity: before.quantity, unit: before.unit,
+          unit_price_without_vat: before.unit_price_without_vat, vat_rate_id: before.vat_rate_id },
+        changed: changes,
+      }, saved);
+    },
+  },
+  {
+    name: 'remove_invoice_item',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['PUT', '/api/invoices/{id}'],
+    ],
+    title: 'Odebrat položku z konceptu faktury',
+    description:
+      'Odebere jednu položku KONCEPTU faktury, určenou `item_id` nebo pořadím `row` '
+      + '(1 = první, slevový řádek se nepočítá). Ostatní položky zůstanou beze změny včetně svých dimenzí. '
+      + 'Jedinou položku odebrat nejde, doklad musí nějakou mít.\n\n'
+      + 'Bez `confirm: true` nic neodebere a jen vrátí, která položka by zmizela.',
+    inputSchema: schema({
+      invoice_id: int('ID konceptu faktury.'),
+      item_id: int('ID položky.'),
+      row: int('Pořadí položky, od 1. Alternativa k `item_id`.', { minimum: 1 }),
+      confirm: CONFIRM,
+    }, ['invoice_id']),
+    write: true,
+    destructive: true,
+    run: async (c, a, tool) => {
+      const invoice = await loadDraftInvoice(c, a.invoice_id, tool);
+      const items = invoiceLines(invoice);
+      const index = pickInvoiceLine(items, a);
+      const target = items[index];
+      // Textové řádky nejsou plnění: doklad musí mít aspoň jednu skutečnou položku.
+      if (!isTextRow(target) && items.filter((item) => !isTextRow(item)).length === 1) {
+        throw new Error('Doklad má jen tuto položku a bez položek ho uložit nejde. Upravte ji, nebo koncept smažte (`delete_invoice_draft`).');
+      }
+      requireConfirm(a, 'Z konceptu se má odebrat položka',
+        `${index + 1}. ${target.description} (${target.quantity} ${target.unit ?? ''} × ${target.unit_price_without_vat})`);
+
+      const lines = items.filter((_, i) => i !== index).map((item) => lineForPut(item));
+      const saved = await c.put(`/invoices/${seg(a.invoice_id)}`, draftPayload(invoice, {}, lines), tool);
+      return draftResult(Number(a.invoice_id), { removed: { row: index + 1, ...lineForPut(target) } }, saved);
+    },
   },
   {
     name: 'send_invoice',
+    api: [
+      ['POST', '/api/invoices/{id}/send'],
+    ],
     title: 'Odeslat fakturu e-mailem',
     description:
       'Odešle vystavenou fakturu e-mailem odběrateli. Bez `to` se použijí fakturační '
@@ -1326,38 +2154,55 @@ export const TOOLS = [
       note: str('Text doplněný do těla e-mailu.'),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/invoices/${a.id}/send`, {
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/send`, {
       to: a.to, cc: a.cc, bcc: a.bcc, subject_override: a.subject_override, note: a.note,
     }, tool),
   },
   {
     name: 'mark_invoice_paid',
+    api: [
+      ['POST', '/api/invoices/{id}/mark-paid'],
+    ],
     title: 'Označit fakturu jako uhrazenou',
     description:
       'Zaeviduje úhradu dokladu. Používej jen tam, kde platba nepřijde z bankovního '
-      + 'výpisu (hotovost, ruční dohledání) — spárované platby z výpisu se evidují samy.',
+      + 'výpisu (hotovost, ruční dohledání) — spárované platby z výpisu se evidují samy.\n\n'
+      + 'U faktury s pozastávkou uhradí celý zbytek VČETNĚ pozastávky. Jen část k úhradě nyní zaeviduje '
+      + '`add_invoice_payment` s částkou `retention_state.outstanding_now` z `get_invoice`.',
     inputSchema: schema({
       id: int('ID faktury.'),
       paid_at: date('Datum úhrady (RRRR-MM-DD). Výchozí dnes.'),
+      send_payment_thanks: bool('Poslat odběrateli děkovný e-mail za úhradu. E-mail nejde vzít zpět, jen na výslovný pokyn.'),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/invoices/${a.id}/mark-paid`, { paid_at: a.paid_at }, tool),
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/mark-paid`, changed(a, ['paid_at', 'send_payment_thanks']), tool),
   },
   {
     name: 'send_invoice_reminder',
+    api: [
+      ['POST', '/api/invoices/{id}/reminder'],
+    ],
     title: 'Poslat upomínku',
     description:
       'Odešle upomínku k nezaplacené faktuře po splatnosti. Stejně jako `send_invoice` '
       + 'jde o nevratné odeslání e-mailu zákazníkovi — jen na výslovný pokyn.',
-    inputSchema: schema({ id: int('ID faktury.') }, ['id']),
+    inputSchema: schema({
+      id: int('ID faktury.'),
+      to: { type: 'array', items: { type: 'string' }, description: 'Přepis příjemců; jinak adresy pro upomínky z karty odběratele (`get_invoice_recipients` s `type: "reminders"`).' },
+      cc: { type: 'array', items: { type: 'string' }, description: 'Kopie.' },
+      bcc: { type: 'array', items: { type: 'string' }, description: 'Skrytá kopie.' },
+    }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/invoices/${a.id}/reminder`, {}, tool),
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/reminder`, changed(a, ['to', 'cc', 'bcc']), tool),
   },
   // ──────────────────────────────────────────────────────────────────────────
   // Výkazy práce a materiálu
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_projects',
+    api: [
+      ['GET', '/api/projects'],
+    ],
     title: 'Seznam zakázek',
     description:
       'Zakázky s hodinovou sazbou, měnou a splatností. Používej k dohledání '
@@ -1376,16 +2221,22 @@ export const TOOLS = [
   },
   {
     name: 'get_project',
+    api: [
+      ['GET', '/api/projects/{id}'],
+    ],
     title: 'Detail zakázky',
     description:
       'Vrátí kartu zakázky včetně obratu po měsících a letech, počtu faktur '
       + 'a souhrnu nezaplacených dokladů. Použij před úpravou zakázky.',
     inputSchema: schema({ id: int('ID zakázky.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/projects/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/projects/${seg(a.id)}`, null, tool),
   },
   {
     name: 'project_stats',
+    api: [
+      ['GET', '/api/projects/stats'],
+    ],
     title: 'Statistiky zakázek',
     description:
       'Agregovaný přehled zakázek: nejlepší zakázky letos, loni a za posledních '
@@ -1396,6 +2247,10 @@ export const TOOLS = [
   },
   {
     name: 'project_profitability',
+    api: [
+      ['GET', '/api/projects/profitability'],
+      ['GET', '/api/projects/{id}/profit'],
+    ],
     title: 'Ziskovost zakázek',
     description:
       'Výnosy, náklady a ziskovost všech zakázek; s `id` vrátí detail jedné zakázky. '
@@ -1408,7 +2263,7 @@ export const TOOLS = [
     }),
     write: false,
     run: (c, a, tool) => a.id
-      ? c.get(`/projects/${a.id}/profit`, { date_from: a.date_from, date_to: a.date_to }, tool)
+      ? c.get(`/projects/${seg(a.id)}/profit`, { date_from: a.date_from, date_to: a.date_to }, tool)
       : c.get('/projects/profitability', {
         date_from: a.date_from,
         date_to: a.date_to,
@@ -1417,6 +2272,11 @@ export const TOOLS = [
   },
   {
     name: 'save_project',
+    api: [
+      ['GET', '/api/projects/{id}'],
+      ['POST', '/api/projects'],
+      ['PUT', '/api/projects/{id}'],
+    ],
     title: 'Založit nebo upravit zakázku',
     description:
       'Bez `id` založí novou zakázku; tehdy vyžaduje `client_id`, `name` '
@@ -1435,12 +2295,16 @@ export const TOOLS = [
         return c.post('/projects', changed(a, PROJECT_FIELDS), tool);
       }
 
-      const current = await c.get(`/projects/${a.id}`, null, tool);
-      return c.put(`/projects/${a.id}`, merged(current, a, PROJECT_FIELDS), tool);
+      const current = await c.get(`/projects/${seg(a.id)}`, null, tool);
+      return c.put(`/projects/${seg(a.id)}`, merged(current, a, PROJECT_FIELDS), tool);
     },
   },
   {
     name: 'archive_project',
+    api: [
+      ['GET', '/api/projects/{id}'],
+      ['POST', '/api/projects/{id}/archive'],
+    ],
     title: 'Archivovat zakázku',
     description:
       'Skryje zakázku z běžných seznamů, ale zachová její doklady a historii. '
@@ -1450,15 +2314,19 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const project = await confirmed(c, a, tool, {
-        path: `/projects/${a.id}`,
+        path: `/projects/${seg(a.id)}`,
         action: 'Archivovat se má zakázka',
         label: (row) => nameOf(row, a.id),
       });
-      return { archived: project, result: await c.post(`/projects/${a.id}/archive`, {}, tool) };
+      return { archived: project, result: await c.post(`/projects/${seg(a.id)}/archive`, {}, tool) };
     },
   },
   {
     name: 'delete_project',
+    api: [
+      ['GET', '/api/projects/{id}'],
+      ['DELETE', '/api/projects/{id}'],
+    ],
     title: 'Smazat nepoužitou zakázku',
     description:
       'Nevratně smaže pouze zakázku bez vystavených dokladů; zakázku s historií '
@@ -1468,25 +2336,39 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const project = await confirmed(c, a, tool, {
-        path: `/projects/${a.id}`,
+        path: `/projects/${seg(a.id)}`,
         action: 'Smazat se má zakázka',
         label: (row) => nameOf(row, a.id),
       });
-      return { deleted: project, result: await c.del(`/projects/${a.id}`, tool) };
+      return { deleted: project, result: await c.del(`/projects/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'get_work_report',
+    api: [
+      ['GET', '/api/invoices/{id}/work-report'],
+    ],
     title: 'Výkaz práce a materiálu',
     description:
       'Výkaz navázaný na konkrétní fakturu — řádky práce (popis, datum, hodiny, sazba), '
       + 'řádky materiálu a součty. Vrátí `null`, pokud faktura výkaz zatím nemá.',
     inputSchema: schema({ invoice_id: int('ID faktury.') }, ['invoice_id']),
     write: false,
-    run: (c, a, tool) => c.get(`/invoices/${a.invoice_id}/work-report`, null, tool),
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.invoice_id)}/work-report`, null, tool),
   },
   {
     name: 'add_work_report_entry',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['GET', '/api/invoices/{id}/work-report'],
+      ['GET', '/api/projects'],
+      ['GET', '/api/clients'],
+      ['GET', '/api/invoices'],
+      ['GET', '/api/projects/{id}'],
+      ['GET', '/api/clients/{id}'],
+      ['GET', '/api/settings/supplier'],
+      ['PUT', '/api/invoices/{id}/work-report'],
+    ],
     title: 'Přidat práci do výkazu',
     description:
       'Přidá řádek odvedené práce do výkazu u KONCEPTU faktury. Typické zadání: '
@@ -1516,8 +2398,8 @@ export const TOOLS = [
       const invoiceId = target.invoiceId;
 
       const [invoice, report] = await Promise.all([
-        c.get(`/invoices/${invoiceId}`, null, tool),
-        c.get(`/invoices/${invoiceId}/work-report`, null, tool),
+        c.get(`/invoices/${seg(invoiceId)}`, null, tool),
+        c.get(`/invoices/${seg(invoiceId)}/work-report`, null, tool),
       ]);
 
       const projectId = report?.project_id ?? invoice?.project_id ?? target.projectId ?? null;
@@ -1539,12 +2421,7 @@ export const TOOLS = [
         }
       }
 
-      const items = (report?.items ?? []).map((it) => ({
-        description: it.description,
-        work_date: it.work_date ?? null,
-        hours: Number(it.hours),
-        rate: Number(it.rate),
-      }));
+      const items = (report?.items ?? []).map(workReportLine);
 
       items.push({
         description: String(a.description).trim(),
@@ -1553,7 +2430,7 @@ export const TOOLS = [
         rate,
       });
 
-      const saved = await c.put(`/invoices/${invoiceId}/work-report`, {
+      const saved = await c.put(`/invoices/${seg(invoiceId)}/work-report`, {
         project_id: projectId,
         title: report?.title || defaultReportTitle(invoice),
         vat_rate_id: report?.vat_rate_id ?? null,
@@ -1570,6 +2447,14 @@ export const TOOLS = [
   },
   {
     name: 'add_work_report_material',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['GET', '/api/invoices/{id}/work-report'],
+      ['GET', '/api/projects'],
+      ['GET', '/api/clients'],
+      ['GET', '/api/invoices'],
+      ['PUT', '/api/invoices/{id}/work-report/materials'],
+    ],
     title: 'Přidat materiál do výkazu',
     description:
       'Přidá řádek materiálu do výkazu u KONCEPTU faktury (spotřebovaný materiál, '
@@ -1597,8 +2482,8 @@ export const TOOLS = [
       const invoiceId = target.invoiceId;
 
       const [invoice, report] = await Promise.all([
-        c.get(`/invoices/${invoiceId}`, null, tool),
-        c.get(`/invoices/${invoiceId}/work-report`, null, tool),
+        c.get(`/invoices/${seg(invoiceId)}`, null, tool),
+        c.get(`/invoices/${seg(invoiceId)}/work-report`, null, tool),
       ]);
 
       const vatRateId = a.vat_rate_id ?? report?.material_vat_rate_id ?? null;
@@ -1623,7 +2508,7 @@ export const TOOLS = [
         unit_price: Number(a.unit_price ?? 0),
       });
 
-      const saved = await c.put(`/invoices/${invoiceId}/work-report/materials`, {
+      const saved = await c.put(`/invoices/${seg(invoiceId)}/work-report/materials`, {
         project_id: report?.project_id ?? invoice?.project_id ?? target.projectId ?? null,
         material_title: report?.material_title || 'Materiál',
         material_vat_rate_id: vatRateId,
@@ -1635,6 +2520,11 @@ export const TOOLS = [
   },
   {
     name: 'remove_work_report_entry',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['GET', '/api/invoices/{id}/work-report'],
+      ['PUT', '/api/invoices/{id}/work-report'],
+    ],
     title: 'Odebrat řádek z výkazu práce',
     description:
       'Smaže jeden řádek práce z výkazu podle pořadí (1 = první řádek). '
@@ -1646,8 +2536,8 @@ export const TOOLS = [
     write: true,
     run: async (c, a, tool) => {
       const [invoice, report] = await Promise.all([
-        c.get(`/invoices/${a.invoice_id}`, null, tool),
-        c.get(`/invoices/${a.invoice_id}/work-report`, null, tool),
+        c.get(`/invoices/${seg(a.invoice_id)}`, null, tool),
+        c.get(`/invoices/${seg(a.invoice_id)}/work-report`, null, tool),
       ]);
 
       const items = report?.items ?? [];
@@ -1658,14 +2548,9 @@ export const TOOLS = [
 
       const kept = items
         .filter((_, i) => i !== row - 1)
-        .map((it) => ({
-          description: it.description,
-          work_date: it.work_date ?? null,
-          hours: Number(it.hours),
-          rate: Number(it.rate),
-        }));
+        .map(workReportLine);
 
-      const saved = await c.put(`/invoices/${a.invoice_id}/work-report`, {
+      const saved = await c.put(`/invoices/${seg(a.invoice_id)}/work-report`, {
         project_id: report?.project_id ?? invoice?.project_id ?? null,
         title: report?.title || defaultReportTitle(invoice),
         vat_rate_id: report?.vat_rate_id ?? null,
@@ -1677,6 +2562,9 @@ export const TOOLS = [
   },
   {
     name: 'list_vat_rates',
+    api: [
+      ['GET', '/api/settings/vat-rates'],
+    ],
     title: 'Sazby DPH',
     description:
       'Číselník sazeb DPH s jejich ID. `vat_rate_id` z tohoto seznamu se používá '
@@ -1687,6 +2575,9 @@ export const TOOLS = [
   },
   {
     name: 'list_currencies',
+    api: [
+      ['GET', '/api/codebooks/currencies'],
+    ],
     title: 'Měny dokladů',
     description:
       'Měny firmy s jejich ID. `currency_id` z tohoto seznamu patří do objednávek '
@@ -1703,6 +2594,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'dashboard_summary',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Souhrn nástěnky',
     description:
       'Rychlý přehled: tržby, pohledávky, doklady po splatnosti, stav za aktuální období. '
@@ -1713,40 +2606,45 @@ export const TOOLS = [
   },
   {
     name: 'revenue_overview',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Přehled tržeb a zisku',
-    description: 'Souhrnné ukazatele obratu, nákladů a zisku za zvolené období.',
-    inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
-    }),
+    description: 'Souhrnné ukazatele obratu, nákladů a zisku za aktuální měsíc, minulý měsíc a od začátku roku.',
+    inputSchema: schema(),
     write: false,
-    run: (c, a, tool) => c.get('/crm/overview', { from: a.from, to: a.to }, tool),
+    run: (c, _a, tool) => c.get('/crm/overview', null, tool),
   },
   {
     name: 'revenue_monthly',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Tržby po měsících',
     description: 'Časová řada obratu a zisku po měsících — pro trendy a meziroční srovnání.',
     inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
+      months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }),
+      currency: str('Měna výstupu, například CZK.'),
     }),
     write: false,
-    run: (c, a, tool) => c.get('/crm/monthly', { from: a.from, to: a.to }, tool),
+    run: (c, a, tool) => c.get('/crm/monthly', { months: a.months, currency: a.currency }, tool),
   },
   {
     name: 'top_clients',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Nejvýznamnější odběratelé',
     description: 'Žebříček odběratelů podle obratu za období — kdo dělá tržby.',
     inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
-      limit: int('Kolik odběratelů vrátit.', { minimum: 1, maximum: 100 }),
+      months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }),
+      currency: str('Měna výstupu, například CZK.'),
+      limit: int('Kolik odběratelů vrátit.', { minimum: 1, maximum: 50 }),
     }),
     write: false,
-    run: (c, a, tool) => c.get('/crm/top-clients', { from: a.from, to: a.to, limit: a.limit }, tool),
+    run: (c, a, tool) => c.get('/crm/top-clients', { months: a.months, currency: a.currency, limit: a.limit }, tool),
   },
   {
     name: 'aging_receivables',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Pohledávky podle stáří',
     description:
       'Rozpad neuhrazených pohledávek do pásem po splatnosti (do 30 / 30–60 / 60–90 / 90+ dní). '
@@ -1757,6 +2655,8 @@ export const TOOLS = [
   },
   {
     name: 'cash_flow_forecast',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Výhled cash flow',
     description: 'Očekávané příjmy a výdaje podle splatností vystavených a přijatých dokladů.',
     inputSchema: schema(),
@@ -1765,56 +2665,68 @@ export const TOOLS = [
   },
   {
     name: 'payment_punctuality',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Platební morálka odběratelů',
     description: 'Jak rychle kdo platí — průměrné zpoždění a podíl včasných úhrad.',
-    inputSchema: schema(),
+    inputSchema: schema({ months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }) }),
     write: false,
-    run: (c, _a, tool) => c.get('/crm/payment-punctuality', null, tool),
+    run: (c, a, tool) => c.get('/crm/payment-punctuality', { months: a.months }, tool),
   },
   {
     name: 'revenue_yearly',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Tržby po letech',
     description: 'Meziroční srovnání obratu, nákladů a zisku.',
-    inputSchema: schema(),
+    inputSchema: schema({ currency: str('Měna výstupu, například CZK.') }),
     write: false,
-    run: (c, _a, tool) => c.get('/crm/yearly', null, tool),
+    run: (c, a, tool) => c.get('/crm/yearly', { currency: a.currency }, tool),
   },
   {
     name: 'revenue_breakdown',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rozpad tržeb podle kategorií',
     description: 'Z čeho se skládá obrat — podle kategorií tržeb.',
     inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
+      months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }),
+      currency: str('Měna výstupu, například CZK.'),
     }),
     write: false,
-    run: (c, a, tool) => c.get('/crm/revenue-breakdown', { from: a.from, to: a.to }, tool),
+    run: (c, a, tool) => c.get('/crm/revenue-breakdown', { months: a.months, currency: a.currency }, tool),
   },
   {
     name: 'expense_breakdown',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rozpad nákladů podle kategorií',
     description: 'Za co utrácíme — náklady po kategoriích. Pro dotazy „kde nám utíkají peníze".',
     inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
+      months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }),
+      currency: str('Měna výstupu, například CZK.'),
     }),
     write: false,
-    run: (c, a, tool) => c.get('/crm/expense-breakdown', { from: a.from, to: a.to }, tool),
+    run: (c, a, tool) => c.get('/crm/expense-breakdown', { months: a.months, currency: a.currency }, tool),
   },
   {
     name: 'top_vendors',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Největší dodavatelé',
     description: 'Žebříček dodavatelů podle objemu nákupů za období.',
     inputSchema: schema({
-      from: date('Období od (RRRR-MM-DD).'),
-      to: date('Období do (RRRR-MM-DD).'),
-      limit: int('Kolik dodavatelů vrátit.', { minimum: 1, maximum: 100 }),
+      months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }),
+      currency: str('Měna výstupu, například CZK.'),
+      limit: int('Kolik dodavatelů vrátit.', { minimum: 1, maximum: 50 }),
     }),
     write: false,
-    run: (c, a, tool) => c.get('/crm/top-vendors', { from: a.from, to: a.to, limit: a.limit }, tool),
+    run: (c, a, tool) => c.get('/crm/top-vendors', { months: a.months, currency: a.currency, limit: a.limit }, tool),
   },
   {
     name: 'aging_payables',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Závazky podle stáří',
     description: 'Neuhrazené přijaté faktury v pásmech po splatnosti — komu dlužíme my.',
     inputSchema: schema(),
@@ -1823,39 +2735,47 @@ export const TOOLS = [
   },
   {
     name: 'dso_dpo',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Doba inkasa a doba splatnosti (DSO / DPO)',
     description:
       'DSO = za jak dlouho v průměru inkasujeme pohledávky, DPO = za jak dlouho platíme závazky. '
       + 'Vrací obojí najednou, protože se čtou spolu.',
-    inputSchema: schema(),
+    inputSchema: schema({ months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }) }),
     write: false,
-    run: async (c, _a, tool) => ({
-      dso: await c.get('/crm/dso', null, tool),
-      dpo: await c.get('/crm/dpo', null, tool),
+    run: async (c, a, tool) => ({
+      dso: await c.get('/crm/dso', { months: a.months }, tool),
+      dpo: await c.get('/crm/dpo', { months: a.months }, tool),
     }),
   },
   {
     name: 'client_concentration',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Koncentrace odběratelů a dodavatelů',
     description:
       'Jak moc obrat závisí na několika málo partnerech — riziko koncentrace na obou stranách.',
-    inputSchema: schema(),
+    inputSchema: schema({ months: int('Počet posledních měsíců.', { minimum: 1, maximum: 36 }), currency: str('Měna výstupu, například CZK.') }),
     write: false,
-    run: async (c, _a, tool) => ({
-      clients: await c.get('/crm/concentration', null, tool),
-      vendors: await c.get('/crm/vendor-concentration', null, tool),
+    run: async (c, a, tool) => ({
+      clients: await c.get('/crm/concentration', { months: a.months, currency: a.currency }, tool),
+      vendors: await c.get('/crm/vendor-concentration', { months: a.months, currency: a.currency }, tool),
     }),
   },
   {
     name: 'churn_risk',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Odběratelé s rizikem odchodu',
     description: 'Zákazníci, kteří přestali objednávat oproti svému zvyku.',
-    inputSchema: schema(),
+    inputSchema: schema({ days: int('Dní bez nového odběru.', { minimum: 7, maximum: 365 }), limit: int('Počet výsledků.', { minimum: 1, maximum: 100 }) }),
     write: false,
-    run: (c, _a, tool) => c.get('/crm/churn-risk', null, tool),
+    run: (c, a, tool) => c.get('/crm/churn-risk', { days: a.days, limit: a.limit }, tool),
   },
   {
     name: 'late_payment_risk',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Riziko pozdní úhrady',
     description: 'Odhad, které vystavené faktury se pravděpodobně zaplatí pozdě.',
     inputSchema: schema(),
@@ -1864,6 +2784,8 @@ export const TOOLS = [
   },
   {
     name: 'reminder_effectiveness',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Účinnost upomínek',
     description: 'Kolik upomínek vede k úhradě a jak rychle — má smysl upomínat?',
     inputSchema: schema(),
@@ -1872,6 +2794,8 @@ export const TOOLS = [
   },
   {
     name: 'payment_time_histogram',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rozložení doby úhrady',
     description: 'Histogram — za kolik dní od vystavení nám kdo platí.',
     inputSchema: schema(),
@@ -1880,6 +2804,8 @@ export const TOOLS = [
   },
   {
     name: 'action_items',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Na co si dát pozor',
     description:
       'Automaticky odvozené položky k řešení — nezaplacené doklady, blížící se termíny, '
@@ -1890,14 +2816,18 @@ export const TOOLS = [
   },
   {
     name: 'tax_calendar',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Daňový kalendář',
     description: 'Blížící se daňové termíny a povinnosti firmy.',
-    inputSchema: schema(),
+    inputSchema: schema({ max_days_ahead: int('Výhled v počtu dnů.', { minimum: 1, maximum: 365 }) }),
     write: false,
-    run: (c, _a, tool) => c.get('/crm/tax-calendar', null, tool),
+    run: (c, a, tool) => c.get('/crm/tax-calendar', { max_days_ahead: a.max_days_ahead }, tool),
   },
   {
     name: 'purchase_summary',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Souhrn nákupů',
     description: 'Přehled přijatých faktur — objem, závazky, stav úhrad.',
     inputSchema: schema(),
@@ -1910,6 +2840,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'search',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Globální vyhledávání',
     description:
       'Prohledá najednou odběratele, vystavené faktury a přijaté faktury. '
@@ -1925,6 +2857,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_purchase_invoices',
+    api: [
+      ['GET', '/api/purchase-invoices'],
+    ],
     title: 'Seznam přijatých faktur',
     description: 'Přijaté faktury (závazky) s filtry na stav, dodavatele a období.',
     inputSchema: schema({
@@ -1934,6 +2869,34 @@ export const TOOLS = [
       date_from: date('Doklady od tohoto data (RRRR-MM-DD).'),
       date_to: date('Doklady do tohoto data (RRRR-MM-DD).'),
       unpaid_only: bool('Jen neuhrazené závazky.'),
+      document_kind: str('Typ dokladu, více hodnot čárkou.'),
+      project_id: int('ID zakázky.'),
+      year: int('Rok podle DUZP, jinak vystavení.'),
+      month: int('Měsíc.', { minimum: 1, maximum: 12 }),
+      currency: str('Kód měny.'),
+      overdue: bool('Jen závazky po splatnosti.'),
+      unpaid_as_of: date('Historický stav neuhrazených závazků k datu.'),
+      unmatched: bool('Jen doklady bez párování.'),
+      needs_review: bool('Jen doklady s varováním vytěžení.'),
+      paid_shortfall: bool('Jen doklady označené jako uhrazené s nedostatečnou úhradou.'),
+      payment_ordered: bool('Předané (true) nebo nepředané (false) k úhradě.'),
+      booked: bool('Zaúčtované (true) nebo nezaúčtované účtovatelné doklady (false).'),
+      import_batch_id: str('ID importní dávky.'),
+      group_by_month: bool('Seskupit po měsících. Výchozí ano.'),
+      include_vat_breakdown: bool('Přidat rozpis DPH.'),
+      include_posting_accounts: bool('Přidat předkontace účetních účtů.'),
+      include_kh: bool('Přidat části kontrolního hlášení.'),
+      include_dimensions: bool('Přidat dimenze dokladů; vyžaduje právo číst účetnictví.'),
+      approval_status: str('Schvalování manažerem střediska.', { enum: ['none', 'pending', 'approved', 'rejected'] }),
+      has_visual_document: bool('Doklady s PDF nebo obrázkem dokladu (true), nebo bez něj (false), např. k doplnění originálu.'),
+      has_structured_source: bool('Doklady ze strukturovaného zdroje ISDOC nebo Pohoda XML (true), nebo bez něj (false).'),
+      include_review: bool('Přidat důvod, proč doklad potřebuje kontrolu vytěžení.'),
+      include_vat_classification: bool('Přidat členění plnění z evidence DPH a skutečné řádky přiznání.'),
+      sort_key: str('Řazení podle sloupce.', { enum: [
+        'number', 'vendor', 'vendor_number', 'kind', 'tax_date', 'due_date', 'amount', 'status', 'paid_at', 'booked_at',
+        'received_at', 'expense_category', 'base', 'vat', 'remaining_amount', 'project', 'payment_method',
+      ] }),
+      sort_dir: str('Směr řazení, výchozí sestupně.', { enum: ['asc', 'desc'] }),
       ...PAGING,
     }),
     write: false,
@@ -1941,29 +2904,60 @@ export const TOOLS = [
       q: a.query,
       page: a.page,
       per_page: a.per_page,
+      sort_key: a.sort_key,
+      sort_dir: a.sort_dir,
       filter: {
         status: a.status,
         vendor_id: a.vendor_id,
+        document_kind: a.document_kind,
+        project_id: a.project_id,
+        year: a.year,
+        month: a.month,
+        currency: a.currency,
+        overdue: a.overdue,
+        unpaid_as_of: a.unpaid_as_of,
+        unmatched: a.unmatched,
+        needs_review: a.needs_review,
+        paid_shortfall: a.paid_shortfall,
+        payment_ordered: a.payment_ordered === undefined ? undefined : a.payment_ordered ? 1 : 0,
+        booked: a.booked === undefined ? undefined : a.booked ? 1 : 0,
+        import_batch_id: a.import_batch_id,
+        group_by_month: a.group_by_month === undefined ? undefined : a.group_by_month ? 1 : 0,
+        include_vat_breakdown: a.include_vat_breakdown === undefined ? undefined : a.include_vat_breakdown ? 1 : 0,
+        include_posting_accounts: a.include_posting_accounts === undefined ? undefined : a.include_posting_accounts ? 1 : 0,
+        include_kh: a.include_kh === undefined ? undefined : a.include_kh ? 1 : 0,
         date_from: a.date_from,
         date_to: a.date_to,
         unpaid_only: a.unpaid_only,
+        include_dimensions: a.include_dimensions === undefined ? undefined : a.include_dimensions ? 1 : 0,
+        approval_status: a.approval_status,
+        has_visual_document: a.has_visual_document === undefined ? undefined : a.has_visual_document ? 1 : 0,
+        has_structured_source: a.has_structured_source === undefined ? undefined : a.has_structured_source ? 1 : 0,
+        include_review: a.include_review === undefined ? undefined : a.include_review ? 1 : 0,
+        include_vat_classification: a.include_vat_classification === undefined ? undefined : a.include_vat_classification ? 1 : 0,
       },
     }, tool),
   },
   {
     name: 'get_purchase_invoice',
+    api: [
+      ['GET', '/api/purchase-invoices/{id}'],
+    ],
     title: 'Detail přijaté faktury',
     description: 'Hlavička, položky, rozpis DPH a stav úhrady přijaté faktury.',
     inputSchema: schema({ id: int('ID přijaté faktury.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/purchase-invoices/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/purchase-invoices/${seg(a.id)}`, null, tool),
   },
 
   // ──────────────────────────────────────────────────────────────────────────
-  // Dokumenty — metadata, vytěžený text a vazby (bez binárního upload/download)
+  // Dokumenty — metadata, vytěžený text a vazby (nahrání a stažení souboru
+  // je v `file-tools.mjs`)
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_documents',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam dokumentů',
     description:
       'Dokumenty a podsložky ve vybrané složce DMS. Vrací metadata, ne bajty souboru. '
@@ -1987,6 +2981,8 @@ export const TOOLS = [
   },
   {
     name: 'search_documents',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Hledat v dokumentech',
     description:
       'Fulltextově hledá v názvu, popisu i vytěženém textu dokumentů. '
@@ -1997,6 +2993,8 @@ export const TOOLS = [
   },
   {
     name: 'get_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail a text dokumentu',
     description:
       'Vrátí metadata, tagy, vazby a přílohy dokumentu. S `include_text: true` přidá '
@@ -2009,9 +3007,9 @@ export const TOOLS = [
     }, ['id']),
     write: false,
     run: async (c, a, tool) => {
-      const document = await c.get(`/documents/${a.id}`, null, tool);
+      const document = await c.get(`/documents/${seg(a.id)}`, null, tool);
       if (!a.include_text) return document;
-      const extractedText = await c.get(`/documents/${a.id}/text`, {
+      const extractedText = await c.get(`/documents/${seg(a.id)}/text`, {
         offset: a.text_offset,
         max_chars: a.text_max_chars,
       }, tool);
@@ -2020,64 +3018,78 @@ export const TOOLS = [
   },
   {
     name: 'list_entity_documents',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Dokumenty připojené k záznamu',
     description:
       'Vrátí dokumenty navázané na odběratele, fakturu, přijatou fakturu, zakázku, '
-      + 'účetní zápis, bankovní transakci nebo pokladní doklad.',
+      + 'účetní zápis, bankovní transakci, pokladní doklad, ostatní pohledávku či závazek '
+      + '(`other_item`) nebo úhradu faktury.',
     inputSchema: schema({
-      entity_type: str('Typ záznamu.', {
-        enum: ['client', 'invoice', 'purchase_invoice', 'project', 'journal_entry', 'bank_transaction', 'cash_document'],
-      }),
+      entity_type: str('Typ záznamu.', { enum: DOCUMENT_ENTITY_TYPES }),
       entity_id: int('ID záznamu.'),
     }, ['entity_type', 'entity_id']),
     write: false,
-    run: (c, a, tool) => c.get(`/documents/by-entity/${a.entity_type}/${a.entity_id}`, null, tool),
+    run: (c, a, tool) => c.get(`/documents/by-entity/${seg(a.entity_type)}/${seg(a.entity_id)}`, null, tool),
   },
   {
     name: 'update_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit metadata dokumentu',
     description:
-      'Změní jen zadaný název, popis nebo kompletní sadu tagů dokumentu. '
+      'Změní jen zadaný název, popis, kompletní sadu tagů (list_document_tags) nebo složku dokumentu '
+      + '(`folder_id` z list_document_folders, 0 = přesun do kořene). '
       + 'Samotný soubor ani jeho vytěžený text nemění.',
     inputSchema: schema({
       id: int('ID dokumentu.'),
       title: str('Název dokumentu.'),
       description: str('Popis dokumentu; prázdný text popis odstraní.'),
       tags: { type: 'array', items: { type: 'string' }, description: 'Kompletní sada tagů.' },
+      folder_id: int('Cílová složka; 0 = kořen bez složky.', { minimum: 0 }),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.patch(`/documents/${a.id}`, changed(a, ['title', 'description', 'tags']), tool),
+    run: async (c, a, tool) => {
+      const fields = changed(a, ['title', 'description', 'tags']);
+      if (Object.keys(fields).length === 0 && a.folder_id === undefined) {
+        throw new Error('Zadej aspoň jedno z title, description, tags a folder_id.');
+      }
+      const result = Object.keys(fields).length > 0 ? await c.patch(`/documents/${seg(a.id)}`, fields, tool) : null;
+      if (a.folder_id === undefined) return result;
+      const moved = await c.post(`/documents/${seg(a.id)}/move`, { folder_id: a.folder_id === 0 ? null : a.folder_id }, tool);
+      return result === null ? moved : { ...result, moved };
+    },
   },
   {
     name: 'link_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Připojit dokument k záznamu',
     description:
-      'Přidá vazbu existujícího dokumentu na záznam stejné firmy. '
-      + 'Nevytváří ani nepřepisuje soubor.',
+      'Přidá vazbu existujícího dokumentu na záznam stejné firmy, např. smlouvu k ostatní '
+      + 'pohledávce či závazku (`other_item`). Nevytváří ani nepřepisuje soubor.',
     inputSchema: schema({
       id: int('ID dokumentu.'),
-      entity_type: str('Typ záznamu.', {
-        enum: ['client', 'invoice', 'purchase_invoice', 'project', 'journal_entry', 'bank_transaction', 'cash_document'],
-      }),
+      entity_type: str('Typ záznamu.', { enum: DOCUMENT_ENTITY_TYPES }),
       entity_id: int('ID záznamu.'),
     }, ['id', 'entity_type', 'entity_id']),
     write: true,
-    run: (c, a, tool) => c.post(`/documents/${a.id}/links`, {
+    run: (c, a, tool) => c.post(`/documents/${seg(a.id)}/links`, {
       entity_type: a.entity_type,
       entity_id: a.entity_id,
     }, tool),
   },
   {
     name: 'unlink_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Odpojit dokument od záznamu',
     description:
       'Odstraní jen vazbu dokumentu na záznam; dokument ani cílový záznam nemaže. '
       + 'Bez `confirm: true` vypíše aktuální dokument k potvrzení.',
     inputSchema: schema({
       id: int('ID dokumentu.'),
-      entity_type: str('Typ záznamu.', {
-        enum: ['client', 'invoice', 'purchase_invoice', 'project', 'journal_entry', 'bank_transaction', 'cash_document'],
-      }),
+      entity_type: str('Typ záznamu.', { enum: DOCUMENT_ENTITY_TYPES }),
       entity_id: int('ID záznamu.'),
       confirm: CONFIRM,
     }, ['id', 'entity_type', 'entity_id']),
@@ -2085,13 +3097,13 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const document = await confirmed(c, a, tool, {
-        path: `/documents/${a.id}`,
+        path: `/documents/${seg(a.id)}`,
         action: 'Odpojit se má dokument',
         label: (row) => `${nameOf(row, a.id)} od ${a.entity_type} #${a.entity_id}`,
       });
       return {
         unlinked: document,
-        result: await c.del(`/documents/${a.id}/links`, tool, {
+        result: await c.del(`/documents/${seg(a.id)}/links`, tool, {
           entity_type: a.entity_type,
           entity_id: a.entity_id,
         }),
@@ -2104,6 +3116,10 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_logbook_cars',
+    api: [
+      ['GET', '/api/logbook/cars'],
+      ['GET', '/api/logbook/cars/{id}'],
+    ],
     title: 'Vozidla knihy jízd',
     description: 'Seznam vozidel; s `id` vrátí detail jednoho vozidla.',
     inputSchema: schema({
@@ -2112,11 +3128,16 @@ export const TOOLS = [
     }),
     write: false,
     run: (c, a, tool) => a.id
-      ? c.get(`/logbook/cars/${a.id}`, null, tool)
+      ? c.get(`/logbook/cars/${seg(a.id)}`, null, tool)
       : c.get('/logbook/cars', { include_archived: a.include_archived ? 1 : undefined }, tool),
   },
   {
     name: 'save_logbook_car',
+    api: [
+      ['GET', '/api/logbook/cars/{id}'],
+      ['POST', '/api/logbook/cars'],
+      ['PUT', '/api/logbook/cars/{id}'],
+    ],
     title: 'Založit nebo upravit vozidlo',
     description:
       'Bez `id` založí vozidlo a vyžaduje registrační značku. S `id` načte současný '
@@ -2128,12 +3149,16 @@ export const TOOLS = [
         if (!String(a.registration ?? '').trim()) throw new Error('Pro nové vozidlo chybí registration.');
         return c.post('/logbook/cars', changed(a, LOGBOOK_CAR_FIELDS), tool);
       }
-      const current = await c.get(`/logbook/cars/${a.id}`, null, tool);
-      return c.put(`/logbook/cars/${a.id}`, merged(current, a, LOGBOOK_CAR_FIELDS), tool);
+      const current = await c.get(`/logbook/cars/${seg(a.id)}`, null, tool);
+      return c.put(`/logbook/cars/${seg(a.id)}`, merged(current, a, LOGBOOK_CAR_FIELDS), tool);
     },
   },
   {
     name: 'delete_logbook_car',
+    api: [
+      ['GET', '/api/logbook/cars/{id}'],
+      ['DELETE', '/api/logbook/cars/{id}'],
+    ],
     title: 'Smazat nepoužité vozidlo',
     description:
       'Smaže jen vozidlo bez jízd a tankování; používané vozidlo je nutné archivovat '
@@ -2143,15 +3168,18 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const car = await confirmed(c, a, tool, {
-        path: `/logbook/cars/${a.id}`,
+        path: `/logbook/cars/${seg(a.id)}`,
         action: 'Smazat se má vozidlo',
         label: (row) => row?.registration ?? nameOf(row, a.id),
       });
-      return { deleted: car, result: await c.del(`/logbook/cars/${a.id}`, tool) };
+      return { deleted: car, result: await c.del(`/logbook/cars/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'list_logbook_trip_categories',
+    api: [
+      ['GET', '/api/logbook/trip-categories'],
+    ],
     title: 'Kategorie cest',
     description:
       'Kategorie určují mimo jiné soukromou nebo služební povahu cesty. '
@@ -2164,6 +3192,10 @@ export const TOOLS = [
   },
   {
     name: 'list_logbook_trips',
+    api: [
+      ['GET', '/api/logbook/trips'],
+      ['GET', '/api/logbook/trips/{id}'],
+    ],
     title: 'Jízdy',
     description: 'Seznam jízd s filtry; s `id` vrátí detail jedné jízdy.',
     inputSchema: schema({
@@ -2179,7 +3211,7 @@ export const TOOLS = [
     }),
     write: false,
     run: (c, a, tool) => a.id
-      ? c.get(`/logbook/trips/${a.id}`, null, tool)
+      ? c.get(`/logbook/trips/${seg(a.id)}`, null, tool)
       : c.get('/logbook/trips', {
         car_id: a.car_id,
         category_id: a.category_id,
@@ -2194,6 +3226,11 @@ export const TOOLS = [
   },
   {
     name: 'save_logbook_trip',
+    api: [
+      ['GET', '/api/logbook/trips/{id}'],
+      ['POST', '/api/logbook/trips'],
+      ['PUT', '/api/logbook/trips/{id}'],
+    ],
     title: 'Přidat nebo upravit jízdu',
     description:
       'Bez `id` založí jízdu a vyžaduje vozidlo, datum a výslovně vybranou kategorii. '
@@ -2211,12 +3248,16 @@ export const TOOLS = [
         }
         return c.post('/logbook/trips', changed(a, LOGBOOK_TRIP_FIELDS), tool);
       }
-      const current = await c.get(`/logbook/trips/${a.id}`, null, tool);
-      return c.put(`/logbook/trips/${a.id}`, merged(current, a, LOGBOOK_TRIP_FIELDS), tool);
+      const current = await c.get(`/logbook/trips/${seg(a.id)}`, null, tool);
+      return c.put(`/logbook/trips/${seg(a.id)}`, merged(current, a, LOGBOOK_TRIP_FIELDS), tool);
     },
   },
   {
     name: 'delete_logbook_trip',
+    api: [
+      ['GET', '/api/logbook/trips/{id}'],
+      ['DELETE', '/api/logbook/trips/{id}'],
+    ],
     title: 'Smazat jízdu',
     description: 'Nevratně smaže jízdu. Bez `confirm: true` ji pouze načte k potvrzení.',
     inputSchema: schema({ id: int('ID jízdy.'), confirm: CONFIRM }, ['id']),
@@ -2224,15 +3265,19 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const trip = await confirmed(c, a, tool, {
-        path: `/logbook/trips/${a.id}`,
+        path: `/logbook/trips/${seg(a.id)}`,
         action: 'Smazat se má jízda',
         label: (row) => `${row?.trip_date ?? '?'}: ${row?.origin ?? '?'} → ${row?.destination ?? '?'}`,
       });
-      return { deleted: trip, result: await c.del(`/logbook/trips/${a.id}`, tool) };
+      return { deleted: trip, result: await c.del(`/logbook/trips/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'list_logbook_fuelings',
+    api: [
+      ['GET', '/api/logbook/fuelings'],
+      ['GET', '/api/logbook/fuelings/{id}'],
+    ],
     title: 'Tankování',
     description: 'Seznam tankování s filtry; s `id` vrátí detail jednoho záznamu.',
     inputSchema: schema({
@@ -2249,7 +3294,7 @@ export const TOOLS = [
     }),
     write: false,
     run: (c, a, tool) => a.id
-      ? c.get(`/logbook/fuelings/${a.id}`, null, tool)
+      ? c.get(`/logbook/fuelings/${seg(a.id)}`, null, tool)
       : c.get('/logbook/fuelings', {
         car_id: a.car_id,
         vendor_id: a.vendor_id,
@@ -2265,6 +3310,11 @@ export const TOOLS = [
   },
   {
     name: 'save_logbook_fueling',
+    api: [
+      ['GET', '/api/logbook/fuelings/{id}'],
+      ['POST', '/api/logbook/fuelings'],
+      ['PUT', '/api/logbook/fuelings/{id}'],
+    ],
     title: 'Přidat nebo upravit tankování',
     description:
       'Bez `id` založí ruční tankování a vyžaduje datum a celkovou částku. '
@@ -2279,12 +3329,16 @@ export const TOOLS = [
         if (missing.length > 0) throw new Error(`Pro nové tankování chybí: ${missing.join(', ')}.`);
         return c.post('/logbook/fuelings', changed(a, LOGBOOK_FUELING_FIELDS), tool);
       }
-      const current = await c.get(`/logbook/fuelings/${a.id}`, null, tool);
-      return c.put(`/logbook/fuelings/${a.id}`, merged(current, a, LOGBOOK_FUELING_FIELDS), tool);
+      const current = await c.get(`/logbook/fuelings/${seg(a.id)}`, null, tool);
+      return c.put(`/logbook/fuelings/${seg(a.id)}`, merged(current, a, LOGBOOK_FUELING_FIELDS), tool);
     },
   },
   {
     name: 'delete_logbook_fueling',
+    api: [
+      ['GET', '/api/logbook/fuelings/{id}'],
+      ['DELETE', '/api/logbook/fuelings/{id}'],
+    ],
     title: 'Smazat tankování',
     description: 'Nevratně smaže záznam tankování. Bez `confirm: true` ho pouze načte k potvrzení.',
     inputSchema: schema({ id: int('ID tankování.'), confirm: CONFIRM }, ['id']),
@@ -2292,15 +3346,18 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const fueling = await confirmed(c, a, tool, {
-        path: `/logbook/fuelings/${a.id}`,
+        path: `/logbook/fuelings/${seg(a.id)}`,
         action: 'Smazat se má tankování',
         label: (row) => `${row?.fueled_date ?? '?'}: ${row?.amount_with_vat ?? '?'} ${row?.currency ?? ''}`,
       });
-      return { deleted: fueling, result: await c.del(`/logbook/fuelings/${a.id}`, tool) };
+      return { deleted: fueling, result: await c.del(`/logbook/fuelings/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'logbook_summary',
+    api: [
+      ['GET', '/api/logbook/summary'],
+    ],
     title: 'Souhrn knihy jízd',
     description:
       'Roční souhrn kilometrů, služebních a soukromých jízd, tankování, spotřeby '
@@ -2315,6 +3372,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'vat_return_preview',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Odhad DPH za období',
     description:
       'Náhled přiznání k DPH za zvolené období — jednotlivé řádky i výsledná daňová '
@@ -2335,6 +3394,8 @@ export const TOOLS = [
   },
   {
     name: 'vat_trend',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Vývoj DPH po měsících',
     description: 'Časová řada daňové povinnosti a odpočtů — kolik DPH odvádíme v čase.',
     inputSchema: schema({
@@ -2345,6 +3406,8 @@ export const TOOLS = [
   },
   {
     name: 'vat_drafts_prediction',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Dopad konceptů na DPH',
     description:
       'O kolik se změní DPH, až se vystaví doklady, které jsou zatím v konceptu. '
@@ -2358,6 +3421,8 @@ export const TOOLS = [
   },
   {
     name: 'vat_control_statement_preview',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Náhled kontrolního hlášení',
     description: 'Kontrolní hlášení za období po sekcích (A1–A5, B1–B3) — náhled, ne podání.',
     inputSchema: schema({
@@ -2372,21 +3437,36 @@ export const TOOLS = [
   },
   {
     name: 'vat_ledger',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Záznamní evidence DPH',
     description:
-      'Doklady, ze kterých se DPH za období skládá — na dohledání, proč vychází taková částka.',
+      'Doklady, ze kterých se DPH za období skládá — na dohledání, proč vychází taková částka. '
+      + 'S parametrem kh_section vrátí soupis dokladů oddílu kontrolního hlášení (zařazení stejnou logikou jako KH) se součty. '
+      + 'S dimension_value_id jen díl dokladů připadající na hodnotu dimenze (položka, jinak hlavička, rozpad podílem; '
+      + 'bez oprav § 43/46/74b/79) — doklady k řádku sestavy vat_by_dimension.',
     inputSchema: schema({
       year: int('Rok.', { minimum: 2020, maximum: 2050 }),
       month: int('Měsíc 1–12.', { minimum: 1, maximum: 12 }),
       period: str('Zdaňovací období.', { enum: ['monthly', 'quarterly'] }),
+      kh_section: str('Oddíl kontrolního hlášení; none = doklady mimo KH, all = všechny oddíly.', {
+        enum: ['all', 'A.1', 'A.2', 'A.4', 'A.5', 'B.1', 'B.2', 'B.3', 'none'],
+      }),
+      ...DIMENSION_FILTER,
     }),
     write: false,
-    run: (c, a, tool) => c.get('/reports/dph-book/preview', {
-      year: a.year, month: a.month, period: a.period,
-    }, tool),
+    run: (c, a, tool) => (a.kh_section
+      ? c.get('/reports/kh-evidence/preview', {
+        year: a.year, month: a.month, period: a.period ?? 'monthly', section: a.kh_section, ...dimensionQuery(a),
+      }, tool)
+      : c.get('/reports/dph-book/preview', {
+        year: a.year, month: a.month, period: a.period, ...dimensionQuery(a),
+      }, tool)),
   },
   {
     name: 'vat_summary_report_preview',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Náhled souhrnného hlášení',
     description: 'Souhrnné hlášení k plnění do EU za období — náhled, ne podání.',
     inputSchema: schema({
@@ -2401,6 +3481,8 @@ export const TOOLS = [
   },
   {
     name: 'income_tax_analysis',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Odhad daně z příjmů',
     description:
       'Rozbor základu daně a odhad daňové povinnosti za rok, včetně záloh. '
@@ -2413,11 +3495,17 @@ export const TOOLS = [
   },
   {
     name: 'list_tax_submissions',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Historie daňových podání',
     description: 'Odeslaná i připravená podání (DPH, KH, SH) s jejich stavem.',
-    inputSchema: schema({ ...PAGING }),
+    inputSchema: schema({
+      ...WINDOW,
+      status: str('Stav podání, jinak všechny.'),
+      form_code: str('Kód výkazu, například dphdp3.'),
+    }),
     write: false,
-    run: (c, a, tool) => c.get('/reports/submissions', { page: a.page, per_page: a.per_page }, tool),
+    run: (c, a, tool) => c.get('/reports/submissions', { limit: a.limit, offset: a.offset, status: a.status, form_code: a.form_code }, tool),
   },
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -2425,6 +3513,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_accounting_periods',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Účetní období',
     description:
       'Seznam účetních období s jejich ID a stavem (otevřené / uzavřené). '
@@ -2435,6 +3525,8 @@ export const TOOLS = [
   },
   {
     name: 'trial_balance',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Obratová předvaha',
     description:
       'Obratovka za období — počáteční stavy, obraty MD/D a konečné zůstatky po účtech. '
@@ -2443,42 +3535,58 @@ export const TOOLS = [
       period_id: int('ID účetního období — viz `list_accounting_periods`.'),
       analytics: bool('Rozpad na analytické účty (jinak jen syntetika).'),
       after_closing: bool('Stav po uzávěrkových operacích.'),
+      from: date('Začátek rozsahu uvnitř účetního období.'),
+      to: date('Konec rozsahu uvnitř účetního období.'),
+      ...DIMENSION_FILTER,
     }, ['period_id']),
     write: false,
     run: (c, a, tool) => c.get('/accounting/reports/trial-balance', {
       period_id: a.period_id,
       analytics: a.analytics ? 1 : undefined,
       after_closing: a.after_closing ? 1 : undefined,
+      from: a.from,
+      to: a.to,
+      ...dimensionQuery(a),
     }, tool),
   },
   {
     name: 'balance_sheet',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rozvaha',
     description: 'Aktiva a pasiva k datu — majetek firmy a jak je financovaný.',
     inputSchema: schema({
       period_id: int('ID účetního období.'),
-      as_of: date('Stav k datu (RRRR-MM-DD). Bez zadání konec období.'),
+      as_of: date('Stav k datu (RRRR-MM-DD). Bez zadání dřívější z dneška a konce období.'),
+      scope: str('Rozsah výkazu.', { enum: ['auto', 'full', 'small', 'micro'] }),
+      ...DIMENSION_FILTER,
     }, ['period_id']),
     write: false,
     run: (c, a, tool) => c.get('/accounting/reports/balance-sheet', {
-      period_id: a.period_id, as_of: a.as_of,
+      period_id: a.period_id, as_of: a.as_of, scope: a.scope, ...dimensionQuery(a),
     }, tool),
   },
   {
     name: 'income_statement',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Výsledovka',
     description: 'Výkaz zisku a ztráty — výnosy, náklady a hospodářský výsledek za období.',
     inputSchema: schema({
       period_id: int('ID účetního období.'),
-      as_of: date('Stav k datu (RRRR-MM-DD). Bez zadání konec období.'),
+      as_of: date('Stav k datu (RRRR-MM-DD). Bez zadání dřívější z dneška a konce období.'),
+      scope: str('Rozsah výkazu.', { enum: ['auto', 'full', 'small', 'micro'] }),
+      ...DIMENSION_FILTER,
     }, ['period_id']),
     write: false,
     run: (c, a, tool) => c.get('/accounting/reports/income-statement', {
-      period_id: a.period_id, as_of: a.as_of,
+      period_id: a.period_id, as_of: a.as_of, scope: a.scope, ...dimensionQuery(a),
     }, tool),
   },
   {
     name: 'general_ledger',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Hlavní kniha',
     description: 'Zápisy po účtech za období — pro dohledání, z čeho se zůstatek účtu skládá.',
     inputSchema: schema({
@@ -2487,6 +3595,12 @@ export const TOOLS = [
       client: str('Filtr na odběratele.'),
       vendor: str('Filtr na dodavatele.'),
       item: str('Filtr na text položky.'),
+      from: date('Začátek rozsahu uvnitř účetního období.'),
+      to: date('Konec rozsahu uvnitř účetního období.'),
+      after_closing: bool('Stav po uzávěrkových operacích.'),
+      account_from: str('Účet od, včetně; stačí začátek kódu (5, 501).'),
+      account_to: str('Účet do, včetně analytik (5 až 5 = celá třída 5).'),
+      ...DIMENSION_FILTER,
     }, ['period_id']),
     write: false,
     run: (c, a, tool) => c.get('/accounting/reports/general-ledger', {
@@ -2495,23 +3609,60 @@ export const TOOLS = [
       client: a.client,
       vendor: a.vendor,
       item: a.item,
+      from: a.from,
+      to: a.to,
+      after_closing: a.after_closing ? 1 : undefined,
+      account_from: a.account_from,
+      account_to: a.account_to,
+      ...dimensionQuery(a),
     }, tool),
   },
   {
     name: 'account_statement',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Výpis z účtu',
-    description: 'Všechny pohyby na jednom účtu účtové osnovy za období.',
+    description:
+      'Všechny pohyby na jednom účtu účtové osnovy za období. U každého pohybu je `counter_accounts` (protiúčet); '
+      + 'řádek jednoduchého zápisu nese jediný protiúčet (`counter_account_id`) a číslo dvojice (`pair_no`). '
+      + 'Starší složený zápis 1 : N je rozložený na pohyby po dílech (`pair_piece` = pořadí dílu), zápis M : N zůstává v původním tvaru. '
+      + '`pair_status` řádku je `paired` (nese `pair_no`), `derived` (rozložený za běhu) nebo `composite_mn`; u firmy s jednoduchým zápisem '
+      + 'je odpověď označená `layout: "pairs"`. '
+      + 'Podle protiúčtu jde filtrovat a součty protiúčtů přicházejí s první stránkou (`counter_totals`). '
+      + '`group_by_dimension_type` přidá `dimension_breakdown` s počátečním a konečným stavem, obraty a kontrolním součtem.',
     inputSchema: schema({
       account_id: int('ID účtu — viz `chart_of_accounts`.'),
-      period_id: int('ID účetního období.'),
-    }, ['account_id', 'period_id']),
+      from: date('Počátek rozsahu.'),
+      to: date('Konec rozsahu.'),
+      after_closing: bool('Stav po uzávěrkových operacích.'),
+      counter_account_id: int('Jen řádky s tímto protiúčtem nebo jeho analytikou; zůstatek zůstává za celý účet. Nejde kombinovat s filtry dodavatele, odběratele, položky a dimenze.'),
+      client: str('Filtr na odběratele; zúží řádky i počáteční stav.'),
+      vendor: str('Filtr na dodavatele; zúží řádky i počáteční stav.'),
+      item: str('Filtr na text položky; zúží řádky i počáteční stav.'),
+      opening_date: date('Den, jehož otevírací zápis patří do počátečního stavu (začátek rozsahu hlavní knihy).'),
+      include_analytics: bool('false = jen účet sám, bez analytik.'),
+      group_by_dimension_type: int('ID typu dimenze pro rozpad výpisu, viz list_dimensions.', { minimum: 1 }),
+      ...DIMENSION_FILTER,
+      ...PAGING,
+    }, ['account_id', 'from', 'to']),
     write: false,
-    run: (c, a, tool) => c.get(`/accounting/reports/account-statement/${a.account_id}`, {
-      period_id: a.period_id,
+    run: (c, a, tool) => c.get(`/accounting/reports/account-statement/${seg(a.account_id)}`, {
+      from: a.from, to: a.to, page: a.page, per_page: a.per_page,
+      after_closing: a.after_closing ? 1 : undefined,
+      counter_account_id: a.counter_account_id,
+      client: a.client,
+      vendor: a.vendor,
+      item: a.item,
+      opening_date: a.opening_date,
+      include_analytics: a.include_analytics === false ? 0 : undefined,
+      group_by_dimension_type: a.group_by_dimension_type,
+      ...dimensionQuery(a),
     }, tool),
   },
   {
     name: 'saldo',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Saldo (nespárované pohledávky a závazky)',
     description:
       'Saldokonto — nevyrovnané zůstatky vůči odběratelům a dodavatelům podle účetnictví. '
@@ -2529,18 +3680,78 @@ export const TOOLS = [
   },
   {
     name: 'chart_of_accounts',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Účtová osnova',
-    description: 'Účty firmy s jejich ID a názvy — potřeba pro `account_statement`.',
+    description: 'Účty firmy s jejich ID a názvy — potřeba pro `account_statement` a `update_analytic_account`. '
+      + 'Chybí-li analytika, založ ji nástrojem `create_analytic_account`.',
     inputSchema: schema(),
     write: false,
     run: (c, _a, tool) => c.get('/accounting/accounts', null, tool),
   },
   {
+    name: 'create_analytic_account',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Založit analytický účet',
+    description:
+      'Založí analytický účet v účtové osnově pod existujícím syntetickým účtem, např. 378.800 Zápůjčka '
+      + 'nebo 378.810 Úroky pod 378. Typ účtu a stranu zdědí po syntetice. Číslo zapiš s tečkou; bez tečky '
+      + 'ji server doplní (378800 → 378.800). Číslo účtu se později změnit nedá, jen název, a založení samo '
+      + 'nic nezaúčtuje. Syntetický účet ani jiné změny osnovy přes API nejdou. Funguje jen u firmy '
+      + 's podvojným účetnictvím.',
+    inputSchema: schema({
+      account_code: str('Číslo analytiky, např. 378.800.', { pattern: '^[0-9A-Za-z.]{3,10}$' }),
+      name: str('Název účtu, např. „Zápůjčka společníka".', { minLength: 1, maxLength: 190 }),
+      parent_code: str('Syntetický účet, pod který analytika patří (např. 378). Bez zadání se vezme část '
+        + 'čísla před tečkou.', { pattern: '^[0-9A-Za-z.]{1,10}$' }),
+    }, ['account_code', 'name']),
+    write: true,
+    run: async (c, a, tool) => {
+      if (!ACCOUNT_CODE_RE.test(String(a.account_code ?? ''))) {
+        throw new Error('NEPROVEDENO: číslo účtu musí mít 3 až 10 znaků (číslice, písmena, tečka).');
+      }
+      if (!String(a.name ?? '').trim()) throw new Error('NEPROVEDENO: zadej název účtu.');
+      return c.post('/accounting/accounts', {
+        parent_code: analyticParentCode(a),
+        account_code: a.account_code,
+        name: a.name,
+      }, tool);
+    },
+  },
+  {
+    name: 'update_analytic_account',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Přejmenovat nebo deaktivovat analytický účet',
+    description:
+      'Změní název analytického účtu nebo ho deaktivuje (is_active=false) či znovu aktivuje. Číslo účtu se '
+      + 'nemění. Syntetické účty server přes API odmítne. Deaktivovaný účet zůstává v historii, jen ho nejde '
+      + 'použít v nových zápisech. Nic se nezaúčtuje.',
+    inputSchema: schema({
+      id: int('ID účtu — viz `chart_of_accounts`.', { minimum: 1 }),
+      name: str('Nový název.', { minLength: 1, maxLength: 190 }),
+      is_active: bool('false = deaktivovat, true = znovu aktivovat.'),
+    }, ['id']),
+    write: true,
+    run: async (c, a, tool) => {
+      const body = changed(a, ['name', 'is_active']);
+      if (Object.keys(body).length === 0) {
+        throw new Error('NEPROVEDENO: není co měnit; zadej `name` nebo `is_active`.');
+      }
+      return c.patch(`/accounting/accounts/${seg(a.id)}`, body, tool);
+    },
+  },
+  {
     name: 'list_journal_entries',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Účetní deník',
     description:
       'Účetní zápisy s filtry na období, datum, zdrojový doklad a text. '
-      + 'Pro dotazy „jak se zaúčtovala tahle faktura" použij `source_type` + `source_id`.',
+      + 'Pro dotazy „jak se zaúčtovala tahle faktura" použij `source_type` + `source_id`. '
+      + 'U firmy s jednoduchým zápisem nese každý zápis `pair_status` (`composite_mn` = M : N k ruční úpravě, `ineligible` = převod nepřipadá v úvahu, jinak null) '
+      + 'a filtr `pair_status` vybere jen takové zápisy. Dvojice (`pairs`) jsou v detailu zápisu (`get_journal_entry`).',
     inputSchema: schema({
       query: str('Fulltext přes popis zápisu.'),
       period_id: int('ID účetního období.'),
@@ -2549,7 +3760,18 @@ export const TOOLS = [
       document_no: str('Číslo účetního dokladu.'),
       source_type: str('Typ zdrojového dokladu.', { examples: ['invoice', 'purchase_invoice'] }),
       source_id: int('ID zdrojového dokladu.'),
+      entry_id: int('ID konkrétního účetního zápisu.'),
+      automation: str('Původ zaúčtování.', { enum: ['auto', 'approved', 'manual'] }),
+      reversal: str('Stav storna.', { enum: ['reversed', 'reversal', 'any', 'none'] }),
+      integrity: str('Jen zjištěné rozdíly částek dokladu a deníku.', { enum: ['amount_mismatch'] }),
+      pair_status: str('Jednoduchý zápis: jen zápisy bez dvojic s daným posouzením.', { enum: ['composite_mn', 'ineligible'] }),
+      account_from: str('Účet od, včetně; stačí začátek kódu (5, 501).'),
+      account_to: str('Účet do, včetně analytik (5 až 5 = celá třída 5).'),
+      amount_from: num('Částka od, včetně.'),
+      amount_to: num('Částka do, včetně.'),
+      ...DIMENSION_FILTER,
       posted: bool('Jen zaúčtované (true) nebo jen nezaúčtované (false).'),
+      include_dimensions: bool('Přidat dimenze účetních zápisů.'),
       ...PAGING,
     }),
     write: false,
@@ -2561,37 +3783,72 @@ export const TOOLS = [
       document_no: a.document_no,
       source_type: a.source_type,
       source_id: a.source_id,
+      entry_id: a.entry_id,
+      automation: a.automation,
+      reversal: a.reversal,
+      integrity: a.integrity,
+      pair_status: a.pair_status,
+      account_from: a.account_from,
+      account_to: a.account_to,
+      amount_from: a.amount_from,
+      amount_to: a.amount_to,
+      ...dimensionQuery(a),
       posted: a.posted === undefined ? undefined : String(a.posted),
+      include_dimensions: a.include_dimensions === undefined ? undefined : a.include_dimensions ? 1 : 0,
       page: a.page,
       per_page: a.per_page,
     }, tool),
   },
   {
     name: 'get_journal_entry',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail účetního zápisu',
-    description: 'Řádky zápisu (MD / D), účty, částky a vazba na zdrojový doklad.',
+    description:
+      'Řádky zápisu (MD / D), účty, částky a vazba na zdrojový doklad. U firmy s jednoduchým zápisem také `pairs` '
+      + '(dvojice: číslo, účet MD a Dal s názvy, částka, text, případný opravný zápis `reversed_by_entry_id`), `pair_no` / `line_text` na řádcích '
+      + 'a `entry_form` (forma zápisu k datu zápisu). '
+      + 'Zápis bez dvojic nese případně `pair_status` = `{status, reason}` (`composite_mn` = M : N k ruční úpravě, `ineligible` = převod nepřipadá v úvahu). '
+      + 'Formu zápisu firmy vrací `journal_entry_form`.',
     inputSchema: schema({ id: int('ID účetního zápisu.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/accounting/journal/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/accounting/journal/${seg(a.id)}`, null, tool),
+  },
+  {
+    name: 'journal_entry_form',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Forma účetního zápisu firmy',
+    description:
+      'Forma účetního zápisu firmy (`composite` = složený, `single` = jednoduchý po dvojicích účet MD / účet Dal) '
+      + 'k dnešnímu dni a historie změn s datem účinnosti. Firma bez historie účtuje složeným zápisem. Jen čtení, '
+      + 'změna formy se dělá v aplikaci.',
+    inputSchema: schema({}),
+    write: false,
+    run: (c, a, tool) => c.get('/accounting/entry-form', null, tool),
   },
   {
     name: 'cash_journal',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Peněžní deník (daňová evidence)',
     description:
       'Peněžní deník OSVČ v daňové evidenci — příjmy a výdaje na hotovostní bázi. '
       + 'Dává smysl jen u firem, které vedou daňovou evidenci, ne účetnictví.',
     inputSchema: schema({
       year: int('Rok.', { minimum: 2020, maximum: 2050 }),
-      date_from: date('Od data (RRRR-MM-DD).'),
-      date_to: date('Do data (RRRR-MM-DD).'),
+      from: date('Od data (RRRR-MM-DD).'),
+      to: date('Do data (RRRR-MM-DD).'),
     }),
     write: false,
     run: (c, a, tool) => c.get('/tax-evidence/cash-journal', {
-      year: a.year, date_from: a.date_from, date_to: a.date_to,
+      year: a.year, from: a.from, to: a.to,
     }, tool),
   },
   {
     name: 'get_vat_status_history',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Historie plátcovství DPH firmy',
     description:
       'Historie plátcovství DPH vlastní firmy (tabulka supplier_vat_status_history) — '
@@ -2623,6 +3880,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'search_products',
+    api: [
+      ['GET', '/api/stock/items/search'],
+    ],
     title: 'Rychlé hledání zboží',
     description:
       'Našeptávač nad skladovými kartami — hledá podle názvu, kódu/SKU a EAN. '
@@ -2636,6 +3896,9 @@ export const TOOLS = [
   },
   {
     name: 'list_products',
+    api: [
+      ['GET', '/api/stock/items'],
+    ],
     title: 'Seznam zboží',
     description:
       'Skladové karty s filtry. `type: "goods"` vrátí jen e-shopové zboží, '
@@ -2673,6 +3936,8 @@ export const TOOLS = [
   },
   {
     name: 'get_product',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Karta zboží',
     description:
       'Kompletní e-shopová karta zboží — popis, kategorie, výrobce, parametry, štítky a média. '
@@ -2680,10 +3945,12 @@ export const TOOLS = [
       + '`update_product`; e-shopový obsah přes `update_product_card`.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/products/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/products/${seg(a.id)}`, null, tool),
   },
   {
     name: 'get_catalog_facets',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Počty hodnot katalogových filtrů',
     description: 'Vrací počty výrobců, dodavatelů, kategorií, štítků a dostupnosti v celé filtrované množině. Každá faseta uvádí případné omezení počtu hodnot příznakem truncated.',
     inputSchema: schema({
@@ -2704,14 +3971,18 @@ export const TOOLS = [
   },
   {
     name: 'get_catalog_job',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Průběh katalogové úlohy',
     description: 'Načte průběh a souhrnný výsledek katalogové úlohy v aktuální firmě. Dostupnost závisí na oprávnění pro konkrétní druh úlohy.',
     inputSchema: schema({ id: int('ID úlohy.', { minimum: 1 }) }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/jobs/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/jobs/${seg(a.id)}`, null, tool),
   },
   {
     name: 'get_products_batch',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Dávkový detail zboží',
     description:
       'Načte vybraná pole až 500 karet v jednom čtecím požadavku. Položky odpovědi '
@@ -2762,6 +4033,8 @@ export const TOOLS = [
   },
   {
     name: 'create_product',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit zboží',
     description:
       'Založí novou skladovou kartu. Pro e-shopové zboží nech `item_type` na `goods`.\n\n'
@@ -2789,6 +4062,8 @@ export const TOOLS = [
   },
   {
     name: 'update_product',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit skladovou identitu zboží',
     description:
       'Změní SKU, název, měrnou jednotku, EAN, sazbu DPH, minimální zásobu nebo aktivitu karty. '
@@ -2811,13 +4086,15 @@ export const TOOLS = [
       note: str('Interní poznámka.'),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.put(`/stock/items/${a.id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/stock/items/${seg(a.id)}`, changed(a, [
       'name', 'sku', 'item_type', 'unit', 'ean', 'vat_rate_id',
       'sale_price_without_vat', 'min_qty', 'is_active', 'note',
     ]), tool),
   },
   {
     name: 'delete_product',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat zboží',
     description:
       'Smaže skladovou kartu i s jejím e-shopovým obsahem, cenami a médii.\n\n'
@@ -2829,15 +4106,17 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/items/${a.id}`,
+        path: `/stock/items/${seg(a.id)}`,
         action: 'Smazat se má skladová karta',
         label: (row) => nameOf(row, a.id),
       });
-      return { deleted: was, result: await c.del(`/stock/items/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/stock/items/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'product_movements',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Skladová kniha zboží',
     description:
       'Pohyby jedné karty (příjmy, výdeje, převody, inventurní rozdíly) s běžnou bilancí '
@@ -2850,7 +4129,7 @@ export const TOOLS = [
       ...WINDOW,
     }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/items/${a.id}/movements`, {
+    run: (c, a, tool) => c.get(`/stock/items/${seg(a.id)}/movements`, {
       warehouse_id: a.warehouse_id, from: a.from, to: a.to, limit: a.limit, offset: a.offset,
     }, tool),
   },
@@ -2860,6 +4139,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'update_product_card',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit e-shopový obsah zboží',
     description:
       'Uloží e-shopovou část karty: výrobce, záruku, dodací lhůtu, hmotnost, publikaci do '
@@ -2872,6 +4153,7 @@ export const TOOLS = [
       + '`list_product_attributes`, `list_fee_types`.',
     inputSchema: schema({
       id: int('ID zboží (skladové karty).'),
+      row_version: int('Aktuální verze karty z `get_product`; chrání před přepsáním souběžné změny.', { minimum: 1 }),
       manufacturer_id: int('ID výrobce. `null` výrobce odebere.', { type: ['integer', 'null'] }),
       warranty_months: int('Záruka v měsících.', { minimum: 0 }),
       delivery_days: int('Obvyklá dodací lhůta ve dnech.', { minimum: 0 }),
@@ -2923,9 +4205,10 @@ export const TOOLS = [
         },
         ['fee_type_id', 'amount'],
       ),
-    }, ['id']),
+    }, ['id', 'row_version']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/products/${a.id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/eshop/products/${seg(a.id)}`, changed(a, [
+      'row_version',
       'manufacturer_id', 'warranty_months', 'delivery_days', 'weight_g',
       'export_eshop', 'is_stocked', 'pricing_base',
       'i18n', 'categories', 'tag_ids', 'attributes', 'fees',
@@ -2933,13 +4216,15 @@ export const TOOLS = [
   },
   {
     name: 'get_product_i18n',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Jazykové verze zboží',
     description:
       'Překlady karty zboží po jazycích — název, popisy a SEO. Načti je před úpravou '
       + 'textů, protože `update_product_card` sekci `i18n` nahrazuje celou.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/products/${a.id}/i18n`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/products/${seg(a.id)}/i18n`, null, tool),
   },
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -2947,16 +4232,20 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'get_product_prices',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Cenotvorba zboží',
     description:
       'Prodejní ceny zboží po měnách — režim (přirážka / pevná cena), procento přirážky, '
       + 'zaokrouhlení a spočítaná cena.',
     inputSchema: schema({ id: int('ID zboží.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/products/${a.id}/prices`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/products/${seg(a.id)}/prices`, null, tool),
   },
   {
     name: 'get_product_prices_batch',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Dávkové efektivní ceny zboží',
     description:
       'Vrátí efektivní prodejní cenu až 500 položek pro požadované množství. '
@@ -2989,6 +4278,8 @@ export const TOOLS = [
   },
   {
     name: 'set_product_prices',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Změnit ceny zboží',
     description:
       'Uloží cenotvorbu zboží a hned ji přepočítá. MĚNÍ PRODEJNÍ CENY V OSTRÉM E-SHOPU.\n\n'
@@ -3000,10 +4291,12 @@ export const TOOLS = [
       prices: PRICE_ROWS,
     }, ['id', 'prices']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/products/${a.id}/prices`, { prices: a.prices }, tool),
+    run: (c, a, tool) => c.put(`/eshop/products/${seg(a.id)}/prices`, { prices: a.prices }, tool),
   },
   {
     name: 'recompute_product_prices',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Přepočítat ceny zboží',
     description:
       'Vynutí přepočet prodejních cen z aktuální pořizovací ceny a nastavené přirážky. '
@@ -3011,20 +4304,24 @@ export const TOOLS = [
       + 'jinou nákupní cenu. Ceny s ručním přepisem (`is_manual_override`) zůstanou.',
     inputSchema: schema({ id: int('ID zboží.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/eshop/products/${a.id}/prices/recompute`, {}, tool),
+    run: (c, a, tool) => c.post(`/eshop/products/${seg(a.id)}/prices/recompute`, {}, tool),
   },
   {
     name: 'get_product_vendors',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Dodavatelé zboží',
     description:
       'Dodavatelé jednoho zboží s nákupní cenou, kódem u dodavatele, dodací lhůtou '
       + 'a jejich hlášeným stavem skladem.',
     inputSchema: schema({ id: int('ID zboží.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/products/${a.id}/vendors`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/products/${seg(a.id)}/vendors`, null, tool),
   },
   {
     name: 'set_product_vendors',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Změnit dodavatele zboží',
     description:
       'Uloží seznam dodavatelů zboží. Seznam je ÚPLNÝ — dodavatel, který v něm chybí, '
@@ -3037,7 +4334,7 @@ export const TOOLS = [
       vendors: VENDOR_ROWS,
     }, ['id', 'vendors']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/products/${a.id}/vendors`, { vendors: a.vendors }, tool),
+    run: (c, a, tool) => c.put(`/eshop/products/${seg(a.id)}/vendors`, { vendors: a.vendors }, tool),
   },
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -3050,6 +4347,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'get_product_packaging',
+    api: [
+      ['GET', '/api/stock/items/{id}/packaging'],
+    ],
     title: 'Balení zboží',
     description:
       'Nadřazené jednotky karty (karton, paleta) — kód balení, poměr k základní jednotce '
@@ -3057,10 +4357,12 @@ export const TOOLS = [
       + 'jednotka. `in_use: true` = balení už nese řádek faktury, takže mu nejde změnit poměr.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/items/${a.id}/packaging`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/items/${seg(a.id)}/packaging`, null, tool),
   },
   {
     name: 'get_product_customer_prices',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Individuální ceny zákazníků u zboží',
     description:
       'Smluvní ceny jednotlivých odběratelů na kartě: pevná cena nebo sleva v %, měna, '
@@ -3069,22 +4371,26 @@ export const TOOLS = [
       + 's akcí) spočítá `quote_product_prices`.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/items/${a.id}/customer-prices`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/items/${seg(a.id)}/customer-prices`, null, tool),
   },
   {
     name: 'get_product_price_levels',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Ceny zboží v cenových hladinách',
     description:
       'Cena karty v každé aktivní cenové hladině a měně: standardní cena, výsledná cena '
       + 'v hladině a odkud pochází (`source`: výjimka produktu, kategorie, výrobce nebo '
-      + 'výchozí sleva hladiny), včetně případné výjimky produktu. Počítá se dnes, '
-      + 'pro množství 1 a bez akce.',
+      + 'výchozí hodnota hladiny), včetně případné výjimky produktu. `discount_pct` je sleva v %, '
+      + 'záporná hodnota je přirážka. Počítá se dnes, pro množství 1 a bez akce.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/items/${a.id}/price-levels`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/items/${seg(a.id)}/price-levels`, null, tool),
   },
   {
     name: 'quote_product_prices',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Nacenit zboží pro odběratele',
     description:
       'Spočítá prodejní cenu řádků přesně tak, jak je nacení faktura: pro zadaného '
@@ -3120,9 +4426,12 @@ export const TOOLS = [
   },
   {
     name: 'list_price_levels',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Cenové hladiny odběratelů',
     description:
-      'Číselník cenových hladin (např. Bronze / Silver / Gold) s výchozí slevou, počtem '
+      'Číselník cenových hladin (např. Bronze / Silver / Gold) s výchozí slevou nebo přirážkou '
+      + '(`default_discount_pct`, záporná hodnota = přirážka), počtem '
       + 'odběratelů a počtem pravidel. Hladinu odběratele ukazuje `get_client` '
       + '(`price_level_id`, `price_level_name`); odběratel bez hladiny se naceňuje standardní cenou.',
     inputSchema: schema({ active_only: bool('Jen aktivní hladiny.') }),
@@ -3131,24 +4440,28 @@ export const TOOLS = [
   },
   {
     name: 'get_price_level',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail cenové hladiny',
     description:
-      'Jedna cenová hladina i s pravidly: sleva v % nebo pevná cena podle produktu, kategorie '
-      + 'nebo výrobce, volitelně jen v jedné měně. Při nacenění vyhrává produkt před kategorií '
-      + 'a výrobcem, pak vyšší `priority`; bez pravidla platí výchozí sleva hladiny.',
+      'Jedna cenová hladina i s pravidly: sleva v % (záporná = přirážka) nebo pevná cena podle '
+      + 'produktu, kategorie nebo výrobce, volitelně jen v jedné měně. Při nacenění vyhrává produkt '
+      + 'před kategorií a výrobcem, pak vyšší `priority`; bez pravidla platí výchozí hodnota hladiny.',
     inputSchema: schema({
       id: int('ID cenové hladiny (z `list_price_levels`).'),
       include_rules: bool('Načíst i pravidla hladiny (výchozí ano).'),
     }, ['id']),
     write: false,
     run: async (c, a, tool) => {
-      const level = await c.get(`/eshop/price-levels/${a.id}`, null, tool);
+      const level = await c.get(`/eshop/price-levels/${seg(a.id)}`, null, tool);
       if (a.include_rules === false) return level;
-      return { ...level, rules: await c.get(`/eshop/price-levels/${a.id}/rules`, null, tool) };
+      return { ...level, rules: await c.get(`/eshop/price-levels/${seg(a.id)}/rules`, null, tool) };
     },
   },
   {
     name: 'list_packaging_units',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Číselník balení',
     description:
       'Kódy nadřazených jednotek firmy (KT = karton, PAL = paleta) s počtem karet, které je '
@@ -3159,6 +4472,8 @@ export const TOOLS = [
   },
   {
     name: 'list_sales_currencies',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Prodejní měny zboží',
     description:
       'Měny, ve kterých má zboží prodejní a akční ceny (číselník e-shopu). Nezaměňovat '
@@ -3169,6 +4484,8 @@ export const TOOLS = [
   },
   {
     name: 'list_eshop_locales',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Jazyky zboží',
     description:
       'Jazykové mutace karet zboží a kategorií. Kód jazyka patří do `locale` '
@@ -3181,21 +4498,24 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   // E-shop — média zboží
   //
-  // Nahrání souboru tady není: API ho bere jako multipart upload a tenhle
-  // server umí posílat jen JSON. Fotky se nahrávají v aplikaci, agent s nimi
-  // pak může pracovat (popisky, pořadí, hlavní obrázek, smazání).
+  // Nahrání souboru je v `file-tools.mjs` (`upload_product_media`), tady se
+  // s nahranými médii pracuje (popisky, pořadí, hlavní obrázek, smazání).
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_product_media',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Média zboží',
     description:
       'Obrázky a přílohy karty zboží s jejich id, pořadím a příznakem hlavního obrázku.',
     inputSchema: schema({ id: int('ID zboží.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/products/${a.id}/media`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/products/${seg(a.id)}/media`, null, tool),
   },
   {
     name: 'update_product_media',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit médium zboží',
     description:
       'Změní popisky média (`title`, `alt_text`), pořadí, publikaci do e-shopu, nebo ho '
@@ -3210,12 +4530,14 @@ export const TOOLS = [
       is_primary: bool('Nastavit jako hlavní obrázek karty.'),
     }, ['media_id']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/media/${a.media_id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/eshop/media/${seg(a.media_id)}`, changed(a, [
       'title', 'alt_text', 'display_order', 'export_eshop', 'is_primary',
     ]), tool),
   },
   {
     name: 'reorder_product_media',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Přeuspořádat média zboží',
     description:
       'Nastaví pořadí médií karty. Pošli id médií v pořadí, v jakém se mají zobrazovat; '
@@ -3230,10 +4552,12 @@ export const TOOLS = [
       },
     }, ['id', 'order']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/products/${a.id}/media/reorder`, { order: a.order }, tool),
+    run: (c, a, tool) => c.put(`/eshop/products/${seg(a.id)}/media/reorder`, { order: a.order }, tool),
   },
   {
     name: 'delete_product_media',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat médium zboží',
     description:
       'Odebere obrázek nebo přílohu z karty zboží. Nevratné — soubor se z aplikace '
@@ -3248,7 +4572,7 @@ export const TOOLS = [
     run: async (c, a, tool) => {
       // Médium se maže globální cestou /eshop/media/{mid}, takže příslušnost ke
       // kartě ověřujeme sami — jinak by překlep v id smazal fotku cizímu zboží.
-      const media = rows(await c.get(`/eshop/products/${a.id}/media`, null, tool));
+      const media = rows(await c.get(`/eshop/products/${seg(a.id)}/media`, null, tool));
       const hit = media.find((m) => Number(m?.id) === Number(a.media_id));
       if (!hit) {
         throw new Error(
@@ -3257,7 +4581,7 @@ export const TOOLS = [
         );
       }
       requireConfirm(a, 'Smazat se má médium zboží', `#${hit.id} ${hit.title ?? hit.file_name ?? ''}`);
-      return { deleted: hit, result: await c.del(`/eshop/media/${a.media_id}`, tool) };
+      return { deleted: hit, result: await c.del(`/eshop/media/${seg(a.media_id)}`, tool) };
     },
   },
 
@@ -3266,6 +4590,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_categories',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Kategorie e-shopu',
     description:
       'Celý strom kategorií zboží. Zanoření je v `path` a `depth`, takže se z plochého '
@@ -3276,14 +4602,18 @@ export const TOOLS = [
   },
   {
     name: 'get_category',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail kategorie',
     description: 'Jedna kategorie včetně jazykových verzí.',
     inputSchema: schema({ id: int('ID kategorie.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/categories/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/categories/${seg(a.id)}`, null, tool),
   },
   {
     name: 'create_category',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit kategorii',
     description:
       'Vytvoří kategorii pod zadaným rodičem, nebo v kořeni (bez `parent_id`). '
@@ -3303,6 +4633,8 @@ export const TOOLS = [
   },
   {
     name: 'update_category',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit kategorii',
     description:
       'Změní kód, název, pořadí, publikaci nebo archivaci kategorie. Uveď jen to, co se '
@@ -3317,12 +4649,14 @@ export const TOOLS = [
       archived: bool('Archivovaná kategorie — zůstane v datech, ale nenabízí se.'),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/categories/${a.id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/eshop/categories/${seg(a.id)}`, changed(a, [
       'code', 'name', 'display_order', 'export_eshop', 'archived',
     ]), tool),
   },
   {
     name: 'move_category',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Přesunout kategorii',
     description:
       'Přeřadí kategorii pod jiného rodiče i s celým jejím podstromem. Bez `parent_id` '
@@ -3333,12 +4667,14 @@ export const TOOLS = [
       parent_id: int('ID nového rodiče. Vynech (nebo `null`) pro přesun do kořene.', { type: ['integer', 'null'] }),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/eshop/categories/${a.id}/move`, {
+    run: (c, a, tool) => c.post(`/eshop/categories/${seg(a.id)}/move`, {
       parent_id: a.parent_id ?? null,
     }, tool),
   },
   {
     name: 'delete_category',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat kategorii',
     description:
       'Smaže kategorii. Zvaž místo toho archivaci (`update_category` s `archived: true`) — '
@@ -3348,31 +4684,35 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/eshop/categories/${a.id}`,
+        path: `/eshop/categories/${seg(a.id)}`,
         action: 'Smazat se má kategorie',
         label: (row) => nameOf(row, a.id),
       });
-      return { deleted: was, result: await c.del(`/eshop/categories/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/eshop/categories/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'get_category_i18n',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Jazykové verze kategorie',
     description: 'Překlady názvu, popisu a URL kategorie po jazycích.',
     inputSchema: schema({ id: int('ID kategorie.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/categories/${a.id}/i18n`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/categories/${seg(a.id)}/i18n`, null, tool),
   },
   {
     name: 'set_category_i18n',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Uložit jazykové verze kategorie',
     description:
-      'Uloží překlady kategorie. Seznam je ÚPLNÝ — jazyk, který v něm chybí, se smaže; '
-      + 'načti proto nejdřív `get_category_i18n`. Řádky bez `locale` nebo `name` server přeskočí.',
+      'Uloží překlady kategorie. Uvedené jazyky se založí nebo přepíšou, ostatní zůstanou. '
+      + 'Vynechaný `description` nebo `seo_slug` si jazyk ponechá, prázdný řetězec ho smaže.',
     inputSchema: schema({
       id: int('ID kategorie.'),
       translations: arrayOf(
-        'Kompletní sada jazykových verzí kategorie.',
+        'Jazykové verze kategorie k uložení.',
         {
           locale: str('Kód jazyka, max 5 znaků — např. cs, en, de.', { maxLength: 5 }),
           name: str('Název kategorie v tomto jazyce.'),
@@ -3383,7 +4723,7 @@ export const TOOLS = [
       ),
     }, ['id', 'translations']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/categories/${a.id}/i18n`, {
+    run: (c, a, tool) => c.put(`/eshop/categories/${seg(a.id)}/i18n`, {
       translations: a.translations,
     }, tool),
   },
@@ -3477,7 +4817,9 @@ export const TOOLS = [
     },
     descriptions: {
       list: 'Číselník poplatků ke zboží — autorský, recyklační, WEEE. Konkrétní částky se '
-        + 'nastavují u zboží v sekci `fees` nástroje `update_product_card`.',
+        + 'nastavují u zboží v sekci `fees` nástroje `update_product_card`. Typ s `is_recycling_fee` '
+        + 'je recyklační příspěvek (zákon č. 542/2020 Sb., § 73): na vydanou fakturu se propíše '
+        + 'samostatným řádkem pod zboží; `rate_basis` říká, zda je sazba karty za kus, nebo za kg hmotnosti.',
       get: 'Jeden typ poplatku i s navázanou sazbou DPH.',
       create: 'Založí typ poplatku. Kód musí být v rámci firmy unikátní (jinak 409).',
       update: 'Změní název, kód, sazbu DPH nebo archivaci poplatku. Uveď jen to, co se má změnit.',
@@ -3489,6 +4831,9 @@ export const TOOLS = [
       code: str('Unikátní kód.', { maxLength: 30 }),
       name: str('Název poplatku.', { maxLength: 120 }),
       vat_rate_id: int('ID sazby DPH poplatku — číselník vrací `list_vat_rates`.'),
+      is_recycling_fee: bool('Recyklační příspěvek: prodej zboží s tímto poplatkem doplní na fakturu samostatný řádek příspěvku.'),
+      rate_basis: str('Sazba na kartě je za kus (`piece`), nebo za kg hmotnosti karty (`kg`).', { enum: ['piece', 'kg'] }),
+      collective_category: str('Skupina kolektivního systému (podklad k přehledu prodaného množství).', { maxLength: 60 }),
       archived: bool('Archivovaný poplatek.'),
     },
     required: ['code', 'name'],
@@ -3539,16 +4884,20 @@ export const TOOLS = [
   }),
   {
     name: 'list_attribute_options',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Hodnoty parametru',
     description:
       'Výčet hodnot parametru typu `enum` (např. u parametru „Barva" hodnoty červená, modrá). '
       + '`id` hodnoty se dosazuje do `option_id` v sekci `attributes` nástroje `update_product_card`.',
     inputSchema: schema({ attribute_id: int('ID parametru (musí být typu `enum`).') }, ['attribute_id']),
     write: false,
-    run: (c, a, tool) => c.get(`/eshop/attributes/${a.attribute_id}/options`, null, tool),
+    run: (c, a, tool) => c.get(`/eshop/attributes/${seg(a.attribute_id)}/options`, null, tool),
   },
   {
     name: 'create_attribute_option',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Přidat hodnotu parametru',
     description: 'Přidá další volitelnou hodnotu k parametru typu `enum`.',
     inputSchema: schema({
@@ -3558,30 +4907,32 @@ export const TOOLS = [
       display_order: int('Pořadí v nabídce.'),
     }, ['attribute_id', 'code', 'label']),
     write: true,
-    run: (c, a, tool) => c.post(`/eshop/attributes/${a.attribute_id}/options`, changed(a, [
+    run: (c, a, tool) => c.post(`/eshop/attributes/${seg(a.attribute_id)}/options`, changed(a, [
       'code', 'label', 'display_order',
     ]), tool),
   },
   {
     name: 'update_attribute_option',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit hodnotu parametru',
     description:
-      'Přejmenuje hodnotu parametru. Na rozdíl od ostatních úprav vyžaduje server '
-      + 'kód i text zároveň — pošli obojí, i když měníš jen jedno (současné hodnoty '
-      + 'najdeš v `list_attribute_options`).',
+      'Přejmenuje hodnotu parametru. Pošli jen to, co měníš; vynechané pole zůstane beze změny.',
     inputSchema: schema({
       option_id: int('ID hodnoty (z `list_attribute_options`).'),
       code: str('Kód hodnoty.', { maxLength: 50 }),
       label: str('Zobrazovaný text hodnoty.', { maxLength: 120 }),
       display_order: int('Pořadí v nabídce.'),
-    }, ['option_id', 'code', 'label']),
+    }, ['option_id']),
     write: true,
-    run: (c, a, tool) => c.put(`/eshop/attribute-options/${a.option_id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/eshop/attribute-options/${seg(a.option_id)}`, changed(a, [
       'code', 'label', 'display_order',
     ]), tool),
   },
   {
     name: 'delete_attribute_option',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat hodnotu parametru',
     description:
       'Odebere jednu volitelnou hodnotu parametru typu `enum`. Zboží, které tuhle hodnotu '
@@ -3597,7 +4948,7 @@ export const TOOLS = [
       // Mazací cesta je globální (/eshop/attribute-options/{oid}), takže si
       // příslušnost k parametru ověříme sami — jinak by překlep v id smazal
       // hodnotu úplně jinému parametru.
-      const options = rows(await c.get(`/eshop/attributes/${a.attribute_id}/options`, null, tool));
+      const options = rows(await c.get(`/eshop/attributes/${seg(a.attribute_id)}/options`, null, tool));
       const hit = options.find((o) => Number(o?.id) === Number(a.option_id));
       if (!hit) {
         throw new Error(
@@ -3606,7 +4957,7 @@ export const TOOLS = [
         );
       }
       requireConfirm(a, 'Smazat se má hodnota parametru', `#${hit.id} ${hit.label ?? hit.code ?? ''}`);
-      return { deleted: hit, result: await c.del(`/eshop/attribute-options/${a.option_id}`, tool) };
+      return { deleted: hit, result: await c.del(`/eshop/attribute-options/${seg(a.option_id)}`, tool) };
     },
   },
 
@@ -3615,9 +4966,12 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_warehouses',
+    api: [
+      ['GET', '/api/stock/warehouses'],
+    ],
     title: 'Seznam skladů',
     description:
-      'Sklady firmy s jejich ID a aktuální hodnotou zásob. ID se používá ve filtrech '
+      'Sklady firmy s jejich ID a aktuální hodnotou zásob (hodnotu vidí jen interní role). ID se používá ve filtrech '
       + 'ostatních skladových nástrojů a na skladových dokladech.',
     inputSchema: schema({ active_only: bool('Jen aktivní sklady.') }),
     write: false,
@@ -3625,14 +4979,19 @@ export const TOOLS = [
   },
   {
     name: 'get_warehouse',
+    api: [
+      ['GET', '/api/stock/warehouses/{id}'],
+    ],
     title: 'Detail skladu',
-    description: 'Jeden sklad včetně aktuální hodnoty zásob.',
+    description: 'Jeden sklad včetně aktuální hodnoty zásob (hodnotu vidí jen interní role).',
     inputSchema: schema({ id: int('ID skladu.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/warehouses/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/warehouses/${seg(a.id)}`, null, tool),
   },
   {
     name: 'create_warehouse',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit sklad',
     description:
       'Vytvoří nový sklad. Kód musí být v rámci firmy unikátní (jinak 409). '
@@ -3651,6 +5010,8 @@ export const TOOLS = [
   },
   {
     name: 'update_warehouse',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit sklad',
     description: 'Změní kód, název, výchozí příznak, aktivitu nebo poznámku skladu. Uveď jen to, co se má změnit.',
     inputSchema: schema({
@@ -3663,12 +5024,14 @@ export const TOOLS = [
       note: str('Poznámka.'),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.put(`/stock/warehouses/${a.id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/stock/warehouses/${seg(a.id)}`, changed(a, [
       'code', 'name', 'is_default', 'is_active', 'note',
     ]), tool),
   },
   {
     name: 'delete_warehouse',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat sklad',
     description:
       'Smaže sklad. Server to dovolí jen u skladu s nulovým stavem a bez jediného pohybu '
@@ -3678,11 +5041,11 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/warehouses/${a.id}`,
+        path: `/stock/warehouses/${seg(a.id)}`,
         action: 'Smazat se má sklad',
         label: (row) => nameOf(row, a.id),
       });
-      return { deleted: was, result: await c.del(`/stock/warehouses/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/stock/warehouses/${seg(a.id)}`, tool) };
     },
   },
 
@@ -3691,6 +5054,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'stock_levels',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Stav zásob',
     description:
       'Aktuální množství po dvojicích karta × sklad, s filtrem na sklad, typ karty '
@@ -3713,10 +5078,13 @@ export const TOOLS = [
   },
   {
     name: 'stock_availability',
+    api: [
+      ['GET', '/api/stock/availability'],
+    ],
     title: 'Dostupnost konkrétního zboží',
     description:
-      'Dostupné množství pro vyjmenované karty — na rozdíl od `stock_levels` počítá '
-      + 'i s rezervacemi. Pro dotazy „můžeme to hned expedovat?".',
+      'Množství vyjmenovaných karet ve skladech určených k prodeji. Rezervace neodečítá; '
+      + 'prodejné množství po rezervacích vrací `stock_quantities`.',
     inputSchema: schema({
       item_ids: {
         type: 'array',
@@ -3733,6 +5101,8 @@ export const TOOLS = [
   },
   {
     name: 'stock_status_report',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Sestava stavu zásob',
     description:
       'Sestava „stav zásob" — množství a hodnota po kartách, se stejnými filtry jako '
@@ -3755,32 +5125,42 @@ export const TOOLS = [
   },
   {
     name: 'stock_valuation',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Ocenění skladu',
     description:
       'Hodnota zásob k datu — pro otázky „kolik máme uloženo ve skladu". Ocenění '
       + 'ke zpětnému datu se rekonstruuje z pohybů.',
     inputSchema: schema({
       warehouse_id: int('Jen tento sklad.'),
+      category_id: int('ID kategorie včetně podkategorií.', { minimum: 1 }),
       date: date('Ocenění k datu (RRRR-MM-DD). Výchozí dnes.'),
     }),
     write: false,
     run: (c, a, tool) => c.get('/stock/reports/valuation', {
-      warehouse_id: a.warehouse_id, date: a.date,
+      warehouse_id: a.warehouse_id, category_id: a.category_id, date: a.date,
     }, tool),
   },
   {
     name: 'get_product_tracking',
+    api: [
+      ['GET', '/api/stock/items/{id}/tracking'],
+    ],
     title: 'Šarže a sériová čísla zboží',
     description:
       'Režim sledování karty (`none`, `lot` šarže, `serial` sériová čísla), převodní jednotky '
       + 'šarží, aktuální rozpis zásoby po šaržích a sériových číslech včetně expirace a úplná '
-      + 'historie jejich pohybů. Odpověď na „ze které šarže jsme to vydali".',
+      + 'historie jejich pohybů. Odpověď na „ze které šarže jsme to vydali". '
+      + 'Klientská role dostane režim, jednotky a aktuální zásobu; historie pohybů je pro ni prázdná.',
     inputSchema: schema({ id: int('ID zboží (skladové karty).') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/items/${a.id}/tracking`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/items/${seg(a.id)}/tracking`, null, tool),
   },
   {
     name: 'list_stock_locations',
+    api: [
+      ['GET', '/api/stock/locations'],
+    ],
     title: 'Skladové lokace',
     description: 'Lokace (regály, pozice) uvnitř skladů firmy, volitelně jen jednoho skladu.',
     inputSchema: schema({ warehouse_id: int('Jen lokace tohoto skladu.', { minimum: 1 }) }),
@@ -3802,6 +5182,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'vendor_offers_list',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Nabídky dodavatelů',
     description:
       'Dvojice zboží × dodavatel: nákupní cena a měna, kód u dodavatele, dodací lhůta, '
@@ -3836,6 +5218,8 @@ export const TOOLS = [
   },
   {
     name: 'vendor_offer_upsert',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Uložit nabídku dodavatele',
     description:
       'Založí nebo upraví nabídku pro dvojici zboží × dodavatel. Jestli už dvojice '
@@ -3880,7 +5264,7 @@ export const TOOLS = [
       }, tool);
       const current = existing?.items?.[0] ?? null;
       if (current) {
-        return c.patch(`/stock/vendor-offers/${current.id}`, changed(a, fields), tool);
+        return c.patch(`/stock/vendor-offers/${seg(current.id)}`, changed(a, fields), tool);
       }
       return c.post('/stock/vendor-offers', {
         stock_item_id: a.stock_item_id,
@@ -3891,6 +5275,8 @@ export const TOOLS = [
   },
   {
     name: 'vendor_offer_delete',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat nabídku dodavatele',
     description:
       'Odebere nabídku dodavatele u zboží. Většinou stačí `vendor_offer_upsert` '
@@ -3902,11 +5288,11 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/vendor-offers/${a.id}`,
+        path: `/stock/vendor-offers/${seg(a.id)}`,
         action: 'Smazat se má nabídka dodavatele',
         label: (row) => `${row?.sku ?? '?'} — ${row?.client_name ?? '?'}`,
       });
-      return { deleted: was, result: await c.del(`/stock/vendor-offers/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/stock/vendor-offers/${seg(a.id)}`, tool) };
     },
   },
 
@@ -3926,13 +5312,17 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'stock_quantities',
+    api: [
+      ['GET', '/api/stock/quantities'],
+    ],
     title: 'Množství ve třech dimenzích',
     description:
       'Pro každé zboží vrátí `on_hand` (skladem), `reserved` (drží vystavená faktura), '
       + '`sellable` = skladem − rezervováno, `in_transit` (objednáno a na cestě), '
       + '`at_vendor` (co hlásí dodavatelé) a `available_to_promise` = skladem − '
       + 'rezervováno + na cestě. K tomu rozpad po skladech, seznam objednávek, '
-      + 'které zboží vezou, a nabídky dodavatelů.\n\n'
+      + 'které zboží vezou, a nabídky dodavatelů. Klientská role nedostane seznam '
+      + 'zdrojových objednávek ani nabídky dodavatelů.\n\n'
       + 'Zákazníkovi slibuj `sellable`, ne `on_hand` — jinak prodáš kus, který už '
       + 'někdo koupil. `available_to_promise` je interní číslo pro plánování nákupu, '
       + 'protože zahrnuje i to, co teprve dorazí; může vyjít i záporně (prodalo se '
@@ -3953,6 +5343,8 @@ export const TOOLS = [
   },
   {
     name: 'stock_in_transit',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zboží na cestě',
     description:
       'Kolik kusů je objednáno u dodavatelů a ještě nedorazilo, s rozpadem na konkrétní '
@@ -3974,6 +5366,8 @@ export const TOOLS = [
   },
   {
     name: 'stock_reservations',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rezervované zboží',
     description:
       'Kusy, které jsou fyzicky skladem, ale drží je vystavená faktura bez zaúčtované '
@@ -3996,6 +5390,8 @@ export const TOOLS = [
   },
   {
     name: 'replenishment_suggest',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Co objednat',
     description:
       'Zboží pod minimální zásobou i s návrhem, kolik ho doobjednat:\n\n'
@@ -4038,6 +5434,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'purchase_orders_list',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Objednávky dodavatelům',
     description:
       'Objednávky vydané dodavatelům s dodavatelem, skladem, termínem, stavem '
@@ -4077,6 +5475,8 @@ export const TOOLS = [
   },
   {
     name: 'purchase_orders_get',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail objednávky',
     description:
       'Jedna objednávka včetně řádků a plnění. U každého řádku je `qty_ordered` '
@@ -4086,10 +5486,12 @@ export const TOOLS = [
       + 'přijaté faktury a vystavené příjemky.',
     inputSchema: schema({ id: int('ID objednávky.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/purchase-orders/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/purchase-orders/${seg(a.id)}`, null, tool),
   },
   {
     name: 'purchase_orders_create',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit objednávku',
     description:
       'Vytvoří objednávku jako ROZPRACOVANOU (draft): číslo zatím nedostane a do '
@@ -4133,6 +5535,8 @@ export const TOOLS = [
   },
   {
     name: 'purchase_orders_update',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit objednávku',
     description:
       'Přepíše rozpracovanou (draft) objednávku VČETNĚ ŘÁDKŮ — pošli je všechny, '
@@ -4170,13 +5574,15 @@ export const TOOLS = [
       ),
     }, ['id', 'vendor_id', 'order_date', 'warehouse_id', 'currency_id', 'lines']),
     write: true,
-    run: (c, a, tool) => c.put(`/stock/purchase-orders/${a.id}`, changed(a, [
+    run: (c, a, tool) => c.put(`/stock/purchase-orders/${seg(a.id)}`, changed(a, [
       'vendor_id', 'order_date', 'warehouse_id', 'currency_id', 'expected_date',
       'exchange_rate', 'vendor_reference', 'note', 'internal_note', 'lines',
     ]), tool),
   },
   {
     name: 'purchase_orders_send',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Odeslat objednávku',
     description:
       'Přepne rozpracovanou objednávku na odeslanou, přidělí jí číslo z řady OBJ '
@@ -4187,10 +5593,12 @@ export const TOOLS = [
       + 'nepřidělí, jen vrátí objednávku beze změny.',
     inputSchema: schema({ id: int('ID rozpracované objednávky.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/stock/purchase-orders/${a.id}/send`, {}, tool),
+    run: (c, a, tool) => c.post(`/stock/purchase-orders/${seg(a.id)}/send`, {}, tool),
   },
   {
     name: 'purchase_orders_confirm',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Potvrdit objednávku dodavatelem',
     description:
       'Zaznamená, že dodavatel objednávku potvrdil — volitelně s JINÝM množstvím '
@@ -4213,12 +5621,14 @@ export const TOOLS = [
       ),
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/stock/purchase-orders/${a.id}/confirm`, changed(a, [
+    run: (c, a, tool) => c.post(`/stock/purchase-orders/${seg(a.id)}/confirm`, changed(a, [
       'expected_date', 'lines',
     ]), tool),
   },
   {
     name: 'purchase_orders_close',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Uzavřít nedodaný zbytek',
     description:
       'Uzavře objednávku s tím, že co nedorazilo, už nedorazí: nedodaný zbytek se '
@@ -4235,7 +5645,7 @@ export const TOOLS = [
     write: true,
     destructive: true,
     run: async (c, a, tool) => {
-      const order = await c.get(`/stock/purchase-orders/${a.id}`, null, tool);
+      const order = await c.get(`/stock/purchase-orders/${seg(a.id)}`, null, tool);
       requireConfirm(
         a,
         'Uzavřít se má nedodaný zbytek objednávky',
@@ -4243,11 +5653,13 @@ export const TOOLS = [
         + `${order?.qty_ordered_total ?? '?'}, přijato ${order?.qty_received_total ?? '?'}, `
         + `neuzavřený zbytek ${order?.qty_remaining_total ?? '?'}`,
       );
-      return c.post(`/stock/purchase-orders/${a.id}/close`, { reason: a.reason }, tool);
+      return c.post(`/stock/purchase-orders/${seg(a.id)}/close`, { reason: a.reason }, tool);
     },
   },
   {
     name: 'purchase_orders_cancel',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Stornovat objednávku',
     description:
       'Stornuje objednávku a vyřadí ji z „na cestě". Jde to JEN dokud se z ní nic '
@@ -4263,28 +5675,32 @@ export const TOOLS = [
     write: true,
     destructive: true,
     run: async (c, a, tool) => {
-      const order = await c.get(`/stock/purchase-orders/${a.id}`, null, tool);
+      const order = await c.get(`/stock/purchase-orders/${seg(a.id)}`, null, tool);
       requireConfirm(
         a,
         'Stornovat se má objednávka',
         `${order?.order_number ?? `#${a.id}`} (${order?.vendor_name ?? '?'}) `
         + `za ${order?.total_without_vat ?? '?'} bez DPH`,
       );
-      return c.post(`/stock/purchase-orders/${a.id}/cancel`, { reason: a.reason }, tool);
+      return c.post(`/stock/purchase-orders/${seg(a.id)}/cancel`, { reason: a.reason }, tool);
     },
   },
   {
     name: 'purchase_orders_reopen',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Znovu otevřít objednávku',
     description:
       'Vrátí uzavřenou objednávku zpět mezi živé: vynuluje uzavřený zbytek a stav '
       + 'dopočítá podle toho, co už reálně dorazilo. Zboží se tím vrátí do „na cestě".',
     inputSchema: schema({ id: int('ID uzavřené objednávky.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/stock/purchase-orders/${a.id}/reopen`, {}, tool),
+    run: (c, a, tool) => c.post(`/stock/purchase-orders/${seg(a.id)}/reopen`, {}, tool),
   },
   {
     name: 'purchase_orders_delete',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat objednávku',
     description:
       'Smaže objednávku i s řádky. Server to dovolí jen u ROZPRACOVANÉ (draft) '
@@ -4295,15 +5711,17 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/purchase-orders/${a.id}`,
+        path: `/stock/purchase-orders/${seg(a.id)}`,
         action: 'Smazat se má objednávka',
         label: (row) => `${row?.order_number ?? `#${a.id}`} — ${row?.vendor_name ?? '?'}`,
       });
-      return { deleted: was, result: await c.del(`/stock/purchase-orders/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/stock/purchase-orders/${seg(a.id)}`, tool) };
     },
   },
   {
     name: 'purchase_orders_receipt',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Příjem z objednávky na sklad',
     description:
       'Založí PŘÍJEMKU z objednávky — jako DRAFT, takže se stavem skladu zatím nic '
@@ -4337,7 +5755,7 @@ export const TOOLS = [
     run: async (c, a, tool) => {
       let lines = a.lines;
       if (!Array.isArray(lines) || lines.length === 0) {
-        const proposal = await c.get(`/stock/purchase-orders/${a.id}/receipt`, null, tool);
+        const proposal = await c.get(`/stock/purchase-orders/${seg(a.id)}/receipt`, null, tool);
         lines = rows(proposal?.lines ?? [])
           .filter((l) => Number(l?.remaining_qty ?? 0) > 0)
           .map((l) => ({ purchase_order_line_id: l.purchase_order_line_id, qty: Number(l.remaining_qty) }));
@@ -4348,7 +5766,7 @@ export const TOOLS = [
           );
         }
       }
-      return c.post(`/stock/purchase-orders/${a.id}/receipt`, {
+      return c.post(`/stock/purchase-orders/${seg(a.id)}/receipt`, {
         doc_date: a.doc_date,
         warehouse_id: a.warehouse_id,
         description: a.description,
@@ -4359,6 +5777,8 @@ export const TOOLS = [
   },
   {
     name: 'purchase_orders_bulk_create',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Hromadně objednat',
     description:
       'Z plochého seznamu „tohle zboží v tomhle množství" založí objednávky '
@@ -4405,6 +5825,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_stock_documents',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Skladové doklady',
     description:
       'Příjemky, výdejky a převodky s filtry na typ, stav, původ, sklad a období.',
@@ -4439,14 +5861,18 @@ export const TOOLS = [
   },
   {
     name: 'get_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail skladového dokladu',
     description: 'Hlavička a řádky jednoho skladového dokladu včetně ocenění.',
     inputSchema: schema({ id: int('ID skladového dokladu.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/documents/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/documents/${seg(a.id)}`, null, tool),
   },
   {
     name: 'create_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit skladový doklad',
     description:
       'Založí ROZPRACOVANÝ skladový doklad (draft). Stav zásob se tím ještě NEMĚNÍ — '
@@ -4474,12 +5900,14 @@ export const TOOLS = [
   },
   {
     name: 'update_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Upravit skladový doklad',
     description:
       'Přepíše rozpracovaný doklad. Zaúčtovaný ani stornovaný doklad upravit NEJDE (422) — '
       + 'tam se chyba řeší stornem přes `reverse_stock_document`.\n\n'
-      + 'Pošleš-li `lines`, nahradí se řádky dokladu KOMPLETNĚ tímto seznamem; '
-      + 'načti si proto nejdřív `get_stock_document`.',
+      + 'Pokud předáš `lines`, použij celý výsledný seznam. U stávajících řádků zadej jejich `id` z `get_stock_document`. '
+      + 'Vynechaná pole těchto řádků se převezmou z detailu. Řádky se zdrojovou vazbou nebo alokací musí zůstat v seznamu se svým ID.',
     inputSchema: schema({
       id: int('ID skladového dokladu (musí být ve stavu `draft`).'),
       doc_date: date('Datum dokladu (RRRR-MM-DD).'),
@@ -4487,15 +5915,32 @@ export const TOOLS = [
       warehouse_id: int('ID skladu.'),
       warehouse_to_id: int('ID cílového skladu u převodky.'),
       partner_name: str('Protistrana.'),
-      lines: STOCK_DOC_LINES,
+      lines: {
+        ...STOCK_DOC_LINES,
+        items: {
+          ...STOCK_DOC_LINES.items,
+          properties: {
+            id: int('ID stávajícího řádku z detailu skladového dokladu. U nového řádku vynechte.', { minimum: 1 }),
+            ...STOCK_DOC_LINES.items.properties,
+          },
+        },
+      },
     }, ['id']),
     write: true,
-    run: (c, a, tool) => c.put(`/stock/documents/${a.id}`, changed(a, [
-      'doc_date', 'description', 'warehouse_id', 'warehouse_to_id', 'partner_name', 'lines',
-    ]), tool),
+    run: async (c, a, tool) => {
+      const path = `/stock/documents/${seg(a.id)}`;
+      const body = changed(a, ['doc_date', 'description', 'warehouse_id', 'warehouse_to_id', 'partner_name']);
+      if (a.lines !== undefined) {
+        const current = await c.get(path, null, tool);
+        body.lines = mergeStockDocumentLines(current.lines, a.lines);
+      }
+      return c.put(path, body, tool);
+    },
   },
   {
     name: 'post_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zaúčtovat skladový doklad',
     description:
       'Provede pohyb: naskladní, vyskladní, nebo převede zboží, přidělí dokladu číslo '
@@ -4506,10 +5951,12 @@ export const TOOLS = [
       + 'účetní období. Opakované zavolání na už zaúčtovaném dokladu nic nezmění.',
     inputSchema: schema({ id: int('ID rozpracovaného skladového dokladu.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/stock/documents/${a.id}/post`, {}, tool),
+    run: (c, a, tool) => c.post(`/stock/documents/${seg(a.id)}/post`, {}, tool),
   },
   {
     name: 'reverse_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Stornovat skladový doklad',
     description:
       'Vystaví ke zaúčtovanému dokladu opačný protidoklad v původních cenách a rovnou ho '
@@ -4525,16 +5972,18 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/documents/${a.id}`,
+        path: `/stock/documents/${seg(a.id)}`,
         action: 'Stornovat se má skladový doklad',
         label: (row) => `${nameOf(row, a.id)} ze dne ${row?.doc_date ?? '?'} (stav ${row?.status ?? '?'})`,
       });
-      const result = await c.post(`/stock/documents/${a.id}/reverse`, { reason: a.reason }, tool);
+      const result = await c.post(`/stock/documents/${seg(a.id)}/reverse`, { reason: a.reason }, tool);
       return { reversed: was, result };
     },
   },
   {
     name: 'delete_stock_document',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Smazat skladový doklad',
     description:
       'Smaže ROZPRACOVANÝ doklad. Zaúčtovaný doklad smazat nejde (422) — na ten je '
@@ -4544,11 +5993,11 @@ export const TOOLS = [
     destructive: true,
     run: async (c, a, tool) => {
       const was = await confirmed(c, a, tool, {
-        path: `/stock/documents/${a.id}`,
+        path: `/stock/documents/${seg(a.id)}`,
         action: 'Smazat se má rozpracovaný skladový doklad',
         label: (row) => `${nameOf(row, a.id)} ze dne ${row?.doc_date ?? '?'} (stav ${row?.status ?? '?'})`,
       });
-      return { deleted: was, result: await c.del(`/stock/documents/${a.id}`, tool) };
+      return { deleted: was, result: await c.del(`/stock/documents/${seg(a.id)}`, tool) };
     },
   },
 
@@ -4557,6 +6006,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_stock_takes',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Seznam inventur',
     description: 'Inventury s filtrem na sklad a fázi (rozpracovaná / počítá se / uzavřená).',
     inputSchema: schema({
@@ -4572,16 +6023,20 @@ export const TOOLS = [
   },
   {
     name: 'get_stock_take',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail inventury',
     description:
       'Inventura i s řádky: očekávané množství, napočítané množství a rozdíl. '
       + 'Řádky s `counted_qty: null` ještě nikdo nespočítal a při uzavření se přeskočí.',
     inputSchema: schema({ id: int('ID inventury.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/takes/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/takes/${seg(a.id)}`, null, tool),
   },
   {
     name: 'create_stock_take',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit inventuru',
     description:
       'Založí rozpracovanou inventuru skladu. Odpovědné osoby jsou povinné, protože '
@@ -4607,6 +6062,8 @@ export const TOOLS = [
   },
   {
     name: 'start_stock_take',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Spustit inventuru',
     description:
       'Přepne inventuru do fáze počítání a udělá snímek očekávaných stavů všech aktivních '
@@ -4614,10 +6071,12 @@ export const TOOLS = [
       + 'dokud se inventura neuzavře — spouštěj to až ve chvíli, kdy se opravdu počítá.',
     inputSchema: schema({ id: int('ID inventury ve stavu `draft`.') }, ['id']),
     write: true,
-    run: (c, a, tool) => c.post(`/stock/takes/${a.id}/start`, {}, tool),
+    run: (c, a, tool) => c.post(`/stock/takes/${seg(a.id)}/start`, {}, tool),
   },
   {
     name: 'set_stock_take_counts',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zapsat napočítané množství',
     description:
       'Zapíše skutečně napočítané množství na řádky inventury. Jde to jen ve fázi počítání.\n\n'
@@ -4638,7 +6097,7 @@ export const TOOLS = [
       ),
     }, ['id', 'lines']),
     write: true,
-    run: (c, a, tool) => c.put(`/stock/takes/${a.id}`, {
+    run: (c, a, tool) => c.put(`/stock/takes/${seg(a.id)}`, {
       lines: a.lines.map((l) => ({
         id: l.line_id,
         counted_qty: l.counted_qty ?? null,
@@ -4648,6 +6107,8 @@ export const TOOLS = [
   },
   {
     name: 'close_stock_take',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Uzavřít inventuru',
     description:
       'Uzavře inventuru: spočítá rozdíly proti očekávání a vygeneruje rozdílové skladové '
@@ -4660,7 +6121,7 @@ export const TOOLS = [
     write: true,
     destructive: true,
     run: async (c, a, tool) => {
-      const take = await c.get(`/stock/takes/${a.id}`, null, tool);
+      const take = await c.get(`/stock/takes/${seg(a.id)}`, null, tool);
       const lines = rows(take?.lines ?? take);
       const uncounted = lines.filter((l) => l?.counted_qty === null || l?.counted_qty === undefined).length;
       requireConfirm(
@@ -4669,7 +6130,7 @@ export const TOOLS = [
         `#${a.id} na skladu ${take?.warehouse_name ?? take?.warehouse_id ?? '?'} `
         + `ze dne ${take?.take_date ?? '?'} — ${lines.length} řádků, z toho ${uncounted} nespočítaných`,
       );
-      return c.post(`/stock/takes/${a.id}/close`, {}, tool);
+      return c.post(`/stock/takes/${seg(a.id)}/close`, {}, tool);
     },
   },
 
@@ -4682,6 +6143,8 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_sales_orders',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Prodejní objednávky',
     description:
       'Objednávky odběratelů s odděleným obchodním, platebním a expedičním stavem. '
@@ -4711,14 +6174,18 @@ export const TOOLS = [
   },
   {
     name: 'get_sales_order',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail prodejní objednávky',
     description: 'Objednávka i s řádky (neměnné snapshoty ceny a názvu) a zbývajícími rezervacemi zásoby.',
     inputSchema: schema({ id: int('ID prodejní objednávky.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/sales-orders/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/sales-orders/${seg(a.id)}`, null, tool),
   },
   {
     name: 'sales_order_shortages',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Objednávky čekající na zboží',
     description:
       'Fronta řádků prodejních objednávek, na které chybí zásoba — od nejstarší. '
@@ -4729,6 +6196,8 @@ export const TOOLS = [
   },
   {
     name: 'list_cycle_counts',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Cyklické inventury',
     description:
       'Poslední průběžné (cyklické) inventury části skladu se stavem přípravy. '
@@ -4739,11 +6208,13 @@ export const TOOLS = [
   },
   {
     name: 'get_cycle_count',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Detail cyklické inventury',
     description: 'Stav přípravy, okamžik uzamčení stavu (cutoff) a řádky s očekávaným a napočítaným množstvím.',
     inputSchema: schema({ id: int('ID cyklické inventury.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/stock/cycle-counts/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/stock/cycle-counts/${seg(a.id)}`, null, tool),
   },
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -4756,6 +6227,9 @@ export const TOOLS = [
   // ──────────────────────────────────────────────────────────────────────────
   {
     name: 'list_price_list_items',
+    api: [
+      ['GET', '/api/price-list-items'],
+    ],
     title: 'Ceník služeb',
     description:
       'Položky ceníku s cenami po měnách. Se zadanou měnou (`currency`) vrátí jen položky '
@@ -4785,16 +6259,22 @@ export const TOOLS = [
   },
   {
     name: 'get_price_list_item',
+    api: [
+      ['GET', '/api/price-list-items/{id}'],
+    ],
     title: 'Detail položky ceníku',
     description:
       'Položka ceníku s cenami po měnách, individuálními cenami zákazníků '
       + '(`customer_overrides`) a použitím v šablonách pravidelné fakturace (`usage`).',
     inputSchema: schema({ id: int('ID položky ceníku.') }, ['id']),
     write: false,
-    run: (c, a, tool) => c.get(`/price-list-items/${a.id}`, null, tool),
+    run: (c, a, tool) => c.get(`/price-list-items/${seg(a.id)}`, null, tool),
   },
   {
     name: 'resolve_price_list_item',
+    api: [
+      ['GET', '/api/price-list-items/{id}/resolve'],
+    ],
     title: 'Cena položky ceníku pro odběratele',
     description:
       'Výsledná jednotková cena jedné položky ceníku v měně dokladu: individuální cena '
@@ -4809,7 +6289,7 @@ export const TOOLS = [
       rate_date: date('Datum kurzu. Výchozí dnes.'),
     }, ['id', 'currency_id']),
     write: false,
-    run: (c, a, tool) => c.get(`/price-list-items/${a.id}/resolve`, {
+    run: (c, a, tool) => c.get(`/price-list-items/${seg(a.id)}/resolve`, {
       currency_id: a.currency_id,
       client_id: a.client_id,
       prices_include_vat: a.prices_include_vat,

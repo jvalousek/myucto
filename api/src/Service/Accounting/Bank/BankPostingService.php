@@ -4,19 +4,37 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Accounting\Bank;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
+use MyInvoice\Service\Accounting\EntryForm\EntryFormService;
+use MyInvoice\Service\Accounting\DocumentEntryNumber;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\AccountRoleResolver;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\BankPostingRuleRepository;
 use MyInvoice\Repository\BankPostingSuggestionRepository;
 use MyInvoice\Repository\BankStatementOwnershipResolver;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Repository\PostingRuleRepository;
+use MyInvoice\Repository\SupplierBankAccountRepository;
 use MyInvoice\Repository\TaxAdvanceScheduleRepository;
+use MyInvoice\Service\Accounting\AdvancePaidAccount;
+use MyInvoice\Service\Accounting\AdvanceSettlementSync;
+use MyInvoice\Service\Accounting\Dimension\BankRuleDimensions;
+use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use MyInvoice\Service\Accounting\AutoPostingPolicyService;
+use MyInvoice\Service\Accounting\ForeignCurrencyAccountPolicy;
+use MyInvoice\Service\Accounting\FxSettlementPosting;
+use MyInvoice\Service\Accounting\OtherItemForeignBalance;
+use MyInvoice\Service\Accounting\JournalLineAmount;
 use MyInvoice\Service\Accounting\OperationType;
+use MyInvoice\Service\Accounting\Pair\JournalPairer;
 use MyInvoice\Service\Accounting\PolicyInput;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Accounting\PurchasePayableAccount;
+use MyInvoice\Service\Accounting\TakenOverRecord;
 use MyInvoice\Service\Payroll\Payment\PayrollBankEvidenceGuard;
 use MyInvoice\Service\Accounting\Card\CardClearingRegime;
 use MyInvoice\Service\Accounting\Card\CardSettlementService;
@@ -26,14 +44,23 @@ use MyInvoice\Service\Accounting\Learning\CorrectionRecorder;
 use MyInvoice\Service\Accounting\Learning\RulePromotionService;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
+use MyInvoice\Service\Bank\BankTransactionPostingScope;
+use MyInvoice\Service\Bank\BankTransactionContext;
 use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Bank\PurchasePaymentKinds;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Currency\CnbExchangeRateClient;
+use MyInvoice\Service\Currency\ExchangeRateUnavailableException;
 use MyInvoice\Service\Currency\FixedExchangeRateService;
+use MyInvoice\Service\Currency\PaymentExchangeRate;
+use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
+use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Service\Ai\AiKillSwitchService;
 use MyInvoice\Service\Ai\AiSuggestionService;
 use MyInvoice\Service\Ai\AnomalyDetector;
 use MyInvoice\Service\Ai\EmbeddingWriter;
+use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
 
 /**
@@ -43,10 +70,11 @@ use PDO;
  * (guard předpisu H1), opakované platby bez dokladu → pravidla (suggest/auto) nebo
  * naučený návrh (learned). Zaúčtování VÝHRADNĚ přes {@see PostingService}
  * (source_type='bank', idempotence na ('bank', bt.id)). handleTransaction je
- * best-effort hook (nikdy nevyhazuje — loguje), Action cesty (approve/reject/post/
+ * best-effort hook (běžné chyby loguje, abort celé transakce propaguje), Action cesty (approve/reject/post/
  * unpost) chyby propagují jako {@see PostingException}.
  *
- * CZK-only v1, avíza se nikdy neúčtují, saldokonta mimo automatiku (blacklist H2).
+ * Nespárovaná cizoměnová platba potřebuje pravidlo pro svou měnu, jinak zůstává
+ * k ručnímu zaúčtování. Učení vychází z korunových částek. Avíza se neúčtují.
  */
 final class BankPostingService
 {
@@ -102,7 +130,63 @@ final class BankPostingService
          */
         private readonly ?CardClearingRegime $cardRegime = null,
         private readonly ?CardSettlementService $cardSettlement = null,
+        /**
+         * Zúčtování zálohy (321/314, 324/311) v zápisu konečné faktury se počítá jen při
+         * jejím zaúčtování. Úhrada zálohy zaúčtovaná nebo zrušená AŽ POTOM ho musí
+         * dorovnat, jinak 314/324 zůstane rozjeté proti saldokontu.
+         */
+        private readonly ?AdvanceSettlementSync $advanceSettlement = null,
+        /**
+         * Pravidlo s cílovou ostatní položkou (`bank_posting_rules.other_item_id`) pohyb
+         * po zaúčtování rovnou přiřadí položce. Nullable kvůli ručním konstrukcím v testech;
+         * bez služby pravidlo pohyb jen zaúčtuje.
+         */
+        private readonly ?\MyInvoice\Service\Accounting\OtherItemService $otherItems = null,
     ) {}
+
+    /**
+     * Zálohy, jejichž úhradu pohyb nese — volající si je přečte PŘED zrušením párování,
+     * protože potom už vazba v payment_matches / invoice_payments neexistuje.
+     *
+     * @return array{purchase:list<int>, sale:list<int>}
+     */
+    public function advancesOfTransaction(int $supplierId, int $txId): array
+    {
+        return $this->advanceSettlement?->advancesOfBankTransaction($supplierId, $txId)
+            ?? ['purchase' => [], 'sale' => []];
+    }
+
+    /**
+     * Dorovná zúčtování zálohy; chybu rušící celou transakci předá volajícímu.
+     *
+     * @param array{purchase?:list<int>, sale?:list<int>} $advances
+     */
+    public function syncAdvanceSettlements(int $supplierId, array $advances, ?int $userId = null): void
+    {
+        $this->advanceSettlement?->syncAdvances($supplierId, $advances, $userId);
+    }
+
+    private function afterAdvancePaymentChanged(int $supplierId, int $txId, ?int $userId): void
+    {
+        if ($this->advanceSettlement === null) {
+            return;
+        }
+        $this->advanceSettlement->syncAdvances(
+            $supplierId,
+            $this->advanceSettlement->advancesOfBankTransaction($supplierId, $txId),
+            $userId,
+        );
+    }
+
+    /**
+     * Pohyb má živý bankovní zápis převzatý z jiného účetního programu. Párování, alokaci
+     * ani zápis takového pohybu automatika nesrovnává a nepřepisuje: zaúčtoval ho zdroj
+     * a převedený deník musí s jeho deníkem souhlasit ({@see TakenOverRecord}).
+     */
+    private function hasTakenOverBankEntry(int $supplierId, int $txId): bool
+    {
+        return (new TakenOverRecord($this->db))->hasLiveBankEntry($supplierId, $txId);
+    }
 
     /**
      * Nasměruje bankovní nohu ('221') na dedikovanou analytiku vlastního účtu
@@ -118,9 +202,32 @@ final class BankPostingService
     }
 
     /**
+     * Ruční zaúčtování pohybu dvojicí MD/D: stejný účet na obou stranách nic nezaúčtuje
+     * (zůstatek se nehne, pohyb ale vypadá zaúčtovaný), proto se odmítne v každé formě
+     * zápisu. Porovnává se až po doplnění analytiky banky, kdy „221" a „221.100" splynou.
+     *
+     * @param list<array<string,mixed>> $lines
+     */
+    private static function assertDistinctPairAccounts(array $lines): void
+    {
+        $codes = array_values(array_unique(array_map(
+            static fn (array $l): string => (string) $l['account_code'],
+            $lines,
+        )));
+        if (count($lines) >= 2 && count($codes) === 1) {
+            throw new PostingException(
+                'same_account',
+                'Účet MD a účet Dal se musí lišit, na obou stranách je účet ' . $codes[0] . '.',
+                422,
+                ['account_code' => $codes[0]],
+            );
+        }
+    }
+
+    /**
      * Má transakce živý zápis TOTOŽNÝ s předloženými řádky? Vrací jeho id, jinak null.
      *
-     * Porovnává se množina (strana, kód účtu, částka v haléřích) — tedy účetní obsah,
+     * Porovnává se množina (strana, kód účtu, podepsaná částka v haléřích) — tedy účetní obsah,
      * ne pořadí řádků ani jejich id. Částky přes haléře, ať float reprezentace nedělá
      * falešné rozdíly.
      *
@@ -135,43 +242,53 @@ final class BankPostingService
         $entryId = (int) $existing['id'];
 
         $stmt = $this->db->pdo()->prepare(
-            'SELECT c.account_code AS code, jel.side, jel.amount
+            'SELECT c.account_code AS code, jel.side, jel.amount, jel.is_red_storno, jel.pair_no
                FROM journal_entry_lines jel
                JOIN chart_of_accounts c ON c.id = jel.account_id
               WHERE jel.entry_id = ? AND jel.supplier_id = ?'
         );
         $stmt->execute([$entryId, $supplierId]);
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        // Zápis jednoduché formy je rozdělený na dvojice (221 po protiúčtech), takže
+        // se srovnává součet po straně a účtu. Zápis bez dvojic beze změny po řádcích.
+        $paired = array_filter($rows, static fn (array $r): bool => $r['pair_no'] !== null) !== [];
 
-        $signature = static function (array $rows): array {
+        $signature = static function (array $rows) use ($paired): array {
             $out = [];
             foreach ($rows as $r) {
-                $out[] = sprintf(
-                    '%s|%s|%d',
-                    (string) $r['side'],
-                    (string) $r['code'],
-                    (int) round(((float) $r['amount']) * 100.0)
-                );
+                $key = (string) $r['side'] . '|' . (string) $r['code'];
+                if ($paired) {
+                    $out[$key] = ($out[$key] ?? 0) + JournalLineAmount::signedCents($r);
+                    continue;
+                }
+                $out[] = $key . '|' . JournalLineAmount::signedCents($r);
+            }
+            if ($paired) {
+                ksort($out);
+                return $out;
             }
             sort($out);
             return $out;
         };
 
         $proposed = $signature(array_map(
-            static fn (array $l): array => [
+            fn (array $l): array => [
                 'side'   => $l['side'],
-                'code'   => $l['account_code'],
+                'code'   => $this->posting->redirectedAccountCode($supplierId, (string) $l['account_code']),
                 'amount' => $l['amount'],
+                'is_red_storno' => $l['is_red_storno'] ?? false,
             ],
             $lines
         ));
 
-        return $signature($stmt->fetchAll(\PDO::FETCH_ASSOC)) === $proposed ? $entryId : null;
+        return $signature($rows) === $proposed ? $entryId : null;
     }
 
     // ── hlavní hook ─────────────────────────────────────────────────────────────
 
     /**
-     * Hlavní hook po každém (re)match/importu. Nikdy nevyhazuje (best-effort, loguje).
+     * Hlavní hook po každém (re)match/importu. Běžné chyby loguje (best-effort),
+     * zrušení celé transakce předá volajícímu.
      *
      * Při výjimce vrací `reason='error'` a NAVÍC `message` s textem výjimky. Bez toho
      * je dávkový běh slepý: 14 transakcí padalo na chybějící sloupec z neaplikované
@@ -184,6 +301,22 @@ final class BankPostingService
         ?int $userId = null,
         bool $suggestOnly = false,
         ?int $activationSupplierId = null,
+    ): array
+    {
+        // Odvolanou transakci (1020/1213) zopakuje, jen když ji vlastní. Jinak by pohyb
+        // z importu zůstal nezaúčtovaný a výpis by hlásil přerušené zpracování.
+        return TransactionFailure::retrying(
+            $this->db->pdo(),
+            fn (): array => $this->handleTransactionOnce($txId, $userId, $suggestOnly, $activationSupplierId),
+        );
+    }
+
+    /** @return array{action:string, reason?:string, message?:string, entry_id?:int, suggestion_id?:int} */
+    private function handleTransactionOnce(
+        int $txId,
+        ?int $userId,
+        bool $suggestOnly,
+        ?int $activationSupplierId,
     ): array
     {
         $pdo = $this->db->pdo();
@@ -203,6 +336,9 @@ final class BankPostingService
             }
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             } elseif ($pdo->inTransaction()) {
@@ -212,7 +348,10 @@ final class BankPostingService
             try {
                 $this->activity->log('bank_posting.error', $userId, 'bank_transaction', $txId,
                     ['message' => $e->getMessage()]);
-            } catch (\Throwable) {
+            } catch (\Throwable $auditFailure) {
+                if (TransactionFailure::rollbackIfAborted($pdo, $auditFailure)) {
+                    throw $auditFailure;
+                }
             }
             return ['action' => 'skipped', 'reason' => 'error', 'message' => $e->getMessage()];
         }
@@ -247,6 +386,10 @@ final class BankPostingService
             if ($this->supplierMode($supplierId) !== 'double_entry' && !$activationBackfill) {
                 return ['action' => 'skipped', 'reason' => 'not_double_entry'];
             }
+            $tx = $this->lockTransaction($supplierId, $txId);
+            if ($tx === null) {
+                return ['action' => 'skipped', 'reason' => 'transaction_not_found'];
+            }
             // 3) avízo je provizorní duplikát — nikdy se neúčtuje (GPC takeover doúčtuje GPC tx).
             if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
                 return ['action' => 'skipped', 'reason' => 'email_notice_provisional'];
@@ -254,6 +397,9 @@ final class BankPostingService
             // 4) ignorovaná tx se neúčtuje.
             if ((string) $tx['match_status'] === 'ignored') {
                 return ['action' => 'skipped', 'reason' => 'ignored'];
+            }
+            if (BankTransactionPostingScope::requiresMigrationReview($tx)) {
+                return ['action' => 'skipped', 'reason' => 'migration_review'];
             }
             // 4b) pohyb spotřebovaný mzdovou platbou účtuje mzdová strana.
             if ($this->skipPayrollPayment($supplierId, $txId)) {
@@ -272,7 +418,8 @@ final class BankPostingService
             // Jediný hook detektorů před obecným FX guardem. Matched platby mají
             // přednost; stejnoměnný cizoměnový vlastní převod smí projít tierem 20.
             if (!$isMatched) {
-                $detected = $this->detectors?->run($supplierId, $tx, $userId, $suggestOnly);
+                // Pravidla s přednostní prioritou porovnává řetězec i podle vlastního účtu výpisu.
+                $detected = $this->detectors?->run($supplierId, (new StatementOwnAccount($this->db))->withOwnAccount($supplierId, $tx, $tx), $userId, $suggestOnly);
                 if ($detected !== null) {
                     return $detected instanceof DetectionResult
                         ? $this->applyDetection($supplierId, $tx, $detected, $userId, $suggestOnly)
@@ -316,7 +463,7 @@ final class BankPostingService
             $pdo->beginTransaction();
         }
         try {
-            $tx = $this->loadTx($txId);
+            $tx = $this->lockTransaction($supplierId, $txId);
             if ($tx === null) {
                 if ($ownTx) {
                     $pdo->commit();
@@ -329,6 +476,9 @@ final class BankPostingService
             }
             return $res['action'] === 'posted' ? ($res['entry_id'] ?? null) : null;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
@@ -343,8 +493,16 @@ final class BankPostingService
     private function matchedOutcome(int $supplierId, array $tx, ?int $userId, bool $activationBackfill = false): array
     {
         $txId = (int) $tx['id'];
+        if (BankTransactionPostingScope::requiresMigrationReview($tx)) {
+            return ['action' => 'skipped', 'reason' => 'migration_review'];
+        }
         if ($this->skipPayrollPayment($supplierId, $txId)) {
             return ['action' => 'skipped', 'reason' => 'payroll_payment'];
+        }
+        // Převzatý zápis zůstává, jak ho zaúčtoval zdroj: žádné dorovnání alokace, přepis
+        // ani přerazítkování dimenzí. Vědomá oprava jde ručním přeúčtováním pohybu.
+        if ($this->hasTakenOverBankEntry($supplierId, $txId)) {
+            return ['action' => 'skipped', 'reason' => 'taken_over'];
         }
         $amount = (float) $tx['amount'];
         $absCents = (int) round(abs($amount) * 100.0);
@@ -352,9 +510,7 @@ final class BankPostingService
             return ['action' => 'skipped', 'reason' => 'zero_amount'];
         }
 
-        if ($amount > 0.0 && $this->legacyPayments !== null) {
-            $this->legacyPayments->reconcileMatchedIncoming($supplierId, $txId);
-        }
+        $this->reconcileLegacyIncoming($supplierId, $tx);
 
         // Haléřový nedoplatek/přeplatek (protistrana platí zaokrouhleně na koruny) → srovnat
         // alokaci na nominál předpisu, ať appendRounding() níž vytvoří 548/648 nohu a doklad
@@ -382,8 +538,8 @@ final class BankPostingService
             // Nejistá křížová měna (dvojí konverze / hrubá odchylka kurzu / proforma) →
             // blokovaný návrh k ručnímu ověření (ne tichý skip). Čistý případ „CZK faktura
             // uhrazená přes cizoměnový účet" se zaúčtuje automaticky (viz buildIncomingCrossCurrencyFx).
-            if ($e->errorCode === 'cross_currency') {
-                return $this->paymentMatchSuggestion($supplierId, $tx, 'cross_currency');
+            if (in_array($e->errorCode, ['cross_currency', 'fx_revaluation_unproven'], true)) {
+                return $this->paymentMatchSuggestion($supplierId, $tx, $e->errorCode);
             }
             // fx_not_supported / document_not_posted / allocation_mismatch → skip bez suggestion.
             return ['action' => 'skipped', 'reason' => $e->errorCode];
@@ -419,7 +575,11 @@ final class BankPostingService
             // 'posted' (ne 'skipped') — volající se ptá „ať je tahle tx zaúčtovaná takhle",
             // a ona je. postMatched() jinak vrátí null, což SampleDataGenerator bere jako
             // chybu, a FE by ukázal matoucí toast „spárováno, ale nezaúčtováno".
+            // Podpis zápisu dimenze nezná: přepárování na jinou fakturu se stejnou částkou
+            // nechá zápis být, dimenze nové faktury se proto dorovnají zvlášť.
+            $this->posting->restampDimensions($supplierId, 'bank', $txId);
             $this->afterCardBankPosted($supplierId, $txId, $userId);
+            $this->afterAdvancePaymentChanged($supplierId, $txId, $userId);
             return ['action' => 'posted', 'reason' => 'already_posted', 'entry_id' => $liveEntryId];
         }
 
@@ -456,28 +616,34 @@ final class BankPostingService
         }
 
         $postedAt = (string) $tx['posted_at'];
-        $period = $this->periods->ensureOpenPeriodFor($supplierId, $postedAt);
-        if (($period['status'] ?? 'open') !== 'open') {
-            return $this->paymentMatchSuggestion($supplierId, $tx, 'period_closed');
-        }
-
-        // Náhled výš kartu ani analytiku nezakládá (jen spočítá, co by vzniklo). Teď se
-        // doopravdy účtuje — řádky platby kartou se postaví znovu i se založením.
-        if ($this->cardClearingFor($supplierId, $tx, false) !== null) {
-            $postedLines = $this->withBankAnalytic($supplierId, $tx, $this->buildMatched($supplierId, $tx, null, true)['lines']);
-        }
-
         try {
-            $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $postedLines, [
-                'entry_date'    => $postedAt,
-                'document_date' => $postedAt,
-                'document_no'   => $this->documentNo($tx),
-                'description'   => $this->entryDescription($tx),
-                'posted'        => true,
-                'user_id'       => $userId,
-                'posted_by'     => $userId,
-            ]);
+            $period = $this->periods->ensureOpenPeriodFor($supplierId, $postedAt, forPosting: !$activationBackfill);
+            if (($period['status'] ?? 'open') !== 'open') {
+                return $this->paymentMatchSuggestion($supplierId, $tx, 'period_closed');
+            }
+
+            // Náhled výš kartu ani analytiku nezakládá (jen spočítá, co by vzniklo). Teď se
+            // účtuje, takže se při sestavení řádků mohou založit.
+            if ($this->cardClearingFor($supplierId, $tx, false) !== null) {
+                $postedLines = $this->withBankAnalytic($supplierId, $tx, $this->buildMatched($supplierId, $tx, null, true)['lines']);
+            }
+            // Úhrada dokladu není použití pravidla: přepisuje-li zápis pohybu zaúčtovaného
+            // pravidlem, dimenze pravidla z pohybu zmizí. Savepoint je vrátí, když zápis selže.
+            $entryId = (new DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $txId, $postedLines, $postedAt, $tx, $userId): int {
+                (new BankRuleDimensions($this->db))->clearFromTransaction($supplierId, $txId);
+                return $this->posting->postDocument($supplierId, 'bank', $txId, $postedLines, [
+                    'entry_date'    => $postedAt,
+                    'document_date' => $postedAt,
+                    'description'   => $this->entryDescription($tx),
+                    'posted'        => true,
+                    'user_id'       => $userId,
+                    'posted_by'     => $userId,
+                ]);
+            });
         } catch (PostingException $e) {
+            if (in_array($e->errorCode, ['period_before_start', 'period_after_horizon', 'period_gap'], true)) {
+                return $this->paymentMatchSuggestion($supplierId, $tx, $e->errorCode);
+            }
             if (in_array($e->errorCode, ['period_not_open', 'no_accounting_period', 'entry_reversed'], true)) {
                 return $this->paymentMatchSuggestion($supplierId, $tx, 'period_closed');
             }
@@ -508,6 +674,7 @@ final class BankPostingService
             supplierId: $supplierId,
         );
         $this->afterCardBankPosted($supplierId, $txId, $userId);
+        $this->afterAdvancePaymentChanged($supplierId, $txId, $userId);
         return ['action' => 'posted', 'reason' => 'matched', 'entry_id' => $entryId];
     }
 
@@ -515,7 +682,9 @@ final class BankPostingService
      * @param array<string,mixed> $tx
      * @return array{lines:list<array<string,mixed>>}
      */
-    private function buildMatched(int $supplierId, array $tx, ?string $cashAccount = null, bool $createCard = false): array
+    private function buildMatched(
+        int $supplierId, array $tx, ?string $cashAccount = null, bool $createCard = false, ?float $postedPaymentRate = null,
+    ): array
     {
         // Bankovní zápis platby kartou v režimu mezičlenu (378.x/221). Vypořádání s dokladem
         // staví tatáž funkce níž s $cashAccount = analytika mezičlenu místo banky.
@@ -526,14 +695,15 @@ final class BankPostingService
                 return ['lines' => $this->cardBankLines($supplierId, $tx, $card['code'])];
             }
         }
+        $this->assertAllocationsSettledByBank((int) $tx['id']);
         $isForeign = $this->effectiveCurrency($tx) !== 'CZK';
         if ((float) $tx['amount'] > 0) {
             return $isForeign
-                ? $this->buildIncomingMatchedFx($supplierId, $tx, $cashAccount)
+                ? $this->buildIncomingMatchedFx($supplierId, $tx, $cashAccount, $postedPaymentRate)
                 : $this->buildIncomingMatched($supplierId, $tx, $cashAccount);
         }
         return $isForeign
-            ? $this->buildOutgoingMatchedFx($supplierId, $tx, $cashAccount)
+            ? $this->buildOutgoingMatchedFx($supplierId, $tx, $cashAccount, $postedPaymentRate)
             : $this->buildOutgoingMatched($supplierId, $tx, $cashAccount);
     }
 
@@ -548,7 +718,7 @@ final class BankPostingService
 
         // Alokace z invoice_payments (idempotentně přes bank_transaction_id).
         $stmt = $this->db->pdo()->prepare(
-            'SELECT invoice_id, amount FROM invoice_payments WHERE bank_transaction_id = ?'
+            'SELECT id, invoice_id, amount FROM invoice_payments WHERE bank_transaction_id = ?'
         );
         $stmt->execute([$txId]);
         $allocations = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -596,10 +766,15 @@ final class BankPostingService
                     (float) $allocations[0]['amount'],
                     (string) $receivable,
                     (string) $bankAcc,
+                    isset($allocations[0]['id']) ? (int) $allocations[0]['id'] : null,
                 );
             }
         }
 
+        $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''),
+            array_map(static fn (array $a): array => ['invoice', (int) $a['invoice_id']], $allocations),
+            array_map(static fn (array $a): array => ['purchase_invoice', (int) $a['purchase_invoice_id']], $purchaseRefundAllocations),
+        );
         $lines = [$this->line($bankAcc, 'debit', $absAmount)];
         $allocSum = 0.0;
         foreach ($allocations as $a) {
@@ -607,18 +782,41 @@ final class BankPostingService
             $counter = $this->incomingCounterAccount($supplierId, $invId, $receivable);
             $alloc = round((float) $a['amount'], 2);
             $allocSum += $alloc;
-            $lines[] = $this->line($counter, 'credit', $alloc);
+            $lines[] = $this->line($counter, 'credit', $alloc) + self::textOf($texts, 'invoice', $invId);
         }
         foreach ($purchaseRefundAllocations as $a) {
             $pfId = (int) $a['purchase_invoice_id'];
             $counter = $this->incomingPurchaseRefundCounter($supplierId, $pfId);
             $alloc = round((float) $a['amount'], 2);
             $allocSum += $alloc;
-            $lines[] = $this->line($counter, 'credit', $alloc);
+            $lines[] = $this->line($counter, 'credit', $alloc) + self::textOf($texts, 'purchase_invoice', $pfId);
         }
 
-        $this->appendRounding($lines, $absAmount - round($allocSum, 2));
+        $this->appendRounding($lines, $absAmount - round($allocSum, 2), $supplierId, (string) $tx['posted_at']);
         return ['lines' => $lines];
+    }
+
+    /**
+     * Pojistka proti dvojímu odúčtování 311: na pohyb smí být navázaná jen platba, kterou
+     * párování banky navázat smí ({@see InvoicePaymentService::bankReconcilableSql()}).
+     * Platbu ze zápočtu dobropisu, zápočtu proti účtu, vzájemného zápočtu nebo pokladny
+     * už saldokonto vyrovnalo jinou cestou. Bankovní zápis by ji odúčtoval podruhé,
+     * proto pohyb jde ke kontrole.
+     */
+    private function assertAllocationsSettledByBank(int $txId): void
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COUNT(*) FROM invoice_payments p
+              WHERE p.bank_transaction_id = ?
+                AND NOT ' . InvoicePaymentService::bankSettleableSql('p')
+        );
+        $stmt->execute([$txId]);
+        if ((int) $stmt->fetchColumn() > 0) {
+            throw new PostingException(
+                'overpaid_verify',
+                'Pohyb je navázaný na úhradu vyrovnanou zápočtem nebo pokladnou — ověřte, zda nejde o dvojí úhradu.',
+            );
+        }
     }
 
     /**
@@ -668,6 +866,7 @@ final class BankPostingService
      * CZK úhrada jedné cizoměnové vydané faktury. Bankovní noha zůstává
      * ve skutečné CZK částce, zatímco 311 se odúčtuje v CZK hodnotě alokace
      * podle kurzu předpisu. Rozdíl je realizovaný kurzový výsledek 563/663.
+     * Podmínkou je kladná alokace v měně dokladu a odúčtovatelný předpis.
      *
      * @return array{lines:list<array<string,mixed>>}
      */
@@ -678,35 +877,38 @@ final class BankPostingService
         float $foreignAmount,
         string $receivable,
         string $bankAcc,
+        ?int $paymentId,
     ): array {
         $invoice = $this->loadInvoice($supplierId, $invoiceId);
+        if (($invoice['invoice_type'] ?? '') === 'proforma') {
+            throw new PostingException('cross_currency', 'Korunová úhrada cizoměnové proformy vyžaduje ruční ověření.');
+        }
         if ($invoice === null
             || (string) $invoice['currency'] === FxPaymentSettlement::LOCAL_CURRENCY
-            || (string) $invoice['invoice_type'] === 'proforma'
             || $foreignAmount <= 0.0
         ) {
             throw new PostingException('fx_not_supported', 'Křížovou měnu této vydané faktury nelze automaticky zaúčtovat.');
         }
 
-        $entry = $this->journal->findBySource($supplierId, 'invoice', $invoiceId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.');
-        }
-        $rate = $this->predpisFxRate($supplierId, (int) $entry['id'], $invoice);
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'invoice', $invoiceId, false,
+            'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.',
+        ), $receivable);
+        $rate = $this->predpisFxRate($supplierId, $saldo, $invoice);
         $foreign = round($foreignAmount, 2);
-        $predpisCzk = FxPaymentSettlement::expectedLocalAmount($foreign, $rate);
+        $predpisCzk = $this->incomingPredpisAmount($supplierId, $invoice, $foreign, $rate, $paymentId, $saldo, (string) $tx['posted_at']);
         $bankCzk = round(abs((float) $tx['amount']), 2);
 
         $lines = [
             $this->line($bankAcc, 'debit', $bankCzk),
             $this->withFxTrace(
-                $this->line($receivable, 'credit', $predpisCzk),
+                $this->line($saldo['code'], 'credit', $predpisCzk),
                 (string) $invoice['currency'],
                 $rate,
                 $foreign,
             ),
         ];
-        $this->appendFxDifference($lines, $supplierId, 0.0, true);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, true);
         return ['lines' => $lines];
     }
 
@@ -740,11 +942,14 @@ final class BankPostingService
         $receivable = $rule['credit_account_code'] ?? '311';
         $lines = [
             $this->line($bankAcc, 'debit', $net),
-            $this->line('568', 'debit', $fee),
+            FxSettlementPosting::supplementaryLine(AccountRoleResolver::fromConnection($this->db)->resolve($supplierId, 'bank.fee', (string) $tx['posted_at']), 'debit', $fee),
         ];
+        $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''),
+            array_map(static fn (array $a): array => ['invoice', (int) $a['invoice_id']], $allocations), []);
         foreach ($allocations as $allocation) {
             $counter = $this->incomingCounterAccount($supplierId, (int) $allocation['invoice_id'], $receivable);
-            $lines[] = $this->line($counter, 'credit', (float) $allocation['amount']);
+            $lines[] = $this->line($counter, 'credit', (float) $allocation['amount'])
+                + self::textOf($texts, 'invoice', (int) $allocation['invoice_id']);
         }
         return ['lines' => $lines];
     }
@@ -759,7 +964,7 @@ final class BankPostingService
         $absAmount = round(abs((float) $tx['amount']), 2);
 
         $stmt = $this->db->pdo()->prepare(
-            'SELECT pm.invoice_id, pm.purchase_invoice_id, pm.amount,
+            'SELECT pm.id, pm.invoice_id, pm.purchase_invoice_id, pm.amount,
                     pi.document_kind AS purchase_document_kind,
                     pi.status AS purchase_status,
                     pi.exchange_rate AS purchase_exchange_rate,
@@ -816,27 +1021,43 @@ final class BankPostingService
             }
         }
 
+        $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''),
+            array_map(static fn (array $a): array => ['purchase_invoice', (int) $a['purchase_invoice_id']],
+                array_values(array_filter($allocations, static fn (array $a): bool => $a['invoice_id'] === null))),
+            array_map(static fn (array $a): array => ['invoice', (int) $a['invoice_id']],
+                array_values(array_filter($allocations, static fn (array $a): bool => $a['invoice_id'] !== null))),
+        );
         $lines = [];
         $allocSum = 0.0;
         foreach ($allocations as $a) {
+            if (self::isForeignAdvanceAllocation($a)) {
+                $alloc = round((float) $a['amount'], 2);
+                $allocSum += $alloc;
+                $lines[] = $this->foreignAdvanceLine($supplierId, $tx, (int) $a['purchase_invoice_id'], $alloc, (int) $a['id'])
+                    + self::textOf($texts, 'purchase_invoice', (int) $a['purchase_invoice_id']);
+                continue;
+            }
             $counter = $a['invoice_id'] !== null
                 ? $this->outgoingIssuedRefundCounter($supplierId, (int) $a['invoice_id'])
                 : $this->outgoingCounterAccount($supplierId, (int) $a['purchase_invoice_id'], $payable);
             $alloc = round((float) $a['amount'], 2);
             $allocSum += $alloc;
-            $lines[] = $this->line($counter, 'debit', $alloc);
+            $lines[] = $this->line($counter, 'debit', $alloc) + ($a['invoice_id'] !== null
+                ? self::textOf($texts, 'invoice', (int) $a['invoice_id'])
+                : self::textOf($texts, 'purchase_invoice', (int) $a['purchase_invoice_id']));
         }
         $lines[] = $this->line($bankAcc, 'credit', $absAmount);
 
         // diff = ΣMD − ΣD = allocSum − absAmount; záporné → 548 (odchozí náklad).
-        $this->appendRounding($lines, round($allocSum, 2) - $absAmount);
+        $this->appendRounding($lines, round($allocSum, 2) - $absAmount, $supplierId, (string) $tx['posted_at']);
         return ['lines' => $lines];
     }
 
     /**
      * CZK úhrada více cizoměnových přijatých faktur. Alokace v payment_matches nesou
      * rozpad skutečné CZK částky pohybu; nominál saldokonta se pro každý doklad bere
-     * z jeho celého zbytku a kurzu zaúčtovaného předpisu.
+     * z jeho celého zbytku a kurzu zaúčtovaného předpisu. Záloha předpis nemá: dostane
+     * svou korunovou alokaci na účet zálohy ({@see foreignAdvanceLine()}).
      *
      * @param array<string,mixed> $tx
      * @param list<array<string,mixed>> $allocations
@@ -858,12 +1079,19 @@ final class BankPostingService
             throw new PostingException('allocation_mismatch', 'Rozpad korunové platby neodpovídá částce bankovní transakce.');
         }
 
+        $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''),
+            array_map(static fn (array $a): array => ['purchase_invoice', (int) $a['purchase_invoice_id']], $allocations), []);
         $lines = [];
         foreach ($allocations as $allocation) {
             $purchaseId = (int) $allocation['purchase_invoice_id'];
             $foreign = round((float) ($allocation['purchase_amount_to_pay'] ?? 0.0), 2);
             $currency = strtoupper((string) ($allocation['purchase_currency'] ?? ''));
-            if ((string) ($allocation['purchase_document_kind'] ?? '') !== 'invoice'
+            if (self::isForeignAdvanceAllocation($allocation)) {
+                $lines[] = $this->foreignAdvanceLine($supplierId, $tx, $purchaseId, round((float) $allocation['amount'], 2), (int) $allocation['id'])
+                    + self::textOf($texts, 'purchase_invoice', $purchaseId);
+                continue;
+            }
+            if (!PurchasePaymentKinds::allowsCrossCurrency((string) ($allocation['purchase_document_kind'] ?? ''))
                 || !in_array((string) ($allocation['purchase_status'] ?? ''), ['booked', 'paid'], true)
                 || $currency === ''
                 || $currency === FxPaymentSettlement::LOCAL_CURRENCY
@@ -872,29 +1100,34 @@ final class BankPostingService
                 throw new PostingException('fx_not_supported', 'Křížovou měnu přijaté faktury #' . $purchaseId . ' nelze automaticky zaúčtovat.');
             }
 
-            $entry = $this->journal->findBySource($supplierId, 'purchase_invoice', $purchaseId);
-            if ($entry === null || ($entry['posted_at'] ?? null) === null || ($entry['reversed_by'] ?? null) !== null) {
-                throw new PostingException('document_not_posted', 'Přijatá faktura #' . $purchaseId . ' nemá zaúčtovaný předpis.');
-            }
-            $rate = $this->predpisFxRate($supplierId, (int) $entry['id'], [
+            $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+                $supplierId, 'purchase_invoice', $purchaseId, true,
+                'Přijatá faktura #' . $purchaseId . ' nemá zaúčtovaný předpis.',
+            ), $this->purchasePayable($supplierId, $purchaseId, $payable));
+            $rate = $this->predpisFxRate($supplierId, $saldo, [
                 'exchange_rate' => $allocation['purchase_exchange_rate'] ?? null,
             ]);
+            $czk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'purchase_invoice', $purchaseId,
+                (string) $tx['posted_at'], $foreign, 0.0, $foreign, FxPaymentSettlement::expectedLocalAmount($foreign, $rate));
             $lines[] = $this->withFxTrace(
-                $this->line($payable, 'debit', FxPaymentSettlement::expectedLocalAmount($foreign, $rate)),
+                $this->line($saldo['code'], 'debit', $czk),
                 $currency,
                 $rate,
                 $foreign,
-            );
+            ) + self::textOf($texts, 'purchase_invoice', $purchaseId);
         }
         $lines[] = $this->line($bankAcc, 'credit', $bankCzk);
-        $this->appendFxDifference($lines, $supplierId, 0.0, false);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, false);
         return ['lines' => $lines];
     }
 
     /**
      * CZK karetní/bankovní úhrada jedné cizoměnové přijaté faktury. Částka 321 se
-     * bere z nominálu a kurzu předpisu, bankovní noha je skutečně odepsaná CZK částka.
-     * Rozdíl je kurzový zisk/ztráta; nejde o haléřové dorovnání 548/648.
+     * bere ze zbytku dokladu v cizí měně a kurzu předpisu, bankovní noha je skutečně
+     * odepsaná CZK částka.
+     * Rozdíl je kurzový zisk/ztráta; nejde o haléřové dorovnání 548/648. Doklad
+     * musí mít vlastní splatný závazek. Záloha předpis nemá, kurzový rozdíl úhrady
+     * proto nevzniká: účet zálohy dostane skutečně odepsané koruny ({@see foreignAdvanceLine()}).
      *
      * @return array{lines:list<array{account_code:string, side:string, amount:float}>}
      */
@@ -906,40 +1139,170 @@ final class BankPostingService
         string $bankAcc,
     ): array {
         $purchase = $this->loadPurchase($supplierId, $purchaseId);
+        if (($purchase['document_kind'] ?? '') === 'advance') {
+            $bankCzk = round(abs((float) $tx['amount']), 2);
+            $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''), [['purchase_invoice', $purchaseId]], []);
+            return ['lines' => [
+                $this->foreignAdvanceLine($supplierId, $tx, $purchaseId, $bankCzk)
+                    + self::textOf($texts, 'purchase_invoice', $purchaseId),
+                $this->line($bankAcc, 'credit', $bankCzk),
+            ]];
+        }
         if ($purchase === null
             || (string) $purchase['currency'] === 'CZK'
-            || (string) $purchase['document_kind'] === 'advance'
+            || !PurchasePaymentKinds::allowsCrossCurrency((string) $purchase['document_kind'])
             || (float) ($purchase['amount_to_pay'] ?? 0) <= 0.0
         ) {
             throw new PostingException('fx_not_supported', 'Křížovou měnu této přijaté faktury nelze automaticky zaúčtovat.');
         }
 
-        $entry = $this->journal->findBySource($supplierId, 'purchase_invoice', $purchaseId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Přijatá faktura #' . $purchaseId . ' nemá zaúčtovaný předpis.');
-        }
-        $rate = $this->predpisFxRate($supplierId, (int) $entry['id'], $purchase);
-        $foreign = round((float) $purchase['amount_to_pay'], 2);
-        $predpisCzk = round($foreign * $rate, 2);
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'purchase_invoice', $purchaseId, false,
+            'Přijatá faktura #' . $purchaseId . ' nemá zaúčtovaný předpis.',
+        ), $this->purchasePayable($supplierId, $purchaseId, $payable));
+        $rate = $this->predpisFxRate($supplierId, $saldo, $purchase);
         $bankCzk = round(abs((float) $tx['amount']), 2);
+        if (strtoupper((string) ($tx['original_currency'] ?? '')) === strtoupper((string) $purchase['currency'])
+            && abs((float) ($tx['original_amount'] ?? 0)) >= 0.005
+        ) {
+            return $this->buildOutgoingCzkOriginalFx($supplierId, $tx, $purchase, $saldo, $rate, $bankAcc);
+        }
+        // Odúčtovat se smí jen ZBYTEK dokladu (bez tohoto pohybu) a jen když ho korunová
+        // platba v kurzové toleranci pokryje. Menší platba je částečná úhrada: ruční
+        // párování doklad nechá otevřený ({@see FxPaymentSettlement::settlesRemaining()})
+        // a SSOT {@see PurchaseSettledExpr::bankAmountSql()} ji počítá přepočtem, takže
+        // odúčtovat celý nominál s rozdílem na 563 by 321 uzavřelo dřív než doklad a
+        // „Vyrovnat zbytek" by závazek odúčtoval podruhé. Totéž u druhé platby už
+        // uhrazeného dokladu. Obojí jde k ručnímu ověření, stejně jako příchozí křížová měna.
+        $settled = PurchaseSettledExpr::settled('pi', excludeBankTransactionId: (int) $tx['id']);
+        $remainingStmt = $this->db->pdo()->prepare(
+            "SELECT pi.amount_to_pay - ({$settled}) FROM purchase_invoices pi WHERE pi.id = ? AND pi.supplier_id = ?"
+        );
+        $remainingStmt->execute([$purchaseId, $supplierId]);
+        $foreign = round((float) $remainingStmt->fetchColumn(), 2);
+        $docRate = (float) ($purchase['exchange_rate'] ?? 0) > 0.0 ? (float) $purchase['exchange_rate'] : $rate;
+        if ($foreign <= 0.005
+            || !FxPaymentSettlement::isFullCzkSettlement(
+                $bankCzk,
+                $foreign,
+                (string) $purchase['currency'],
+                $docRate,
+                FxPaymentSettlement::LOCAL_CURRENCY,
+                ($tx['card_last4'] ?? null) !== null,
+            )
+        ) {
+            throw new PostingException(
+                'cross_currency',
+                'Korunová platba nepokrývá zbytek cizoměnové přijaté faktury #' . $purchaseId . ' v kurzové toleranci — vyžaduje ruční ověření.',
+            );
+        }
+        $predpisCzk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'purchase_invoice', $purchaseId,
+            (string) $tx['posted_at'], (float) $purchase['amount_to_pay'], (float) $purchase['amount_to_pay'] - $foreign,
+            $foreign, round($foreign * $rate, 2));
 
         $lines = [
             $this->withFxTrace(
-                $this->line($payable, 'debit', $predpisCzk),
+                $this->line($saldo['code'], 'debit', $predpisCzk),
                 (string) $purchase['currency'],
                 $rate,
                 $foreign,
             ),
             $this->line($bankAcc, 'credit', $bankCzk),
         ];
-        $this->appendFxDifference($lines, $supplierId, 0.0, false);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, false);
+        return ['lines' => $lines];
+    }
+
+    /** Nejvyšší odchylka korunové částky od původní částky přepočtené kurzem dokladu. */
+    private const ORIGINAL_FX_MAX_DEVIATION_PCT = 0.25;
+
+    /**
+     * Korunová platba cizoměnové přijaté faktury, u které banka uvádí původní částku
+     * v měně dokladu (karta 5,00 USD z korunového účtu). Ta je skutečná úhrada v měně
+     * dokladu, takže platba smí být i dílčí: 321 se odúčtuje původní částkou kurzem
+     * předpisu, 221 skutečně odepsanými korunami a rozdíl je kurzový zisk/ztráta 563/663.
+     *
+     * Koruny 321 se počítají postupně v pořadí plateb (datum, id pohybu): díl je rozdíl
+     * zaokrouhlených kumulativních částek, takže všechny dílčí úhrady dají dohromady
+     * přesně korunovou hodnotu předpisu a závazek se uzavře bez haléřového zbytku.
+     *
+     * Platbu nad zbytek dokladu a hrubý nesoulad korun s původní částkou nechává
+     * k ručnímu ověření (`cross_currency`).
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed> $purchase
+     * @param array{code:string, entry_ids:list<int>, fx_rate:?float, opening?:bool} $saldo
+     * @return array{lines:list<array<string,mixed>>}
+     */
+    private function buildOutgoingCzkOriginalFx(
+        int $supplierId,
+        array $tx,
+        array $purchase,
+        array $saldo,
+        float $rate,
+        string $bankAcc,
+    ): array {
+        $purchaseId = (int) $purchase['id'];
+        $txId = (int) $tx['id'];
+        $currency = strtoupper((string) $purchase['currency']);
+        $bankCzk = round(abs((float) $tx['amount']), 2);
+        $paid = round(abs((float) $tx['original_amount']), 2);
+        $due = round((float) $purchase['amount_to_pay'], 2);
+
+        $settled = PurchaseSettledExpr::settled('pi', excludeBankTransactionId: $txId);
+        $later = PurchaseSettledExpr::bankAmountSql('lpm', 'lbt', 'lbs', 'pi', 'ldc');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT ({$settled}) AS settled,
+                    COALESCE((SELECT SUM({$later})
+                                FROM payment_matches lpm
+                                JOIN bank_transactions lbt ON lbt.id = lpm.bank_transaction_id
+                                JOIN bank_statements lbs ON lbs.id = lbt.statement_id
+                                JOIN currencies ldc ON ldc.id = pi.currency_id
+                               WHERE lpm.supplier_id = pi.supplier_id AND lpm.purchase_invoice_id = pi.id
+                                 AND lpm.bank_transaction_id <> ?
+                                 AND (lbt.posted_at > ? OR (lbt.posted_at = ? AND lbt.id > ?))), 0) AS later
+               FROM purchase_invoices pi
+              WHERE pi.id = ? AND pi.supplier_id = ?"
+        );
+        $stmt->execute([$txId, (string) $tx['posted_at'], (string) $tx['posted_at'], $txId, $purchaseId, $supplierId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: ['settled' => 0, 'later' => 0];
+        $remaining = round($due - (float) $row['settled'], 2);
+        $before = max(0.0, round((float) $row['settled'] - (float) $row['later'], 2));
+
+        if ($remaining <= 0.005 || $paid > $remaining + 0.005) {
+            throw new PostingException(
+                'cross_currency',
+                'Platba ' . number_format($paid, 2, '.', '') . ' ' . $currency . ' převyšuje zbytek přijaté faktury #' . $purchaseId . ' - vyžaduje ruční ověření.',
+            );
+        }
+        $expected = FxPaymentSettlement::expectedLocalAmount($paid, $rate);
+        if ($expected <= 0.0 || abs($bankCzk - $expected) / $expected > self::ORIGINAL_FX_MAX_DEVIATION_PCT) {
+            throw new PostingException(
+                'cross_currency',
+                'Korunová částka platby neodpovídá původní částce v ' . $currency . ' - vyžaduje ruční ověření.',
+            );
+        }
+
+        $after = min($due, round($before + $paid, 2));
+        $czk = round(round($after * $rate, 2) - round($before * $rate, 2), 2);
+        $czk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'purchase_invoice', $purchaseId,
+            (string) $tx['posted_at'], $due, $before, $paid, $czk);
+
+        $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''), [['purchase_invoice', $purchaseId]], []);
+        $lines = [
+            $this->withFxTrace($this->line($saldo['code'], 'debit', $czk), $currency, $rate, $paid)
+                + self::textOf($texts, 'purchase_invoice', $purchaseId),
+            $this->line($bankAcc, 'credit', $bankCzk),
+        ];
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, false);
         return ['lines' => $lines];
     }
 
     /**
      * Protiúčet příchozí spárované platby (B5): proforma = inkaso přijaté zálohy 221/324
      * (proforma není daňový doklad, nemá zaúčtovaný předpis), běžná FV = saldokonto 311
-     * (guard H1: CZK + zaúčtovaný nestornovaný předpis).
+     * (guard H1: CZK + zaúčtovaný nestornovaný předpis). Cizí doklad v korunové
+     * hromadné alokaci vyžaduje pro každý doklad doloženou částku v jeho měně.
      */
     private function incomingCounterAccount(int $supplierId, int $invoiceId, string $receivable): string
     {
@@ -948,23 +1311,25 @@ final class BankPostingService
             throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' neexistuje.');
         }
         if ((string) $inv['currency'] !== 'CZK') {
-            throw new PostingException('fx_not_supported', 'Cizoměnová faktura se zatím neúčtuje.');
+            if ((string) $inv['invoice_type'] === 'proforma') {
+                throw new PostingException('cross_currency', 'Korunová úhrada cizoměnové proformy vyžaduje ruční ověření.');
+            }
+            throw new PostingException('fx_not_supported', 'Cizoměnovou fakturu ve smíšené korunové úhradě zaúčtujte ručně.');
         }
         if ((string) $inv['invoice_type'] === 'proforma') {
-            $rule = $this->postingRules->resolve($supplierId, 'advance.received.collection');
-            return ($rule['credit_account_code'] ?? null) ?: '324';
+            return $this->advancePaymentAccount($supplierId, true);
         }
-        $entry = $this->journal->findBySource($supplierId, 'invoice', $invoiceId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.');
-        }
-        return $receivable;
+        return $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'invoice', $invoiceId, false,
+            'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.',
+        ), $receivable)['code'];
     }
 
     /**
      * Protiúčet odchozí spárované platby (B5): zálohová PF (document_kind=advance) =
      * poskytnutá záloha 314/221, běžná PF = saldokonto 321 (guard H1: CZK + zaúčtovaný
-     * nestornovaný předpis).
+     * nestornovaný předpis). Smíšená korunová alokace může obsahovat cizí doklad
+     * bez spolehlivého nominálu k odúčtování, proto zůstává k ručnímu zaúčtování.
      */
     private function outgoingCounterAccount(int $supplierId, int $pfId, string $payable): string
     {
@@ -973,7 +1338,10 @@ final class BankPostingService
             throw new PostingException('document_not_posted', 'Přijatá faktura #' . $pfId . ' neexistuje.');
         }
         if ((string) $pf['currency'] !== 'CZK') {
-            throw new PostingException('fx_not_supported', 'Cizoměnová přijatá faktura se zatím neúčtuje.');
+            if ((string) $pf['document_kind'] === 'advance') {
+                throw new PostingException('cross_currency', 'Korunová úhrada cizoměnové přijaté zálohy vyžaduje ruční ověření.');
+            }
+            throw new PostingException('fx_not_supported', 'Cizoměnovou přijatou fakturu ve smíšené korunové úhradě zaúčtujte ručně.');
         }
         // DDKP navázaný na zálohovou fakturu vlastní úhradu nemá — zaplatila se ZÁLOHA a DDKP
         // k ní jen dokládá daň (účtuje 343/314). Úhradu proto patří spárovat se zálohou;
@@ -999,16 +1367,56 @@ final class BankPostingService
         if ((string) $pf['document_kind'] === 'advance'
             || (string) $pf['document_kind'] === 'tax_document'
         ) {
-            $rule = $this->postingRules->resolve($supplierId, 'advance.paid.payment');
-            return ($rule['debit_account_code'] ?? null) ?: '314';
+            return $this->advancePaymentAccount($supplierId, false, $pfId);
         }
-        $entry = $this->journal->findBySource($supplierId, 'purchase_invoice', $pfId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Přijatá faktura #' . $pfId . ' nemá zaúčtovaný předpis.');
-        }
-        return $payable;
+        return $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'purchase_invoice', $pfId, false,
+            'Přijatá faktura #' . $pfId . ' nemá zaúčtovaný předpis.',
+        ), $this->purchasePayable($supplierId, $pfId, $payable))['code'];
     }
 
+    /**
+     * Závazek přijatého dokladu, který úhrada odúčtuje: účet z jeho zápisu (např. 325
+     * u účtenky), jinak účet z kontace úhrady ({@see PurchasePayableAccount::forPayment}).
+     */
+    private function purchasePayable(int $supplierId, int $pfId, string $payable): string
+    {
+        return (new PurchasePayableAccount($this->db))->forPayment($supplierId, $pfId, $payable);
+    }
+
+    /**
+     * Aktivní předpis dokladu, proti kterému se úhrada odúčtuje ({@see FxSettlementPosting::predpis()}).
+     *
+     * @return array{grouped:bool, entry_ids:list<int>, doc_type:string, doc_id:int, opening?:bool}
+     */
+    private function predpis(int $supplierId, string $docType, int $docId, bool $requirePosted, string $notPostedMessage): array
+    {
+        return $this->fxSettlement()->predpis($supplierId, $docType, $docId, $requirePosted, $notPostedMessage);
+    }
+
+    /**
+     * Saldokontní účet předpisu a zápisy, které ho nesou ({@see FxSettlementPosting::predpisSaldo()}).
+     *
+     * @param array{grouped:bool, entry_ids:list<int>, doc_type:string, doc_id:int, opening?:bool} $predpis
+     * @return array{code:string, entry_ids:list<int>, fx_rate:?float, opening?:bool}
+     */
+    private function predpisSaldo(int $supplierId, array $predpis, string $code): array
+    {
+        return $this->fxSettlement()->predpisSaldo($supplierId, $predpis, $code);
+    }
+
+    private ?FxSettlementPosting $fxSettlement = null;
+
+    /** Sdílené zaúčtování cizoměnové úhrady (banka i pokladna, {@see FxSettlementPosting}). */
+    private function fxSettlement(): FxSettlementPosting
+    {
+        return $this->fxSettlement ??= new FxSettlementPosting($this->db, $this->postingRules, $this->journal);
+    }
+
+    /**
+     * Korunová vratka přijatého dobropisu. Cizí vratka vyžaduje doložit měnu
+     * a vratkovou alokaci včetně znaménka předpisu (i červeného storna).
+     */
     private function incomingPurchaseRefundCounter(int $supplierId, int $pfId): string
     {
         $pf = $this->loadPurchase($supplierId, $pfId);
@@ -1026,23 +1434,25 @@ final class BankPostingService
         if ((string) $pf['currency'] !== 'CZK') {
             throw new PostingException('fx_not_supported', 'Cizoměnová refundace dobropisu se zatím neúčtuje automaticky.');
         }
-        $entry = $this->journal->findBySource($supplierId, 'purchase_invoice', $pfId);
-        if ($entry === null || ($entry['posted_at'] ?? null) === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Přijatý dobropis #' . $pfId . ' nemá zaúčtovaný předpis.');
-        }
+        $predpis = $this->predpis($supplierId, 'purchase_invoice', $pfId, true, 'Přijatý dobropis #' . $pfId . ' nemá zaúčtovaný předpis.');
         $rule = $this->postingRules->resolve($supplierId, 'payment.payable.bank');
-        return ($rule['debit_account_code'] ?? null) ?: '321';
+        return $this->predpisSaldo($supplierId, $predpis, $this->purchasePayable($supplierId, $pfId, ($rule['debit_account_code'] ?? null) ?: '321'))['code'];
     }
 
+    /**
+     * Korunová vratka vydaného dobropisu. Vratku nelze vést běžnou FX úhradou:
+     * má opačnou stranu saldokonta a alokaci v payment_matches bez měny dokladu.
+     */
     private function outgoingIssuedRefundCounter(int $supplierId, int $invoiceId): string
     {
         $inv = $this->loadInvoice($supplierId, $invoiceId);
         if ($inv === null) {
             throw new PostingException('document_not_posted', 'Vydaný dobropis #' . $invoiceId . ' neexistuje.');
         }
-        // P1.15: doklad reálně existuje, jen není dobropis — platba je vratka, patří na
-        // dobropis, ne na běžnou fakturu (stalo se u vratky Adaptic, bt 1171).
-        if ((string) $inv['invoice_type'] !== 'credit_note') {
+        // P1.15: doklad reálně existuje, jen není doklad k vyplacení — platba je vratka, patří
+        // na dobropis (nebo fakturu se zápornou částkou), ne na běžnou fakturu (stalo se
+        // u vratky Adaptic, bt 1171). Dobropis s nekladnou částkou prochází jako dosud.
+        if ((string) $inv['invoice_type'] !== 'credit_note' && !RefundDocument::isRefundDocument($inv)) {
             throw new PostingException(
                 'refund_target_not_credit_note',
                 'Platba je navázaná na vydanou fakturu #' . $invoiceId . ', ne na dobropis — vratka patří na dobropis.',
@@ -1051,12 +1461,9 @@ final class BankPostingService
         if ((string) $inv['currency'] !== 'CZK') {
             throw new PostingException('fx_not_supported', 'Cizoměnová refundace dobropisu se zatím neúčtuje automaticky.');
         }
-        $entry = $this->journal->findBySource($supplierId, 'invoice', $invoiceId);
-        if ($entry === null || ($entry['posted_at'] ?? null) === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Vydaný dobropis #' . $invoiceId . ' nemá zaúčtovaný předpis.');
-        }
+        $predpis = $this->predpis($supplierId, 'invoice', $invoiceId, true, 'Vydaný dobropis #' . $invoiceId . ' nemá zaúčtovaný předpis.');
         $rule = $this->postingRules->resolve($supplierId, 'payment.receivable.bank');
-        return ($rule['credit_account_code'] ?? null) ?: '311';
+        return $this->predpisSaldo($supplierId, $predpis, ($rule['credit_account_code'] ?? null) ?: '311')['code'];
     }
 
     // ── cizoměnové spárované úhrady (B6 — kurzový rozdíl 563/663) ────────────────
@@ -1072,19 +1479,30 @@ final class BankPostingService
      * Příchozí cizoměnová úhrada FV (EUR faktura, EUR platba na EUR účet): saldokonto 311
      * se odúčtuje v CZK hodnotě PŘEDPISU (cizí částka × kurz předpisu), banka 221 v CZK
      * hodnotě SKUTEČNÉ úhrady (cizí částka × kurz ČNB dne banky), rozdíl → 563 MD (ztráta) /
-     * 663 D (zisk). Podporuje i částečnou / sloučenou úhradu (per-alokace poměrná část).
+     * 663 D (zisk). Podporuje i částečnou / sloučenou úhradu. Přijatá záloha
+     * se oceňuje kurzem platby, protože nemá předpis. FX vratka přijatého
+     * dobropisu má opačnou stranu závazku a samostatnou alokaci, viz
+     * {@see incomingPurchaseRefundCounter}.
      *
      * @param array<string,mixed> $tx
      * @return array{lines:list<array{account_code:string, side:string, amount:float}>}
      */
-    private function buildIncomingMatchedFx(int $supplierId, array $tx, ?string $cashAccount = null): array
+    private function buildIncomingMatchedFx(int $supplierId, array $tx, ?string $cashAccount, ?float $postedPaymentRate): array
     {
         $txId = (int) $tx['id'];
         $currency = $this->effectiveCurrency($tx);
         $absForeign = round(abs((float) $tx['amount']), 2);
 
+        $refund = $this->db->pdo()->prepare(
+            'SELECT 1 FROM payment_matches
+              WHERE supplier_id = ? AND bank_transaction_id = ? AND purchase_invoice_id IS NOT NULL LIMIT 1'
+        );
+        $refund->execute([$supplierId, $txId]);
+        if ($refund->fetchColumn() !== false) {
+            throw new PostingException('fx_not_supported', 'Cizoměnovou refundaci přijatého dobropisu zaúčtujte ručně.');
+        }
         $stmt = $this->db->pdo()->prepare(
-            'SELECT invoice_id, amount FROM invoice_payments WHERE bank_transaction_id = ?'
+            'SELECT id, invoice_id, amount FROM invoice_payments WHERE bank_transaction_id = ? ORDER BY id'
         );
         $stmt->execute([$txId]);
         $allocations = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -1123,26 +1541,36 @@ final class BankPostingService
         $bankAcc = $cashAccount ?? ($rule['debit_account_code'] ?? '221');
         $receivable = $rule['credit_account_code'] ?? '311';
 
-        $paymentRate = $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+        $paymentRate = $postedPaymentRate ?? $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
         $bankCzk = round($absForeign * $paymentRate, 2);
         $lines = [$this->line($bankAcc, 'debit', $bankCzk)];
 
         $allocForeignSum = 0.0;
+        $advanceForeign = 0.0;
         foreach ($allocations as $a) {
             $invId = (int) $a['invoice_id'];
             // Fallback (bez invoice_payments) u stejnoměnové úhrady = plná částka pohybu.
             $allocForeign = $usedFallback ? $absForeign : round((float) $a['amount'], 2);
             $allocForeignSum += $allocForeign;
-            [$counter, $fxRate] = $this->incomingFxSaldo($supplierId, $invId, $receivable, $currency);
+            [$counter, $fxRate, $amountCzk, $advance] = $this->incomingFxSaldo(
+                $supplierId, $invId, $receivable, $currency, $allocForeign, $paymentRate,
+                isset($a['id']) ? (int) $a['id'] : null, (string) $tx['posted_at'],
+            );
+            $czk = $advance
+                ? $this->allocateFxAdvance($advanceForeign, $allocForeign, $paymentRate)
+                : $amountCzk;
             $lines[] = $this->withFxTrace(
-                $this->line($counter, 'credit', round($allocForeign * $fxRate, 2)),
+                $this->line($counter, 'credit', $czk),
                 $currency, $fxRate, $allocForeign,
             );
         }
+        if ($advanceForeign > 0.0) {
+            $lines[0] = $this->withFxTrace($lines[0], $currency, $paymentRate, $absForeign);
+        }
 
         $this->assertFxAllocation($absForeign, round($allocForeignSum, 2));
-        $remainderCzk = round(($absForeign - round($allocForeignSum, 2)) * $paymentRate, 2);
-        $this->appendFxDifference($lines, $supplierId, $remainderCzk, true);
+        $remainderCzk = $this->fxAllocationRemainder($absForeign, $allocForeignSum, $advanceForeign, $paymentRate);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], $remainderCzk, true);
         return ['lines' => $lines];
     }
 
@@ -1230,7 +1658,7 @@ final class BankPostingService
         // skutečně inkasované částky — jinak jde spíš o špatně spárovaný doklad/přeplatek než
         // o kurzový rozdíl → ruční ověření (blokovaný návrh).
         $this->assertCrossCurrencySane($bankCzk, round($settledCzk, 2));
-        $this->appendFxDifference($lines, $supplierId, 0.0, true);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, true);
         return ['lines' => $lines];
     }
 
@@ -1254,10 +1682,7 @@ final class BankPostingService
         if ((string) $inv['invoice_type'] === 'proforma') {
             throw new PostingException('cross_currency', 'Cizoměnová úhrada korunové proformy vyžaduje ruční ověření.');
         }
-        $entry = $this->journal->findBySource($supplierId, 'invoice', $invoiceId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.');
-        }
+        $this->predpis($supplierId, 'invoice', $invoiceId, false, 'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.');
         $allocCzk = $allocAmount !== null
             ? round((float) $allocAmount, 2)
             : round((float) ($inv['amount_to_pay'] ?? 0) - (float) ($inv['paid_total'] ?? 0), 2);
@@ -1291,24 +1716,31 @@ final class BankPostingService
     /**
      * Odchozí cizoměnová úhrada PF: saldokonto 321 se odúčtuje v CZK hodnotě předpisu,
      * banka 221 v CZK hodnotě skutečné úhrady (kurz ČNB dne banky), rozdíl → 563/663.
-     * Symetrie k {@see buildIncomingMatchedFx}.
+     * Poskytnutá záloha vzniká kurzem platby. FX vratka vydaného dobropisu
+     * vyžaduje oddělené doložení alokace a předpisu, viz {@see outgoingIssuedRefundCounter}.
      *
      * @param array<string,mixed> $tx
      * @return array{lines:list<array{account_code:string, side:string, amount:float}>}
      */
-    private function buildOutgoingMatchedFx(int $supplierId, array $tx, ?string $cashAccount = null): array
+    private function buildOutgoingMatchedFx(int $supplierId, array $tx, ?string $cashAccount, ?float $postedPaymentRate): array
     {
         $txId = (int) $tx['id'];
         $currency = $this->effectiveCurrency($tx);
         $absForeign = round(abs((float) $tx['amount']), 2);
 
         $stmt = $this->db->pdo()->prepare(
-            'SELECT purchase_invoice_id, amount FROM payment_matches
-              WHERE bank_transaction_id = ? AND purchase_invoice_id IS NOT NULL'
+            'SELECT invoice_id, purchase_invoice_id, amount FROM payment_matches
+              WHERE supplier_id = ? AND bank_transaction_id = ? ORDER BY id'
         );
-        $stmt->execute([$txId]);
+        $stmt->execute([$supplierId, $txId]);
         $allocations = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if (array_any($allocations, static fn (array $a): bool => $a['invoice_id'] !== null)) {
+            throw new PostingException('fx_not_supported', 'Cizoměnovou refundaci vydaného dobropisu zaúčtujte ručně.');
+        }
         if ($allocations === []) {
+            if ($tx['matched_invoice_id'] !== null) {
+                return $this->buildOutgoingIssuedRefundFx($supplierId, $tx, $cashAccount);
+            }
             throw new PostingException('document_not_posted', 'Spárovaná odchozí cizoměnová platba nemá alokaci na přijatou fakturu.');
         }
 
@@ -1316,148 +1748,379 @@ final class BankPostingService
         $payable = $rule['debit_account_code'] ?? '321';
         $bankAcc = $cashAccount ?? ($rule['credit_account_code'] ?? '221');
 
-        $paymentRate = $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+        if (count($allocations) === 1) {
+            $purchase = $this->loadPurchase($supplierId, (int) $allocations[0]['purchase_invoice_id']);
+            $purchaseCurrency = strtoupper((string) ($purchase['currency'] ?? ''));
+            if ($purchase !== null && $purchaseCurrency !== 'CZK' && $purchaseCurrency !== $currency) {
+                return $this->buildOutgoingCrossCurrencyFx(
+                    $supplierId, $tx, $purchase, round((float) $allocations[0]['amount'], 2),
+                    (string) $payable, (string) $bankAcc,
+                );
+            }
+        }
+
+        $paymentRate = $postedPaymentRate ?? $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
         $bankCzk = round($absForeign * $paymentRate, 2);
 
         $lines = [];
         $allocForeignSum = 0.0;
+        $advanceForeign = 0.0;
         foreach ($allocations as $a) {
             $pfId = (int) $a['purchase_invoice_id'];
             $allocForeign = round((float) $a['amount'], 2);
             $allocForeignSum += $allocForeign;
-            [$counter, $fxRate] = $this->outgoingFxSaldo($supplierId, $pfId, $payable, $currency);
+            [$counter, $fxRate, $amountCzk, $advance] = $this->outgoingFxSaldo(
+                $supplierId, $pfId, $payable, $currency, $paymentRate, $allocForeign, $tx,
+            );
+            $czk = $advance
+                ? $this->allocateFxAdvance($advanceForeign, $allocForeign, $paymentRate)
+                : $amountCzk;
             $lines[] = $this->withFxTrace(
-                $this->line($counter, 'debit', round($allocForeign * $fxRate, 2)),
+                $this->line($counter, 'debit', $czk),
                 $currency, $fxRate, $allocForeign,
             );
         }
-        $lines[] = $this->line($bankAcc, 'credit', $bankCzk);
+        $bankLine = $this->line($bankAcc, 'credit', $bankCzk);
+        $lines[] = $advanceForeign > 0.0 ? $this->withFxTrace($bankLine, $currency, $paymentRate, $absForeign) : $bankLine;
 
         $this->assertFxAllocation($absForeign, round($allocForeignSum, 2));
-        $remainderCzk = round(($absForeign - round($allocForeignSum, 2)) * $paymentRate, 2);
-        $this->appendFxDifference($lines, $supplierId, $remainderCzk, false);
+        $remainderCzk = $this->fxAllocationRemainder($absForeign, $allocForeignSum, $advanceForeign, $paymentRate);
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], $remainderCzk, false);
+        return ['lines' => $lines];
+    }
+
+    private function buildOutgoingIssuedRefundFx(int $supplierId, array $tx, ?string $cashAccount): array
+    {
+        $invoiceId = (int) $tx['matched_invoice_id'];
+        $doc = $this->loadInvoice($supplierId, $invoiceId);
+        $currency = $this->effectiveCurrency($tx);
+        if ($doc === null || $doc['currency'] !== $currency || $doc['import_amount_to_pay_czk'] === null
+            || !RefundDocument::isRefundDocument($doc)) {
+            throw new PostingException('fx_not_supported', 'Cizoměnovou vratku nelze automaticky zaúčtovat.');
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT pm.amount, (SELECT COALESCE(SUM(prior.amount), 0) FROM payment_matches prior
+                                 WHERE prior.supplier_id = pm.supplier_id AND prior.invoice_id = pm.invoice_id AND prior.id < pm.id) AS prior_amount
+               FROM payment_matches pm
+              WHERE pm.supplier_id = ? AND pm.bank_transaction_id = ? AND pm.invoice_id = ? AND pm.purchase_invoice_id IS NULL'
+        );
+        $stmt->execute([$supplierId, (int) $tx['id'], $invoiceId]);
+        $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if (count($payments) !== 1) {
+            throw new PostingException('allocation_mismatch', 'Cizoměnová vratka nemá jednoznačnou alokaci na vydaný doklad.');
+        }
+        $foreign = (float) $payments[0]['amount'];
+        $bankForeign = abs((float) $tx['amount']);
+        $this->assertFxAllocation($bankForeign, $foreign);
+
+        $rule = $this->postingRules->resolve($supplierId, 'payment.receivable.bank');
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'invoice', $invoiceId, true, 'Vydaný dobropis #' . $invoiceId . ' nemá zaúčtovaný předpis.',
+        ), $rule['credit_account_code'] ?? '311');
+        $rate = $this->predpisFxRate($supplierId, $saldo, $doc);
+        $previous = (float) $payments[0]['prior_amount'];
+        $czk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'invoice', $invoiceId, (string) $tx['posted_at'],
+            (float) $doc['amount_to_pay'], $previous, $foreign, IssuedCzkAmounts::allocated($doc, $foreign, $rate, $previous));
+        $paymentRate = $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+        $lines = [
+            $this->withFxTrace($this->line($saldo['code'], 'debit', $czk), $currency, $rate, $foreign),
+            $this->line($cashAccount ?? ($rule['debit_account_code'] ?? '221'), 'credit', round($bankForeign * $paymentRate, 2)),
+        ];
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], round(($bankForeign - $foreign) * $paymentRate, 2), false);
         return ['lines' => $lines];
     }
 
     /**
-     * Saldokonto + kurz předpisu pro cizoměnovou příchozí úhradu FV. Scope B6 (EUR faktura
-     * placená EUR): měna faktury == měna transakce a faktura má ZAÚČTOVANÝ nestornovaný
-     * předpis (guard H1). Proforma (cizoměnová záloha), CZK faktura placená cizí měnou i
-     * křížová měna → fx_not_supported (skip, ruční zaúčtování).
+     * Úhrada přijaté faktury v jedné cizí měně z účtu v jiné cizí měně (dolarová služba
+     * zaplacená kartou z eurového účtu). Závazek 321 se odúčtuje v nominálu zbytku dokladu
+     * kurzem předpisu, banka v CZK hodnotě skutečně odepsané cizí částky kurzem dne úhrady,
+     * obě nohy s cizoměnovou stopou své měny. Rozdíl je kurzový zisk/ztráta 563/663.
      *
-     * @return array{0:string, 1:float} [receivable account, kurz předpisu]
+     * Celý zbytek smí platba vypořádat jen doloženě: banka uvádí původní částku nákupu
+     * v měně dokladu a ta zbytek pokrývá, nebo CZK hodnota platby leží v kurzové toleranci
+     * od CZK hodnoty závazku (u karty širší). Jinak jde o částečnou nebo cizí úhradu
+     * a návrh zůstane k ručnímu ověření (`cross_currency`). Záloha závazek k odúčtování
+     * nemá: účet zálohy dostane korunovou hodnotu skutečné platby ({@see foreignAdvanceLine()}).
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed> $purchase
+     * @return array{lines:list<array<string,mixed>>}
      */
-    private function incomingFxSaldo(int $supplierId, int $invoiceId, string $receivable, string $txCurrency): array
+    private function buildOutgoingCrossCurrencyFx(
+        int $supplierId,
+        array $tx,
+        array $purchase,
+        float $allocated,
+        string $payable,
+        string $bankAcc,
+    ): array {
+        $purchaseId = (int) $purchase['id'];
+        $currency = $this->effectiveCurrency($tx);
+        $absForeign = round(abs((float) $tx['amount']), 2);
+        if ((string) $purchase['document_kind'] === 'advance') {
+            $this->assertFxAllocation($absForeign, $allocated);
+            $paymentRate = $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+            $bankCzk = round($absForeign * $paymentRate, 2);
+            $texts = $this->paymentTexts($supplierId, (string) ($tx['posted_at'] ?? ''), [['purchase_invoice', $purchaseId]], []);
+            return ['lines' => [
+                $this->foreignAdvanceLine($supplierId, $tx, $purchaseId, $bankCzk)
+                    + self::textOf($texts, 'purchase_invoice', $purchaseId),
+                $this->withFxTrace($this->line($bankAcc, 'credit', $bankCzk), $currency, $paymentRate, $absForeign),
+            ]];
+        }
+        if ((float) ($purchase['amount_to_pay'] ?? 0) <= 0.0) {
+            throw new PostingException('fx_not_supported', 'Křížovou měnu této přijaté faktury nelze automaticky zaúčtovat.');
+        }
+        $this->assertFxAllocation($absForeign, $allocated);
+
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'purchase_invoice', $purchaseId, false,
+            'Přijatá faktura #' . $purchaseId . ' nemá zaúčtovaný předpis.',
+        ), $this->purchasePayable($supplierId, $purchaseId, $payable));
+        $rate = $this->predpisFxRate($supplierId, $saldo, $purchase);
+
+        $settled = PurchaseSettledExpr::settled('pi', excludeBankTransactionId: (int) $tx['id']);
+        $remainingStmt = $this->db->pdo()->prepare(
+            "SELECT pi.amount_to_pay - ({$settled}) FROM purchase_invoices pi WHERE pi.id = ? AND pi.supplier_id = ?"
+        );
+        $remainingStmt->execute([$purchaseId, $supplierId]);
+        $foreign = round((float) $remainingStmt->fetchColumn(), 2);
+
+        $paymentRate = $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+        $bankCzk = round($absForeign * $paymentRate, 2);
+        $predpisCzk = FxPaymentSettlement::expectedLocalAmount($foreign, $rate);
+
+        $documentCurrency = strtoupper((string) $purchase['currency']);
+        $original = strtoupper((string) ($tx['original_currency'] ?? '')) === $documentCurrency
+            ? round(abs((float) ($tx['original_amount'] ?? 0)), 2)
+            : null;
+        $covers = $original !== null
+            ? abs($original - $foreign) < 0.005
+            : abs($bankCzk - $predpisCzk) <= FxPaymentSettlement::matchTolerance(
+                $predpisCzk,
+                card: ($tx['card_last4'] ?? null) !== null,
+            );
+        if ($foreign <= 0.005 || !$covers) {
+            throw new PostingException(
+                'cross_currency',
+                'Platba v ' . $currency . ' nepokrývá zbytek přijaté faktury #' . $purchaseId . ' v ' . $documentCurrency . ' - vyžaduje ruční ověření.',
+            );
+        }
+
+        $predpisCzk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'purchase_invoice', $purchaseId,
+            (string) $tx['posted_at'], (float) $purchase['amount_to_pay'], (float) $purchase['amount_to_pay'] - $foreign,
+            $foreign, $predpisCzk);
+
+        $lines = [
+            $this->withFxTrace($this->line($saldo['code'], 'debit', $predpisCzk), $documentCurrency, $rate, $foreign),
+            $this->withFxTrace($this->line($bankAcc, 'credit', $bankCzk), $currency, $paymentRate, $absForeign),
+        ];
+        $this->appendFxDifference($lines, $supplierId, (string) $tx['posted_at'], 0.0, false);
+        return ['lines' => $lines];
+    }
+
+    /**
+     * Faktura ve stejné měně se odúčtuje kurzem předpisu (u převzatého dokladu s korunami
+     * ze zdroje částkou předpisu v Kč). Proforma předpis nemá, takže přijatá záloha vzniká
+     * v korunové hodnotě platby.
+     *
+     * @return array{0:string, 1:float, 2:float, 3:bool} [účet, kurz, částka v Kč, záloha]
+     */
+    private function incomingFxSaldo(int $supplierId, int $invoiceId, string $receivable, string $txCurrency, float $amount, float $paymentRate, ?int $paymentId, string $date): array
     {
         $inv = $this->loadInvoice($supplierId, $invoiceId);
         if ($inv === null) {
             throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' neexistuje.');
         }
-        if ((string) $inv['currency'] === 'CZK' || (string) $inv['currency'] !== $txCurrency) {
-            throw new PostingException('fx_not_supported', 'Měna úhrady neodpovídá měně faktury #' . $invoiceId . '.');
+        if (strtoupper((string) $inv['currency']) !== $txCurrency) {
+            throw new PostingException('cross_currency', 'Měna úhrady neodpovídá měně faktury #' . $invoiceId . '.');
         }
         if ((string) $inv['invoice_type'] === 'proforma') {
-            throw new PostingException('fx_not_supported', 'Cizoměnová záloha (proforma) se zatím neúčtuje automaticky.');
+            return [$this->advancePaymentAccount($supplierId, true), $paymentRate, round($amount * $paymentRate, 2), true];
         }
-        $entry = $this->journal->findBySource($supplierId, 'invoice', $invoiceId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.');
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'invoice', $invoiceId, false,
+            'Vydaná faktura #' . $invoiceId . ' nemá zaúčtovaný předpis.',
+        ), $receivable);
+        $rate = $this->predpisFxRate($supplierId, $saldo, $inv);
+        $counter = $inv['import_amount_to_pay_czk'] !== null ? $saldo['code'] : $receivable;
+        return [$counter, $rate, $this->incomingPredpisAmount($supplierId, $inv, $amount, $rate, $paymentId, $saldo, $date), false];
+    }
+
+    private function incomingPredpisAmount(int $supplierId, array $invoice, float $amount, float $rate, ?int $paymentId, array $saldo, string $date): float
+    {
+        $previous = 0.0;
+        if ($invoice['import_amount_to_pay_czk'] !== null) {
+            $previous = (float) $invoice['paid_total'];
+            if ($paymentId !== null) {
+                $stmt = $this->db->pdo()->prepare(
+                    'SELECT COALESCE(SUM(amount), 0) FROM invoice_payments WHERE invoice_id = ? AND supplier_id = ? AND id < ?'
+                );
+                $stmt->execute([(int) $invoice['id'], $supplierId, $paymentId]);
+                $previous = (float) $stmt->fetchColumn();
+            }
         }
-        return [$receivable, $this->predpisFxRate($supplierId, (int) $entry['id'], $inv)];
+        return $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'invoice', (int) $invoice['id'], $date,
+            (float) $invoice['amount_to_pay'], $previous, $amount, IssuedCzkAmounts::allocated($invoice, $amount, $rate, $previous));
     }
 
     /**
-     * Saldokonto + kurz předpisu pro cizoměnovou odchozí úhradu PF (symetrie k
-     * {@see incomingFxSaldo}). Zálohová PF (document_kind=advance) → fx_not_supported.
+     * Závazek ve stejné měně se odúčtuje kurzem předpisu, poskytnutá záloha
+     * vzniká v korunové hodnotě platby (symetrie k {@see incomingFxSaldo}).
      *
-     * @return array{0:string, 1:float} [payable account, kurz předpisu]
+     * @return array{string, float, float, bool} Protiúčet, kurz, částka v Kč a příznak zálohy.
      */
-    private function outgoingFxSaldo(int $supplierId, int $pfId, string $payable, string $txCurrency): array
+    private function outgoingFxSaldo(int $supplierId, int $pfId, string $payable, string $txCurrency, float $paymentRate, float $amount, array $tx): array
     {
         $pf = $this->loadPurchase($supplierId, $pfId);
         if ($pf === null) {
             throw new PostingException('document_not_posted', 'Přijatá faktura #' . $pfId . ' neexistuje.');
         }
-        if ((string) $pf['currency'] === 'CZK' || (string) $pf['currency'] !== $txCurrency) {
+        if (strtoupper((string) $pf['currency']) !== $txCurrency) {
             // Korunová PF hrazená cizí měnou i dvojí konverze (jiná cizí měna) → ruční ověření
             // (blokovaný návrh), ne tichý skip. payment_matches.amount je v měně transakce, takže
             // CZK odúčtování závazku nelze spolehlivě odvodit — proto ne automaticky.
             throw new PostingException('cross_currency', 'Měna úhrady neodpovídá měně přijaté faktury #' . $pfId . '.');
         }
         if ((string) $pf['document_kind'] === 'advance') {
-            throw new PostingException('fx_not_supported', 'Cizoměnová poskytnutá záloha se zatím neúčtuje automaticky.');
+            return [$this->advancePaymentAccount($supplierId, false, $pfId), $paymentRate, 0.0, true];
         }
-        $entry = $this->journal->findBySource($supplierId, 'purchase_invoice', $pfId);
-        if ($entry === null || ($entry['reversed_by'] ?? null) !== null) {
-            throw new PostingException('document_not_posted', 'Přijatá faktura #' . $pfId . ' nemá zaúčtovaný předpis.');
-        }
-        return [$payable, $this->predpisFxRate($supplierId, (int) $entry['id'], $pf)];
+        $payable = $this->purchasePayable($supplierId, $pfId, $payable);
+        $saldo = $this->predpisSaldo($supplierId, $this->predpis(
+            $supplierId, 'purchase_invoice', $pfId, false,
+            'Přijatá faktura #' . $pfId . ' nemá zaúčtovaný předpis.',
+        ), $payable);
+        $rate = $this->predpisFxRate($supplierId, $saldo, $pf);
+        $previous = function () use ($supplierId, $pfId, $tx): float {
+            $settled = PurchaseSettledExpr::settled('pi', excludeBankTransactionId: (int) $tx['id']);
+            $stmt = $this->db->pdo()->prepare("SELECT {$settled} FROM purchase_invoices pi WHERE pi.id = ? AND pi.supplier_id = ?");
+            $stmt->execute([$pfId, $supplierId]);
+            return (float) $stmt->fetchColumn();
+        };
+        $originalCzk = round($amount * $rate, 2);
+        $czk = $this->fxSettlement()->carryingAmount($supplierId, $saldo, 'purchase_invoice', $pfId, (string) $tx['posted_at'],
+            (float) $pf['amount_to_pay'], $previous, $amount, $originalCzk);
+        return [$czk === $originalCzk ? $payable : $saldo['code'], $rate, $czk, false];
     }
 
     /**
-     * Kurz předpisu z cizoměnové stopy saldokontního řádku deníku (§35 — kurz zafixovaný
-     * při zaúčtování, i kdyby se exchange_rate hlavičky dokladu později změnil). Fallback
-     * na exchange_rate dokladu, když stopa chybí (předpis bez FX stopy).
+     * Účet zálohy úhrady: přijatá záloha z předkontace, poskytnutá záloha přijatého dokladu
+     * `$purchaseInvoiceId` z karty dodavatele, jinak z předkontace ({@see AdvancePaidAccount::forPayment}).
+     */
+    private function advancePaymentAccount(int $supplierId, bool $incoming, ?int $purchaseInvoiceId = null): string
+    {
+        if (!$incoming) {
+            return (new AdvancePaidAccount($this->db, $this->postingRules))->forPayment($supplierId, $purchaseInvoiceId);
+        }
+        $rule = $this->postingRules->resolve($supplierId, 'advance.received.collection');
+        return ($rule['credit_account_code'] ?? null) ?: '324';
+    }
+
+    /** @param array<string,mixed> $allocation řádek alokace s `purchase_document_kind` a `purchase_currency` */
+    private static function isForeignAdvanceAllocation(array $allocation): bool
+    {
+        $currency = strtoupper((string) ($allocation['purchase_currency'] ?? ''));
+        return ($allocation['invoice_id'] ?? null) === null
+            && ($allocation['purchase_invoice_id'] ?? null) !== null
+            && ($allocation['purchase_document_kind'] ?? '') === 'advance'
+            && $currency !== ''
+            && $currency !== FxPaymentSettlement::LOCAL_CURRENCY;
+    }
+
+    /**
+     * Úhrada cizoměnové přijaté zálohy z účtu v jiné měně (typicky korunového).
      *
+     * Záloha není daňový doklad a nemá předpis, úhrada proto žádný kurzový rozdíl
+     * nevytváří: poskytnutá záloha vzniká úhradou a oceňuje se k okamžiku účetního případu
+     * (§ 24 odst. 2 písm. a) a § 25 odst. 1 písm. g) ZoÚ) částkou, která za ni skutečně
+     * odešla; korunová úhrada je nákupem cizí měny kurzem banky (§ 24d odst. 6 ZoÚ).
+     * Na účet zálohy jde `$czk`, tedy koruny, které z účtu skutečně odešly (u cizoměnového
+     * účtu jejich přepočet kurzem dne úhrady, § 24c odst. 1 ZoÚ).
+     *
+     * Cizoměnová stopa řádku nese část zálohy v měně dokladu, kterou platba uhradila,
+     * stejným pravidlem jako úhrada dokladu ({@see PurchaseSettledExpr::bankAmountSql()}),
+     * a kurz jako poměr obou částek. Z ní konečná faktura při čerpání zálohy ocení
+     * čerpanou část v korunách úhrady a rozdíl proti kurzu konečné faktury zaúčtuje
+     * na 563/663 ({@see PostingService::appendTracedBankAdvanceSettlement()}).
+     *
+     * @param array<string,mixed> $tx
+     * @return array<string,mixed>
+     */
+    private function foreignAdvanceLine(int $supplierId, array $tx, int $purchaseId, float $czk, ?int $matchId = null): array
+    {
+        $settled = PurchaseSettledExpr::bankAmountSql('pm', 'bt', 'bs', 'pi', 'cur');
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT cur.code AS currency, SUM({$settled}) AS foreign_amount
+               FROM payment_matches pm
+               JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
+               JOIN bank_statements bs ON bs.id = bt.statement_id
+               JOIN purchase_invoices pi ON pi.id = pm.purchase_invoice_id AND pi.supplier_id = pm.supplier_id
+               JOIN currencies cur ON cur.id = pi.currency_id
+              WHERE pm.supplier_id = ? AND pm.bank_transaction_id = ? AND pm.purchase_invoice_id = ?"
+                . ($matchId !== null ? ' AND pm.id = ?' : '') . '
+              GROUP BY cur.code'
+        );
+        $stmt->execute([$supplierId, (int) $tx['id'], $purchaseId, ...($matchId !== null ? [$matchId] : [])]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+        $foreign = $row !== null ? round((float) $row['foreign_amount'], 2) : 0.0;
+        $czk = round($czk, 2);
+        if ($row === null || $foreign <= 0.0 || $czk <= 0.0) {
+            throw new PostingException('allocation_mismatch', 'Úhradu cizoměnové zálohy #' . $purchaseId . ' nelze rozdělit na její měnu.');
+        }
+        return $this->withFxTrace(
+            $this->line($this->advancePaymentAccount($supplierId, false, $purchaseId), 'debit', $czk),
+            strtoupper((string) $row['currency']),
+            round($czk / $foreign, 6),
+            $foreign,
+        );
+    }
+
+    /** Přidělí haléř z přepočtu rozdělené platby záloze místo účtování kurzového rozdílu. */
+    private function allocateFxAdvance(float &$allocated, float $foreign, float $rate): float
+    {
+        $before = round($allocated * $rate, 2);
+        $allocated = round($allocated + $foreign, 2);
+        return round(round($allocated * $rate, 2) - $before, 2);
+    }
+
+    /** Drobný zbytek platby určené jen pro zálohy patří celý na zaokrouhlení. */
+    private function fxAllocationRemainder(float $payment, float $allocated, float $advance, float $rate): float
+    {
+        $allocated = round($allocated, 2);
+        if ($advance > 0.0 && $allocated === $advance) {
+            if ($allocated > $payment) {
+                throw new PostingException('allocation_mismatch', 'Alokace cizoměnových záloh převyšují částku transakce.');
+            }
+            return round(round($payment * $rate, 2) - round($allocated * $rate, 2), 2);
+        }
+        return round(($payment - $allocated) * $rate, 2);
+    }
+
+    /**
+     * Kurz předpisu ({@see FxSettlementPosting::predpisFxRate()}).
+     *
+     * @param array{code:string, entry_ids:list<int>, fx_rate:?float, opening?:bool} $saldo
      * @param array<string,mixed> $doc
      */
-    private function predpisFxRate(int $supplierId, int $entryId, array $doc): float
+    private function predpisFxRate(int $supplierId, array $saldo, array $doc): float
     {
-        foreach ($this->journal->linesForEntry($entryId, $supplierId) as $l) {
-            if ($l['currency_code'] !== null && $l['fx_rate'] !== null && (float) $l['fx_rate'] > 0) {
-                return (float) $l['fx_rate'];
-            }
-        }
-        $rate = isset($doc['exchange_rate']) ? (float) $doc['exchange_rate'] : 0.0;
-        if ($rate > 0) {
-            return $rate;
-        }
-        throw new PostingException('missing_exchange_rate', 'Předpis dokladu nemá kurz pro přepočet cizoměnové úhrady.');
+        return $this->fxSettlement()->predpisFxRate($supplierId, $saldo, $doc);
     }
 
     /**
-     * Doplní vyrovnávací řádek kurzového rozdílu: ΣMD − ΣD dosud sestavených řádků > 0
-     * (banka přinesla víc / závazek byl vyšší v CZK) → kurzový ZISK 663 D, < 0 → kurzová
-     * ZTRÁTA 563 MD. Nula (kurz úhrady == kurz předpisu) → žádný řádek. Účty z kontací
-     * fx.gain/fx.loss (jako FxRevaluationService), bez stropu (kurzový rozdíl je legitimní).
+     * Vyrovnávací řádek kurzového rozdílu 563/663 ({@see FxSettlementPosting::appendFxDifference()}).
      *
      * @param list<array{account_code:string, side:string, amount:float}> $lines
      */
-    private function appendFxDifference(array &$lines, int $supplierId, float $remainderCzk = 0.0, bool $incoming = true): void
+    private function appendFxDifference(array &$lines, int $supplierId, string $entryDate, float $remainderCzk = 0.0, bool $incoming = true): void
     {
-        $balance = PostingService::balanceCents($lines);
-        $diff = $balance['debit'] - $balance['credit'];
-        $remainderCents = (int) round(abs($remainderCzk) * 100.0);
-        if ($remainderCents > 0) {
-            $lines[] = $incoming
-                ? $this->line('648', 'credit', $remainderCents / 100.0)
-                : $this->line('548', 'debit', $remainderCents / 100.0);
-            $diff += $incoming ? -$remainderCents : $remainderCents;
-        }
-        if ($diff === 0) {
-            return;
-        }
-        [$loss, $gain] = $this->fxResultAccounts($supplierId);
-        if ($diff > 0) {
-            $lines[] = $this->line($gain, 'credit', $diff / 100.0);
-        } else {
-            $lines[] = $this->line($loss, 'debit', -$diff / 100.0);
-        }
+        $this->fxSettlement()->appendFxDifference($lines, $supplierId, $entryDate, $remainderCzk, $incoming);
     }
 
-    /**
-     * Účty kurzového rozdílu z kontací fx.loss (MD 563) / fx.gain (D 663). Protiúčet je
-     * dynamický (saldokonto/banka daného případu), proto seed nese jen jednu stranu.
-     *
-     * @return array{0:string, 1:string} [loss, gain]
-     */
-    private function fxResultAccounts(int $supplierId): array
+    /** @return array{0:string, 1:string} [loss, gain] */
+    private function fxResultAccounts(int $supplierId, string $entryDate): array
     {
-        $lossRule = $this->postingRules->resolve($supplierId, 'fx.loss');
-        $gainRule = $this->postingRules->resolve($supplierId, 'fx.gain');
-        $loss = ($lossRule['debit_account_code'] ?? null) ?: '563';
-        $gain = ($gainRule['credit_account_code'] ?? null) ?: '663';
-        return [(string) $loss, (string) $gain];
+        return $this->fxSettlement()->fxResultAccounts($supplierId, $entryDate);
     }
 
     /**
@@ -1474,18 +2137,14 @@ final class BankPostingService
     }
 
     /**
-     * Doplní saldokontnímu řádku cizoměnovou stopu (§4/12 — souběžné vedení v cizí měně;
-     * podklad pro přecenění §24/6). amount zůstává v CZK (hodnota předpisu).
+     * Cizoměnová stopa saldokontního řádku ({@see FxSettlementPosting::withFxTrace()}).
      *
      * @param array{account_code:string, side:string, amount:float} $line
      * @return array{account_code:string, side:string, amount:float, currency_code:string, fx_rate:float, amount_foreign:float}
      */
     private function withFxTrace(array $line, string $currency, float $fxRate, float $foreign): array
     {
-        $line['currency_code'] = $currency;
-        $line['fx_rate'] = $fxRate;
-        $line['amount_foreign'] = round($foreign, 2);
-        return $line;
+        return FxSettlementPosting::withFxTrace($line, $currency, $fxRate, $foreign);
     }
 
     /**
@@ -1497,23 +2156,21 @@ final class BankPostingService
      */
     private array $paymentRateMemo = [];
 
-    /** Kurz úhrady podle kurzového režimu firmy; v daily režimu ČNB. */
+    private ?PaymentExchangeRate $paymentRates = null;
+
+    /** Kurz úhrady podle kurzového režimu firmy; v daily režimu ČNB. Pravidlo drží {@see PaymentExchangeRate}. */
     private function paymentRateForDay(int $supplierId, string $currency, string $date): float
     {
         $key = $supplierId . '|' . $currency . '|' . $date;
         if (isset($this->paymentRateMemo[$key])) {
             return $this->paymentRateMemo[$key];
         }
-        $day = new \DateTimeImmutable($date);
-        $fixed = $this->fixedRates->resolve($supplierId, $currency, $day);
-        if ($fixed !== null && (float) $fixed['rate'] > 0) {
-            return $this->paymentRateMemo[$key] = (float) $fixed['rate'];
-        }
-        $info = $this->cnb->getRate($currency, $day);
-        if ($info === null || (float) $info['rate'] <= 0) {
+        $this->paymentRates ??= new PaymentExchangeRate($this->fixedRates, $this->cnb);
+        try {
+            return $this->paymentRateMemo[$key] = $this->paymentRates->forDay($supplierId, $currency, $date)['rate'];
+        } catch (ExchangeRateUnavailableException) {
             throw new PostingException('fx_rate_unavailable', 'Kurz ČNB pro měnu ' . $currency . ' k ' . $date . ' není k dispozici.');
         }
-        return $this->paymentRateMemo[$key] = (float) $info['rate'];
     }
 
     /**
@@ -1544,6 +2201,8 @@ final class BankPostingService
      */
     private function paymentMatchSuggestion(int $supplierId, array $tx, string $note): array
     {
+        // Náhradní kontace pro návrh, když sestavení zápisu selhalo. Při schválení
+        // se řádky znovu sestaví podle aktuálního párování a předpisů.
         $rule = $this->postingRules->resolve($supplierId, (float) $tx['amount'] > 0 ? 'payment.receivable.bank' : 'payment.payable.bank');
         $debit = $rule['debit_account_code'] ?? ((float) $tx['amount'] > 0 ? '221' : '321');
         $credit = $rule['credit_account_code'] ?? ((float) $tx['amount'] > 0 ? '311' : '221');
@@ -1564,7 +2223,7 @@ final class BankPostingService
             'note'                => $note,
             'confidence'          => 1.00,
             'operation_type'      => OperationType::BANK_PAYMENT_MATCHED,
-            'status'              => in_array($note, ['period_closed', 'cross_currency'], true)
+            'status'              => in_array($note, ['period_closed', 'period_before_start', 'period_after_horizon', 'period_gap', 'cross_currency', 'fx_revaluation_unproven'], true)
                 ? 'blocked' : (in_array($note, ['already_paid_verify', 'overpaid_verify'], true) ? 'needs_input' : 'pending'),
         ]);
         return ['action' => 'suggested', 'reason' => $note, 'suggestion_id' => $res['id']];
@@ -1591,9 +2250,12 @@ final class BankPostingService
      */
     private function cardClearingFor(int $supplierId, array $tx, bool $create = false): ?array
     {
-        if ($this->cardRegime === null
-            || (string) ($tx['source'] ?? 'statement') !== 'statement'
-            || !\MyInvoice\Service\Bank\Card\CardNumberMask::isValidLast4((string) ($tx['card_last4'] ?? ''))) {
+        if ($this->cardRegime === null || (string) ($tx['source'] ?? 'statement') !== 'statement') {
+            return null;
+        }
+        // Kreditní karta: režim určuje úvěrový účet výpisu, koncovka nerozhoduje.
+        $creditCard = $this->cardRegime->creditCardAccountFor($supplierId, $tx);
+        if ($creditCard === null && !\MyInvoice\Service\Bank\Card\CardNumberMask::isValidLast4((string) ($tx['card_last4'] ?? ''))) {
             return null;
         }
         $liveCodes = $this->liveBankEntryCodes($supplierId, (int) $tx['id']);
@@ -1604,6 +2266,9 @@ final class BankPostingService
                 }
             }
             return null;
+        }
+        if ($creditCard !== null) {
+            return $this->cardRegime->creditCardClearingFor($supplierId, $tx, $creditCard, $create);
         }
         if (!$this->cardRegime->isActiveOn($supplierId, (string) $tx['posted_at'])
             || $this->isCardCashOrFee($supplierId, $tx)) {
@@ -1655,16 +2320,17 @@ final class BankPostingService
             return null;
         }
         $stmt = $this->db->pdo()->prepare(
-            'SELECT c.account_code, jel.side, jel.amount, jel.currency_code, jel.fx_rate, jel.amount_foreign
+            'SELECT c.account_code, jel.side, jel.amount, jel.currency_code, jel.fx_rate, jel.amount_foreign, jel.pair_no
                FROM journal_entry_lines jel
                JOIN chart_of_accounts c ON c.id = jel.account_id AND c.supplier_id = jel.supplier_id
               WHERE jel.entry_id = ? AND jel.supplier_id = ?
               ORDER BY jel.line_no, jel.id'
         );
         $stmt->execute([(int) $entry['id'], $supplierId]);
+        $clearing = null;
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-            if ($this->cardRegime->isClearingCode($supplierId, (string) $row['account_code'])) {
-                return [
+            if ($clearing === null && $this->cardRegime->isClearingCode($supplierId, (string) $row['account_code'])) {
+                $clearing = [
                     'code'           => (string) $row['account_code'],
                     'side'           => (string) $row['side'],
                     'amount'         => round((float) $row['amount'], 2),
@@ -1672,9 +2338,19 @@ final class BankPostingService
                     'fx_rate'        => $row['fx_rate'] !== null ? (float) $row['fx_rate'] : null,
                     'amount_foreign' => $row['amount_foreign'] !== null ? (float) $row['amount_foreign'] : null,
                 ];
+                continue;
+            }
+            // Zápis po dvojicích může mít mezičlen rozdělený na díly (přeúčtovaný pohyb
+            // s víc protiúčty): vypořádání patří celé částce, díly se sečtou.
+            if ($clearing !== null && $row['pair_no'] !== null
+                && (string) $row['account_code'] === $clearing['code'] && (string) $row['side'] === $clearing['side']) {
+                $clearing['amount'] = round($clearing['amount'] + (float) $row['amount'], 2);
+                if ($clearing['amount_foreign'] !== null && $row['amount_foreign'] !== null) {
+                    $clearing['amount_foreign'] = round($clearing['amount_foreign'] + (float) $row['amount_foreign'], 2);
+                }
             }
         }
-        return null;
+        return $clearing;
     }
 
     /**
@@ -1684,7 +2360,9 @@ final class BankPostingService
      *
      * Zápis: MD 321 (kurzem předpisu) / D 378.x (částka z bankovního zápisu), kurzový rozdíl
      * 563/663, haléřový rozdíl 548/648 — stejné sestavení jako úhrada 321/221 bez mezičlenu,
-     * jen s analytikou karty na místě banky. Bez párování → živé vypořádání se stornuje.
+     * jen s analytikou karty na místě banky. U zálohy se 314 oceňuje kurzem již
+     * zaúčtovaného mezičlenu, takže ani při jeho vypořádání nevznikne kurzový rozdíl.
+     * Bez párování se živé vypořádání stornuje.
      *
      * @return array{action:string, entry_id?:int, reason?:string}
      */
@@ -1700,6 +2378,9 @@ final class BankPostingService
         if ($this->policy !== null && $this->policy->levelFor($supplierId, OperationType::BANK_PAYMENT_MATCHED) === 'off') {
             return ['action' => 'skipped', 'reason' => 'policy_off'];
         }
+        if ($this->hasTakenOverBankEntry($supplierId, $txId)) {
+            return ['action' => 'skipped', 'reason' => 'taken_over'];
+        }
         $this->normalizeRoundingFullPurchase($supplierId, $txId);
         $this->normalizeRoundingFullInvoice($supplierId, $txId);
         $tx = $this->loadTx($txId);
@@ -1709,11 +2390,11 @@ final class BankPostingService
         $lines = null;
         if (!empty($tx['has_explicit_allocation'])) {
             try {
-                $lines = $this->buildMatched($supplierId, $tx, $clearing['code'])['lines'];
+                $lines = $this->buildMatched($supplierId, $tx, $clearing['code'], postedPaymentRate: $clearing['fx_rate'])['lines'];
             } catch (PostingException $e) {
                 return ['action' => 'skipped', 'reason' => $e->errorCode];
             }
-            $lines = $this->alignCardSettlement($supplierId, $lines, $clearing);
+            $lines = $this->alignCardSettlement($supplierId, $lines, $clearing, (string) $tx['posted_at']);
         }
         if ($lines !== null) {
             // Doklad dorazil k platbě, kterou účetní mezitím uzavřela bez dokladu — uzavření
@@ -1722,8 +2403,11 @@ final class BankPostingService
         }
         return $this->cardSettlement->sync($supplierId, $txId, CardSettlementService::SOURCE_SETTLEMENT, $lines, [
             'txDate'      => substr((string) $tx['posted_at'], 0, 10),
-            'description' => mb_substr('Vypořádání platby kartou — ' . $this->entryDescription($tx), 0, 255),
-            'document_no' => $this->documentNo($tx),
+            // composeParts místo mb_substr: ořez na hranici slova (viz JournalDescriptionBuilder).
+            'description' => \MyInvoice\Service\Accounting\JournalDescriptionBuilder::composeParts([
+                'Vypořádání platby kartou',
+                $this->entryDescription($tx),
+            ]),
             'user_id'     => $userId,
         ]);
     }
@@ -1769,7 +2453,7 @@ final class BankPostingService
         return $count;
     }
 
-    /** Po zaúčtování bankovního zápisu pohybu kartou dorovná vypořádání. Nikdy nevyhazuje. */
+    /** Dorovná vypořádání karty; abort celé transakce propaguje. */
     private function afterCardBankPosted(int $supplierId, int $txId, ?int $userId): void
     {
         if ($this->cardSettlement === null || $this->liveCardClearingLine($supplierId, $txId) === null) {
@@ -1787,6 +2471,9 @@ final class BankPostingService
                 $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
             }
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($inTx && $pdo->inTransaction()) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
                 $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
@@ -1794,7 +2481,10 @@ final class BankPostingService
             try {
                 $this->activity->log('card_settlement.error', $userId, 'bank_transaction', $txId,
                     ['message' => $e->getMessage()], supplierId: $supplierId);
-            } catch (\Throwable) {
+            } catch (\Throwable $auditFailure) {
+                if (TransactionFailure::rollbackIfAborted($pdo, $auditFailure)) {
+                    throw $auditFailure;
+                }
             }
         }
     }
@@ -1808,10 +2498,10 @@ final class BankPostingService
      * @param array{code:string, side:string, amount:float, currency_code:?string, fx_rate:?float, amount_foreign:?float} $clearing
      * @return list<array<string,mixed>>
      */
-    private function alignCardSettlement(int $supplierId, array $lines, array $clearing): array
+    private function alignCardSettlement(int $supplierId, array $lines, array $clearing, string $entryDate): array
     {
         $side = $clearing['side'] === 'debit' ? 'credit' : 'debit';
-        [$loss, $gain] = $this->fxResultAccounts($supplierId);
+        [$loss, $gain] = $this->fxResultAccounts($supplierId, $entryDate);
         $findLeg = static function (array $lines) use ($clearing, $side): ?int {
             foreach ($lines as $i => $l) {
                 if ((string) $l['account_code'] === $clearing['code'] && (string) $l['side'] === $side) {
@@ -1827,7 +2517,7 @@ final class BankPostingService
                 $lines,
                 static fn (array $l): bool => !in_array((string) $l['account_code'], [$loss, $gain], true),
             ));
-            $this->appendFxDifference($lines, $supplierId, 0.0, $side === 'debit');
+            $this->appendFxDifference($lines, $supplierId, $entryDate, 0.0, $side === 'debit');
             $idx = $findLeg($lines);
         }
         if ($idx !== null && $clearing['currency_code'] !== null) {
@@ -1837,12 +2527,22 @@ final class BankPostingService
         }
 
         $settings = $this->cardRegime?->settings($supplierId) ?? [];
-        $map = array_filter([
-            $loss => $settings['fx_loss_account_code'] ?? null,
-            $gain => $settings['fx_gain_account_code'] ?? null,
-            '548' => $settings['rounding_loss_account_code'] ?? null,
-            '648' => $settings['rounding_gain_account_code'] ?? null,
-        ], static fn (mixed $v): bool => is_string($v) && $v !== '');
+        $profile = AccountRoleResolver::fromConnection($this->db)->forDate($supplierId, $entryDate);
+        $roleSettings = [
+            $loss => ['fx.loss', 'fx_loss'],
+            $gain => ['fx.gain', 'fx_gain'],
+            $profile->account('rounding.loss') => ['rounding.loss', 'rounding_loss'],
+            $profile->account('rounding.gain') => ['rounding.gain', 'rounding_gain'],
+        ];
+        $map = [];
+        foreach ($lines as $line) {
+            $code = (string) $line['account_code'];
+            if ($code === $clearing['code'] || !isset($roleSettings[$code])) {
+                continue;
+            }
+            [$role, $field] = $roleSettings[$code];
+            $map[$code] = $profile->configuredAccount($role, $settings[$field . '_account_id'] ?? null, $settings[$field . '_account_code'] ?? $code);
+        }
         foreach ($lines as $i => $l) {
             $code = (string) $l['account_code'];
             if ($code !== $clearing['code'] && isset($map[$code])) {
@@ -1865,7 +2565,7 @@ final class BankPostingService
         }
         $direction = (float) $tx['amount'] > 0 ? 'incoming' : 'outgoing';
         $currency = strtoupper($this->effectiveCurrency($tx));
-        $match = $this->matchTxArray($tx);
+        $match = $this->matchTxArray($supplierId, $tx);
         foreach ($this->rules->findActive($supplierId, $direction) as $rule) {
             if (strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) !== $currency
                 || !$this->ruleMatcher->matching($rule, $match)) {
@@ -1910,9 +2610,19 @@ final class BankPostingService
      */
     public function applyRules(int $supplierId, int $txId, ?int $userId = null, bool $suggestOnly = false): array
     {
-        $tx = $this->loadTx($txId);
+        return (new DimensionPeriodGuard($this->db))->transaction(
+            fn (): array => $this->applyRulesLocked($supplierId, $txId, $userId, $suggestOnly),
+        );
+    }
+
+    private function applyRulesLocked(int $supplierId, int $txId, ?int $userId = null, bool $suggestOnly = false): array
+    {
+        $tx = $this->lockTransaction($supplierId, $txId);
         if ($tx === null) {
             return ['action' => 'skipped', 'reason' => 'transaction_not_found'];
+        }
+        if (BankTransactionPostingScope::requiresMigrationReview($tx)) {
+            return ['action' => 'skipped', 'reason' => BankTransactionPostingScope::MIGRATION_REVIEW_REASON];
         }
         if ($this->skipPayrollPayment($supplierId, $txId)) {
             return ['action' => 'skipped', 'reason' => 'payroll_payment'];
@@ -1924,7 +2634,7 @@ final class BankPostingService
         }
         $direction = $amount > 0 ? 'incoming' : 'outgoing';
 
-        $matchTx = $this->matchTxArray($tx);
+        $matchTx = $this->matchTxArray($supplierId, $tx);
         $matches = [];
         foreach ($this->rules->findActive($supplierId, $direction) as $rule) {
             if (strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) !== strtoupper($this->effectiveCurrency($tx))) {
@@ -1939,11 +2649,11 @@ final class BankPostingService
         }
 
         if (count($matches) === 1
-            || (count($matches) >= 2 && (int) $matches[0]['priority'] < (int) $matches[1]['priority'])) {
+            || (count($matches) >= 2 && BankRuleMatcher::rank($matches[0]) < BankRuleMatcher::rank($matches[1]))) {
             return $this->applySingleRule($supplierId, $tx, $matches[0], $userId, $suggestOnly);
         }
         if (count($matches) >= 2) {
-            // Stejná nejvyšší priorita → vítěz dle hit_count, ale nikdy auto.
+            // Stejná nejvyšší priorita i omezení na účet → vítěz dle hit_count, ale nikdy auto.
             return $this->ruleSuggestion($supplierId, $tx, $matches[0], 'rule_conflict');
         }
 
@@ -1966,7 +2676,7 @@ final class BankPostingService
             return ['action' => 'suggested', 'reason' => 'learned', 'suggestion_id' => $res['id']];
         }
 
-        if ($this->aiSuggestions?->enqueueBank($supplierId, $txId)) {
+        if ($this->aiSuggestions?->enqueueBank($supplierId, $txId, isset($tx['posted_at']) ? (string) $tx['posted_at'] : null)) {
             return ['action' => 'skipped', 'reason' => 'ai_queued'];
         }
         return ['action' => 'skipped', 'reason' => 'no_rule'];
@@ -1984,6 +2694,17 @@ final class BankPostingService
         int $ruleId,
         ?int $userId = null,
     ): array {
+        return (new DimensionPeriodGuard($this->db))->transaction(
+            fn (): array => $this->suggestRuleForBackfillLocked($supplierId, $txId, $ruleId, $userId),
+        );
+    }
+
+    private function suggestRuleForBackfillLocked(
+        int $supplierId,
+        int $txId,
+        int $ruleId,
+        ?int $userId = null,
+    ): array {
         $rule = $this->rules->find($supplierId, $ruleId);
         if ($rule === null) {
             return ['action' => 'skipped', 'reason' => 'rule_not_found'];
@@ -1992,32 +2713,12 @@ final class BankPostingService
             return ['action' => 'skipped', 'reason' => 'rule_inactive'];
         }
 
-        $tx = $this->loadTx($txId);
-        if ($tx === null || (int) ($tx['statement_supplier_id'] ?? 0) !== $supplierId) {
-            return ['action' => 'skipped', 'reason' => 'transaction_not_found'];
+        $tx = $this->lockTransaction($supplierId, $txId);
+        $skip = $this->ruleBackfillSkipReason($supplierId, $txId, $tx, $rule);
+        if ($skip !== null) {
+            return ['action' => 'skipped', 'reason' => $skip];
         }
-        if ($this->skipPayrollPayment($supplierId, $txId)) {
-            return ['action' => 'skipped', 'reason' => 'payroll_payment'];
-        }
-        $amount = (float) $tx['amount'];
-        $direction = $amount > 0 ? 'incoming' : 'outgoing';
-        if ($amount === 0.0 || $direction !== (string) $rule['direction']) {
-            return ['action' => 'skipped', 'reason' => 'rule_not_matched'];
-        }
-        if (strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) !== strtoupper($this->effectiveCurrency($tx))) {
-            return ['action' => 'skipped', 'reason' => 'rule_not_matched'];
-        }
-        $entry = $this->journal->findBySource($supplierId, 'bank', $txId);
-        if ($entry !== null && ($entry['reversed_by'] ?? null) === null) {
-            return ['action' => 'skipped', 'reason' => 'already_posted'];
-        }
-        if ($this->suggestions->hasRejected($supplierId, $txId, $ruleId)) {
-            return ['action' => 'skipped', 'reason' => 'rule_rejected'];
-        }
-        if (!$this->ruleMatcher->matching($rule, $this->matchTxArray($tx))) {
-            return ['action' => 'skipped', 'reason' => 'rule_not_matched'];
-        }
-        if ($this->transfers !== null && $this->transfers->detectTransaction($supplierId, $txId) !== null) {
+        if ($this->transfers !== null && $this->transfers->detectUnlessOverridden($supplierId, $txId, $rule) !== null) {
             return $this->transfers->handle($supplierId, $tx, $userId, true)
                 ?? ['action' => 'skipped', 'reason' => 'rule_not_matched'];
         }
@@ -2032,6 +2733,153 @@ final class BankPostingService
         }
 
         return $this->applySingleRule($supplierId, $tx, $rule, $userId, true);
+    }
+
+    /**
+     * Proč se zadané pravidlo na pohyb nesmí uplatnit. Společné pro backfill i převod.
+     *
+     * @param array<string,mixed>|null $tx
+     * @param array<string,mixed> $rule
+     */
+    private function ruleBackfillSkipReason(int $supplierId, int $txId, ?array $tx, array $rule): ?string
+    {
+        if ($tx === null || (int) ($tx['statement_supplier_id'] ?? 0) !== $supplierId) {
+            return 'transaction_not_found';
+        }
+        if (BankTransactionPostingScope::requiresMigrationReview($tx)) {
+            return BankTransactionPostingScope::MIGRATION_REVIEW_REASON;
+        }
+        if ($this->skipPayrollPayment($supplierId, $txId)) {
+            return 'payroll_payment';
+        }
+        $amount = (float) $tx['amount'];
+        if ($amount === 0.0 || ($amount > 0 ? 'incoming' : 'outgoing') !== (string) $rule['direction']) {
+            return 'rule_not_matched';
+        }
+        if (strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) !== strtoupper($this->effectiveCurrency($tx))) {
+            return 'rule_not_matched';
+        }
+        $entry = $this->journal->findBySource($supplierId, 'bank', $txId);
+        if ($entry !== null && ($entry['reversed_by'] ?? null) === null) {
+            return 'already_posted';
+        }
+        if ($this->suggestions->hasRejected($supplierId, $txId, (int) $rule['id'])) {
+            return 'rule_rejected';
+        }
+        return $this->ruleMatcher->matching($rule, $this->matchTxArray($supplierId, $tx)) ? null : 'rule_not_matched';
+    }
+
+    /**
+     * Návrh zaúčtování podle návrhového pravidla během převodu z jiného programu.
+     *
+     * Automatika je během převodu vypnutá ({@see \MyInvoice\Service\Migration\MoneyS3\AccountingUnitSwitch}),
+     * takže politika v {@see applySingleRule()} by návrh zahodila jako `policy_off`. Tady se
+     * proto politika nevolá: výsledkem je vždy jen čekající návrh, nikdy zápis, a jen u pravidla
+     * v režimu `suggest`. Čekající návrh jiného původu zůstává, spárovaná úhrada, platba přes
+     * mezičlen karty ani vlastní převod návrh nedostanou.
+     *
+     * @return array{action:string, reason?:?string, suggestion_id?:int, created?:bool}
+     */
+    public function proposeRuleForMigration(int $supplierId, int $txId, int $ruleId): array
+    {
+        return (new DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $txId, $ruleId): array {
+            $rule = $this->rules->find($supplierId, $ruleId);
+            if ($rule === null || !(bool) $rule['is_active'] || (string) $rule['mode'] !== 'suggest') {
+                return ['action' => 'skipped', 'reason' => 'rule_not_suggest'];
+            }
+            $tx = $this->lockTransaction($supplierId, $txId);
+            $skip = $this->ruleBackfillSkipReason($supplierId, $txId, $tx, $rule);
+            if ($skip !== null) {
+                return ['action' => 'skipped', 'reason' => $skip];
+            }
+            if ((string) $tx['match_status'] !== 'unmatched'
+                || !empty($tx['has_explicit_allocation'])
+                || $this->cardClearingFor($supplierId, $tx, false) !== null) {
+                return ['action' => 'skipped', 'reason' => 'payment_matched'];
+            }
+            if ($this->transfers !== null && $this->transfers->detectUnlessOverridden($supplierId, $txId, $rule) !== null) {
+                return ['action' => 'skipped', 'reason' => 'own_transfer'];
+            }
+            return $this->ruleSuggestion($supplierId, $tx, $rule, null, 'pending', round(abs((float) $tx['amount']), 2));
+        });
+    }
+
+    /**
+     * Okamžité použití pravidla, které uživatel právě založil z konkrétního pohybu.
+     *
+     * Založení pravidla z pohybu je výslovný pokyn „tenhle pohyb účtuj takhle", proto
+     * se návrh rovnou schválí stejnou cestou jako tlačítko Schválit v Automatice
+     * (čítač použití, série potvrzení, embedding). Pojistky zůstávají: spárovaná
+     * úhrada dokladu se pravidlem neúčtuje, uzavřené období skončí jako blokovaný
+     * návrh, měna a shoda se ověří znovu. Už zaúčtovaný pohyb se nepřepisuje, volající
+     * dostane informaci, zda se jeho kontace od pravidla liší, a nabídne přeúčtování.
+     *
+     * @return array{status:string, reason?:?string, entry_id?:int, suggestion_id?:int, same_accounts?:bool}
+     */
+    public function applyRuleToTransaction(int $supplierId, int $txId, int $ruleId, ?int $userId = null): array
+    {
+        return (new DimensionPeriodGuard($this->db))->transaction(
+            fn (): array => $this->applyRuleToTransactionLocked($supplierId, $txId, $ruleId, $userId),
+        );
+    }
+
+    private function applyRuleToTransactionLocked(int $supplierId, int $txId, int $ruleId, ?int $userId = null): array
+    {
+        $tx = $this->lockTransaction($supplierId, $txId);
+        $rule = $this->rules->find($supplierId, $ruleId);
+        if ($tx === null || $rule === null) {
+            return ['status' => 'skipped', 'reason' => $tx === null ? 'transaction_not_found' : 'rule_not_found'];
+        }
+        if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
+            return ['status' => 'skipped', 'reason' => 'email_notice_provisional'];
+        }
+        if ((string) $tx['match_status'] === 'ignored') {
+            return ['status' => 'skipped', 'reason' => 'ignored'];
+        }
+        if (BankTransactionPostingScope::requiresMigrationReview($tx)) {
+            return ['status' => 'skipped', 'reason' => BankTransactionPostingScope::MIGRATION_REVIEW_REASON];
+        }
+        if (in_array((string) $tx['match_status'], ['auto_exact', 'auto_partial', 'manual'], true)
+            || !empty($tx['has_explicit_allocation'])
+            || $this->cardClearingFor($supplierId, $tx, false) !== null) {
+            return ['status' => 'skipped', 'reason' => 'payment_matched'];
+        }
+
+        $entry = $this->journal->findBySource($supplierId, 'bank', $txId);
+        if ($entry !== null && ($entry['reversed_by'] ?? null) === null) {
+            $codes = $this->liveBankEntryCodes($supplierId, $txId) ?? [];
+            $nonBank = (float) $tx['amount'] > 0
+                ? (string) $rule['credit_account_code']
+                : (string) $rule['debit_account_code'];
+            return [
+                'status' => 'already_posted',
+                'entry_id' => (int) $entry['id'],
+                'same_accounts' => count($codes) === 2 && in_array($nonBank, $codes, true),
+            ];
+        }
+
+        $res = $this->suggestRuleForBackfill($supplierId, $txId, $ruleId, $userId);
+        if (($res['action'] ?? '') !== 'suggested') {
+            return ['status' => 'skipped', 'reason' => $res['reason'] ?? null];
+        }
+        $suggestionId = (int) ($res['suggestion_id'] ?? 0);
+        $sug = $suggestionId > 0 ? $this->suggestions->find($supplierId, $suggestionId) : null;
+        if ($sug === null || (int) ($sug['rule_id'] ?? 0) !== $ruleId || (string) $sug['source'] !== 'rule') {
+            return ['status' => 'suggested', 'reason' => $res['reason'] ?? null, 'suggestion_id' => $suggestionId];
+        }
+        if ((string) $sug['status'] !== 'pending') {
+            return [
+                'status' => (string) $sug['status'] === 'blocked' ? 'blocked' : 'suggested',
+                'reason' => $sug['note'] !== null ? (string) $sug['note'] : null,
+                'suggestion_id' => $suggestionId,
+            ];
+        }
+        try {
+            $entryId = $this->approveSuggestion($supplierId, $suggestionId, ['user_id' => $userId, 'posted_by' => $userId]);
+        } catch (PostingException $e) {
+            return ['status' => 'suggested', 'reason' => $e->errorCode, 'suggestion_id' => $suggestionId];
+        }
+        return ['status' => 'posted', 'entry_id' => $entryId, 'suggestion_id' => $suggestionId];
     }
 
     /** @return array{action:string,reason?:string,entry_id?:int,suggestion_id?:int} */
@@ -2083,8 +2931,10 @@ final class BankPostingService
                 ]), [
                     'entry_date' => (string) $tx['posted_at'],
                     'document_date' => (string) $tx['posted_at'],
-                    'document_no' => $this->documentNo($tx),
-                    'description' => $detected->description ?: $this->entryDescription($tx),
+                    // Popis z detektoru je VĚCNÝ OBSAH („Záloha na daň z příjmů"),
+                    // ne identifikace pohybu — proto vstupuje jako detail, ne místo
+                    // celého popisu. Sám o sobě je u desítek plateb shodný.
+                    'description' => $this->entryDescription($tx, $detected->description),
                     'posted' => true,
                     'user_id' => $userId,
                     'posted_by' => $userId,
@@ -2189,28 +3039,29 @@ final class BankPostingService
 
         if ($autoEligible) {
             $postedAt = (string) $tx['posted_at'];
-            $period = $this->periods->ensureOpenPeriodFor($supplierId, $postedAt);
-            if (($period['status'] ?? 'open') !== 'open') {
-                return $this->ruleSuggestion($supplierId, $tx, $rule, 'period_closed', 'blocked', $absAmount);
-            }
             try {
-                $entryId = $this->posting->postDocument($supplierId, 'bank', (int) $tx['id'], $this->withBankAnalytic($supplierId, $tx, [
-                    $fxRate === null
-                        ? $this->line((string) $rule['debit_account_code'], 'debit', $absAmount)
-                        : $this->withFxTrace($this->line((string) $rule['debit_account_code'], 'debit', $absAmount), $currency, $fxRate, $foreignAmount),
-                    $fxRate === null
-                        ? $this->line((string) $rule['credit_account_code'], 'credit', $absAmount)
-                        : $this->withFxTrace($this->line((string) $rule['credit_account_code'], 'credit', $absAmount), $currency, $fxRate, $foreignAmount),
-                ]), [
-                    'entry_date'    => $postedAt,
-                    'document_date' => $postedAt,
-                    'document_no'   => $this->documentNo($tx),
-                    'description'   => (string) ($rule['description'] ?? '') !== '' ? (string) $rule['description'] : $this->entryDescription($tx),
-                    'posted'        => true,
-                    'user_id'       => $userId,
-                    'posted_by'     => $userId,
-                ]);
+                $period = $this->periods->ensureOpenPeriodFor($supplierId, $postedAt);
+                if (($period['status'] ?? 'open') !== 'open') {
+                    return $this->ruleSuggestion($supplierId, $tx, $rule, 'period_closed', 'blocked', $absAmount);
+                }
+                // Dimenze pravidla a zápis buď spolu, nebo vůbec: chybějící povinná dimenze
+                // vrátí obojí a pohyb skončí jako návrh k doplnění. Totéž přiřazení cílové
+                // položce: zápis bez přiřazení by na jejím účtu založil přeplatek.
+                $entryId = (new DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $tx, $rule, $absAmount, $fxRate, $currency, $foreignAmount, $userId): int {
+                    $entryId = $this->postByRule($supplierId, $tx, $rule, $absAmount, $fxRate, $currency, $foreignAmount, $userId);
+                    $this->allocateRuleTarget($supplierId, $tx, $rule, $userId);
+                    return $entryId;
+                });
+            } catch (\MyInvoice\Service\Accounting\OtherItemException) {
+                // Položka už je uhrazená, stornovaná nebo platba převyšuje dluh: rozhodne člověk.
+                return $this->ruleSuggestion($supplierId, $tx, $rule, 'other_item_unavailable', 'pending', $absAmount);
             } catch (PostingException $e) {
+                if (in_array($e->errorCode, ['period_before_start', 'period_after_horizon', 'period_gap'], true)) {
+                    return $this->ruleSuggestion($supplierId, $tx, $rule, $e->errorCode, 'blocked', $absAmount);
+                }
+                if ($e->errorCode === 'dimension_required') {
+                    return $this->ruleSuggestion($supplierId, $tx, $rule, 'dimension_required', 'needs_input', $absAmount);
+                }
                 if (in_array($e->errorCode, ['period_not_open', 'no_accounting_period', 'entry_reversed'], true)) {
                     return $this->ruleSuggestion($supplierId, $tx, $rule, 'period_closed', 'blocked', $absAmount);
                 }
@@ -2256,6 +3107,73 @@ final class BankPostingService
     }
 
     /**
+     * Přiřadí zaúčtovaný pohyb cílové ostatní položce pravidla stejnou cestou jako ruční
+     * přiřazení ({@see \MyInvoice\Service\Accounting\OtherItemService::allocate}: stav,
+     * směr, měna, přeplatek a zaúčtování na účet položky). Pravidlo účtuje na účet položky
+     * ({@see BankPostingRuleValidator::otherItemTarget}), takže druhý zápis nevzniká.
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed> $rule
+     * @throws \MyInvoice\Service\Accounting\OtherItemException
+     */
+    private function allocateRuleTarget(int $supplierId, array $tx, array $rule, ?int $userId): void
+    {
+        if ($this->otherItems === null || ($rule['other_item_id'] ?? null) === null) {
+            return;
+        }
+        $itemId = (int) $rule['other_item_id'];
+        $txId = (int) $tx['id'];
+        $amount = round(abs((float) $tx['amount']), 2);
+        $this->otherItems->allocate($supplierId, $itemId, ['bank_transaction_id' => $txId, 'amount' => $amount], $userId);
+        $this->db->pdo()->prepare(
+            "UPDATE other_item_allocations SET auto_match_reason = 'bank_rule'
+              WHERE supplier_id = ? AND other_item_id = ? AND bank_transaction_id = ? AND reversed_on IS NULL"
+        )->execute([$supplierId, $itemId, $txId]);
+        $this->activity->log('other_item.payment_auto_matched', $userId, 'other_item', $itemId,
+            ['bank_transaction_id' => $txId, 'match' => 'bank_rule', 'rule_id' => (int) $rule['id']],
+            null, null, $supplierId);
+    }
+
+    /**
+     * Automatické zaúčtování pohybu podle pravidla včetně zápisu jeho dimenzí k pohybu.
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed> $rule
+     */
+    private function postByRule(int $supplierId, array $tx, array $rule, float $absAmount, ?float $fxRate, string $currency, float $foreignAmount, ?int $userId): int
+    {
+        $postedAt = (string) $tx['posted_at'];
+        (new BankRuleDimensions($this->db))->applyToTransaction($supplierId, (int) $tx['id'], (int) $rule['id']);
+        return $this->posting->postDocument($supplierId, 'bank', (int) $tx['id'], $this->withBankAnalytic($supplierId, $tx, [
+            $fxRate === null
+                ? $this->line((string) $rule['debit_account_code'], 'debit', $absAmount)
+                : $this->withFxTrace($this->line((string) $rule['debit_account_code'], 'debit', $absAmount), $currency, $fxRate, $foreignAmount),
+            $fxRate === null
+                ? $this->line((string) $rule['credit_account_code'], 'credit', $absAmount)
+                : $this->withFxTrace($this->line((string) $rule['credit_account_code'], 'credit', $absAmount), $currency, $fxRate, $foreignAmount),
+        ]), [
+            'entry_date'    => $postedAt,
+            'document_date' => $postedAt,
+            // Popis pravidla je věcný obsah, ne identifikace pohybu — viz
+            // stejné místo u detektoru výš.
+            'description'   => $this->entryDescription($tx, (string) ($rule['description'] ?? '')),
+            'posted'        => true,
+            'user_id'       => $userId,
+            'posted_by'     => $userId,
+        ]);
+    }
+
+    /**
+     * @param array<string,mixed> $sug
+     * @return array<string,mixed>|null
+     */
+    private function suggestionRule(int $supplierId, array $sug): ?array
+    {
+        return (string) $sug['source'] === 'rule' && $sug['rule_id'] !== null
+            ? $this->rules->find($supplierId, (int) $sug['rule_id']) : null;
+    }
+
+    /**
      * @param array<string,mixed> $tx
      * @param array<string,mixed> $rule
      * @return array{action:string, reason:string, suggestion_id:int, created:bool}
@@ -2293,6 +3211,54 @@ final class BankPostingService
 
     // ── approve / reject / postManual / unpost ──────────────────────────────────
 
+    /**
+     * Naváže historickou úhradu zaplacené faktury na příchozí pohyb, dřív než se staví
+     * řádky. Import, schválení návrhu i náhled musí projít touž cestou: bez ní skončí
+     * pohyb, jehož předpis se zaúčtoval až po importu výpisu, v `already_paid_verify`
+     * a z UI se s ním nedá pohnout.
+     *
+     * @param array<string,mixed> $tx
+     */
+    private function reconcileLegacyIncoming(int $supplierId, array $tx): void
+    {
+        if ((float) $tx['amount'] > 0.0 && $this->legacyPayments !== null) {
+            $this->legacyPayments->reconcileMatchedIncoming($supplierId, (int) $tx['id']);
+        }
+    }
+
+    /**
+     * Řádky náhledu po rekonciliaci, kterou by provedlo zaúčtování. Náhled nic
+     * nezapisuje, takže se rekonciliace po sestavení řádků vrátí zpět.
+     *
+     * @param array<string,mixed> $tx
+     * @return list<array<string,mixed>>
+     */
+    private function previewMatchedLines(int $supplierId, array $tx): array
+    {
+        if ((float) $tx['amount'] <= 0.0 || $this->legacyPayments === null) {
+            return $this->buildMatched($supplierId, $tx)['lines'];
+        }
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        } else {
+            $pdo->exec('SAVEPOINT preview_legacy_reconcile');
+        }
+        try {
+            $this->reconcileLegacyIncoming($supplierId, $tx);
+            return $this->buildMatched($supplierId, $tx)['lines'];
+        } catch (\Throwable $e) {
+            // Odvolaná transakce savepoint nemá; ROLLBACK TO ve finally by ji přemaskoval.
+            TransactionFailure::rollbackIfAborted($pdo, $e);
+            throw $e;
+        } finally {
+            if ($pdo->inTransaction()) {
+                $ownTx ? $pdo->rollBack() : $pdo->exec('ROLLBACK TO SAVEPOINT preview_legacy_reconcile');
+            }
+        }
+    }
+
     public function previewTransaction(int $supplierId, int $txId): array
     {
         if (!$this->txOwnedBySupplier($txId, $supplierId)) {
@@ -2313,18 +3279,19 @@ final class BankPostingService
             if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
                 throw new PostingException('email_notice_provisional', 'Avízo se neúčtuje.');
             }
-            $this->assertPostableTx($tx, true);
+            $this->assertPostableTx($tx, true, false);
             if (!$matched) return $result;
-            $lines = $this->buildMatched($supplierId, $tx)['lines'];
+            $lines = $this->previewMatchedLines($supplierId, $tx);
             PostingService::assertBalanced($lines);
             foreach ($lines as $i => $line) {
                 $preview = $this->previews?->code($supplierId, $tx, (string) $line['account_code']);
                 $lines[$i]['account_code'] = $preview['code'] ?? $line['account_code'];
                 $result['resolved'] = $result['resolved'] && ($preview['resolved'] ?? false);
             }
-            $result['lines'] = $lines;
+            $result['lines'] = JournalPairer::stripPairKeys($lines);
         } catch (PostingException $e) {
             $result['reason'] = $e->errorCode;
+            $result['message'] = $e->getMessage();
         }
         return $result;
     }
@@ -2355,7 +3322,7 @@ final class BankPostingService
         }
 
         if (in_array($source, ['rule', 'learned'], true) && $this->transfers !== null) {
-            $transfer = $this->transfers->detectTransaction($supplierId, $txId);
+            $transfer = $this->transfers->detectUnlessOverridden($supplierId, $txId, $this->suggestionRule($supplierId, $sug));
             if ($transfer !== null && $transfer['cross_currency']) {
                 throw new PostingException('cross_currency_manual_only', 'Převod mezi měnami se účtuje ručně.', 409);
             }
@@ -2365,7 +3332,7 @@ final class BankPostingService
         }
 
         if ($source === 'payment_match') {
-            $this->assertPostableTx($tx, true);
+            $this->assertPostableTx($tx, true, false);
             $lines = (string) ($sug['note'] ?? '') === 'fee_gap'
                 ? $this->buildIncomingFeeGap($supplierId, $tx, (float) $sug['amount'])['lines']
                 : $this->buildMatched($supplierId, $tx)['lines'];
@@ -2390,10 +3357,10 @@ final class BankPostingService
             $isForeignRule = $currency !== 'CZK'
                 && $rule !== null
                 && strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) === $currency;
-            $this->assertPostableTx($tx, $isForeignRule);
+            $this->assertPostableTx($tx, $isForeignRule, false);
             $debit = (string) $sug['debit_account_code'];
             $credit = (string) $sug['credit_account_code'];
-            $this->assertSaldoBlacklist((float) $tx['amount'], $debit, $credit);
+            $this->assertRuleAccounts($tx, $rule, $debit, $credit, false);
             $foreignAmount = round(abs((float) $tx['amount']), 2);
             if ($isForeignRule) {
                 $this->assertFxResultAccounts((float) $tx['amount'], $debit, $credit);
@@ -2429,7 +3396,7 @@ final class BankPostingService
             'suggestion_id' => $suggestionId,
             'bank_transaction_id' => $txId,
             'currency' => $baseCurrency,
-            'lines' => $lines,
+            'lines' => JournalPairer::stripPairKeys($lines),
             'accounts_resolved' => $resolved,
         ];
     }
@@ -2448,7 +3415,16 @@ final class BankPostingService
             $pdo->beginTransaction();
         }
         try {
+            $candidate = $this->suggestions->find($supplierId, $suggestionId);
+            $txId = (int) ($candidate['bank_transaction_id'] ?? 0);
+            $tx = $this->lockTransaction($supplierId, $txId);
+            if ($tx === null) {
+                throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+            }
             $sug = $this->suggestions->findForUpdate($supplierId, $suggestionId);
+            if ($sug !== null && (int) $sug['bank_transaction_id'] !== $txId) {
+                throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+            }
             if ($sug === null) {
                 throw new PostingException('not_found', 'Návrh nenalezen.', 404);
             }
@@ -2458,7 +3434,11 @@ final class BankPostingService
             ($this->payrollEvidence ?? new PayrollBankEvidenceGuard($this->db))
                 ->assertAvailableForBankPosting((int) $sug['bank_transaction_id']);
             if (in_array((string) $sug['source'], ['rule', 'learned'], true) && $this->transfers !== null) {
-                $transfer = $this->transfers->detectTransaction($supplierId, (int) $sug['bank_transaction_id']);
+                $transfer = $this->transfers->detectUnlessOverridden(
+                    $supplierId,
+                    (int) $sug['bank_transaction_id'],
+                    $this->suggestionRule($supplierId, $sug),
+                );
                 if ($transfer !== null) {
                     if ($transfer['cross_currency']) {
                         throw new PostingException('cross_currency_manual_only', 'Převod mezi měnami se účtuje ručně.', 409);
@@ -2498,7 +3478,6 @@ final class BankPostingService
                 return $entryId;
             }
             $txId = (int) $sug['bank_transaction_id'];
-            $tx = $this->loadTx($txId);
             if ($tx === null) {
                 throw new PostingException('not_found', 'Transakce nenalezena.', 404);
             }
@@ -2511,7 +3490,7 @@ final class BankPostingService
                     || $selectedRule === null
                     || !(bool) $selectedRule['is_active']
                     || (string) $selectedRule['direction'] !== $direction
-                    || !$this->ruleMatcher->matching($selectedRule, $this->matchTxArray($tx))) {
+                    || !$this->ruleMatcher->matching($selectedRule, $this->matchTxArray($supplierId, $tx))) {
                     throw new PostingException('invalid_rule_selection', 'Vybrané pravidlo už této transakci neodpovídá.', 422);
                 }
                 $pdo->prepare(
@@ -2547,13 +3526,16 @@ final class BankPostingService
                 if ($overrides !== []) {
                     throw new PostingException('override_not_allowed', 'Kontaci spárované platby nelze přepsat.', 422);
                 }
-                $lines = (string) ($sug['note'] ?? '') === 'fee_gap'
-                    ? $this->buildIncomingFeeGap($supplierId, $tx, (float) $sug['amount'])['lines']
-                    : $this->buildMatched($supplierId, $tx, null, true)['lines'];
+                if ((string) ($sug['note'] ?? '') === 'fee_gap') {
+                    $lines = $this->buildIncomingFeeGap($supplierId, $tx, (float) $sug['amount'])['lines'];
+                } else {
+                    $this->reconcileLegacyIncoming($supplierId, $tx);
+                    $lines = $this->buildMatched($supplierId, $tx, null, true)['lines'];
+                }
             } else {
                 $debit = $overrides['debit_account_code'] ?? (string) $sug['debit_account_code'];
                 $credit = $overrides['credit_account_code'] ?? (string) $sug['credit_account_code'];
-                $this->assertSaldoBlacklist((float) $tx['amount'], $debit, $credit);
+                $this->assertRuleAccounts($tx, $rule, $debit, $credit, $overrides !== []);
                 $foreignAmount = round(abs((float) $tx['amount']), 2);
                 if ($isForeignRule) {
                     $this->assertFxResultAccounts((float) $tx['amount'], $debit, $credit);
@@ -2571,15 +3553,32 @@ final class BankPostingService
                 }
             }
 
-            $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $this->withBankAnalytic($supplierId, $tx, $lines), [
-                'entry_date'    => (string) $tx['posted_at'],
-                'document_date' => (string) $tx['posted_at'],
-                'document_no'   => $this->documentNo($tx),
-                'description'   => $this->entryDescription($tx),
-                'posted'        => true,
-                'user_id'       => $meta['user_id'] ?? null,
-                'posted_by'     => $meta['posted_by'] ?? ($meta['user_id'] ?? null),
-            ]);
+            // Dimenze pravidla a zápis buď spolu, nebo vůbec: schválení volané uvnitř cizí
+            // transakce (použití pravidla na pohyby) při chybě zápisu nesmí nechat dimenze na pohybu.
+            $entryId = (new DimensionPeriodGuard($this->db))->transaction(function () use ($supplierId, $txId, $tx, $lines, $rule, $meta): int {
+                if ($rule !== null) {
+                    (new BankRuleDimensions($this->db))->applyToTransaction($supplierId, $txId, (int) $rule['id']);
+                }
+                return $this->posting->postDocument($supplierId, 'bank', $txId, $this->withBankAnalytic($supplierId, $tx, $lines), [
+                    'entry_date'    => (string) $tx['posted_at'],
+                    'document_date' => (string) $tx['posted_at'],
+                    'description'   => $this->entryDescription($tx),
+                    'posted'        => true,
+                    'user_id'       => $meta['user_id'] ?? null,
+                    'posted_by'     => $meta['posted_by'] ?? ($meta['user_id'] ?? null),
+                ]);
+            });
+            // Schválený návrh pravidla s cílovou položkou ji uhradí jako automatika. Přepsaná
+            // kontace míří jinam; nedostupnou položku (uhrazenou, stornovanou) přiřadí člověk
+            // z jejího detailu, zápis schválení zůstává.
+            if ($rule !== null && $overrides === [] && ($rule['other_item_id'] ?? null) !== null) {
+                try {
+                    (new DimensionPeriodGuard($this->db))->transaction(
+                        fn () => $this->allocateRuleTarget($supplierId, $tx, $rule, $meta['user_id'] ?? null),
+                    );
+                } catch (\MyInvoice\Service\Accounting\OtherItemException) {
+                }
+            }
 
             $this->suggestions->markApproved($supplierId, $suggestionId, $entryId, $meta['user_id'] ?? null);
             $this->markSchedulePaid($supplierId, $sug['tax_advance_schedule_id'] ?? null, $tx);
@@ -2610,6 +3609,9 @@ final class BankPostingService
             $this->enqueueBankEmbedding($supplierId, $txId);
             return $entryId;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
@@ -2692,102 +3694,245 @@ final class BankPostingService
      * @param array{user_id?:?int, posted_by?:?int} $meta
      * @return array{entry_id:int, rule_id:?int, rule_hint:?array<string,mixed>}
      */
-    public function postManual(int $supplierId, int $txId, array $input, array $meta): array
+    public function postPropertyClearing(\MyInvoice\Service\Property\Payments\Workflow\PaymentClearingIntent $intent): int
     {
-        $tx = $this->loadTx($txId);
-        if ($tx === null) {
-            throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+        $intent->assertConnection($this->db);
+        $intent->current('bank');
+        return $this->journal->insertPropertyClearing($intent);
+    }
+
+    /** @param array<string,mixed> $tx */
+    public function supportsEuroOtherItemStatement(int $supplierId, array $tx, bool $currentRead = false): bool
+    {
+        if ($this->effectiveCurrency($tx) !== 'EUR' || ($tx['statement_currency'] ?? null) !== 'EUR'
+            || ($tx['source'] ?? null) !== 'statement' || !empty($tx['card_last4'])
+            || BankTransactionPostingScope::requiresMigrationReview($tx)) {
+            return false;
         }
-        // Tenant hranice: volající supplier je ZNÁMÝ (session), takže se vlastnictví
-        // NEODVOZUJE z čísla účtu. resolveSupplierCandidates() je nástroj pro opačnou
-        // úlohu (kdo je vlastník neznámé tx) a při kolizi account_canonical vrací víc
-        // firem — `in_array` pak pustil kteroukoli z nich. Rozhoduje výhradně
-        // {@see BankStatementOwnershipResolver}: bs.supplier_id, a jen u legacy výpisů
-        // bez něj jednoznačná shoda účtu (fail-closed při dvou a více kandidátech).
-        if (!$this->txOwnedBySupplier($txId, $supplierId)) {
-            throw new PostingException('not_found', 'Transakce nepatří této firmě.', 404);
+        $accounts = new SupplierBankAccountRepository($this->db, new BankStatementOwnershipResolver($this->db));
+        $own = $accounts->matchCounterparty($supplierId, (string) $tx['recipient_account'], $tx['recipient_bank'], false, $currentRead);
+        return $own !== null && $own['currency'] === 'EUR' && $own['kind'] !== BankAnalyticAssigner::CREDIT_CARD_KIND;
+    }
+
+    /**
+     * Korunový pohyb z vlastního korunového účtu, kterým banka uhradila eurovou ostatní
+     * položku (směnu provedla banka). Platební karty a pohyby k revizi po převodu se nepoužijí.
+     *
+     * @param array<string,mixed> $tx
+     */
+    public function supportsCzkOtherItemForeignPayment(array $tx): bool
+    {
+        return $this->effectiveCurrency($tx) === 'CZK' && in_array($tx['statement_currency'] ?? null, [null, 'CZK'], true)
+            && empty($tx['card_last4']) && !BankTransactionPostingScope::requiresMigrationReview($tx);
+    }
+
+    /**
+     * Zaúčtuje bankovní pohyb, který hradí jednu nebo víc eurových ostatních položek.
+     *
+     * Eurový pohyb vlastního eurového účtu: banka v Kč kurzem dne úhrady s eurovou stopou,
+     * součet úhrad položek se musí rovnat celému pohybu. Korunový pohyb: banka ve skutečné
+     * částce v Kč; úrok a poplatek se přepočtou kurzem, kterým banka směnila (Kč pohybu
+     * za součet úhrad v EUR). Jistina každé položky odchází v její korunové účetní hodnotě
+     * s eurovou stopou a vlastním textem řádku ({@see OtherItemForeignBalance::paymentLineText}),
+     * kterým zápis dokládá úhradu právě této položky. Rozdíl vyrovná 563/663.
+     *
+     * @param list<array{item_id:int,account:string,principal:float,carrying:float,
+     *   components:list<array{account:string,amount:float}>}> $settlements
+     * @param array<string,mixed> $meta
+     */
+    public function postOtherItemEuro(int $supplierId, int $txId, string $moneyAccount, array $settlements,
+        ?string $description, array $meta): int
+    {
+        if (!$this->db->pdo()->inTransaction()) {
+            throw new \LogicException('The EUR bank posting and its allocation require a shared transaction.');
+        }
+        $tx = $this->lockTransaction($supplierId, $txId);
+        $euro = $tx !== null && $this->supportsEuroOtherItemStatement($supplierId, $tx, true);
+        if ($tx === null || (!$euro && !$this->supportsCzkOtherItemForeignPayment($tx))) {
+            throw new PostingException('foreign_payment_currency',
+                'Pohyb musí pocházet z vlastního eurového účtu, nebo být korunovým pohybem z vlastního účtu.', 409);
         }
         if ($this->supplierMode($supplierId) !== 'double_entry') {
             throw new PostingException('not_double_entry', 'Firma nevede podvojné účetnictví.');
         }
-        if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
-            throw new PostingException('email_notice_provisional', 'Avízo se neúčtuje.');
-        }
-        // Ruční zaúčtování cizí měny povolené — automatika ji odmítá (pravidla pracují s CZK),
-        // ale člověk s doklady v ruce ji zaúčtovat umí a jinak by pohyb visel navždy.
         $this->assertPostableTx($tx, allowForeign: true);
-        $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
-        if ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
+        if ($this->journal->findActiveBySourceForUpdate($supplierId, 'bank', $txId) !== null) {
             throw new PostingException('already_posted', 'Transakce už je zaúčtovaná.', 409);
         }
 
-        $signedAmount  = (float) $tx['amount'];
-        $currency      = strtoupper($this->effectiveCurrency($tx));
-        $foreignAmount = round(abs($signedAmount), 2);
-        $fxRate        = $currency === 'CZK'
-            ? null
-            : $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
-        $absAmount     = $fxRate === null ? $foreignAmount : round($foreignAmount * $fxRate, 2);
-
-        $rawLines = $input['lines'] ?? null;
-        if (is_array($rawLines) && $rawLines !== []) {
-            // Pravidlo z rozúčtování nelze založit: multi-line smí saldokonta (viz manualLines),
-            // pravidlo ne (H2) — jinak by se přes tuhle cestu dal blacklist obejít.
-            if (isset($input['create_rule']) && is_array($input['create_rule']) && $input['create_rule'] !== []) {
-                throw new PostingException('validation_failed',
-                    'Z rozúčtování na víc řádků nelze založit pravidlo — pravidlo dává smysl jen u dvojice MD/D.');
+        $amount = JournalLineAmount::cents($tx['amount']);
+        $gross = abs($amount);
+        $foreignTotal = 0;
+        $items = [];
+        foreach ($settlements as $settlement) {
+            $principal = JournalLineAmount::cents($settlement['principal']);
+            $carrying = JournalLineAmount::cents($settlement['carrying']);
+            $parts = array_map(static fn (array $part): int => JournalLineAmount::cents($part['amount']), $settlement['components']);
+            $itemId = (int) $settlement['item_id'];
+            if ($principal < 0 || $carrying < 0 || ($principal > 0) !== ($carrying > 0) || isset($items[$itemId])
+                || in_array(true, array_map(static fn (int $cents): bool => $cents <= 0, $parts), true)
+                || $principal + array_sum($parts) <= 0) {
+                throw new PostingException('allocation_mismatch', 'Složky eurové úhrady neodpovídají bankovnímu pohybu.', 409);
             }
-            if (!empty($input['amounts_in_foreign'])) {
-                if ($fxRate === null) {
-                    throw new PostingException('validation_failed', 'Částky v cizí měně jde zadat jen u cizoměnového pohybu.');
+            $items[$itemId] = true;
+            $foreignTotal += $principal + array_sum($parts);
+        }
+        if ($gross <= 0 || $items === [] || ($euro && $foreignTotal !== $gross)) {
+            throw new PostingException('allocation_mismatch', 'Složky eurové úhrady neodpovídají bankovnímu pohybu.', 409);
+        }
+        $bankAccount = $this->bankAnalytics?->analyticCodeFor($supplierId, $tx);
+        if (!$euro) $bankAccount ??= $moneyAccount;
+        if ($bankAccount === null || !str_starts_with($bankAccount, '221') || ($euro && $bankAccount === '221')
+            || !in_array($moneyAccount, ['221', $bankAccount], true)) {
+            throw new PostingException('foreign_payment_account', 'Pro úhradu použijte účetní analytiku bankovního účtu pohybu.', 409);
+        }
+        foreach ($settlements as $settlement) {
+            foreach ([$settlement['account'], ...array_column($settlement['components'], 'account')] as $counter) {
+                if (str_starts_with($counter, '221')) {
+                    throw new PostingException('foreign_payment_account', 'Protiúčet eurové úhrady nesmí být bankovní účet.', 409);
                 }
-                $lines = $this->foreignManualLines($rawLines, $signedAmount, $absAmount, $currency, $fxRate, $foreignAmount);
-            } else {
-                $lines = $this->manualLines($rawLines, $signedAmount, $absAmount, $currency, $fxRate, $foreignAmount);
             }
-            [$debit, $credit] = $this->primaryPair($lines, $signedAmount);
-        } else {
-            $debit  = trim((string) ($input['debit_account_code'] ?? ''));
-            $credit = trim((string) ($input['credit_account_code'] ?? ''));
-            if ($debit === '' || $credit === '') {
-                throw new PostingException('validation_failed', 'Zadej kontaci MD/D nebo řádky rozúčtování.');
-            }
-            // Saldokonto se tu — na rozdíl od pravidel (H2) — NEzakazuje. Zákaz mířil na
-            // automatiku a do dvojice MD/D se dostal jen souběhem s R6 guardem; ruční
-            // rozúčtování na víc řádků saldokonta odjakživa smí ({@see manualLines}) a
-            // vzniká z něj TÝŽ zápis, takže zákaz nic nechránil — jen z nabídky vyřízl
-            // celé 311/321/…, takže našeptávač po napsání „311" nenabídl ani 311.100.
-            $this->assertBankSide($signedAmount, $debit, $credit);
-            $lines = $fxRate === null
-                ? [
-                    $this->line($debit, 'debit', $absAmount),
-                    $this->line($credit, 'credit', $absAmount),
-                ]
-                : [
-                    $this->withFxTrace($this->line($debit, 'debit', $absAmount), $currency, $fxRate, $foreignAmount),
-                    $this->withFxTrace($this->line($credit, 'credit', $absAmount), $currency, $fxRate, $foreignAmount),
-                ];
         }
 
-        $description = isset($input['description']) && trim((string) $input['description']) !== ''
-            ? trim((string) $input['description'])
-            : $this->entryDescription($tx);
+        $date = (string) $tx['posted_at'];
+        $rate = $euro ? $this->paymentRateForDay($supplierId, 'EUR', $date) : null;
+        $bankCzk = $euro ? PaymentExchangeRate::toCzkCents($gross, $rate) : $gross;
+        // Korunová částka eur od začátku pohybu: kurz dne, u korunového pohybu poměr skutečně zaplacených Kč.
+        $czkOf = static fn (int $foreign): int => $rate !== null
+            ? PaymentExchangeRate::toCzkCents($foreign, $rate)
+            : (int) bcdiv(bcadd(bcmul(bcmul((string) $gross, (string) $foreign), '2'), (string) $foreignTotal), bcmul((string) $foreignTotal, '2'), 0);
+        $bankSide = $amount > 0 ? 'debit' : 'credit';
+        $counterSide = $amount > 0 ? 'credit' : 'debit';
+        $bankLine = $this->line($bankAccount, $bankSide, $bankCzk / 100);
+        $lines = [$euro ? $this->withFxTrace($bankLine, 'EUR', $rate, $gross / 100) : $bankLine];
+        $foreignSoFar = 0;
+        $czkSoFar = 0;
+        foreach ($settlements as $settlement) {
+            foreach ($settlement['components'] as $part) {
+                $foreignSoFar += JournalLineAmount::cents($part['amount']);
+                $nextCzk = $czkOf($foreignSoFar);
+                if ($nextCzk <= $czkSoFar) {
+                    throw new PostingException('foreign_payment_component_rounding', 'Přepočet složky úhrady vychází na nulu Kč.', 409);
+                }
+                $lines[] = $this->line($part['account'], $counterSide, ($nextCzk - $czkSoFar) / 100);
+                $czkSoFar = $nextCzk;
+            }
+        }
+        foreach ($settlements as $settlement) {
+            $principalCents = JournalLineAmount::cents($settlement['principal']);
+            if ($principalCents <= 0) continue;
+            if ($bankCzk <= $czkSoFar) {
+                throw new PostingException('foreign_payment_component_rounding', 'Přepočet jistiny úhrady vychází na nulu Kč.', 409);
+            }
+            $carrying = JournalLineAmount::cents($settlement['carrying']);
+            $lines[] = ['line_text' => OtherItemForeignBalance::paymentLineText((int) $settlement['item_id'])]
+                + $this->withFxTrace($this->line($settlement['account'], $counterSide, $carrying / 100),
+                    'EUR', $carrying / $principalCents, $principalCents / 100);
+        }
+        $this->appendFxDifference($lines, $supplierId, $date);
+        (new BankRuleDimensions($this->db))->clearFromTransaction($supplierId, $txId);
+        $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $lines, [
+            'entry_date' => $date,
+            'document_date' => $date,
+            'description' => $description ?? $this->entryDescription($tx),
+            'posted' => true,
+            'user_id' => $meta['user_id'] ?? null,
+            'posted_by' => $meta['posted_by'] ?? $meta['user_id'] ?? null,
+        ]);
+        $this->suggestions->supersedeMatchedForTx($supplierId, $txId);
+        return $entryId;
+    }
 
+    public function postManual(int $supplierId, int $txId, array $input, array $meta): array
+    {
         $pdo = $this->db->pdo();
         $ownTx = !$pdo->inTransaction();
         if ($ownTx) {
             $pdo->beginTransaction();
         }
         try {
+            $tx = $this->lockTransaction($supplierId, $txId);
+            if ($tx === null) {
+                throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+            }
+            if ($this->supplierMode($supplierId) !== 'double_entry') {
+                throw new PostingException('not_double_entry', 'Firma nevede podvojné účetnictví.');
+            }
+            if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
+                throw new PostingException('email_notice_provisional', 'Avízo se neúčtuje.');
+            }
+            // Ruční zaúčtování cizí měny povolené — automatika ji odmítá (pravidla pracují s CZK),
+            // ale člověk s doklady v ruce ji zaúčtovat umí a jinak by pohyb visel navždy.
+            $this->assertPostableTx($tx, allowForeign: true);
+            $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
+            if ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
+                throw new PostingException('already_posted', 'Transakce už je zaúčtovaná.', 409);
+            }
+
+            $signedAmount  = (float) $tx['amount'];
+            $currency      = strtoupper($this->effectiveCurrency($tx));
+            $foreignAmount = round(abs($signedAmount), 2);
+            $fxRate        = $currency === 'CZK'
+                ? null
+                : $this->paymentRateForDay($supplierId, $currency, (string) $tx['posted_at']);
+            $absAmount     = $fxRate === null ? $foreignAmount : round($foreignAmount * $fxRate, 2);
+
+            $rawLines = $input['lines'] ?? null;
+            if (is_array($rawLines) && $rawLines !== []) {
+                // Pravidlo z rozúčtování nelze založit: multi-line smí saldokonta (viz manualLines),
+                // pravidlo ne (H2) — jinak by se přes tuhle cestu dal blacklist obejít.
+                if (isset($input['create_rule']) && is_array($input['create_rule']) && $input['create_rule'] !== []) {
+                    throw new PostingException('validation_failed',
+                        'Z rozúčtování na víc řádků nelze založit pravidlo — pravidlo dává smysl jen u dvojice MD/D.');
+                }
+                if (!empty($input['amounts_in_foreign'])) {
+                    if ($fxRate === null) {
+                        throw new PostingException('validation_failed', 'Částky v cizí měně jde zadat jen u cizoměnového pohybu.');
+                    }
+                    $lines = $this->foreignManualLines($rawLines, $signedAmount, $absAmount, $currency, $fxRate, $foreignAmount);
+                } else {
+                    $lines = $this->manualLines($rawLines, $signedAmount, $absAmount, $currency, $fxRate, $foreignAmount);
+                }
+                [$debit, $credit] = $this->primaryPair($lines, $signedAmount);
+            } else {
+                $debit  = trim((string) ($input['debit_account_code'] ?? ''));
+                $credit = trim((string) ($input['credit_account_code'] ?? ''));
+                if ($debit === '' || $credit === '') {
+                    throw new PostingException('validation_failed', 'Zadej kontaci MD/D nebo řádky rozúčtování.');
+                }
+                // Saldokonto se tu — na rozdíl od pravidel (H2) — NEzakazuje. Zákaz mířil na
+                // automatiku a do dvojice MD/D se dostal jen souběhem s R6 guardem; ruční
+                // rozúčtování na víc řádků saldokonta odjakživa smí ({@see manualLines}) a
+                // vzniká z něj TÝŽ zápis, takže zákaz nic nechránil — jen z nabídky vyřízl
+                // celé 311/321/…, takže našeptávač po napsání „311" nenabídl ani 311.100.
+                $this->assertBankSide($signedAmount, $debit, $credit);
+                $lines = $fxRate === null
+                    ? [
+                        $this->line($debit, 'debit', $absAmount),
+                        $this->line($credit, 'credit', $absAmount),
+                    ]
+                    : [
+                        $this->withFxTrace($this->line($debit, 'debit', $absAmount), $currency, $fxRate, $foreignAmount),
+                        $this->withFxTrace($this->line($credit, 'credit', $absAmount), $currency, $fxRate, $foreignAmount),
+                    ];
+            }
+
+            $description = isset($input['description']) && trim((string) $input['description']) !== ''
+                ? trim((string) $input['description'])
+                : $this->entryDescription($tx);
+
             $pending = $this->suggestions->pendingForTx($supplierId, $txId);
             // Bankovní noha patří na analytiku vlastního účtu výpisu (#35) — stejně jako
             // u automatiky i schvalování návrhu. Ruční zaúčtování jako jediné tenhle krok
             // vynechávalo, takže holé '221' z modalu skončilo na syntetice a rozbilo
             // jednoúčtovou (a tím jednoměnovou) analytiku, kterou zbytek systému udržuje.
-            $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $this->withBankAnalytic($supplierId, $tx, $lines), [
+            $lines = $this->withBankAnalytic($supplierId, $tx, $lines);
+            if (!is_array($rawLines) || $rawLines === []) {
+                self::assertDistinctPairAccounts($lines);
+            }
+            $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $lines, [
                 'entry_date'    => (string) $tx['posted_at'],
                 'document_date' => (string) $tx['posted_at'],
-                'document_no'   => $this->documentNo($tx),
                 'description'   => $description,
                 'posted'        => true,
                 'user_id'       => $meta['user_id'] ?? null,
@@ -2829,12 +3974,23 @@ final class BankPostingService
                 $pdo->commit();
             }
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             throw $e;
         }
 
+        // Ruční zaúčtování pohybu s čekajícím AI návrhem (i z dotazu „Zeptat se AI")
+        // je rozhodnutí o tom návrhu: shodný protiúčet = přijatý, jiný = přepsaný.
+        // Bankovní strana se bere z výpisu (analytika), rozhoduje jen protiúčet.
+        if (isset($pending) && is_array($pending)) {
+            $counterSide = $signedAmount >= 0 ? 'credit' : 'debit';
+            $same = (string) ($pending[$counterSide . '_account_code'] ?? '') === ($counterSide === 'credit' ? $credit : $debit);
+            $this->recordAiDecision($supplierId, (string) ($pending['source'] ?? ''), $txId, $same ? 'accepted_count' : 'overridden_count');
+        }
         $this->enqueueBankEmbedding($supplierId, $txId);
         $hint = $ruleId === null ? $this->ruleHintFor($supplierId, $txId) : null;
         return ['entry_id' => $entryId, 'rule_id' => $ruleId, 'rule_hint' => $hint];
@@ -2862,10 +4018,10 @@ final class BankPostingService
      * @param list<array<string,mixed>> $rawLines
      * @return list<array{account_code:string, side:string, amount:float}>
      */
-    public function prepareRepostLines(int $supplierId, int $txId, array $rawLines): array
+    public function prepareRepostLines(int $supplierId, int $txId, array $rawLines, bool $currentRead = false): array
     {
-        $tx = $this->loadTx($txId);
-        if ($tx === null || !$this->txOwnedBySupplier($txId, $supplierId)) {
+        $tx = $currentRead ? $this->lockTransaction($supplierId, $txId) : $this->loadTx($txId);
+        if ($tx === null || (!$currentRead && !$this->txOwnedBySupplier($txId, $supplierId))) {
             throw new PostingException('not_found', 'Transakce nenalezena.', 404);
         }
         if ($this->supplierMode($supplierId) !== 'double_entry') {
@@ -2874,10 +4030,16 @@ final class BankPostingService
         if ((string) ($tx['source'] ?? 'statement') !== 'statement') {
             throw new PostingException('email_notice_provisional', 'Avízo se neúčtuje.');
         }
-        $this->assertPostableTx($tx, allowForeign: true);
+        $this->assertPostableTx($tx, allowForeign: true, currentRead: $currentRead);
 
         $signedAmount  = (float) $tx['amount'];
         $currency      = strtoupper($this->effectiveCurrency($tx));
+        if ($currency === 'EUR') {
+            $existing = $this->journal->findActiveBySource($supplierId, 'bank', $txId, $currentRead);
+            if ($existing !== null) {
+                $this->assertNotManagedEuroEntry($supplierId, (int) $existing['id'], $currentRead);
+            }
+        }
         $foreignAmount = round(abs($signedAmount), 2);
         $fxRate        = $currency === 'CZK'
             ? null
@@ -2885,6 +4047,9 @@ final class BankPostingService
         $absAmount     = $fxRate === null ? $foreignAmount : round($foreignAmount * $fxRate, 2);
 
         $lines = $this->manualLines($rawLines, $signedAmount, $absAmount, $currency, $fxRate, $foreignAmount);
+        foreach (array_values($rawLines) as $index => $line) {
+            $lines[$index] += array_intersect_key($line, ['pair_no' => true, 'cost_center' => true, 'line_text' => true]);
+        }
 
         return $this->withBankAnalytic($supplierId, $tx, $lines);
     }
@@ -2902,6 +4067,9 @@ final class BankPostingService
             $pdo->beginTransaction();
         }
         try {
+            if ($this->lockTransaction($supplierId, $txId) === null) {
+                throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+            }
             $scheduleId = $this->suggestions->scheduleIdForTx($supplierId, $txId);
             $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
             if ($existing === null || ($existing['reversed_by'] ?? null) !== null) {
@@ -2944,12 +4112,18 @@ final class BankPostingService
                 $meta,
                 'reversed_by_user',
             );
+            // Párování tu ještě existuje, zápis už je stornovaný — zúčtování zálohy
+            // na konečné faktuře tím ztratilo krytí a musí se dorovnat.
+            $this->afterAdvancePaymentChanged($supplierId, $txId, isset($meta['user_id']) ? (int) $meta['user_id'] : null);
 
             if ($ownTx) {
                 $pdo->commit();
             }
             return $reversalId;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($ownTx && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
@@ -2957,19 +4131,64 @@ final class BankPostingService
         }
     }
 
+    private function isUnmatchedWithoutPayment(int $supplierId, int $txId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM bank_transactions bt
+              WHERE bt.id = ? AND bt.match_status = 'unmatched' AND bt.matched_invoice_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM invoice_payments ip WHERE ip.supplier_id = ? AND ip.bank_transaction_id = bt.id)
+                AND NOT EXISTS (SELECT 1 FROM payment_matches pm WHERE pm.supplier_id = ? AND pm.bank_transaction_id = bt.id)"
+        );
+        $stmt->execute([$txId, $supplierId, $supplierId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
     /**
-     * Guard pro ignore transakce (M3c): zaúčtovanou tx nelze ignorovat (409),
-     * jinak pending suggestion tx → superseded. Best-effort mimo double_entry (no-op).
+     * Spárování bez zaúčtování: náhrada {@see handleTransaction()} pro API token bez plného
+     * zápisu (MCP, integrace), pro který je deník jen ke čtení
+     * ({@see \MyInvoice\Middleware\ApiScopeMiddleware}).
+     *
+     * Zápis nevznikne. Čekající návrhy kontace pohybu (např. pravidlo „platba bez dokladu"
+     * z doby před spárováním) se odloží, aby je nikdo neschválil proti spárované úhradě.
+     * Spárovaný pohyb bez návrhu pak převezme přepočet fronty ({@see StaleSuggestionSweep})
+     * a zaúčtuje nebo navrhne podle politiky automatického účtování firmy, případně ho
+     * zaúčtuje uživatel v aplikaci.
+     *
+     * @return array{action:string, reason:string}
+     */
+    public function deferMatchedPosting(int $supplierId, int $txId): array
+    {
+        $this->suggestions->supersedePendingForTx($supplierId, $txId, 'deferred_api_token');
+        return ['action' => 'deferred', 'reason' => 'api_token'];
+    }
+
+    /**
+     * Guard pro ignore transakce (M3c): zaúčtovanou SPÁROVANOU tx nelze ignorovat (409),
+     * zaúčtovanou nespárovanou lze (zápis zůstává), jinak pending suggestion tx → superseded.
+     * Best-effort mimo double_entry (no-op).
      */
     public function onIgnore(int $supplierId, int $txId): void
     {
+        (new DimensionPeriodGuard($this->db))->transaction(fn () => $this->onIgnoreLocked($supplierId, $txId));
+    }
+
+    private function onIgnoreLocked(int $supplierId, int $txId): void
+    {
+        (new \MyInvoice\Service\Property\Payments\Workflow\PaymentMutationContext($this->db))->assertSourceMutable($supplierId, 'bank', $txId);
         if ($this->supplierMode($supplierId) !== 'double_entry') {
             return;
         }
+        // Ignorování říká jen „pohyb nečeká na spárování s dokladem". Zaúčtovaný pohyb
+        // (typicky v uzavřeném období, kde zaúčtování už zrušit nejde) zůstává v deníku
+        // beze změny; jeho párování převodu ani návrhy se nesmí rozvázat.
+        // Spárovaný zaúčtovaný pohyb by ignorováním přišel o vazbu na doklad → dál 409.
         $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
         if ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
-            throw new PostingException('posted_transaction_cannot_be_ignored',
-                'Zaúčtovanou transakci nelze ignorovat — nejdřív zrušte zaúčtování.', 409);
+            if (!$this->isUnmatchedWithoutPayment($supplierId, $txId)) {
+                throw new PostingException('posted_transaction_cannot_be_ignored',
+                    'Zaúčtovanou spárovanou transakci nelze ignorovat — nejdřív zrušte spárování.', 409);
+            }
+            return;
         }
         $this->transfers?->releasePairs($supplierId, $txId);
         $this->suggestions->supersedePendingForTx($supplierId, $txId, 'superseded');
@@ -2994,7 +4213,7 @@ final class BankPostingService
         }
         // Aktivní pravidlo tx nechytá (jinak by hint duplikoval pravidlo).
         $direction = (float) $tx['amount'] > 0 ? 'incoming' : 'outgoing';
-        $matchTx = $this->matchTxArray($tx);
+        $matchTx = $this->matchTxArray($supplierId, $tx);
         foreach ($this->rules->findActive($supplierId, $direction) as $rule) {
             if ($this->ruleMatcher->matching($rule, $matchTx)) {
                 return null;
@@ -3109,8 +4328,10 @@ final class BankPostingService
         try {
             $this->aiSuggestions?->metric($supplierId, $source, $metric);
             $this->aiKillSwitch?->evaluate($supplierId, $source);
-        } catch (\Throwable) {
-            // Účetní rozhodnutí nesmí selhat kvůli pomocné AI telemetrii.
+        } catch (\Throwable $failure) {
+            if (TransactionFailure::rollbackIfAborted($this->db->pdo(), $failure)) {
+                throw $failure;
+            }
         }
     }
 
@@ -3136,6 +4357,7 @@ final class BankPostingService
         if ($existing === null || (int) $existing['id'] !== $entryId || ($existing['reversed_by'] ?? null) !== null) {
             throw new PostingException('not_found', 'K transakci není odpovídající aktivní účetní zápis.', 404);
         }
+        $this->assertNotManagedEuroEntry($supplierId, $entryId, true);
         if ($this->cardSettlement !== null
             && ($this->cardSettlement->hasLive($supplierId, $txId, CardSettlementService::SOURCE_SETTLEMENT)
                 || $this->cardSettlement->hasLive($supplierId, $txId, CardSettlementService::SOURCE_WRITEOFF))) {
@@ -3157,6 +4379,19 @@ final class BankPostingService
         );
     }
 
+    private function assertNotManagedEuroEntry(int $supplierId, int $entryId, bool $currentRead): void
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM other_item_allocations WHERE supplier_id = ? AND fx_entry_id = ? LIMIT 1'
+            . ($currentRead ? ' FOR UPDATE' : '')
+        );
+        $stmt->execute([$supplierId, $entryId]);
+        if ($stmt->fetchColumn() !== false) {
+            throw new PostingException('foreign_payment_managed',
+                'Zaúčtovanou eurovou úhradu lze opravit stornováním a novým spárováním.', 409);
+        }
+    }
+
     /**
      * @param array<string,mixed>|null $sourceSuggestion
      * @param array{user_id?:?int, reason?:?string} $meta
@@ -3170,6 +4405,8 @@ final class BankPostingService
         array $meta,
         string $requeueNote,
     ): void {
+        // Dimenze z pravidla patří jen zápisu, který pravidlo vytvořilo.
+        (new BankRuleDimensions($this->db))->clearFromTransaction($supplierId, $txId);
         if ($sourceSuggestion !== null) {
             $this->corrections?->fromSuggestion(
                 $supplierId,
@@ -3222,7 +4459,10 @@ final class BankPostingService
     {
         try {
             $this->embeddingWriter?->enqueueFromDecision($supplierId, 'bank_transaction', $txId);
-        } catch (\Throwable) {
+        } catch (\Throwable $failure) {
+            if (TransactionFailure::rollbackIfAborted($this->db->pdo(), $failure)) {
+                throw $failure;
+            }
         }
     }
 
@@ -3372,7 +4612,7 @@ final class BankPostingService
      *
      * @return array{0:string, 1:string}
      */
-    private static function genericBankLeg(string $debit, string $credit): array
+    public static function genericBankLeg(string $debit, string $credit): array
     {
         $debitBank  = str_starts_with($debit, '221');
         $creditBank = str_starts_with($credit, '221');
@@ -3380,6 +4620,21 @@ final class BankPostingService
             return [$debit, $credit];
         }
         return $debitBank ? ['221', $credit] : [$debit, '221'];
+    }
+
+    /**
+     * Smí se kontace z historie nabídnout jako návrh k pohybu daného směru? Táž pravidla, která
+     * {@see assertSaldoBlacklist()} vynutí při schválení: saldokonto se páruje, ne účtuje
+     * pravidlem, a bankovní strana musí sedět na směr pohybu.
+     */
+    public static function isProposableKontace(bool $incoming, string $debit, string $credit): bool
+    {
+        foreach (self::SALDO_BLACKLIST as $prefix) {
+            if (str_starts_with($debit, $prefix) || str_starts_with($credit, $prefix)) {
+                return false;
+            }
+        }
+        return str_starts_with($incoming ? $debit : $credit, '221');
     }
 
     /**
@@ -3424,6 +4679,24 @@ final class BankPostingService
      * v ruce. Jednorázové ruční zaúčtování člověka, který doklad má, si volá jen
      * {@see assertBankSide()} (stejně jako ruční rozúčtování na víc řádků).
      */
+    /**
+     * Kontace návrhu: zákaz saldokonta (H2) neplatí pro účet cílové ostatní položky pravidla
+     * ({@see BankPostingRuleValidator::otherItemTarget}), dokud ho uživatel nepřepsal;
+     * úhradu tam páruje přiřazení k položce. Bankovní strana se hlídá vždy.
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed>|null $rule
+     */
+    private function assertRuleAccounts(array $tx, ?array $rule, string $debit, string $credit, bool $overridden): void
+    {
+        if (!$overridden && $rule !== null && ($rule['other_item_id'] ?? null) !== null
+            && $debit === (string) $rule['debit_account_code'] && $credit === (string) $rule['credit_account_code']) {
+            $this->assertBankSide((float) $tx['amount'], $debit, $credit);
+            return;
+        }
+        $this->assertSaldoBlacklist((float) $tx['amount'], $debit, $credit);
+    }
+
     private function assertSaldoBlacklist(float $amount, string $debit, string $credit): void
     {
         foreach (self::SALDO_BLACKLIST as $prefix) {
@@ -3446,10 +4719,10 @@ final class BankPostingService
     }
 
     /** @param array<string,mixed> $tx */
-    private function assertPostableTx(array $tx, bool $allowForeign = false): void
+    private function assertPostableTx(array $tx, bool $allowForeign = false, bool $currentRead = true): void
     {
         ($this->payrollEvidence ?? new PayrollBankEvidenceGuard($this->db))
-            ->assertAvailableForBankPosting((int) $tx['id']);
+            ->assertAvailableForBankPosting((int) $tx['id'], $currentRead);
         if ((string) $tx['match_status'] === 'ignored') {
             throw new PostingException('transaction_ignored', 'Ignorovanou transakci nelze účtovat.');
         }
@@ -3459,20 +4732,10 @@ final class BankPostingService
     }
 
     /**
-     * Cizoměnové pravidlo smí na protistranu účtovat:
-     *   a) výsledkový účet 5xx/6xx — náklad/výnos se spotřebuje kurzem dne a už se nikdy
-     *      nepřeceňuje, takže cizoměnová pozice nikde nezůstane viset;
-     *   b) 221* — vlastní bankovní účet/analytiku.
-     *
-     * Smysl guardu je „nenech cizoměnovou pozici na účtu, který nikdo nepřeceňuje". Účty 221*
-     * jsou ale právě ty, které uzávěrka přeceňuje (FxRevaluationService bere bankovní zůstatky
-     * jako {account_code, currency_code, foreign_balance}), takže pozice na nich viset nezůstane.
-     *
-     * Případ b) je převod mezi vlastními cizoměnovými účty (běžný účet → termínovaný vklad):
-     * obě nohy nesou stopu téhož kurzu dne, zápis je v CZK triviálně vyrovnaný a kurzový rozdíl
-     * nevzniká — jen se přesune, co se přeceňuje. Bez téhle větve nešel EUR termínovaný vklad
-     * zaúčtovat pravidlem vůbec, přestože CZK varianta téhož pravidla (221100/221) existuje
-     * a je v pořádku — guard tedy blokoval už posvěcený vzorec jen kvůli měně.
+     * Protistrana cizoměnového pravidla podle {@see ForeignCurrencyAccountPolicy} — stejné
+     * pravidlo jako při uložení pravidla, aby engine neodmítl pravidlo, které UI pustilo.
+     * Obě nohy zápisu nesou FX stopu (měna, kurz dne, cizí částka), takže cizoměnový
+     * zůstatek 378/379 jde k rozvahovému dni přecenit z deníku.
      *
      * Saldokonta (311/321/…) zůstávají zakázaná zvlášť přes SALDO_BLACKLIST — ta se párují,
      * ne účtují pravidlem.
@@ -3480,11 +4743,11 @@ final class BankPostingService
     private function assertFxResultAccounts(float $amount, string $debit, string $credit): void
     {
         $counter = $amount > 0 ? $credit : $debit;
-        if (str_starts_with($counter, '221')) {
-            return;
-        }
-        if (!in_array(substr($counter, 0, 1), ['5', '6'], true)) {
-            throw new PostingException('rule_account_forbidden', 'Cizoměnové pravidlo smí účtovat jen výsledkový účet nebo vlastní účet 221.');
+        if (!ForeignCurrencyAccountPolicy::allowsRuleCounterAccount($counter)) {
+            throw new PostingException(
+                'rule_account_forbidden',
+                'Cizoměnové pravidlo smí účtovat jen výsledkový účet, vlastní účet 221 nebo jiné pohledávky a závazky 378/379.',
+            );
         }
     }
 
@@ -3543,6 +4806,98 @@ final class BankPostingService
     }
 
     /**
+     * Text dvojice hromadné úhrady: „Úhrada FV 2027001", „Úhrada FP 2027015", u vratky
+     * „Vratka FV/FP …". Jen u pohybu s víc doklady, jehož datum zaúčtování spadá do
+     * jednoduché formy zápisu (složený zápis text nedostane a zůstává beze změny). Číslo dokladu jako číslo
+     * zápisu dokladu ({@see DocumentEntryNumber::sql()}), jedním dotazem na druh dokladu.
+     *
+     * @param list<array{0:string,1:int}> $payments doklady hrazené pohybem [typ, id]
+     * @param list<array{0:string,1:int}> $refunds doklady vracené pohybem [typ, id]
+     * @return array<string,string> "typ:id" => text
+     */
+    private function paymentTexts(int $supplierId, string $entryDate, array $payments, array $refunds): array
+    {
+        if (count($payments) + count($refunds) < 2 || $entryDate === ''
+            || !$this->entryForms()->formAt($supplierId, $entryDate, true)->isSingle()) {
+            return [];
+        }
+        $labels = ['invoice' => 'FV', 'purchase_invoice' => 'FP'];
+        $ids = [];
+        foreach ([...$payments, ...$refunds] as [$type, $id]) {
+            $ids[$type][$id] = $id;
+        }
+        $numbers = [];
+        foreach (['invoice' => 'invoices', 'purchase_invoice' => 'purchase_invoices'] as $type => $table) {
+            if (empty($ids[$type])) {
+                continue;
+            }
+            $in = implode(',', array_fill(0, count($ids[$type]), '?'));
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT d.id, ' . DocumentEntryNumber::sql("'{$type}'", 'd.id', 'd.supplier_id') . " AS no
+                   FROM {$table} d WHERE d.supplier_id = ? AND d.id IN ({$in})"
+            );
+            $stmt->execute([$supplierId, ...array_values($ids[$type])]);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if ($row['no'] !== null) {
+                    $numbers[$type . ':' . $row['id']] = (string) $row['no'];
+                }
+            }
+        }
+        $texts = [];
+        foreach ([['Úhrada', $payments], ['Vratka', $refunds]] as [$verb, $docs]) {
+            foreach ($docs as [$type, $id]) {
+                $no = $numbers[$type . ':' . $id] ?? null;
+                if ($no !== null) {
+                    $texts[$type . ':' . $id] = $verb . ' ' . $labels[$type] . ' ' . $no;
+                }
+            }
+        }
+        return $texts;
+    }
+
+    /**
+     * @param array<string,string> $texts
+     * @return array{line_text?:string}
+     */
+    private static function textOf(array $texts, string $type, int $id): array
+    {
+        return isset($texts[$type . ':' . $id]) ? ['line_text' => $texts[$type . ':' . $id]] : [];
+    }
+
+    private ?EntryFormService $entryForms = null;
+
+    private function entryForms(): EntryFormService
+    {
+        return $this->entryForms ??= new EntryFormService(
+            $this->db,
+            $this->activity,
+            new \MyInvoice\Repository\AccountingModeRepository($this->db),
+            new \MyInvoice\Security\FrameworkScopePolicy($this->db),
+        );
+    }
+
+    /** Doplňkový řádek úhrady ({@see FxSettlementPosting::supplementaryLine()}). */
+    private function supplementaryLine(string $code, string $side, float $amount): array
+    {
+        return FxSettlementPosting::supplementaryLine($code, $side, $amount);
+    }
+
+    /** @param array<string,mixed> $line */
+    private function redStornoFlag(array $line, int $index): bool
+    {
+        if (!array_key_exists('is_red_storno', $line)) {
+            return false;
+        }
+        if (!is_bool($line['is_red_storno'])) {
+            throw new PostingException(
+                'validation_failed',
+                'Řádek ' . ($index + 1) . ': is_red_storno musí být boolean.',
+            );
+        }
+        return $line['is_red_storno'];
+    }
+
+    /**
      * Validace řádků rozúčtování z UI. Vyváženost (Σ MD = Σ D) i existenci účtů ověří až
      * PostingService::postDocument(); tady se hlídá to, co je specifické pro bankovní pohyb:
      *
@@ -3582,6 +4937,7 @@ final class BankPostingService
             $code = trim((string) ($r['account_code'] ?? ''));
             $side = (string) ($r['side'] ?? '');
             $amount = round((float) ($r['amount'] ?? 0), 2);
+            $isRedStorno = $this->redStornoFlag($r, $i);
             if ($code === '' || !in_array($side, ['debit', 'credit'], true)) {
                 throw new PostingException('validation_failed', 'Řádek ' . ($i + 1) . ': chybí účet nebo strana.');
             }
@@ -3589,8 +4945,11 @@ final class BankPostingService
                 throw new PostingException('validation_failed', 'Řádek ' . ($i + 1) . ': částka musí být kladná.');
             }
             $line = $this->line($code, $side, $amount);
+            if ($isRedStorno) {
+                $line['is_red_storno'] = true;
+            }
             if (str_starts_with($code, '221')) {
-                $bankCents += (int) round($amount * 100.0) * ($side === 'debit' ? 1 : -1);
+                $bankCents += JournalLineAmount::signedCents($line) * ($side === 'debit' ? 1 : -1);
                 // §4/12 — cizoměnový účet se vede i v cizí měně. Stopa patří na bankovní
                 // nohu: jen ta je skutečně v cizí měně (protiúčty jsou korunové předpisy).
                 if ($fxRate !== null && $currency !== null && $absAmount > 0.0) {
@@ -3641,6 +5000,7 @@ final class BankPostingService
             $code = trim((string) ($r['account_code'] ?? ''));
             $side = (string) ($r['side'] ?? '');
             $foreign = round((float) ($r['amount'] ?? 0), 2);
+            $isRedStorno = $this->redStornoFlag($r, $i);
             if ($code === '' || !in_array($side, ['debit', 'credit'], true)) {
                 throw new PostingException('validation_failed', 'Řádek ' . ($i + 1) . ': chybí účet nebo strana.');
             }
@@ -3653,7 +5013,10 @@ final class BankPostingService
                         . ': saldokonto rozúčtuj v korunách, pohledávka i závazek se odúčtovávají kurzem předpisu.');
                 }
             }
-            $cents = (int) round($foreign * 100.0);
+            $cents = JournalLineAmount::signedCents([
+                'amount' => $foreign,
+                'is_red_storno' => $isRedStorno,
+            ]);
             $isBank = str_starts_with($code, '221');
             if ($isBank) {
                 $bankForeignCents += $side === 'debit' ? $cents : -$cents;
@@ -3663,7 +5026,13 @@ final class BankPostingService
             } else {
                 $creditForeignCents += $cents;
             }
-            $parsed[] = ['code' => $code, 'side' => $side, 'foreign' => $foreign, 'bank' => $isBank];
+            $parsed[] = [
+                'code' => $code,
+                'side' => $side,
+                'foreign' => $foreign,
+                'bank' => $isBank,
+                'is_red_storno' => $isRedStorno,
+            ];
         }
 
         $expectedForeignCents = (int) round(($signedAmount > 0 ? $foreignAmount : -$foreignAmount) * 100.0);
@@ -3703,20 +5072,32 @@ final class BankPostingService
         // Banka musí sedět na korunový ekvivalent výpisu přesně (invariant 221 = výpis).
         $bankNetCents = 0;
         foreach ($parsed as $idx => $p) {
-            if ($p['bank']) $bankNetCents += (int) round($czk[$idx] * 100.0) * ($p['side'] === 'debit' ? 1 : -1);
+            if ($p['bank']) {
+                $bankNetCents += JournalLineAmount::signedCents([
+                    'amount' => $czk[$idx],
+                    'is_red_storno' => $p['is_red_storno'],
+                ]) * ($p['side'] === 'debit' ? 1 : -1);
+            }
         }
         $bankFix = (int) round(($signedAmount > 0 ? $absAmount : -$absAmount) * 100.0) - $bankNetCents;
-        $czk[$largestBank] = round($czk[$largestBank] + ($parsed[$largestBank]['side'] === 'debit' ? $bankFix : -$bankFix) / 100, 2);
+        $bankDirection = ($parsed[$largestBank]['side'] === 'debit' ? 1 : -1)
+            * ($parsed[$largestBank]['is_red_storno'] ? -1 : 1);
+        $czk[$largestBank] = round($czk[$largestBank] + $bankFix * $bankDirection / 100, 2);
 
         // Haléřový rozdíl z přepočtu protiúčtů vyrovná největší protiúčet.
         $diffCents = 0;
         foreach ($parsed as $idx => $p) {
-            $diffCents += (int) round($czk[$idx] * 100.0) * ($p['side'] === 'debit' ? 1 : -1);
+            $diffCents += JournalLineAmount::signedCents([
+                'amount' => $czk[$idx],
+                'is_red_storno' => $p['is_red_storno'],
+            ]) * ($p['side'] === 'debit' ? 1 : -1);
         }
         if (abs($diffCents) > count($parsed)) {
             throw new PostingException('validation_failed', 'Po přepočtu kurzem se zápis nepodařilo vyrovnat.');
         }
-        $adjust = $parsed[$largestCounter]['side'] === 'credit' ? $diffCents : -$diffCents;
+        $counterDirection = ($parsed[$largestCounter]['side'] === 'debit' ? 1 : -1)
+            * ($parsed[$largestCounter]['is_red_storno'] ? -1 : 1);
+        $adjust = -$diffCents * $counterDirection;
         $czk[$largestCounter] = round($czk[$largestCounter] + $adjust / 100, 2);
         if ($czk[$largestCounter] <= 0.0) {
             throw new PostingException('validation_failed', 'Po přepočtu kurzem vyšla částka řádku nulová.');
@@ -3725,6 +5106,9 @@ final class BankPostingService
         $lines = [];
         foreach ($parsed as $idx => $p) {
             $line = $this->line($p['code'], $p['side'], $czk[$idx]);
+            if ($p['is_red_storno']) {
+                $line['is_red_storno'] = true;
+            }
             $lines[] = $p['bank'] ? $this->withFxTrace($line, $currency, $fxRate, $p['foreign']) : $line;
         }
         return $lines;
@@ -3738,7 +5122,7 @@ final class BankPostingService
      */
     private static function centsToCzk(float $cents): float
     {
-        return round(round($cents, 4)) / 100;
+        return PaymentExchangeRate::roundCents($cents) / 100;
     }
 
     /**
@@ -3755,7 +5139,10 @@ final class BankPostingService
         $bank = '';
         $counter = '';
         foreach ($lines as $l) {
-            if ($bank === '' && str_starts_with($l['account_code'], '221') && $l['side'] === $wantBankSide) {
+            $effectiveSide = !empty($l['is_red_storno'])
+                ? ($l['side'] === 'debit' ? 'credit' : 'debit')
+                : $l['side'];
+            if ($bank === '' && str_starts_with($l['account_code'], '221') && $effectiveSide === $wantBankSide) {
                 $bank = $l['account_code'];
             } elseif ($counter === '' && !str_starts_with($l['account_code'], '221')) {
                 $counter = $l['account_code'];
@@ -3804,6 +5191,29 @@ final class BankPostingService
      */
     public function normalizeRoundingFullInvoice(int $supplierId, int $txId): bool
     {
+        $pdo = $this->db->pdo();
+        if ($pdo->inTransaction()) {
+            return $this->normalizeRoundingFullInvoiceLocked($supplierId, $txId);
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $normalized = $this->normalizeRoundingFullInvoiceLocked($supplierId, $txId);
+            $pdo->commit();
+            return $normalized;
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    private function normalizeRoundingFullInvoiceLocked(int $supplierId, int $txId): bool
+    {
+        if ($this->hasTakenOverBankEntry($supplierId, $txId)) {
+            return false;
+        }
         $pdo = $this->db->pdo();
         $stmt = $pdo->prepare(
             "SELECT bt.id, bt.source, bt.amount, bt.currency AS tx_currency, bt.match_status,
@@ -3862,14 +5272,18 @@ final class BankPostingService
                                       FROM invoice_payments p WHERE p.invoice_id = i.id)
               WHERE i.id = ?'
         )->execute([(int) $row['invoice_id']]);
-        $pdo->prepare(
+        $settle = $pdo->prepare(
             "UPDATE invoices
                 SET status = 'paid',
                     paid_at = COALESCE(paid_at, (SELECT MAX(p.paid_on) FROM invoice_payments p
                                                   WHERE p.invoice_id = invoices.id))
               WHERE id = ? AND status IN ('issued', 'sent', 'reminded')
                 AND paid_total >= amount_to_pay"
-        )->execute([(int) $row['invoice_id']]);
+        );
+        $settle->execute([(int) $row['invoice_id']]);
+        if ($settle->rowCount() === 1 && (float) $row['amount_to_pay'] > 0) {
+            InvoiceWebhookEvents::publish($pdo, (int) $row['invoice_id'], InvoiceWebhookEvents::PAID, InvoiceWebhookEvents::PAYMENT);
+        }
 
         if ((string) $row['match_status'] === 'auto_partial') {
             $pdo->prepare("UPDATE bank_transactions SET match_status = 'auto_exact' WHERE id = ? AND match_status = 'auto_partial'")
@@ -3879,15 +5293,66 @@ final class BankPostingService
         return true;
     }
 
+    /**
+     * Přepíše ŽIVÝ zápis spárované úhrady podle aktuálního párování, na místě a k jeho
+     * vlastnímu datu. Pro dávkové srovnání haléřového zbytku
+     * ({@see PurchaseRoundingSettlementBackfill}) u úhrad, které už zaúčtované jsou,
+     * často v datu zamčeném podaným DPH. Zámek tu obchází jen daňově neutrální přepis
+     * ({@see \MyInvoice\Service\Accounting\TaxNeutralReclassification}), který
+     * PostingService ověří znovu pod zámkem zápisu: haléřové dorovnání 321 ↔ 548/648
+     * projde jen do podání DPPO, cokoli jiného skončí `date_locked`.
+     *
+     * Řádky staví týž {@see buildMatched()} jako živý import — žádná druhá logika.
+     */
+    public function repostMatchedInPlace(int $supplierId, int $txId, ?int $userId = null): int
+    {
+        return (new DimensionPeriodGuard($this->db))->transaction(
+            fn (): int => $this->repostMatchedInPlaceLocked($supplierId, $txId, $userId),
+        );
+    }
+
+    private function repostMatchedInPlaceLocked(int $supplierId, int $txId, ?int $userId = null): int
+    {
+        $tx = $this->lockTransaction($supplierId, $txId);
+        if ($tx === null) {
+            throw new PostingException('not_found', 'Transakce nenalezena.', 404);
+        }
+        $live = $this->journal->findBySource($supplierId, 'bank', $txId);
+        if ($live === null || ($live['reversed_by'] ?? null) !== null) {
+            throw new PostingException('document_not_posted', 'Pohyb nemá živý zápis, který by se dal přepsat.');
+        }
+        $this->assertNotManagedEuroEntry($supplierId, (int) $live['id'], true);
+        if ($this->hasTakenOverBankEntry($supplierId, $txId)) {
+            throw new PostingException('taken_over', 'Zápis převzatý z jiného účetního programu se automaticky nepřepisuje.');
+        }
+        $build = $this->buildMatched($supplierId, $tx);
+        $lines = $this->withBankAnalytic($supplierId, $tx, $build['lines']);
+
+        return $this->posting->postDocument($supplierId, 'bank', $txId, $lines, [
+            'entry_date'          => (string) $live['entry_date'],
+            'document_date'       => $live['document_date'] ?? null,
+            'description'         => $live['description'] ?? null,
+            'posted'              => true,
+            'posted_at'           => $live['posted_at'] ?? null,
+            'posted_by'           => isset($live['posted_by']) ? (int) $live['posted_by'] : null,
+            'user_id'             => $userId,
+            'tax_neutral_rewrite' => true,
+        ]);
+    }
+
     public function normalizeRoundingFullPurchase(int $supplierId, int $txId): bool
     {
+        // Úhrada pohybu převzatého z jiného programu je saldo zdroje, ne haléřový zbytek.
+        if ($this->hasTakenOverBankEntry($supplierId, $txId)) {
+            return false;
+        }
         $pdo = $this->db->pdo();
         $stmt = $pdo->prepare(
             "SELECT bt.id, bt.source, bt.amount, bt.currency AS tx_currency, bt.match_status, bt.posted_at,
-                    bs.currency AS statement_currency,
+                    bt.card_last4, bs.currency AS statement_currency,
                     pm.id AS match_id, pm.invoice_id, pm.purchase_invoice_id, pm.amount AS allocated,
                     pm.match_type, pm.match_confidence,
-                    pi.status, pi.amount_to_pay, pi.exchange_rate, cur.code AS invoice_currency
+                    pi.status, pi.amount_to_pay, pi.rounding, pi.exchange_rate, cur.code AS invoice_currency
                FROM bank_transactions bt
                JOIN bank_statements bs ON bs.id = bt.statement_id
                JOIN payment_matches pm ON pm.bank_transaction_id = bt.id AND pm.supplier_id = ?
@@ -3906,26 +5371,39 @@ final class BankPostingService
         $row = $rows[0];
         $txCurrency = strtoupper(trim((string) ($row['tx_currency'] ?: $row['statement_currency'])));
         $txAmount = abs((float) $row['amount']);
-        $invoiceAmount = (float) $row['amount_to_pay'];
+        // Dobropis má amount_to_pay záporné a jeho úhradou je PŘÍCHOZÍ vratka. Srovnává
+        // se v absolutní hodnotě; směr pohybu musí znaménku dokladu odpovídat (guard níž).
+        $refund = (float) $row['amount_to_pay'] < 0.0;
+        $invoiceAmount = abs((float) $row['amount_to_pay']);
         $invoiceCurrency = strtoupper((string) $row['invoice_currency']);
         // Ruční párování nemá confidence (NULL) — důkazem je člověk, ne skóre.
         $manualMatch = (string) $row['match_type'] === 'manual';
         $confidence = (int) ($row['match_confidence'] ?? 0);
         $sameCurrency = $txCurrency !== '' && $txCurrency === $invoiceCurrency;
+        // Pohyb přesně na částku „k úhradě", kterou uvádí sám doklad (amount_to_pay +
+        // rounding), je plná úhrada i při slabém skóre párování: dodavatel zaokrouhlil
+        // a zaplaceno je přesně to, co žádal. Nejde o náhodnou shodu částky, kterou
+        // práh 70 chrání. Bez toho zůstal doklad se zaokrouhlením na 321 s haléřovým
+        // zbytkem (párování shodou částky a data má skóre 65).
+        $rounding = (float) ($row['rounding'] ?? 0);
+        $declaredFull = $sameCurrency
+            && abs($rounding) >= 0.005
+            && abs($txAmount - abs(round((float) $row['amount_to_pay'] + $rounding, 2))) < 0.005;
         $sameCurrencyFull = $sameCurrency
-            && ($manualMatch || $confidence >= 70)
+            && ($manualMatch || $confidence >= 70 || $declaredFull)
             && abs($txAmount - $invoiceAmount) <= FxPaymentSettlement::AMOUNT_TOLERANCE;
         $invoiceRate = (float) ($row['exchange_rate'] ?? 0);
         $expectedCzk = $invoiceRate > 0.0
             ? FxPaymentSettlement::expectedLocalAmount($invoiceAmount, $invoiceRate)
             : 0.0;
         $crossCurrencyFull = !$sameCurrency
+            && !$refund
             && FxPaymentSettlement::isCzkPaymentOfForeignInvoice($txCurrency, $invoiceCurrency)
             && ($manualMatch || $confidence >= 60)
             && $expectedCzk > 0.0
-            && abs($txAmount - $expectedCzk) <= FxPaymentSettlement::matchTolerance($expectedCzk);
+            && abs($txAmount - $expectedCzk) <= FxPaymentSettlement::matchTolerance($expectedCzk, card: $row['card_last4'] !== null);
         if ((string) $row['source'] !== 'statement'
-            || (float) $row['amount'] >= 0.0
+            || ($refund ? (float) $row['amount'] <= 0.0 : (float) $row['amount'] >= 0.0)
             // auto_exact patří do seznamu taky: rozdíl do EXACT_MATCH_TOLERANCE (0,05) sice
             // fakturu rovnou označí jako paid, ale alokace i tak drží částku TRANSAKCE, takže
             // haléřový zbytek zůstane viset na 321 a doklad vypadá uzavřeně, aniž by byl.
@@ -3943,14 +5421,7 @@ final class BankPostingService
             return false;
         }
 
-        $predpisStmt = $pdo->prepare(
-            "SELECT 1 FROM journal_entries
-              WHERE supplier_id = ? AND source_type = 'purchase_invoice' AND source_id = ?
-                AND posted_at IS NOT NULL AND reversed_by IS NULL
-              LIMIT 1"
-        );
-        $predpisStmt->execute([$supplierId, (int) $row['purchase_invoice_id']]);
-        if ($predpisStmt->fetchColumn() === false) {
+        if (!(new DocumentPostingGroup($this->db))->hasActive($supplierId, 'purchase_invoice', (int) $row['purchase_invoice_id'])) {
             return false;
         }
 
@@ -3960,6 +5431,7 @@ final class BankPostingService
             if ($updated->rowCount() !== 1) {
                 return false;
             }
+            \MyInvoice\Service\Import\ImportedPaidPurchase::releaseForPayment($pdo, $supplierId, (int) $row['purchase_invoice_id']);
         }
         $pdo->prepare(
             "UPDATE purchase_invoices
@@ -3982,7 +5454,7 @@ final class BankPostingService
      *
      * @param list<array{account_code:string, side:string, amount:float}> $lines
      */
-    private function appendRounding(array &$lines, float $diff): void
+    private function appendRounding(array &$lines, float $diff, int $supplierId, string $entryDate): void
     {
         $cents = (int) round($diff * 100.0);
         if ($cents === 0) {
@@ -3991,28 +5463,33 @@ final class BankPostingService
         if (abs($cents) > self::ROUNDING_TOLERANCE_CENTS) {
             throw new PostingException('allocation_mismatch', 'Alokace plateb se liší od částky o víc než 1 Kč.');
         }
+        $profile = AccountRoleResolver::fromConnection($this->db)->forDate($supplierId, $entryDate);
         if ($cents > 0) {
-            $lines[] = $this->line('648', 'credit', $cents / 100.0);
+            $lines[] = $this->supplementaryLine($profile->account('rounding.gain'), 'credit', $cents / 100.0);
         } else {
-            $lines[] = $this->line('548', 'debit', -$cents / 100.0);
+            $lines[] = $this->supplementaryLine($profile->account('rounding.loss'), 'debit', -$cents / 100.0);
         }
     }
 
-    private function documentNo(array $tx): string
+    /**
+     * Popis bankovního zápisu. Skládání je SSOT
+     * ({@see \MyInvoice\Service\Accounting\JournalDescriptionBuilder}), sdílená
+     * s fakturami, pokladnou i zpětným dogenerováním — dřív tady i v
+     * {@see TransferPairService} stála vlastní (a navzájem okopírovaná) verze, která
+     * z pohybu vzala jen protistranu a zprávu. Výpis bez protistrany a bez zprávy
+     * pak dal popis „BANK-123", několik plateb téže firmě zase popis shodný.
+     *
+     * `$detail` je věcný obsah nad rámec pohybu (popis z pravidla automatiky, text
+     * zadaný účetní v dialogu) — do popisu se přidá jako poslední segment.
+     *
+     * @param array<string,mixed> $tx
+     */
+    private function entryDescription(array $tx, ?string $detail = null): string
     {
-        $ref = isset($tx['bank_ref']) && trim((string) $tx['bank_ref']) !== '' ? trim((string) $tx['bank_ref']) : null;
-        return $ref ?? ('BANK-' . (int) $tx['id']);
-    }
-
-    private function entryDescription(array $tx): string
-    {
-        $name = trim((string) ($tx['counterparty_name'] ?? ''));
-        $desc = trim((string) ($tx['description'] ?? ''));
-        if ($name !== '' && $desc !== '') {
-            return mb_substr($name . ' — ' . $desc, 0, 255);
-        }
-        $one = $name !== '' ? $name : $desc;
-        return $one !== '' ? mb_substr($one, 0, 255) : ('BANK-' . (int) $tx['id']);
+        // S doklady: spárovaná platba nese číslo dokladu a partnera i tehdy, když banka
+        // (výpis přes API) k pohybu nepošle jméno ani zprávu — bez nich zůstal popis
+        // v deníku po skrytí čísla účtu a VS prázdný.
+        return (new \MyInvoice\Service\Accounting\JournalDescriptionBuilder($this->db))->forBankRowWithDocuments($tx, $detail);
     }
 
     /** @param array<string,mixed> $tx */
@@ -4020,7 +5497,7 @@ final class BankPostingService
     {
         $direction = (float) $tx['amount'] > 0 ? 'incoming' : 'outgoing';
         $currency = strtoupper($this->effectiveCurrency($tx));
-        $match = $this->matchTxArray($tx);
+        $match = $this->matchTxArray($supplierId, $tx);
         foreach ($this->rules->findActive($supplierId, $direction) as $rule) {
             if (strtoupper((string) ($rule['applies_currency'] ?? 'CZK')) === $currency
                 && $this->ruleMatcher->matching($rule, $match)) {
@@ -4055,40 +5532,31 @@ final class BankPostingService
 
     /**
      * @param array<string,mixed> $tx
-     * @return array{amount:float, variable_symbol:?string, counterparty_account:?string,
-     *   counterparty_bank:?string, description:?string}
+     * @return array<string,mixed>
      */
-    private function matchTxArray(array $tx): array
+    private function matchTxArray(int $supplierId, array $tx): array
     {
-        return [
-            'amount'               => (float) $tx['amount'],
-            'variable_symbol'      => $tx['variable_symbol'] !== null ? (string) $tx['variable_symbol'] : null,
-            'counterparty_account' => $tx['counterparty_account'] !== null ? (string) $tx['counterparty_account'] : null,
-            'counterparty_bank'    => $tx['counterparty_bank'] !== null ? (string) $tx['counterparty_bank'] : null,
-            'description'          => $tx['description'] !== null ? (string) $tx['description'] : null,
-            'counterparty_name'    => ($tx['counterparty_name'] ?? null) !== null ? (string) $tx['counterparty_name'] : null,
-        ];
+        return (new StatementOwnAccount($this->db))->withOwnAccount($supplierId, BankRuleMatcher::txFields($tx), $tx);
     }
 
     // ── data access ─────────────────────────────────────────────────────────────
 
     /** @return array<string,mixed>|null */
+    public function lockStatement(int $supplierId, int $statementId): ?array
+    {
+        return (new BankTransactionContext($this->db))->mutableStatement($supplierId, $statementId);
+    }
+
+    /** @return array<string,mixed>|null */
+    public function lockTransaction(int $supplierId, int $txId): ?array
+    {
+        return (new BankTransactionContext($this->db))->mutableTransaction($supplierId, $txId);
+    }
+
+    /** @return array<string,mixed>|null */
     private function loadTx(int $txId): ?array
     {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT bt.*, bs.supplier_id AS statement_supplier_id,
-                    bs.account_number AS recipient_account, bs.bank_code AS recipient_bank,
-                    bs.currency AS statement_currency,
-                    (EXISTS (SELECT 1 FROM invoice_payments ip WHERE ip.bank_transaction_id = bt.id)
-                     OR EXISTS (SELECT 1 FROM payment_matches pm WHERE pm.bank_transaction_id = bt.id))
-                        AS has_explicit_allocation
-               FROM bank_transactions bt
-               JOIN bank_statements   bs ON bs.id = bt.statement_id
-              WHERE bt.id = ?'
-        );
-        $stmt->execute([$txId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $row === false ? null : $row;
+        return (new BankTransactionContext($this->db))->find($txId);
     }
 
     /**
@@ -4098,20 +5566,9 @@ final class BankPostingService
      * sdílený s ostatními bankovními cestami ({@see BankStatementOwnershipResolver}),
      * takže „vidím výpis" a „smím z něj účtovat" nemůžou rozejít.
      */
-    private function txOwnedBySupplier(int $txId, int $supplierId): bool
+    private function txOwnedBySupplier(int $txId, int $supplierId, bool $currentRead = false): bool
     {
-        if ($txId <= 0 || $supplierId <= 0) {
-            return false;
-        }
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT 1
-               FROM bank_transactions bt
-               JOIN bank_statements bs ON bs.id = bt.statement_id
-              WHERE bt.id = ? AND ' . BankStatementOwnershipResolver::sql('bs') . ' LIMIT 1'
-        );
-        $stmt->execute(array_merge([$txId], BankStatementOwnershipResolver::params($supplierId)));
-
-        return $stmt->fetchColumn() !== false;
+        return (new BankStatementOwnershipResolver($this->db))->transactionOwned($txId, $supplierId, $currentRead);
     }
 
     /**
@@ -4211,7 +5668,7 @@ final class BankPostingService
     private function loadInvoice(int $supplierId, int $invoiceId): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT i.id, i.invoice_type, i.status, i.exchange_rate, i.amount_to_pay, i.paid_total,
+            'SELECT i.id, i.invoice_type, i.status, i.exchange_rate, i.amount_to_pay, i.paid_total, i.parent_invoice_id, i.import_amount_to_pay_czk,
                     cur.code AS currency
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.id = ? AND i.supplier_id = ?'
@@ -4244,6 +5701,35 @@ final class BankPostingService
     }
 
     /**
+     * Zápisy, které automatické párování zaúčtovalo bez návrhu (záznam
+     * `bank_match.auto_posted` v auditním logu). Jeden dotaz pro celou stránku: korelovaný
+     * EXISTS na řádek dřív procházel JSON payload všech těchto záznamů instance pro každý zápis.
+     *
+     * @param list<int> $entryIds
+     * @return array<int,true>
+     */
+    private function loggedAutoPostedEntries(int $supplierId, array $entryIds): array
+    {
+        if ($entryIds === []) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT DISTINCT CAST(JSON_UNQUOTE(JSON_EXTRACT(aal.payload, '$.journal_entry_id')) AS UNSIGNED) AS entry_id
+               FROM activity_log aal
+              WHERE aal.supplier_id = ? AND aal.action = 'bank_match.auto_posted'
+                AND CAST(JSON_UNQUOTE(JSON_EXTRACT(aal.payload, '$.journal_entry_id')) AS UNSIGNED)
+                    IN (" . implode(',', array_map('intval', $entryIds)) . ')'
+        );
+        $stmt->execute([$supplierId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $entryId) {
+            $out[(int) $entryId] = true;
+        }
+        return $out;
+    }
+
+
+    /**
      * Stav zaúčtování transakcí — jediný zdroj pravdy sdílený mezi detailem výpisu
      * ({@see \MyInvoice\Action\Bank\BankStatementAction}) a záložkou „Všechny pohyby"
      * / frontou k zaúčtování ({@see \MyInvoice\Action\Accounting\Bank\BankPostingSuggestionAction}),
@@ -4273,20 +5759,15 @@ final class BankPostingService
 
         $entries = $pdo->prepare(
             "SELECT je.source_id AS tx_id, je.id AS entry_id, je.document_no,
-                    (EXISTS(SELECT 1 FROM bank_posting_suggestions aps
-                             WHERE aps.supplier_id = je.supplier_id AND aps.journal_entry_id = je.id
-                               AND aps.status = 'auto_posted')
-                     OR EXISTS(SELECT 1 FROM activity_log aal
-                                WHERE aal.supplier_id = je.supplier_id AND aal.action = 'bank_match.auto_posted'
-                                  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(aal.payload, '$.journal_entry_id')) AS UNSIGNED) = je.id)) AS automated,
-                    COALESCE((SELECT aps.source FROM bank_posting_suggestions aps
+                    " . \MyInvoice\Service\Bank\NonInvoiceBankTransactionScope::postedOutsideSaldoSql(
+                        (int) $supplierId, 'je.source_id') . " AS outside_saldo,
+                    EXISTS(SELECT 1 FROM bank_posting_suggestions aps
+                            WHERE aps.supplier_id = je.supplier_id AND aps.journal_entry_id = je.id
+                              AND aps.status = 'auto_posted') AS automated,
+                    (SELECT aps.source FROM bank_posting_suggestions aps
                       WHERE aps.supplier_id = je.supplier_id AND aps.journal_entry_id = je.id
                         AND aps.status IN ('auto_posted', 'approved')
-                      ORDER BY aps.id DESC LIMIT 1),
-                      CASE WHEN EXISTS(SELECT 1 FROM activity_log aal
-                                        WHERE aal.supplier_id = je.supplier_id AND aal.action = 'bank_match.auto_posted'
-                                          AND CAST(JSON_UNQUOTE(JSON_EXTRACT(aal.payload, '$.journal_entry_id')) AS UNSIGNED) = je.id)
-                           THEN 'payment_match' ELSE NULL END) AS automation_source,
+                      ORDER BY aps.id DESC LIMIT 1) AS automation_source,
                     (SELECT r.name FROM bank_posting_suggestions aps
                        JOIN bank_posting_rules r ON r.id = aps.rule_id AND r.supplier_id = aps.supplier_id
                       WHERE aps.supplier_id = je.supplier_id AND aps.journal_entry_id = je.id
@@ -4297,13 +5778,25 @@ final class BankPostingService
                 AND je.source_id IN ($ph)"
         );
         $entries->execute(array_merge([$supplierId], $txIds));
-        foreach ($entries->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $entryRows = $entries->fetchAll(PDO::FETCH_ASSOC);
+        $loggedAutoPosted = $this->loggedAutoPostedEntries(
+            $supplierId,
+            array_map(static fn (array $r): int => (int) $r['entry_id'], $entryRows),
+        );
+        foreach ($entryRows as $r) {
+            $logged = isset($loggedAutoPosted[(int) $r['entry_id']]);
             $out[(int) $r['tx_id']] = [
                 'status'           => 'posted',
                 'journal_entry_id' => (int) $r['entry_id'],
                 'document_no'      => $r['document_no'] !== null ? (string) $r['document_no'] : null,
-                'automated'        => (bool) $r['automated'],
-                'automation_source'=> $r['automation_source'] !== null ? (string) $r['automation_source'] : null,
+                // Zaúčtováno mimo saldokontní účty (daň, poplatek, odvod, splátka) — pohyb
+                // žádnou fakturu nečeká a „Nespárováno" u něj jen mate. SSOT predikátu:
+                // {@see \MyInvoice\Service\Bank\NonInvoiceBankTransactionScope}.
+                'outside_saldo'    => (bool) $r['outside_saldo'],
+                'automated'        => (bool) $r['automated'] || $logged,
+                'automation_source'=> $r['automation_source'] !== null
+                    ? (string) $r['automation_source']
+                    : ($logged ? 'payment_match' : null),
                 'rule_name'        => $r['automation_rule_name'] !== null ? (string) $r['automation_rule_name'] : null,
             ];
         }
@@ -4313,10 +5806,43 @@ final class BankPostingService
                 ? $posting + ($out[$txId] ?? [])
                 : ($out[$txId] ?? []) + $posting;
         }
+        $postedRows = [];
+        foreach ($out as $txId => $posting) {
+            if (isset($posting['journal_entry_id'])) {
+                $postedRows[] = 'SELECT ' . (int) $txId . ' AS tx_id, ' . (int) $posting['journal_entry_id'] . ' AS entry_id';
+            }
+        }
+        if ($postedRows !== []) {
+            $counterAccounts = $pdo->prepare(
+                "SELECT posted_tx.tx_id, c.account_code
+                   FROM (" . implode(' UNION ALL ', $postedRows) . ") posted_tx
+                   JOIN journal_entries je ON je.id = posted_tx.entry_id
+                   JOIN bank_transactions bt ON bt.id = posted_tx.tx_id
+                   JOIN bank_statements bs ON bs.id = bt.statement_id
+                   JOIN journal_entry_lines l ON l.entry_id = je.id AND l.supplier_id = je.supplier_id
+                   JOIN chart_of_accounts c ON c.id = l.account_id AND c.supplier_id = je.supplier_id
+                  WHERE je.supplier_id = ? AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL
+                    AND c.account_code NOT LIKE '221%'
+                    AND NOT (c.account_code LIKE '231%' AND EXISTS (
+                        SELECT 1 FROM supplier_bank_accounts sba
+                         WHERE sba.supplier_id = je.supplier_id AND sba.kind = 'credit_card'
+                           AND sba.account_canonical = TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''), '[^0-9]', ''))
+                           AND sba.bank_code_norm = COALESCE(bs.bank_code, '')))
+                  ORDER BY c.account_code"
+            );
+            $counterAccounts->execute([$supplierId]);
+            foreach ($counterAccounts->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $txId = (int) $row['tx_id'];
+                $codes = $out[$txId]['counter_account_codes'] ?? [];
+                if (!in_array((string) $row['account_code'], $codes, true)) $codes[] = (string) $row['account_code'];
+                $out[$txId]['counter_account_codes'] = $codes;
+            }
+        }
 
         $sugs = $pdo->prepare(
             "SELECT s.bank_transaction_id AS tx_id, s.id, s.source, s.rule_id,
-                    s.debit_account_code, s.credit_account_code, s.note, r.name AS rule_name
+                    s.debit_account_code, s.credit_account_code, s.note, r.name AS rule_name,
+                    s.ai_reasoning, s.ai_raw_confidence
                FROM bank_posting_suggestions s
           LEFT JOIN bank_posting_rules r ON r.id = s.rule_id
               WHERE s.supplier_id = ? AND s.status = 'pending' AND s.bank_transaction_id IN ($ph)"
@@ -4336,7 +5862,35 @@ final class BankPostingService
                 'debit_account_code'  => (string) $r['debit_account_code'],
                 'credit_account_code' => (string) $r['credit_account_code'],
                 'note'                => $r['note'] !== null ? (string) $r['note'] : null,
+                'ai_reasoning'        => $r['ai_reasoning'] !== null && $r['ai_reasoning'] !== '' ? (string) $r['ai_reasoning'] : null,
+                'ai_confidence_band'  => in_array((string) $r['source'], BankPostingSuggestionRepository::AI_SOURCES, true)
+                    ? \MyInvoice\Service\Ai\AiConfidence::band($r['ai_raw_confidence'] !== null ? (float) $r['ai_raw_confidence'] : null)
+                    : null,
             ] + ($out[$txId] ?? []);
+        }
+
+        // Pohyb, který AI záměrně neklasifikovala, protože jde o zúčtovací případ (známý
+        // partner, instituce, historie na saldokontních účtech): nápověda vede k párování
+        // nebo k vytvoření dokladu místo čekání na AI návrh. Jen u firem se zapnutou AI.
+        $aiOn = $pdo->prepare('SELECT ai_assist_enabled FROM supplier WHERE id = ?');
+        $aiOn->execute([$supplierId]);
+        if ((int) $aiOn->fetchColumn() === 1) {
+            $hints = $pdo->prepare(
+                "SELECT entity_id, last_error FROM ai_jobs
+                  WHERE supplier_id = ? AND entity_type = 'bank_transaction' AND entity_id IN ($ph)
+                    AND job_type = 'classify_bank_tx' AND status = 'skipped' AND last_error LIKE 'settlement\\_case:%'"
+            );
+            $hints->execute(array_merge([$supplierId], $txIds));
+            foreach ($hints->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $txId = (int) $r['entity_id'];
+                if (isset($out[$txId]['status'])) {
+                    continue;
+                }
+                $out[$txId] = ($out[$txId] ?? []) + [
+                    'ai_hint' => 'settlement_case',
+                    'ai_hint_reason' => substr((string) $r['last_error'], strlen('settlement_case:')),
+                ];
+            }
         }
 
         $accountStmt = $pdo->prepare(
@@ -4349,12 +5903,18 @@ final class BankPostingService
             "SELECT bt.id AS tx_id, bt.amount, bt.counterparty_account, bt.counterparty_bank,
                     CASE WHEN m.out_transaction_id = bt.id THEN m.in_transaction_id ELSE m.out_transaction_id END AS pair_tx_id,
                     pair_bt.statement_id AS pair_statement_id, pair_bt.posted_at AS pair_posted_at,
-                    pair_je.id AS pair_entry_id
+                    pair_bs.account_number AS pair_account, pair_bs.bank_code AS pair_bank,
+                    pair_je.id AS pair_entry_id,
+                    (SELECT ts.note FROM bank_posting_suggestions ts
+                      WHERE ts.supplier_id = " . (int) $supplierId . " AND ts.bank_transaction_id = bt.id
+                        AND ts.source = 'transfer' AND ts.status IN ('pending', 'needs_input', 'blocked')
+                      ORDER BY ts.id DESC LIMIT 1) AS transfer_note
                FROM bank_transactions bt
           LEFT JOIN bank_transfer_matches m ON m.supplier_id = ?
                  AND (m.out_transaction_id = bt.id OR m.in_transaction_id = bt.id)
           LEFT JOIN bank_transactions pair_bt ON pair_bt.id = CASE
                     WHEN m.out_transaction_id = bt.id THEN m.in_transaction_id ELSE m.out_transaction_id END
+          LEFT JOIN bank_statements pair_bs ON pair_bs.id = pair_bt.statement_id
           LEFT JOIN journal_entries pair_je ON pair_je.supplier_id = ? AND pair_je.source_type = 'bank'
                  AND pair_je.source_id = pair_bt.id AND pair_je.reversed_by IS NULL
               WHERE bt.id IN ($ph)
@@ -4363,12 +5923,18 @@ final class BankPostingService
         $transfers->execute(array_merge([$supplierId, $supplierId], $txIds));
         foreach ($transfers->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $txId = (int) $row['tx_id'];
-            if (!isset($out[$txId])) continue;
+            // Zablokovaný návrh (převod mezi měnami) nebo kontrola zdvojení nemá pending
+            // návrh ani zápis, převodem ale pohyb je a fakturu nečeká.
+            $out[$txId] ??= ['status' => null];
             $label = null;
-            $counterpartyCanonical = AccountNumberNormalizer::canonical((string) ($row['counterparty_account'] ?? ''));
+            // Noha bez protiúčtu (banka uvedla jen název firmy) míří na účet spárované nohy.
+            $ownAccount = trim((string) ($row['counterparty_account'] ?? '')) !== ''
+                ? [(string) $row['counterparty_account'], $row['counterparty_bank']]
+                : [(string) ($row['pair_account'] ?? ''), $row['pair_bank'] ?? null];
+            $counterpartyCanonical = AccountNumberNormalizer::canonical($ownAccount[0]);
             $counterpartyBank = AccountNumberNormalizer::canonicalBankCode(
-                $row['counterparty_bank'] !== null ? (string) $row['counterparty_bank'] : null,
-                (string) ($row['counterparty_account'] ?? ''),
+                $ownAccount[1] !== null ? (string) $ownAccount[1] : null,
+                $ownAccount[0],
             );
             foreach ($ownAccounts as $account) {
                 if ($counterpartyCanonical !== (string) $account['account_canonical']) continue;
@@ -4390,8 +5956,25 @@ final class BankPostingService
                 'direction' => (float) $row['amount'] < 0 ? 'out' : 'in',
                 'own_account_label' => $label,
                 'pair' => $pair,
+                'cross_currency' => ($row['transfer_note'] ?? null) === 'cross_currency',
             ];
             $out[$txId]['suggestion_source'] = 'transfer';
+        }
+
+        // Poznámky žijí u zápisu deníku (jediná pravda) — pohyb je jen zobrazuje
+        // a edituje přes /accounting/journal/{id}/notes.
+        $entryIds = [];
+        foreach ($out as $txId => $posting) {
+            if (isset($posting['journal_entry_id'])) {
+                $entryIds[$txId] = (int) $posting['journal_entry_id'];
+            }
+        }
+        if ($entryIds !== []) {
+            $notes = (new \MyInvoice\Repository\JournalEntryNoteRepository($this->db))
+                ->briefForEntries(array_values($entryIds), $supplierId);
+            foreach ($entryIds as $txId => $entryId) {
+                $out[$txId]['journal_notes'] = $notes[$entryId] ?? [];
+            }
         }
 
         return $out;

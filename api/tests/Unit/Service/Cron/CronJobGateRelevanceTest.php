@@ -54,6 +54,41 @@ final class CronJobGateRelevanceTest extends TestCase
         self::assertFalse($gate->isSchedulable($this->job('cron-storage-usage')));
     }
 
+    /**
+     * Úklid záloh je ve spravovaném provozu povinný, na self-hostu opt-in:
+     * tam bývají naše zálohy jediné, co zákazník má.
+     */
+    public function testRetentionIsMandatoryWhenManagedAndOptInOnSelfHost(): void
+    {
+        $job = $this->job('cron-retention');
+
+        $selfHost = new CronJobGate(new Config([]), null);
+        self::assertSame(CronJobGate::INACTIVE_NOT_ENABLED, $selfHost->inactiveReason($job));
+        self::assertFalse($selfHost->isSchedulable($job));
+
+        $optedIn = new CronJobGate(new Config(['cron' => ['retention' => ['enabled' => true]]]), null);
+        self::assertNull($optedIn->inactiveReason($job));
+        self::assertTrue($optedIn->isSchedulable($job));
+
+        $managed = new CronJobGate(new Config([
+            'app'  => ['managed' => true],
+            'cron' => ['retention' => ['enabled' => false]],
+        ]), null);
+        self::assertNull($managed->inactiveReason($job));
+        self::assertTrue($managed->isSchedulable($job));
+    }
+
+    /** Spravovaný provoz flag přebíjí JEN u úloh, které to výslovně chtějí. */
+    public function testManagedModeDoesNotImplyOtherOptInFlags(): void
+    {
+        $gate = new CronJobGate(new Config(['app' => ['managed' => true]]), null);
+
+        self::assertSame(
+            CronJobGate::INACTIVE_NOT_ENABLED,
+            $gate->schedulableBlockReason($this->job('cron-jmhz-source-monitor')),
+        );
+    }
+
     public function testStorageUsageIsRelevantInManagedMode(): void
     {
         $gate = new CronJobGate(new Config(['app' => ['managed' => true]]), null);
@@ -69,13 +104,6 @@ final class CronJobGateRelevanceTest extends TestCase
 
         self::assertNull($gate->inactiveReason($this->job('cron-backup')));
         self::assertNull($gate->inactiveReason($this->job('cron-cnb-rates')));
-    }
-
-    public function testJobWithoutAnyConditionIsAlwaysRelevant(): void
-    {
-        $gate = new CronJobGate(new Config([]), null);
-
-        self::assertNull($gate->inactiveReason($this->job('cron-backup')));
     }
 
     public function testMonthlyPostingJobsAreInactiveWithoutDoubleEntry(): void
@@ -158,6 +186,7 @@ final class CronJobGateRelevanceTest extends TestCase
     {
         yield 'bankovní napojení' => ['cron-bank-connections'];
         yield 'e-mailová avíza' => ['cron-bank-email-notices'];
+        yield 'stav tachometru z aut' => ['cron-logbook-odometer-source'];
         yield 'katalogový worker' => ['cron-catalog-worker'];
         yield 'stav podání EPO' => ['cron-epo-status'];
     }
@@ -184,7 +213,9 @@ final class CronJobGateRelevanceTest extends TestCase
         $gate = new CronJobGate(new Config([]), $this->pdoReturning(false));
 
         self::assertSame(CronJobGate::INACTIVE_FEATURE_OFF, $gate->inactiveReason($this->job('cron-jmhz-poll')));
-        self::assertSame(CronJobGate::INACTIVE_FEATURE_OFF, $gate->inactiveReason($this->job('cron-jmhz-source-monitor')));
+        // U hlídače cizích zdrojů vyhraje konfigurace: vypnutou úlohu není proč sondovat
+        // v databázi, takže se k otázce „jsou tu vůbec mzdy?" nedojde.
+        self::assertSame(CronJobGate::INACTIVE_NOT_ENABLED, $gate->inactiveReason($this->job('cron-jmhz-source-monitor')));
     }
 
     /** Se mzdami, ale bez otevřeného podání nemá dotazování ČSSZ na co čekat. */
@@ -196,7 +227,47 @@ final class CronJobGateRelevanceTest extends TestCase
         );
 
         self::assertSame(CronJobGate::INACTIVE_NOT_IN_USE, $gate->inactiveReason($this->job('cron-jmhz-poll')));
-        self::assertNull($gate->inactiveReason($this->job('cron-jmhz-source-monitor')));
+        // Hlídač cizích zdrojů je vědomě volitelný — samotné mzdy ho nezapínají.
+        self::assertSame(CronJobGate::INACTIVE_NOT_ENABLED, $gate->inactiveReason($this->job('cron-jmhz-source-monitor')));
+    }
+
+    /**
+     * Hlídač veřejných zdrojů JMHZ běží jen tam, kde si ho instalace zapnula. Jeho nález
+     * (nová verze číselníku, nové XSD) umí zpracovat jen ten, kdo vydává aktualizace —
+     * zákaznická instalace by jen denně ťukala na cizí portál a po změně jeho odpovědi
+     * by u ní svítila červená úloha, se kterou nemá co dělat.
+     */
+    public function testJmhzSourceMonitorRunsOnlyWhenExplicitlyEnabled(): void
+    {
+        $payroll = fn (Config $config): CronJobGate => new CronJobGate(
+            $config,
+            $this->pdoAnswering(static fn (string $sql): bool => str_contains($sql, 'payroll_enabled')),
+        );
+        $job = $this->job('cron-jmhz-source-monitor');
+
+        self::assertSame(CronJobGate::INACTIVE_NOT_ENABLED, $payroll(new Config([]))->inactiveReason($job));
+        self::assertSame(
+            CronJobGate::INACTIVE_NOT_ENABLED,
+            $payroll(new Config(['payroll' => ['jmhz_source_monitor' => false]]))->inactiveReason($job),
+        );
+        self::assertNull($payroll(new Config(['payroll' => ['jmhz_source_monitor' => true]]))->inactiveReason($job));
+    }
+
+    /**
+     * Automatický export do Pohody je volba instalace (export.scheduled_pohoda, výchozí vypnuto):
+     * vypnutý cron se nenaplánuje a v přehledu úloh nesvítí jako neběžící kritická úloha.
+     */
+    public function testScheduledPohodaExportRunsOnlyWhenInstallationEnablesIt(): void
+    {
+        $job = $this->job('cron-scheduled-pohoda-export');
+
+        $off = new CronJobGate(new Config([]), null);
+        self::assertSame(CronJobGate::INACTIVE_NOT_ENABLED, $off->inactiveReason($job));
+        self::assertFalse($off->isSchedulable($job));
+
+        $on = new CronJobGate(new Config(['export' => ['scheduled_pohoda' => true]]), null);
+        self::assertNull($on->inactiveReason($job));
+        self::assertTrue($on->isSchedulable($job));
     }
 
     /** Povinné úlohy na tom, co je na instalaci zapnuté, nezávisí nikdy. */
@@ -219,7 +290,8 @@ final class CronJobGateRelevanceTest extends TestCase
         $pdo->method('query')->willThrowException(new \PDOException('no such table'));
         $gate = new CronJobGate(new Config([]), $pdo);
 
-        foreach (['cron-bank-connections', 'cron-bank-email-notices', 'cron-catalog-worker', 'cron-epo-status', 'cron-jmhz-poll'] as $script) {
+        foreach (['cron-bank-connections', 'cron-bank-email-notices', 'cron-catalog-worker', 'cron-epo-status', 'cron-jmhz-poll',
+            'cron-logbook-odometer-source'] as $script) {
             self::assertNull($gate->inactiveReason($this->job($script)), $script);
         }
     }

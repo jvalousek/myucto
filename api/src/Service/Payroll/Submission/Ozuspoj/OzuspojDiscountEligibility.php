@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Ozuspoj;
 
+use MyInvoice\Service\Payroll\SocialInsurance\SocialPartTimeDiscountAgeCondition;
+
 /**
  * Přehrání kontroly 291 katalogu kontrol MH nad vlastní evidencí záměrů.
  *
@@ -12,7 +14,7 @@ namespace MyInvoice\Service\Payroll\Submission\Ozuspoj;
  * ponížené. § 7c odst. 3 z toho udělá dluh na pojistném. Proto se stejná úvaha
  * musí udělat DŘÍV, u nás, a musí končit neuplatněním.
  *
- * Doslovné znění kontroly 291 (katalog kontrol MH 1.4.2.9):
+ * Doslovné znění kontroly 291 (katalog kontrol MH 1.4.2.10):
  *
  * 1. „Trvání zaměstnání (10223, 10224) v průběhu vykazovaného měsíce (10010,
  *    10011), ze kterého je uplatňována sleva … musí spadat do období, na které
@@ -73,14 +75,12 @@ final readonly class OzuspojDiscountEligibility
             );
         }
 
-        $coverageStart = $employmentStartOn !== null
-            && $employmentStartOn > $periodStart
-                ? $employmentStartOn
-                : $periodStart;
-        $coverageEnd = $employmentEndOn !== null
-            && $employmentEndOn < $periodEnd
-                ? $employmentEndOn
-                : $periodEnd;
+        [$coverageStart, $coverageEnd] = SocialPartTimeDiscountAgeCondition::coverage(
+            $periodStart,
+            $periodEnd,
+            $employmentStartOn,
+            $employmentEndOn,
+        );
         if ($intent->intentFrom > $coverageStart
             || ($intent->intentTo !== null && $intent->intentTo < $coverageEnd)
         ) {

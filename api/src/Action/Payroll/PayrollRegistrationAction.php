@@ -139,12 +139,24 @@ final class PayrollRegistrationAction
             return $denied;
         }
 
+        $body = (array) ($request->getParsedBody() ?? []);
+        $effectiveOn = $body['effective_on'] ?? null;
+        if ($effectiveOn !== null && !is_string($effectiveOn)) {
+            return $this->noStore(Json::error(
+                $response,
+                'validation_failed',
+                'Datum platnosti změny musí mít tvar RRRR-MM-DD.',
+                422,
+            ));
+        }
+
         return $this->run($response, fn (): array => $this->changes->file(
             $this->currentSupplierId($request),
             $this->environment($request),
             $this->employmentId($args),
             $this->proposalId($args),
             $this->userId($request),
+            $effectiveOn === '' ? null : $effectiveOn,
         ), 201);
     }
 
@@ -200,6 +212,8 @@ final class PayrollRegistrationAction
                 $this->environment($request),
                 $this->employmentId($args),
                 $this->eventId($request),
+                $this->fullRegistrationRequested($request),
+                $this->startNotKnownInAdvance($request),
             );
         });
     }
@@ -228,8 +242,58 @@ final class PayrollRegistrationAction
                 $this->employmentId($args),
                 $this->userId($request),
                 $this->eventId($request),
+                $this->fullRegistrationRequested($request),
+                $this->startNotKnownInAdvance($request),
+                $this->replacesSubmissionId($request),
             );
         }, 201);
+    }
+
+    /**
+     * „Připravit znovu": připravená změna, jejíž ročník zastaral, se nahradí
+     * novou větou ze stejné události.
+     */
+    private function replacesSubmissionId(Request $request): ?int
+    {
+        $body = (array) ($request->getParsedBody() ?? []);
+        $value = $body['replaces_submission_id'] ?? null;
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if ((!is_int($value) && !is_string($value))
+            || preg_match('/^[1-9][0-9]*$/D', (string) $value) !== 1
+        ) {
+            throw new \InvalidArgumentException(
+                'replaces_submission_id musí být kladné celé číslo.',
+            );
+        }
+
+        return (int) $value;
+    }
+
+    /**
+     * Stav existující přihlášky vztahu (připravená, odeslaná, přijatá) pro kartu
+     * po načtení. `submission: null` = žádná živá přihláška není.
+     *
+     * @param array<string,string> $args
+     */
+    public function current(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        $denied = $this->authorize($request, $response, AccessLevel::READ);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        return $this->run($response, fn (): array => [
+            'submission' => $this->registrations->currentRegistration(
+                $this->currentSupplierId($request),
+                $this->environment($request),
+                $this->employmentId($args),
+            ),
+        ]);
     }
 
     /** @param array<string,string> $args */
@@ -384,6 +448,9 @@ final class PayrollRegistrationAction
                 $exception->validationCode,
                 $exception->getMessage(),
                 422,
+                $exception->problems === []
+                    ? []
+                    : ['problems' => $exception->problems],
             ));
         } catch (PayrollRegistrationIdentitySnapshotException $exception) {
             $status = $exception->validationCode
@@ -431,7 +498,7 @@ final class PayrollRegistrationAction
         AccessLevel $level,
         string $permission = 'payroll.submissions',
     ): ?Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;
@@ -464,7 +531,7 @@ final class PayrollRegistrationAction
     {
         $body = (array) ($request->getParsedBody() ?? []);
         $value = $body['environment']
-            ?? ($request->getQueryParams()['environment'] ?? 'test');
+            ?? ($request->getQueryParams()['environment'] ?? 'production');
         if (!in_array($value, ['test', 'production'], true)) {
             throw new \InvalidArgumentException(
                 'Prostředí musí být test nebo production.',
@@ -517,6 +584,54 @@ final class PayrollRegistrationAction
         }
 
         return (int) $value;
+    }
+
+    /**
+     * Před nástupem českého zaměstnance: `registration_mode=full` volí plnou
+     * registraci A1 místo výchozího částečného přihlášení P1. Kód formuláře
+     * endpoint dál nepřijímá — o agendě rozhoduje resolver, tohle je jen
+     * volba, kterou zákon zaměstnavateli dává.
+     */
+    private function fullRegistrationRequested(Request $request): bool
+    {
+        $body = (array) ($request->getParsedBody() ?? []);
+        $value = $body['registration_mode']
+            ?? ($request->getQueryParams()['registration_mode'] ?? null);
+        if ($value === null || $value === '' || $value === 'auto') {
+            return false;
+        }
+        if ($value !== 'full') {
+            throw new \InvalidArgumentException(
+                'registration_mode musí být auto, nebo full.',
+            );
+        }
+
+        return true;
+    }
+
+    /**
+     * `start_not_known_in_advance=true`: nástup zaměstnance nebyl předem znám
+     * (zaměstnanec začal pracovat bez ohlášení), takže lhůta přihlášení je
+     * osm dnů od vzniku povinnosti poskytovat plnění, resp. od prvního plnění
+     * (§ 19 odst. 1 písm. b) zákona č. 323/2025 Sb.).
+     */
+    private function startNotKnownInAdvance(Request $request): bool
+    {
+        $body = (array) ($request->getParsedBody() ?? []);
+        $value = $body['start_not_known_in_advance']
+            ?? ($request->getQueryParams()['start_not_known_in_advance'] ?? null);
+        if ($value === null || $value === '' || $value === false
+            || $value === 'false' || $value === '0' || $value === 0
+        ) {
+            return false;
+        }
+        if ($value !== true && $value !== 'true' && $value !== '1' && $value !== 1) {
+            throw new \InvalidArgumentException(
+                'start_not_known_in_advance musí být true, nebo false.',
+            );
+        }
+
+        return true;
     }
 
     private function noStore(Response $response): Response

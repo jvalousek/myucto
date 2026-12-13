@@ -27,7 +27,7 @@ final readonly class PayrollBenefitBasketUsage implements \JsonSerializable
      * a `limit_unavailable` jsou PŘIZNÁNÍ, že podklad chybí, a musí mít na
      * obrazovce vlastní větu — jinak by se tvářily jako „v pořádku".
      */
-    public const STATUSES = ['ok', 'approaching', 'exceeded', 'incomplete', 'limit_unavailable'];
+    public const STATUSES = ['ok', 'approaching', 'exceeded', 'incomplete', 'limit_unavailable', 'unlimited'];
 
     /**
      * Čeho se `limitMinor` týká. Je to ODPOVĚĎ NA JINOU OTÁZKU než období součtu:
@@ -66,6 +66,19 @@ final readonly class PayrollBenefitBasketUsage implements \JsonSerializable
          */
         public int $reversedCount = 0,
         public int $reversedMinor = 0,
+        /**
+         * Čerpání v měsících převzatých z jiného mzdového programu (rok přechodu). Je
+         * součástí `usedMinor` (limit platí za celý rok), ale zmrazený rozpad za ně MyÚčto
+         * nevede: koš z nich čerpá jako první, protože leží před začátkem vedení mezd.
+         */
+        public int $takenOverMinor = 0,
+        public int $takenOverMonths = 0,
+        /**
+         * Koš je v daném roce osvobozený bez číselného limitu (§ 6 odst. 9
+         * písm. d) bod 2 od 2027). `limitMinor` je pak `null`, ale nejde
+         * o chybějící podklad, takže stav není `limit_unavailable`.
+         */
+        public bool $unlimited = false,
     ) {}
 
     public function remainingMinor(): ?int
@@ -91,6 +104,14 @@ final readonly class PayrollBenefitBasketUsage implements \JsonSerializable
     {
         if ($this->taxableMinor > 0) {
             return 'exceeded';
+        }
+        // Převzaté měsíce rozpad nemají; nad limit se koš dostal, i když zdanění nadlimitní
+        // části proběhlo v předchozím programu.
+        if ($this->takenOverMinor > 0 && $this->limitMinor !== null && $this->usedMinor > $this->limitMinor) {
+            return 'exceeded';
+        }
+        if ($this->unlimited) {
+            return 'unlimited';
         }
         if ($this->limitMinor === null) {
             return 'limit_unavailable';
@@ -126,7 +147,12 @@ final readonly class PayrollBenefitBasketUsage implements \JsonSerializable
             return false;
         }
 
-        return $this->exemptMinor !== min($this->usedMinor, $this->limitMinor);
+        // Převzaté měsíce čerpají koš dřív než vstupy MyÚčta, takže na zmrazené rozpady
+        // vstupů zbývá limit snížený o ně.
+        return $this->exemptMinor !== max(
+            0,
+            min($this->usedMinor, $this->limitMinor) - min($this->takenOverMinor, $this->limitMinor),
+        );
     }
 
     /** @return array<string,mixed> */
@@ -147,6 +173,8 @@ final readonly class PayrollBenefitBasketUsage implements \JsonSerializable
             'unfrozen_count' => $this->unfrozenCount,
             'reversed_count' => $this->reversedCount,
             'reversed_minor' => $this->reversedMinor,
+            'taken_over_minor' => $this->takenOverMinor,
+            'taken_over_months' => $this->takenOverMonths,
             'status' => $this->status(),
             'split_drift' => $this->splitDrift(),
         ];

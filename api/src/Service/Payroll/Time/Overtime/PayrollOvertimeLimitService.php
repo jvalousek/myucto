@@ -80,7 +80,7 @@ final class PayrollOvertimeLimitService
         }
         $limits = $this->averagingLimits($supplierId, $this->rules->forDate($periodStart), $periodStart);
         $from = self::historyStart($periodStart, $periodEnd, $limits);
-        $segments = $this->repository->segmentsForMany(
+        $evidence = $this->repository->segmentsAndManualMonthsForMany(
             $supplierId,
             $employmentIds,
             $from,
@@ -102,7 +102,7 @@ final class PayrollOvertimeLimitService
                 $employmentId,
                 $periodStart,
                 $periodEnd,
-                $segments[$employmentId] ?? [],
+                $evidence['segments'][$employmentId] ?? [],
                 $consents[$employmentId] ?? [],
                 $limits,
                 $employmentStarts[$employmentId] ?? null,
@@ -110,13 +110,18 @@ final class PayrollOvertimeLimitService
                 $protections[$employmentId] ?? [],
                 $profiles[$employmentId] ?? null,
             );
+            if (($evidence['manual_months'][$employmentId] ?? []) !== []) {
+                $result[$employmentId] = $result[$employmentId]->withManualSummaryPeriods(
+                    $evidence['manual_months'][$employmentId], $from, $periodEnd,
+                );
+            }
         }
 
         return $result;
     }
 
     /** @return list<PayrollRunValidation> */
-    public function validations(OvertimeLimitAssessment $assessment): array
+    public function validations(OvertimeLimitAssessment $assessment, string $periodStart): array
     {
         $validations = [];
         foreach ($assessment->findings as $finding) {
@@ -126,7 +131,7 @@ final class PayrollOvertimeLimitService
                 'employment',
                 $assessment->employmentId,
                 $finding->message,
-                '/payroll/time',
+                '/payroll/time?period=' . substr($periodStart, 0, 7) . '&employment=' . $assessment->employmentId,
                 $finding->requiresOverride,
             );
         }

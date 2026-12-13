@@ -9,6 +9,13 @@ use MyInvoice\Service\Auth\SecretEncryption;
 
 final class PayrollSensitiveData
 {
+    /**
+     * Strop pro citlivé dokumenty (profil registrace A1, převzatý payload JMHZ).
+     * Chrání jen před zjevně nesmyslným vstupem; skutečnou mez ukládání dává
+     * `max_allowed_packet`, protože šifrovaný text je o třetinu delší.
+     */
+    public const MAX_DOCUMENT_LENGTH = 200_000_000;
+
     public function __construct(
         private readonly SecretEncryption $encryption,
         private readonly Config $config,
@@ -78,7 +85,7 @@ final class PayrollSensitiveData
         string $purpose,
         int $supplierId,
     ): string {
-        if ($canonicalValue === '' || strlen($canonicalValue) > 10_000_000) {
+        if ($canonicalValue === '') {
             throw new \InvalidArgumentException('Kanonická hodnota pro otisk není platná.');
         }
         if ($supplierId <= 0) {
@@ -88,11 +95,13 @@ final class PayrollSensitiveData
             throw new \InvalidArgumentException('Účel citlivého otisku není platný.');
         }
 
-        return hash_hmac(
-            'sha256',
-            "payroll-fingerprint-v1\0{$purpose}\0{$supplierId}\0{$canonicalValue}",
-            $this->hashKey(),
-        );
+        // Otisk se počítá postupně a hodnotu nekopíruje, takže velikost neomezuje.
+        // Příprava JMHZ firmy s tisíci zaměstnanci má kanonický JSON v desítkách MB.
+        $context = hash_init('sha256', HASH_HMAC, $this->hashKey());
+        hash_update($context, "payroll-fingerprint-v1\0{$purpose}\0{$supplierId}\0");
+        hash_update($context, $canonicalValue);
+
+        return hash_final($context);
     }
 
     public function mask(string $plaintext, PayrollSensitiveField $field): string
@@ -103,7 +112,7 @@ final class PayrollSensitiveData
     private function normalize(string $plaintext, PayrollSensitiveField $field): string
     {
         $plaintext = $this->validatePlaintext($plaintext, $field);
-        if ($field === PayrollSensitiveField::REGISTRATION_A1_PROFILE) {
+        if ($field->isDocument()) {
             return $plaintext;
         }
         $value = match ($field) {
@@ -113,7 +122,8 @@ final class PayrollSensitiveData
         };
         $value = match ($field) {
             PayrollSensitiveField::PERSONAL_IDENTIFIER,
-            PayrollSensitiveField::FOREIGN_TAX_IDENTIFIER =>
+            PayrollSensitiveField::FOREIGN_TAX_IDENTIFIER,
+            PayrollSensitiveField::TAX_FAMILY_IDENTIFIER =>
                 preg_replace('/[\s\/.\-]+/u', '', $value),
             PayrollSensitiveField::PERSON_EXTERNAL_IDENTIFIER,
             PayrollSensitiveField::EMPLOYMENT_EXTERNAL_IDENTIFIER =>
@@ -123,7 +133,8 @@ final class PayrollSensitiveData
             PayrollSensitiveField::CONTACT_EMAIL => $value,
             PayrollSensitiveField::CONTACT_PHONE =>
                 preg_replace('/[\s()\/.\-]+/u', '', $value),
-            PayrollSensitiveField::REGISTRATION_A1_PROFILE => $value,
+            PayrollSensitiveField::REGISTRATION_A1_PROFILE,
+            PayrollSensitiveField::EXTERNAL_JMHZ_PAYLOAD => $value,
         };
         if (!is_string($value) || $value === '') {
             throw new \InvalidArgumentException('Citlivou hodnotu nelze normalizovat.');
@@ -138,8 +149,8 @@ final class PayrollSensitiveData
     ): string
     {
         $value = trim($plaintext);
-        $maximumLength = $field === PayrollSensitiveField::REGISTRATION_A1_PROFILE
-            ? 10_000_000
+        $maximumLength = $field?->isDocument() === true
+            ? self::MAX_DOCUMENT_LENGTH
             : 191;
         if ($value === '' || mb_strlen($value, 'UTF-8') > $maximumLength) {
             throw new \InvalidArgumentException('Citlivá hodnota je prázdná nebo příliš dlouhá.');
@@ -168,7 +179,7 @@ final class PayrollSensitiveData
         );
     }
 
-    private function context(PayrollSensitiveField $field, int $supplierId, int $entityId): string
+    public static function context(PayrollSensitiveField $field, int $supplierId, int $entityId): string
     {
         if ($supplierId <= 0 || $entityId <= 0) {
             throw new \InvalidArgumentException('Tenant i entita musí mít kladné ID.');
@@ -206,7 +217,7 @@ final class PayrollSensitiveData
 
     private function maskNormalized(string $normalized, PayrollSensitiveField $field): string
     {
-        if ($field === PayrollSensitiveField::REGISTRATION_A1_PROFILE) {
+        if ($field->isDocument()) {
             return '••••••••';
         }
         $length = mb_strlen($normalized, 'UTF-8');
@@ -230,7 +241,8 @@ final class PayrollSensitiveData
             // podmínkou dělitelnosti jedenácti, zůstává řádově deset kandidátů —
             // pořád dost na rozlišení karty, málo na rekonstrukci.
             PayrollSensitiveField::PERSONAL_IDENTIFIER,
-            PayrollSensitiveField::FOREIGN_TAX_IDENTIFIER => min(2, $length),
+            PayrollSensitiveField::FOREIGN_TAX_IDENTIFIER,
+            PayrollSensitiveField::TAX_FAMILY_IDENTIFIER => min(2, $length),
             default => min(4, $length),
         };
         $visible = min($maximumVisible, max(0, $length - 4));

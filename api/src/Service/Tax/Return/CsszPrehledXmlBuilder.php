@@ -26,6 +26,21 @@ final class CsszPrehledXmlBuilder
 {
     private const NS = 'http://schemas.cssz.cz/OSVC2025';
 
+    public static function supportsYear(int $year): bool
+    {
+        return $year === 2025;
+    }
+
+    public static function assertSupportedYear(int $year): void
+    {
+        if (!self::supportsYear($year)) {
+            throw new TaxReturnException(
+                'cssz_xml_year_unsupported',
+                sprintf('XML přehledu pro ČSSZ za rok %d není v MyÚčtu dostupné. Použijte formulář pro příslušný rok na ePortálu ČSSZ.', $year),
+            );
+        }
+    }
+
     /**
      * @param array<string,mixed> $supplier row ze supplier (loadSupplierCssz v service)
      * @param array<string,mixed> $summary  výstup InsuranceSummaryService::build()
@@ -35,6 +50,7 @@ final class CsszPrehledXmlBuilder
      */
     public function build(array $supplier, int $year, array $summary, array $meta = []): array
     {
+        self::assertSupportedYear($year);
         $warnings = [];
         $social = (array) ($summary['social'] ?? []);
         $monthsInfo = $this->monthsInfo($summary);
@@ -115,8 +131,9 @@ final class CsszPrehledXmlBuilder
         $name = $dom->createElement('name');
         $full = trim((string) ($supplier['company_name'] ?? ''));
         [$fir, $sur] = EpoSupplierBlockBuilder::splitPersonName($full);
-        $title = '';
-        if (preg_match('/^((?:(?:prof|doc|MUDr|MDDr|MVDr|JUDr|PhDr|RNDr|PharmDr|ThDr|ThLic|Ing|BcA?|MgrA?)\.)\s*)+/iu', $full, $m)) {
+        // Titul z nastavení OSVČ (stejný zdroj jako EPO podání), u starších dat odhad z názvu.
+        $title = trim((string) ($supplier['person_title'] ?? ''));
+        if ($title === '' && preg_match('/^((?:(?:prof|doc|MUDr|MDDr|MVDr|JUDr|PhDr|RNDr|PharmDr|ThDr|ThLic|Ing|BcA?|MgrA?)\.)\s*)+/iu', $full, $m)) {
             $title = trim($m[1]);
         }
         if ($sur === '') {
@@ -289,16 +306,16 @@ final class CsszPrehledXmlBuilder
         $advances = (int) round((float) ($social['advances_paid'] ?? 0));
 
         if ($participates) {
-            $vvz = (int) ceil($pri * $pct);                        // vypočtený VZ (před minimem)
-            $mvz = (int) ceil((float) ($social['min_base'] ?? 0)); // minimální VZ
-            $maxBase = isset($social['max_base']) ? (int) ceil((float) $social['max_base']) : PHP_INT_MAX;
+            $vvz = (int) TaxFormAmount::ceilKc($pri * $pct);                        // vypočtený VZ (před minimem)
+            $mvz = (int) TaxFormAmount::ceilKc((float) ($social['min_base'] ?? 0)); // minimální VZ
+            $maxBase = isset($social['max_base']) ? (int) TaxFormAmount::ceilKc((float) $social['max_base']) : PHP_INT_MAX;
             $uvz = min(max($vvz, $mvz), $maxBase);                  // určený VZ včetně stropu
         } else {
             $vvz = 0;
             $mvz = 0;
             $uvz = 0;
         }
-        $poj = (int) ceil($uvz * $rate); // pojistné = ceil(VZ × sazba)
+        $poj = (int) TaxFormAmount::ceilKc($uvz * $rate); // pojistné = ceil(VZ × sazba)
 
         return [
             'pri' => $pri,

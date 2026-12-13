@@ -77,18 +77,66 @@ final class DppoXmlBuilderVetaSTest extends TestCase
         self::assertNotEmpty($matches, 'chybí varování o chybějícím počtu zaměstnanců (EPO 1704)');
     }
 
-    /** kc_dpp_i1 = součet řádků VZZ 'I.' (výrobky a služby) + 'II.' (zboží), ne 'OBRAT'. */
-    public function testKcDppI1SumsTurnoverRowsFromIncomeStatement(): void
+    /**
+     * Údaj za účetní období ze společného zdroje (AverageEmployeesService) má přednost před
+     * výchozím údajem firmy a do přiznání jde zaokrouhlený na celé číslo (pokyny, tabulka K ř. 2).
+     */
+    public function testPocZamUsesPeriodFigureRounded(): void
     {
-        $appendix = ['income_statement' => ['rows' => [
+        $result = $this->build([], [
+            'settings' => ['avg_employees' => 0],
+            'employees' => ['value' => 8.5, 'source' => 'period', 'warning' => null],
+        ]);
+        self::assertStringContainsString('poc_zam="9"', $result['xml']);
+        self::assertSame([], array_filter($result['warnings'], static fn (string $w): bool => str_contains($w, 'zaměstnanců')));
+    }
+
+    /**
+     * Firma s mzdovou evidencí bez uloženého údaje: do přiznání jde návrh ze mezd, ne tichá
+     * nula, a varování vede k jeho potvrzení. Stejně se hlásí uložený údaj v rozporu s návrhem.
+     */
+    public function testPocZamFromUnconfirmedPayrollSuggestionWarns(): void
+    {
+        $warning = 'Průměrný přepočtený počet zaměstnanců za období 1. 1. 2025 – 31. 12. 2025 není potvrzený.';
+        $result = $this->build([], [
+            'settings' => ['avg_employees' => null],
+            'employees' => ['value' => 5.2, 'source' => 'payroll', 'warning' => $warning],
+        ]);
+        self::assertStringContainsString('poc_zam="5"', $result['xml']);
+        self::assertContains($warning, $result['warnings']);
+        self::assertSame([], array_filter($result['warnings'], static fn (string $w): bool => str_contains($w, '1704')));
+
+        $mismatch = $this->build([], [
+            'employees' => ['value' => 0.0, 'source' => 'supplier', 'warning' => 'Uložený údaj se liší od návrhu.'],
+        ]);
+        self::assertStringContainsString('poc_zam="0"', $mismatch['xml']);
+        self::assertContains('Uložený údaj se liší od návrhu.', $mismatch['warnings']);
+    }
+
+    /** XML přebírá doložený souhrn výkazu včetně dalších výnosů obchodního modelu. */
+    public function testKcDppI1UsesAuthoritativeTurnoverFromIncomeStatement(): void
+    {
+        $appendix = ['income_statement' => ['period' => ['starts_on' => '2025-01-01', 'ends_on' => '2025-12-31'], 'checks' => ['net_turnover' => 9999999.0], 'rows' => [
             ['row_code' => 'I.', 'amount' => 1000000.0, 'prev_amount' => 0.0],
             ['row_code' => 'II.', 'amount' => 200000.0, 'prev_amount' => 0.0],
-            // Širší 'OBRAT' (I.–VII.) MUSÍ se ignorovat — jiný pojem než čistý obrat §1d.
             ['row_code' => 'OBRAT', 'amount' => 9999999.0, 'prev_amount' => 0.0],
         ]]];
         $result = $this->build([], $appendix);
-        self::assertStringContainsString('kc_dpp_i1="1200000"', $result['xml']);
+        self::assertStringContainsString('kc_dpp_i1="9999999"', $result['xml']);
         self::assertStringContainsString('cisobr_mena="CZK"', $result['xml']);
+    }
+
+    public function testMissingOrConflictingTurnoverDoesNotProduceInventedZero(): void
+    {
+        foreach ([
+            ['rows' => [['row_code' => 'I.', 'amount' => 123.0]]],
+            ['checks' => ['net_turnover' => 123], 'rows' => [['row_code' => 'OBRAT', 'amount' => 456]]],
+            ['checks' => ['net_turnover' => null]],
+        ] as $statement) {
+            $result = $this->build([], ['income_statement' => $statement]);
+            self::assertStringNotContainsString('kc_dpp_i1=', $result['xml']);
+            self::assertNotEmpty(array_filter($result['warnings'], static fn(string $warning): bool => str_contains($warning, '1703')));
+        }
     }
 
     /**

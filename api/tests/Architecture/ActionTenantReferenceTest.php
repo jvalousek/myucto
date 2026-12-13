@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Architecture;
 
 use MyInvoice\Http\TenantReferenceGuard;
+use MyInvoice\Tests\Support\SourceCorpus;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -66,6 +67,9 @@ final class ActionTenantReferenceTest extends TestCase
         'CarsAction.php' => ['driver_employee_id'],
         // R2 #7 / sweep F3 — POST + PUT /api/logbook/trips
         'TripsAction.php' => ['category_id'],
+        // Pravidelné cesty a doplnění km (migrace 2058) — kategorie šablony i tvořených jízd.
+        'TripTemplatesAction.php' => ['category_id'],
+        'OdometerGapsAction.php' => ['category_id'],
         // R2 #8 / sweep F2 — POST /api/reports/related-parties/adjustments
         'RelatedPartyAction.php' => ['client_id'],
         // R2 #9 / sweep F6 — PUT /api/invoices/{id}/work-report/materials
@@ -75,6 +79,8 @@ final class ActionTenantReferenceTest extends TestCase
         // v Section79Service::register() a `vat_registration_corrections` na nich nemá FK,
         // takže neexistovala ani databázová záchranná síť.
         'Section79Action.php' => ['purchase_invoice_id', 'asset_id'],
+        // Členská evidence NNO — POST /api/accounting/nonprofit-membership/members.
+        'MembershipAction.php' => ['client_id'],
     ];
 
     /**
@@ -101,6 +107,10 @@ final class ActionTenantReferenceTest extends TestCase
         // volají cars->find($carId, $supplierId). Guardem duplicitně netaháme.
         'TripsAction.php:car_id'     => 'cars->find($carId, $supplierId) v prepare()',
         'FuelingsAction.php:car_id'  => 'cars->find($carId, $supplierId) ve validate()',
+        'TripTemplatesAction.php:car_id'    => 'cars->find($carId, $supplierId) ve validate()',
+        'OdometerSourceAction.php:id' => 'cars->find($carId, $supplierId) v run()',
+        'OdometerSourceAction.php:account_id' => 'OdometerSourceService načítá účet jen přes supplier_id (accounts->find/findWithSecrets)',
+        'OdometerReadingsAction.php:car_id' => 'cars->find($carId, $supplierId) v create()',
 
         // Přijaté faktury — `vendor_id` váže SupplierGuard::owns() nad řádkem klienta
         // (CreatePurchaseInvoiceAction ř. ~68, UpdatePurchaseInvoiceAction ř. ~156).
@@ -118,6 +128,7 @@ final class ActionTenantReferenceTest extends TestCase
         // (varianta MS-P1-1), plus kontrola shody klienta na ř. ~93. Právě tuhle kontrolu
         // sesterský SaveWorkReportMaterialsAction neměl = nález F6.
         'SaveWorkReportAction.php:project_id' => 'SupplierGuard::owns($request, project) + client match',
+        'QuoteAction.php:project_id' => 'QuoteContent::normalize() ověřuje projekt přes klienta aktuální firmy a shodu s vybraným odběratelem.',
 
         // ── revize invoice_id / purchase_invoice_id (2026-08-04) ─────────────────────
         //
@@ -161,6 +172,22 @@ final class ActionTenantReferenceTest extends TestCase
         // Dvoutenantní protějšek: VendorOfferTest::testVendorMustBeMarkedAsVendorAndOwned()
         // a ::testForeignTenantSeesNothing().
         'VendorOfferAction.php:client_id' => 'StockItemVendorRepository::filterOwnedVendors($supplierId, …) (StockItemVendorRepository:313)',
+
+        // Ocenění k datu omezené na kategorii: `category_id` v createValuationJob() je skladová
+        // kategorie (`stock_categories`), ne kategorie jízdy, na kterou míří SCOPES, takže
+        // TenantReferenceGuard by kontroloval jinou tabulku. StockValuationJobService::enqueue()
+        // ř. ~49 ji načte přes StockCategoryRepository::find($supplierId, …) se `supplier_id = ?`
+        // v predikátu; cizí i neexistující kategorie skončí 422 `validation_failed` dřív, než
+        // úloha vznikne. Dvoutenantní protějšek:
+        // StockValuationCategoryGroupsTest::testApiAndExportsWithCategory().
+        'StockReportAction.php:category_id' => 'StockCategoryRepository::find($supplierId, …) v StockValuationJobService::enqueue() (StockValuationJobService:49)',
+    ];
+
+    private const METHOD_ALTERNATIVE_GUARDS = [
+        'PreviewPaymentRegistryCheckAction.php::__invoke:vendor_id' => 'SupplierGuard::owns() verifies the vendor loaded in __invoke()',
+        'PreviewPaymentRegistryCheckAction.php::__invoke:invoice_id' => 'PurchaseInvoiceRepository::find($invoiceId, $supplierId) in __invoke() scopes the invoice',
+        'McpOAuthAction.php::authorize:client_id' => 'OAuth string client id: McpOAuth::client(), registered redirect URI and S256 challenge; not clients.id',
+        'McpOAuthAction.php::token:client_id' => 'OAuth string client id: McpOAuth::client(), exchange() binds client/redirect/resource/PKCE, refresh() binds client; not clients.id',
     ];
 
     /**
@@ -172,25 +199,8 @@ final class ActionTenantReferenceTest extends TestCase
 
         foreach ($this->actionFiles() as $file) {
             $base = basename($file);
-            $code = self::stripComments((string) file_get_contents($file));
-
-            $bodyVars = self::parsedBodyVariables($code);
-            if ($bodyVars === []) {
-                continue;
-            }
-
-            $guarded = self::guardedColumns($code);
-
-            foreach (array_keys(TenantReferenceGuard::SCOPES) as $column) {
-                if (!self::readsColumnFromBody($code, $bodyVars, $column)) {
-                    continue;
-                }
-                if (in_array($column, $guarded, true)) {
-                    continue;
-                }
-                if (isset(self::ALTERNATIVE_GUARDS[$base . ':' . $column])) {
-                    continue;
-                }
+            $code = self::stripComments(SourceCorpus::read($file));
+            foreach (self::unguardedBodyColumns($base, $code) as $column) {
                 $violations[] = "{$base} čte '{$column}' z těla requestu bez vazby na tenanta";
             }
         }
@@ -221,7 +231,7 @@ final class ActionTenantReferenceTest extends TestCase
                 $violations[] = "{$base} v src/Action neexistuje — přejmenování? Aktualizuj inventuru.";
                 continue;
             }
-            $guarded = self::guardedColumns(self::stripComments((string) file_get_contents($byBasename[$base])));
+            $guarded = self::guardedColumns(self::stripComments(SourceCorpus::read($byBasename[$base])));
             foreach ($required as $column) {
                 if (!in_array($column, $guarded, true)) {
                     $violations[] = "{$base} už nepředává '{$column}' do TenantReferenceGuard::violations()";
@@ -246,7 +256,7 @@ final class ActionTenantReferenceTest extends TestCase
     {
         $violations = [];
         foreach ($this->actionFiles() as $file) {
-            $code = self::stripComments((string) file_get_contents($file));
+            $code = self::stripComments(SourceCorpus::read($file));
             foreach (self::guardCallArguments($code) as $argument) {
                 preg_match_all('/[\'"](\w+_id)[\'"]/', $argument, $m);
                 foreach ($m[1] as $column) {
@@ -271,16 +281,7 @@ final class ActionTenantReferenceTest extends TestCase
         $dir = dirname(__DIR__, 2) . '/src/Action';
         self::assertDirectoryExists($dir);
 
-        $out = [];
-        $it = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
-        );
-        foreach ($it as $entry) {
-            if ($entry->isFile() && $entry->getExtension() === 'php') {
-                $out[] = $entry->getPathname();
-            }
-        }
-        sort($out);
+        $out = SourceCorpus::files($dir);
         self::assertNotEmpty($out);
 
         return $out;
@@ -325,6 +326,102 @@ $text = '$guard->violations(1, [], ["ignored_id"])';
 $guard->violations($id, ["note" => "literal ), [ ] { }, {$body['note']}"], ['vendor_id']);
 PHP;
         self::assertSame(["['vendor_id']"], self::guardCallArguments($code));
+    }
+
+    public function testOAuthExceptionsDoNotHideNewBodyReferenceMethodsOrOtherColumns(): void
+    {
+        $code = <<<'PHP'
+<?php
+final class McpOAuthAction {
+    public function authorize($request) {
+        $body = (array) $request->getParsedBody();
+        $label = "client {$body['client_id']}";
+        $callback = function () { return ['literal' => '}']; };
+        return $body['client_id'];
+    }
+    public function token($request) {
+        $params = (array) $request->getParsedBody();
+        return $params['client_id'];
+    }
+}
+PHP;
+        self::assertSame([], self::unguardedBodyColumns('McpOAuthAction.php', $code));
+        $mutant = str_replace("\n}", <<<'PHP'
+
+    public function saveClient($request) {
+        $body = (array) $request->getParsedBody();
+        return $body['client_id'];
+    }
+}
+PHP, $code);
+        self::assertSame(['client_id'], self::unguardedBodyColumns('McpOAuthAction.php', $mutant));
+        self::assertSame(['currency_id'], self::unguardedBodyColumns('McpOAuthAction.php',
+            str_replace("return \$body['client_id'];", "return \$body['currency_id'];", $code)));
+        self::assertSame(['client_id'], self::unguardedBodyColumns('OtherOAuthAction.php', $code));
+    }
+
+    private static function unguardedBodyColumns(string $base, string $code): array
+    {
+        $bodyVars = self::parsedBodyVariables($code);
+        if ($bodyVars === []) return [];
+        $guarded = self::guardedColumns($code);
+        $methods = [];
+        foreach (array_keys(self::METHOD_ALTERNATIVE_GUARDS) as $symbol) {
+            if (str_starts_with($symbol, $base . '::')) {
+                $methods = self::methodRanges($code);
+                break;
+            }
+        }
+        $out = [];
+        foreach (array_keys(TenantReferenceGuard::SCOPES) as $column) {
+            if (in_array($column, $guarded, true) || isset(self::ALTERNATIVE_GUARDS[$base . ':' . $column])) continue;
+            $checked = $code;
+            foreach ($methods as $method => [$start, $length]) {
+                if (isset(self::METHOD_ALTERNATIVE_GUARDS[$base . '::' . $method . ':' . $column])) {
+                    $checked = substr_replace($checked, str_repeat(' ', $length), $start, $length);
+                }
+            }
+            $checkedBodyVars = $checked === $code ? $bodyVars : self::parsedBodyVariables($checked);
+            if (self::readsColumnFromBody($checked, $checkedBodyVars, $column)) $out[] = $column;
+        }
+        return $out;
+    }
+
+    private static function methodRanges(string $code): array
+    {
+        $tokens = token_get_all($code);
+        $offsets = [];
+        $offset = 0;
+        foreach ($tokens as $i => $token) {
+            $offsets[$i] = $offset;
+            $offset += strlen(is_array($token) ? $token[1] : $token);
+        }
+        $out = [];
+        $count = count($tokens);
+        for ($i = 0; $i < $count; $i++) {
+            if (!is_array($tokens[$i]) || $tokens[$i][0] !== T_FUNCTION) continue;
+            $name = null;
+            for ($j = $i + 1; $j < $count; $j++) {
+                if (is_array($tokens[$j]) && $tokens[$j][0] === T_STRING) {
+                    $name = $tokens[$j][1];
+                    break;
+                }
+                if ($tokens[$j] === '(') break;
+            }
+            if ($name === null) continue;
+            for (; $j < $count && $tokens[$j] !== '{' && $tokens[$j] !== ';'; $j++);
+            if ($j === $count || $tokens[$j] === ';') continue;
+            $depth = 1;
+            for ($end = $j + 1; $end < $count; $end++) {
+                $token = $tokens[$end];
+                if ($token === '{' || (is_array($token) && in_array($token[0], [T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES], true))) $depth++;
+                if ($token === '}' && --$depth === 0) break;
+            }
+            if ($end === $count) continue;
+            $out[$name] = [$offsets[$i], $offsets[$end] + 1 - $offsets[$i]];
+            $i = $end;
+        }
+        return $out;
     }
 
     /**

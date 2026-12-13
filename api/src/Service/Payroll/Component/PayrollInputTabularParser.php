@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Component;
 
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceCp1250;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use ZipArchive;
@@ -12,7 +13,7 @@ final class PayrollInputTabularParser
 {
     private const MAX_BYTES = 5_000_000;
     private const MAX_ROWS = 10_000;
-    private const MAX_COLUMNS = 24;
+    private const MAX_COLUMNS = 32;
     private const MAX_XLSX_FILES = 200;
     private const MAX_XLSX_UNCOMPRESSED_BYTES = 25_000_000;
     private const DEFAULT_REQUIRED = [
@@ -30,7 +31,12 @@ final class PayrollInputTabularParser
      *   errors:list<array{row_number:int,error_code:string,field_name:?string,error_message:string}>
      * }
      */
-    public function parse(string $format, string $content, ?array $required = null): array
+    /**
+     * @param bool $decimals Přijmout v XLSX desetinná čísla (částky v korunách).
+     *        Výchozí import mzdových vstupů bere jen celé haléře a desetinné
+     *        číslo odmítá — tam je chybou řádu, ne korunami.
+     */
+    public function parse(string $format, string $content, ?array $required = null, bool $decimals = false): array
     {
         if (strlen($content) > self::MAX_BYTES) {
             throw new \InvalidArgumentException('Importní soubor překračuje bezpečný limit 5 MB.');
@@ -41,7 +47,7 @@ final class PayrollInputTabularParser
         }
         return match ($format) {
             'csv' => $this->parseCsv($content, $required),
-            'xlsx' => $this->parseXlsx($content, $required),
+            'xlsx' => $this->parseXlsx($content, $required, $decimals),
             default => throw new \InvalidArgumentException('Formát musí být csv nebo xlsx.'),
         };
     }
@@ -60,8 +66,9 @@ final class PayrollInputTabularParser
         }
         $content = preg_replace('/^\xEF\xBB\xBF/', '', $content) ?? $content;
         if (!mb_check_encoding($content, 'UTF-8')) {
-            $converted = mb_convert_encoding($content, 'UTF-8', 'Windows-1250');
-            if (!mb_check_encoding($converted, 'UTF-8')) {
+            // mbstring Windows-1250 nezná (ValueError), převod jde vlastní tabulkou.
+            $converted = AttendanceCp1250::toUtf8($content);
+            if ($converted === null) {
                 throw new \InvalidArgumentException('CSV není v podporovaném textovém kódování.');
             }
             $content = $converted;
@@ -129,7 +136,7 @@ final class PayrollInputTabularParser
      *   errors:list<array{row_number:int,error_code:string,field_name:?string,error_message:string}>
      * }
      */
-    private function parseXlsx(string $content, array $required): array
+    private function parseXlsx(string $content, array $required, bool $decimals = false): array
     {
         if (!str_starts_with($content, "PK\x03\x04")) {
             throw new \InvalidArgumentException('XLSX nemá platnou signaturu OOXML archivu.');
@@ -168,7 +175,7 @@ final class PayrollInputTabularParser
                 }
                 if ($highestColumnIndex > self::MAX_COLUMNS) {
                     throw new \InvalidArgumentException(
-                        'Import smí obsahovat nejvýše 24 sloupců.'
+                        'Import smí obsahovat nejvýše 32 sloupců.'
                     );
                 }
                 $header = [];
@@ -184,6 +191,7 @@ final class PayrollInputTabularParser
                     for ($column = 1; $column <= $highestColumnIndex; ++$column) {
                         $value = trim($this->cellValue(
                             $sheet->getCell([$column, $rowNumber]),
+                            $decimals,
                         ));
                         $values[] = $value;
                         $hasValue = $hasValue || $value !== '';
@@ -259,7 +267,7 @@ final class PayrollInputTabularParser
     private function assertHeader(array $header, array $required): void
     {
         if (count($header) > self::MAX_COLUMNS) {
-            throw new \InvalidArgumentException('Import smí obsahovat nejvýše 24 sloupců.');
+            throw new \InvalidArgumentException('Import smí obsahovat nejvýše 32 sloupců.');
         }
         if (count($header) !== count(array_unique($header))) {
             throw new \InvalidArgumentException('Hlavička obsahuje duplicitní názvy sloupců.');
@@ -273,7 +281,7 @@ final class PayrollInputTabularParser
         }
     }
 
-    private function cellValue(\PhpOffice\PhpSpreadsheet\Cell\Cell $cell): string
+    private function cellValue(\PhpOffice\PhpSpreadsheet\Cell\Cell $cell, bool $decimals = false): string
     {
         if ($cell->getDataType() === DataType::TYPE_FORMULA) {
             throw new \InvalidArgumentException(
@@ -289,6 +297,13 @@ final class PayrollInputTabularParser
         }
         if (is_bool($value)) {
             return $value ? '1' : '0';
+        }
+        if ($decimals && is_float($value) && is_finite($value)) {
+            // Koruny s haléři; celé číslo bez desetinné části, ať projde i do
+            // sloupců, které čekají celý počet (dny).
+            $formatted = sprintf('%.2F', $value);
+
+            return str_ends_with($formatted, '.00') ? substr($formatted, 0, -3) : $formatted;
         }
         throw new \InvalidArgumentException(
             'XLSX obsahuje nepodporovanou číselnou hodnotu; částky zadejte jako celé haléře.'

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration;
 
+use MyInvoice\Repository\EntityTagRepository;
+use MyInvoice\Repository\TagTarget;
+use MyInvoice\Service\Accounting\Bulk\BulkTransaction;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\RecurringTemplateRepository;
@@ -726,11 +729,11 @@ final class RecurringGeneratorTest extends TestCase
 
         // ISDOC export: UnitPrice musí být NETTO (ne brutto), UnitPriceTaxInclusive brutto/ks.
         try {
-            $isdoc = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Service\Export\IsdocExporter::class);
+            $isdoc = Bootstrap::buildContainer()->get(\MyInvoice\Service\Export\IsdocExporter::class);
         } catch (\Throwable $e) {
             return; // exporter nedostupný v DI — zbytek testu stačí
         }
-        $repoInv = Bootstrap::buildApp()->getContainer()->get(\MyInvoice\Repository\InvoiceRepository::class)->find($result['invoice_id']);
+        $repoInv = Bootstrap::buildContainer()->get(\MyInvoice\Repository\InvoiceRepository::class)->find($result['invoice_id']);
         $xml = $isdoc->buildXml($repoInv);
         $dom = new \DOMDocument();
         $dom->loadXML($xml);
@@ -1282,6 +1285,52 @@ final class RecurringGeneratorTest extends TestCase
     }
 
     /**
+     * Textový řádek šablony (item_kind 'text') se uloží vynulovaný, přežije čtení
+     * a do vygenerované faktury přejde na své místo jako textový, s posunutým měsícem.
+     * Šablona jen z textových řádků fakturu nevygeneruje.
+     */
+    public function testTextRowOnTemplateIsCarriedToGeneratedInvoice(): void
+    {
+        $tplId = $this->createPeriodTemplate((new \DateTimeImmutable('today'))->format('Y-m-d'));
+        $this->repo->replaceItems($tplId, [
+            ['description' => 'Hosting', 'quantity' => 1.0, 'unit' => 'ks', 'unit_price_without_vat' => 1000.00,
+                'vat_rate_id' => $this->vatRateId, 'order_index' => 0],
+            ['item_kind' => 'text', 'description' => 'Období 1/2093', 'quantity' => 3, 'unit_price_without_vat' => 50,
+                'order_index' => 1],
+        ]);
+
+        $tpl = $this->repo->find($tplId);
+        self::assertSame(['standard', 'text'], array_column($tpl['items'], 'item_kind'));
+        self::assertSame(0.0, $tpl['items'][1]['quantity']);
+        self::assertSame(0.0, $tpl['items'][1]['unit_price_without_vat']);
+        self::assertSame($this->vatRateId, $tpl['items'][1]['vat_rate_id']);
+
+        $res = $this->generator->generate($tplId, null, $this->userId, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT item_kind, quantity, total_with_vat, vat_classification_code FROM invoice_items
+              WHERE invoice_id = ? ORDER BY order_index, id'
+        );
+        $stmt->execute([$res['invoice_id']]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        self::assertSame(['standard', 'text'], array_column($rows, 'item_kind'));
+        self::assertEquals(0.0, (float) $rows[1]['total_with_vat']);
+        self::assertNull($rows[1]['vat_classification_code']);
+    }
+
+    public function testTemplateWithOnlyTextRowsDoesNotGenerate(): void
+    {
+        $tplId = $this->createPeriodTemplate((new \DateTimeImmutable('today'))->format('Y-m-d'));
+        $this->repo->replaceItems($tplId, [
+            ['item_kind' => 'text', 'description' => 'Jen text', 'order_index' => 0],
+        ]);
+
+        $this->expectException(\DomainException::class);
+        $this->generator->generate($tplId, null, $this->userId, '127.0.0.1', 'phpunit');
+    }
+
+    /**
      * Šablona se zakládá jednou a generuje roky — registrace do OSS mezitím může skončit.
      * Uložené rozhodnutí je pak rozhodnutím o JINÉM období a řádek s `oss_applicable = 1`
      * by nespadl do žádného přiznání: z OSS podání ho vyřadí platnost registrace,
@@ -1507,6 +1556,29 @@ final class RecurringGeneratorTest extends TestCase
         $this->assertSame('2026-06-01', RecurringInvoiceGenerator::draftOpenDate('2026-06-30'));
     }
 
+    public function testInvoiceKeepsTagSnapshotWhenTemplateChangesAndDraftIsReopened(): void
+    {
+        $templateId = $this->createPeriodTemplate('2096-07-31', ['end_of_month' => true]);
+        $tagName = 'PHPUnit-' . bin2hex(random_bytes(6));
+        $tags = new EntityTagRepository($this->db);
+        $pdo = $this->db->pdo();
+        try {
+            BulkTransaction::run($pdo, fn () => $tags->replace(TagTarget::RecurringTemplate, $this->supplierId, $templateId, [$tagName]));
+            $draft = $this->generator->openDraft($templateId, $this->userId);
+            $id = $this->createdInvoiceIds[] = $draft['invoice_id'];
+            BulkTransaction::run($pdo, fn () => $tags->replace(TagTarget::RecurringTemplate, $this->supplierId, $templateId, []));
+            self::assertFalse($this->generator->openDraft($templateId, $this->userId)['created']);
+            $assigned = $tags->forEntities(TagTarget::Invoice, $this->supplierId, [$id]);
+            self::assertSame([$tagName], array_column($assigned[$id] ?? [], 'name'));
+
+            $next = $this->generator->generate($templateId, '2096-08-31', $this->userId, forceDraft: true);
+            $this->createdInvoiceIds[] = $next['invoice_id'];
+            self::assertSame([], $tags->forEntities(TagTarget::Invoice, $this->supplierId, [$next['invoice_id']]));
+        } finally {
+            $pdo->prepare('DELETE FROM entity_tags WHERE supplier_id = ? AND name = ?')->execute([$this->supplierId, $tagName]);
+        }
+    }
+
     public function testOpenDraftIsIdempotent(): void
     {
         $tplId = $this->createPeriodTemplate('2026-07-31', ['end_of_month' => true]);
@@ -1557,12 +1629,64 @@ final class RecurringGeneratorTest extends TestCase
         $this->assertSame('2026-10-31', $tpl['next_run_date'], 'Po vystavení se posune na další konec měsíce');
     }
 
+    /**
+     * Doklad vystavený cronem nemá vystavitele (issued_by NULL, PDF pak ukáže autora
+     * dokladu). Autor šablony se dosazuje jen do created_by a audit logu.
+     */
+    public function testCronIssuedRecurringInvoiceHasNoIssuer(): void
+    {
+        $tplId = $this->createPeriodTemplate('2026-04-30', ['end_of_month' => true]);
+
+        $res = $this->generator->generate($tplId, null, null, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $this->assertTrue($res['issued']);
+        $this->assertSame([null, null], $this->issuer($res['invoice_id']));
+    }
+
+    public function testCronIssuePeriodHasNoIssuer(): void
+    {
+        $tplId = $this->createPeriodTemplate('2026-03-31', ['end_of_month' => true]);
+
+        $res = $this->generator->issuePeriod($tplId, null, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $this->assertTrue($res['issued']);
+        $this->assertSame([null, null], $this->issuer($res['invoice_id']));
+    }
+
+    /** Ruční „Vygenerovat a vystavit" uživatelem zapíše jeho jako vystavitele. */
+    public function testManuallyIssuedRecurringInvoiceRecordsUser(): void
+    {
+        $tplId = $this->createPeriodTemplate('2026-02-28', ['end_of_month' => true]);
+
+        $res = $this->generator->generate($tplId, null, $this->userId, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $this->assertTrue($res['issued']);
+        $name = $this->db->pdo()->prepare('SELECT name FROM users WHERE id = ?');
+        $name->execute([$this->userId]);
+        $this->assertSame([$this->userId, (string) $name->fetchColumn()], $this->issuer($res['invoice_id']));
+    }
+
+    /** @return array{0:?int,1:?string} */
+    private function issuer(int $invoiceId): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT issued_by, issued_by_name FROM invoices WHERE id = ?');
+        $stmt->execute([$invoiceId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return [
+            $row['issued_by'] === null ? null : (int) $row['issued_by'],
+            $row['issued_by_name'] === null ? null : (string) $row['issued_by_name'],
+        ];
+    }
+
     public function testIssuePeriodDispatchesSendWhenAutoSendEmail(): void
     {
         // Plný lifecycle „koncept → vystaveno A ODESLÁNO": ověříme, že issuePeriod při
         // auto_send_email=true dispatchne odeslání. AutoIssueAndSendService mockujeme,
         // ať test nesahá na SMTP — zbytek generátoru je reálný z containeru.
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = Bootstrap::buildContainer();
         $issueAndSend = $this->createMock(\MyInvoice\Service\Invoice\AutoIssueAndSendService::class);
         $issueAndSend->expects($this->once())
             ->method('run')
@@ -1585,6 +1709,9 @@ final class RecurringGeneratorTest extends TestCase
             $container->get(\MyInvoice\Service\Accounting\DocumentAutoPoster::class),
             $container->get(\MyInvoice\Service\Oss\OssItemDeriver::class),
             $container->get(\MyInvoice\Repository\ClientRepository::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoicePaymentService::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoiceIssueTaxGate::class),
+            $container->get(\MyInvoice\Service\Invoice\RecyclingFeeLines::class),
         );
 
         $tplId = $this->createPeriodTemplate(
@@ -1606,7 +1733,7 @@ final class RecurringGeneratorTest extends TestCase
         // ta z UI (IssueInvoiceAction) — jinak zůstane vystavená nezaúčtovaná. Samotné
         // zaúčtování si hlídá DocumentAutoPoster (firemní flag + podvojný režim), tady
         // testujeme jen že se hook vůbec zavolá.
-        $container = Bootstrap::buildApp()->getContainer();
+        $container = Bootstrap::buildContainer();
         $autoPoster = $this->createMock(\MyInvoice\Service\Accounting\DocumentAutoPoster::class);
         $autoPoster->expects($this->once())
             ->method('maybeAutoPost')
@@ -1629,6 +1756,9 @@ final class RecurringGeneratorTest extends TestCase
             $autoPoster,
             $container->get(\MyInvoice\Service\Oss\OssItemDeriver::class),
             $container->get(\MyInvoice\Repository\ClientRepository::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoicePaymentService::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoiceIssueTaxGate::class),
+            $container->get(\MyInvoice\Service\Invoice\RecyclingFeeLines::class),
         );
 
         // auto_issue=true, auto_send_email=false → větev issueOnlyWithoutSend()

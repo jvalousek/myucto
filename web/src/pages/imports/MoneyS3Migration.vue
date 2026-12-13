@@ -1,73 +1,98 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { isUploadReady, moneyS3Api, type MoneyS3Run, type MoneyS3Upload } from '@/api/moneyS3'
-import { cancelImportJob, fetchImportJob, type FileImportJob } from '@/api/imports'
+import { isUploadReady, moneyS3Api, type MoneyS3Run, type MoneyS3StartParams, type MoneyS3Upload, type MoneyS3UploadPending } from '@/api/moneyS3'
 import { useToast } from '@/composables/useToast'
+import { useMigrationWizard } from '@/composables/useMigrationWizard'
 import { useAuthStore } from '@/stores/auth'
 import type { PermissionKey } from '@/security/permissions'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
+import { ICONS } from '@/components/ui/buttonStyles'
 import ImportJobProgress from '@/components/exchange/ImportJobProgress.vue'
+import CompanyProfileBox from '@/components/settings/CompanyProfileBox.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 import MoneyS3Protocol from '@/components/migration/MoneyS3Protocol.vue'
+import MigrationDifferences from '@/components/migration/MigrationDifferences.vue'
+import MigrationNonprofitNotice from '@/components/migration/MigrationNonprofitNotice.vue'
+import MoneyS3BatchWizard from '@/components/migration/MoneyS3BatchWizard.vue'
+import { migrationYearLabel } from '@/utils/migrationYear'
 
 /**
  * Průvodce „Přechod z Money S3": záloha agendy → náhled a volby → zkouška nanečisto →
  * ostrý převod. Nahraná záloha zůstává na serveru pod tokenem, takže obnovení stránky
- * průvodce nevrátí na začátek (token drží sessionStorage).
+ * průvodce nevrátí na začátek (token drží sessionStorage). Společný průběh průvodců
+ * je v useMigrationWizard.
  */
 const TOKEN_KEY = 'myucto.moneyS3.token'
+const TAB_KEY = 'myucto.moneyS3.tab'
 
-const { t, tm, rt } = useI18n()
+// Režim průvodce: jedna firma, nebo dávka více firem (účetní kancelář). Volba přežije obnovení stránky.
+function storedTab(): 'single' | 'batch' {
+  try {
+    return sessionStorage.getItem(TAB_KEY) === 'batch' ? 'batch' : 'single'
+  } catch {
+    return 'single'
+  }
+}
+const tab = ref<'single' | 'batch'>(storedTab())
+function setTab(value: 'single' | 'batch'): void {
+  tab.value = value
+  try {
+    sessionStorage.setItem(TAB_KEY, value)
+  } catch {
+    // úložiště prohlížeče nedostupné, volba platí do obnovení stránky
+  }
+}
+
+const { t, tm, rt, locale } = useI18n()
 const toast = useToast()
 const fileHelpItems = computed(() => (tm('money_s3.file_help_items') as unknown[]).map(item => rt(item as Parameters<typeof rt>[0])))
 const auth = useAuthStore()
 
-const currentStep = ref(1)
-const upload = ref<MoneyS3Upload | null>(null)
-const file = ref<File | null>(null)
 const closeHistory = ref(true)
 const firstPeriodStart = ref('')
 const fromYear = ref<number | null>(null)
-const job = ref<FileImportJob | null>(null)
-const jobMode = ref<'dry_run' | 'import' | null>(null)
-const run = ref<MoneyS3Run | null>(null)
-const runs = ref<MoneyS3Run[]>([])
-const busy = ref(false)
-const cancelling = ref(false)
-const confirmed = ref(false)
+const toYear = ref<number | null>(null)
+const openingOnlyNext = ref(false)
 const confirmIco = ref(false)
-const dryRunPassed = ref(false)
 const reportBusy = ref<number | null>(null)
-// Nahrávání po částech (procenta) a následné zpracování zálohy serverem na pozadí.
-const uploadPercent = ref<number | null>(null)
-const processing = ref(false)
-let pollTimer: ReturnType<typeof setTimeout> | null = null
-let disposed = false
 
-function readToken(): string | null {
-  try { return sessionStorage.getItem(TOKEN_KEY) } catch { return null }
-}
-function writeToken(token: string | null): void {
-  try {
-    if (token) sessionStorage.setItem(TOKEN_KEY, token)
-    else sessionStorage.removeItem(TOKEN_KEY)
-  } catch { /* prohlížeč bez úložiště — průvodce jen nepřežije obnovení stránky */ }
-}
-
-function errorMessage(error: any, fallback: string): string {
-  const message = String(error?.response?.data?.error?.message ?? '').trim()
-  return message || fallback
-}
+const {
+  currentStep, upload, file, job, jobMode, run, runs, busy, cancelling, confirmed, dryRunPassed,
+  differencesAcceptable, differences, acceptDifferences, canImport,
+  uploadPercent, processing, deletingRun, jobRunning, percent,
+  canGoTo, goTo, onFile, doUpload, resetUpload, start: startJob, cancel, showRun, deleteRun, errorMessage,
+} = useMigrationWizard<MoneyS3Upload, MoneyS3UploadPending, MoneyS3Run, MoneyS3StartParams>({
+  api: moneyS3Api,
+  tokenKey: () => TOKEN_KEY,
+  isReady: isUploadReady,
+  text: (key, params) => t(`money_s3.${key}`, params ?? {}),
+  multiYear: false,
+  onReady: () => { confirmIco.value = false },
+  restoreParams: params => {
+    closeHistory.value = params.close_history
+    firstPeriodStart.value = params.first_period_start ?? ''
+    confirmIco.value = params.confirm_ico ?? false
+    fromYear.value = params.from_year ?? null
+    toYear.value = params.to_year ?? null
+    openingOnlyNext.value = params.opening_only_next ?? false
+  },
+})
 
 const steps = computed(() => [1, 2, 3, 4].map(number => ({ number, label: t(`money_s3.step${number}`) })))
 const agenda = computed(() => upload.value?.agenda ?? null)
+/** Agenda vedená v Money jako daňová evidence: bez voleb podvojného účetnictví (předvahy, začátek období). */
+const taxRecords = computed(() => agenda.value?.tax_records === true)
 const preflightErrors = computed(() => (upload.value?.preflight ?? []).filter(m => m.level === 'error'))
-const jobRunning = computed(() => job.value?.status === 'queued' || job.value?.status === 'running')
-const percent = computed(() => {
-  if (jobMode.value !== 'import' || !job.value?.total_items) return null
-  return Math.min(100, Math.round(job.value.processed / job.value.total_items * 100))
+/** Roky zálohy s účetním rokem firmy (volby „Převést od roku" a „Převést do roku"). */
+const agendaYears = computed(() => (agenda.value?.years ?? []).filter(y => y.fiscal_year !== null))
+/** Výchozí „Převést do roku" podle kontroly před převodem: firma už účtuje pozdější rok v MyÚčtu. */
+const defaultToYear = computed(() => {
+  const message = (upload.value?.preflight ?? []).find(m => m.code === 'to_year_default')
+  const year = message?.context?.to_year
+  return typeof year === 'number' ? year : null
 })
+const toYearOptions = computed(() => agendaYears.value.filter(y => fromYear.value === null || (y.fiscal_year as number) >= fromYear.value))
 // IČO chybí v záloze nebo ve firmě — ostrý převod potřebuje výslovné potvrzení (BE ico_unverified).
 const icoUnverified = computed(() => (upload.value?.preflight ?? []).some(m => m.code === 'agenda_ico_missing' || m.code === 'supplier_ico_missing'))
 // Stejná práva jako BE MoneyS3MigrationAction::missingLiveImportRights().
@@ -78,81 +103,8 @@ const missingRights = computed(() => {
 })
 const importDone = computed(() => jobMode.value === 'import' && !jobRunning.value && run.value?.mode === 'import'
   && (run.value.status === 'completed' || run.value.status === 'completed_with_warnings'))
-
-function canGoTo(step: number): boolean {
-  if (busy.value || jobRunning.value || step === currentStep.value) return false
-  if (step === 1) return true
-  if (step === 2 || step === 3) return upload.value !== null
-  return dryRunPassed.value && upload.value !== null
-}
-
-function goTo(step: number): void {
-  if (canGoTo(step)) currentStep.value = step
-}
-
-function onFile(event: Event): void {
-  const input = event.target as HTMLInputElement
-  file.value = input.files?.[0] ?? null
-}
-
-async function doUpload(): Promise<void> {
-  if (!file.value) return
-  busy.value = true
-  uploadPercent.value = 0
-  try {
-    const { token } = await moneyS3Api.uploadChunked(
-      file.value,
-      (sent, total) => { uploadPercent.value = total > 0 ? Math.floor(sent / total * 100) : 100 },
-      started => writeToken(started),
-    )
-    uploadPercent.value = null
-    await waitForUpload(token)
-  } catch (error: any) {
-    writeToken(null)
-    toast.error(errorMessage(error, t('money_s3.upload_failed')))
-  } finally {
-    uploadPercent.value = null
-    busy.value = false
-  }
-}
-
-/** Polluje stav nahrané zálohy, dokud ji server nerozbalí a nenačte (nebo nenahlásí chybu). */
-async function waitForUpload(token: string): Promise<void> {
-  processing.value = true
-  try {
-    while (!disposed) {
-      const result = await moneyS3Api.show(token)
-      if (isUploadReady(result)) {
-        upload.value = result
-        dryRunPassed.value = false
-        confirmed.value = false
-        confirmIco.value = false
-        run.value = null
-        currentStep.value = 2
-        return
-      }
-      if (result.status !== 'processing') {
-        // 'uploading' po obnovení stránky: soubor v prohlížeči už není, nahrávání nejde dokončit.
-        writeToken(null)
-        toast.error(result.status === 'failed' ? (result.error || t('money_s3.upload_failed')) : t('money_s3.upload_interrupted'))
-        return
-      }
-      await new Promise<void>(resolve => { pollTimer = setTimeout(resolve, 2000) })
-    }
-  } finally {
-    processing.value = false
-  }
-}
-
-function resetUpload(): void {
-  upload.value = null
-  file.value = null
-  run.value = null
-  dryRunPassed.value = false
-  confirmed.value = false
-  writeToken(null)
-  currentStep.value = 1
-}
+// Smazat jde jen doběhlou zkoušku nanečisto, protokol ostrého převodu zůstává (stejně jako u POHODY).
+const canWrite = computed(() => (['accounting.journal.write', 'settings.company.write'] as PermissionKey[]).every(key => auth.canWrite(key)))
 
 async function attachReport(year: number, event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
@@ -172,97 +124,15 @@ async function attachReport(year: number, event: Event): Promise<void> {
 }
 
 async function start(mode: 'dry_run' | 'import'): Promise<void> {
-  if (!upload.value) return
-  busy.value = true
-  try {
-    const started = await moneyS3Api.start(upload.value.token, {
-      mode,
-      close_history: closeHistory.value,
-      first_period_start: firstPeriodStart.value || null,
-      confirm_ico: confirmIco.value,
-      from_year: fromYear.value,
-    })
-    jobMode.value = mode
-    run.value = null
-    currentStep.value = mode === 'dry_run' ? 3 : 4
-    await pollJob(started.job_id)
-  } catch (error: any) {
-    toast.error(errorMessage(error, t('money_s3.start_failed')))
-  } finally {
-    busy.value = false
-  }
-}
-
-async function pollJob(id: number): Promise<void> {
-  job.value = await fetchImportJob(id)
-  if (jobRunning.value) {
-    schedulePoll(id)
-    return
-  }
-  await loadRuns()
-  const finished = runs.value.find(r => r.job_id === id)
-  run.value = finished ? await moneyS3Api.run(finished.id) : null
-  const ok = run.value?.status === 'completed' || run.value?.status === 'completed_with_warnings'
-  if (jobMode.value === 'dry_run') {
-    dryRunPassed.value = ok
-  } else if (jobMode.value === 'import' && ok) {
-    // Server nahranou zálohu po úspěšném převodu smazal.
-    writeToken(null)
-  }
-}
-
-function schedulePoll(id: number): void {
-  if (pollTimer) clearTimeout(pollTimer)
-  pollTimer = setTimeout(() => { void pollJob(id) }, 2000)
-}
-
-async function cancel(): Promise<void> {
-  if (!job.value) return
-  cancelling.value = true
-  try {
-    await cancelImportJob(job.value.id)
-  } catch (error: any) {
-    toast.error(errorMessage(error, t('common.error')))
-  } finally {
-    cancelling.value = false
-  }
-}
-
-async function loadRuns(): Promise<void> {
-  runs.value = (await moneyS3Api.runs()).items
-}
-
-async function showRun(item: MoneyS3Run): Promise<void> {
-  try {
-    run.value = await moneyS3Api.run(item.id)
-  } catch (error: any) {
-    toast.error(errorMessage(error, t('common.error')))
-  }
-}
-
-async function load(): Promise<void> {
-  busy.value = true
-  try {
-    await loadRuns()
-    const token = readToken()
-    if (token) {
-      try {
-        await waitForUpload(token)
-      } catch {
-        writeToken(null)
-      }
-    }
-    const active = runs.value.find(r => r.status === 'running' && r.job_id !== null)
-    if (active?.job_id) {
-      jobMode.value = active.mode
-      currentStep.value = active.mode === 'dry_run' ? 3 : 4
-      await pollJob(active.job_id)
-    }
-  } catch (error: any) {
-    toast.error(errorMessage(error, t('common.error')))
-  } finally {
-    busy.value = false
-  }
+  await startJob(mode, {
+    mode,
+    close_history: closeHistory.value,
+    first_period_start: firstPeriodStart.value || null,
+    confirm_ico: confirmIco.value,
+    from_year: fromYear.value,
+    to_year: toYear.value !== null && (fromYear.value === null || toYear.value >= fromYear.value) ? toYear.value : null,
+    opening_only_next: !taxRecords.value && openingOnlyNext.value,
+  })
 }
 
 const actions = computed<ActionItem[]>(() => {
@@ -274,9 +144,9 @@ const actions = computed<ActionItem[]>(() => {
     { key: 'continue', label: t('money_s3.continue'), icon: 'check', tier: 'primary', variant: 'primary', disabled: blocked, disabledReason: t('money_s3.preflight_blocked'), run: () => { currentStep.value = 3 } },
     { key: 'new', label: t('money_s3.new_upload'), icon: 'x', tier: 'secondary', variant: 'neutral', run: resetUpload },
   ]
-  if (currentStep.value === 3) return dryRunPassed.value && !jobRunning.value
+  if (currentStep.value === 3) return (dryRunPassed.value || differencesAcceptable.value) && !jobRunning.value
     ? [
-        { key: 'next', label: t('money_s3.continue'), icon: 'check', tier: 'primary', variant: 'primary', run: () => { currentStep.value = 4 } },
+        { key: 'next', label: t('money_s3.continue'), icon: 'check', tier: 'primary', variant: 'primary', disabled: !canImport.value, disabledReason: t('money_s3.differences.accept_first'), run: () => { currentStep.value = 4 } },
         { key: 'rerun', label: t('money_s3.dry_run_again'), icon: 'cycle', tier: 'secondary', variant: 'neutral', run: () => { void start('dry_run') } },
       ]
     : [
@@ -285,6 +155,7 @@ const actions = computed<ActionItem[]>(() => {
   if (importDone.value) return [
     { key: 'journal', label: t('money_s3.open_journal'), icon: 'doc', tier: 'primary', variant: 'primary', to: { name: 'accounting-journal' } },
     { key: 'trial', label: t('money_s3.open_trial_balance'), icon: 'chart', tier: 'secondary', variant: 'neutral', to: { name: 'accounting-trial-balance' } },
+    { key: 'checks', label: t('money_s3.open_checks'), icon: 'clipboardCheck', tier: 'secondary', variant: 'neutral', to: { name: 'imports-checks' } },
   ]
   const icoPending = icoUnverified.value && !confirmIco.value
   const importReason = missingRights.value.length
@@ -293,12 +164,6 @@ const actions = computed<ActionItem[]>(() => {
   return [
     { key: 'import', label: t('money_s3.import_start'), icon: 'play', tier: 'primary', variant: 'warning', disabled: !confirmed.value || jobRunning.value || blocked || icoPending || missingRights.value.length > 0, disabledReason: importReason, loading: busy.value, run: () => { void start('import') } },
   ]
-})
-
-onMounted(load)
-onBeforeUnmount(() => {
-  disposed = true
-  if (pollTimer) clearTimeout(pollTimer)
 })
 </script>
 
@@ -309,11 +174,25 @@ onBeforeUnmount(() => {
       <p class="mt-1 text-sm text-neutral-500">{{ t('money_s3.subtitle') }}</p>
     </div>
 
+    <MigrationNonprofitNotice :notice="upload?.nonprofit_notice" supports504 />
+
     <div class="rounded-lg border border-warning-500/30 bg-warning-50 px-4 py-3 text-sm text-warning-700" data-testid="money-s3-support-notice">
-      <p>{{ t('money_s3.support_notice') }}</p>
+      <i18n-t keypath="money_s3.support_notice" tag="p">
+        <template #recommend><strong><i18n-t keypath="money_s3.support_notice_recommend" tag="span"><template #contact><a href="https://myucto.cz/support#placena" target="_blank" rel="noopener" class="underline hover:no-underline">{{ t('money_s3.support_notice_contact') }}</a></template></i18n-t></strong></template>
+      </i18n-t>
       <RouterLink to="/admin/support" class="mt-1 inline-block font-medium underline hover:no-underline">{{ t('money_s3.support_notice_link') }}</RouterLink>
     </div>
 
+    <div role="tablist" :aria-label="t('money_s3.title')" class="flex flex-wrap items-center gap-1.5" data-testid="money-s3-mode-tabs">
+      <button v-for="m in (['single', 'batch'] as const)" :key="m" type="button" role="tab" :aria-selected="tab === m"
+        class="h-8 shrink-0 cursor-pointer whitespace-nowrap rounded-full border px-3 text-sm transition-colors"
+        :class="tab === m ? 'border-primary-300 bg-primary-50 font-medium text-primary-700' : 'border-neutral-200 text-neutral-600 hover:bg-neutral-50'"
+        :data-testid="`money-s3-tab-${m}`" @click="setTab(m)">{{ t(`money_s3.batch.tab_${m}`) }}</button>
+    </div>
+
+    <MoneyS3BatchWizard v-if="tab === 'batch'" />
+
+    <template v-else>
     <ol class="grid grid-cols-2 gap-2 sm:grid-cols-4">
       <li v-for="step in steps" :key="step.number">
         <button type="button" :disabled="!canGoTo(step.number)" class="flex w-full items-center rounded-lg border px-3 py-3 text-left text-sm transition-colors"
@@ -375,8 +254,8 @@ onBeforeUnmount(() => {
             <thead class="bg-neutral-50 text-left text-xs text-neutral-500">
               <tr>
                 <th class="px-3 py-2">{{ t('money_s3.col_year') }}</th>
-                <th class="px-3 py-2 text-right">{{ t('money_s3.col_journal') }}</th>
-                <th class="px-3 py-2 text-right">{{ t('money_s3.col_opening') }}</th>
+                <th class="px-3 py-2 text-right">{{ taxRecords ? t('money_s3.col_cashbook') : t('money_s3.col_journal') }}</th>
+                <th v-if="!taxRecords" class="px-3 py-2 text-right">{{ t('money_s3.col_opening') }}</th>
                 <th class="px-3 py-2">{{ t('money_s3.col_range') }}</th>
                 <th class="px-3 py-2 text-right">{{ t('money_s3.col_purchase') }}</th>
                 <th class="px-3 py-2 text-right">{{ t('money_s3.col_issued') }}</th>
@@ -386,9 +265,9 @@ onBeforeUnmount(() => {
             </thead>
             <tbody class="divide-y divide-neutral-100">
               <tr v-for="y in agenda.years" :key="y.dir">
-                <td class="px-3 py-2 font-medium">{{ y.fiscal_year ?? y.dir }}</td>
-                <td class="px-3 py-2 text-right">{{ y.journal_rows }}</td>
-                <td class="px-3 py-2 text-right">{{ y.opening_rows }}</td>
+                <td class="px-3 py-2 font-medium" :data-testid="`money-year-${y.dir}`">{{ y.fiscal_year !== null ? migrationYearLabel(y.fiscal_year, y, locale) : y.dir }}</td>
+                <td class="px-3 py-2 text-right">{{ taxRecords ? y.cashbook_rows : y.journal_rows }}</td>
+                <td v-if="!taxRecords" class="px-3 py-2 text-right">{{ y.opening_rows }}</td>
                 <td class="px-3 py-2 whitespace-nowrap">{{ y.first_date ?? '—' }} – {{ y.last_date ?? '—' }}</td>
                 <td class="px-3 py-2 text-right">{{ y.purchase_invoices }}</td>
                 <td class="px-3 py-2 text-right">{{ y.issued_invoices }}</td>
@@ -412,30 +291,47 @@ onBeforeUnmount(() => {
         <h3 class="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">{{ t('money_s3.options_title') }}</h3>
         <label class="mb-2 flex cursor-pointer items-start gap-3">
           <input v-model="closeHistory" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" />
-          <span class="text-sm"><span class="font-medium">{{ t('money_s3.close_history') }}</span><br /><span class="text-neutral-500">{{ t('money_s3.close_history_hint') }}</span></span>
+          <span class="text-sm"><span class="font-medium">{{ taxRecords ? t('money_s3.close_history_tax_records') : t('money_s3.close_history') }}</span><br /><span class="text-neutral-500">{{ taxRecords ? t('money_s3.close_history_tax_records_hint') : t('money_s3.close_history_hint') }}</span></span>
         </label>
-        <label class="mb-1 block max-w-xs text-sm font-medium">{{ t('money_s3.first_period_start') }}
-          <DateInput v-model="firstPeriodStart" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3" />
-        </label>
-        <p class="mb-5 text-sm text-neutral-500">{{ t('money_s3.first_period_start_hint') }}</p>
+        <template v-if="!taxRecords">
+          <label class="mb-1 block max-w-xs text-sm font-medium">{{ t('money_s3.first_period_start') }}
+            <DateInput v-model="firstPeriodStart" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3" />
+          </label>
+          <p class="mb-5 text-sm text-neutral-500">{{ t('money_s3.first_period_start_hint') }}</p>
+        </template>
         <label class="mb-1 block max-w-xs text-sm font-medium">{{ t('money_s3.from_year') }}
           <select v-model="fromYear" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm" data-testid="from-year">
             <option :value="null">{{ t('money_s3.from_year_all') }}</option>
-            <option v-for="y in agenda.years.filter(y => y.fiscal_year !== null)" :key="y.dir" :value="y.fiscal_year">{{ y.fiscal_year }}</option>
+            <option v-for="y in agendaYears" :key="y.dir" :value="y.fiscal_year">{{ migrationYearLabel(y.fiscal_year as number, y, locale) }}</option>
           </select>
         </label>
         <p class="mb-5 text-sm text-neutral-500">{{ t('money_s3.from_year_hint') }}</p>
-
-        <h3 class="mb-1 text-sm font-semibold uppercase tracking-wide text-neutral-500">{{ t('money_s3.reports_title') }}</h3>
-        <p class="mb-3 text-sm text-neutral-500">{{ t('money_s3.reports_hint') }}</p>
-        <div class="flex flex-wrap gap-3">
-          <label v-for="y in agenda.years.filter(y => y.fiscal_year !== null)" :key="y.dir"
-            class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-sm whitespace-nowrap"
-            :class="upload?.reports.includes(y.fiscal_year as number) ? 'border-success-500/40 bg-success-50 text-success-600' : 'border-neutral-300 text-neutral-700 hover:bg-neutral-50'">
-            <input type="file" accept=".csv,.txt" class="hidden" :disabled="reportBusy !== null" @change="attachReport(y.fiscal_year as number, $event)" />
-            {{ upload?.reports.includes(y.fiscal_year as number) ? t('money_s3.report_ready', { year: y.fiscal_year }) : t('money_s3.report_upload', { year: y.fiscal_year }) }}
+        <template v-if="!taxRecords">
+          <label class="mb-1 block max-w-xs text-sm font-medium">{{ t('money_s3.to_year') }}
+            <select v-model="toYear" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm" data-testid="to-year">
+              <option :value="null">{{ defaultToYear !== null ? t('money_s3.to_year_auto_year', { year: defaultToYear }) : t('money_s3.to_year_auto') }}</option>
+              <option v-for="y in toYearOptions" :key="y.dir" :value="y.fiscal_year">{{ migrationYearLabel(y.fiscal_year as number, y, locale) }}</option>
+            </select>
           </label>
-        </div>
+          <p class="mb-5 text-sm text-neutral-500">{{ t('money_s3.to_year_hint') }}</p>
+          <label class="mb-5 flex cursor-pointer items-start gap-3">
+            <input v-model="openingOnlyNext" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" data-testid="opening-only-next" />
+            <span class="text-sm"><span class="font-medium">{{ t('money_s3.opening_only_next') }}</span><br /><span class="text-neutral-500">{{ t('money_s3.opening_only_next_hint') }}</span></span>
+          </label>
+        </template>
+
+        <template v-if="!taxRecords">
+          <h3 class="mb-1 text-sm font-semibold uppercase tracking-wide text-neutral-500">{{ t('money_s3.reports_title') }}</h3>
+          <p class="mb-3 text-sm text-neutral-500">{{ t('money_s3.reports_hint') }}</p>
+          <div class="flex flex-wrap gap-3">
+            <label v-for="y in agenda.years.filter(y => y.fiscal_year !== null)" :key="y.dir"
+              class="inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-sm whitespace-nowrap"
+              :class="upload?.reports.includes(y.fiscal_year as number) ? 'border-success-500/40 bg-success-50 text-success-600' : 'border-neutral-300 text-neutral-700 hover:bg-neutral-50'">
+              <input type="file" accept=".csv,.txt" class="hidden" :disabled="reportBusy !== null" @change="attachReport(y.fiscal_year as number, $event)" />
+              {{ upload?.reports.includes(y.fiscal_year as number) ? t('money_s3.report_ready', { year: migrationYearLabel(y.fiscal_year as number, y, locale) }) : t('money_s3.report_upload', { year: migrationYearLabel(y.fiscal_year as number, y, locale) }) }}
+            </label>
+          </div>
+        </template>
       </template>
 
       <template v-else-if="currentStep === 3">
@@ -445,6 +341,7 @@ onBeforeUnmount(() => {
         <ImportJobProgress v-if="jobRunning" :job="job" :percent="null" :cancelling="false" :show-cancel="false"
           counts-key="money_s3.job_counts" background-hint-key="money_s3.background_hint" running-key="money_s3.dry_run_running" />
         <MoneyS3Protocol v-if="run && run.mode === 'dry_run'" :run="run" />
+        <MigrationDifferences v-if="differencesAcceptable && !jobRunning" v-model="acceptDifferences" :differences="differences" prefix="money_s3" />
       </template>
 
       <template v-else>
@@ -457,6 +354,9 @@ onBeforeUnmount(() => {
           <input v-model="confirmIco" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" data-testid="confirm-ico" />
           <span class="text-sm text-warning-700">{{ t('money_s3.ico_confirm') }}</span>
         </label>
+        <p v-if="!importDone && !jobRunning && !dryRunPassed && acceptDifferences" class="my-4 rounded-lg border border-warning-500/30 bg-warning-50 px-3 py-2 text-sm text-warning-700" data-testid="money-s3-accepting-differences">
+          {{ t('money_s3.differences.import_note', { count: differences.length }) }}
+        </p>
         <p v-if="!importDone && !jobRunning && missingRights.length" class="my-4 rounded-lg border border-danger-500/30 bg-danger-50 px-3 py-2 text-sm text-danger-600">
           {{ t('money_s3.rights_missing', { rights: missingRights.join(', ') }) }}
         </p>
@@ -473,16 +373,27 @@ onBeforeUnmount(() => {
       <h2 class="border-b border-neutral-200 px-4 py-3 text-lg font-semibold">{{ t('money_s3.history_title') }}</h2>
       <p v-if="!runs.length" class="px-4 py-3 text-sm text-neutral-500">{{ t('money_s3.history_empty') }}</p>
       <div class="divide-y divide-neutral-100">
-        <button v-for="item in runs" :key="item.id" type="button" class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-left hover:bg-neutral-50" @click="showRun(item)">
-          <span><strong>#{{ item.id }} · {{ t(`money_s3.mode.${item.mode}`) }}</strong><span class="ml-2 text-xs text-neutral-500">{{ item.agenda_name }} · {{ item.created_at }}</span></span>
-          <span class="rounded-full px-2.5 py-1 text-xs font-medium"
-            :class="item.status === 'completed' ? 'bg-success-50 text-success-600' : item.status === 'failed' ? 'bg-danger-50 text-danger-600' : item.status === 'completed_with_warnings' ? 'bg-warning-50 text-warning-700' : 'bg-neutral-100 text-neutral-600'">{{ t(`money_s3.status.${item.status}`) }}</span>
-        </button>
+        <div v-for="item in runs" :key="item.id" class="flex items-center gap-2 pr-3 hover:bg-neutral-50">
+          <button type="button" class="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-left" @click="showRun(item)">
+            <span><strong>#{{ item.id }} · {{ t(`money_s3.mode.${item.mode}`) }}</strong><span class="ml-2 text-xs text-neutral-500">{{ item.agenda_name }} · {{ item.created_at }}</span></span>
+            <span class="rounded-full px-2.5 py-1 text-xs font-medium"
+              :class="item.status === 'completed' ? 'bg-success-50 text-success-600' : item.status === 'failed' ? 'bg-danger-50 text-danger-600' : item.status === 'completed_with_warnings' ? 'bg-warning-50 text-warning-700' : 'bg-neutral-100 text-neutral-600'">{{ t(`money_s3.status.${item.status}`) }}</span>
+          </button>
+          <button v-if="item.mode === 'dry_run' && item.status !== 'running' && canWrite" type="button"
+            class="shrink-0 rounded p-1.5 text-neutral-400 hover:bg-danger-50 hover:text-danger-600 disabled:opacity-40"
+            :title="t('money_s3.run_delete')" :aria-label="t('money_s3.run_delete')" :disabled="deletingRun === item.id"
+            :data-testid="`money-s3-run-delete-${item.id}`" @click="deleteRun(item)">
+            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+          </button>
+        </div>
       </div>
     </section>
 
     <section v-if="run && currentStep !== 3 && currentStep !== 4" class="rounded-lg border border-neutral-200 bg-surface p-5 shadow-sm">
       <MoneyS3Protocol :run="run" />
     </section>
+
+    <CompanyProfileBox variant="migration" />
+    </template>
   </div>
 </template>

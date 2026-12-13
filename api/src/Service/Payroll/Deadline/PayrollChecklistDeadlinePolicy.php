@@ -44,8 +44,8 @@ use MyInvoice\Service\Payroll\Submission\Registration\PayrollEmployeeRegistratio
  *
  * Kde se lhůta odvodit nedá, vrací se `dueOn = null` a `not_derived` —
  * NIKDY dohadované datum. Týká se to potvrzení o zdanitelných příjmech
- * (§ 38j odst. 3 ZDP: do 10 dnů od ŽÁDOSTI zaměstnance, kterou aplikace
- * neeviduje), interních kontrol a starých vztahů před účinností pravidel.
+ * (§ 38j odst. 3 ZDP: do 10 dnů od ŽÁDOSTI zaměstnance — dokud účetní den
+ * žádosti nezapíše, viz {@see self::taxableIncomeConfirmationOnRequest()}), interních kontrol a starých vztahů před účinností pravidel.
  *
  * ## Položky, které se vůbec nezakládají
  *
@@ -61,11 +61,32 @@ final class PayrollChecklistDeadlinePolicy
     /** § 38k odst. 4 zákona č. 586/1992 Sb. — do 30 dnů po vstupu do zaměstnání. */
     private const TAX_DECLARATION_DAYS = 30;
 
-    /** REGZEC A2–A8: do 8 dnů od rozhodné skutečnosti (zák. č. 323/2025 Sb.). */
+    /**
+     * § 38j odst. 3 zákona č. 586/1992 Sb.: „Na žádost poplatníka je plátce daně
+     * povinen … vystavit nejpozději do deseti dnů od podání žádosti doklad
+     * o souhrnných údajích uvedených ve mzdovém listě." Ověřeno proti úplnému
+     * znění 26. 9. 2026 — jiná lhůta (např. pevné datum v únoru) v zákoně není.
+     */
+    public const TAXABLE_INCOME_CONFIRMATION_DAYS = 10;
+
+    /** Položka checklistu, jejíž lhůta běží od žádosti zaměstnance. */
+    public const TAXABLE_INCOME_CONFIRMATION_ITEM = 'taxable_income_confirmation';
+
+    /**
+     * REGZEC A2–A8: do 8 dnů od rozhodné skutečnosti — odhlášení § 19 odst. 6
+     * písm. a), změna § 19 odst. 5 zák. č. 323/2025 Sb.
+     */
     private const REGISTRATION_FOLLOW_UP_DAYS = 8;
 
     /** Navazující hlášení ČSSZ modul odvozuje až od účinnosti REGZEC. */
     private const REGISTRATION_FOLLOW_UP_FROM = '2026-04-01';
+
+    /** § 295 odst. 2 zákona č. 99/1963 Sb. — „do jednoho týdne". */
+    private const ENFORCEMENT_NOTICE_DAYS = 7;
+    private const RULESET_ENFORCEMENT_NOTICE =
+        'cz-payroll-checklist-deadlines.enforcement-notice.v1';
+    private const SOURCE_ENFORCEMENT_NOTICE =
+        '§ 295 odst. 2 zákona č. 99/1963 Sb. (oznámení soudu / exekutorovi do jednoho týdne)';
 
     private const RULESET_CONTRACT = 'cz-payroll-checklist-deadlines.contract.v1';
     private const RULESET_TAX_DECLARATION =
@@ -143,14 +164,50 @@ final class PayrollChecklistDeadlinePolicy
             'social_jmhz_change', 'social_jmhz_deregistration' =>
                 $this->registrationFollowUp($itemKey, $eventOn),
             'eldp_submission' => $this->eldpSubmission($itemKey, $eventOn),
+            // § 295 odst. 2 o. s. ř.: plátce mzdy oznámí soudu (exekutorovi)
+            // do jednoho týdne, že u něj povinný přestal pracovat. Znění
+            // ověřené proti zákonu č. 99/1963 Sb. (zakonyprolidi.cz, 9/2026).
+            'enforcement_insolvency_review' => $this->shifted(
+                $itemKey,
+                $eventOn,
+                self::ENFORCEMENT_NOTICE_DAYS,
+                self::RULESET_ENFORCEMENT_NOTICE,
+                self::SOURCE_ENFORCEMENT_NOTICE,
+                'statute_verified',
+            ),
             'taxable_income_confirmation' => $this->notDerived(
                 $itemKey,
                 'Vydává se na žádost zaměstnance do 10 dnů od jejího podání '
-                . '(§ 38j odst. 3 zákona č. 586/1992 Sb.). Den žádosti '
-                . 'aplikace neeviduje, proto se termín neodvozuje.',
+                . '(§ 38j odst. 3 zákona č. 586/1992 Sb.). Termín vznikne, '
+                . 'až u položky zapíšete den žádosti.',
             ),
             default => $this->notDerived($itemKey, null),
         };
+    }
+
+    /**
+     * Lhůta potvrzení o zdanitelných příjmech, jakmile je známý den žádosti.
+     *
+     * Bez dne žádosti termín neexistuje ({@see self::forItem()} vrací
+     * `not_derived`); jakmile ho účetní zapíše, běží deset kalendářních dnů.
+     */
+    public function taxableIncomeConfirmationOnRequest(string $requestedOn): PayrollChecklistDeadline
+    {
+        $requested = \DateTimeImmutable::createFromFormat('!Y-m-d', $requestedOn);
+        if ($requested === false || $requested->format('Y-m-d') !== $requestedOn) {
+            throw new \InvalidArgumentException('Den žádosti o potvrzení musí být datum RRRR-MM-DD.');
+        }
+
+        return new PayrollChecklistDeadline(
+            self::TAXABLE_INCOME_CONFIRMATION_ITEM,
+            $requested
+                ->modify('+' . self::TAXABLE_INCOME_CONFIRMATION_DAYS . ' days')
+                ->format('Y-m-d'),
+            self::RULESET_CONTRACT,
+            '§ 38j odst. 3 zákona č. 586/1992 Sb. — do 10 dnů od žádosti ze dne '
+                . $requested->format('j. n. Y'),
+            'statute_verified',
+        );
     }
 
     private function healthNotification(
@@ -187,9 +244,12 @@ final class PayrollChecklistDeadlinePolicy
         try {
             $window = $this->registration->forEmploymentStart($eventOn);
         } catch (\Throwable) {
-            // Nástup před 1. 7. 2026 registrační povinnost zaměstnance nezná;
-            // dohadovat pro něj termín by znamenalo hlásit zpoždění, které
-            // podle tehdejšího práva nenastalo.
+            $window = null;
+        }
+        // Nástup před 1. 7. 2026: přihláška REGZEC jde podat (a podání ji
+        // vede jako opožděnou), termín checklistu se ale neodvozuje — hlásit
+        // zpoždění podle tehdejšího práva by bylo vymyšlené.
+        if ($window === null || !$window->derived) {
             return $this->notDerived(
                 $itemKey,
                 'Registrační povinnost u zaměstnance je účinná od 1. 7. 2026; '

@@ -51,7 +51,7 @@ final class OssFilingArchiveTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db             = $c->get(Connection::class);
             $this->ledger         = $c->get(OssLedgerService::class);
             $this->snapshot       = $c->get(OssFilingSnapshot::class);
@@ -138,6 +138,7 @@ final class OssFilingArchiveTest extends TestCase
     {
         $this->requireEcbSchema();
         $this->seedEcbDay('2099-03-31', 25.0);
+        $this->seedCnbDay('2099-02-10', 28.0);
         $this->ossSale($this->euConsumer('PL'), '2099-02-10', 25_000.0, 23.0, currencyId: $this->czkId);
         [$submissionId, $preview] = $this->archive(2099, 1);
         $this->evidence->capture($this->supplierId, $submissionId, 2099, 1, $preview, $this->userId);
@@ -181,6 +182,7 @@ final class OssFilingArchiveTest extends TestCase
     {
         $this->requireEcbSchema();
         $this->seedEcbDay('2099-03-31', 25.0);
+        $this->seedCnbDay('2099-02-10', 28.0);
         $this->ossSale($this->euConsumer('PL'), '2099-02-10', 25_000.0, 23.0, currencyId: $this->czkId);
         [$submissionId, $preview] = $this->archive(2099, 1);
         $this->evidence->capture($this->supplierId, $submissionId, 2099, 1, $preview, $this->userId);
@@ -191,6 +193,31 @@ final class OssFilingArchiveTest extends TestCase
         self::assertEqualsWithDelta(0.04, $rates['CZK']['rate'], 0.000001);
         self::assertSame('2099-03-31', $rates['CZK']['rate_date']);
         self::assertArrayNotHasKey('EUR', $rates, 'Měna podání sama sebe nepřepočítává.');
+    }
+
+    /**
+     * Bod 63c(1)(h) jsou přijaté platby. Zápočet dobropisu platbou není: jen snižuje
+     * tutéž pohledávku a OSS ho vykazuje opravou základu dobropisem, ne úhradou.
+     */
+    public function testCreditNoteOffsetIsNotRecordedAsReceivedPayment(): void
+    {
+        $invoiceId = $this->ossSale($this->euConsumer('PL'), '2099-02-10', 1000.0, 23.0);
+        $insert = $this->db->pdo()->prepare(
+            "INSERT INTO invoice_payments (supplier_id, invoice_id, paid_on, amount, currency, source)
+             VALUES (?, ?, ?, ?, 'EUR', ?)"
+        );
+        $insert->execute([$this->supplierId, $invoiceId, '2099-02-20', 230.0, 'credit_note']);
+        $insert->execute([$this->supplierId, $invoiceId, '2099-03-01', 1000.0, 'bank']);
+
+        [$submissionId, $preview] = $this->archive(2099, 1);
+        $this->evidence->capture($this->supplierId, $submissionId, 2099, 1, $preview, $this->userId);
+
+        $r = $this->evidence->records($this->supplierId, 2099, 1)['records'][0];
+        self::assertEquals(
+            [['paid_on' => '2099-03-01', 'amount' => 1000.0, 'currency' => 'EUR']],
+            $r['payments'],
+            'zápočet dobropisu není přijatá platba',
+        );
     }
 
     /** Evidence je write-once — trigger migrace 1300 odmítne UPDATE i DELETE. */
@@ -496,6 +523,14 @@ final class OssFilingArchiveTest extends TestCase
             'INSERT INTO ecb_exchange_rate_days (rate_date, published) VALUES (?, 1)
              ON DUPLICATE KEY UPDATE published = VALUES(published)'
         )->execute([$date]);
+    }
+
+    private function seedCnbDay(string $date, float $czkPerEur): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO exchange_rates (rate_date, currency_code, rate) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE rate = VALUES(rate)'
+        )->execute([$date, 'EUR', $czkPerEur]);
     }
 
     /** OSS prodej — bez `currencyId` v EUR, tedy v měně podání a bez přepočtu. */

@@ -8,10 +8,14 @@ use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ExpenseClassificationRuleRepository;
+use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\Expense\ExpenseClassificationService;
 use MyInvoice\Service\Accounting\Expense\ExpenseKind;
+use MyInvoice\Service\Accounting\Expense\ExpenseRuleText;
 use MyInvoice\Service\Accounting\Expense\RecurringPrepaidSuggestionService;
+use MyInvoice\Service\Accounting\Expense\SupplierPostingHistory;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -38,12 +42,14 @@ final class ExpenseClassificationRuleAction
         private readonly Connection $db,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly SupplierPostingHistory $history,
+        private readonly PostingRuleRepository $postingRules,
     ) {}
 
     public function list(Request $request, Response $response): Response
     {
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $q = $request->getQueryParams();
         $kind = ExpenseKind::tryFromNullable(self::nn($q['expense_kind'] ?? null))?->value;
         $active = array_key_exists('active', $q) && $q['active'] !== ''
@@ -63,7 +69,7 @@ final class ExpenseClassificationRuleAction
     public function get(Request $request, Response $response, array $args): Response
     {
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $rule = $this->rules->find($supplierId, (int) $args['id']);
         return $rule === null
             ? Json::error($response, 'not_found', 'Pravidlo nenalezeno.', 404)
@@ -74,7 +80,7 @@ final class ExpenseClassificationRuleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $body = (array) ($request->getParsedBody() ?? []);
         try {
             $data = $this->normalizeRule($supplierId, $body);
@@ -90,7 +96,7 @@ final class ExpenseClassificationRuleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         $existing = $this->rules->find($supplierId, $id);
         if ($existing === null) {
@@ -110,7 +116,7 @@ final class ExpenseClassificationRuleAction
     {
         if (!$this->requireWrite($request, $response, $err)) return $err;
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         if (!$this->rules->delete($supplierId, $id)) {
             return Json::error($response, 'not_found', 'Pravidlo nenalezeno.', 404);
@@ -123,7 +129,7 @@ final class ExpenseClassificationRuleAction
     public function suggestions(Request $request, Response $response, array $args): Response
     {
         $supplierId = $this->currentSupplierId($request);
-        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+        if (!$this->requireAccountingMode($this->db, $supplierId, $response, $err)) return $err;
         $id = (int) $args['id'];
         if (!$this->ownsPurchaseInvoice($supplierId, $id)) {
             return Json::error($response, 'not_found', 'Doklad nenalezen.', 404);
@@ -137,6 +143,9 @@ final class ExpenseClassificationRuleAction
             'purchase_invoice_id' => $id,
             'items' => (object) $suggestions,
             'recurring_prepaid' => (object) $recurring,
+            'vendor_history' => $this->vendorHistory($supplierId, $id),
+            'default_account_code' => (string) ($this->postingRules->effectiveMap($supplierId)[ExpenseKind::Service->ruleKey()]['debit_account_code']
+                ?? ExpenseKind::Service->fallbackAccount()),
         ]);
     }
 
@@ -153,8 +162,8 @@ final class ExpenseClassificationRuleAction
             throw $this->err('invalid_expense_kind', 'Neplatný druh výdaje.');
         }
         $vendorClientId = $this->assertVendor($supplierId, $body['vendor_client_id'] ?? null);
-        $vendorName = self::nn($body['vendor_name_contains'] ?? null);
-        $description = self::nn($body['description_contains'] ?? null);
+        $vendorName = ExpenseRuleText::normalize('vendor_name_contains', $body['vendor_name_contains'] ?? null);
+        $description = ExpenseRuleText::normalize('description_contains', $body['description_contains'] ?? null);
         // Cenové rozpětí samo nematchuje (viz chk_ecr_criteria v 1093) — pravidlo bez
         // dodavatele i textu by chytalo všechno v pásmu.
         if ($vendorClientId === null && $vendorName === null && $description === null) {
@@ -162,8 +171,12 @@ final class ExpenseClassificationRuleAction
         }
         $band = $this->assertBand($body['amount_min'] ?? null, $body['amount_max'] ?? null);
 
+        $recurringPrepaid = array_key_exists('recurring_prepaid', $body)
+            && (bool) filter_var($body['recurring_prepaid'], FILTER_VALIDATE_BOOLEAN);
+        $this->assertTaxEvidenceFields($supplierId, $body['target_account_code'] ?? null, $recurringPrepaid);
+
         return [
-            'name' => self::nn($body['name'] ?? null) ?? 'Pravidlo',
+            'name' => ExpenseRuleText::normalize('name', $body['name'] ?? null) ?? 'Pravidlo',
             'vendor_client_id' => $vendorClientId,
             'vendor_name_contains' => $vendorName,
             'description_contains' => $description,
@@ -171,9 +184,8 @@ final class ExpenseClassificationRuleAction
             'amount_max' => $band[1],
             'expense_kind' => $kind->value,
             'target_account_code' => $this->assertTargetAccount($supplierId, $body['target_account_code'] ?? null),
-            'recurring_prepaid' => array_key_exists('recurring_prepaid', $body)
-                ? (bool) filter_var($body['recurring_prepaid'], FILTER_VALIDATE_BOOLEAN)
-                : false,
+            'tax_deductible' => self::taxDeductible($body['tax_deductible'] ?? null),
+            'recurring_prepaid' => $recurringPrepaid,
             'application_mode' => ($body['application_mode'] ?? 'auto') === 'suggest' ? 'suggest' : 'auto',
             'priority' => $this->assertPriority($body['priority'] ?? 100),
             'is_active' => array_key_exists('is_active', $body)
@@ -191,7 +203,7 @@ final class ExpenseClassificationRuleAction
     {
         $fields = [];
         if (array_key_exists('name', $body)) {
-            $fields['name'] = self::nn($body['name']) ?? 'Pravidlo';
+            $fields['name'] = ExpenseRuleText::normalize('name', $body['name']) ?? 'Pravidlo';
         }
         if (array_key_exists('is_active', $body)) {
             $fields['is_active'] = (bool) filter_var($body['is_active'], FILTER_VALIDATE_BOOLEAN);
@@ -204,10 +216,15 @@ final class ExpenseClassificationRuleAction
             $fields['expense_kind'] = $kind->value;
         }
         if (array_key_exists('target_account_code', $body)) {
+            $this->assertTaxEvidenceFields($supplierId, $body['target_account_code'], false);
             $fields['target_account_code'] = $this->assertTargetAccount($supplierId, $body['target_account_code']);
         }
         if (array_key_exists('recurring_prepaid', $body)) {
             $fields['recurring_prepaid'] = (bool) filter_var($body['recurring_prepaid'], FILTER_VALIDATE_BOOLEAN);
+            $this->assertTaxEvidenceFields($supplierId, null, $fields['recurring_prepaid']);
+        }
+        if (array_key_exists('tax_deductible', $body)) {
+            $fields['tax_deductible'] = self::taxDeductible($body['tax_deductible']);
         }
         if (array_key_exists('application_mode', $body)) {
             $fields['application_mode'] = $body['application_mode'] === 'suggest' ? 'suggest' : 'auto';
@@ -220,7 +237,7 @@ final class ExpenseClassificationRuleAction
         }
         foreach (['vendor_name_contains', 'description_contains'] as $key) {
             if (array_key_exists($key, $body)) {
-                $fields[$key] = self::nn($body[$key]);
+                $fields[$key] = ExpenseRuleText::normalize($key, $body[$key]);
             }
         }
         // Kritéria se validují proti VÝSLEDNÉMU stavu, ne proti tělu: vynulování jediného
@@ -247,28 +264,17 @@ final class ExpenseClassificationRuleAction
      * Účet, na který pravidlo cílí adresně (NULL = odvodí se z druhu výdaje).
      *
      * Ověřuje se TADY, ne až při účtování: neplatný účet v pravidle by se projevil až
-     * `unknown_account` u nic netušícího uživatele nad cizím dokladem. Zakázané prefixy
-     * jsou shodné s `PostingService::validatePurchaseDebitOverride` — saldokonta, DPH,
-     * banka ani pokladna nákladem přijaté faktury nejsou.
+     * `unknown_account` u nic netušícího uživatele nad cizím dokladem. Rozsah účtů je
+     * stejný jako u pravidel výnosů ({@see ProductPostingDefaults::validateDocumentItemAccount()}):
+     * i rozvahový účet (131, 395, 042), jen ne saldokontní, daňový ani peněžní.
      */
     private function assertTargetAccount(int $supplierId, mixed $value): ?string
     {
-        $code = self::nn($value);
-        if ($code === null) {
-            return null;
+        try {
+            return (new ProductPostingDefaults($this->db))->validateDocumentItemAccount($supplierId, self::nn($value));
+        } catch (\InvalidArgumentException $e) {
+            throw $this->err('invalid_target_account', $e->getMessage());
         }
-        if (preg_match('/^(?:311|321|314|324|325|33|34|221|211)/', $code) === 1) {
-            throw $this->err('invalid_target_account', 'Tento účet nelze použít jako náklad přijaté faktury.');
-        }
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT is_active FROM chart_of_accounts WHERE supplier_id = ? AND account_code = ?'
-        );
-        $stmt->execute([$supplierId, $code]);
-        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
-        if ($row === false || !(bool) $row['is_active']) {
-            throw $this->err('invalid_target_account', 'Účet není aktivní v účtové osnově firmy.');
-        }
-        return $code;
     }
 
     private function assertVendor(int $supplierId, mixed $value): ?int
@@ -306,6 +312,55 @@ final class ExpenseClassificationRuleAction
             throw $this->err('invalid_priority', 'Priorita musí být v rozsahu 0 až 999.');
         }
         return $priority;
+    }
+
+    /**
+     * Daňová evidence nemá účtovou osnovu ani časové rozlišení: cílový účet ani roční
+     * předplatné (381) pravidlo v ní nastavit nemůže, rozhoduje druh výdaje a uznatelnost.
+     */
+    private function assertTaxEvidenceFields(int $supplierId, mixed $targetAccount, bool $recurringPrepaid): void
+    {
+        if (!$this->isTaxEvidence($supplierId)) {
+            return;
+        }
+        if (self::nn($targetAccount) !== null) {
+            throw $this->err('target_account_tax_evidence', 'V daňové evidenci pravidlo účet nenastavuje, určuje jen druh a daňovou uznatelnost výdaje.');
+        }
+        if ($recurringPrepaid) {
+            throw $this->err('recurring_prepaid_tax_evidence', 'Časové rozlišení ročního předplatného se v daňové evidenci nevede.');
+        }
+    }
+
+    private function isTaxEvidence(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT accounting_mode FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return $stmt->fetchColumn() === 'tax_evidence';
+    }
+
+    /** NULL / '' = pravidlo uznatelnost nemění; jinak daňový (true) nebo nedaňový (false) výdaj. */
+    private static function taxDeductible(mixed $value): ?bool
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        return (bool) filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /** @return array<string,mixed>|null */
+    private function vendorHistory(int $supplierId, int $id): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT vendor_id, COALESCE(tax_date, issue_date) dt FROM purchase_invoices
+              WHERE id = ? AND supplier_id = ? AND document_kind = "invoice" AND COALESCE(is_fixed_asset, 0) = 0'
+        );
+        $stmt->execute([$id, $supplierId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if (!is_array($row) || (int) ($row['vendor_id'] ?? 0) <= 0) {
+            return null;
+        }
+        $date = $row['dt'] !== null ? (string) $row['dt'] : null;
+        return $this->history->forVendor($supplierId, (int) $row['vendor_id'], $date, $id);
     }
 
     private function ownsPurchaseInvoice(int $supplierId, int $id): bool

@@ -20,8 +20,9 @@ import {
   type PayrollInsuranceStep,
   type PayrollSocialBreakdown,
 } from '@/api/payrollInsurance'
-import { btnOutlineSm } from '@/components/ui/buttonStyles'
+import { btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import PayrollPersonPicker from '@/components/payroll/PayrollPersonPicker.vue'
+import { formatDate } from '@/composables/useFormat'
 
 const props = withDefaults(defineProps<{
   revisionId: number | null
@@ -75,11 +76,38 @@ const healthRateReconstructed = computed(() =>
   health.value?.contribution.rate_source === 'reconstructed',
 )
 
+/**
+ * Jednatel nebo společník (všechny vztahy osoby jsou orgánem společnosti):
+ * dopočet do minima je u nich běžný a vědomý stav, ne chyba k řešení. Výpočet
+ * se nemění, box se jen ukáže jako informace a „Proč" se sbalí.
+ */
+const topUpAsInformation = computed(() => {
+  const relationships = health.value?.relationships ?? []
+  return relationships.length > 0
+    && relationships.every(relationship => relationship.kind === 'corporate_body')
+})
+
 /** Rozdělení pojistného zaměstnavatele na osobu — alokace, ne zákonná částka. */
 const employerAllocation = computed(() => social.value?.employer.allocation ?? null)
 
 /** Rozpad firemního pojistného po písmenech § 5a odst. 1 — a), b), c). */
 const employerCategories = computed(() => social.value?.employer.categories ?? [])
+
+/**
+ * Proklik na výjimky z minima na kartě osoby týmž povelem `?panel=&field=`,
+ * jakým vedou ostatní hlášky na kartu (PeopleList.focusPanel doskočí
+ * a sekci rozbalí).
+ */
+function minimumExemptionTarget(employeeId: number) {
+  return {
+    name: 'payroll-people',
+    query: {
+      person: String(employeeId),
+      panel: 'statutory_evidence',
+      field: 'statutory.health_minimum_reductions',
+    },
+  }
+}
 
 function personLabel(person: PayrollRunResultPerson): string {
   return props.personNames[person.employee_id]
@@ -91,6 +119,14 @@ function money(value: number | null | undefined): string {
     style: 'currency',
     currency: 'CZK',
   }).format((value ?? 0) / 100)
+}
+
+/** Den `RRRR-MM-DD` v jazyce aplikace; poledne kvůli posunu časového pásma. */
+function day(iso: string): string {
+  const date = new Date(`${iso}T12:00:00`)
+  return Number.isNaN(date.getTime())
+    ? iso
+    : new Intl.DateTimeFormat(locale.value, { dateStyle: 'medium' }).format(date)
 }
 
 function moneyOrUnknown(value: number | null | undefined): string {
@@ -146,6 +182,8 @@ const PARTICIPATION_REASON_KEYS = new Set([
   'dpc_group_below_threshold',
   'dpp_group_negative_income_requires_period_revision',
   'dependent_income_relationship',
+  'association_member_counting_income_met',
+  'association_member_below_counting_income',
   'manual_review',
 ])
 
@@ -277,7 +315,7 @@ watch(
           <p class="text-sm text-neutral-600">
             {{ t('payroll.runs.insurance.ruleset_note', {
               id: social.ruleset_id,
-              date: social.calculation_date,
+              date: formatDate(social.calculation_date),
             }) }}
           </p>
 
@@ -317,14 +355,24 @@ watch(
           <dl class="space-y-2 text-sm">
             <div class="flex flex-wrap justify-between gap-2 border-b border-neutral-100 pb-2">
               <dt class="text-neutral-600">{{ t('payroll.runs.insurance.employee_rate') }}</dt>
-              <dd class="text-right font-medium tabular-nums" data-testid="social-employee-step">
+              <dd v-if="social.employee.contribution_step || !(social.employee.relationships ?? []).length" class="text-right font-medium tabular-nums" data-testid="social-employee-step">
                 {{ social.employee.contribution_step
                   ? stepSentence(social.employee.contribution_step, social.employee.before_discount_minor)
                   : t('payroll.runs.insurance.step_not_recorded') }}
               </dd>
+              <dd v-else class="min-w-0 text-right text-sm" data-testid="social-employee-relationship-steps">
+                <span class="block text-xs text-neutral-500">{{ t('payroll.runs.insurance.employee_per_relationship') }}</span>
+                <span
+                  v-for="relationship in (social.employee.relationships ?? []).filter(row => row.contribution_step !== null)"
+                  :key="relationship.relationship_id"
+                  class="block font-medium tabular-nums"
+                >
+                  {{ stepSentence(relationship.contribution_step!, relationship.before_discount_minor) }}
+                </span>
+              </dd>
             </div>
             <div
-              v-if="social.employee.discount_step"
+              v-if="social.employee.discount_step || (social.employee.working_pensioner_discount_minor ?? 0) > 0"
               class="flex flex-wrap justify-between gap-2 border-b border-neutral-100 pb-2"
             >
               <dt class="text-neutral-600">{{ t('payroll.runs.insurance.working_pensioner_discount') }}</dt>
@@ -507,7 +555,7 @@ watch(
           <p class="text-sm text-neutral-600">
             {{ t('payroll.runs.insurance.ruleset_note', {
               id: health.ruleset_id,
-              date: health.calculation_date,
+              date: formatDate(health.calculation_date),
             }) }}
           </p>
 
@@ -596,7 +644,11 @@ watch(
 
           <div
             v-if="health.minimum.top_up_applied"
-            class="rounded-lg border border-payroll-200 bg-payroll-50 p-3 text-sm text-payroll-900"
+            class="rounded-lg border p-3 text-sm"
+            :class="topUpAsInformation
+              ? 'border-neutral-200 bg-neutral-50 text-neutral-800'
+              : 'border-payroll-200 bg-payroll-50 text-payroll-900'"
+            :data-tone="topUpAsInformation ? 'info' : 'warning'"
             data-testid="health-minimum-top-up"
           >
             <p class="font-medium">{{ t('payroll.runs.insurance.health_top_up_title') }}</p>
@@ -640,6 +692,51 @@ watch(
                 statutory: money(health.minimum.statutory_monthly_minor),
               }) }}
             </p>
+            <!--
+              Doplatek do minima zaskočí hlavně u jednatele s nízkou odměnou:
+              jiné programy ho u orgánů společnosti často nepočítají. Zákon ho
+              ale ukládá každému zaměstnanci bez výjimky. A kde výjimka je,
+              musí jít zadat jedním kliknutím, ne hledáním po kartě osoby.
+            -->
+            <details v-if="topUpAsInformation" class="mt-2 text-xs" data-testid="health-top-up-why-toggle">
+              <summary class="cursor-pointer font-medium text-neutral-700">
+                {{ t('payroll.runs.insurance.health_top_up_why_toggle') }}
+              </summary>
+              <p class="mt-1 text-neutral-700" data-testid="health-top-up-why">
+                {{ t('payroll.runs.insurance.health_top_up_why_detail') }}
+              </p>
+            </details>
+            <p v-else class="mt-2 text-xs text-payroll-800" data-testid="health-top-up-why">
+              {{ t('payroll.runs.insurance.health_top_up_why') }}
+            </p>
+            <div class="mt-2 flex flex-wrap gap-2">
+              <RouterLink
+                v-if="selectedEmployeeId !== null"
+                :to="minimumExemptionTarget(selectedEmployeeId)"
+                :class="btnOutlineSm('primary')"
+                data-testid="health-top-up-exemption-link"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
+                {{ t('payroll.runs.insurance.health_top_up_exemption_link') }}
+              </RouterLink>
+            </div>
+          </div>
+
+          <div
+            v-if="health.minimum.reduction_evidence.length"
+            class="rounded-lg bg-neutral-50 p-3 text-sm text-neutral-700"
+            data-testid="health-minimum-reductions"
+          >
+            <p class="font-medium">{{ t('payroll.runs.insurance.health_minimum_reductions_title') }}</p>
+            <ul class="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+              <li v-for="reduction in health.minimum.reduction_evidence" :key="`${reduction.reason}-${reduction.from}-${reduction.evidence_reference}`">
+                {{ t('payroll.runs.insurance.health_minimum_reduction_line', {
+                  reason: t(`payroll.people.statutory_evidence.option.reason.${reduction.reason}`),
+                  from: day(reduction.from),
+                  to: day(reduction.to),
+                }) }}
+              </li>
+            </ul>
           </div>
 
           <div

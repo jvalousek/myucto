@@ -8,7 +8,10 @@ import { clientsApi, type Client } from '@/api/clients'
 import { codebooksApi, type Currency } from '@/api/codebooks'
 import { revenueCategoriesApi, type RevenueCategory } from '@/api/revenueCategories'
 import { useToast } from '@/composables/useToast'
+import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
+import BillingTemplateSelect from '@/components/work-reports/BillingTemplateSelect.vue'
+import EntityDimensionDefaults from '@/components/dimensions/EntityDimensionDefaults.vue'
 
 /**
  * V `embedded` módu komponenta nečte route a vrací výsledek přes `@created`.
@@ -30,8 +33,11 @@ const isEdit = computed(() =>
   !props.embedded && route.params.id !== undefined && route.params.id !== 'new'
 )
 const projectId = computed(() => (isEdit.value ? Number(route.params.id) : null))
+/** Výchozí dimenze se ukládají zvlášť, až po uložení zakázky (nová zakázka id ještě nemá). */
+const dimensionDefaults = ref<InstanceType<typeof EntityDimensionDefaults> | null>(null)
 const initialClientId = ref<number | null>(null)
 
+const auth = useAuthStore()
 const toast = useToast()
 const supplierStore = useSupplierStore()
 const client = ref<Client | null>(null)
@@ -50,6 +56,7 @@ const form = ref<ProjectPayload>({
   budget_total: null,
   budget_yearly: null,
   budget_monthly: null,
+  billing_template_id: null,
   hourly_rate: 1500,
   currency_id: 0,
   status: 'active',
@@ -109,7 +116,7 @@ const projectDuePreset = computed<ProjectDuePreset>({
 
 onMounted(async () => {
   currencies.value = await codebooksApi.currencies()
-  revenueCategories.value = await revenueCategoriesApi.list(false).catch(() => [] as RevenueCategory[])
+  if (!auth.isClientRole) revenueCategories.value = await revenueCategoriesApi.list(false).catch(() => [] as RevenueCategory[])
   if (form.value.currency_id === 0) {
     const def = currencies.value.find(c => c.is_default && c.code === 'CZK') || currencies.value[0]
     if (def) form.value.currency_id = def.id
@@ -118,7 +125,7 @@ onMounted(async () => {
   if (isEdit.value && projectId.value) {
     const p = await projectsApi.get(projectId.value)
     Object.assign(form.value, sanitize(p))
-    client.value = await clientsApi.get(p.client_id)
+    if (auth.canRead('clients')) client.value = await clientsApi.get(p.client_id)
     // Naplň billing inputy (usages null/prázdné = všechny typy zpráv)
     for (let i = 0; i < 3; i++) {
       const found = p.billing_emails.find((b) => b.position === ((i + 1) as 1 | 2 | 3))
@@ -161,6 +168,7 @@ function sanitize(p: Project): Partial<ProjectPayload> {
     budget_total: p.budget_total ?? null,
     budget_yearly: p.budget_yearly ?? null,
     budget_monthly: p.budget_monthly ?? null,
+    billing_template_id: p.billing_template_id ?? null,
     hourly_rate: p.hourly_rate,
     currency_id: p.currency_id,
     status: p.status,
@@ -188,8 +196,10 @@ async function submit() {
 
     if (isEdit.value && projectId.value) {
       const { client_id, ...rest } = form.value
+      if (auth.isClientRole) delete rest.default_revenue_category_id
       void client_id
       const updated = await projectsApi.update(projectId.value, rest)
+      await dimensionDefaults.value?.save(projectId.value)
       const revBackfilled = updated.revenue_category_backfilled ?? 0
       if (revBackfilled > 0) {
         toast.success(t('project.default_revenue_category_backfilled', { count: revBackfilled }))
@@ -197,7 +207,10 @@ async function submit() {
       if (props.embedded) { emit('created', updated); return }
       router.push(`/projects/${projectId.value}`)
     } else {
-      const created = await projectsApi.create(form.value)
+      const payload = { ...form.value }
+      if (auth.isClientRole) delete payload.default_revenue_category_id
+      const created = await projectsApi.create(payload)
+      await dimensionDefaults.value?.save(created.id)
       if (props.embedded) { emit('created', created); return }
       router.push(`/projects/${created.id}`)
     }
@@ -258,7 +271,7 @@ async function submit() {
           </div>
           <div>
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('project.currency') }}</label>
-            <select v-model.number="form.currency_id"
+            <select v-model.number="form.currency_id" @change="form.billing_template_id = null"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
               <option v-for="c in currencies" :key="c.id" :value="c.id">{{ c.label }}</option>
             </select>
@@ -348,6 +361,8 @@ async function submit() {
           </div>
         </div>
 
+        <BillingTemplateSelect v-model="form.billing_template_id" :currency="currencies.find(c => c.id === form.currency_id)?.code" />
+
         <!-- Schvalování výkazu zákazníkem -->
         <div class="border-t border-neutral-200 pt-4">
           <label class="flex items-start gap-3 cursor-pointer">
@@ -361,7 +376,7 @@ async function submit() {
         </div>
 
         <!-- Výchozí kategorie tržby zakázky (přednost před klientem) -->
-        <div>
+        <div v-if="!auth.isClientRole">
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('project.default_revenue_category') }}</label>
           <select v-model="form.default_revenue_category_id"
             class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
@@ -372,6 +387,8 @@ async function submit() {
           </select>
           <p class="text-xs text-neutral-500 mt-1">{{ t('project.default_revenue_category_hint') }}</p>
         </div>
+
+        <EntityDimensionDefaults v-if="!auth.isClientRole" ref="dimensionDefaults" entity="projects" :entity-id="projectId" />
 
         <div>
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('project.note') }}</label>

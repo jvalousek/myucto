@@ -53,7 +53,7 @@ final class OssReturnExchangeRateTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             $this->oss = $c->get(OssLedgerService::class);
         } catch (\Throwable $e) {
@@ -210,6 +210,21 @@ final class OssReturnExchangeRateTest extends TestCase
         $preview = $this->oss->preview($this->supplierId, self::YEAR, 2);
 
         self::assertSame(4000.0, $preview['summary']['total_base']);
+        self::assertSame(0, $preview['summary']['conversion_missing_count']);
+    }
+
+    public function testImportedForeignInvoiceKeepsSourceCzkInCzkOssReturn(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET oss_return_currency = 'CZK' WHERE id = ?")->execute([$this->supplierId]);
+        $invoiceId = $this->ossSale('2096-05-15', 100.0, currencyId: $this->eurId);
+        $pdo->prepare('UPDATE invoices SET exchange_rate = 25.12 WHERE id = ?')->execute([$invoiceId]);
+        $pdo->prepare('UPDATE invoice_items SET import_tax_base_czk = 2512.01, import_tax_vat_czk = 477.28 WHERE invoice_id = ?')
+            ->execute([$invoiceId]);
+
+        $preview = $this->oss->preview($this->supplierId, self::YEAR, 2);
+        self::assertSame(2512.01, $preview['summary']['total_base']);
+        self::assertSame(477.28, $preview['summary']['total_vat']);
         self::assertSame(0, $preview['summary']['conversion_missing_count']);
     }
 
@@ -387,6 +402,9 @@ final class OssReturnExchangeRateTest extends TestCase
     private function ossSale(string $taxDate, float $base, ?int $currencyId = null, string $invoiceType = 'invoice'): int
     {
         $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT IGNORE INTO exchange_rates (rate_date, currency_code, rate) VALUES (?, ?, ?)'
+        )->execute([$taxDate, 'EUR', 30.0]);
         $countryId = (int) ($pdo->query("SELECT id FROM countries WHERE UPPER(iso2) = 'DE' LIMIT 1")->fetchColumn() ?: 0);
         if ($countryId === 0) {
             self::markTestSkipped('Německo není v číselníku zemí.');

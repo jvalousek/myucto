@@ -7,10 +7,17 @@ import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { getCredential, webAuthnErrorKey } from '@/security/webauthn'
 import RecoveryCodesOnce from '@/components/security/RecoveryCodesOnce.vue'
+import TotpAppRecommendation from '@/components/security/TotpAppRecommendation.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { hasStrongProvider, takeSsoStepUpProof } from '@/security/oidc'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
 
 const { t } = useI18n()
 const toast = useToast()
 const auth = useAuthStore()
+// Volba ověření přes Microsoft jen tam, kde je silný poskytovatel zapnutý.
+const ssoStrongEnabled = computed(() => hasStrongProvider(auth.setupStatus?.sso_providers, 'entra'))
+const { passwordAllowed } = useSsoEnforcement()
 
 const status = ref<{ enabled: boolean } | null>(null)
 const recoveryCodes = ref<string[] | null>(null)
@@ -19,6 +26,9 @@ const code = ref('')
 const currentPassword = ref('')
 const busy = ref(false)
 const error = ref('')
+const recoveryRemaining = ref(0)
+const useRecovery = ref(false)
+const recoveryCode = ref('')
 
 // `/auth/totp/setup` teď vyžaduje čerstvé ověření — heslem, nebo (má-li
 // uživatel aspoň jednu passkey) step-up tokenem z passkey ceremonie. Bez toho
@@ -30,6 +40,13 @@ const hasPasskey = computed(() =>
 
 async function loadStatus() {
   status.value = await authApi.totpStatus()
+  // Záložní kód je cesta ven, když správce klíčů vrací neplatné ověření a nový
+  // klíč by skončil v témže správci. Nabízí se jen tomu, komu nějaký kód zbývá.
+  if (hasPasskey.value && !status.value.enabled) {
+    recoveryRemaining.value = await authApi.recoveryCodeStatus()
+      .then(s => s.remaining)
+      .catch(() => 0)
+  }
 }
 
 function applySetupError(e: any) {
@@ -52,13 +69,26 @@ function applySetupError(e: any) {
 
 async function startSetup() {
   error.value = ''
+  if (!hasPasskey.value && !passwordAllowed.value) {
+    error.value = t('sso.local_factor_setup_unavailable')
+    return
+  }
   if (!hasPasskey.value && !currentPassword.value) {
     error.value = t('mfa_setup.password_required')
     return
   }
+  if (hasPasskey.value && useRecovery.value && !recoveryCode.value.trim()) {
+    error.value = t('auth.recovery_hint')
+    return
+  }
   busy.value = true
   try {
-    if (hasPasskey.value) {
+    if (hasPasskey.value && useRecovery.value) {
+      const proof = await authApi.recoveryStepUp('totp.enable', recoveryCode.value.trim())
+      recoveryRemaining.value = proof.remaining
+      recoveryCode.value = ''
+      setup.value = await authApi.totpSetup({ step_up_token: proof.step_up_token })
+    } else if (hasPasskey.value) {
       const flow = await authApi.passkeyStepUpOptions('totp.enable')
       const credential = await getCredential(flow.public_key)
       const stepUpToken = await authApi.passkeyStepUpVerify(flow.flow_token, 'totp.enable', credential)
@@ -113,7 +143,28 @@ async function activate() {
   }
 }
 
-onMounted(loadStatus)
+/**
+ * Návrat z ověření přes Microsoft: secret se vydá rovnou. Server proof přijme jen
+ * od účtu s passkey; účet bez silného faktoru se prokazuje heslem.
+ */
+async function setupWithSsoProof(proof: string) {
+  busy.value = true
+  error.value = ''
+  try {
+    setup.value = await authApi.totpSetup({ step_up_token: proof })
+    toast.info(t('sso.step_up_done'))
+  } catch (e: any) {
+    applySetupError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(async () => {
+  const proof = takeSsoStepUpProof('totp.enable')
+  await loadStatus()
+  if (proof && status.value && !status.value.enabled) await setupWithSsoProof(proof)
+})
 </script>
 
 <template>
@@ -153,7 +204,10 @@ onMounted(loadStatus)
       <div v-if="status && !status.enabled && !setup" class="space-y-3">
         <!-- Bez passkey je heslo jediný způsob, jak čerstvě ověřit majitele
              účtu před vydáním TOTP secretu. -->
-        <div v-if="!hasPasskey">
+        <p v-if="!hasPasskey && !passwordAllowed" class="text-sm text-warning-700" data-test="totp-needs-passkey">
+          {{ t('sso.local_factor_setup_unavailable') }}
+        </p>
+        <div v-else-if="!hasPasskey">
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('auth.current_password') }}</label>
           <input
             v-model="currentPassword"
@@ -165,6 +219,19 @@ onMounted(loadStatus)
           />
         </div>
 
+        <div v-if="hasPasskey && useRecovery">
+          <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('auth.recovery_code') }}</label>
+          <input
+            v-model="recoveryCode"
+            type="text"
+            autocomplete="one-time-code"
+            data-test="totp-recovery-code"
+            class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono"
+            @keydown.enter="startSetup"
+          />
+          <p class="text-xs text-neutral-500 mt-1">{{ t('auth.recovery_hint') }}</p>
+        </div>
+
         <div v-if="error" class="rounded-md bg-danger-50 border border-danger-500/40 px-3 py-2 text-sm text-danger-500">
           {{ error }}
         </div>
@@ -172,15 +239,26 @@ onMounted(loadStatus)
         <button
           data-test="totp-start"
           @click="startSetup"
-          :disabled="busy"
+          :disabled="busy || (!hasPasskey && !passwordAllowed)"
           class="cursor-pointer h-10 px-4 bg-primary-600 hover:bg-primary-700 disabled:bg-neutral-300 text-white font-medium rounded-md"
         >
-          {{ busy ? '…' : (hasPasskey ? t('auth.totp_setup_verify_passkey_btn') : t('auth.totp_setup_btn')) }}
+          {{ busy ? '…' : (hasPasskey && !useRecovery ? t('auth.totp_setup_verify_passkey_btn') : t('auth.totp_setup_btn')) }}
         </button>
+        <button
+          v-if="hasPasskey && recoveryRemaining > 0"
+          type="button"
+          data-test="totp-toggle-recovery"
+          class="block text-sm text-primary-600 hover:underline"
+          @click="useRecovery = !useRecovery; recoveryCode = ''; error = ''"
+        >
+          {{ useRecovery ? t('passkeys.use_passkey_instead') : t('passkeys.use_recovery_instead') }}
+        </button>
+        <SsoStepUpOption v-if="ssoStrongEnabled" operation="totp.enable" :disabled="busy"
+          @verified="(proof: string) => setupWithSsoProof(proof)" />
       </div>
 
       <div v-if="setup" class="space-y-4 pt-2 border-t border-neutral-200">
-        <p class="text-sm text-neutral-700">{{ t('auth.totp_setup_step1') }}</p>
+        <TotpAppRecommendation />
         <div class="flex justify-center bg-neutral-50 rounded-md p-4">
           <img :src="setup.qr_data_uri" :alt="setup.uri" class="border border-neutral-200 rounded" />
         </div>

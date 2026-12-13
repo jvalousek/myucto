@@ -19,7 +19,7 @@
       <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;font-size:14px;color:#403B52;">
         <tr>
           <td style="padding:4px 0;color:#7A748C;width:42%;">Variabilní symbol</td>
-          <td style="padding:4px 0;font-family:monospace;font-weight:600;color:#15131D;">{{ invoice.varsymbol }}</td>
+          <td style="padding:4px 0;font-family:monospace;font-weight:600;color:#15131D;">{{ payment_varsymbol|default(invoice.varsymbol) }}</td>
         </tr>
         <tr>
           <td style="padding:4px 0;color:#7A748C;">Datum vystavení</td>
@@ -29,18 +29,38 @@
           <td style="padding:4px 0;color:#7A748C;">Splatnost</td>
           <td style="padding:4px 0;font-weight:600;">{{ invoice.due_date|date('j.n.Y') }}</td>
         </tr>
+        {% if refund_amount is defined and refund_amount is not null %}
+        <tr>
+          <td style="padding:8px 0 0;color:#7A748C;border-top:1px solid #E5E0F4;">{% if is_paid %}Vráceno{% else %}K vrácení{% endif %}</td>
+          <td style="padding:8px 0 0;border-top:1px solid #E5E0F4;font-size:18px;font-weight:700;color:{% if is_paid %}#2E7D32{% else %}{{ accent }}{% endif %};font-family:monospace;">
+            {{ refund_amount|number_format(2, ',', ' ') }} {{ invoice.currency }}{% if is_paid %} ✓{% endif %}
+          </td>
+        </tr>
+        {% else %}
         <tr>
           <td style="padding:8px 0 0;color:#7A748C;border-top:1px solid #E5E0F4;">{% if is_paid %}Uhrazeno{% else %}K úhradě{% endif %}</td>
           <td style="padding:8px 0 0;border-top:1px solid #E5E0F4;font-size:18px;font-weight:700;color:{% if is_paid %}#2E7D32{% else %}{{ accent }}{% endif %};font-family:monospace;">
-            {{ amount_to_pay|number_format(2, ',', ' ') }} {{ invoice.currency }}{% if is_paid %} ✓{% endif %}
+            {% if is_paid %}{{ paid_amount|number_format(2, ',', ' ') }} {{ invoice.currency }} ✓{% else %}{{ amount_to_pay|number_format(2, ',', ' ') }} {{ invoice.currency }}{% endif %}
           </td>
         </tr>
+        {% endif %}
       </table>
     </td>
   </tr>
 </table>
 
-{% if is_paid %}
+{% if refund_amount is defined and refund_amount is not null %}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:24px 0 8px;">
+  <tr>
+    <td style="padding:14px 18px;background:#E8F5E9;border-left:3px solid #2E7D32;border-radius:4px;font-size:14px;color:#1B5E20;">
+      {% if payment_method == 'cash' %}{% if is_paid %}Vyplaceno v hotovosti.{% else %}Částku vám vyplatíme v hotovosti.{% endif %}
+      {% elseif is_paid %}Částka vám byla vrácena převodem.
+      {% else %}Částku vám vrátíme převodem pod variabilním symbolem <strong>{{ payment_varsymbol|default(invoice.varsymbol) }}</strong>.
+      {% endif %}
+    </td>
+  </tr>
+</table>
+{% elseif is_paid %}
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:24px 0 8px;">
   <tr>
     <td style="padding:14px 18px;background:#E8F5E9;border-left:3px solid #2E7D32;border-radius:4px;font-size:14px;color:#1B5E20;">

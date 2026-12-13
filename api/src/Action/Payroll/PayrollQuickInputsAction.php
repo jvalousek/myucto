@@ -15,6 +15,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\Component\PayrollQuickInputValidator;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -29,6 +30,7 @@ final class PayrollQuickInputsAction
         private readonly PayrollModuleAccess $access,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly PayrollHistoricalPeriodService $historicalPeriods,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -62,6 +64,7 @@ final class PayrollQuickInputsAction
                     $offset,
                     $employmentId,
                     $search,
+                    self::hoursFilter($query),
                 );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
@@ -79,6 +82,14 @@ final class PayrollQuickInputsAction
             'employment_id' => $employmentId,
             // Uplatněné hledání — prázdný výsledek hledání není prázdný měsíc.
             'q' => $search,
+            // Měsíc před začátkem vedení mezd v MyÚčtu. Karty i mřížka ho
+            // dál ukazují, jen ne jako rozdělanou práci: značka „vyžaduje
+            // pozornost" u něj nic neřeší, protože běh za takové období
+            // nejde založit.
+            ...$this->historicalPeriods->describe(
+                $this->currentSupplierId($request),
+                $period,
+            ),
             ...($cardsView ? ['view' => 'cards'] : []),
         ]);
     }
@@ -108,6 +119,7 @@ final class PayrollQuickInputsAction
         try {
             // Uložení vrací stránku TOHO hledání, na kterém uživatel byl.
             $search = self::searchParam($query, 'q');
+            $hoursFilter = self::hoursFilter($query);
             $body = $request->getParsedBody();
             $data = $this->validator->validate(
                 is_array($body) ? PayrollTimeValue::row($body, 'request_body') : [],
@@ -123,6 +135,7 @@ final class PayrollQuickInputsAction
                 $autoApprove,
                 $failures,
                 $search,
+                $hoursFilter,
             );
         } catch (PayrollEmploymentConflictException $e) {
             return Json::error(
@@ -193,6 +206,17 @@ final class PayrollQuickInputsAction
     }
 
     /** @param array<array-key,mixed> $query */
+    private static function hoursFilter(array $query): string
+    {
+        $status = $query['hours_status'] ?? 'all';
+        if (!in_array($status, ['all', 'hourly', 'imported', ...PayrollQuickInputRepository::HOURS_STATUSES], true)) {
+            throw new \InvalidArgumentException('Neplatný stav podkladů hodin.');
+        }
+
+        return $status;
+    }
+
+    /** @param array<array-key,mixed> $query */
     private static function pageLimit(array $query): int
     {
         return max(1, min(
@@ -253,7 +277,7 @@ final class PayrollQuickInputsAction
 
     private function authorize(Request $request, Response $response, AccessLevel $level): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

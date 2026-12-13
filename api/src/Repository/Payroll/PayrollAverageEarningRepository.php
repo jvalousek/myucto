@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Payroll\Absence\AverageEarningResult;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetVersion;
+use MyInvoice\Service\Payroll\Time\PayrollDuration;
 use PDO;
 
 final class PayrollAverageEarningRepository
@@ -35,6 +36,58 @@ final class PayrollAverageEarningRepository
         return $this->deletion->decorate($supplierId, $rows);
     }
 
+    /**
+     * Důvod, proč vztah v daném čtvrtletí neexistuje (null = existuje).
+     *
+     * JEDINÉ místo té kontroly: volá ji ruční založení průměru i hromadné
+     * založení za čtvrtletí. Skutečný začátek bere stejně jako přehled
+     * hromadných průměrů: `COALESCE(actual_start_date, start_date)`. Průměr
+     * navázaný na čtvrtletí, kdy vztah netrval, JMHZ nikdy nepoužije
+     * (typicky omylem založený na jiném vztahu téže osoby) a chybí pak u
+     * vztahu, který ho potřebuje. Neexistující vztah vrací null, tu chybu
+     * hlásí {@see self::create()}.
+     */
+    public function quarterMismatch(int $supplierId, int $employmentId, int $year, int $quarter): ?string
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COALESCE(actual_start_date, start_date) AS started, end_date
+               FROM payroll_employments
+              WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $employmentId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            return null;
+        }
+        $from = new \DateTimeImmutable(sprintf('%04d-%02d-01', $year, (($quarter - 1) * 3) + 1));
+        $to = $from->modify('+2 months')->modify('last day of this month');
+        $started = is_string($row['started'] ?? null) ? $row['started'] : null;
+        $ended = is_string($row['end_date'] ?? null) ? $row['end_date'] : null;
+        $label = sprintf(
+            'Průměr nejde založit na %d. čtvrtletí %d (%s až %s)',
+            $quarter,
+            $year,
+            $from->format('j. n. Y'),
+            $to->format('j. n. Y'),
+        );
+        if ($started !== null && $started > $to->format('Y-m-d')) {
+            return sprintf(
+                '%s: pracovní vztah začíná až %s. Vyberte vztah, který v tomto čtvrtletí trval.',
+                $label,
+                (new \DateTimeImmutable($started))->format('j. n. Y'),
+            );
+        }
+        if ($ended !== null && $ended < $from->format('Y-m-d')) {
+            return sprintf(
+                '%s: pracovní vztah skončil %s. Vyberte vztah, který v tomto čtvrtletí trval.',
+                $label,
+                (new \DateTimeImmutable($ended))->format('j. n. Y'),
+            );
+        }
+
+        return null;
+    }
+
     /** @return array<string,mixed> */
     public function create(
         int $supplierId,
@@ -45,13 +98,21 @@ final class PayrollAverageEarningRepository
         string $decisiveTo,
         int $grossMinor,
         int $allocatedMinor,
-        int $workedMinutes,
+        ?int $workedMinutes,
         int $workedDays,
         ?string $rationale,
         AverageEarningResult $result,
         PayrollRulesetVersion $ruleset,
         ?int $userId,
+        ?int $workedDurationUnits = null,
     ): array {
+        if ($workedDurationUnits !== null) {
+            if (PayrollDuration::exactMinutes($workedDurationUnits) !== $workedMinutes) {
+                throw new \InvalidArgumentException('Přesná odpracovaná doba neodpovídá uvedeným minutám.');
+            }
+        } elseif ($workedMinutes === null || $workedMinutes < 0) {
+            throw new \InvalidArgumentException('Odpracovaná doba musí být nezáporná a doložená.');
+        }
         $pdo = $this->db->pdo();
         $ownsTransaction = !$pdo->inTransaction();
         if ($ownsTransaction) {
@@ -69,16 +130,18 @@ final class PayrollAverageEarningRepository
                 'rationale' => $rationale,
                 'worked_days' => $workedDays,
                 'worked_minutes' => $workedMinutes,
+                ...($workedDurationUnits === null ? [] : ['worked_duration_units' => $workedDurationUnits]),
+                ...(isset($result->trace['hourly_minimum_proof']) ? ['hourly_minimum_proof' => $result->trace['hourly_minimum_proof']] : []),
             ]), true);
             $insert = $pdo->prepare(
                 'INSERT INTO payroll_average_earning_snapshots
                     (supplier_id, employment_id, applicable_year, applicable_quarter,
                      revision_no, source_kind, decisive_from, decisive_to,
                      gross_earnings_minor, longer_period_allocated_minor,
-                     worked_minutes, worked_days, average_hourly_minor, rationale,
+                     worked_minutes, worked_duration_units, worked_days, average_hourly_minor, rationale,
                      support_status, status, ruleset_id, ruleset_hash,
                      input_hash, input_trace, created_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $insert->execute([
                 $supplierId,
@@ -92,6 +155,7 @@ final class PayrollAverageEarningRepository
                 $grossMinor,
                 $allocatedMinor,
                 $workedMinutes,
+                $workedDurationUnits,
                 $workedDays,
                 $result->averageHourlyMinor,
                 $rationale,
@@ -260,10 +324,17 @@ final class PayrollAverageEarningRepository
         foreach ([
             'id', 'supplier_id', 'employment_id', 'applicable_year',
             'applicable_quarter', 'revision_no', 'gross_earnings_minor',
-            'longer_period_allocated_minor', 'worked_minutes', 'worked_days',
+            'longer_period_allocated_minor', 'worked_days',
             'average_hourly_minor', 'row_version',
         ] as $key) {
             $row[$key] = (int) $row[$key];
+        }
+        $row['worked_minutes'] = $row['worked_minutes'] === null ? null : (int) $row['worked_minutes'];
+        if ($row['worked_duration_units'] === null) {
+            // Historický snímek i jeho veřejný tvar se novým sloupcem nemění.
+            unset($row['worked_duration_units']);
+        } else {
+            $row['worked_duration_units'] = (int) $row['worked_duration_units'];
         }
         $row['input_trace'] = json_decode((string) $row['input_trace'], true, flags: JSON_THROW_ON_ERROR);
         unset($row['input_hash']);

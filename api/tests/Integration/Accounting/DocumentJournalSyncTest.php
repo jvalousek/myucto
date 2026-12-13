@@ -68,7 +68,7 @@ final class DocumentJournalSyncTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db                 = $container->get(Connection::class);
             $this->posting            = $container->get(PostingService::class);
             $this->sync               = $container->get(DocumentJournalSync::class);
@@ -208,12 +208,20 @@ final class DocumentJournalSyncTest extends TestCase
 
     // ── (b3) retenční lhůta § 31 ZoÚ ───────────────────────────────────────
 
-    /** Zaúčtovaný doklad v běžící retenční lhůtě nejde fyzicky smazat bez ack_retention. */
+    /**
+     * Zaúčtovaný doklad v běžící retenční lhůtě nejde fyzicky smazat bez ack_retention.
+     * Zápis musí být zamčený — ten, který by šel smazat i ručně v deníku, force-delete
+     * odklidí sám a retenční brána se ho pak netýká (InvoiceUncancelAndJournalPurgeTest).
+     */
     public function testDeletePostedInvoiceWithinRetentionPeriodIsRejected(): void
     {
         $client    = $this->client('Odběratel s.r.o.', true, false);
         $invoiceId = $this->sale('FV-2099-R1', $client, '1', 1000.00, 210.00, 21.00);
         $this->postInvoiceEntry($invoiceId);
+        // Zavřené období: zápis nejde smazat ani s potvrzením zásahu, takže zbývá retenční
+        // brána. (Uzamčené datum by místo ní vrátilo varování k potvrzení — viz
+        // InvoiceUncancelAndJournalPurgeTest.)
+        $this->periods->setStatus($this->periodId, $this->supplierId, 'closed');
 
         $res = $this->invoke($this->deleteInvoice, 'admin', ['id' => (string) $invoiceId], [], ['force' => '1']);
 
@@ -231,6 +239,7 @@ final class DocumentJournalSyncTest extends TestCase
             "UPDATE invoices SET parent_invoice_id = ?, invoice_type = 'credit_note' WHERE id = ?"
         )->execute([$parentId, $childId]);
         $this->postInvoiceEntry($childId);
+        $this->periods->setStatus($this->periodId, $this->supplierId, 'closed');
 
         $res = $this->invoke($this->deleteInvoice, 'admin', ['id' => (string) $parentId], [], ['force' => '1']);
 
@@ -248,6 +257,11 @@ final class DocumentJournalSyncTest extends TestCase
 
     public function testCancelTransitionPostedPurchaseInvoiceReversesEntry(): void
     {
+        $webhooks = Bootstrap::buildContainer()->get(\MyInvoice\Service\Integration\WebhookEndpoints::class);
+        $endpoint = $webhooks->create($this->supplierId, [
+            'name' => 'Storno přijatého dokladu', 'url' => 'https://receiver.example.test/events',
+            'event_types' => ['purchase_invoice.cancelled'],
+        ]);
         $vendor     = $this->client('Dodavatel a.s.', false, true);
         $purchaseId = $this->purchase('PF-2099-C1', $vendor, '40', false, 2000.00, 420.00, 21.00);
         $entryId    = $this->postPurchaseEntry($purchaseId);
@@ -261,6 +275,8 @@ final class DocumentJournalSyncTest extends TestCase
 
         $status = $this->db->pdo()->query("SELECT status FROM purchase_invoices WHERE id = {$purchaseId}")->fetchColumn();
         self::assertSame('cancelled', $status, 'PF je stornovaná.');
+        $events = $webhooks->history($this->supplierId, $endpoint['id'], PHP_INT_MAX);
+        self::assertSame(['purchase_invoice.cancelled'], array_column($events, 'event_type'));
     }
 
     // ── bonus H4: smazání zaúčtované PF ────────────────────────────────────
@@ -338,7 +354,8 @@ final class DocumentJournalSyncTest extends TestCase
         $req = (new ServerRequestFactory())
             ->createServerRequest('POST', '/api/test')
             ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
-            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => $role]);
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => $role])
+            ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session');
         if ($body !== []) {
             $req = $req->withParsedBody($body);
         }

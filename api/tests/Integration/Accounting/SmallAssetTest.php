@@ -245,7 +245,7 @@ final class SmallAssetTest extends BankPostingTestCase
     // ── prodej ───────────────────────────────────────────────────────────────
 
     /**
-     * Prodej drobného majetku = běžná vydaná faktura (výnos 602/604 + DPH); z KARTY se nic
+     * Prodej drobného majetku = běžná vydaná faktura (výnos 642 + DPH); z KARTY se nic
      * neúčtuje (ZC=0, náklad na 501 padl při pořízení). Karta jen přejde do 'sold' a naváže
      * se na doklad prodeje — a tím zmizí ze soupisu k inventarizaci.
      */
@@ -348,6 +348,23 @@ final class SmallAssetTest extends BankPostingTestCase
         self::assertSame($cashDocId, $card['cash_document_id']);
         self::assertNull($card['purchase_invoice_item_id'], 'Pokladní doklad nemá řádek faktury.');
         self::assertSame('VPD-2099-0003', $card['document_ref']);
+    }
+
+    /** Levný majetek po statisících kusů: cena za kus na šest míst, cena karty v haléřích. */
+    public function testUnitPriceKeepsSixDecimalsAndCardPriceStaysOnCents(): void
+    {
+        $res = $this->callAction($this->action, 'create', 'POST', 'accountant', [
+            'name' => 'Víčka', 'acquisition_date' => self::YEAR . '-02-01', 'quantity' => 250000, 'unit_price' => 0.004,
+        ]);
+
+        self::assertSame(201, $res['status']);
+        self::assertSame(0.004, $res['body']['card']['unit_price']);
+        self::assertSame(1000.0, (float) $res['body']['card']['price']);
+
+        $tooPrecise = $this->callAction($this->action, 'create', 'POST', 'accountant', [
+            'name' => 'Víčka', 'acquisition_date' => self::YEAR . '-02-01', 'quantity' => 1, 'unit_price' => '0.0000001',
+        ]);
+        self::assertSame(422, $tooPrecise['status']);
     }
 
     /** Karta bez dokladu je legální — majetek starší než aplikace, dar, vklad. */

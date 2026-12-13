@@ -89,6 +89,55 @@ final class SicknessDeadlinePolicy
     public function __construct(private readonly PayrollRulesetProvider $rulesets) {}
 
     /**
+     * Vzniká z události vůbec nárok na dávku, a tedy povinnost NEMPRI?
+     *
+     * U nemocenského ne vždy: podpůrčí doba začíná 15. kalendářním dnem trvání
+     * neschopnosti nebo karantény (§ 26 odst. 1 zák. č. 187/2006 Sb.) a podklady
+     * se zasílají až „po uplynutí prvních 14 dnů" (§ 97 odst. 2 věta druhá).
+     * Kratší neschopnost pokryje celou náhrada mzdy podle § 192 ZP, dávka z ní
+     * neplyne a ČSSZ zaměstnavatel nic nepředává. Případ vzniká až tehdy, když
+     * neschopnost 14. den přesáhne, klidně až prodloužením.
+     *
+     * Neznámý konec znamená „ještě trvá" — povinnost může vzniknout. Délka okna
+     * je tatáž hodnota jako okno náhrady mzdy ({@see AbsenceRuleset::sicknessWindowCalendarDays()}).
+     * `$carriedCalendarDays` jsou dny téže neschopnosti před `$incapacityFrom`
+     * (převzatá z jiného mzdového programu), které se do trvání počítají.
+     *
+     * `$workedFirstDay`: odpracoval-li zaměstnanec v den vzniku neschopnosti
+     * celou směnu, považuje se podle § 26 odst. 3 za první den neschopnosti
+     * následující kalendářní den. Okno 14 dnů se pak počítá od něj — stejně
+     * jako okno náhrady mzdy v `PayrollWageProrationService`.
+     */
+    public function nempriRequired(
+        SicknessBenefitKind $kind,
+        string $incapacityFrom,
+        ?string $incapacityTo,
+        int $carriedCalendarDays = 0,
+        bool $workedFirstDay = false,
+    ): bool {
+        if ($kind !== SicknessBenefitKind::Nem || $incapacityTo === null) {
+            return true;
+        }
+        $from = $this->exactDate(
+            $incapacityFrom,
+            'Den vzniku sociální události musí být datum ve tvaru RRRR-MM-DD.',
+        );
+        if ($workedFirstDay) {
+            $from = $from->modify('+1 day');
+        }
+        $to = $this->exactDate(
+            $incapacityTo,
+            'Den skončení sociální události musí být datum ve tvaru RRRR-MM-DD.',
+        );
+        $duration = (int) $from->diff($to)->format('%r%a') + 1 + max(0, $carriedCalendarDays);
+
+        // Den vzniku před prvním rulesetem má neschopnost převzatá jako historická
+        // evidence, která trvá do vedení mezd v MyÚčtu ({@see AbsenceRuleset::forSicknessWindow()}).
+        return $duration > AbsenceRuleset::forSicknessWindow($this->rulesets, $incapacityFrom)
+            ->sicknessWindowCalendarDays();
+    }
+
+    /**
      * Lhůta oznámení NEMPRI.
      *
      * @param string      $incapacityFrom      Den vzniku sociální události
@@ -98,6 +147,12 @@ final class SicknessDeadlinePolicy
      *                                         a platů; povinný jen u VPM.
      * @param bool        $loneCarer           Osamělý pojištěnec podle
      *                                         § 40 odst. 1 písm. b).
+     * @param bool        $workedFirstDay      V den vzniku události odpracoval
+     *                                         celou směnu; uplatní se jen tam,
+     *                                         kde to zákon váže
+     *                                         ({@see self::firstDayShiftDefersSupport()}).
+     * @param bool        $awaitsEventMonthIncome Zaměstnání malého rozsahu nebo
+     *                                         DPP ({@see self::awaitsEventMonthIncome()}).
      */
     public function forNempri(
         SicknessBenefitKind $kind,
@@ -105,7 +160,10 @@ final class SicknessDeadlinePolicy
         ?string $incapacityTo = null,
         ?string $payrollPaymentDate = null,
         bool $loneCarer = false,
+        bool $workedFirstDay = false,
+        bool $awaitsEventMonthIncome = false,
     ): SicknessNotificationWindow {
+        $workedFirstDay = $workedFirstDay && self::firstDayShiftDefersSupport($kind);
         $from = $this->exactDate(
             $incapacityFrom,
             'Den vzniku sociální události musí být datum ve tvaru RRRR-MM-DD.',
@@ -142,14 +200,21 @@ final class SicknessDeadlinePolicy
             );
         }
 
-        $absence = AbsenceRuleset::forDate($this->rulesets, $incapacityFrom);
+        // U nemocenského rozhoduje jen okno § 192 ZP; den vzniku před prvním
+        // rulesetem nese převzatá neschopnost, viz {@see self::nempriRequired()}.
+        $absence = $kind === SicknessBenefitKind::Nem
+            ? AbsenceRuleset::forSicknessWindow($this->rulesets, $incapacityFrom)
+            : AbsenceRuleset::forDate($this->rulesets, $incapacityFrom);
 
         [$earliest, $reference] = match ($kind) {
             // § 97 odst. 2 věta druhá: neprodleně PO UPLYNUTÍ prvních 14 dnů,
             // tedy nejdřív 15. kalendářní den trvání DPN (§ 26 odst. 1). Tatáž
-            // hodnota jako u náhrady mzdy podle § 192 ZP.
+            // hodnota jako u náhrady mzdy podle § 192 ZP. Odpracovaná celá
+            // směna v den vzniku posouvá první den neschopnosti (§ 26 odst. 3).
             SicknessBenefitKind::Nem => [
-                $from->modify('+' . $absence->sicknessWindowCalendarDays() . ' days'),
+                $from->modify('+' . (
+                    $absence->sicknessWindowCalendarDays() + ($workedFirstDay ? 1 : 0)
+                ) . ' days'),
                 '§ 97 odst. 2 věta druhá zákona č. 187/2006 Sb.',
             ],
             // § 97 odst. 1 věta čtvrtá + § 38b odst. 1.
@@ -160,15 +225,19 @@ final class SicknessDeadlinePolicy
             // § 97 odst. 1 věta čtvrtá + § 40 odst. 1. Skončila-li potřeba
             // ošetřování dřív, než podpůrčí doba doběhla, běží lhůta od
             // skutečného skončení — podpůrčí doba je HORNÍ mez, ne pevná délka
-            // („nejdéle 9 kalendářních dnů").
+            // („nejdéle 9 kalendářních dnů"). Předává se PO skončení péče, tedy
+            // nejdřív následující den, stejně jako po uplynutí podpůrčí doby.
+            // Vznikla-li potřeba v den už odpracované směny, podpůrčí doba
+            // počíná až následujícím dnem (§ 40 odst. 1 věta druhá).
             SicknessBenefitKind::Ose => [
                 $this->earlier(
                     $from->modify('+' . (
-                        $loneCarer
+                        ($loneCarer
                             ? $absence->careSupportDaysLoneCarer()
-                            : $absence->careSupportDays()
+                            : $absence->careSupportDays())
+                        + ($workedFirstDay ? 1 : 0)
                     ) . ' days'),
-                    $end,
+                    $end?->modify('+1 day'),
                 ),
                 '§ 97 odst. 1 věta čtvrtá a § 40 odst. 1 zákona č. 187/2006 Sb.',
             ],
@@ -180,6 +249,17 @@ final class SicknessDeadlinePolicy
             ],
             SicknessBenefitKind::Vpm => [$from, ''],
         };
+        // Malý rozsah a DPP: oznámení se zasílá až po zjištění započitatelného
+        // příjmu v kalendářním měsíci, v němž sociální událost vznikla
+        // (Všeobecné zásady NEMPRI, prijemMalyRozsah). Dřív ho zaměstnavatel
+        // nezná, a tedy ani nepodá.
+        if ($awaitsEventMonthIncome) {
+            $afterEventMonth = $from->modify('first day of next month');
+            if ($afterEventMonth > $earliest) {
+                $earliest = $afterEventMonth;
+                $reference .= ' a Všeobecné zásady NEMPRI (malý rozsah a DPP)';
+            }
+        }
 
         return $this->window(
             $earliest,
@@ -192,15 +272,111 @@ final class SicknessDeadlinePolicy
     }
 
     /**
+     * Posouvá odpracovaná celá směna v den vzniku začátek podpůrčí doby?
+     * U nemocenského se za první den neschopnosti považuje následující den
+     * (§ 26 odst. 3), u ošetřovného počíná podpůrčí doba následujícím dnem
+     * (§ 40 odst. 1 věta druhá). U ostatních dávek zákon nic takového nemá.
+     */
+    public static function firstDayShiftDefersSupport(SicknessBenefitKind $kind): bool
+    {
+        return $kind === SicknessBenefitKind::Nem || $kind === SicknessBenefitKind::Ose;
+    }
+
+    /**
+     * Čeká oznámení na příjem z měsíce události? U dohody o provedení práce
+     * a u zaměstnání malého rozsahu (případ nese příjem z malého rozsahu)
+     * ano: nárok i výši dávky určuje započitatelný příjem v měsíci, kdy
+     * sociální událost vznikla, a ten je znám až po jeho skončení.
+     *
+     * @param array<string,mixed> $context fakta vztahu (`relation_type`)
+     * @param array<string,mixed> $row     řádek případu (`small_scope_income_minor`)
+     */
+    public static function awaitsEventMonthIncome(array $context, array $row): bool
+    {
+        $smallScope = $row['small_scope_income_minor'] ?? null;
+
+        return ($context['relation_type'] ?? null) === 'dpp'
+            || ($smallScope !== null && $smallScope !== '');
+    }
+
+    /**
+     * Podává se k případu HZUPN? `null` = ano, jinak důvod, proč ne.
+     *
+     * - HZUPN vzniká jen u nemocenského ({@see SicknessBenefitKind::hasEndOfIncapacityReport()}).
+     * - ČSSZ ho od zaměstnavatele chce jen u DPN delší než 14 kalendářních
+     *   dnů (§ 109 odst. 1 písm. a) bod 1): kratší kryje náhrada mzdy a dávka
+     *   z ní neplyne — totéž pravidlo jako u NEMPRI ({@see self::nempriRequired()}).
+     * - Skončilo-li zaměstnání v průběhu DPN, nebo vznikla-li DPN až v ochranné
+     *   lhůtě, tiskopis se podle ePortálu ČSSZ nezasílá; vyzve-li k němu OSSZ,
+     *   podává se podle výzvy (§ 98 odst. 1) mimo hlídané povinnosti.
+     *
+     * @return array{code:string,message:string}|null
+     */
+    public function hzupnNotRequired(
+        SicknessBenefitKind $kind,
+        string $incapacityFrom,
+        ?string $incapacityTo,
+        ?string $employmentEnd,
+        bool $workedFirstDay = false,
+    ): ?array {
+        if (!$kind->hasEndOfIncapacityReport()) {
+            return [
+                'code' => 'hzupn_not_for_benefit_kind',
+                'message' => 'Hlášení při ukončení pracovní neschopnosti (HZUPN) se podává jen '
+                    . 'u nemocenského. U tohoto druhu dávky žádné nevzniká.',
+            ];
+        }
+        if (!$this->nempriRequired($kind, $incapacityFrom, $incapacityTo, 0, $workedFirstDay)) {
+            return [
+                'code' => 'hzupn_within_wage_compensation_window',
+                'message' => 'Neschopnost nepřesáhla 14 kalendářních dnů, celou ji kryje náhrada mzdy '
+                    . 'a nemocenské z ní nevzniká. Hlášení HZUPN zaměstnavatel ČSSZ zasílá jen u '
+                    . 'neschopnosti delší než 14 dnů, takže se nepodává.',
+            ];
+        }
+        $end = $employmentEnd === null || trim($employmentEnd) === '' ? null : $employmentEnd;
+        if ($end !== null && $incapacityFrom > $end) {
+            return [
+                'code' => 'hzupn_incapacity_in_protection_period',
+                'message' => 'Neschopnost vznikla až po skončení zaměstnání (v ochranné lhůtě). ČSSZ '
+                    . 'hlášení HZUPN v tomto případě nepožaduje; vyzve-li k němu OSSZ, podejte ho '
+                    . 'podle její výzvy.',
+            ];
+        }
+        if ($end !== null && ($incapacityTo === null || $end <= $incapacityTo)) {
+            return [
+                'code' => 'hzupn_employment_ended_during_incapacity',
+                'message' => 'Zaměstnání skončilo v průběhu neschopnosti, zaměstnanec se do práce '
+                    . 'nevrací. ČSSZ hlášení HZUPN v tomto případě nepožaduje; vyzve-li k němu OSSZ, '
+                    . 'podejte ho podle její výzvy.',
+            ];
+        }
+
+        return null;
+    }
+
+    /**
      * Lhůta hlášení HZUPN — § 97 odst. 3, „neprodleně".
      *
      * Hlásit se dá teprve tehdy, když je co hlásit: skutečnost, která může mít
      * vliv na výplatu dávky, vzniká skončením pracovní neschopnosti. Bez dne
      * skončení proto lhůta neexistuje a politika ji nevymýšlí.
+     *
+     * ## Od nástupu, ne od posledního dne neschopnosti
+     *
+     * HZUPN je hlášení o NÁSTUPU do zaměstnání po skončení neschopnosti: ČSSZ
+     * z něj počítá poslední den dávky a skutečnost, kterou hlásí, nastává dnem
+     * nástupu. Poslední den neschopnosti (`incapacity_to`) je den PŘED ním.
+     * Lhůta proto běží od dne nástupu, je-li v případu zapsaný
+     * (`returned_on`, u „nevrátil se" den, ke kterému důvod nastal), jinak od
+     * prvního dne po skončení neschopnosti. Dřív běžela od posledního dne
+     * neschopnosti, tedy od dne, kdy zaměstnanec ještě byl nemocný a nebylo
+     * co hlásit.
      */
     public function forHzupn(
         string $incapacityFrom,
         ?string $incapacityTo,
+        ?string $returnedOn = null,
     ): SicknessNotificationWindow {
         $from = $this->exactDate(
             $incapacityFrom,
@@ -224,10 +400,23 @@ final class SicknessDeadlinePolicy
             );
         }
 
+        $return = $returnedOn === null
+            ? $end->modify('+1 day')
+            : $this->exactDate(
+                $returnedOn,
+                'Den nástupu do zaměstnání musí být datum ve tvaru RRRR-MM-DD.',
+            );
+        if ($return < $from) {
+            throw new SicknessException(
+                'hzupn_return_before_incapacity',
+                'Návrat do práce nemůže předcházet vzniku pracovní neschopnosti.',
+            );
+        }
+
         return $this->window(
-            $end,
-            CzechWorkingDays::shiftToWorkingDay($end),
-            'immediately',
+            $return,
+            CzechWorkingDays::shiftToWorkingDay($return),
+            'immediately_after_return',
             '§ 97 odst. 3 zákona č. 187/2006 Sb.',
             self::SOURCE_DERIVED_IMMEDIACY,
             AbsenceRuleset::forDate($this->rulesets, $incapacityTo),
@@ -298,6 +487,11 @@ final class SicknessDeadlinePolicy
             'ose_support_days_lone_carer' => $absence->careSupportDaysLoneCarer(),
             'vpm_due' => 'next_working_day_after_payday',
             'immediacy_due' => 'next_czech_working_day_from_earliest',
+            'hzupn_earliest' => 'return_to_work_day',
+            'ose_earliest_after_care_end' => 'next_day',
+            'nem_first_day_fully_worked' => 'next_day',
+            'ose_first_day_fully_worked' => 'next_day',
+            'small_scope_and_dpp_earliest' => 'first_day_after_event_month',
             'sources' => self::SOURCES,
         ]));
     }

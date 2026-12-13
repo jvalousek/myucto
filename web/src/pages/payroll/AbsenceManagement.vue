@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import TabIcon from '@/components/ui/TabIcon.vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { formatPayrollDuration, parsePayrollDuration } from './payrollDuration'
 import { personalNumberLabel } from './employmentLifecycleUi'
-import { useRoute } from 'vue-router'
+import { useRoute, type RouteLocationRaw } from 'vue-router'
+import PayrollJmhzReturnBar from './PayrollJmhzReturnBar.vue'
+import { safeReturnPath } from './jmhzFreezeBlockers'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
-import { btnFilled, btnOutline, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
+import { btnFilled, btnOutline, btnOutlineSm, btnOutlineSmWrap, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
-import { formatDate, formatMoneyMinor as money } from '@/composables/useFormat'
+import { formatDate, formatMoneyMinor as money, formatPeriod } from '@/composables/useFormat'
 import PayrollPersonSearchSelect from '@/components/payroll/PayrollPersonSearchSelect.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import Modal from '@/components/ui/Modal.vue'
+import PayrollCompensationRecalculationDialog from '@/components/payroll/PayrollCompensationRecalculationDialog.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { usePayrollYearClosedToast } from '@/composables/usePayrollYearClosedToast'
@@ -20,18 +25,42 @@ import {
   payrollAbsenceApi,
   type AbsencePayload,
   type AbsenceType,
+  type AverageBulkSkipped,
   type AverageEarningCandidate,
+  type AverageEarningProbableReason,
   type AverageEarningSuggestion,
+  type ProbableBulkResult,
+  type ProbableBulkRow,
   type AverageSnapshot,
   type LeaveEntry,
+  type LeaveAbsenceDecision,
   type LeaveEntitlementCandidate,
+  type ObstacleKind,
   type PayrollAbsence,
   type PayrollAbsenceEmployment,
+  type PayrollObstacleKindRule,
 } from '@/api/payrollAbsences'
+import {
+  formatPercent,
+  obstacleRateLabel,
+  obstacleRateReasonRequired,
+  percentToBasisPoints,
+} from './absenceObstacleUi'
+import type { PayrollAbsenceSicknessCaseOutcome } from '@/api/payrollSicknessCases'
 import DateInput from '@/components/ui/DateInput.vue'
+import ExpandableList from '@/components/ui/ExpandableList.vue'
+import { usePayrollServerMessage } from './payrollServerMessage'
+import { sicknessCaseFromAbsence } from './payrollSicknessCaseLinks'
 
-const { t } = useI18n()
+const props = defineProps<{ inlineEntry?: { employmentId: number; period: string; formId?: string } }>()
+const emit = defineEmits<{ changed: [] }>()
+const { t, te } = useI18n()
+const { reasonText } = usePayrollServerMessage()
 const route = useRoute()
+const quickInputsReturn = computed(() => {
+  const target = safeReturnPath(route.query.return)
+  return target?.startsWith('/payroll/quick-inputs?') ? target : null
+})
 const toast = useToast()
 /*
  * Uzavřená roční uzávěrka blokuje zápis i tady, přestože o ní tahle obrazovka
@@ -52,10 +81,11 @@ function localDate(date: Date) {
  * období z odkazu zahodí, ho tiše přepne jinam a zapsaná absence pak sedí
  * na cizí měsíc.
  */
-const linkedPeriod = payrollQueryPeriod(route.query, localPayrollPeriod(today))
+const linkedPeriod = props.inlineEntry?.period ?? payrollQueryPeriod(route.query, localPayrollPeriod(today))
 const periodYear = Number(linkedPeriod.slice(0, 4))
 const periodMonthIndex = Number(linkedPeriod.slice(5, 7)) - 1
 const monthStart = `${linkedPeriod}-01`
+let absenceDefaultDate = monthStart
 const monthEnd = localDate(new Date(periodYear, periodMonthIndex + 1, 0))
 /*
  * Průměr se předvyplňuje na ČTVRTLETÍ OTEVŘENÉHO OBDOBÍ, ne na dnešní.
@@ -71,6 +101,7 @@ const decisiveTo = localDate(new Date(periodYear, applicationQuarterStartMonth, 
 
 const loading = ref(true)
 let dataLoadSequence = 0
+const loadedAbsenceKey = ref<string | null>(null)
 /*
  * Selhalo načtení? Pak o obsahu nevíme NIC — a to je něco jiného než „nic tu
  * není". Toast s chybou za pár vteřin zmizí a bez tohohle příznaku by na
@@ -80,6 +111,8 @@ const loadFailed = ref(false)
 const saving = ref(false)
 const tab = ref<'absences' | 'averages' | 'leave'>('absences')
 const absenceError = ref('')
+const absenceErrorMessage = ref<HTMLElement | null>(null)
+const inlineSavedMessage = ref<HTMLElement | null>(null)
 const averageError = ref('')
 const entitlementError = ref('')
 const entryError = ref('')
@@ -115,27 +148,211 @@ const leaveYear = ref(periodYear)
 const minimumFormYear = year - 5
 const maximumFormYear = year + 2
 const canWrite = computed(() => auth.canWrite('payroll.time.write'))
+const canReadSubmissions = computed(() => auth.canRead('payroll.submissions'))
+const sicknessLinks = computed(() => new Map(absences.value
+  .filter(item => canReadSubmissions.value && item.status === 'approved')
+  .map(item => [item.id, sicknessCaseFromAbsence(item)] as const)))
 const leaveCandidatePage = computed(() => Math.floor(
   leaveCandidateOffset.value / leaveCandidatePageSize,
 ) + 1)
 const leaveThrough = computed(() => leaveYear.value === year
   ? localDate(today)
   : `${leaveYear.value}-12-31`)
+/**
+ * Hromadné posouzení jiných absencí (§ 216 odst. 2, § 348 odst. 1 ZP): účetní
+ * rozhodne jednou za druh absence, jestli se do odpracované doby započítá.
+ * Vztah, kterému chybělo jen toto posouzení, se pak dá spočítat.
+ */
+const absenceDecisions = ref<Record<string, LeaveAbsenceDecision>>({})
+
+function assessmentTypes(candidate: LeaveEntitlementCandidate): string[] {
+  return [...new Set((candidate.assessment_absences ?? []).map(absence => absence.absence_type))]
+}
+
+function onlyAssessmentMissing(candidate: LeaveEntitlementCandidate): boolean {
+  return !candidate.ready
+    && !candidate.takeover
+    && candidate.blockers.length > 0
+    && candidate.blockers.every(blocker => blocker === 'absence_legal_assessment_required')
+}
+
+function isLeaveCandidateSelectable(candidate: LeaveEntitlementCandidate): boolean {
+  if (candidate.ready) return true
+  return onlyAssessmentMissing(candidate)
+    && assessmentTypes(candidate).every(type => absenceDecisions.value[type] !== undefined)
+}
+
+const leaveAssessmentGroups = computed(() => {
+  const groups = new Map<string, { type: string, people: number, absences: number }>()
+  for (const candidate of leaveCandidates.value) {
+    if (!candidate.blockers.includes('absence_legal_assessment_required')) continue
+    for (const type of assessmentTypes(candidate)) {
+      const group = groups.get(type) ?? { type, people: 0, absences: 0 }
+      group.people++
+      group.absences += (candidate.assessment_absences ?? []).filter(absence => absence.absence_type === type).length
+      groups.set(type, group)
+    }
+  }
+  return [...groups.values()].sort((a, b) => b.people - a.people)
+})
+
+const ASSESSMENT_HINTS = ['dpn', 'quarantine', 'ppm', 'parental', 'unpaid_leave']
+
+function assessmentHint(type: string): string {
+  return t(`payroll_absence.leave.assessment.hint_by_type.${ASSESSMENT_HINTS.includes(type) ? type : 'other'}`)
+}
+
+function setAbsenceDecision(type: string, decision: LeaveAbsenceDecision) {
+  absenceDecisions.value = { ...absenceDecisions.value, [type]: decision }
+}
+
+function scrollToLeaveAssessment() {
+  document.getElementById('leave-assessment')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function leaveCandidateTarget(candidate: LeaveEntitlementCandidate) {
+  return {
+    name: 'payroll-people',
+    query: {
+      ...(candidate.employee_id ? { person: String(candidate.employee_id) } : {}),
+      employment: String(candidate.employment_id),
+    },
+  }
+}
+
 const selectedReadyCandidates = computed(() => leaveCandidates.value.filter(candidate =>
-  candidate.ready && selectedLeaveCandidates.value.includes(candidate.employment_id)))
+  isLeaveCandidateSelectable(candidate) && selectedLeaveCandidates.value.includes(candidate.employment_id)))
 const averageCandidatePage = computed(() => Math.floor(
   averageCandidateOffset.value / averageCandidatePageSize,
 ) + 1)
+/**
+ * Neaktuální schválený průměr jde hromadně přepočítat: z dnešních podkladů
+ * vznikne nová schválená revize. Náhrady vyplacené z původní revize se nemění.
+ */
+function averageRecalculable(candidate: AverageEarningCandidate): boolean {
+  return candidate.existing?.status === 'approved'
+    && candidate.existing_outdated === true
+    && candidate.suggested_average_hourly_minor != null
+}
 const selectedReadyAverageCandidates = computed(() => averageCandidates.value.filter(candidate =>
-  candidate.ready && selectedAverageCandidates.value.includes(candidate.employment_id)))
+  (candidate.ready || averageRecalculable(candidate))
+  && selectedAverageCandidates.value.includes(candidate.employment_id)))
+/*
+ * „Nastavit pravděpodobný výdělek vybraným" zapisuje i podmínky vztahu, takže
+ * vyžaduje i právo na pracovní vztahy (server: canSetProbableEarningInBulk).
+ * Vybrat jde pak i řádek bez připraveného návrhu, právě ten se tím opraví.
+ */
+const canSetProbable = computed(() => canWrite.value && auth.canWrite('payroll.employment.write'))
+const canRecalculateCompensations = computed(() => auth.canWrite('payroll.inputs.write'))
+const compensationRecalculation = ref<{ periods: string[], employmentIds: number[] | null } | null>(null)
+
+function quarterPeriods(year: number, quarter: number): string[] {
+  return [0, 1, 2].map(offset => `${year}-${String((quarter - 1) * 3 + 1 + offset).padStart(2, '0')}`)
+}
+
+function openCompensationRecalculation(year: number, quarter: number, employmentIds: number[] | null) {
+  if (!Number.isInteger(year) || !Number.isInteger(quarter) || quarter < 1 || quarter > 4) return
+  compensationRecalculation.value = { periods: quarterPeriods(year, quarter), employmentIds }
+}
+const probableForm = reactive({ amount_czk: '' as string | number, rationale: '' })
+const probableError = ref('')
+const probableResult = ref<ProbableBulkResult | null>(null)
+const averageSkipped = ref<AverageBulkSkipped[]>([])
+
+/**
+ * Věta „proč pravděpodobný výdělek" z důvodů, které poslal server (§ 355
+ * odst. 1 ZP). Hláška dřív řekla jen, že skutečný průměr odvodit nelze.
+ */
+function probableReasonText(reason: AverageEarningProbableReason | null | undefined): string {
+  if (!reason || reason.codes.length === 0) return ''
+  const parts = reason.codes.map(code => t(`payroll_absence.averages.probable_reason.${code}`, {
+    months: reason.missing_run_periods.map(period => formatPeriod(period)).join(', '),
+    days: reason.worked_days,
+    minimum: reason.minimum_worked_days,
+  }, code === 'run_missing' ? reason.missing_run_periods.length : reason.worked_days))
+  return t('payroll_absence.averages.probable_reason.intro', { reasons: parts.join('; ') })
+}
+
+function belowMinimumWageText(item: Pick<AverageEarningCandidate, 'below_minimum_wage' | 'probable_unusable'> | null | undefined): string {
+  const parts: string[] = []
+  const unusable = item?.probable_unusable
+  if (unusable) {
+    parts.push(t('payroll_absence.averages.probable_unusable', {
+      monthly: money(unusable.monthly_gross_minor),
+      hourly: money(unusable.hourly_minor),
+      minimum: money(unusable.minimum_hourly_minor),
+    }))
+  }
+  const below = item?.below_minimum_wage
+  if (below) {
+    parts.push(t('payroll_absence.averages.below_minimum_wage', {
+      raw: money(below.raw_hourly_minor),
+      minimum: money(below.minimum_hourly_minor),
+    }))
+  }
+  return parts.join(' ')
+}
+
+function averageCandidateSelectable(candidate: AverageEarningCandidate): boolean {
+  return candidate.ready || averageRecalculable(candidate) || canSetProbable.value
+}
+
+/** Průměr (nebo návrh) jen z hodinové minimální mzdy, typicky brigádník bez sazby. */
+function minimumWageCandidate(candidate: AverageEarningCandidate): boolean {
+  return candidate.existing
+    ? candidate.existing.source_kind === 'probable' && candidate.existing.probable_source === 'minimum_wage'
+    : candidate.probable_source === 'minimum_wage'
+}
+
+function selectAverageCandidatesWhere(predicate: (candidate: AverageEarningCandidate) => boolean) {
+  selectedAverageCandidates.value = averageCandidates.value
+    .filter(candidate => averageCandidateSelectable(candidate) && predicate(candidate))
+    .map(candidate => candidate.employment_id)
+}
+
+function averageRowTarget(row: { employment_id: number, employee_id: number | null }) {
+  return {
+    name: 'payroll-people',
+    query: {
+      ...(row.employee_id ? { person: String(row.employee_id) } : {}),
+      employment: String(row.employment_id),
+    },
+  }
+}
+
+function probableFailureText(row: ProbableBulkRow): string {
+  const key = `payroll_absence.averages.probable_bulk.failure.${row.code}`
+  return row.code && te(key) ? t(key, row.params ?? {}) : (row.message ?? '')
+}
+
+function probableWarningText(warning: { code: string, params: Record<string, string>, message: string }): string {
+  const key = `payroll_absence.averages.probable_bulk.warning.${warning.code}`
+  return warning.code !== 'terms_not_updated' && te(key) ? t(key, warning.params) : warning.message
+}
 const fieldClass = 'mt-1 h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20'
 const textareaClass = 'mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20'
+const editorGridClass = computed(() => props.inlineEntry ? 'grid-cols-1 @min-[26rem]:grid-cols-2' : 'sm:grid-cols-2 lg:grid-cols-4')
 const absenceTypes: AbsenceType[] = [
   'vacation', 'dpn', 'quarantine', 'ocr', 'long_term_care', 'ppm',
   'paternity', 'parental', 'unpaid_leave', 'employee_obstacle',
-  'employer_obstacle', 'compensatory_time_off', 'unexcused', 'other',
+  'employer_obstacle', 'compensatory_time_off', 'holiday_compensatory_time_off', 'unexcused',
+  'public_function', 'employee_obstacle_unpaid', 'invalid_termination', 'other',
 ]
-const leaveEntryTypes = ['carryover', 'adjustment', 'shortening', 'overdrawn', 'payout']
+/*
+ * Druhy, u kterých formulář vysvětlí, co se s nepřítomností stane: náhrada
+ * mzdy se nepočítá a hodiny jdou do hlášení jen jako neodpracované.
+ */
+const UNPAID_EXCUSED_TYPES: readonly string[] = ['public_function', 'employee_obstacle_unpaid']
+const manualLeaveEntryTypes = ['carryover', 'adjustment', 'shortening', 'overdrawn', 'payout']
+/*
+ * Období, od kterého firma vede mzdy v MyÚčtu. Čerpání (`taken`) jde zapsat
+ * ručně jen PŘED ním — od něj vzniká schválením nepřítomnosti s rozvrženými
+ * směnami. Bez známé hranice se typ vůbec nenabízí; server by ho stejně odmítl.
+ */
+const payrollStartPeriod = ref<string | null>(null)
+const leaveEntryTypes = computed(() => payrollStartPeriod.value
+  ? [...manualLeaveEntryTypes, 'taken']
+  : manualLeaveEntryTypes)
 
 const absenceForm = reactive({
   employment_id: 0,
@@ -144,12 +361,27 @@ const absenceForm = reactive({
   date_to: monthStart,
   expected_childbirth_date: '',
   childbirth_date: '',
+  lone_carer: false,
   timezone_name: 'Europe/Prague',
   partial_first_hours: null as number | null,
   partial_last_hours: null as number | null,
-  average_snapshot_id: null,
+  average_snapshot_id: null as number | null,
   note: null,
+  obstacle_kind: null as ObstacleKind | null,
+  obstacle_rate_percent: null as number | null,
+  obstacle_rate_reason: '',
 })
+const inlineInitialDraft = ref('')
+const inlineSavedDraft = ref<string | null>(null)
+const inlineDraft = computed(() => JSON.stringify(absenceForm))
+const inlineDirty = computed(() => props.inlineEntry !== undefined && inlineInitialDraft.value !== ''
+  && inlineDraft.value !== inlineInitialDraft.value && inlineDraft.value !== inlineSavedDraft.value)
+/*
+ * Tabulka druhů placených překážek a jejich sazeb přichází se seznamem vztahů
+ * ze serveru — formulář z ní jen předvyplní sazbu a ukáže meze, rozhoduje
+ * validace na serveru.
+ */
+const obstacleRules = ref<PayrollObstacleKindRule[]>([])
 const averageForm = reactive({
   employment_id: 0,
   applicable_year: periodYear,
@@ -158,8 +390,8 @@ const averageForm = reactive({
   decisive_to: decisiveTo,
   gross_earnings_czk: 0,
   longer_period_allocated_czk: 0,
-  worked_hours: 0,
-  worked_days: 0,
+  worked_hours: '' as string | number,
+  worked_days: '' as string | number,
   probable_hourly_czk: null as number | null,
   rationale: '',
 })
@@ -179,7 +411,8 @@ const bulkAverageQuarter = ref(applicationQuarter)
 const averageSuggestion = ref<AverageEarningSuggestion | null>(null)
 const averageSuggestionLoading = ref(false)
 const averageSuggestionError = ref('')
-const averagePrefill = ref<{ gross: number, hours: number, days: number } | null>(null)
+const averagePrefill = ref<{ gross: number, hours: string | number, days: string | number } | null>(null)
+const averageOriginalDuration = ref<{ raw: string, units: number } | null>(null)
 const entitlementForm = reactive({
   employment_id: 0,
   leave_year: periodYear,
@@ -196,11 +429,19 @@ const entryForm = reactive({
   entry_type: 'adjustment',
   hours_delta: 1,
   reason: '',
+  source_reference: '',
 })
+type DpnReduction = 'none' | 'half_192_4' | 'reduced_192_5'
+const DPN_REDUCTIONS: DpnReduction[] = ['none', 'half_192_4', 'reduced_192_5']
 const dpnReviews = reactive<Record<number, {
   firstDayFullyWorked: boolean
   insuranceConfirmed: boolean
   noConflictingBenefit: boolean
+  notEligible: boolean
+  reduction: DpnReduction
+  reductionMode: 'percent' | 'amount'
+  reductionValue: string
+  reductionReason: string
 }>>({})
 
 const approvedAverages = computed(() => averages.value.filter(item => item.status === 'approved'))
@@ -259,25 +500,76 @@ const absenceTypeOptions = computed(() => absenceTypes.map(type => ({
   value: type,
   label: t(`payroll_absence.types.${type}`),
 })))
-const averageOptions = computed(() => approvedAverages.value.map(item => ({
+function averagePeriodForDate(date: string) {
+  return { year: Number(date.slice(0, 4)), quarter: Math.ceil(Number(date.slice(5, 7)) / 3) }
+}
+const absenceAveragePeriod = computed(() => averagePeriodForDate(absenceForm.date_from))
+const absenceAverages = computed(() => props.inlineEntry
+  ? approvedAverages.value.filter(item => item.applicable_year === absenceAveragePeriod.value.year
+    && item.applicable_quarter === absenceAveragePeriod.value.quarter)
+  : approvedAverages.value)
+const averageOptions = computed(() => absenceAverages.value.map(item => ({
   value: item.id,
   label: `${item.applicable_year}/Q${item.applicable_quarter}`,
   secondary: money(item.average_hourly_minor),
 })))
-const leaveEntryTypeOptions = computed(() => leaveEntryTypes.map(type => ({
+const leaveEntryTypeOptions = computed(() => leaveEntryTypes.value.map(type => ({
   value: type,
-  label: t(`payroll_absence.leave.types.${type}`),
+  label: type === 'taken'
+    ? t('payroll_absence.leave.historic_taken_option')
+    : t(`payroll_absence.leave.types.${type}`),
+  ...(type === 'taken'
+    ? { secondary: t('payroll_absence.leave.historic_taken_option_note', { period: payrollStartPeriod.value ?? '' }) }
+    : {}),
 })))
-const needsAverage = computed(() =>
-  ['vacation', 'dpn', 'quarantine', 'employee_obstacle', 'employer_obstacle']
-    .includes(absenceForm.absence_type),
-)
+const isHistoricTakenEntry = computed(() => entryForm.entry_type === 'taken')
+const paidAbsenceTypes = ['vacation', 'employee_obstacle', 'employer_obstacle']
+const needsAverage = computed(() => [...paidAbsenceTypes, 'dpn', 'quarantine'].includes(absenceForm.absence_type))
+watch([absenceAverages, needsAverage], ([options, required]) => {
+  if (!props.inlineEntry || !required || options.some(item => item.id === absenceForm.average_snapshot_id)) return
+  absenceForm.average_snapshot_id = options.length === 1 ? options[0].id : null
+})
 /*
  * Peněžitá pomoc v mateřství je vyloučenou dobou evidenčního listu jen před
  * porodem. Očekávaný den porodu je proto povinný hned při zápisu, skutečný se
  * doplní, až porod nastane, i u schválené nepřítomnosti.
  */
 const isMaternity = computed(() => absenceForm.absence_type === 'ppm')
+const isUnpaidExcused = computed(() => UNPAID_EXCUSED_TYPES.includes(absenceForm.absence_type))
+const isInvalidTermination = computed(() => absenceForm.absence_type === 'invalid_termination')
+/*
+ * Placená překážka: druh určuje, jaká náhrada mzdy přísluší (100 % u překážek
+ * zaměstnance, 80/60/100 % u zaměstnavatele) a do které kolonky měsíčního
+ * hlášení patří. Bez druhu server nepřítomnost neuloží.
+ */
+const isPaidObstacle = computed(() =>
+  absenceForm.absence_type === 'employee_obstacle' || absenceForm.absence_type === 'employer_obstacle')
+const obstacleKindOptions = computed(() => obstacleRules.value
+  .filter(rule => rule.absence_type === absenceForm.absence_type)
+  .map(rule => ({
+    value: rule.kind,
+    label: t(`payroll_absence.obstacle.kinds.${rule.kind}`),
+    secondary: obstacleRateLabel(rule),
+  })))
+const selectedObstacleRule = computed(() =>
+  obstacleRules.value.find(rule => rule.kind === absenceForm.obstacle_kind
+    && rule.absence_type === absenceForm.absence_type) ?? null)
+const obstacleRateFixed = computed(() => selectedObstacleRule.value !== null
+  && selectedObstacleRule.value.min_rate_basis_points === selectedObstacleRule.value.max_rate_basis_points)
+const obstacleReasonRequired = computed(() => obstacleRateReasonRequired(
+  selectedObstacleRule.value,
+  absenceForm.obstacle_rate_percent,
+))
+watch(() => absenceForm.absence_type, () => {
+  if (selectedObstacleRule.value === null) {
+    absenceForm.obstacle_kind = null
+    absenceForm.obstacle_rate_percent = null
+  }
+})
+watch(() => absenceForm.obstacle_kind, () => {
+  const rule = selectedObstacleRule.value
+  absenceForm.obstacle_rate_percent = rule === null ? null : rule.default_rate_basis_points / 100
+})
 const childbirthEditing = ref<number | null>(null)
 const childbirthDraft = ref('')
 
@@ -306,6 +598,41 @@ async function recordChildbirth(item: PayrollAbsence) {
     saving.value = false
   }
 }
+
+/*
+ * Dny okna náhrady mzdy (§ 192 ZP) vyčerpané u DPN/karantény ještě PŘED
+ * touhle nepřítomností — u předchozího zaměstnavatele nebo předchozího
+ * mzdového programu. Editovatelné u obou stavů, ve kterých okno ještě má
+ * smysl počítat (schválení náhradu teprve spočítá); server sám odmítne
+ * absenci, ke které je náhrada už spočítaná, i uzavřený rok.
+ */
+const sicknessWindowCarriedEditing = ref<number | null>(null)
+const sicknessWindowCarriedDraft = ref('')
+
+function canEditSicknessWindowCarried(item: PayrollAbsence) {
+  return ['dpn', 'quarantine'].includes(item.absence_type)
+}
+
+function openSicknessWindowCarried(item: PayrollAbsence) {
+  sicknessWindowCarriedEditing.value = item.id
+  sicknessWindowCarriedDraft.value = String(item.sickness_window_carried_days)
+}
+
+async function saveSicknessWindowCarried(item: PayrollAbsence) {
+  const days = Number(sicknessWindowCarriedDraft.value)
+  if (!Number.isInteger(days) || days < 0) return
+  saving.value = true
+  try {
+    await payrollAbsenceApi.setSicknessWindowCarried(item.id, item.row_version, days)
+    sicknessWindowCarriedEditing.value = null
+    toast.success(t('payroll_absence.absences.sickness_window_carried_saved'))
+    await loadData()
+  } catch (error: any) {
+    showPayrollError(error, t('payroll_absence.messages.save_failed'))
+  } finally {
+    saving.value = false
+  }
+}
 /*
  * Co bude chybět při SCHVÁLENÍ. Dovolená, DPN a překážky se počítají
  * z průměrného výdělku, takže bez něj nemá server z čeho počítat náhradu —
@@ -327,7 +654,14 @@ const noAverageAvailable = computed(() =>
  * toho, aby ten existující schválila.
  */
 const unapprovedAverageWaiting = computed(() =>
-  noAverageAvailable.value && averages.value.some(item => item.status === 'manual_review'))
+  noAverageAvailable.value && averages.value.some(item => item.status === 'manual_review' && (!props.inlineEntry
+    || (item.applicable_year === absenceAveragePeriod.value.year && item.applicable_quarter === absenceAveragePeriod.value.quarter))))
+
+function missingAverageFor(item: PayrollAbsence): boolean {
+  if (item.average_snapshot_id !== null || !paidAbsenceTypes.includes(item.absence_type)) return false
+  const { year, quarter } = averagePeriodForDate(item.date_from)
+  return !approvedAverages.value.some(average => average.applicable_year === year && average.applicable_quarter === quarter)
+}
 const absenceBlockedReason = computed<string | null>(() => {
   if (!missingAverage.value) return null
   if (unapprovedAverageWaiting.value) {
@@ -346,7 +680,17 @@ const absenceBlockedReason = computed<string | null>(() => {
  * z ní vznikají peníze — na SCHVÁLENÍ absence (server ji tam odmítne s hláškou,
  * co doplnit). Věta pod tlačítkem zůstává, ale je to upozornění, ne závora.
  */
-const canCreateAbsence = computed(() => !saving.value)
+const canCreateAbsence = computed(() => !saving.value && (!props.inlineEntry || (
+  canWrite.value && selectedEmploymentId.value === props.inlineEntry.employmentId
+  && inlineDraft.value !== inlineSavedDraft.value
+)))
+defineExpose({
+  busy: saving,
+  dirty: inlineDirty,
+  showSubmit: computed(() => Boolean(props.inlineEntry && currentAbsenceData.value && !loadFailed.value
+    && tab.value === 'absences' && canWrite.value)),
+  canSubmit: canCreateAbsence,
+})
 
 function exactError(error: any, fallbackKey: string) {
   return apiErrorMessage(error, t(fallbackKey))
@@ -432,6 +776,11 @@ function preselectedAbsenceType(): AbsenceType | null {
  * Průměrný výdělek nemá vlastní routu — je to záložka tady, protože se z něj
  * počítá náhrada mzdy. Karta zaměstnance na něj proto odkazuje přes `?tab=`.
  */
+const tabIcons = {
+  absences: 'calendar',
+  averages: 'chart',
+  leave: 'clock',
+} as const
 const absenceTabs = ['absences', 'averages', 'leave'] as const
 
 function preselectedTab(): (typeof absenceTabs)[number] | null {
@@ -442,6 +791,12 @@ function preselectedTab(): (typeof absenceTabs)[number] | null {
 }
 
 function applyQuerySelection() {
+  if (props.inlineEntry) {
+    const employment = employments.value.find(item => item.id === props.inlineEntry?.employmentId)
+    selectedEmployeeId.value = employment?.employee_id ?? null
+    selectedEmploymentId.value = employment?.id ?? null
+    return
+  }
   const requestedTab = preselectedTab()
   if (requestedTab !== null) tab.value = requestedTab
   if (requestedTab === 'averages') {
@@ -456,14 +811,24 @@ function applyQuerySelection() {
     }
   }
   const requestedPeriod = queryParam('period')
-  if (requestedTab === 'absences' && requestedPeriod && /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedPeriod)) {
+  if ((requestedTab ?? tab.value) === 'absences' && requestedPeriod && /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedPeriod)) {
     absenceOffset.value = 0
     filterFrom.value = `${requestedPeriod}-01`
+    if (absenceForm.date_from === absenceDefaultDate && absenceForm.date_to === absenceDefaultDate) {
+      absenceForm.date_from = filterFrom.value
+      absenceForm.date_to = filterFrom.value
+    }
+    absenceDefaultDate = filterFrom.value
     const [requestedYear, requestedMonth] = requestedPeriod.split('-').map(Number)
     filterTo.value = localDate(new Date(requestedYear!, requestedMonth!, 0))
   }
   if (employments.value.length === 0) return
   const requestedEmploymentId = preselectedEmploymentId()
+  if (requestedEmploymentId === null && route.hash === '#nova-nepritomnost') {
+    selectedEmployeeId.value = null
+    selectedEmploymentId.value = null
+    return
+  }
   if (requestedEmploymentId === null && selectedEmploymentId.value !== null) return
   const selectedEmployment = employments.value.find(
     item => item.id === requestedEmploymentId,
@@ -478,12 +843,14 @@ function applyQuerySelection() {
 }
 
 async function loadContext() {
-  employments.value = await payrollAbsenceApi.context()
+  const context = await payrollAbsenceApi.absenceContext()
+  employments.value = context.employments
+  obstacleRules.value = context.obstacleKinds
   applyQuerySelection()
 }
 
-watch(() => [route.query.employment, route.query.tab, route.query.year, route.query.quarter, route.query.period], () => {
-  if (employments.value.length === 0) return
+watch(() => [route.query.employment, route.query.tab, route.query.year, route.query.quarter, route.query.period, route.hash], () => {
+  if (props.inlineEntry || employments.value.length === 0) return
   const previousEmployment = selectedEmploymentId.value
   applyQuerySelection()
   if (selectedEmploymentId.value === previousEmployment) void loadData()
@@ -491,13 +858,14 @@ watch(() => [route.query.employment, route.query.tab, route.query.year, route.qu
 
 async function loadData() {
   const sequence = ++dataLoadSequence
-  if (employments.value.length === 0) {
+  if (employments.value.length === 0 || (props.inlineEntry && selectedEmploymentId.value === null)) {
     // Bez pracovního vztahu není co načítat — ale `loading` se musí shodit,
     // jinak na stránce natrvalo zůstanou skeletony a vypadá to jako zaseknuté
     // načítání. Firma bez zaměstnanců je legitimní stav, ne chyba.
     loading.value = false
     return
   }
+  const requestedKey = absenceDataKey.value
   loading.value = true
   loadFailed.value = false
   try {
@@ -516,7 +884,8 @@ async function loadData() {
         ? Promise.resolve(null)
         : payrollAbsenceApi.leaveLedger(employmentId, leaveYear.value),
     ])
-    if (sequence !== dataLoadSequence || employmentId !== selectedEmploymentId.value) return
+    if (sequence !== dataLoadSequence || requestedKey !== absenceDataKey.value) return
+    loadedAbsenceKey.value = requestedKey
     absences.value = absencePage.absences
     absenceTotal.value = absencePage.total
     selectedAbsenceIds.value = selectedAbsenceIds.value.filter(id =>
@@ -527,14 +896,23 @@ async function loadData() {
           firstDayFullyWorked: false,
           insuranceConfirmed: false,
           noConflictingBenefit: false,
+          notEligible: false,
+          reduction: 'none',
+          reductionMode: 'percent',
+          reductionValue: '',
+          reductionReason: '',
         }
       }
     }
     averages.value = averageData
     leaveEntries.value = leaveData?.entries ?? []
     leaveBalance.value = leaveData?.balance_minutes ?? 0
+    payrollStartPeriod.value = leaveData?.payroll_start_period ?? null
+    if (entryForm.entry_type === 'taken' && payrollStartPeriod.value === null) {
+      entryForm.entry_type = 'adjustment'
+    }
   } catch (error: any) {
-    if (sequence !== dataLoadSequence) return
+    if (sequence !== dataLoadSequence || requestedKey !== absenceDataKey.value) return
     // Nepřítomnosti, průměry ani nárok se nemažou. Prázdný seznam by tu byl
     // obzvlášť zrádný: „žádná dovolená" a „nevíme" vedou k opačnému jednání.
     loadFailed.value = true
@@ -543,6 +921,9 @@ async function loadData() {
     if (sequence === dataLoadSequence) loading.value = false
   }
 }
+
+const absenceDataKey = computed(() => JSON.stringify([selectedEmploymentId.value, filterFrom.value, filterTo.value, absenceOffset.value, leaveYear.value]))
+const currentAbsenceData = computed(() => loadedAbsenceKey.value === absenceDataKey.value)
 
 // Stránkuje sdílená `PaginationBar` (číslo stránky od jedné); server zná offset.
 // Platí i pro firemní přehled — strop drží server, `total` je jediné, z čeho se
@@ -561,6 +942,7 @@ function showAllEmployees() {
 }
 
 async function createAbsence() {
+  if (!canCreateAbsence.value) return
   absenceError.value = ''
   saving.value = true
   try {
@@ -571,6 +953,7 @@ async function createAbsence() {
       date_to: absenceForm.date_to,
       expected_childbirth_date: isMaternity.value ? (absenceForm.expected_childbirth_date || null) : null,
       childbirth_date: isMaternity.value ? (absenceForm.childbirth_date || null) : null,
+      lone_carer: absenceForm.absence_type === 'ocr' && absenceForm.lone_carer,
       timezone_name: absenceForm.timezone_name,
       partial_first_minutes: hoursToMinutes(absenceForm.partial_first_hours, {
         nullable: true,
@@ -582,14 +965,35 @@ async function createAbsence() {
       }),
       average_snapshot_id: needsAverage.value ? absenceForm.average_snapshot_id : null,
       note: absenceForm.note,
+      ...(isPaidObstacle.value
+        ? {
+            obstacle_kind: absenceForm.obstacle_kind,
+            compensation_rate_basis_points: percentToBasisPoints(absenceForm.obstacle_rate_percent),
+            compensation_rate_reason: absenceForm.obstacle_rate_reason.trim() || null,
+          }
+        : {}),
     }
-    await payrollAbsenceApi.createAbsence(payload)
+    const savedAbsence = await payrollAbsenceApi.createAbsence(payload)
+    if (props.inlineEntry) {
+      inlineSavedDraft.value = inlineDraft.value
+      absenceOffset.value = 0
+      emit('changed')
+    }
     toast.success(t('payroll_absence.messages.absence_created'))
     await loadData()
+    if (props.inlineEntry) {
+      await nextTick()
+      const savedRecord = newAbsenceSection.value?.parentElement?.querySelector<HTMLElement>(
+        `[data-absence-id="${savedAbsence.id}"]`,
+      )
+      const focusTarget = savedRecord ?? inlineSavedMessage.value
+      focusTarget?.focus()
+    }
   } catch (error: any) {
     absenceError.value = error instanceof Error && !(error as any)?.response
       ? error.message
       : exactError(error, 'payroll_absence.messages.save_failed')
+    if (props.inlineEntry) await nextTick(() => absenceErrorMessage.value?.focus())
   } finally {
     saving.value = false
   }
@@ -611,6 +1015,83 @@ const overdrawPrompt = ref<{
   requestedMinutes: number
 } | null>(null)
 
+/**
+ * Co se schválením nebo zrušením nepřítomnosti stalo s případem dávky.
+ *
+ * Lhůta NEMPRI běží od události (§ 97 zák. č. 187/2006 Sb.), proto schválená
+ * neschopnost, OČR nebo mateřská rovnou založí případ. Účetní to musí vidět
+ * i s odkazem, kde případ doplní — a když případ nevznikl, proč.
+ */
+const sicknessNotice = ref<{ text: string, warning: boolean, to: RouteLocationRaw | null } | null>(null)
+const shiftsMissing = ref<{ name: string, employmentId: number, period: string, message: string } | null>(null)
+/** Co po schválení opravit jinde: docházka přes dny nepřítomnosti, schválený běh (C-22). */
+const approvalWarnings = ref<Array<{ name: string, code: string, message: string, path: string }>>([])
+
+function collectApprovalWarnings(item: PayrollAbsence, result: { warnings?: Array<{ code: string, message: string, path: string }> } | null | undefined) {
+  return (result?.warnings ?? []).map(warning => ({ name: item.full_name, ...warning }))
+}
+
+function showSicknessNotice(item: PayrollAbsence, outcome: PayrollAbsenceSicknessCaseOutcome | null | undefined): void {
+  if (!outcome) {
+    sicknessNotice.value = null
+    return
+  }
+  const kind = outcome.benefit_kind
+    ? t(`payroll.sicknessCases.benefitKinds.${outcome.benefit_kind}`)
+    : ''
+  const message = reasonText(outcome.reason_code, outcome.message)
+  // Založený případ, kterému chybí údaj (hodiny prvního dne), hlásí výzvu
+  // k doplnění; bez ní by NEMPRI z případu neprošlo.
+  // Událost z doby předchozího programu: podal-li podání on, rozhodne účetní.
+  const predecessorPeriod = outcome.outcome === 'created' && outcome.reason_code === 'sickness_case_predecessor_period'
+  const incomplete = outcome.outcome === 'created' && Boolean(outcome.reason_code) && !predecessorPeriod
+  let text = outcome.outcome === 'created'
+    ? (outcome.nempri_due_on
+        ? t('payroll.sicknessCases.absenceNotice.created', { kind, due: formatDate(outcome.nempri_due_on) })
+        : t('payroll.sicknessCases.absenceNotice.createdNoDue', { kind }))
+    : t(`payroll.sicknessCases.absenceNotice.${outcome.outcome}`, { kind, message })
+  if (incomplete) {
+    text += ' ' + t('payroll.sicknessCases.absenceNotice.incomplete', { kind, message })
+  }
+  if (predecessorPeriod) {
+    text += ' ' + t('payroll.sicknessCases.absenceNotice.predecessorPeriod', { kind, message })
+  }
+  sicknessNotice.value = {
+    text,
+    warning: outcome.outcome === 'skipped' || outcome.outcome === 'kept' || incomplete || predecessorPeriod,
+    to: sicknessCaseFromAbsence(item, outcome.case_id),
+  }
+}
+
+/*
+ * DPN bez nároku je VÝSLOVNÁ volba, ne nezaškrtnuté potvrzení účasti: server
+ * nezaškrtnuté políčko odmítne, aby se neschopnost tiše neschválila bez náhrady.
+ * Snížení náhrady se posílá jen tehdy, když ho účetní zvolila.
+ */
+type DpnDecisionExtras = {
+  insurance_eligibility?: 'not_eligible'
+  compensation_reduction?: DpnReduction
+  compensation_reduction_reason?: string
+  compensation_reduction_basis_points?: number
+  compensation_reduction_minor?: number
+}
+
+function dpnDecisionExtras(review: (typeof dpnReviews)[number] | undefined): DpnDecisionExtras {
+  if (!review) return {}
+  if (review.notEligible) return { insurance_eligibility: 'not_eligible' }
+  if (review.reduction === 'none') return {}
+  const extras: DpnDecisionExtras = {
+    compensation_reduction: review.reduction,
+    compensation_reduction_reason: review.reductionReason,
+  }
+  if (review.reduction === 'reduced_192_5') {
+    const value = Number(review.reductionValue.replace(',', '.'))
+    if (review.reductionMode === 'percent') extras.compensation_reduction_basis_points = Math.round(value * 100)
+    else extras.compensation_reduction_minor = Math.round(value * 100)
+  }
+  return extras
+}
+
 async function decide(
   item: PayrollAbsence,
   decision: 'approved' | 'rejected',
@@ -618,17 +1099,25 @@ async function decide(
 ) {
   const review = dpnReviews[item.id]
   saving.value = true
+  shiftsMissing.value = null
   try {
-    await payrollAbsenceApi.decide(item.id, {
+    const result = await payrollAbsenceApi.decide(item.id, {
       row_version: item.row_version,
       decision,
       first_day_fully_worked: review?.firstDayFullyWorked ?? false,
-      insurance_eligibility_confirmed: review?.insuranceConfirmed ?? false,
-      conflicting_benefit_excluded: review?.noConflictingBenefit ?? false,
+      insurance_eligibility_confirmed: review?.notEligible ? false : (review?.insuranceConfirmed ?? false),
+      conflicting_benefit_excluded: review?.notEligible ? false : (review?.noConflictingBenefit ?? false),
+      ...(decision === 'approved' ? dpnDecisionExtras(review) : {}),
       ...(overdrawConfirmed ? { overdraw_confirmed: true } : {}),
     })
+    emit('changed')
+    showSicknessNotice(item, result?.sickness_case)
+    approvalWarnings.value = collectApprovalWarnings(item, result)
     overdrawPrompt.value = null
     toast.success(t(`payroll_absence.messages.${decision}`))
+    if (result.calculation?.warning === 'obstacle_without_published_shifts') {
+      toast.warning(t('payroll_absence.obstacle.without_shifts', { name: item.full_name }))
+    }
     await loadData()
   } catch (error: any) {
     const payload = error?.response?.data?.error
@@ -643,6 +1132,17 @@ async function decide(
       return
     }
     overdrawPrompt.value = null
+    // DPN bez rozvrhu směn: hláška s proklikem zůstane stát, toast by zmizel
+    // dřív, než uživatel pochopí, kde se směny zakládají.
+    if (payload?.code === 'absence_shifts_missing' && typeof payload.employment_id === 'number') {
+      shiftsMissing.value = {
+        name: item.full_name,
+        employmentId: payload.employment_id,
+        period: typeof payload.period === 'string' ? payload.period : item.date_from.slice(0, 7),
+        message: payload.message,
+      }
+      return
+    }
     toast.error(payload?.message || t('payroll_absence.messages.save_failed'))
   } finally {
     saving.value = false
@@ -725,13 +1225,19 @@ async function approveSelected() {
   // který vidí konkrétní čísla, ne dávka.
   const failures: ApproveFailure[] = []
   let approved = 0
+  const withoutShifts: string[] = []
+  const warnings: typeof approvalWarnings.value = []
   for (const item of items) {
     try {
-      await payrollAbsenceApi.decide(item.id, {
+      const result = await payrollAbsenceApi.decide(item.id, {
         row_version: item.row_version,
         decision: 'approved',
       })
       approved += 1
+      warnings.push(...collectApprovalWarnings(item, result))
+      if (result.calculation?.warning === 'obstacle_without_published_shifts') {
+        withoutShifts.push(item.full_name)
+      }
     } catch (error: any) {
       failures.push({
         absenceId: item.id,
@@ -742,7 +1248,14 @@ async function approveSelected() {
     }
   }
   approveFailures.value = failures
-  if (approved > 0) toast.success(t('payroll_absence.bulk.approved', { count: approved }))
+  approvalWarnings.value = warnings
+  if (approved > 0) {
+    emit('changed')
+    toast.success(t('payroll_absence.bulk.approved', { count: approved }))
+  }
+  if (withoutShifts.length > 0) {
+    toast.warning(t('payroll_absence.obstacle.without_shifts', { name: withoutShifts.join(', ') }))
+  }
   bulkApprovalOpen.value = false
   selectedAbsenceIds.value = []
   await loadData()
@@ -770,7 +1283,9 @@ async function cancel(item: PayrollAbsence) {
   }))) return
   saving.value = true
   try {
-    await payrollAbsenceApi.cancel(item.id, item.row_version)
+    const result = await payrollAbsenceApi.cancel(item.id, item.row_version)
+    emit('changed')
+    showSicknessNotice(item, result?.sickness_case)
     toast.success(t('payroll_absence.messages.cancelled'))
     await loadData()
   } catch (error: any) {
@@ -789,6 +1304,7 @@ async function cancel(item: PayrollAbsence) {
  * a údaj do hlášení ČSSZ, takže tichá záměna je tady to nejhorší, co se může stát.
  */
 async function loadAverageSuggestion() {
+  if (props.inlineEntry && tab.value !== 'averages') return
   const employmentId = averageForm.employment_id
   const requestedYear = averageForm.applicable_year
   const requestedQuarter = averageForm.applicable_quarter
@@ -821,21 +1337,26 @@ async function loadAverageSuggestion() {
 }
 
 /*
- * Nedá-li se odvodit, formulář se VYPRÁZDNÍ (nuly, tedy výchozí stav) — nechat
+ * Nedá-li se doba odvodit, zůstane prázdná — nechat
  * v něm čísla z předchozího vztahu nebo čtvrtletí by bylo horší než prázdno.
  */
 function applyAverageSuggestion(suggestion: AverageEarningSuggestion) {
   averageForm.decisive_from = suggestion.decisive_from
   averageForm.decisive_to = suggestion.decisive_to
   const gross = (suggestion.gross_earnings_minor ?? 0) / 100
-  const hours = (suggestion.worked_minutes ?? 0) / 60
-  const days = suggestion.worked_days ?? 0
+  // Vztah, který v rozhodném období ještě netrval, v něm prokazatelně
+  // neodpracoval nic: 0 h a 0 dnů, ne prázdná pole s obecnou chybou čísla.
+  const notEmployed = suggestion.employment_started_after_decisive_period === true
+  const units = suggestion.worked_duration_units
+    ?? (suggestion.worked_minutes == null ? (notEmployed ? 0 : null) : suggestion.worked_minutes * 50)
+  const hours = units == null ? '' : units % 50 === 0 ? String(units / 3000) : formatPayrollDuration(units)
+  const days = suggestion.worked_days ?? (notEmployed ? 0 : '')
+  averageOriginalDuration.value = units == null ? null : { raw: hours, units }
   averageForm.gross_earnings_czk = gross
   averageForm.worked_hours = hours
   averageForm.worked_days = days
-  // § 355 ZP — skutečný průměr nevznikne, průměr se STANOVUJE z pravděpodobného
-  // výdělku zmrazeného v podmínkách vztahu. Účetní ho tady nepřepisuje, jen
-  // potvrzuje; přepsat ho jde na kartě vztahu, kde ho i odůvodnila.
+  // § 355 ZP — návrh pravděpodobného výdělku účetní posoudí a může upravit,
+  // zejména vychází-li pouze ze sjednané sazby bez obvyklých složek mzdy.
   averageForm.probable_hourly_czk = suggestion.source_kind === 'probable'
     ? (suggestion.probable_hourly_minor ?? 0) / 100
     : null
@@ -845,21 +1366,46 @@ function applyAverageSuggestion(suggestion: AverageEarningSuggestion) {
   averagePrefill.value = suggestion.ready ? { gross, hours, days } : null
 }
 
+function averageWorkedTimePayload(): { worked_minutes: number } | { worked_duration_units: number } {
+  const raw = String(averageForm.worked_hours)
+  const original = averageOriginalDuration.value
+  const units = original?.raw === raw ? original.units : parsePayrollDuration(raw)
+  if (units == null) throw new Error(t('payroll_absence.validation.exact_hours'))
+  return units % 50 === 0 ? { worked_minutes: units / 50 } : { worked_duration_units: units }
+}
+
+/**
+ * Chyba vstupu se jménem pole. Obecné „Zadejte platné číslo" u formuláře
+ * s pěti čísly neříkalo, které z nich je špatně.
+ */
+function averageField<T>(labelKey: string, read: () => T): T {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof Error) throw new Error(`${t(labelKey)}: ${error.message}`)
+    throw error
+  }
+}
+
 async function createAverage() {
   averageError.value = ''
   saving.value = true
   try {
+    const workedDays = averageField('payroll_absence.averages.worked_days', () => {
+      if (averageForm.worked_days === '') throw new Error(t('payroll_absence.validation.number'))
+      return wholeNumber(averageForm.worked_days)
+    })
     await payrollAbsenceApi.createAverage({
       employment_id: averageForm.employment_id,
       applicable_year: wholeNumber(averageForm.applicable_year, true),
       applicable_quarter: wholeNumber(averageForm.applicable_quarter, true),
       decisive_from: averageForm.decisive_from,
       decisive_to: averageForm.decisive_to,
-      gross_earnings_minor: toMinor(averageForm.gross_earnings_czk),
-      longer_period_allocated_minor: toMinor(averageForm.longer_period_allocated_czk),
-      worked_minutes: hoursToMinutes(averageForm.worked_hours),
-      worked_days: wholeNumber(averageForm.worked_days),
-      probable_hourly_minor: toMinor(averageForm.probable_hourly_czk, true, true),
+      gross_earnings_minor: averageField('payroll_absence.averages.gross_minor', () => toMinor(averageForm.gross_earnings_czk)),
+      longer_period_allocated_minor: averageField('payroll_absence.averages.allocated_minor', () => toMinor(averageForm.longer_period_allocated_czk)),
+      ...averageField('payroll_absence.averages.worked_minutes', averageWorkedTimePayload),
+      worked_days: workedDays,
+      probable_hourly_minor: averageField('payroll_absence.averages.probable_minor',() => toMinor(averageForm.probable_hourly_czk, true, true)),
       rationale: averageForm.rationale || null,
     })
     toast.success(t('payroll_absence.messages.average_created'))
@@ -877,6 +1423,7 @@ async function approveAverage(item: AverageSnapshot) {
   saving.value = true
   try {
     await payrollAbsenceApi.approveAverage(item.id, item.row_version)
+    emit('changed')
     toast.success(t('payroll_absence.messages.average_approved'))
     await loadData()
   } catch (error: any) {
@@ -924,7 +1471,7 @@ async function loadLeaveCandidates() {
     leaveCandidates.value = page.items
     leaveCandidateTotal.value = page.total
     selectedLeaveCandidates.value = selectedLeaveCandidates.value.filter(id =>
-      page.items.some(candidate => candidate.ready && candidate.employment_id === id))
+      page.items.some(candidate => isLeaveCandidateSelectable(candidate) && candidate.employment_id === id))
   } catch (error: any) {
     leaveCandidateError.value = exactError(error, 'payroll_absence.leave.automatic_load_failed')
   } finally {
@@ -940,7 +1487,7 @@ function goToLeaveCandidatePage(nextPage: number) {
 
 function selectAllReadyCandidates() {
   selectedLeaveCandidates.value = leaveCandidates.value
-    .filter(candidate => candidate.ready)
+    .filter(isLeaveCandidateSelectable)
     .map(candidate => candidate.employment_id)
 }
 
@@ -956,6 +1503,11 @@ async function createAutomaticEntitlements() {
         employment_id: candidate.employment_id,
         input_version: candidate.input_version,
       })),
+      absence_decisions: Object.fromEntries(
+        [...new Set(selectedReadyCandidates.value.flatMap(assessmentTypes))]
+          .filter(type => absenceDecisions.value[type] !== undefined)
+          .map(type => [type, absenceDecisions.value[type]]),
+      ),
     })
     toast.success(t('payroll_absence.leave.automatic_created', {
       count: selectedReadyCandidates.value.length,
@@ -985,7 +1537,7 @@ async function loadAverageCandidates() {
     averageCandidates.value = page.items
     averageCandidateTotal.value = page.total
     selectedAverageCandidates.value = selectedAverageCandidates.value.filter(id =>
-      page.items.some(candidate => candidate.ready && candidate.employment_id === id))
+      page.items.some(candidate => averageCandidateSelectable(candidate) && candidate.employment_id === id))
   } catch (error: any) {
     averageCandidateError.value = exactError(error, 'payroll_absence.averages.bulk_load_failed')
   } finally {
@@ -1005,22 +1557,36 @@ function selectAllReadyAverageCandidates() {
     .map(candidate => candidate.employment_id)
 }
 
+/** Vybere schválené průměry, které neodpovídají dnešním podkladům. */
+function selectOutdatedAverageCandidates() {
+  selectedAverageCandidates.value = averageCandidates.value
+    .filter(averageRecalculable)
+    .map(candidate => candidate.employment_id)
+}
+
 async function createAveragesBulk() {
   if (selectedReadyAverageCandidates.value.length === 0) return
   saving.value = true
   averageCandidateError.value = ''
+  averageSkipped.value = []
+  probableResult.value = null
   try {
-    const created = await payrollAbsenceApi.createAveragesBulk({
+    const result = await payrollAbsenceApi.createAveragesBulk({
       year: bulkAverageYear.value,
       quarter: bulkAverageQuarter.value,
       items: selectedReadyAverageCandidates.value.map(candidate => ({
         employment_id: candidate.employment_id,
         input_version: candidate.input_version,
+        // Neaktuální schválený průměr: výslovně žádáme novou revizi.
+        ...(averageRecalculable(candidate) ? { recalculate_outdated: true } : {}),
       })),
     })
-    toast.success(t('payroll_absence.averages.bulk_created', { count: created.length }))
+    toast.success(t('payroll_absence.averages.bulk_created', { count: result.averages.length }))
     selectedAverageCandidates.value = []
     await loadAverageCandidates()
+    // Přeskočené vztahy (návrh mezitím přestal být připravený) se ukážou
+    // jménem a důvodem, ostatní se schválily.
+    averageSkipped.value = result.skipped
   } catch (error: any) {
     // Podklady se mezitím změnily (nový/opravený běh) — návrh už neplatí,
     // znovunačtení ukáže aktuální stav místo tichého založení na starých číslech.
@@ -1037,6 +1603,48 @@ async function createAveragesBulk() {
   }
 }
 
+async function setProbableBulk() {
+  if (selectedAverageCandidates.value.length === 0) return
+  probableError.value = ''
+  let amount: number | null
+  try {
+    amount = toMinor(probableForm.amount_czk, false, true)
+  } catch (error) {
+    probableError.value = `${t('payroll_absence.averages.probable_bulk.amount')}: ${(error as Error).message}`
+    return
+  }
+  const rationale = probableForm.rationale.trim()
+  if (rationale === '') {
+    probableError.value = t('payroll_absence.averages.probable_bulk.rationale_required')
+    return
+  }
+  saving.value = true
+  averageSkipped.value = []
+  try {
+    const result = await payrollAbsenceApi.setProbableBulk({
+      year: bulkAverageYear.value,
+      quarter: bulkAverageQuarter.value,
+      probable_hourly_minor: amount!,
+      rationale,
+      employment_ids: [...selectedAverageCandidates.value],
+    })
+    if (result.counts.applied + result.counts.unchanged > 0) {
+      toast.success(t('payroll_absence.averages.probable_bulk.done', {
+        applied: result.counts.applied,
+        unchanged: result.counts.unchanged,
+      }))
+    }
+    // Úspěšné řádky z výběru zmizí, chybné zůstanou vybrané k dalšímu kroku.
+    selectedAverageCandidates.value = result.failed.map(row => row.employment_id)
+    await loadAverageCandidates()
+    probableResult.value = result
+  } catch (error: any) {
+    probableError.value = exactError(error, 'payroll_absence.messages.save_failed')
+  } finally {
+    saving.value = false
+  }
+}
+
 async function createEntry() {
   entryError.value = ''
   saving.value = true
@@ -1048,6 +1656,9 @@ async function createEntry() {
       entry_type: entryForm.entry_type,
       minutes_delta: hoursToMinutes(entryForm.hours_delta, { nonZero: true, signed: true }),
       reason: entryForm.reason,
+      // Doložení původu patří jen k převzatému čerpání; u ostatních typů ho
+      // server odmítne, protože se nemá k čemu vztáhnout.
+      ...(isHistoricTakenEntry.value ? { source_reference: entryForm.source_reference } : {}),
     })
     toast.success(t('payroll_absence.messages.entry_created'))
     await loadData()
@@ -1060,12 +1671,26 @@ async function createEntry() {
   }
 }
 
-function minutes(value: number) {
+function minutes(value: number | null) {
+  if (value === null) return t('payroll.worked_hours.unknown')
   const sign = value < 0 ? '−' : ''
   const absolute = Math.abs(value)
   return `${sign}${Math.floor(absolute / 60)}:${String(absolute % 60).padStart(2, '0')}`
 }
 
+/*
+ * Převzaté čerpání zůstatek snižuje, takže se hodiny předvyplní záporně.
+ * Je to PŘEDVYPLNĚNÍ, ne tichá úprava odesílané hodnoty — uživatel znaménko
+ * vidí a smí ho přepsat; server kladnou hodnotu odmítne.
+ */
+watch(() => entryForm.entry_type, (type, previous) => {
+  if (type === previous) return
+  if (type === 'taken') {
+    entryForm.hours_delta = -Math.abs(entryForm.hours_delta || 8)
+  } else {
+    entryForm.source_reference = ''
+  }
+})
 watch(selectedEmployeeId, employeeId => {
   const available = employments.value.filter(item => item.employee_id === employeeId)
   if (!available.some(item => item.id === selectedEmploymentId.value)) {
@@ -1093,7 +1718,7 @@ watch(selectedEmploymentId, () => {
   absenceOffset.value = 0
   selectedAbsenceIds.value = []
   approveFailures.value = []
-  void loadData()
+  if (!props.inlineEntry) void loadData()
 })
 // Rozsah dat se načítá až tlačítkem Načíst znovu, ale zúžený filtr nesmí
 // uživatele nechat stát na stránce, která už neexistuje.
@@ -1125,40 +1750,133 @@ watch(
 watch(() => averageForm.employment_id, () => {
   void loadAverageSuggestion()
 })
+function openAbsenceAverage(date = absenceForm.date_from): void {
+  tab.value = 'averages'
+  const { year, quarter } = averagePeriodForDate(date)
+  if (props.inlineEntry && year > 0 && quarter > 0) {
+    if (averageForm.applicable_year !== year || averageForm.applicable_quarter !== quarter) {
+      averageForm.applicable_year = year
+      averageForm.applicable_quarter = quarter
+      return
+    }
+    if (averageSuggestion.value !== null) return
+    void loadAverageSuggestion()
+  }
+}
 watch([bulkAverageYear, bulkAverageQuarter], () => {
   averageCandidateOffset.value = 0
   selectedAverageCandidates.value = []
   void loadAverageCandidates()
 })
-onMounted(async () => {
+const newAbsenceSection = ref<HTMLElement | null>(null)
+watch([newAbsenceSection, () => route.hash], ([section, hash]) => {
+  if (!props.inlineEntry && hash === '#nova-nepritomnost' && section && preselectedEmploymentId() === selectedEmploymentId.value) {
+    section.focus()
+  }
+}, { flush: 'post' })
+
+async function loadView() {
+  loading.value = true
+  loadFailed.value = false
   try {
     await loadContext()
-    await Promise.all([loadData(), loadLeaveCandidates(), loadAverageCandidates()])
+    if (props.inlineEntry) {
+      await loadData()
+      if (inlineInitialDraft.value === '') inlineInitialDraft.value = inlineDraft.value
+      await nextTick()
+      newAbsenceSection.value?.focus({ preventScroll: true })
+    } else {
+      await Promise.all([loadData(), loadLeaveCandidates(), loadAverageCandidates()])
+    }
   } catch (error: any) {
     toast.error(error?.response?.data?.error?.message || t('payroll_absence.messages.load_failed'))
+    loadFailed.value = true
     loading.value = false
   }
-})
+}
+onMounted(loadView)
 </script>
 
 <template>
   <div class="space-y-6">
-    <header class="flex flex-wrap items-start justify-between gap-4">
+    <PayrollJmhzReturnBar v-if="!inlineEntry" :quick-inputs-return="quickInputsReturn" />
+    <header v-if="!inlineEntry" class="flex flex-wrap items-start justify-between gap-4">
       <div>
         <h1 class="text-2xl font-semibold text-neutral-900">{{ t('payroll_absence.title') }}</h1>
         <p class="mt-1 max-w-3xl text-sm text-neutral-500">{{ t('payroll_absence.subtitle') }}</p>
       </div>
-      <span class="rounded-full bg-warning-50 px-3 py-1 text-xs font-medium text-warning-700">
-        {{ t('payroll_absence.manual_review') }}
-      </span>
+      <details class="max-w-lg rounded-lg border border-neutral-200 bg-surface px-3 py-2 text-sm text-neutral-700">
+        <summary class="cursor-pointer text-xs font-medium">{{ t('payroll_absence.manual_review') }}</summary>
+        <p class="mt-2">{{ t('payroll_absence.review_notice') }}</p>
+      </details>
     </header>
 
-    <section class="rounded-xl border border-warning-200 bg-warning-50 p-4 text-sm text-warning-800">
-      {{ t('payroll_absence.review_notice') }}
+    <section
+      v-if="sicknessNotice"
+      class="flex flex-wrap items-center gap-2 rounded-xl border p-4 text-sm"
+      :class="sicknessNotice.warning
+        ? 'border-warning-200 bg-warning-50 text-warning-800'
+        : 'border-info-200 bg-info-50 text-info-800'"
+      data-test="absence-sickness-case-notice"
+    >
+      <span>{{ sicknessNotice.text }}</span>
+      <RouterLink
+        v-if="canReadSubmissions && sicknessNotice.to"
+        :to="sicknessNotice.to"
+        :target="inlineEntry ? '_blank' : undefined"
+        :rel="inlineEntry ? 'noopener' : undefined"
+        class="font-semibold underline"
+        data-test="absence-sickness-case-link"
+      >
+        {{ t('payroll.sicknessCases.absenceNotice.open') }}
+      </RouterLink>
+    </section>
+
+    <section v-if="approvalWarnings.length" class="rounded-xl border border-warning-200 bg-warning-50 p-3 text-sm text-warning-800" role="alert">
+      <ExpandableList :items="approvalWarnings" :item-key="(_, index) => index" :search-text="item => item.name" :preview-limit="3" test-id="absence-approval-warnings">
+        <template #item="{ item: warning }">
+          <div class="flex flex-wrap items-center gap-2" :data-test="`absence-approval-warning-${warning.code}`">
+            <span class="min-w-0 flex-1">
+              <strong>{{ warning.name }}:</strong> {{ warning.code === 'absence_manual_work_time_unverifiable' ? t('payroll_absence.manual_work_time_unverifiable') : warning.message }}
+            </span>
+            <RouterLink :to="warning.path" :target="inlineEntry ? '_blank' : undefined" :rel="inlineEntry ? 'noopener' : undefined" :class="[btnOutline('warning'), 'whitespace-nowrap']">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
+              {{ t('payroll_absence.approval_warning_open') }}
+            </RouterLink>
+          </div>
+        </template>
+      </ExpandableList>
+    </section>
+
+    <section
+      v-if="shiftsMissing"
+      class="flex flex-wrap items-center gap-2 rounded-xl border border-warning-200 bg-warning-50 p-4 text-sm text-warning-800"
+      role="alert"
+      data-test="absence-shifts-missing"
+    >
+      <span class="min-w-0 flex-1">
+        <strong>{{ shiftsMissing.name }}:</strong> {{ shiftsMissing.message }}
+      </span>
+      <RouterLink
+        :to="{ path: '/payroll/time', query: { employment: String(shiftsMissing.employmentId), period: shiftsMissing.period } }"
+        :target="inlineEntry ? '_blank' : undefined"
+        :rel="inlineEntry ? 'noopener' : undefined"
+        :class="[btnFilled('primary'), 'whitespace-nowrap']"
+        data-test="absence-shifts-missing-link"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.calendar" /></svg>
+        {{ t('payroll_absence.shifts_missing.open') }}
+      </RouterLink>
     </section>
 
     <EmptyState
-      v-if="hasNoEmployments"
+      v-if="inlineEntry && !loading && !loadFailed && allEmployees"
+      boxed
+      icon="user"
+      :message="t('payroll.quick_inputs.person_month.absence_employment_unavailable')"
+    />
+    <EmptyState
+      v-else-if="hasNoEmployments"
       boxed
       icon="user"
       cta-icon="user"
@@ -1170,7 +1888,7 @@ onMounted(async () => {
     />
 
     <template v-else>
-    <section class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
+    <section v-if="!inlineEntry" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
       <div class="grid gap-4 md:grid-cols-4">
         <div>
           <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.employee') }}</span>
@@ -1229,23 +1947,24 @@ onMounted(async () => {
       </div>
     </section>
 
-    <nav class="mb-5 flex flex-wrap gap-1 border-b border-neutral-200" :aria-label="t('payroll_absence.tabs.label')">
+    <nav v-if="!inlineEntry || tab !== 'absences'" class="mb-5 flex flex-wrap gap-1 border-b border-neutral-200" :aria-label="t('payroll_absence.tabs.label')">
       <button
-        v-for="name in (['absences', 'averages', 'leave'] as const)"
+        v-for="name in (inlineEntry ? absenceTabs.slice(0, 2) : absenceTabs)"
         :key="name"
         type="button"
         :data-test="`tab-${name}`"
-        class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+        class="-mb-px inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
         :class="tab === name
           ? 'border-payroll-600 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
         @click="tab = name"
       >
+        <TabIcon :name="tabIcons[name]" />
         {{ t(`payroll_absence.tabs.${name}`) }}
       </button>
     </nav>
 
-    <div v-if="loading" class="grid gap-4 md:grid-cols-2">
+    <div v-if="loading && !currentAbsenceData" class="grid gap-4 md:grid-cols-2">
       <div v-for="index in 4" :key="index" class="h-40 animate-pulse rounded-xl bg-neutral-100" />
     </div>
 
@@ -1255,7 +1974,7 @@ onMounted(async () => {
       boxed
       data-test="load-failed"
       :message="t('payroll_absence.messages.load_failed_hint')"
-      @action="loadData"
+      @action="inlineEntry || employments.length === 0 ? loadView() : loadData()"
     />
 
     <template v-else-if="tab === 'absences'">
@@ -1266,20 +1985,94 @@ onMounted(async () => {
       >
         {{ t('payroll_absence.absences.new_needs_person') }}
       </p>
-      <section v-if="canWrite && !allEmployees" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
-        <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll_absence.absences.new') }}</h2>
-        <form data-test="absence-form" class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4" @submit.prevent="createAbsence">
-          <div>
+      <section v-if="canWrite && !allEmployees" id="nova-nepritomnost" ref="newAbsenceSection" tabindex="-1" class="@container rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6" :class="{ 'focus:outline-none': inlineEntry }">
+        <h2 v-if="!inlineEntry" class="text-lg font-semibold text-neutral-900">{{ t('payroll_absence.absences.new') }}</h2>
+        <form :id="inlineEntry?.formId" data-test="absence-form" class="grid items-start gap-4 [&>*]:min-w-0" :class="[editorGridClass, { 'mt-4': !inlineEntry }]" @submit.prevent="createAbsence">
+          <div :class="{ 'col-span-full': inlineEntry }">
             <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.absences.type') }}</span>
             <SearchableSelect
               v-model="absenceForm.absence_type"
               data-test="absence-type"
               :options="absenceTypeOptions"
               :clearable="false"
+              :wrap-options="Boolean(inlineEntry)"
+              :title="inlineEntry ? t(`payroll_absence.types.${absenceForm.absence_type}`) : undefined"
               accent="payroll"
               :aria-label="t('payroll_absence.absences.type')"
             />
+            <p v-if="absenceForm.absence_type === 'holiday_compensatory_time_off'" class="mt-1 text-xs text-neutral-500" data-test="absence-holiday-time-off-hint">{{ t('payroll_absence.absences.holiday_time_off_hint') }}</p>
+            <p
+              v-if="isUnpaidExcused"
+              data-test="absence-unpaid-excused-hint"
+              class="mt-1 text-xs text-neutral-500"
+            >
+              {{ t('payroll_absence.absences.unpaid_excused_hint') }}
+            </p>
+            <p
+              v-if="isInvalidTermination"
+              data-test="absence-invalid-termination-hint"
+              class="mt-1 text-xs text-neutral-500"
+            >
+              {{ t('payroll_absence.absences.invalid_termination_hint') }}
+            </p>
           </div>
+          <template v-if="isPaidObstacle">
+            <div :class="inlineEntry ? 'col-span-full' : 'sm:col-span-2'" data-test="absence-obstacle">
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.obstacle.kind') }}</span>
+              <SearchableSelect
+                v-model="absenceForm.obstacle_kind"
+                data-test="absence-obstacle-kind"
+                :options="obstacleKindOptions"
+                :placeholder="t('payroll_absence.select')"
+                accent="payroll"
+                :aria-label="t('payroll_absence.obstacle.kind')"
+              />
+              <p class="mt-1 text-xs text-neutral-500" data-test="absence-obstacle-hint">
+                {{ absenceForm.obstacle_kind
+                  ? t(`payroll_absence.obstacle.hints.${absenceForm.obstacle_kind}`)
+                  : t(`payroll_absence.obstacle.pick_hint.${absenceForm.absence_type}`) }}
+              </p>
+            </div>
+            <label v-if="selectedObstacleRule">
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.obstacle.rate') }}</span>
+              <input
+                v-model.number="absenceForm.obstacle_rate_percent"
+                data-test="absence-obstacle-rate"
+                type="number"
+                step="0.01"
+                :min="selectedObstacleRule.min_rate_basis_points / 100"
+                :max="selectedObstacleRule.max_rate_basis_points / 100"
+                :disabled="obstacleRateFixed"
+                :class="fieldClass"
+              >
+              <span class="mt-1 block text-xs text-neutral-500">
+                {{ obstacleRateFixed
+                  ? t('payroll_absence.obstacle.rate_fixed')
+                  : t('payroll_absence.obstacle.rate_range', {
+                    min: selectedObstacleRule.min_rate_basis_points / 100,
+                    max: selectedObstacleRule.max_rate_basis_points / 100,
+                  }) }}
+              </span>
+            </label>
+            <label v-if="selectedObstacleRule && (obstacleReasonRequired || !obstacleRateFixed)">
+              <span class="mb-1 block text-xs font-medium text-neutral-600">
+                {{ t('payroll_absence.obstacle.reason') }}<template v-if="obstacleReasonRequired"> *</template>
+              </span>
+              <input
+                v-model="absenceForm.obstacle_rate_reason"
+                data-test="absence-obstacle-reason"
+                type="text"
+                maxlength="500"
+                :required="obstacleReasonRequired"
+                :class="fieldClass"
+              >
+              <span class="mt-1 block text-xs text-neutral-500">
+                {{ absenceForm.obstacle_kind === 'partial_unemployment'
+                  ? t('payroll_absence.obstacle.reason_hint_partial_unemployment')
+                  : t('payroll_absence.obstacle.reason_hint') }}
+              </span>
+            </label>
+          </template>
           <label>
             <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.from') }}</span>
             <DateInput v-model="absenceForm.date_from" required :class="fieldClass" />
@@ -1306,11 +2099,23 @@ onMounted(async () => {
                 :class="fieldClass"
               />
             </label>
-            <p class="text-xs text-neutral-500 sm:col-span-2" data-test="absence-childbirth-hint">
+            <p class="text-xs text-neutral-500" :class="inlineEntry ? 'col-span-full' : 'sm:col-span-2'" data-test="absence-childbirth-hint">
               {{ t('payroll_absence.absences.childbirth_hint') }}
             </p>
           </template>
-          <div v-if="needsAverage">
+          <label v-if="absenceForm.absence_type === 'ocr'" class="flex items-start gap-2" :class="inlineEntry ? 'col-span-full' : 'sm:col-span-2'">
+            <input
+              v-model="absenceForm.lone_carer"
+              data-test="absence-lone-carer"
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 rounded border-neutral-300"
+            >
+            <span class="text-sm text-neutral-700">
+              {{ t('payroll_absence.absences.lone_carer') }}
+              <span class="block text-xs text-neutral-500">{{ t('payroll_absence.absences.lone_carer_hint') }}</span>
+            </span>
+          </label>
+          <div v-if="needsAverage" :class="{ 'col-span-full': inlineEntry }">
             <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.absences.average') }}</span>
             <SearchableSelect
               v-model="absenceForm.average_snapshot_id"
@@ -1327,9 +2132,9 @@ onMounted(async () => {
             <button
               v-if="noAverageAvailable"
               type="button"
-              :class="[btnOutline('primary'), 'mt-2']"
+              :class="[inlineEntry ? btnOutlineSmWrap('primary') : btnOutline('primary'), 'mt-2 max-w-full', { 'min-h-9': inlineEntry }]"
               data-test="go-to-averages"
-              @click="tab = 'averages'"
+              @click="openAbsenceAverage()"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path :d="ICONS.chart" />
@@ -1359,12 +2164,13 @@ onMounted(async () => {
               :class="fieldClass"
             >
           </label>
-          <label class="sm:col-span-2">
+          <label :class="inlineEntry ? 'col-span-full' : 'sm:col-span-2'">
             <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.note') }}</span>
             <input v-model="absenceForm.note" maxlength="1000" type="text" :class="fieldClass">
           </label>
-          <div class="flex flex-col items-end gap-1.5 sm:col-span-2 lg:col-span-4">
+          <div class="col-span-full flex flex-col gap-1.5" :class="inlineEntry ? 'items-start' : 'items-end'">
             <button
+              v-if="!inlineEntry?.formId"
               :class="btnFilled('primary')"
               :disabled="!canCreateAbsence"
               :title="disabledTitle(!canCreateAbsence, null)"
@@ -1373,27 +2179,32 @@ onMounted(async () => {
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path :d="ICONS.plus" />
               </svg>
-              {{ t('payroll_absence.absences.create') }}
+              {{ t(inlineEntry ? 'payroll.quick_inputs.person_month.save_absence' : 'payroll_absence.absences.create') }}
             </button>
             <p v-if="absenceBlockedReason" :class="BTN_DISABLED_NOTE" data-test="absence-create-blocked">
               {{ absenceBlockedReason }}
             </p>
+            <p v-if="inlineSavedDraft && inlineDraft === inlineSavedDraft" ref="inlineSavedMessage" tabindex="-1" class="text-sm text-success-800" role="status" data-test="absence-inline-saved">
+              {{ t('payroll.quick_inputs.person_month.absence_saved') }}
+            </p>
           </div>
           <p
             v-if="absenceError"
+            ref="absenceErrorMessage"
             data-test="absence-error"
             role="alert"
-            class="rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700 sm:col-span-2 lg:col-span-4"
+            tabindex="-1"
+            class="col-span-full rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700"
           >
             {{ absenceError }}
           </p>
         </form>
       </section>
 
-      <section>
+      <section v-if="!inlineEntry || absences.length > 0 || inlineSavedDraft">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll_absence.absences.list') }}</h2>
-          <div v-if="canWrite && selectableAbsences.length > 0" class="flex flex-wrap gap-2">
+          <div v-if="!inlineEntry && canWrite && selectableAbsences.length > 0" class="flex flex-wrap gap-2">
             <button
               type="button"
               :class="btnOutline('neutral')"
@@ -1401,7 +2212,7 @@ onMounted(async () => {
               @click="toggleAllRequested"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>
-              {{ t(allRequestedSelected ? 'payroll_absence.bulk.clear_selection' : 'payroll_absence.bulk.select_all') }}
+              {{ t(allRequestedSelected ? 'payroll_absence.bulk.clear_selection' : 'payroll_absence.bulk.select_page') }}
             </button>
             <button
               v-if="selectedAbsenceIds.length > 0"
@@ -1450,11 +2261,11 @@ onMounted(async () => {
           {{ t('payroll_absence.absences.empty') }}
         </p>
         <div v-else class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          <article v-for="item in absences" :key="item.id" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
+          <article v-for="item in absences" :key="item.id" :data-absence-id="inlineEntry ? item.id : undefined" :tabindex="inlineEntry ? -1 : undefined" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm">
             <div class="flex items-start justify-between gap-3">
               <div class="flex items-start gap-3">
                 <input
-                  v-if="canWrite && item.status === 'requested'"
+                  v-if="!inlineEntry && canWrite && item.status === 'requested'"
                   type="checkbox"
                   class="mt-1 h-4 w-4 rounded border-neutral-300 text-payroll-600 focus:ring-payroll-500"
                   data-test="absence-select"
@@ -1493,6 +2304,25 @@ onMounted(async () => {
                   </dd>
                 </div>
               </template>
+              <div v-if="item.obstacle_kind" class="col-span-2" data-test="absence-obstacle-value">
+                <dt class="text-neutral-500">{{ t('payroll_absence.obstacle.kind') }}</dt>
+                <dd class="font-medium text-neutral-900">
+                  {{ t(`payroll_absence.obstacle.kinds.${item.obstacle_kind}`) }}
+                  · {{ t('payroll_absence.obstacle.rate_value', { rate: formatPercent(item.compensation_rate_basis_points ?? 10000) }) }}
+                </dd>
+                <dd v-if="item.compensation_rate_reason" class="text-xs text-neutral-500">{{ item.compensation_rate_reason }}</dd>
+              </div>
+              <div
+                v-else-if="['employee_obstacle', 'employer_obstacle'].includes(item.absence_type) && item.status === 'requested'"
+                class="col-span-2 rounded-lg bg-warning-50 p-2 text-xs text-warning-800"
+                data-test="absence-obstacle-missing"
+              >
+                {{ t('payroll_absence.obstacle.kind_missing') }}
+              </div>
+              <div v-if="['dpn', 'quarantine'].includes(item.absence_type)" data-test="absence-sickness-window-carried-value">
+                <dt class="text-neutral-500">{{ t('payroll_absence.absences.sickness_window_carried_days') }}</dt>
+                <dd class="font-medium text-neutral-900">{{ item.sickness_window_carried_days }}</dd>
+              </div>
             </dl>
             <p v-if="item.note" class="mt-3 text-sm text-neutral-600">{{ item.note }}</p>
             <div v-if="item.correction_pending" class="mt-3 rounded-lg bg-warning-50 p-2 text-xs text-warning-800">
@@ -1503,9 +2333,41 @@ onMounted(async () => {
               data-test="dpn-review"
               class="mt-4 space-y-2 rounded-lg border border-warning-200 bg-warning-50 p-3 text-xs text-warning-900"
             >
-              <label class="flex gap-2"><input v-model="dpnReviews[item.id].insuranceConfirmed" type="checkbox"> {{ t('payroll_absence.dpn.insurance') }}</label>
-              <label class="flex gap-2"><input v-model="dpnReviews[item.id].noConflictingBenefit" type="checkbox"> {{ t('payroll_absence.dpn.no_conflict') }}</label>
+              <label class="flex gap-2"><input v-model="dpnReviews[item.id].insuranceConfirmed" type="checkbox" :disabled="dpnReviews[item.id].notEligible"> {{ t('payroll_absence.dpn.insurance') }}</label>
+              <label class="flex gap-2"><input v-model="dpnReviews[item.id].noConflictingBenefit" type="checkbox" :disabled="dpnReviews[item.id].notEligible"> {{ t('payroll_absence.dpn.no_conflict') }}</label>
               <label class="flex gap-2"><input v-model="dpnReviews[item.id].firstDayFullyWorked" type="checkbox"> {{ t('payroll_absence.dpn.first_day_worked') }}</label>
+              <label class="flex gap-2"><input v-model="dpnReviews[item.id].notEligible" type="checkbox" data-test="dpn-not-eligible"> {{ t('payroll_absence.dpn.not_eligible') }}</label>
+              <p
+                v-if="dpnReviews[item.id].notEligible || ['dpp', 'dpc'].includes(item.relation_type ?? '')"
+                class="text-warning-800"
+                data-test="dpn-not-eligible-hint"
+              >{{ t('payroll_absence.dpn.not_eligible_hint') }}</p>
+              <div v-if="!dpnReviews[item.id].notEligible" class="flex flex-wrap items-end gap-2 border-t border-warning-200 pt-2" data-test="dpn-reduction">
+                <label class="min-w-0">
+                  <span class="mb-1 block font-medium">{{ t('payroll_absence.dpn.reduction') }}</span>
+                  <select v-model="dpnReviews[item.id].reduction" :class="fieldClass" data-test="dpn-reduction-kind">
+                    <option v-for="kind in DPN_REDUCTIONS" :key="kind" :value="kind">{{ t(`payroll_absence.dpn.reduction_kinds.${kind}`) }}</option>
+                  </select>
+                </label>
+                <template v-if="dpnReviews[item.id].reduction === 'reduced_192_5'">
+                  <label class="min-w-0">
+                    <span class="mb-1 block font-medium">{{ t('payroll_absence.dpn.reduction_mode') }}</span>
+                    <select v-model="dpnReviews[item.id].reductionMode" :class="fieldClass" data-test="dpn-reduction-mode">
+                      <option value="percent">{{ t('payroll_absence.dpn.reduction_modes.percent') }}</option>
+                      <option value="amount">{{ t('payroll_absence.dpn.reduction_modes.amount') }}</option>
+                    </select>
+                  </label>
+                  <label class="min-w-0">
+                    <span class="mb-1 block font-medium">{{ t('payroll_absence.dpn.reduction_value') }}</span>
+                    <input v-model="dpnReviews[item.id].reductionValue" type="text" inputmode="decimal" :class="fieldClass" data-test="dpn-reduction-value">
+                  </label>
+                </template>
+                <label v-if="dpnReviews[item.id].reduction !== 'none'" class="min-w-0 flex-1">
+                  <span class="mb-1 block font-medium">{{ t('payroll_absence.dpn.reduction_reason') }}</span>
+                  <input v-model="dpnReviews[item.id].reductionReason" type="text" maxlength="500" :class="fieldClass" data-test="dpn-reduction-reason">
+                </label>
+                <p v-if="dpnReviews[item.id].reduction !== 'none'" class="w-full">{{ t('payroll_absence.dpn.reduction_hint') }}</p>
+              </div>
             </div>
             <div
               v-if="overdrawPrompt && overdrawPrompt.absenceId === item.id"
@@ -1562,7 +2424,57 @@ onMounted(async () => {
                 {{ t('payroll_absence.absences.record_childbirth') }}
               </button>
             </div>
+            <div v-if="canWrite && canEditSicknessWindowCarried(item)" class="mt-4" data-test="sickness-window-carried">
+              <div v-if="sicknessWindowCarriedEditing === item.id" class="flex flex-wrap items-end gap-2">
+                <label class="min-w-0 flex-1">
+                  <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.absences.sickness_window_carried_days') }}</span>
+                  <input
+                    v-model="sicknessWindowCarriedDraft"
+                    type="number"
+                    min="0"
+                    step="1"
+                    data-test="sickness-window-carried-input"
+                    :class="fieldClass"
+                  >
+                </label>
+                <button
+                  type="button"
+                  :class="btnFilled('primary')"
+                  data-test="sickness-window-carried-save"
+                  :disabled="saving || sicknessWindowCarriedDraft === ''"
+                  @click="saveSicknessWindowCarried(item)"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>
+                  {{ t('common.save') }}
+                </button>
+                <button type="button" :class="btnOutline('neutral')" :disabled="saving" @click="sicknessWindowCarriedEditing = null">
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>
+                  {{ t('common.cancel') }}
+                </button>
+                <p class="w-full text-xs text-neutral-500">{{ t('payroll_absence.absences.sickness_window_carried_hint') }}</p>
+              </div>
+              <button
+                v-else
+                type="button"
+                :class="btnOutline('primary')"
+                data-test="sickness-window-carried-open"
+                :disabled="saving"
+                @click="openSicknessWindowCarried(item)"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.edit" /></svg>
+                {{ t('payroll_absence.absences.sickness_window_carried_edit') }}
+              </button>
+            </div>
             <div v-if="canWrite && item.status === 'requested'" class="mt-4 flex flex-wrap gap-2">
+              <button
+                v-if="inlineEntry && missingAverageFor(item)"
+                type="button"
+                :class="btnOutline('primary')"
+                :disabled="saving"
+                @click="openAbsenceAverage(item.date_from)"
+              >
+                {{ t('payroll_absence.absences.go_to_averages') }}
+              </button>
               <button :class="btnFilled('success')" :disabled="saving" @click="decide(item, 'approved')">
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>
                 {{ t('payroll_absence.actions.approve') }}
@@ -1572,8 +2484,19 @@ onMounted(async () => {
                 {{ t('payroll_absence.actions.reject') }}
               </button>
             </div>
-            <div v-else-if="canWrite && item.status === 'approved'" class="mt-4 flex flex-wrap">
-              <button :class="btnOutline('warning')" :disabled="saving" @click="cancel(item)">
+            <div v-else-if="item.status === 'approved' && (canWrite || sicknessLinks.get(item.id))" class="mt-4 flex flex-wrap gap-2">
+              <RouterLink
+                v-if="sicknessLinks.get(item.id)"
+                :to="sicknessLinks.get(item.id)!"
+                :target="inlineEntry ? '_blank' : undefined"
+                :rel="inlineEntry ? 'noopener' : undefined"
+                :class="btnOutlineSm('primary')"
+                data-test="absence-sickness-submissions"
+              >
+                <TabIcon name="paperPlane" />
+                {{ t('payroll.sicknessCases.origin.openSubmissions') }}
+              </RouterLink>
+              <button v-if="canWrite" :class="btnOutline('warning')" :disabled="saving" @click="cancel(item)">
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.uturn" /></svg>
                 {{ t('payroll_absence.actions.cancel') }}
               </button>
@@ -1628,6 +2551,18 @@ onMounted(async () => {
                 {{ t('payroll_absence.leave.select_ready') }}
               </button>
               <button
+                v-if="averageCandidates.some(averageRecalculable)"
+                type="button"
+                :class="btnOutline('warning')"
+                class="whitespace-nowrap"
+                data-test="bulk-average-select-outdated"
+                :disabled="averageCandidateLoading"
+                @click="selectOutdatedAverageCandidates"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.funnel" /></svg>
+                {{ t('payroll_absence.averages.bulk_select_outdated') }}
+              </button>
+              <button
                 type="button"
                 :class="btnFilled('success')"
                 :disabled="saving || selectedReadyAverageCandidates.length === 0"
@@ -1640,6 +2575,99 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+        <div
+          v-if="canRecalculateCompensations"
+          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3"
+          data-test="compensation-recalculation-bulk"
+        >
+          <div class="min-w-0 flex-1">
+            <h3 class="text-sm font-semibold text-neutral-900">{{ t('payroll.compensation_recalculation.title') }}</h3>
+            <p class="mt-1 max-w-prose text-xs text-neutral-500">{{ t('payroll.compensation_recalculation.bulk_hint', { quarter: `Q${bulkAverageQuarter}/${bulkAverageYear}` }) }}</p>
+          </div>
+          <button
+            type="button"
+            :class="btnOutline('warning')"
+            class="whitespace-nowrap"
+            data-test="compensation-recalculation-open"
+            @click="openCompensationRecalculation(bulkAverageYear, bulkAverageQuarter, null)"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.cycle" /></svg>
+            {{ t('payroll.compensation_recalculation.open') }}
+          </button>
+        </div>
+        <div v-if="canSetProbable" class="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-3" data-test="probable-bulk">
+          <h3 class="text-sm font-semibold text-neutral-900">{{ t('payroll_absence.averages.probable_bulk.title') }}</h3>
+          <p class="mt-1 text-xs text-neutral-500">{{ t('payroll_absence.averages.probable_bulk.hint') }}</p>
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <span class="text-xs font-medium text-neutral-600">{{ t('payroll_absence.averages.probable_bulk.quick_select') }}</span>
+            <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" data-test="probable-select-dpp" :disabled="averageCandidateLoading" @click="selectAverageCandidatesWhere(candidate => candidate.relation_type === 'dpp')">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.funnel" /></svg>
+              {{ t('payroll_absence.averages.probable_bulk.select_dpp') }}
+            </button>
+            <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" data-test="probable-select-minimum" :disabled="averageCandidateLoading" @click="selectAverageCandidatesWhere(minimumWageCandidate)">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.funnel" /></svg>
+              {{ t('payroll_absence.averages.probable_bulk.select_minimum_wage') }}
+            </button>
+            <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" :disabled="selectedAverageCandidates.length === 0" @click="selectedAverageCandidates = []">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>
+              {{ t('payroll_absence.averages.probable_bulk.clear_selection') }}
+            </button>
+          </div>
+          <div class="mt-3 flex flex-wrap items-end gap-3">
+            <label class="w-40">
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.averages.probable_bulk.amount') }}</span>
+              <input v-model="probableForm.amount_czk" data-test="probable-amount" type="number" min="0.01" step="0.01" inputmode="decimal" :class="fieldClass">
+            </label>
+            <label class="min-w-[16rem] flex-1">
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll_absence.averages.probable_bulk.rationale') }}</span>
+              <input v-model="probableForm.rationale" data-test="probable-rationale" type="text" maxlength="1000" :placeholder="t('payroll_absence.averages.probable_bulk.rationale_placeholder')" :class="fieldClass">
+            </label>
+            <button
+              type="button"
+              :class="btnFilled('primary')"
+              class="whitespace-nowrap"
+              data-test="probable-apply"
+              :disabled="saving || selectedAverageCandidates.length === 0"
+              @click="setProbableBulk"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.coin" /></svg>
+              {{ t('payroll_absence.averages.probable_bulk.apply', { count: selectedAverageCandidates.length }) }}
+            </button>
+          </div>
+          <p v-if="probableError" class="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700" role="alert">{{ probableError }}</p>
+        </div>
+        <div v-if="probableResult" class="mt-3 rounded-lg border border-neutral-200 p-3 text-sm" data-test="probable-bulk-result">
+          <p class="font-medium text-neutral-900">
+            {{ t('payroll_absence.averages.probable_bulk.summary', {
+              applied: probableResult.counts.applied,
+              unchanged: probableResult.counts.unchanged,
+              failed: probableResult.counts.failed,
+            }) }}
+          </p>
+          <ul v-if="probableResult.failed.length > 0" class="mt-2 space-y-1" data-test="probable-bulk-failed">
+            <li v-for="row in probableResult.failed" :key="`f-${row.employment_id}`" class="text-danger-700">
+              <RouterLink :to="averageRowTarget(row)" class="font-medium underline">{{ row.employee_name ?? `#${row.employment_id}` }}</RouterLink>
+              · {{probableFailureText(row) }}
+            </li>
+          </ul>
+          <ul class="mt-2 space-y-1">
+            <template v-for="row in [...probableResult.applied, ...probableResult.unchanged]" :key="`w-${row.employment_id}`">
+              <li v-for="warning in row.warnings ?? []" :key="`${row.employment_id}-${warning.code}`" class="text-warning-700">
+                <RouterLink :to="averageRowTarget(row)" class="font-medium underline">{{ row.employee_name }}</RouterLink>
+                · {{probableWarningText(warning) }}
+              </li>
+            </template>
+          </ul>
+        </div>
+        <div v-if="averageSkipped.length > 0" class="mt-3 rounded-lg border border-warning-200 bg-warning-50 p-3 text-sm text-warning-700" data-test="bulk-average-skipped">
+          <p class="font-medium">{{ t('payroll_absence.averages.bulk_skipped', { count: averageSkipped.length }) }}</p>
+          <ul class="mt-2 space-y-1">
+            <li v-for="row in averageSkipped" :key="row.employment_id">
+              <RouterLink :to="averageRowTarget(row)" class="font-medium underline">{{ row.employee_name }}</RouterLink>
+              · {{row.blockers.map(blocker => t(`payroll_absence.averages.blockers.${blocker}`)).join(' · ') }}
+            </li>
+          </ul>
+        </div>
         <p v-if="averageCandidateError" class="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700" role="alert">{{ averageCandidateError }}</p>
         <p v-if="averageCandidateLoading" class="mt-4 text-sm text-neutral-500">{{ t('common.loading') }}</p>
         <div v-else class="mt-4 divide-y divide-neutral-200 rounded-lg border border-neutral-200">
@@ -1647,14 +2675,15 @@ onMounted(async () => {
             v-for="candidate in averageCandidates"
             :key="candidate.employment_id"
             class="flex items-start gap-3 p-3"
-            :class="candidate.ready ? 'cursor-pointer' : 'bg-neutral-50'"
+            :class="averageCandidateSelectable(candidate) ? 'cursor-pointer' : 'bg-neutral-50'"
           >
             <input
               v-if="canWrite"
               v-model="selectedAverageCandidates"
               type="checkbox"
+              :data-test="`bulk-average-select-${candidate.employment_id}`"
               :value="candidate.employment_id"
-              :disabled="!candidate.ready"
+              :disabled="!averageCandidateSelectable(candidate)"
               class="mt-1 h-4 w-4 rounded border-neutral-300 text-payroll-600 focus:ring-payroll-500"
             >
             <span class="min-w-0 flex-1">
@@ -1667,11 +2696,24 @@ onMounted(async () => {
                   status: t(`payroll_absence.average_status.${candidate.existing.status}`),
                 }) }}
               </span>
+              <span v-if="candidate.existing && candidate.existing_outdated" class="mt-1 block text-xs text-warning-700" :data-test="`bulk-average-outdated-${candidate.employment_id}`">
+                {{ t(`payroll_absence.averages.bulk_outdated_reason.${candidate.existing_outdated_reason ?? 'earnings'}`) }}
+                <template v-if="candidate.suggested_average_hourly_minor != null">
+                  {{ t('payroll_absence.averages.bulk_outdated_difference', {
+                    suggested: money(candidate.suggested_average_hourly_minor),
+                    existing: money(candidate.existing.average_hourly_minor),
+                    difference: money(candidate.suggested_average_hourly_minor - candidate.existing.average_hourly_minor),
+                  }) }}
+                </template>
+                {{ t(averageRecalculable(candidate)
+                  ? 'payroll_absence.averages.bulk_outdated_action'
+                  : 'payroll_absence.averages.bulk_outdated_manual') }}
+              </span>
               <span v-else-if="candidate.ready && candidate.source_kind === 'actual'" class="mt-1 block text-xs text-neutral-500">
                 {{ t('payroll_absence.averages.bulk_actual_summary', {
                   gross: money(candidate.gross_earnings_minor ?? 0),
-                  hours: minutes(candidate.worked_minutes ?? 0),
-                  days: candidate.worked_days ?? 0,
+                  hours: candidate.worked_duration_units == null ? minutes(candidate.worked_minutes) : formatPayrollDuration(candidate.worked_duration_units),
+                  days: candidate.worked_days ?? t('payroll.worked_hours.unknown'),
                 }) }}
               </span>
               <span v-else-if="candidate.ready && candidate.source_kind === 'probable'" class="mt-1 block text-xs text-neutral-500">
@@ -1679,10 +2721,20 @@ onMounted(async () => {
                   amount: money(candidate.probable_hourly_minor ?? 0),
                   source: t(`payroll_absence.averages.probable_source.${candidate.probable_source}`),
                 }) }}
+                <span
+                  v-if="probableReasonText(candidate.probable_reason)"
+                  class="block"
+                  :data-test="`average-candidate-probable-reason-${candidate.employment_id}`"
+                >{{ probableReasonText(candidate.probable_reason) }}</span>
               </span>
               <span v-else class="mt-1 block text-xs text-warning-700">
                 {{ candidate.blockers.map(blocker => t(`payroll_absence.averages.blockers.${blocker}`)).join(' · ') }}
               </span>
+              <span
+                v-if="belowMinimumWageText(candidate)"
+                class="mt-1 block text-xs font-medium text-warning-800"
+                :data-test="`average-candidate-below-minimum-${candidate.employment_id}`"
+              >{{ belowMinimumWageText(candidate) }}</span>
             </span>
             <span
               class="rounded-full px-2 py-1 text-xs font-medium"
@@ -1716,7 +2768,7 @@ onMounted(async () => {
     </template>
 
     <template v-else-if="tab === 'averages'">
-      <section v-if="canWrite" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
+      <section v-if="canWrite" class="@container rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
         <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll_absence.averages.new') }}</h2>
         <p
           v-if="averageSuggestionLoading"
@@ -1740,8 +2792,8 @@ onMounted(async () => {
         >
           <p>
             {{ t('payroll_absence.averages.suggestion_ready', {
-              from: averageSuggestion.decisive_from,
-              to: averageSuggestion.decisive_to,
+              from: formatDate(averageSuggestion.decisive_from),
+              to: formatDate(averageSuggestion.decisive_to),
             }) }}
           </p>
           <p
@@ -1749,9 +2801,38 @@ onMounted(async () => {
             data-test="average-suggestion-probable"
             class="mt-1 text-xs text-success-700"
           >
-            {{ t('payroll_absence.averages.suggestion_probable') }}
+            {{ t(averageSuggestion.probable_source === 'agreed_hourly_rate' ? 'payroll_absence.averages.hourly_rate_review' : 'payroll_absence.averages.suggestion_probable') }}
+          </p>
+          <!-- Proč pravděpodobný výdělek: chybějící běhy rozhodného období, nebo méně než 21 odpracovaných dnů. -->
+          <p
+            v-if="averageSuggestion.source_kind === 'probable' && probableReasonText(averageSuggestion.probable_reason)"
+            data-test="average-suggestion-probable-reason"
+            class="mt-1 text-xs text-success-700"
+          >
+            {{ probableReasonText(averageSuggestion.probable_reason) }}
           </p>
           <p v-else class="mt-1 text-xs text-success-700">{{ t('payroll_absence.averages.suggestion_sources') }}</p>
+          <p
+            v-if="belowMinimumWageText(averageSuggestion)"
+            data-test="average-suggestion-below-minimum"
+            class="mt-2 rounded-md bg-warning-50 px-2 py-1 text-xs font-medium text-warning-800"
+          >
+            {{ belowMinimumWageText(averageSuggestion) }}
+          </p>
+          <!--
+            Převzatá hrubá mzda není započitatelná mzda § 354 ZP — náhrady mzdy
+            (dovolená, svátek) do průměru nepatří. Účetní to musí vidět dřív,
+            než návrh potvrdí.
+          -->
+          <p
+            v-if="(averageSuggestion.takeover_periods ?? []).length > 0"
+            data-test="average-suggestion-takeover"
+            class="mt-2 rounded-md bg-warning-50 px-2 py-1 text-xs font-medium text-warning-800"
+          >
+            {{ t('payroll_absence.averages.suggestion_takeover', {
+              periods: (averageSuggestion.takeover_periods ?? []).join(', '),
+            }) }}
+          </p>
           <p class="mt-1 text-xs text-success-700">{{ t('payroll_absence.averages.suggestion_confirm') }}</p>
           <p
             v-if="averageSuggestionEdited"
@@ -1780,8 +2861,11 @@ onMounted(async () => {
           <ul class="mt-2 list-disc space-y-1 pl-5 text-xs">
             <li v-for="(reason, index) in averageSuggestionBlockers" :key="index">{{ reason }}</li>
           </ul>
+          <p v-if="belowMinimumWageText(averageSuggestion)" data-test="average-suggestion-blocked-below-minimum" class="mt-2 text-xs font-medium">
+            {{ belowMinimumWageText(averageSuggestion) }}
+          </p>
         </div>
-        <form data-test="average-form" class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4" @submit.prevent="createAverage">
+        <form data-test="average-form" class="mt-4 grid items-start gap-4 [&>*]:min-w-0" :class="editorGridClass" @submit.prevent="createAverage">
           <label><span class="form-label">{{ t('payroll_absence.averages.year') }}</span><input v-model.number="averageForm.applicable_year" data-test="average-year" :min="minimumFormYear" :max="maximumFormYear" type="number" :class="fieldClass"></label>
           <label><span class="form-label">{{ t('payroll_absence.averages.quarter') }}</span><input v-model.number="averageForm.applicable_quarter" data-test="average-quarter" min="1" max="4" type="number" :class="fieldClass"></label>
           <label><span class="form-label">{{ t('payroll_absence.averages.decisive_from') }}</span><DateInput v-model="averageForm.decisive_from" :class="fieldClass" /></label>
@@ -1798,7 +2882,8 @@ onMounted(async () => {
           </label>
           <label>
             <span class="form-label">{{ t('payroll_absence.averages.worked_minutes') }}</span>
-            <input v-model.number="averageForm.worked_hours" data-test="average-worked-hours" min="0" step="0.25" type="number" :class="fieldClass">
+            <input v-model="averageForm.worked_hours" data-test="average-worked-hours" type="text" :class="fieldClass">
+            <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll_absence.averages.exact_hours_hint') }}</span>
             <span v-if="averagePrefill" class="mt-1 block text-xs text-neutral-500">{{ t('payroll_absence.averages.source_worked_hours') }}</span>
           </label>
           <label>
@@ -1809,17 +2894,17 @@ onMounted(async () => {
           <label v-if="averageProbableApplies" data-test="average-probable-field">
             <span class="form-label">{{ t('payroll_absence.averages.probable_minor') }}</span>
             <input v-model.number="averageForm.probable_hourly_czk" data-test="average-probable-czk" min="0.01" step="0.01" type="number" :class="fieldClass">
-            <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll_absence.averages.source_probable') }}</span>
+            <span class="mt-1 block text-xs text-neutral-500">{{ t(averageSuggestion?.probable_source === 'agreed_hourly_rate' ? 'payroll_absence.averages.hourly_rate_review' : 'payroll_absence.averages.source_probable') }}</span>
           </label>
-          <label class="sm:col-span-2 lg:col-span-3"><span class="form-label">{{ t('payroll_absence.averages.rationale') }}</span><input v-model="averageForm.rationale" maxlength="1000" type="text" :class="fieldClass"></label>
-          <div class="flex flex-wrap justify-end sm:col-span-2 lg:col-span-4">
+          <label :class="inlineEntry ? 'col-span-full' : 'sm:col-span-2 lg:col-span-3'"><span class="form-label">{{ t('payroll_absence.averages.rationale') }}</span><input v-model="averageForm.rationale" maxlength="1000" type="text" :class="fieldClass"></label>
+          <div class="col-span-full flex flex-wrap justify-end">
             <button :class="btnFilled('primary')" :disabled="saving"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>{{ t('payroll_absence.averages.create') }}</button>
           </div>
           <p
             v-if="averageError"
             data-test="average-error"
             role="alert"
-            class="rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700 sm:col-span-2 lg:col-span-4"
+            class="col-span-full rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700"
           >
             {{ averageError }}
           </p>
@@ -1830,7 +2915,19 @@ onMounted(async () => {
           <div class="flex justify-between gap-3"><h3 class="font-semibold text-neutral-900">{{ item.applicable_year }}/Q{{ item.applicable_quarter }}</h3><span class="text-xs text-neutral-500">{{ t(`payroll_absence.average_source.${item.source_kind}`) }}</span></div>
           <p class="mt-3 text-2xl font-semibold text-payroll-600">{{ money(item.average_hourly_minor) }}</p>
           <p class="mt-1 text-sm text-neutral-500">{{ t(`payroll_absence.average_status.${item.status}`) }}</p>
+          <p v-if="item.worked_duration_units !== undefined || item.worked_minutes !== undefined" class="mt-1 text-sm text-neutral-500" data-test="average-snapshot-worked">{{ t('payroll_absence.averages.worked_minutes') }}: {{ item.worked_duration_units == null ? minutes(item.worked_minutes ?? null) : formatPayrollDuration(item.worked_duration_units) }}</p>
           <button v-if="canWrite && item.status === 'manual_review'" :class="btnFilled('success')" class="mt-4" :disabled="saving" @click="approveAverage(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>{{ t('payroll_absence.actions.approve') }}</button>
+          <button
+            v-if="canRecalculateCompensations && item.status === 'approved'"
+            type="button"
+            :class="btnOutline('warning')"
+            class="mt-4 whitespace-nowrap"
+            data-test="average-compensation-recalculation"
+            @click="openCompensationRecalculation(item.applicable_year, item.applicable_quarter, [item.employment_id])"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.cycle" /></svg>
+            {{ t('payroll.compensation_recalculation.open') }}
+          </button>
         </article>
       </section>
     </template>
@@ -1860,13 +2957,80 @@ onMounted(async () => {
           </div>
         </div>
         <p v-if="leaveCandidateError" class="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700" role="alert">{{ leaveCandidateError }}</p>
+        <div
+          v-if="!leaveCandidateLoading && leaveAssessmentGroups.length > 0"
+          id="leave-assessment"
+          class="mt-4 rounded-lg border border-warning-200 bg-warning-50/50 p-4"
+          data-test="leave-assessment"
+        >
+          <h3 class="font-semibold text-neutral-900">{{ t('payroll_absence.leave.assessment.title') }}</h3>
+          <p class="mt-1 max-w-3xl text-sm text-neutral-600">{{ t('payroll_absence.leave.assessment.intro') }}</p>
+          <ul class="mt-3 space-y-3">
+            <li
+              v-for="group in leaveAssessmentGroups"
+              :key="group.type"
+              class="flex flex-col gap-2 rounded-lg border border-neutral-200 bg-surface p-3 sm:flex-row sm:items-start sm:justify-between"
+              :data-test="`leave-assessment-${group.type}`"
+            >
+              <div class="min-w-0 text-sm">
+                <p class="font-medium text-neutral-900">
+                  {{ t(`payroll_absence.types.${group.type}`) }}
+                  <span class="font-normal text-neutral-500">· {{ t('payroll_absence.leave.assessment.count', { people: group.people, absences: group.absences }) }}</span>
+                </p>
+                <p class="mt-1 max-w-2xl text-xs text-neutral-600">{{ assessmentHint(group.type) }}</p>
+              </div>
+              <div v-if="canWrite" class="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  :class="[absenceDecisions[group.type] === 'include' ? btnFilled('success') : btnOutline('success'), 'whitespace-nowrap']"
+                  :data-test="`leave-assessment-include-${group.type}`"
+                  @click="setAbsenceDecision(group.type, 'include')"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>
+                  {{ t('payroll_absence.leave.assessment.include') }}
+                </button>
+                <button
+                  type="button"
+                  :class="[absenceDecisions[group.type] === 'exclude' ? btnFilled('neutral') : btnOutline('neutral'), 'whitespace-nowrap']"
+                  :data-test="`leave-assessment-exclude-${group.type}`"
+                  @click="setAbsenceDecision(group.type, 'exclude')"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>
+                  {{ t('payroll_absence.leave.assessment.exclude') }}
+                </button>
+              </div>
+            </li>
+          </ul>
+          <p class="mt-3 text-xs text-neutral-500">{{ t('payroll_absence.leave.assessment.after') }}</p>
+        </div>
         <p v-if="leaveCandidateLoading" class="mt-4 text-sm text-neutral-500">{{ t('common.loading') }}</p>
         <div v-else class="mt-4 divide-y divide-neutral-200 rounded-lg border border-neutral-200">
-          <label v-for="candidate in leaveCandidates" :key="candidate.employment_id" class="flex items-start gap-3 p-3" :class="candidate.ready ? 'cursor-pointer' : 'bg-neutral-50'">
-            <input v-if="canWrite" v-model="selectedLeaveCandidates" type="checkbox" :value="candidate.employment_id" :disabled="!candidate.ready" class="mt-1 h-4 w-4 rounded border-neutral-300 text-payroll-600 focus:ring-payroll-500">
+          <div
+            v-for="candidate in leaveCandidates"
+            :key="candidate.employment_id"
+            class="flex items-start gap-3 p-3"
+            :class="isLeaveCandidateSelectable(candidate) ? '' : 'bg-neutral-50'"
+            :data-test="`leave-candidate-${candidate.employment_id}`"
+          >
+            <input
+              v-if="canWrite"
+              :id="`leave-candidate-select-${candidate.employment_id}`"
+              v-model="selectedLeaveCandidates"
+              type="checkbox"
+              :value="candidate.employment_id"
+              :disabled="!isLeaveCandidateSelectable(candidate)"
+              :aria-label="candidate.employee_name"
+              class="mt-1 h-4 w-4 rounded border-neutral-300 text-payroll-600 focus:ring-payroll-500"
+            >
             <span class="min-w-0 flex-1">
-              <span class="block font-medium text-neutral-900">{{ candidate.employee_name }}<template v-if="personalNumberLabel(t, candidate.employment_code)"> · {{ personalNumberLabel(t, candidate.employment_code) }}</template></span>
-              <span v-if="candidate.ready" class="mt-1 block text-xs text-neutral-500">
+              <label :for="`leave-candidate-select-${candidate.employment_id}`" class="block font-medium text-neutral-900">{{ candidate.employee_name }}<template v-if="personalNumberLabel(t, candidate.employment_code)"> · {{ personalNumberLabel(t, candidate.employment_code) }}</template></label>
+              <span v-if="candidate.takeover" class="mt-1 block text-xs text-neutral-600" data-test="leave-candidate-takeover">
+                {{ t('payroll_absence.leave.takeover_summary', {
+                  hours: minutes(candidate.takeover.minutes),
+                  date: formatDate(candidate.takeover.effective_date),
+                }) }}
+              </span>
+              <span v-else-if="candidate.ready" class="mt-1 block text-xs text-neutral-500">
                 {{ t('payroll_absence.leave.automatic_summary', {
                   hours: minutes(candidate.weekly_minutes ?? 0),
                   weeks: candidate.entitlement_weeks,
@@ -1876,11 +3040,58 @@ onMounted(async () => {
               <span v-else class="mt-1 block text-xs text-warning-700">
                 {{ candidate.blockers.map(blocker => t(`payroll_absence.leave.blockers.${blocker}`)).join(' · ') }}
               </span>
+              <span
+                v-if="(candidate.assessment_absences ?? []).length > 0"
+                class="mt-1 flex flex-wrap gap-1"
+                data-test="leave-candidate-assessment-absences"
+              >
+                <span
+                  v-for="absence in candidate.assessment_absences"
+                  :key="absence.id"
+                  class="inline-flex whitespace-nowrap rounded-full bg-neutral-100 px-2 py-0.5 text-xs text-neutral-700"
+                >
+                  {{ t(`payroll_absence.types.${absence.absence_type}`) }} {{ formatDate(absence.date_from) }} – {{ formatDate(absence.date_to) }}
+                  <template v-if="absenceDecisions[absence.absence_type]">
+                    · {{ t(`payroll_absence.leave.assessment.decided_${absenceDecisions[absence.absence_type]}`) }}
+                  </template>
+                </span>
+              </span>
+              <span v-if="(candidate.predecessor_absences ?? 0) > 0" class="mt-1 block text-xs text-neutral-500">
+                {{ t('payroll_absence.leave.predecessor_absences', { count: candidate.predecessor_absences }) }}
+              </span>
             </span>
-            <span class="rounded-full px-2 py-1 text-xs font-medium" :class="candidate.ready ? 'bg-success-50 text-success-700' : 'bg-warning-50 text-warning-700'">
-              {{ t(candidate.ready ? 'payroll_absence.leave.ready' : 'payroll_absence.leave.needs_attention') }}
+            <span
+              v-if="candidate.takeover"
+              class="whitespace-nowrap rounded-full bg-success-50 px-2 py-1 text-xs font-medium text-success-700"
+            >
+              {{ t('payroll_absence.leave.takeover') }}
             </span>
-          </label>
+            <span
+              v-else-if="isLeaveCandidateSelectable(candidate)"
+              class="whitespace-nowrap rounded-full bg-success-50 px-2 py-1 text-xs font-medium text-success-700"
+            >
+              {{ t('payroll_absence.leave.ready') }}
+            </span>
+            <button
+              v-else-if="candidate.blockers.includes('absence_legal_assessment_required')"
+              type="button"
+              class="whitespace-nowrap rounded-full bg-warning-50 px-2 py-1 text-xs font-medium text-warning-700 underline-offset-2 hover:underline"
+              :title="t('payroll_absence.leave.open_assessment')"
+              :data-test="`leave-candidate-fix-${candidate.employment_id}`"
+              @click="scrollToLeaveAssessment"
+            >
+              {{ t('payroll_absence.leave.needs_attention') }} →
+            </button>
+            <RouterLink
+              v-else
+              :to="leaveCandidateTarget(candidate)"
+              class="whitespace-nowrap rounded-full bg-warning-50 px-2 py-1 text-xs font-medium text-warning-700 underline-offset-2 hover:underline"
+              :title="t('payroll_absence.leave.open_employment')"
+              :data-test="`leave-candidate-fix-${candidate.employment_id}`"
+            >
+              {{ t('payroll_absence.leave.needs_attention') }} →
+            </RouterLink>
+          </div>
           <p v-if="leaveCandidates.length === 0" class="p-6 text-center text-sm text-neutral-500">{{ t('payroll_absence.leave.automatic_empty') }}</p>
         </div>
         <PaginationBar class="mt-4" :page="leaveCandidatePage" :per-page="leaveCandidatePageSize" :total="leaveCandidateTotal" @update:page="goToLeaveCandidatePage" />
@@ -1910,6 +3121,26 @@ onMounted(async () => {
             <label><span class="form-label">{{ t('payroll_absence.leave.effective_date') }}</span><DateInput v-model="entryForm.effective_date" :class="fieldClass" /></label>
             <label><span class="form-label">{{ t('payroll_absence.leave.minutes_delta') }}</span><input v-model.number="entryForm.hours_delta" data-test="leave-entry-hours" step="0.25" type="number" :class="fieldClass"></label>
             <label><span class="form-label">{{ t('payroll_absence.leave.reason') }}</span><input v-model="entryForm.reason" data-test="leave-entry-reason" required maxlength="1000" :class="fieldClass"></label>
+            <template v-if="isHistoricTakenEntry">
+              <p
+                data-test="leave-historic-taken-hint"
+                class="rounded-lg border border-payroll-200 bg-payroll-50 p-3 text-sm text-neutral-700 sm:col-span-2"
+              >
+                {{ t('payroll_absence.leave.historic_taken_hint', { period: payrollStartPeriod ?? '' }) }}
+              </p>
+              <label class="sm:col-span-2">
+                <span class="form-label">{{ t('payroll_absence.leave.source_reference') }}</span>
+                <input
+                  v-model="entryForm.source_reference"
+                  data-test="leave-entry-source-reference"
+                  required
+                  maxlength="200"
+                  :placeholder="t('payroll_absence.leave.source_reference_placeholder')"
+                  :class="fieldClass"
+                >
+                <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll_absence.leave.source_reference_hint') }}</span>
+              </label>
+            </template>
             <div class="flex flex-wrap justify-end sm:col-span-2"><button :class="btnFilled('primary')" :disabled="saving"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>{{ t('payroll_absence.leave.add') }}</button></div>
             <p v-if="entryError" data-test="entry-error" role="alert" class="rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700 sm:col-span-2">{{ entryError }}</p>
           </form>
@@ -1927,6 +3158,13 @@ onMounted(async () => {
       </section>
     </template>
     </template>
+
+    <PayrollCompensationRecalculationDialog
+      v-if="compensationRecalculation"
+      :periods="compensationRecalculation.periods"
+      :employment-ids="compensationRecalculation.employmentIds"
+      @close="compensationRecalculation = null"
+    />
 
     <Modal
       v-if="bulkApprovalOpen"
@@ -1947,7 +3185,7 @@ onMounted(async () => {
           <p class="font-medium">{{ t('payroll_absence.bulk.excluded.title', { count: bulkExclusions.length }) }}</p>
           <ul class="mt-2 space-y-1">
             <li v-for="row in bulkExclusions" :key="row.absenceId" data-test="bulk-approve-excluded-row">
-              <span class="font-medium">{{ row.name }}</span> — {{ row.reason }}
+              <span class="font-medium">{{ row.name }}</span> - {{ row.reason }}
             </li>
           </ul>
         </section>

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Unit\Infrastructure\Config;
 
 use MyInvoice\Infrastructure\Config\Config;
+use MyInvoice\Service\Auth\SystemWriteTokenFeature;
 use PHPUnit\Framework\TestCase;
 
 final class ConfigEnvOverridesTest extends TestCase
@@ -57,6 +58,17 @@ PHP);
         parent::tearDown();
     }
 
+    public function testMobileOidcRequiresExplicitEnablement(): void
+    {
+        $variable = 'MYINVOICE_AUTH_MOBILE_OIDC_ENABLED';
+        $this->unsetEnv($variable);
+        self::assertFalse(Config::load($this->tmpDir)->get('auth.mobile_oidc.enabled', false));
+        $this->setEnv($variable, '1');
+        self::assertTrue(Config::load($this->tmpDir)->get('auth.mobile_oidc.enabled'));
+        $this->setEnv($variable, '0');
+        self::assertFalse(Config::load($this->tmpDir)->get('auth.mobile_oidc.enabled'));
+    }
+
     public function testUnresolvedRailwayLikeReferencesAreIgnored(): void
     {
         $this->setEnv('MYSQL_HOST', '${DB_HOST}');
@@ -70,6 +82,23 @@ PHP);
         self::assertSame('127.0.0.1', $cfg->get('redis.host'));
         self::assertSame(6379, $cfg->get('redis.port'));
         self::assertFalse($cfg->get('redis.enabled'));
+    }
+
+    public function testSmtpEnvironmentOwnershipMatchesEffectiveOverrides(): void
+    {
+        foreach (['HOST', 'PORT', 'ENCRYPTION', 'AUTH', 'USER', 'PASS', 'FROM_EMAIL', 'FROM_NAME'] as $key) {
+            $this->unsetEnv('MYINVOICE_SMTP_' . $key);
+        }
+        self::assertFalse(Config::hasEnvironmentOverride('smtp'));
+        $this->setEnv('MYINVOICE_SMTP_HOST', '');
+        $this->setEnv('MYINVOICE_SMTP_USER', '${SMTP_USER}');
+        self::assertFalse(Config::hasEnvironmentOverride('smtp'));
+        $this->setEnv('MYINVOICE_SMTP_AUTH', '0');
+        self::assertTrue(Config::hasEnvironmentOverride('smtp'));
+        $this->unsetEnv('MYINVOICE_SMTP_AUTH');
+        $this->setEnv('MYINVOICE_SMTP_HOST', 'relay.example.test');
+        self::assertTrue(Config::hasEnvironmentOverride('smtp'));
+        self::assertSame('relay.example.test', Config::load($this->tmpDir)->get('smtp.host'));
     }
 
     public function testValidEnvironmentOverridesStillApply(): void
@@ -115,6 +144,57 @@ PHP);
         self::assertFalse(Config::load($this->tmpDir)->get('invoices.overdue_includes_today'));
     }
 
+    public function testSaveAndPostDefaultsToOffAndCanBeEnabledByEnvironment(): void
+    {
+        $this->unsetEnv('MYINVOICE_ACCOUNTING_SAVE_AND_POST');
+        self::assertFalse(Config::load($this->tmpDir)->get('accounting.save_and_post'));
+        $this->setEnv('MYINVOICE_ACCOUNTING_SAVE_AND_POST', '1');
+        self::assertTrue(Config::load($this->tmpDir)->get('accounting.save_and_post'));
+        $this->setEnv('MYINVOICE_ACCOUNTING_SAVE_AND_POST', '0');
+        self::assertFalse(Config::load($this->tmpDir)->get('accounting.save_and_post'));
+    }
+
+    public function testScheduledPohodaExportDefaultsToOffAndCanBeEnabledByEnvironment(): void
+    {
+        $this->unsetEnv('MYINVOICE_SCHEDULED_POHODA_EXPORT');
+        self::assertFalse(Config::load($this->tmpDir)->get('export.scheduled_pohoda'));
+        $this->setEnv('MYINVOICE_SCHEDULED_POHODA_EXPORT', '1');
+        self::assertTrue(Config::load($this->tmpDir)->get('export.scheduled_pohoda'));
+        $this->setEnv('MYINVOICE_SCHEDULED_POHODA_EXPORT', '0');
+        self::assertFalse(Config::load($this->tmpDir)->get('export.scheduled_pohoda'));
+    }
+
+    public function testInvoicePublicLinksDefaultOnAndCanBeDisabledByEnvironment(): void
+    {
+        $this->unsetEnv('MYINVOICE_INVOICE_PUBLIC_LINKS');
+        self::assertTrue(Config::load($this->tmpDir)->get('invoices.public_links'));
+        $this->setEnv('MYINVOICE_INVOICE_PUBLIC_LINKS', '0');
+        self::assertFalse(Config::load($this->tmpDir)->get('invoices.public_links'));
+        $this->setEnv('MYINVOICE_INVOICE_PUBLIC_LINKS', 'true');
+        self::assertTrue(Config::load($this->tmpDir)->get('invoices.public_links'));
+    }
+
+    public function testSystemWriteTokensDefaultOnAndRespectExplicitOptOut(): void
+    {
+        $this->unsetEnv('MYINVOICE_API_ALLOW_SYSTEM_WRITE_TOKENS');
+        $config = Config::load($this->tmpDir);
+        self::assertTrue($config->get('api.allow_system_write_tokens'));
+        self::assertTrue(new SystemWriteTokenFeature(new Config([]))->isEnabled());
+
+        $feature = new SystemWriteTokenFeature($config);
+        self::assertTrue($feature->appliesTo(['scope' => 'read_write', 'allow_system_write' => true]));
+        self::assertFalse($feature->appliesTo(['scope' => 'read_write']));
+        self::assertFalse($feature->appliesTo(['scope' => 'read', 'allow_system_write' => true]));
+        self::assertFalse($feature->appliesTo(['scope' => 'read_write', 'allow_system_write' => true, 'audience' => 'mcp']));
+
+        file_put_contents($this->tmpDir . '/cfg.php', "<?php return ['api' => ['allow_system_write_tokens' => false]];");
+        self::assertFalse(new SystemWriteTokenFeature(Config::load($this->tmpDir))->isEnabled());
+        $this->setEnv('MYINVOICE_API_ALLOW_SYSTEM_WRITE_TOKENS', '1');
+        self::assertTrue(new SystemWriteTokenFeature(Config::load($this->tmpDir))->isEnabled());
+        $this->setEnv('MYINVOICE_API_ALLOW_SYSTEM_WRITE_TOKENS', '0');
+        self::assertFalse(new SystemWriteTokenFeature(Config::load($this->tmpDir))->isEnabled());
+    }
+
     public function testEpoTestDefaultsOffAndCanBeEnabledByEnvironment(): void
     {
         $cfg = Config::load($this->tmpDir);
@@ -155,6 +235,16 @@ PHP);
         $cfg = Config::load($this->tmpDir);
 
         self::assertFalse($cfg->get('auth.passwordless_login.enabled'));
+    }
+
+    public function testEntraSkipMfaDefaultsOnAndAcceptsEnvironmentOverride(): void
+    {
+        $this->unsetEnv('MYINVOICE_OIDC_ENTRA_SKIP_MFA');
+        self::assertTrue(Config::load($this->tmpDir)->get('auth.oidc.providers.entra.skip_mfa'));
+        $this->setEnv('MYINVOICE_OIDC_ENTRA_SKIP_MFA', '0');
+        self::assertFalse(Config::load($this->tmpDir)->get('auth.oidc.providers.entra.skip_mfa'));
+        $this->setEnv('MYINVOICE_OIDC_ENTRA_SKIP_MFA', 'true');
+        self::assertTrue(Config::load($this->tmpDir)->get('auth.oidc.providers.entra.skip_mfa'));
     }
 
     public function testInvalidSessionLockEnvironmentOverrideIsPreservedForPolicyValidation(): void

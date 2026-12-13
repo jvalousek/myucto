@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { PaymentMethod } from './invoices'
+import type { PaymentMethod, PublicInvoiceRetention } from './invoices'
 
 // Samostatný axios klient — web faktura je veřejná (bez přihlášení), proto
 // neimplementujeme 401 redirect na /login (to dělá @/api/client). Vzor approval.ts,
@@ -36,7 +36,9 @@ export interface PublicInvoiceVatRow {
 
 export interface PublicInvoiceHeader {
   varsymbol: string | null
-  invoice_type: 'invoice' | 'proforma' | 'credit_note' | 'cancellation' | 'tax_document'
+  /** Efektivní platební VS (#249) — samostatný, jinak číslice z čísla dokladu. */
+  payment_varsymbol?: string
+  invoice_type: 'invoice' | 'proforma' | 'credit_note' | 'cancellation' | 'tax_document' | 'rent_calendar' | 'advance_calendar'
   status: 'issued' | 'sent' | 'reminded' | 'paid' | 'cancelled'
   payment_status: 'unpaid' | 'partially_paid' | 'paid' | 'overpaid' | null
   language: 'cs' | 'en'
@@ -53,6 +55,10 @@ export interface PublicInvoiceHeader {
   note_below_items: string | null
   amount_to_pay: number
   paid_total: number
+  /** Zaplaceno pro klienta (InvoicePaidState) — status 'paid' s reálným doplatkem dává false. */
+  is_paid?: boolean
+  /** Pozastávka (zádržné); null = doklad ji nemá. */
+  retention?: PublicInvoiceRetention | null
   totals: {
     without_vat: number
     vat: number
@@ -120,9 +126,11 @@ export interface PublicInvoiceOssClause {
 }
 
 export interface PublicInvoiceData {
+  isdoc_available: boolean
   invoice: PublicInvoiceHeader
   supplier: PublicInvoiceParty
-  client: PublicInvoiceParty
+  /** null = zjednodušený doklad bez odběratele (§ 30 ZDPH). */
+  client: PublicInvoiceParty | null
   bank: PublicInvoiceBank | null
   qr_data_uri: string | null
   attachments: PublicInvoiceAttachment[]
@@ -135,6 +143,9 @@ export const publicInvoiceApi = {
 
   pdfUrl: (token: string, download: boolean = false) =>
     `/api/public/invoice/${token}/pdf${download ? '?download=1' : ''}`,
+
+  isdocUrl: (token: string) =>
+    `/api/public/invoice/${token}/isdoc`,
 
   attachmentUrl: (token: string, attId: number) =>
     `/api/public/invoice/${token}/attachment/${attId}`,

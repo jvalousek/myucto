@@ -16,18 +16,18 @@ final class JmhzControlCatalogBundleTest extends TestCase
         $counts = $manifest['payload']['counts'];
 
         self::assertSame(JmhzControlSourceCatalog::MANIFEST_SHA256, $manifest['manifest_sha256']);
-        self::assertSame('1.4.2.9', $manifest['payload']['version']);
-        self::assertSame(199, $counts['controls']);
-        self::assertSame(825, $counts['attribute_refs']);
-        self::assertSame(219, $counts['unique_attributes']);
+        self::assertSame('1.4.2.11', $manifest['payload']['version']);
+        self::assertSame(203, $counts['controls']);
+        self::assertSame(851, $counts['attribute_refs']);
+        self::assertSame(227, $counts['unique_attributes']);
         self::assertSame(1, $counts['symbolic_attribute_refs']);
-        self::assertSame(1, $counts['source_anomalies']);
+        self::assertSame(0, $counts['source_anomalies']);
         self::assertSame(22, $counts['parameters']);
         self::assertSame(30, $counts['parameter_control_refs']);
         self::assertSame(10, $counts['missing_parameter_control_refs']);
         self::assertSame(50, $counts['parameter_values']);
-        self::assertSame(177, $counts['blocking_remote_controls']);
-        self::assertSame(18, $counts['passable_remote_controls']);
+        self::assertSame(180, $counts['blocking_remote_controls']);
+        self::assertSame(19, $counts['passable_remote_controls']);
         self::assertSame(4, $counts['unavailable_remote_controls']);
     }
 
@@ -81,26 +81,59 @@ final class JmhzControlCatalogBundleTest extends TestCase
         self::assertStringContainsString('rozhodná období od 04/2026 dál', $definitions[164]->detail);
         self::assertSame(['10032', '10006', '10010', '10011'], $definitions[290]->attributeIds);
         self::assertStringContainsString('jehož pojistná část byla akceptována', $definitions[290]->detail);
+        // 1.4.2.10: kontrola platí pro jakékoli podání po lhůtě, ne jen opravné.
+        self::assertStringContainsString('v zákonné i po zákonné lhůtě', $definitions[290]->detail);
+        self::assertStringNotContainsString('opravného podání', $definitions[290]->detail);
+        self::assertSame('passable', $definitions[290]->remotePassability->value);
     }
 
-    public function testOfficialControl333AnomalyIsRecordedWithoutInventingAResolution(): void
+    public function testControl22DuplicateSubmissionGuidIsPinned(): void
+    {
+        $definition = JmhzControlSourceCatalog::load()->definition(22);
+
+        self::assertSame(['10001', '10007'], $definition->attributeIds);
+        self::assertSame('dis', $definition->remoteSystem->value);
+        self::assertSame('blocking', $definition->remotePassability->value);
+        self::assertSame(20022, $definition->id->disErrorCode());
+        self::assertStringContainsString('Shodné podání typu řádné', $definition->detail);
+    }
+
+    /**
+     * Katalog 1.4.2.11 opravil deklarované atributy kontroly 333 na 10495
+     * a 10016, takže se shodují s pravidlem a anomálie z 1.4.2.9 a 1.4.2.10
+     * zmizela. Pravidlo je doslova totéž jako u kontroly 332.
+     */
+    public function testControl333AttributesNowMatchItsRule(): void
     {
         $catalog = JmhzControlSourceCatalog::load();
-        $manifest = $catalog->manifest();
         $definitions = $catalog->definitions();
-        $row = array_column($manifest['payload']['controls'], null, 'control_id')[333];
+        $row = array_column($catalog->manifest()['payload']['controls'], null, 'control_id')[333];
 
-        self::assertSame(
-            'official_detail_attribute_mismatch',
-            $row['source_anomaly']['code'],
-        );
-        self::assertSame(['B188', 'C188', 'L188', 'M188'], $row['source_anomaly']['source_cells']);
-        self::assertSame(
-            ['10006', '10032', '10010', '10011'],
-            $row['source_anomaly']['declared_attribute_ids'],
-        );
-        self::assertSame(['10016', '10495'], $row['source_anomaly']['detail_attribute_ids']);
-        self::assertSame('fail_closed_not_evaluable', $row['source_anomaly']['resolution']);
-        self::assertSame('official_detail_attribute_mismatch', $definitions[333]->sourceAnomaly);
+        self::assertArrayNotHasKey('source_anomaly', $row);
+        self::assertNull($definitions[333]->sourceAnomaly);
+        self::assertSame(['10495', '10016'], $definitions[333]->attributeIds);
+        self::assertSame($definitions[332]->detail, $definitions[333]->detail);
+        self::assertSame('cjmhz', $definitions[333]->remoteSystem->value);
+        self::assertSame('blocking', $definitions[333]->remotePassability->value);
+    }
+
+    public function testNewEldpAndForeignWorkerControlsArePinned(): void
+    {
+        $definitions = JmhzControlSourceCatalog::load()->definitions();
+
+        self::assertSame(['10356', '10241', '10242'], $definitions[368]->attributeIds);
+        self::assertSame('dis', $definitions[368]->remoteSystem->value);
+        self::assertSame('blocking', $definitions[368]->remotePassability->value);
+        self::assertSame(20368, $definitions[368]->id->disErrorCode());
+        self::assertStringContainsString('(10356) <= (10242)', $definitions[368]->detail);
+
+        self::assertSame(['10240', '10241', '10242'], $definitions[369]->attributeIds);
+        self::assertSame('blocking', $definitions[369]->remotePassability->value);
+        self::assertSame(20369, $definitions[369]->id->disErrorCode());
+
+        self::assertSame('cjmhz', $definitions[371]->remoteSystem->value);
+        self::assertSame('passable', $definitions[371]->remotePassability->value);
+        self::assertContains('10414', $definitions[371]->attributeIds);
+        self::assertContains('10007', $definitions[371]->attributeIds);
     }
 }

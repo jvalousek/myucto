@@ -6,10 +6,13 @@ namespace MyInvoice\Repository\Payroll;
 
 use DateTimeImmutable;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Payroll\IncomeTax\ChildCreditClaimWindow;
 use MyInvoice\Service\Payroll\PayrollApprovedPeriodFreeze;
 use MyInvoice\Service\Payroll\PayrollDependantCreditPreview;
 use MyInvoice\Service\Payroll\PayrollDependantValidator;
+use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use PDO;
@@ -65,7 +68,7 @@ final class PayrollDependantRepository
         $statement = $this->db->pdo()->prepare(
             'SELECT id, relation, full_name, given_name, family_name,
                     birth_date, birth_number_masked,
-                    birth_number_hash, ztp_p, student, existence_from,
+                    birth_number_hash, ztp_p, ztp_p_granted_on, student, existence_from,
                     existence_to, note, row_version, created_at, updated_at
                FROM payroll_dependants
               WHERE supplier_id = ? AND employee_id = ?
@@ -89,10 +92,12 @@ final class PayrollDependantRepository
                     $employeeId,
                     $claim,
                     $relation,
+                    (string) $row['birth_date'],
                     $existenceFrom,
                     $existenceTo,
                     $effectiveOn,
                     $frozenThrough,
+                    $row['ztp_p_granted_on'] === null ? null : (string) $row['ztp_p_granted_on'],
                 );
             }
 
@@ -112,6 +117,12 @@ final class PayrollDependantRepository
                     : (string) $row['birth_number_masked'],
                 'has_birth_number' => $row['birth_number_hash'] !== null,
                 'ztp_p' => (bool) $row['ztp_p'],
+                'ztp_p_granted_on' => $row['ztp_p_granted_on'] === null
+                    ? null
+                    : (string) $row['ztp_p_granted_on'],
+                'ztp_p_double_from' => $row['ztp_p_granted_on'] === null
+                    ? null
+                    : ChildCreditClaimWindow::ztpPEarliestFrom((string) $row['ztp_p_granted_on']),
                 'student' => (bool) $row['student'],
                 'existence_from' => $existenceFrom,
                 'existence_to' => $existenceTo,
@@ -156,9 +167,9 @@ final class PayrollDependantRepository
                     'INSERT INTO payroll_dependants
                         (supplier_id, employee_id, relation, full_name,
                          given_name, family_name, birth_date,
-                         ztp_p, student, existence_from, existence_to, note,
+                         ztp_p, ztp_p_granted_on, student, existence_from, existence_to, note,
                          created_by, updated_by)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
                 );
                 $insert->execute([
                     $supplierId,
@@ -169,6 +180,7 @@ final class PayrollDependantRepository
                     $data['family_name'],
                     $data['birth_date'],
                     (int) $data['ztp_p'],
+                    $data['ztp_p_granted_on'] ?? null,
                     (int) $data['student'],
                     $data['existence_from'],
                     $data['existence_to'],
@@ -443,13 +455,23 @@ final class PayrollDependantRepository
                         $claim['effective_to'] === null
                             ? null
                             : (string) $claim['effective_to'],
+                        $data['birth_date'],
                         $data['existence_from'],
                         $data['existence_to'],
+                        $claim['claim_reason'] === null
+                            ? null
+                            : (string) $claim['claim_reason'],
                     );
                     if ((bool) $claim['ztp_p'] && !$data['ztp_p']) {
                         throw new \InvalidArgumentException(
                             'Osobu nelze odznačit jako ZTP/P, dokud existuje nárok'
                             . ' uplatněný v dvojnásobné výši.',
+                        );
+                    }
+                    if ((bool) $claim['ztp_p']) {
+                        $this->assertZtpPFrom(
+                            (string) $claim['effective_from'],
+                            $data['ztp_p_granted_on'] ?? null,
                         );
                     }
                 }
@@ -458,7 +480,7 @@ final class PayrollDependantRepository
                     'UPDATE payroll_dependants
                         SET relation = ?, full_name = ?, given_name = ?,
                             family_name = ?, birth_date = ?,
-                            ztp_p = ?, student = ?, existence_from = ?,
+                            ztp_p = ?, ztp_p_granted_on = ?, student = ?, existence_from = ?,
                             existence_to = ?, note = ?, updated_by = ?,
                             row_version = row_version + 1
                       WHERE supplier_id = ? AND employee_id = ? AND id = ?
@@ -471,6 +493,7 @@ final class PayrollDependantRepository
                     $data['family_name'],
                     $data['birth_date'],
                     (int) $data['ztp_p'],
+                    $data['ztp_p_granted_on'] ?? null,
                     (int) $data['student'],
                     $data['existence_from'],
                     $data['existence_to'],
@@ -544,32 +567,34 @@ final class PayrollDependantRepository
                 $userAgent,
             ): void {
                 $dependant = $this->lockDependant($supplierId, $employeeId, $dependantId);
-                $this->assertClaimable($supplierId, $employeeId, $dependant, $data, 0);
-                $id = $this->insertClaim(
-                    $supplierId,
-                    $employeeId,
-                    $dependantId,
-                    $data,
-                    $userId,
-                );
-                $this->activityLogger->log(
-                    'payroll.dependant_claim.created',
-                    $userId,
-                    'payroll_employee',
-                    $employeeId,
-                    [
-                        'dependant_id' => $dependantId,
-                        'claim_id' => $id,
-                        'child_order' => $data['child_order'],
-                        'credit_status' => $data['credit_status'],
-                        'ztp_p' => $data['ztp_p'],
-                        'effective_from' => $data['effective_from'],
-                        'effective_to' => $data['effective_to'],
-                    ],
-                    $ip,
-                    $userAgent,
-                    $supplierId,
-                );
+                foreach ($this->splitAtZtpPGrant($data, $dependant) as $part) {
+                    $this->assertClaimable($supplierId, $employeeId, $dependant, $part, 0);
+                    $id = $this->insertClaim(
+                        $supplierId,
+                        $employeeId,
+                        $dependantId,
+                        $part,
+                        $userId,
+                    );
+                    $this->activityLogger->log(
+                        'payroll.dependant_claim.created',
+                        $userId,
+                        'payroll_employee',
+                        $employeeId,
+                        [
+                            'dependant_id' => $dependantId,
+                            'claim_id' => $id,
+                            'child_order' => $part['child_order'],
+                            'credit_status' => $part['credit_status'],
+                            'ztp_p' => $part['ztp_p'],
+                            'effective_from' => $part['effective_from'],
+                            'effective_to' => $part['effective_to'],
+                        ],
+                        $ip,
+                        $userAgent,
+                        $supplierId,
+                    );
+                }
             },
         );
     }
@@ -686,11 +711,16 @@ final class PayrollDependantRepository
                             other_caregiver_given_name = ?,
                             other_caregiver_family_name = ?,
                             other_caregiver_birth_date = ?,
+                            other_caregiver_birth_number_ciphertext = IF(? = 1, other_caregiver_birth_number_ciphertext, NULL),
+                            other_caregiver_birth_number_hash = IF(? = 1, other_caregiver_birth_number_hash, NULL),
+                            other_caregiver_birth_number_masked = IF(? = 1, other_caregiver_birth_number_masked, NULL),
                             effective_from = ?, effective_to = ?,
                             updated_by = ?, row_version = row_version + 1
                       WHERE supplier_id = ? AND employee_id = ?
                         AND dependant_id = ? AND id = ? AND row_version = ?'
                 );
+                // Rodné číslo jiné osoby zůstává jen u kladné odpovědi; nové ho po úpravě zapečetí.
+                $keepBirthNumber = (int) ($data['other_household_caregiver_status'] === 'present');
                 $update->execute([
                     $data['child_order'],
                     $data['credit_status'],
@@ -704,6 +734,9 @@ final class PayrollDependantRepository
                     $data['other_caregiver_given_name'],
                     $data['other_caregiver_family_name'],
                     $data['other_caregiver_birth_date'],
+                    $keepBirthNumber,
+                    $keepBirthNumber,
+                    $keepBirthNumber,
                     $data['effective_from'],
                     $data['effective_to'],
                     $userId,
@@ -723,6 +756,7 @@ final class PayrollDependantRepository
                         )['row_version'],
                     );
                 }
+                $this->sealCaregiverBirthNumber($supplierId, $employeeId, $claimId, $data);
                 $this->activityLogger->log(
                     'payroll.dependant_claim.updated',
                     $userId,
@@ -796,6 +830,20 @@ final class PayrollDependantRepository
 
         $replacement = $data;
         $replacement['effective_from'] = $nextFrom;
+        // Šifra rodného čísla je vázaná na řádek nároku; nová verze ho od předchozí
+        // převezme jen přezapečetěním, pokud ho úprava sama nenese.
+        if (($replacement['other_caregiver_birth_number'] ?? null) === null
+            && $replacement['other_household_caregiver_status'] === 'present'
+            && is_string($claim['other_caregiver_birth_number_ciphertext'] ?? null)
+        ) {
+            $replacement['other_caregiver_birth_number'] = $this->sensitiveData->reveal(
+                (string) $claim['other_caregiver_birth_number_ciphertext'],
+                PayrollSensitiveField::PERSONAL_IDENTIFIER,
+                $supplierId,
+                $claimId,
+                PayrollRevealPurpose::RESEAL_NEW_VERSION,
+            );
+        }
         $this->assertClaimable(
             $supplierId,
             $employeeId,
@@ -877,8 +925,45 @@ final class PayrollDependantRepository
             $userId,
             $userId,
         ]);
+        $id = (int) $this->db->pdo()->lastInsertId();
+        $this->sealCaregiverBirthNumber($supplierId, $employeeId, $id, $data);
 
-        return (int) $this->db->pdo()->lastInsertId();
+        return $id;
+    }
+
+    /**
+     * Rodné číslo jiné osoby vyživující tytéž děti (JMHZ 10434), šifrované pro daný
+     * řádek nároku. Bez rodného čísla v úpravě se uložené nemění.
+     *
+     * @param ClaimInput $data
+     */
+    private function sealCaregiverBirthNumber(int $supplierId, int $employeeId, int $claimId, array $data): void
+    {
+        $plaintext = $data['other_caregiver_birth_number'] ?? null;
+        if (!is_string($plaintext) || $data['other_household_caregiver_status'] !== 'present') {
+            return;
+        }
+        $sealed = $this->sensitiveData->seal(
+            $plaintext,
+            PayrollSensitiveField::PERSONAL_IDENTIFIER,
+            $supplierId,
+            $claimId,
+        );
+        $update = $this->db->pdo()->prepare(
+            'UPDATE payroll_person_tax_child_claims
+                SET other_caregiver_birth_number_ciphertext = ?,
+                    other_caregiver_birth_number_hash = ?,
+                    other_caregiver_birth_number_masked = ?
+              WHERE supplier_id = ? AND employee_id = ? AND id = ?'
+        );
+        $update->execute([
+            $sealed->ciphertext,
+            $sealed->lookupHash,
+            $sealed->masked,
+            $supplierId,
+            $employeeId,
+            $claimId,
+        ]);
     }
 
     private function childReference(int $dependantId): string
@@ -909,13 +994,21 @@ final class PayrollDependantRepository
                 'Dvojnásobné zvýhodnění vyžaduje, aby osoba byla vedena jako ZTP/P.',
             );
         }
+        if ($data['ztp_p']) {
+            $this->assertZtpPFrom(
+                $data['effective_from'],
+                ($dependant['ztp_p_granted_on'] ?? null) === null ? null : (string) $dependant['ztp_p_granted_on'],
+            );
+        }
         $this->assertWithinExistence(
             $data['effective_from'],
             $data['effective_to'],
+            (string) $dependant['birth_date'],
             (string) $dependant['existence_from'],
             $dependant['existence_to'] === null
                 ? null
                 : (string) $dependant['existence_to'],
+            $data['claim_reason'],
         );
 
         if ($data['evidence_status'] === 'verified'
@@ -1027,21 +1120,90 @@ final class PayrollDependantRepository
         }
     }
 
+    /**
+     * Nárok s dvojnásobkem ZTP/P, který začíná dřív, než průkaz platil od
+     * počátku měsíce, se při založení rozdělí: do měsíce přiznání běží
+     * v základní výši, od prvního celého měsíce dvojnásobně. Účetní tak
+     * zadá jeden nárok a pravidlo § 35c odst. 10 se uplatní samo.
+     *
+     * @param ClaimInput $data
+     * @param array<string,mixed> $dependant
+     * @return list<ClaimInput>
+     */
+    private function splitAtZtpPGrant(array $data, array $dependant): array
+    {
+        $grantedOn = $dependant['ztp_p_granted_on'] ?? null;
+        if (!$data['ztp_p'] || $grantedOn === null) {
+            return [$data];
+        }
+        $doubleFrom = ChildCreditClaimWindow::ztpPEarliestFrom((string) $grantedOn);
+        if ($data['effective_from'] >= $doubleFrom) {
+            return [$data];
+        }
+        $single = $data;
+        $single['ztp_p'] = false;
+        if ($data['effective_to'] !== null && $data['effective_to'] < $doubleFrom) {
+            return [$single];
+        }
+        $single['effective_to'] = (new DateTimeImmutable($doubleFrom))
+            ->modify('-1 day')
+            ->format('Y-m-d');
+        $double = $data;
+        $double['effective_from'] = $doubleFrom;
+
+        return [$single, $double];
+    }
+
+    /**
+     * Dvojnásobek ZTP/P nejdřív za měsíc, na jehož počátku průkaz platil
+     * (§ 35c odst. 7 a 10 ZDP). Bez evidovaného dne přiznání se nekontroluje.
+     */
+    private function assertZtpPFrom(string $claimFrom, ?string $grantedOn): void
+    {
+        if ($grantedOn === null) {
+            return;
+        }
+        $doubleFrom = ChildCreditClaimWindow::ztpPEarliestFrom($grantedOn);
+        if ($claimFrom < $doubleFrom) {
+            throw new \InvalidArgumentException(sprintf(
+                'Dvojnásobné zvýhodnění (ZTP/P) náleží až od %s — průkaz byl přiznán %s'
+                . ' a zvýhodnění se uplatní za měsíc, na jehož počátku průkaz platil.'
+                . ' Nárok ve dvojnásobné výši zadejte od %s, do té doby v základní výši.',
+                (new DateTimeImmutable($doubleFrom))->format('j. n. Y'),
+                (new DateTimeImmutable($grantedOn))->format('j. n. Y'),
+                (new DateTimeImmutable($doubleFrom))->format('j. n. Y'),
+            ));
+        }
+    }
+
+    /**
+     * Období nároku proti období vyživování — pravidlo „na jehož počátku"
+     * a jeho výjimky drží {@see ChildCreditClaimWindow}.
+     */
     private function assertWithinExistence(
         string $from,
         ?string $to,
+        string $birthDate,
         string $existenceFrom,
         ?string $existenceTo,
+        ?string $claimReason,
     ): void {
-        if ($from < $existenceFrom) {
-            throw new \InvalidArgumentException(
-                'Nárok nemůže začít dříve, než je osoba vedena jako vyživovaná.',
-            );
+        $earliest = ChildCreditClaimWindow::earliestFrom($birthDate, $existenceFrom, $claimReason);
+        if ($from < $earliest) {
+            throw new \InvalidArgumentException(sprintf(
+                'Nárok může začít nejdříve %s. Vyživování začíná v průběhu měsíce'
+                . ' a ten patří do nároku jen v měsíci narození, osvojení, převzetí'
+                . ' do péče nebo zahájení studia (zvolte ho jako důvod nároku).',
+                $earliest,
+            ));
         }
-        if ($existenceTo !== null && ($to === null || $to > $existenceTo)) {
-            throw new \InvalidArgumentException(
-                'Nárok nemůže trvat déle, než je osoba vedena jako vyživovaná.',
-            );
+        $latest = ChildCreditClaimWindow::latestTo($existenceTo);
+        if ($latest !== null && ($to === null || $to > $latest)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Nárok nemůže trvat déle než do konce měsíce, ve kterém vyživování'
+                . ' končí (nejpozději %s).',
+                $latest,
+            ));
         }
     }
 
@@ -1124,7 +1286,7 @@ final class PayrollDependantRepository
         int $dependantId,
     ): array {
         $statement = $this->db->pdo()->prepare(
-            'SELECT id, relation, ztp_p, existence_from, existence_to,
+            'SELECT id, relation, ztp_p, ztp_p_granted_on, birth_date, existence_from, existence_to,
                     birth_number_hash, row_version
                FROM payroll_dependants
               WHERE supplier_id = ? AND employee_id = ? AND id = ?
@@ -1151,7 +1313,7 @@ final class PayrollDependantRepository
                     evidence_status, evidence_reference, shared_household_confirmed,
                     other_claimant_excluded, other_household_caregiver_status,
                     other_caregiver_given_name, other_caregiver_family_name,
-                    other_caregiver_birth_date,
+                    other_caregiver_birth_date, other_caregiver_birth_number_ciphertext,
                     effective_from, effective_to,
                     superseded_by_id, row_version
                FROM payroll_person_tax_child_claims
@@ -1177,6 +1339,7 @@ final class PayrollDependantRepository
                     shared_household_confirmed, other_claimant_excluded,
                     other_household_caregiver_status, other_caregiver_given_name,
                     other_caregiver_family_name, other_caregiver_birth_date,
+                    other_caregiver_birth_number_masked,
                     effective_from, effective_to, superseded_by_id, row_version
                FROM payroll_person_tax_child_claims
               WHERE supplier_id = ? AND employee_id = ? AND dependant_id IS NOT NULL
@@ -1201,10 +1364,12 @@ final class PayrollDependantRepository
         int $employeeId,
         array $claim,
         string $relation,
+        string $birthDate,
         string $existenceFrom,
         ?string $existenceTo,
         string $effectiveOn,
         ?string $frozenThrough,
+        ?string $ztpPGrantedOn = null,
     ): array {
         $from = (string) $claim['effective_from'];
         $to = $claim['effective_to'] === null ? null : (string) $claim['effective_to'];
@@ -1230,10 +1395,21 @@ final class PayrollDependantRepository
         if (!$this->hasSignedDeclaration($supplierId, $employeeId, $reference)) {
             $blockers[] = 'declaration_missing';
         }
-        if ($from < $existenceFrom
-            || ($existenceTo !== null && ($to === null || $to > $existenceTo))
-        ) {
+        if (!ChildCreditClaimWindow::contains(
+            $from,
+            $to,
+            $birthDate,
+            $existenceFrom,
+            $existenceTo,
+            $claim['claim_reason'] === null ? null : (string) $claim['claim_reason'],
+        )) {
             $blockers[] = 'outside_existence';
+        }
+        // Starší nárok se ZTP/P zapsaný dřív, než se den přiznání evidoval.
+        if ((bool) $claim['ztp_p'] && $ztpPGrantedOn !== null
+            && $from < ChildCreditClaimWindow::ztpPEarliestFrom($ztpPGrantedOn)
+        ) {
+            $blockers[] = 'ztp_p_before_grant';
         }
         if ($claim['superseded_by_id'] !== null) {
             $blockers[] = 'superseded';
@@ -1268,6 +1444,10 @@ final class PayrollDependantRepository
                 $claim['other_caregiver_birth_date'] === null
                     ? null
                     : (string) $claim['other_caregiver_birth_date'],
+            'other_caregiver_birth_number_masked' =>
+                ($claim['other_caregiver_birth_number_masked'] ?? null) === null
+                    ? null
+                    : (string) $claim['other_caregiver_birth_number_masked'],
             'effective_from' => $from,
             'effective_to' => $to,
             'superseded_by_id' => $claim['superseded_by_id'] === null
@@ -1335,6 +1515,9 @@ final class PayrollDependantRepository
 
             return $view;
         } catch (\Throwable $exception) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $exception)) {
+                throw $exception;
+            }
             if ($owns) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();

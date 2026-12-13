@@ -58,6 +58,8 @@ final class PasskeyActionTest extends TestCase
     private PasskeySessionTransitionService&MockObject $sessionTransitions;
     private MfaProtectedOperationService&MockObject $protectedOperations;
     private MfaRecoveryCodeService&MockObject $recoveryCodes;
+    private \MyInvoice\Service\Auth\LoginPolicyService&MockObject $loginPolicy;
+    private \MyInvoice\Service\Auth\Oidc\OidcFlowStore&MockObject $oidcFlows;
 
     protected function setUp(): void
     {
@@ -81,6 +83,8 @@ final class PasskeyActionTest extends TestCase
         // Registrace passkey vydává první sadu záložních kódů; testy tu sledují
         // ceremonii, ne kódy, takže atrapa mlčí a vrací prázdno.
         $this->recoveryCodes = $this->createMock(MfaRecoveryCodeService::class);
+        $this->loginPolicy = $this->createMock(\MyInvoice\Service\Auth\LoginPolicyService::class);
+        $this->oidcFlows = $this->createMock(\MyInvoice\Service\Auth\Oidc\OidcFlowStore::class);
     }
 
     public function testCredentialListContainsOnlyPublicMetadata(): void
@@ -231,7 +235,54 @@ final class PasskeyActionTest extends TestCase
         self::assertSame(200, $response->getStatusCode());
     }
 
-    public function testLoginVerifyIssuesStrongPasskeySessionOnlyAfterCounterUpdate(): void
+    public function testWrongPasswordForRegistrationIsCountedIntoBruteForceGuard(): void
+    {
+        $this->policy->method('isMethodAllowed')->willReturnMap([
+            ['passkey', true],
+        ]);
+        $this->mockFreshUser(['totp_enabled' => 0]);
+        $this->credentials->method('countActiveForUser')->willReturn(0);
+        $this->bruteForce->method('check')->willReturn(BruteForceGuard::STATE_OK);
+        $this->bruteForce->expects(self::once())->method('recordFailure');
+        $this->passwords->method('verify')->willReturn(false);
+        $this->ceremonies->expects(self::never())->method('create');
+
+        $response = $this->action()->registerOptions(
+            $this->sessionRequest('POST', '/api/auth/webauthn/register/options')
+                ->withParsedBody(['current_password' => 'Wrong-synthetic-password']),
+            (new ResponseFactory())->createResponse(),
+        );
+
+        self::assertSame(403, $response->getStatusCode());
+    }
+
+    public function testLockedBruteForceGuardRefusesRegistrationBeforePasswordCheck(): void
+    {
+        $this->policy->method('isMethodAllowed')->willReturnMap([
+            ['passkey', true],
+        ]);
+        $this->mockFreshUser(['totp_enabled' => 0]);
+        $this->credentials->method('countActiveForUser')->willReturn(0);
+        $this->bruteForce->method('check')->willReturn(BruteForceGuard::STATE_LOCKED_24H);
+        $this->passwords->expects(self::never())->method('verify');
+        $this->ceremonies->expects(self::never())->method('create');
+
+        $response = $this->action()->registerOptions(
+            $this->sessionRequest('POST', '/api/auth/webauthn/register/options')
+                ->withParsedBody(['current_password' => 'Synthetic-test-password-42']),
+            (new ResponseFactory())->createResponse(),
+        );
+
+        self::assertSame(429, $response->getStatusCode());
+    }
+
+    public static function loginOrigins(): array
+    {
+        return ['local' => [false], 'entra' => [true]];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('loginOrigins')]
+    public function testLoginVerifyIssuesStrongPasskeySessionOnlyAfterCounterUpdate(bool $sso): void
     {
         $stored = $this->storedCredential(42, 17, 'Pixel 9');
         $payload = ['rawId' => 'synthetic-base64url', 'response' => []];
@@ -248,6 +299,9 @@ final class PasskeyActionTest extends TestCase
             ->willReturn(false);
         $now = new \DateTimeImmutable('2026-07-24 12:00:00 UTC');
         $context = \MyInvoice\Service\Auth\SessionAuthContext::strong('passkey', $now, 42);
+        if ($sso) {
+            $context = $context->withExternalIdentity('entra', 5);
+        }
         $session = [
             'token' => str_repeat('c', 64),
             'csrf_token' => str_repeat('d', 64),
@@ -262,9 +316,18 @@ final class PasskeyActionTest extends TestCase
             'locale' => 'cs',
             'totp_enabled' => 0,
         ];
+        if ($sso) {
+            $this->loginPolicy->method('requiredProvider')->willReturn('entra');
+            $this->sessionCookies->method('name')->willReturn('__Host-myinvoice_session');
+            $this->oidcFlows->expects(self::once())->method('peekTicket')
+                ->with(str_repeat('f', 64), str_repeat('b', 64))
+                ->willReturn(['provider' => 'entra', 'user_id' => 17, 'external_identity_id' => 5, 'return_to' => null]);
+            $this->sessions->expects(self::never())->method('create');
+            $this->sessions->expects(self::never())->method('destroy');
+        }
         $this->sessionTransitions->expects(self::once())
             ->method('completeLogin')
-            ->with('flow-token', $payload, '127.0.0.1', 'PHPUnit', 17)
+            ->with('flow-token', $payload, '127.0.0.1', 'PHPUnit', 17, $sso ? str_repeat('f', 64) : null, $sso ? str_repeat('b', 64) : null)
             ->willReturn([
                 'session' => $session,
                 'credential' => $stored,
@@ -286,11 +349,11 @@ final class PasskeyActionTest extends TestCase
                 string $userAgent,
                 \MyInvoice\Service\Auth\SessionAuthContext $context,
                 array $issuedSession,
-            ): \Psr\Http\Message\ResponseInterface {
+            ) use ($sso): \Psr\Http\Message\ResponseInterface {
                 self::assertSame(17, $user['id']);
                 self::assertSame('127.0.0.1', $ip);
                 self::assertSame('PHPUnit', $userAgent);
-                self::assertSame('passkey', $context->authMethod);
+                self::assertSame($sso ? 'oidc:entra' : 'passkey', $context->authMethod);
                 self::assertSame('strong', $context->assuranceLevel);
                 self::assertSame(42, $context->authCredentialId);
                 self::assertSame(str_repeat('c', 64), $issuedSession['token']);
@@ -300,9 +363,11 @@ final class PasskeyActionTest extends TestCase
         $request = (new ServerRequestFactory())
             ->createServerRequest('POST', '/api/auth/webauthn/login/verify')
             ->withHeader('User-Agent', 'PHPUnit')
+            ->withCookieParams(['__Host-myinvoice_oidc' => str_repeat('b', 64)])
             ->withParsedBody([
                 'flow_token' => 'flow-token',
                 'credential' => $payload,
+                'sso_ticket' => $sso ? str_repeat('f', 64) : '',
             ]);
         $response = $this->action()->loginVerify(
             $request,
@@ -310,6 +375,20 @@ final class PasskeyActionTest extends TestCase
         );
 
         self::assertSame(204, $response->getStatusCode());
+    }
+
+    public function testInvalidSsoTicketCannotIssuePasskeySession(): void
+    {
+        $this->sessionCookies->method('name')->willReturn('__Host-myinvoice_session');
+        $this->oidcFlows->expects(self::once())->method('peekTicket')
+            ->with(str_repeat('f', 64), null)->willReturn(null);
+        $this->sessionTransitions->expects(self::never())->method('completeLogin');
+        $this->loginIssuer->expects(self::never())->method('issuePrepared');
+        $request = (new ServerRequestFactory())->createServerRequest('POST', '/api/auth/webauthn/login/verify')
+            ->withParsedBody(['flow_token' => 'flow-token', 'sso_ticket' => str_repeat('f', 64)]);
+        $response = $this->action()->loginVerify($request, (new ResponseFactory())->createResponse());
+        self::assertSame(401, $response->getStatusCode());
+        self::assertSame('sso_flow_invalid', $this->errorCode($response));
     }
 
     public function testDiscoverableLoginResolvesUserFromCredentialAndIssuesStrongSession(): void
@@ -465,6 +544,120 @@ final class PasskeyActionTest extends TestCase
 
         self::assertSame(401, $response->getStatusCode());
         self::assertSame('passkey_verification_failed', $this->errorCode($response));
+    }
+
+    /**
+     * Selhání step-up ověření musí v auditním logu zanechat důvod. Bez něj se
+     * u správce klíčů, který vrací neplatné ověření, nedalo zjistit nic víc než
+     * obecné „Step-up ověření selhalo".
+     */
+    public function testStepUpFailureLogsReasonForAuditButReturnsGenericError(): void
+    {
+        $this->bruteForce->method('isPasskeyLocked')->willReturn(false);
+        $this->sessionTransitions->expects(self::once())
+            ->method('completeStepUp')
+            ->willThrowException(new PasskeyVerificationException(
+                reason: PasskeyVerificationException::REASON_ASSERTION_INVALID,
+                detail: 'User authentication required.',
+            ));
+        $this->bruteForce->expects(self::once())->method('recordPasskeyFailure')->with(17);
+        $this->ipMatcher->method('clientIpFromRequest')->willReturn('127.0.0.1');
+        $this->logger->expects(self::once())
+            ->method('log')
+            ->with(
+                'auth.passkey_step_up_failed',
+                17,
+                'user',
+                17,
+                [
+                    'operation' => 'totp.enable',
+                    'failure' => 'assertion_invalid',
+                    'detail' => 'User authentication required.',
+                ],
+                '127.0.0.1',
+                'PHPUnit',
+            );
+
+        $request = $this->sessionRequest('POST', '/api/auth/webauthn/step-up/verify')
+            ->withHeader('User-Agent', 'PHPUnit')
+            ->withParsedBody([
+                'flow_token' => 'flow-token',
+                'operation' => 'totp.enable',
+                'credential' => ['rawId' => 'abc'],
+            ]);
+        $response = $this->action()->stepUpVerify($request, (new ResponseFactory())->createResponse());
+
+        self::assertSame(401, $response->getStatusCode());
+        self::assertSame('step_up_verification_failed', $this->errorCode($response));
+        self::assertStringNotContainsString('User authentication required', (string) $response->getBody());
+    }
+
+    /**
+     * Klíč, kterým správce po registraci neumí ověřit, se odvolá a klient se to
+     * dozví. Neúspěch se nepočítá do brute-force zámku — uživatel nic nehádá.
+     */
+    public function testFailedCredentialTestReportsRevocationWithoutBruteForcePenalty(): void
+    {
+        $this->bruteForce->method('isPasskeyLocked')->willReturn(false);
+        $this->sessionTransitions->expects(self::once())
+            ->method('completeCredentialTest')
+            ->with('flow-token', ['rawId' => 'abc'], 17, str_repeat('a', 64), 5)
+            ->willReturn([
+                'verified' => false,
+                'revoked' => true,
+                'error' => new PasskeyVerificationException(
+                    reason: PasskeyVerificationException::REASON_ASSERTION_INVALID,
+                    detail: 'Invalid signature.',
+                ),
+            ]);
+        $this->bruteForce->expects(self::never())->method('recordPasskeyFailure');
+        $this->ipMatcher->method('clientIpFromRequest')->willReturn('127.0.0.1');
+        $this->logger->expects(self::once())
+            ->method('log')
+            ->with(
+                'auth.passkey_test_failed',
+                17,
+                'webauthn_credential',
+                5,
+                [
+                    'credential_id' => 5,
+                    'revoked' => true,
+                    'failure' => 'assertion_invalid',
+                    'detail' => 'Invalid signature.',
+                ],
+                '127.0.0.1',
+                'PHPUnit',
+            );
+
+        $request = $this->sessionRequest('POST', '/api/auth/webauthn/credentials/5/test/verify')
+            ->withHeader('User-Agent', 'PHPUnit')
+            ->withParsedBody(['flow_token' => 'flow-token', 'credential' => ['rawId' => 'abc']]);
+        $response = $this->action()->testVerify($request, (new ResponseFactory())->createResponse(), ['id' => '5']);
+
+        self::assertSame(422, $response->getStatusCode());
+        $body = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('passkey_test_failed', $body['error']['code']);
+        self::assertTrue($body['error']['revoked']);
+        self::assertStringNotContainsString('Invalid signature', (string) $response->getBody());
+    }
+
+    /** Klíč, který už jednou fungoval nebo není čerstvý, test nenabídne. */
+    public function testCredentialTestIsOfferedOnlyForFreshUnusedPasskey(): void
+    {
+        $this->credentials->expects(self::once())
+            ->method('findUnverifiedForUser')
+            ->with(17, 5, PasskeySessionTransitionService::CREDENTIAL_TEST_WINDOW_SECONDS)
+            ->willReturn(null);
+        $this->ceremonies->expects(self::never())->method('create');
+
+        $response = $this->action()->testOptions(
+            $this->sessionRequest('POST', '/api/auth/webauthn/credentials/5/test/options'),
+            (new ResponseFactory())->createResponse(),
+            ['id' => '5'],
+        );
+
+        self::assertSame(409, $response->getStatusCode());
+        self::assertSame('passkey_test_unavailable', $this->errorCode($response));
     }
 
     public function testLoginVerifyReportsUnavailableConfigurationWithoutConsumingFlow(): void
@@ -642,6 +835,8 @@ final class PasskeyActionTest extends TestCase
             $this->sessionTransitions,
             $this->protectedOperations,
             $this->recoveryCodes,
+            $this->loginPolicy,
+            $this->oidcFlows,
         );
     }
 

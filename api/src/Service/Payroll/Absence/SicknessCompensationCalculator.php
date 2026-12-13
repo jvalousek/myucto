@@ -18,13 +18,15 @@ final class SicknessCompensationCalculator
     public function __construct(private readonly PayrollRulesetProvider $rulesets) {}
 
     /**
-     * @param list<array{shift_id:?int,local_date:string,planned_minutes:int,eligible_minutes:int}> $segments
+     * @param list<array{shift_id:?int,local_date:string,planned_minutes:int,eligible_minutes:int,average_hourly_minor?:int}> $segments
      */
     public function calculate(
         string $date,
         int $averageHourlyMinor,
         array $segments,
+        ?SicknessCompensationReduction $reduction = null,
     ): SicknessCompensationResult {
+        $reduction ??= SicknessCompensationReduction::none();
         if ($averageHourlyMinor <= 0) {
             throw new InvalidArgumentException('DPN náhrada vyžaduje kladný hodinový průměr.');
         }
@@ -41,9 +43,10 @@ final class SicknessCompensationCalculator
         $bandRate3 = $rules->reductionBandBasisPoints(3);
         $compensationRate = $rules->compensationRateBasisPoints();
 
-        $band1 = min($averageHourlyMinor, $boundary1);
-        $band2 = min(max($averageHourlyMinor - $boundary1, 0), $boundary2 - $boundary1);
-        $band3 = min(max($averageHourlyMinor - $boundary2, 0), $boundary3 - $boundary2);
+        $reducedNumerator = static fn (int $average): int
+            => min($average, $boundary1) * $bandRate1
+            + min(max($average - $boundary1, 0), $boundary2 - $boundary1) * $bandRate2
+            + min(max($average - $boundary2, 0), $boundary3 - $boundary2) * $bandRate3;
 
         // ─────────────────────────────────────────────────────────────────────
         // Zaokrouhlení náhrady — co zákon říká a co neříká
@@ -85,9 +88,7 @@ final class SicknessCompensationCalculator
         // je až o 1 Kč vyšší, než kdyby se úhrn sečetl nejdřív. Odchylka jde ve
         // prospěch zaměstnance; sečíst obojí by znamenalo přesunout zaokrouhlení
         // až do sestavení mzdy, což je samostatný zásah.
-        $reducedHourlyNumerator = $band1 * $bandRate1
-            + $band2 * $bandRate2
-            + $band3 * $bandRate3;
+        $reducedHourlyNumerator = $reducedNumerator($averageHourlyMinor);
         // Jen do stopy výpočtu a do UI — na aritmetice se nepodílí.
         $reducedHourlyMinor = RoundingMode::Ceil->roundFraction(
             $reducedHourlyNumerator,
@@ -98,6 +99,7 @@ final class SicknessCompensationCalculator
         $calculatedSegments = [];
         $numeratorByPeriod = [];
         $minutesByPeriod = [];
+        $hourlyPeriods = [];
         foreach ($segments as $index => $segment) {
             $planned = $segment['planned_minutes'];
             $eligible = $segment['eligible_minutes'];
@@ -105,35 +107,83 @@ final class SicknessCompensationCalculator
                 throw new InvalidArgumentException('Minuty DPN směny nejsou platné.');
             }
             $period = substr((string) $segment['local_date'], 0, 7);
+            if (isset($segment['hourly_minimum_proof'])) $hourlyPeriods[$period] = true;
+            // § 354 odst. 1 ZP: průměr platí pro čtvrtletí, do kterého den patří. Volající
+            // dává směnám v dalším čtvrtletí jeho průměr; v rámci měsíce je vždy jeden.
+            $segmentAverage = (int) ($segment['average_hourly_minor'] ?? $averageHourlyMinor);
+            if ($segmentAverage <= 0) {
+                throw new InvalidArgumentException('DPN náhrada vyžaduje kladný hodinový průměr.');
+            }
             // Váha směny je přímo počet započitatelných minut: čitatel přesného
             // podílu je `reducedHourlyNumerator * compensationRate * eligible`,
             // tedy konstanta krát minuty. Rozdělovat podle minut je proto
             // matematicky totožné a nepřeteče (čitatele jdou do 10^15 a násobek
             // s částkou by přetekl i 64bitový int).
             $minutesByPeriod[$period][$index] = $eligible;
-            $numeratorByPeriod[$period][$index] = $reducedHourlyNumerator
+            $numeratorByPeriod[$period][$index] = $reducedNumerator($segmentAverage)
                 * $compensationRate * $eligible;
             $calculatedSegments[$index] = [
                 'shift_id' => $segment['shift_id'],
                 'local_date' => $segment['local_date'],
                 'planned_minutes' => $planned,
                 'eligible_minutes' => $eligible,
-                'hourly_average_minor' => $averageHourlyMinor,
-                'reduced_hourly_minor' => $reducedHourlyMinor,
+                'hourly_average_minor' => $segmentAverage,
+                'reduced_hourly_minor' => RoundingMode::Ceil->roundFraction($reducedNumerator($segmentAverage), 10_000),
                 'compensation_minor' => 0,
                 'rounding' => 'ceil-to-czk-on-period-total',
+                ...(isset($segment['hourly_minimum_proof']) ? ['hourly_minimum_proof' => $segment['hourly_minimum_proof']] : []),
             ];
         }
 
-        $totalMinor = 0;
+        // § 192 odst. 4 a 5 ZP: podíl se uplatní na přesný čitatel měsíce, teprve
+        // pak se zaokrouhluje na celé koruny nahoru. Polovina zaokrouhlené náhrady by
+        // se lišila až o korunu a nebyla by „polovinou náhrady", ale polovinou čísla,
+        // které už zaokrouhlení posunulo.
+        $keptBasisPoints = $reduction->keptBasisPoints();
+        $fullByPeriod = [];
+        $totalByPeriod = [];
         foreach ($numeratorByPeriod as $period => $periodNumerators) {
             // § 142 odst. 2 ve spojení s § 144 ZP: na celé koruny nahoru.
-            $periodTotal = RoundingMode::Ceil->roundFraction(
-                array_sum($periodNumerators),
-                $exactDenominator * 100,
-            ) * 100;
+            $exact = array_sum($periodNumerators);
+            $fullByPeriod[$period] = RoundingMode::Ceil->roundFraction($exact, $exactDenominator * 100) * 100;
+            $totalByPeriod[$period] = $keptBasisPoints === null || $keptBasisPoints === 10_000
+                ? $fullByPeriod[$period]
+                : self::ceilShareToCzk($exact, $exactDenominator * 100, $keptBasisPoints) * 100;
+        }
+        if ($reduction->amountMinor !== null) {
+            /*
+             * Snížení pevnou částkou se nedá poctivě rozdělit do více výplatních
+             * období: zákon neříká, který měsíc má snížení nést, a jakékoli dělení
+             * by byl vymyšlený údaj. U náhrady přes konec měsíce se proto snižuje
+             * podílem.
+             */
+            if (count($totalByPeriod) !== 1) {
+                throw new InvalidArgumentException(
+                    'Snížení náhrady pevnou částkou jde jen u náhrady v jednom kalendářním měsíci. '
+                    . 'Náhrada této neschopnosti padá do více měsíců; zadejte snížení procentem.',
+                );
+            }
+            $period = array_key_first($totalByPeriod);
+            if ($reduction->amountMinor > $totalByPeriod[$period]) {
+                throw new InvalidArgumentException(sprintf(
+                    'Snížení náhrady (%s Kč) je vyšší než celá náhrada (%s Kč). '
+                    . 'Má-li se náhrada neposkytnout vůbec, zadejte snížení 100 %%.',
+                    number_format($reduction->amountMinor / 100, 2, ',', ' '),
+                    number_format($totalByPeriod[$period] / 100, 2, ',', ' '),
+                ));
+            }
+            $totalByPeriod[$period] -= $reduction->amountMinor;
+        }
+
+        $totalMinor = 0;
+        foreach ($totalByPeriod as $period => $periodTotal) {
             $totalMinor += $periodTotal;
-            foreach ($this->distribute($periodTotal, $minutesByPeriod[$period]) as $index => $amount) {
+            // Hodinové podmínky mohou změnit minimum uvnitř měsíce; denní podíl
+            // pak odpovídá přesnému nároku, nikoli jen délce směny.
+            $distributed = isset($hourlyPeriods[$period])
+                ? $this->distributeHourly($periodTotal, $numeratorByPeriod[$period])
+                : $this->distribute($periodTotal, $minutesByPeriod[$period]);
+            foreach ($distributed as $index => $amount) {
                 $calculatedSegments[$index]['compensation_minor'] = $amount;
             }
         }
@@ -161,7 +211,59 @@ final class SicknessCompensationCalculator
                 'compensation_rounding' => 'ceil-to-czk-on-period-total',
                 'compensation_rounding_basis' => 'zp-142-2-via-144',
                 'support_status' => 'manual_review',
+                ...($reduction->isNone() ? [] : [
+                    'compensation_before_reduction_minor' => array_sum($fullByPeriod),
+                    ...$reduction->trace(),
+                ]),
             ],
+            $reduction,
+        );
+    }
+
+    /**
+     * Výpočet, ze kterého náhrada nevzniká, ale okno § 192 ZP ano.
+     *
+     * Evidenční list, měsíční hlášení i krácení mzdy čtou okno ze schváleného výpočtu,
+     * takže ho potřebují i tam, kde zaměstnavatel nic neplatí: navazující část
+     * neschopnosti za vyčerpaným oknem, neschopnost bez nároku na nemocenské
+     * (§ 15a zák. č. 187/2006 Sb.) a neschopnost mimo trvání pracovního vztahu.
+     */
+    public function withoutCompensation(string $date, string $reason): SicknessCompensationResult
+    {
+        $rules = AbsenceRuleset::forDate($this->rulesets, $date);
+
+        return new SicknessCompensationResult(
+            0,
+            0,
+            'manual_review',
+            $rules->version->id,
+            $rules->version->canonicalHash,
+            [],
+            [
+                'window_calendar_days' => $rules->sicknessWindowCalendarDays(),
+                'segment_count' => 0,
+                'compensation_minor' => 0,
+                'no_compensation_reason' => $reason,
+                'support_status' => 'manual_review',
+            ],
+        );
+    }
+
+    /**
+     * `ceil(exact * keptBasisPoints / (denominator * 10 000))` bez přetečení 64bitového
+     * čísla: čitatel měsíce jde do 10^16 a vynásobený podílem by přetekl.
+     */
+    private static function ceilShareToCzk(int $exact, int $denominator, int $keptBasisPoints): int
+    {
+        $quotient = intdiv($exact, $denominator);
+        $remainder = $exact % $denominator;
+        $scaled = $quotient * $keptBasisPoints;
+        $whole = intdiv($scaled, 10_000);
+        $rest = $scaled % 10_000;
+
+        return $whole + RoundingMode::Ceil->roundFraction(
+            $rest * $denominator + $remainder * $keptBasisPoints,
+            $denominator * 10_000,
         );
     }
 
@@ -204,6 +306,25 @@ final class SicknessCompensationCalculator
             $amounts[$order[$i % count($order)]]++;
         }
 
+        return $amounts;
+    }
+
+    /** @param array<int,int> $weights Přesné čitatele při společném jmenovateli. @return array<int,int> */
+    private function distributeHourly(int $total, array $weights): array
+    {
+        $sum = array_sum($weights);
+        if (!is_int($sum) || $sum <= 0) throw new InvalidArgumentException('Hodinovou náhradu DPN nelze rozdělit bez platného základu.');
+        $amounts = $remainders = [];
+        $assigned = 0;
+        foreach ($weights as $index => $weight) {
+            $fraction = \MyInvoice\Service\Payroll\Hourly\PayrollExactFraction::product([$total, $weight], [$sum]);
+            $amounts[$index] = intdiv($fraction->numerator, $fraction->denominator);
+            $remainders[$index] = new \MyInvoice\Service\Payroll\Hourly\PayrollExactFraction($fraction->numerator % $fraction->denominator, $fraction->denominator);
+            $assigned += $amounts[$index];
+        }
+        $order = array_keys($weights);
+        usort($order, static fn(int $a, int $b): int => $remainders[$b]->compare($remainders[$a]) ?: $a <=> $b);
+        for ($i = 0; $assigned < $total; $i++, $assigned++) $amounts[$order[$i]]++;
         return $amounts;
     }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
 use PDO;
 
@@ -19,7 +20,7 @@ use PDO;
  *
  * ── PAST 1: syntetická source_id ──────────────────────────────────────────────
  * Uzávěrkové typy ('closing', 'opening', 'fx_revaluation', 'stock',
- * 'small_asset_accrual', 'prepaid_expense_accrual', 'income_tax',
+ * 'small_asset_accrual', 'prepaid_expense_accrual', 'deferred_revenue_accrual', 'income_tax',
  * 'profit_distribution') NEMAJÍ source_id ukazující na doklad — nesou syntetický
  * idempotenční klíč odvozený z period_id (viz ClosingSourceId: `period_id*10+SLOT`,
  * `1e12+`, `2e12+`, `3e12+`). Kdyby se takové číslo použilo jako id dokladu,
@@ -46,7 +47,7 @@ final class JournalSourceSummaryService
      */
     private const RESOLVABLE = [
         'invoice', 'purchase_invoice', 'bank', 'cash',
-        'asset', 'asset_disposal', 'depreciation', 'offset', 'settlement',
+        'asset', 'asset_disposal', 'depreciation', 'offset', 'settlement', 'other_item',
     ];
 
     /**
@@ -56,8 +57,8 @@ final class JournalSourceSummaryService
      */
     private const CLOSING_TYPES = [
         'closing', 'opening', 'fx_revaluation', 'stock',
-        'small_asset_accrual', 'prepaid_expense_accrual',
-        'income_tax', 'profit_distribution',
+        'small_asset_accrual', 'prepaid_expense_accrual', 'deferred_revenue_accrual',
+        'income_tax', 'partner_share', 'profit_distribution',
     ];
 
     /**
@@ -67,6 +68,14 @@ final class JournalSourceSummaryService
     private const SYNTHETIC_ID_FLOOR = ClosingSourceId::STOCK_SLOT_BASE;
 
     public function __construct(private readonly Connection $db) {}
+
+    public function purchaseInvoicePreview(int $supplierId, int $id): ?array
+    {
+        $summary = $this->purchaseInvoice($supplierId, $id);
+        return $summary === null ? null : [
+            'source_type' => 'purchase_invoice', 'source_id' => $id, 'available' => true, ...$summary,
+        ];
+    }
 
     /**
      * @param  array<string,mixed> $entry ověřený řádek journal_entries daného tenanta
@@ -121,6 +130,7 @@ final class JournalSourceSummaryService
             'depreciation'               => $this->depreciation($supplierId, $sourceId),
             'offset'                     => $this->offset($supplierId, $sourceId),
             'settlement'                 => $this->settlement($supplierId, $sourceId),
+            'other_item'                 => $this->otherItem($supplierId, $sourceId),
             default                      => null,
         };
 
@@ -137,6 +147,55 @@ final class JournalSourceSummaryService
     }
 
     // ─────────────────────────────────────────────────────────── typy dokladů ──
+
+    private function otherItem(int $supplierId, int $id): ?array
+    {
+        $row = $this->one(
+            'SELECT oi.id, oi.side, oi.kind, k.name AS kind_name, oi.title, oi.partner_name, oi.issued_on, oi.due_on,
+                    oi.currency, oi.amount, oi.document_no, oi.status, oi.variable_symbol, oi.account_code,
+                    oi.counter_account_code, oi.note, oi.settled_outside_amount
+               FROM other_items oi
+               LEFT JOIN other_item_kinds k ON k.id = oi.kind_id AND k.supplier_id = oi.supplier_id
+              WHERE oi.id = ? AND oi.supplier_id = ? AND oi.deleted_at IS NULL',
+            [$id, $supplierId],
+        );
+        if ($row === null) return null;
+        $paid = $this->one(
+            'SELECT COALESCE(SUM(amount), 0) AS amount FROM other_item_allocations
+              WHERE other_item_id = ? AND supplier_id = ? AND reversed_on IS NULL',
+            [$id, $supplierId],
+        );
+        // Uhrazeno stejně jako v detailu položky (OtherItemRepository): i úhrada převzatá mimo evidenci.
+        $paidAmount = (float) ($paid['amount'] ?? 0) + (float) $row['settled_outside_amount'];
+        $route = ['name' => 'other-item-detail', 'params' => ['id' => $id]];
+        $currency = (string) $row['currency'];
+        return [
+            'title' => (string) ($row['document_no'] ?: $row['title']),
+            'subtitle' => (string) $row['title'],
+            'status' => $this->status((string) $row['status'], $row['status'] === 'posted' ? 'success' : 'neutral'),
+            'currency' => $currency,
+            'fields' => [
+                $this->kv('side', 'other_item_side', $row['side'], 'text'),
+                // Vlastní druh nese název (klíč kind_name se nepřekládá), vestavěný kód druhu.
+                $row['kind_name'] !== null
+                    ? $this->kv('kind_name', 'other_item_kind', $row['kind_name'], 'text')
+                    : $this->kv('kind', 'other_item_kind', $row['kind'], 'text'),
+                $this->kv('partner_name', 'other_item_partner', $row['partner_name'], 'text'),
+                $this->kv('issued_on', 'other_item_issued_on', $row['issued_on'], 'date'),
+                $this->kv('due_on', 'due_date', $row['due_on'], 'date'),
+                $this->kv('amount', 'amount', (float) $row['amount'], 'currency'),
+                $this->kv('paid_total', 'paid_total', $paidAmount, 'currency'),
+                $this->kv('amount_to_pay', 'amount_to_pay', max(0, (float) $row['amount'] - $paidAmount), 'currency'),
+                $this->kv('variable_symbol', 'variable_symbol', $row['variable_symbol'], 'text'),
+                $this->kv('account_code', 'other_item_account', $row['account_code'], 'text'),
+                $this->kv('counter_account_code', 'other_item_counter_account', $row['counter_account_code'], 'text'),
+                $this->kv('note', 'other_item_note', $row['note'], 'text'),
+            ],
+            'blocks' => [],
+            'route' => $route,
+            'actions' => [$this->action('open_detail', 'other_items', $route)],
+        ];
+    }
 
     private function invoice(int $supplierId, int $id): ?array
     {
@@ -160,7 +219,7 @@ final class JournalSourceSummaryService
 
         $items = $this->rows(
             'SELECT description, quantity, unit, unit_price_without_vat, vat_rate_snapshot,
-                    total_without_vat, total_vat, total_with_vat
+                    total_without_vat, total_vat, total_with_vat, item_kind
                FROM invoice_items WHERE invoice_id = ? ORDER BY order_index ASC, id ASC',
             [$id]
         );
@@ -180,7 +239,8 @@ final class JournalSourceSummaryService
         $blocks = [];
         if ($items !== []) {
             $blocks[] = $this->itemsBlock($items, $itemsTotal, $currency, false);
-            $blocks[] = $this->vatRecapBlock($this->vatRecapFromItems($items), $currency);
+            // Textový řádek nezakládá řádek rekapitulace DPH.
+            $blocks[] = $this->vatRecapBlock($this->vatRecapFromItems(InvoiceItemKind::amountLines($items)), $currency);
         }
         if ($payments !== []) {
             $blocks[] = $this->tableBlock('payments', 'payments', [
@@ -300,8 +360,9 @@ final class JournalSourceSummaryService
             $this->kv('reverse_charge', 'reverse_charge', (bool) $row['reverse_charge'], 'bool'),
             $this->kv('is_fixed_asset', 'is_fixed_asset', (bool) $row['is_fixed_asset'], 'bool'),
         ];
-        if ($row['advance_purchase_invoice_id'] !== null) {
-            $fields[] = $this->kv('advance_link', 'advance_link', (int) $row['advance_purchase_invoice_id'], 'doc_ref');
+        // Vyúčtovaná záloha, u faktury s víc zálohami každá (PurchaseAdvanceLinks).
+        foreach ((new \MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks($this->db))->advanceIds($supplierId, $id) as $advanceId) {
+            $fields[] = $this->kv('advance_link', 'advance_link', $advanceId, 'doc_ref');
         }
         // „Uhrazeno, ale nezaúčtováno" — typický zdroj rozdílu mezi saldem a deníkem.
         if ($row['paid_at'] !== null && $row['booked_at'] === null) {

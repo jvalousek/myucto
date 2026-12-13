@@ -39,7 +39,10 @@ final class StorageUpgradeAction
         'charge_failed'         => 'Platbu se nepodařilo strhnout z uložené karty. Doplatek zaplatíte '
             . 'jinou kartou přes odkaz níž — poslali jsme ho i e-mailem.',
         'charge_pending'        => 'Platba se zpracovává. Nekupujte prosím znovu — jakmile ji brána potvrdí, změna se projeví sama.',
-        'payments_disabled'     => 'Platby jsou dočasně pozastavené. Zkuste to prosím později.',
+        'upgrade_in_progress'   => UpgradeLicenseAction::UPGRADE_IN_PROGRESS_MESSAGE,
+        'quote_changed'         => UpgradeLicenseAction::QUOTE_CHANGED_MESSAGE,
+        'card_payment_required' => UpgradeLicenseAction::CARD_PAYMENT_REQUIRED_MESSAGE,
+        'payments_disabled'     =>'Platby jsou dočasně pozastavené. Zkuste to prosím později.',
         'server_unreachable'    => 'Licenční server je nedostupný. Zkuste to prosím za chvíli.',
         // ⚠️ Nepobízet k opakování: platba mohla proběhnout a ztratila se jen odpověď.
         'result_unknown'        => 'Nevíme, jak platba dopadla. Nezkoušejte to prosím znovu — '
@@ -61,7 +64,15 @@ final class StorageUpgradeAction
     {
         $payUrl = isset($result['pay_url']) ? (string) $result['pay_url'] : '';
 
-        return $payUrl === '' ? [] : ['pay_url' => $payUrl];
+        if ($payUrl === '') {
+            return [];
+        }
+
+        $out = ['pay_url' => $payUrl];
+        if (isset($result['order_id'])) {
+            $out['order_id'] = (string) $result['order_id'];
+        }
+        return $out;
     }
 
     public static function message(string $error): string

@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import InvoicePublic from './InvoicePublic.vue'
+import { createI18n } from 'vue-i18n'
+import cs from '@/i18n/cs.json'
+import en from '@/i18n/en.json'
 
 const api = vi.hoisted(() => ({ get: vi.fn() }))
+vi.mock('@/i18n', () => ({ ensureLocaleLoaded: vi.fn().mockResolvedValue(undefined) }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { token: 'synthetic' } }) }))
-vi.mock('@/api/publicInvoice', () => ({ publicInvoiceApi: { get: api.get, pdfUrl: () => '', attachmentUrl: () => '' } }))
+vi.mock('@/api/publicInvoice', () => ({ publicInvoiceApi: { get: api.get, pdfUrl: (token: string) => `/api/public/invoice/${token}/pdf?download=1`, isdocUrl: (token: string) => `/api/public/invoice/${token}/isdoc`, attachmentUrl: () => '' } }))
 
 describe('public invoice time presentation', () => {
   it.each([
@@ -25,7 +29,7 @@ describe('public invoice time presentation', () => {
       },
       supplier: { is_vat_payer: false }, client: {}, bank: null, attachments: [], oss_clause: null,
     })
-    const wrapper = mount(InvoicePublic)
+    const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
     await flushPromises()
     try {
       const cells = wrapper.find('tbody tr').findAll('td')
@@ -35,4 +39,149 @@ describe('public invoice time presentation', () => {
       wrapper.unmount()
     }
   })
+})
+
+describe('public invoice paid state', () => {
+  it.each([
+    { isPaid: true, qr: false },
+    { isPaid: false, qr: true },
+  ])('status paid with server is_paid=$isPaid shows QR: $qr', async ({ isPaid, qr }) => {
+    api.get.mockResolvedValue({
+      invoice: {
+        invoice_type: 'invoice', status: 'paid', is_paid: isPaid, language: 'cs', currency: 'CZK',
+        amount_to_pay: 1100, paid_total: 1000, due_date: '2099-01-01', prices_include_vat: false,
+        payment_method: 'bank_transfer',
+        totals: { without_vat: 1100, vat: 0, with_vat: 1100, amount_to_pay: 1100 },
+        vat_breakdown: [], items: [],
+      },
+      supplier: { is_vat_payer: false }, client: {}, bank: { account_number: '1000000005', bank_code: '0100' },
+      attachments: [], oss_clause: null, qr_data_uri: 'data:image/png;base64,QR',
+    })
+    const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
+    await flushPromises()
+    try {
+      expect(wrapper.find('img[alt="QR"]').exists()).toBe(qr)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+
+describe('public invoice payment method without bank transfer', () => {
+  it.each([
+    { method: 'direct_debit', language: 'cs', label: 'Úhrada inkasem.' },
+    { method: 'cash_on_delivery', language: 'cs', label: 'Úhrada na dobírku.' },
+    { method: 'offset', language: 'cs', label: 'Úhrada zápočtem.' },
+    { method: 'offset', language: 'en', label: 'Payment by offset.' },
+  ])('$method ($language) shows the method instead of the bank account', async ({ method, language, label }) => {
+    api.get.mockResolvedValue({
+      invoice: {
+        invoice_type: 'invoice', status: 'issued', language, currency: 'CZK',
+        amount_to_pay: 100, paid_total: 0, due_date: '2099-01-01', prices_include_vat: false,
+        payment_method: method,
+        totals: { without_vat: 100, vat: 0, with_vat: 100, amount_to_pay: 100 },
+        vat_breakdown: [], items: [],
+      },
+      supplier: { is_vat_payer: false }, client: {}, bank: { account_number: '1000000005', bank_code: '0100' },
+      attachments: [], oss_clause: null, qr_data_uri: null,
+    })
+    const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
+    await flushPromises()
+    try {
+      expect(wrapper.text()).toContain(label)
+      expect(wrapper.text()).not.toContain('1000000005')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+
+describe('public invoice ISDOC download', () => {
+  it.each([
+    { available: true, language: 'cs', label: 'Stáhnout ISDOC' },
+    { available: true, language: 'en', label: 'Download ISDOC' },
+    { available: false, language: 'cs', label: '' },
+    { available: undefined, language: 'cs', label: '' },
+  ])('availability=$available in $language', async ({ available, language, label }) => {
+    api.get.mockResolvedValue({
+      isdoc_available: available,
+      invoice: {
+        invoice_type: 'invoice', status: 'issued', language, currency: 'CZK',
+        amount_to_pay: 100, paid_total: 0, due_date: '2099-01-01',
+        totals: { without_vat: 100, vat: 0, with_vat: 100, amount_to_pay: 100 },
+        vat_breakdown: [], items: [],
+      },
+      supplier: {}, client: null, bank: null, attachments: [], oss_clause: null,
+    })
+    const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
+    await flushPromises()
+    try {
+      const download = wrapper.find('a[href="/api/public/invoice/synthetic/isdoc"]')
+      expect(download.exists()).toBe(available === true)
+      if (available) {
+        expect(download.text()).toBe(label)
+        expect(download.find('svg').exists()).toBe(true)
+        expect(download.classes()).toContain('border-neutral-300')
+      }
+      expect(wrapper.find('a[href="/api/public/invoice/synthetic/pdf?download=1"]').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('public invoice text row', () => {
+  it('prints the text row across the whole table without amounts', async () => {
+    api.get.mockResolvedValue({
+      invoice: {
+        invoice_type: 'invoice', status: 'issued', language: 'cs', currency: 'CZK',
+        amount_to_pay: 1210, paid_total: 0, due_date: '2099-01-01', prices_include_vat: false,
+        totals: { without_vat: 1000, vat: 210, with_vat: 1210, amount_to_pay: 1210 },
+        vat_breakdown: [{ rate: 21, base: 1000, vat: 210 }],
+        items: [
+          { description: 'Oddíl B: montáž', item_kind: 'text', quantity: 0, duration_minutes: null, unit: '',
+            unit_price_without_vat: 0, total_without_vat: 0, total_with_vat: 0, vat_rate_snapshot: 21 },
+          { description: 'Synthetic service', item_kind: 'standard', quantity: 1, duration_minutes: null, unit: 'ks',
+            unit_price_without_vat: 1000, total_without_vat: 1000, total_with_vat: 1210, vat_rate_snapshot: 21 },
+        ],
+      },
+      supplier: { is_vat_payer: true }, client: {}, bank: null, attachments: [], oss_clause: null,
+    })
+    const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
+    await flushPromises()
+    try {
+      const rows = wrapper.findAll('tbody tr')
+      const cells = rows[0]!.findAll('td')
+      expect(cells).toHaveLength(1)
+      expect(cells[0]!.attributes('colspan')).toBe('7')
+      expect(cells[0]!.text()).toBe('Oddíl B: montáž')
+      expect(rows[1]!.findAll('td').length).toBeGreaterThan(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+it('shows negative VAT and omits zero VAT in the public credit note summary', async () => {
+  api.get.mockResolvedValue({
+    invoice: {
+      invoice_type: 'credit_note', status: 'issued', language: 'en', currency: 'CZK',
+      amount_to_pay: -1310, paid_total: 0, due_date: '2099-01-01',
+      totals: { without_vat: -1100, vat: -210, with_vat: -1310, amount_to_pay: -1310 },
+      vat_breakdown: [{ rate: 21, base: -1000, vat: -210 }, { rate: 0, base: -100, vat: 0 }],
+      items: [],
+    },
+    supplier: { is_vat_payer: true }, client: {}, bank: null, attachments: [], oss_clause: null,
+  })
+  const wrapper = mount(InvoicePublic, { global: { plugins: [createI18n({ legacy: false, locale: 'cs', messages: { cs, en } })] } })
+  await flushPromises()
+  try {
+    const vatLabel = wrapper.findAll('span').find(span => span.text() === 'VAT 21 %')
+    expect(vatLabel?.element.nextElementSibling?.textContent).toBe('-210.00 CZK')
+    expect(wrapper.findAll('span').some(span => span.text() === 'VAT 0 %')).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
 })

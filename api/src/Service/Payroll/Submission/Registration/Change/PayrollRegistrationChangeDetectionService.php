@@ -4,15 +4,18 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Registration\Change;
 
+
 use MyInvoice\Repository\Payroll\PayrollRegistrationChangeProposalRepository;
 use MyInvoice\Repository\Payroll\PayrollRegistrationIdentitySnapshotRepository;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthNotificationDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthNotificationDutyKind;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionCalendar;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollEmployeeRegistrationDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationEventService;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentitySnapshotService;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationProfessionCode;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationXmlException;
 use Psr\Clock\ClockInterface;
 
@@ -113,13 +116,21 @@ final readonly class PayrollRegistrationChangeDetectionService implements
     ): array {
         $this->assertScope($supplierId, $environment, $employmentId);
 
-        return $this->proposals->transaction(
+        $result = $this->proposals->transaction(
             fn (): array => $this->detectLocked(
                 $supplierId,
                 $environment,
                 $employmentId,
             ),
         );
+        // Citlivé hodnoty (daňový identifikátor, číslo dokladu) patří jen do
+        // šifrované události, ne do odpovědi API.
+        foreach ($result['proposals'] as $index => $proposal) {
+            $result['proposals'][$index]['changes'] =
+                PayrollRegistrationChangeDeltaPlanner::redact($proposal['changes']);
+        }
+
+        return $result;
     }
 
     /**
@@ -202,10 +213,21 @@ final readonly class PayrollRegistrationChangeDetectionService implements
         int $employmentId,
         int $proposalId,
         int $userId,
+        ?string $effectiveOn = null,
     ): array {
         $this->assertScope($supplierId, $environment, $employmentId);
         if ($proposalId <= 0 || $userId <= 0) {
             throw new \InvalidArgumentException('Rozsah návrhu není platný.');
+        }
+        if ($effectiveOn !== null) {
+            $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $effectiveOn);
+            if (!$parsed instanceof \DateTimeImmutable
+                || $parsed->format('Y-m-d') !== $effectiveOn
+            ) {
+                throw new \InvalidArgumentException(
+                    'Datum platnosti změny musí mít tvar RRRR-MM-DD, například 2026-09-01.',
+                );
+            }
         }
 
         return $this->proposals->transaction(function () use (
@@ -214,6 +236,7 @@ final readonly class PayrollRegistrationChangeDetectionService implements
             $employmentId,
             $proposalId,
             $userId,
+            $effectiveOn,
         ): array {
             $stored = $this->proposals->find(
                 $supplierId,
@@ -271,15 +294,26 @@ final readonly class PayrollRegistrationChangeDetectionService implements
                     'Z navržené změny nevznikl žádný podávaný údaj.',
                 );
             }
+            // Platnost změny (10009) a začátek lhůty jsou dvě různá data:
+            // lhůta běží ode dne, kdy se zaměstnavatel o změně dozvěděl
+            // (detekce), platnost je den, od kterého údaj platí. Výchozí
+            // platnost je návrh detekce (u jména začátek nové verze identity,
+            // jinak den zjištění), účetní ji smí přepsat.
+            $effective = $effectiveOn ?? (string) $match['effective_on'];
+            $changes = $match['changes'];
+            if (is_array($changes['tax_residency'] ?? null)) {
+                $changes['tax_residency']['changed_on'] = $effective;
+            }
             $event = $this->events->approve(
                 $supplierId,
                 $environment,
                 $employmentId,
                 [
                     'interaction' => 'change',
-                    'effective_on' => (string) $stored['detected_on'],
+                    'effective_on' => $effective,
+                    'learned_on' => (string) $stored['detected_on'],
                     'source_reference' => 'change-detection:' . $proposalId,
-                    'changes' => $match['changes'],
+                    'changes' => $changes,
                 ],
                 $userId,
             );
@@ -363,12 +397,19 @@ final readonly class PayrollRegistrationChangeDetectionService implements
             true,
         );
 
-        $baselineRow = $this->snapshots->latestSubmittedForEmployment(
+        $submitted = $this->proposals->latestSubmittedRegistration(
             $supplierId,
             $environment,
             $employmentId,
         );
-        if ($baselineRow === null) {
+        $baselineRow = $submitted === null
+            ? $this->snapshots->latestSubmittedForEmployment(
+                $supplierId,
+                $environment,
+                $employmentId,
+            )
+            : null;
+        if ($submitted === null && $baselineRow === null) {
             // Registrace ještě neodešla, takže není co „změnit oproti
             // nahlášenému". A3 hlásí změnu ÚDAJE, který už úřad má.
             $this->proposals->rememberScan(
@@ -386,35 +427,80 @@ final readonly class PayrollRegistrationChangeDetectionService implements
                 $today,
             );
         }
-        $baselineSnapshot = $this->snapshotReader->sensitiveSnapshot(
-            $supplierId,
-            (int) $baselineRow['id'],
-            $environment,
-        );
-        $baseline = $this->profiles->build(
-            $this->object($baselineSnapshot, 'identity'),
-            $this->identifiers($baselineSnapshot),
-            $this->optionalObject($baselineSnapshot, 'regzec_a1'),
-        );
+        if ($submitted !== null) {
+            // Výchozí stav = to, co podání zmrazilo: identita a identifikátory
+            // k rozhodnému dni podání a verze profilu A1 platná v okamžiku
+            // přípravy. Obojí je v evidenci verzované, takže se dá sestavit
+            // znovu stejnou cestou jako při přípravě.
+            $baselineOn = $submitted['effective_on'];
+            $atSubmission = $this->identities->sensitiveIdentityAt(
+                $supplierId,
+                $employeeId,
+                $baselineOn,
+            );
+            $baseline = $this->profiles->build(
+                $atSubmission['identity'],
+                $this->identifiers($atSubmission),
+                $this->identities->a1ProfileAsSubmitted(
+                    $supplierId,
+                    $employmentId,
+                    $submitted['prepared_at'],
+                ),
+            );
+        } else {
+            $baselineOn = (string) $baselineRow['effective_on'];
+            $baselineSnapshot = $this->snapshotReader->sensitiveSnapshot(
+                $supplierId,
+                (int) $baselineRow['id'],
+                $environment,
+            );
+            $baseline = $this->profiles->build(
+                $this->object($baselineSnapshot, 'identity'),
+                $this->identifiers($baselineSnapshot),
+                $this->optionalObject($baselineSnapshot, 'regzec_a1'),
+            );
+        }
         $live = $this->identities->sensitiveIdentityAt(
             $supplierId,
             $employeeId,
             $today,
         );
+        $a1Profile = $this->identities->a1Profile($supplierId, $employmentId);
+        $profileOnly = $this->profiles->build(
+            $live['identity'],
+            $live['identifiers'],
+            $a1Profile,
+            $this->overlay($context),
+        );
         $current = $this->profiles->build(
             $live['identity'],
             $live['identifiers'],
-            $this->identities->a1Profile($supplierId, $employmentId),
-            $this->overlay($context),
+            $a1Profile,
+            $this->masterDataChanges(
+                $supplierId,
+                $employmentId,
+                $baselineOn,
+                $today,
+                $baseline,
+                $profileOnly,
+            ) + $this->overlay($context),
         );
         $findings = $this->detector->compare($baseline, $current);
+        $previousSurnames = $this->hasPath($findings, 'identity.last_name')
+            ? $this->identities->previousSurnames($supplierId, $employeeId, $today)
+            : null;
 
         $created = [];
         foreach ($this->group($findings) as $duty) {
             $plan = $duty['duty_kind'] === self::DUTY_REGISTRATION
                 && $duty['action_code']
                     === PayrollRegistrationReportableCatalog::ACTION_CHANGE
-                ? $this->planner->plan($duty['findings'], $current, $today)
+                ? $this->planner->plan(
+                    $duty['findings'],
+                    $current,
+                    $today,
+                    $previousSurnames,
+                )
                 : ['changes' => [], 'unsupported' => []];
             $deadline = $this->deadline($duty, $today, $context);
             $stored = $this->proposals->insert([
@@ -446,12 +532,23 @@ final readonly class PayrollRegistrationChangeDetectionService implements
                     ),
                 ]),
             ]);
+            $effectiveOn = $this->suggestedEffectiveOn(
+                $duty['findings'],
+                is_array($live['identity'] ?? null) ? $live['identity'] : [],
+                $baselineOn,
+                (string) $stored['row']['detected_on'],
+                $today,
+            );
+            if (is_array($plan['changes']['tax_residency'] ?? null)) {
+                $plan['changes']['tax_residency']['changed_on'] = $effectiveOn;
+            }
             $created[] = [
                 'id' => (int) $stored['row']['id'],
                 'duty_kind' => $duty['duty_kind'],
                 'action_code' => $duty['action_code'],
                 'status' => (string) $stored['row']['status'],
                 'detected_on' => (string) $stored['row']['detected_on'],
+                'effective_on' => $effectiveOn,
                 'due_on' => (string) $stored['row']['due_on'],
                 'deadline_source' => (string) $stored['row']['deadline_source'],
                 'deadline_ruleset_id' => (string) $stored['row']['deadline_ruleset_id'],
@@ -471,10 +568,59 @@ final readonly class PayrollRegistrationChangeDetectionService implements
             $environment,
             $employmentId,
             $watermark,
-            (int) $baselineRow['id'],
+            $baselineRow === null ? null : (int) $baselineRow['id'],
         );
 
         return $this->result($created, $open, null, $today);
+    }
+
+    /** @param list<PayrollRegistrationChangeFinding> $findings */
+    private function hasPath(array $findings, string $path): bool
+    {
+        foreach ($findings as $finding) {
+            if ($finding->path === $path) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Navržená platnost změny. Jméno a občanství mají v evidenci identity
+     * verzi s datem začátku platnosti, takže když se mění jen ony, platí změna
+     * od začátku nové verze. Adresy, pojišťovna a ostatní údaje historii
+     * nemají (vědí jen, kdy se změna zjistila), proto se navrhuje den zjištění.
+     * Účetní navržený den při podání přepíše.
+     *
+     * @param list<PayrollRegistrationChangeFinding> $findings
+     * @param array<string,mixed> $identity
+     */
+    private function suggestedEffectiveOn(
+        array $findings,
+        array $identity,
+        string $baselineOn,
+        string $detectedOn,
+        string $today,
+    ): string {
+        if ($findings === []) {
+            return $detectedOn;
+        }
+        foreach ($findings as $finding) {
+            if (!str_starts_with($finding->path, 'identity.')) {
+                return $detectedOn;
+            }
+        }
+        $from = $identity['effective_from'] ?? null;
+        if (is_string($from)
+            && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $from) === 1
+            && $from > $baselineOn
+            && $from <= $today
+        ) {
+            return $from;
+        }
+
+        return $detectedOn;
     }
 
     /**
@@ -615,6 +761,135 @@ final readonly class PayrollRegistrationChangeDetectionService implements
     }
 
     /**
+     * Kmenové údaje, které se po přihlášení mění na kartě osoby nebo vztahu,
+     * ne v profilu A1: trvalá adresa, zdravotní pojišťovna, CZ-ISCO, místo
+     * výkonu práce a platnost pracovního oprávnění cizince.
+     *
+     * @var list<string>
+     */
+    /** Kódy z podmínek vztahu, které se porovnávají i přímo s podanou hodnotou. */
+    private const MASTER_CODE_PATHS = [
+        'employment.profession_code',
+        'employment.workplace_municipality_code',
+    ];
+
+    private const MASTER_TRACKED_PATHS = [
+        'permanent_address.street',
+        'permanent_address.house_number',
+        'permanent_address.orientation_number',
+        'permanent_address.city',
+        'permanent_address.postal_code',
+        'permanent_address.country_code',
+        'permanent_address.ruian_point',
+        'health_insurance_code',
+        'employment.profession_code',
+        'employment.contract_workplace',
+        'employment.workplace_city',
+        'employment.workplace_municipality_code',
+        'foreign_worker.permit_from',
+        'foreign_worker.permit_to',
+    ];
+
+    /**
+     * Co se v kmenových datech změnilo od posledního podání.
+     *
+     * Dřív detekce viděla jen profil A1 a druh činnosti: kdo změnil adresu,
+     * pojišťovnu nebo prodloužil povolení na kartě osoby, profil se sám
+     * neaktualizoval a A3 se nenavrhla, přestože lhůta § 19 odst. 5 běžela.
+     *
+     * Kmenová data se ale nesmí porovnat přímo s profilem — adresu vedou
+     * jedním řádkem, profil ulici a číslo zvlášť, takže by každé porovnání
+     * hlásilo falešnou změnu. Porovnává se proto projekce kmenových dat ke
+     * dni podání s projekcí k dnešku (obě stejnou cestou,
+     * {@see PayrollRegistrationIdentityService::a1MasterProjectionAt()});
+     * dnešní hodnota přebije profil jen tam, kde se kmenová data opravdu
+     * pohnula A profil ještě drží podanou hodnotu. Když už účetní změnu
+     * zapsala i do profilu A1 (třeba adresu s číslem popisným, které kmenová
+     * data samostatně nevedou), platí profil.
+     *
+     * @return array<string,?string>
+     */
+    private function masterDataChanges(
+        int $supplierId,
+        int $employmentId,
+        string $baselineOn,
+        string $today,
+        PayrollRegistrationReportableProfile $baseline,
+        PayrollRegistrationReportableProfile $profileOnly,
+    ): array {
+        if ($baselineOn >= $today) {
+            return [];
+        }
+        $then = $this->identities->a1MasterProjectionAt($supplierId, $employmentId, $baselineOn);
+        $now = $this->identities->a1MasterProjectionAt($supplierId, $employmentId, $today);
+        if ($then === null || $now === null) {
+            return [];
+        }
+        $before = $this->profiles->build([], [], $then);
+        $after = $this->profiles->build([], [], $now);
+        $changes = [];
+        foreach (self::MASTER_TRACKED_PATHS as $path) {
+            if ($before->get($path) !== $after->get($path)) {
+                $changes[$path] = $after->get($path);
+            }
+        }
+        // Oprava platné verze podmínek (karta, hromadná úprava před prvním
+        // zúčtovaným měsícem) přepíše hodnotu i zpětně, takže porovnání
+        // „ke dni podání" a „dnes" změnu nevidí, přestože ČSSZ vede jinou
+        // hodnotu, než má vztah. Jednoznačné kódy proto porovnáme i přímo
+        // s podanou hodnotou. CZ-ISCO jen pětimístné: čtyřmístnou podskupinu
+        // vztah pro měsíční hlášení mít smí a do registrace nepatří.
+        foreach (self::MASTER_CODE_PATHS as $path) {
+            $value = $after->get($path);
+            if ($value === null
+                || $value === $baseline->get($path)
+                || ($path === 'employment.profession_code'
+                    && !PayrollRegistrationProfessionCode::isRegistrable($value))
+            ) {
+                continue;
+            }
+            $changes[$path] = $value;
+        }
+        // Adresa je jeden údaj: pohne-li se její kterákoli část, přebírá se
+        // z kmenových dat celá, jinak by vznikla směs staré a nové adresy.
+        // Rozhoduje se o celém bloku najednou i v otázce „už je v profilu".
+        $addressPaths = PayrollRegistrationReportableCatalog::addressPaths('permanent_address');
+        $addressChanged = array_intersect($addressPaths, array_keys($changes)) !== [];
+        foreach ($addressPaths as $path) {
+            unset($changes[$path]);
+        }
+        if ($addressChanged && $this->unchangedInProfile($addressPaths, $baseline, $profileOnly)) {
+            foreach ($addressPaths as $path) {
+                $changes[$path] = $after->get($path);
+            }
+        }
+        foreach (array_keys($changes) as $path) {
+            if (!str_starts_with($path, 'permanent_address.')
+                && !$this->unchangedInProfile([$path], $baseline, $profileOnly)
+            ) {
+                unset($changes[$path]);
+            }
+        }
+
+        return $changes;
+    }
+
+    /** @param list<string> $paths */
+    private function unchangedInProfile(
+        array $paths,
+        PayrollRegistrationReportableProfile $baseline,
+        PayrollRegistrationReportableProfile $profileOnly,
+    ): bool {
+        foreach ($paths as $path) {
+            if ($baseline->get($path) !== $profileOnly->get($path)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Živý překryv: druh výdělečné činnosti a bližší určení vztahu se po
      * přihlášení mění v podmínkách vztahu, ne v profilu A1.
      *
@@ -700,8 +975,6 @@ final readonly class PayrollRegistrationChangeDetectionService implements
 
     private function today(): string
     {
-        return \DateTimeImmutable::createFromInterface($this->clock->now())
-            ->setTimezone(new \DateTimeZone('Europe/Prague'))
-            ->format('Y-m-d');
+        return PayrollSubmissionCalendar::today($this->clock->now());
     }
 }

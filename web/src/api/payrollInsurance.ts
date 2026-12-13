@@ -101,6 +101,15 @@ export interface PayrollEmployerSocialCategory {
   contribution_step: PayrollInsuranceStep | null
 }
 
+export interface PayrollSocialRelationshipStep {
+  relationship_id: string
+  capped_assessment_base_minor_units: number
+  before_discount_minor: number
+  working_pensioner_discount_minor: number
+  contribution_step: PayrollInsuranceStep | null
+  discount_step: PayrollInsuranceStep | null
+}
+
 export interface PayrollSocialBreakdown {
   available: true
   unavailable_reason: null
@@ -124,6 +133,12 @@ export interface PayrollSocialBreakdown {
     discount_step: PayrollInsuranceStep | null
     working_pensioner_discount_minor: number | null
     contribution_minor: number | null
+    /**
+     * Souběh účastných vztahů: pojistné se zaokrouhluje po vztazích (JMHZ
+     * kontrola 118) a krok výpočtu nese každý vztah. Prázdné, když stačí
+     * `contribution_step` osoby. Starší odpověď klíč nenese.
+     */
+    relationships?: PayrollSocialRelationshipStep[]
   }
   /**
    * `scope: 'company_month'` — pojistné zaměstnavatele není osobní veličina.
@@ -249,8 +264,11 @@ export interface PayrollHealthBreakdown {
     /**
      * Odkud plátce doplatku pochází: `declared` = někdo ho prohlásil evidencí,
      * `statutory_default` = odvodil se ze zákona (§ 3 odst. 10 z. č. 592/1992
-     * Sb.), protože evidence nebyla potřeba. Prázdné u revizí spočítaných dřív,
-     * než klíč vznikl — tam se nezobrazuje nic.
+     * Sb.), protože evidence nebyla potřeba, `derived_employer_obstacle` =
+     * odvodil se ze schválené překážky zaměstnavatele se sníženou náhradou,
+     * `derived_mixed_causes` = překážka i neplacená nepřítomnost, plátce určí
+     * účetní. Prázdné u revizí spočítaných dřív, než klíč vznikl — tam se
+     * nezobrazuje nic.
      */
     top_up_responsibility_source: string
     top_up_employer_selection: string

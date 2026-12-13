@@ -57,7 +57,7 @@ final class AssetLifecycleTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB connection.');
         }
         try {
-            $container = Bootstrap::buildApp()->getContainer();
+            $container = Bootstrap::buildContainer();
             $this->db         = $container->get(Connection::class);
             $this->service    = $container->get(AssetService::class);
             $this->depPosting = $container->get(DepreciationPostingService::class);
@@ -330,6 +330,209 @@ final class AssetLifecycleTest extends TestCase
         self::assertTrue($tax['is_paused']);
         self::assertEqualsWithDelta(0.0, $tax['amount'], 0.001);
         self::assertNull($this->entries->findYear($assetId, 'accounting', self::YEAR));
+    }
+
+    /**
+     * Historická karta z převodu (R23) s technickým zhodnocením z doby před převodem:
+     * počáteční oprávky pokrývají i odpisy zhodnocení, proto smějí přesáhnout cenu zařazení
+     * (ne cenu zvýšenou o zhodnocení) - při založení i při pozdější úpravě karty.
+     */
+    public function testHistoricalCardWithEarlierImprovement(): void
+    {
+        $card = [
+            'inventory_number' => 'M-HIST-TZ',
+            'name' => 'Historická linka',
+            'input_price' => 90000.00,
+            'acquisition_date' => (self::YEAR - 2) . '-01-10',
+            'put_into_use_date' => (self::YEAR - 2) . '-01-10',
+            'status' => 'in_use',
+            'tax_method' => 'straight',
+            'tax_group' => 2,
+            'opening_tax_years' => 2,
+            'opening_tax_amount' => 100000.00,
+            'opening_acc_months' => 23,
+            'opening_acc_amount' => 100000.00,
+            'acc_useful_life_months' => 60,
+        ];
+        try {
+            $this->service->create($this->supplierId, $card, ['user_id' => $this->userId]);
+            self::fail('Bez zhodnocení počáteční oprávky nad vstupní cenou neprojdou.');
+        } catch (AssetException $e) {
+            self::assertSame('validation_failed', $e->errorCode);
+        }
+
+        $created = $this->service->createWithImprovements($this->supplierId, $card,
+            [['completed_on' => (self::YEAR - 1) . '-06-15', 'amount' => 60000, 'description' => 'Přístavba']], ['user_id' => $this->userId]);
+        $asset = $created['asset'];
+        self::assertSame('in_use', $asset['status']);
+        self::assertEqualsWithDelta(60000.0, (float) $asset['improvements_total'], 0.001);
+        self::assertSame([[(self::YEAR - 1) . '-06-15', 'Přístavba']], array_map(static fn (array $i): array => [(string) $i['completed_on'], $i['description']], $asset['improvements']));
+        self::assertEqualsWithDelta(50000.0, (float) $asset['tax_residual'], 0.001);
+
+        $updated = $this->service->update($this->supplierId, (int) $asset['id'], ['name' => 'Historická linka po úpravě'], ['user_id' => $this->userId]);
+        self::assertSame('Historická linka po úpravě', $updated['asset']['name']);
+
+        // Zhodnocení před zařazením karta nepřijme a nezaloží ani kartu.
+        try {
+            $this->service->createWithImprovements($this->supplierId, ['inventory_number' => 'M-HIST-TZ2'] + $card,
+                [['completed_on' => (self::YEAR - 3) . '-06-15', 'amount' => 60000]], ['user_id' => $this->userId]);
+            self::fail('Zhodnocení před zařazením musí být odmítnuto.');
+        } catch (AssetException $e) {
+            self::assertSame('validation_failed', $e->errorCode);
+        }
+        $count = $this->db->pdo()->prepare("SELECT COUNT(*) FROM assets WHERE supplier_id = ? AND inventory_number = 'M-HIST-TZ2'");
+        $count->execute([$this->supplierId]);
+        self::assertSame(0, (int) $count->fetchColumn());
+    }
+
+    public function testPutIntoUseRefusesActivationEntryForCardWithOpeningState(): void
+    {
+        $first = (string) $this->db->pdo()->query('SELECT MIN(starts_on) FROM accounting_periods WHERE supplier_id = ' . $this->supplierId)->fetchColumn();
+        $acquired = ((int) substr($first, 0, 4) - 4) . '-04-01';
+        $created = $this->service->create($this->supplierId, [
+            'inventory_number' => 'M-OPEN-001',
+            'name' => 'Převzatý byt',
+            'input_price' => 6000000.00,
+            'acquisition_date' => $acquired,
+            'put_into_use_date' => $acquired,
+            'tax_method' => 'straight',
+            'tax_group' => 5,
+            'opening_tax_years' => 4,
+            'opening_tax_amount' => 696000.00,
+            'opening_acc_months' => 56,
+            'opening_acc_amount' => 900000.00,
+            'acc_method' => 'by_tax',
+        ], ['user_id' => $this->userId]);
+        $assetId = (int) $created['asset']['id'];
+
+        try {
+            $this->service->putIntoUse($this->supplierId, $assetId, $acquired, true, ['user_id' => $this->userId]);
+            self::fail('Karta s počátečními oprávkami nesmí dostat zápis o zařazení.');
+        } catch (AssetException $e) {
+            self::assertSame('opening_state_entry', $e->errorCode);
+        }
+        $this->service->putIntoUse($this->supplierId, $assetId, $acquired, false, ['user_id' => $this->userId]);
+        self::assertSame('in_use', $this->assets->find($this->supplierId, $assetId)['status']);
+        self::assertSame(0, $this->activationEntries($assetId));
+    }
+
+    public function testPutIntoUseRefusesActivationEntryBeforeFirstPeriod(): void
+    {
+        $created = $this->service->create($this->supplierId, [
+            'inventory_number' => 'M-OLD-001',
+            'name' => 'Starý stroj',
+            'input_price' => 100000.00,
+            'acquisition_date' => '1990-06-01',
+            'tax_method' => 'straight',
+            'tax_group' => 2,
+            'acc_useful_life_months' => 60,
+        ], ['user_id' => $this->userId]);
+        $assetId = (int) $created['asset']['id'];
+
+        try {
+            $this->service->putIntoUse($this->supplierId, $assetId, '1990-06-01', true, ['user_id' => $this->userId]);
+            self::fail('Zápis o zařazení před prvním obdobím nesmí založit dávné období.');
+        } catch (AssetException $e) {
+            self::assertSame('period_before_start', $e->errorCode);
+        }
+        self::assertNull($this->periods->findForDate($this->supplierId, '1990-06-01'));
+    }
+
+    public function testRevertPutIntoUseDeletesActivationEntryAndAllowsDateFix(): void
+    {
+        $assetId = $this->createAssetInUse('M-REV-001', self::YEAR . '-04-01');
+        self::assertSame(1, $this->activationEntries($assetId));
+        try {
+            $this->service->update($this->supplierId, $assetId, ['put_into_use_date' => self::YEAR . '-05-01'], ['user_id' => $this->userId]);
+            self::fail('Zařazená karta nemění datum zařazení.');
+        } catch (AssetException $e) {
+            self::assertSame('asset_locked', $e->errorCode);
+        }
+
+        $result = $this->service->revertPutIntoUse($this->supplierId, $assetId, ['user_id' => $this->userId]);
+        self::assertSame('draft', $result['asset']['status']);
+        self::assertNotNull($result['activation_entry_id']);
+        self::assertSame(0, $this->activationEntries($assetId));
+        self::assertEqualsWithDelta(0.0, $this->accountBalance('022'), 0.001);
+
+        $this->service->update($this->supplierId, $assetId, ['put_into_use_date' => self::YEAR . '-05-01'], ['user_id' => $this->userId]);
+        $this->service->putIntoUse($this->supplierId, $assetId, self::YEAR . '-05-01', true, ['user_id' => $this->userId, 'posted_by' => $this->userId]);
+        self::assertSame(self::YEAR . '-05-01', (string) $this->assets->find($this->supplierId, $assetId)['put_into_use_date']);
+
+        $this->depPosting->bookYear($this->supplierId, self::YEAR, ['posted_by' => $this->userId]);
+        try {
+            $this->service->revertPutIntoUse($this->supplierId, $assetId, ['user_id' => $this->userId]);
+            self::fail('Karta se zaúčtovanými odpisy se do konceptu nevrací.');
+        } catch (AssetException $e) {
+            self::assertSame('asset_has_depreciation', $e->errorCode);
+        }
+    }
+
+    public function testPutIntoUseAllowsActivationEntryForInYearCardWithOpeningState(): void
+    {
+        $created = $this->service->create($this->supplierId, [
+            'inventory_number' => 'M-OPEN-IN-001',
+            'name' => 'Převzatý stroj pořízený v roce',
+            'input_price' => 240000.00,
+            'acquisition_date' => (self::YEAR + 1) . '-03-01',
+            'put_into_use_date' => (self::YEAR + 1) . '-03-01',
+            'tax_method' => 'straight',
+            'tax_group' => 2,
+            'opening_acc_months' => 2,
+            'opening_acc_amount' => 8000.00,
+            'acc_useful_life_months' => 60,
+        ], ['user_id' => $this->userId]);
+        $assetId = (int) $created['asset']['id'];
+
+        $this->service->putIntoUse($this->supplierId, $assetId, (self::YEAR + 1) . '-03-01', true,
+            ['user_id' => $this->userId, 'posted_by' => $this->userId]);
+        self::assertSame(1, $this->activationEntries($assetId));
+    }
+
+    public function testPutIntoUseRefusesSecondActivationWhenJournalAlreadyHasIt(): void
+    {
+        $price = 333333.33;
+        $date = self::YEAR . '-06-10';
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '022', 'side' => 'debit', 'amount' => $price],
+            ['account_code' => '042', 'side' => 'credit', 'amount' => $price],
+        ], [
+            'entry_date' => $date,
+            'document_no' => 'ID-ZAR-1',
+            'description' => 'Zařazení převzaté z jiného systému',
+            'posted' => true,
+            'posted_by' => $this->userId,
+            'user_id' => $this->userId,
+        ]);
+        $created = $this->service->create($this->supplierId, [
+            'inventory_number' => 'M-DUP-001',
+            'name' => 'Stroj zařazený v deníku',
+            'input_price' => $price,
+            'acquisition_date' => $date,
+            'tax_method' => 'straight',
+            'tax_group' => 2,
+            'acc_useful_life_months' => 60,
+        ], ['user_id' => $this->userId]);
+        $assetId = (int) $created['asset']['id'];
+
+        try {
+            $this->service->putIntoUse($this->supplierId, $assetId, $date, true, ['user_id' => $this->userId, 'posted_by' => $this->userId]);
+            self::fail('Druhý zápis o zařazení se stejnou cenou nesmí vzniknout.');
+        } catch (AssetException $e) {
+            self::assertSame('activation_already_posted', $e->errorCode);
+            self::assertStringContainsString('ID-ZAR-1', $e->getMessage());
+        }
+        $this->service->putIntoUse($this->supplierId, $assetId, $date, false, ['user_id' => $this->userId]);
+        self::assertSame('in_use', $this->assets->find($this->supplierId, $assetId)['status']);
+        self::assertSame(0, $this->activationEntries($assetId));
+        self::assertEqualsWithDelta($price, $this->accountBalance('022'), 0.001);
+    }
+
+    private function activationEntries(int $assetId): int
+    {
+        $stmt = $this->db->pdo()->prepare("SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ? AND source_type = 'asset' AND source_id = ?");
+        $stmt->execute([$this->supplierId, $assetId]);
+        return (int) $stmt->fetchColumn();
     }
 
     // ── I5: tenant izolace ─────────────────────────────────────────────────────

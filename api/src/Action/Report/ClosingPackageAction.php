@@ -64,10 +64,16 @@ final class ClosingPackageAction
             return Json::error($response, 'not_found', 'Účetní období nenalezeno.', 404);
         }
 
-        return Json::ok($response, [
+        try {
+            $counts = $this->package->previewCounts($sid, $periodId);
+            $metadata = $this->package->previewMetadata($sid, $periodId);
+        } catch (\MyInvoice\Service\Accounting\Reports\ReportException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+        return Json::ok($response, $metadata + [
             'period_id'   => $periodId,
             'fiscal_year' => (int) $period['fiscal_year'],
-            'counts'      => $this->package->previewCounts($sid, $periodId),
+            'counts'      => $counts,
         ]);
     }
 
@@ -100,9 +106,12 @@ final class ClosingPackageAction
 
         $body = (array) ($request->getParsedBody() ?? []);
         $rawParts = $body['parts'] ?? [];
-        $parts = ClosingPackageService::normalizeParts(
-            is_array($rawParts) ? array_map('strval', $rawParts) : []
-        );
+        try {
+            $parts = $this->package->partsForPeriod($sid, $periodId,
+                is_array($rawParts) ? array_map('strval', $rawParts) : []);
+        } catch (\MyInvoice\Service\Accounting\Reports\ReportException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
         $params = [
             'period_id'    => $periodId,
             'fiscal_year'  => (int) $period['fiscal_year'],
@@ -113,7 +122,9 @@ final class ClosingPackageAction
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $userId = (int) ($user['id'] ?? 0);
         $jobId = $this->jobs->create($sid, 'closing_package', $params, $userId);
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('reports.closing_package_started', $userId, 'import_job', $jobId, $params,
@@ -206,7 +217,7 @@ final class ClosingPackageAction
         if (($err = $this->guard($request, $response, AccessLevel::WRITE)) !== null) return $err;
         $id = (int) ($args['id'] ?? 0);
         $sid = SupplierGuard::currentId($request);
-        if ($this->jobs->find($id, $sid) === null) {
+        if ($this->findOwnedJob($request, $args) === null) {
             return Json::error($response, 'not_found', 'Job nenalezen.', 404);
         }
         $ok = $this->jobs->requestCancel($id, $sid);
@@ -219,7 +230,7 @@ final class ClosingPackageAction
         if (($err = $this->guard($request, $response, AccessLevel::WRITE)) !== null) return $err;
         $id = (int) ($args['id'] ?? 0);
         $sid = SupplierGuard::currentId($request);
-        $job = $this->jobs->find($id, $sid);
+        $job = $this->findOwnedJob($request, $args);
         if ($job === null) {
             return Json::error($response, 'not_found', 'Job nenalezen.', 404);
         }
@@ -272,17 +283,14 @@ final class ClosingPackageAction
     {
         $id = (int) ($args['id'] ?? 0);
         if ($id <= 0) return null;
-        return $this->jobs->find($id, SupplierGuard::currentId($request));
+        $job = $this->jobs->find($id, SupplierGuard::currentId($request));
+        // Jen vlastní úlohy: tabulka import_jobs je společná (importy, balíček podkladů Deníku s filtrem
+        // a viditelností autora, další exporty) a cizí zdroj se touto routou nesmí číst ani mazat.
+        return ($job['source'] ?? null) === 'closing_package' ? $job : null;
     }
 
-    private function spawnWorker(int $jobId): void
+    private function spawnWorker(int $jobId): ?\MyInvoice\Service\BackgroundSpawnFailure
     {
-        $rootDir = \MyInvoice\Bootstrap::rootDir();
-        \MyInvoice\Service\BackgroundProcess::spawnPhp(
-            $rootDir . '/api/bin/import-worker.php',
-            ['--job-id=' . $jobId],
-            \MyInvoice\Infrastructure\Config\RuntimePaths::log('import-worker.log'),
-            $rootDir,
-        );
+        return \MyInvoice\Service\BackgroundProcess::startImportWorker($this->jobs, $jobId);
     }
 }

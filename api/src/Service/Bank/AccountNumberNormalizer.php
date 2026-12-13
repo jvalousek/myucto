@@ -184,6 +184,37 @@ final class AccountNumberNormalizer
         return $base === '' ? null : $base;
     }
 
+    /**
+     * Kanonický národní zápis českého účtu: `předčíslí-číslo`, bez předčíslí jen
+     * `číslo`, vše bez vodicích nul (`0000192000145399` → `19-2000145399`,
+     * `0000002000145305` → `2000145305`).
+     *
+     * Přijme zápis s pomlčkou, GPC tvar (16 cifer) i předčíslí slepené s číslem bez
+     * nul (`account_key`, 11–15 cifer): číslo účtu má nejvýš 10 cifer, zbytek zleva
+     * je tedy předčíslí. Kód banky za lomítkem se ignoruje. NULL, když vstup není
+     * český národní zápis nebo je číslo nulové.
+     */
+    public static function czechNational(string $raw): ?string
+    {
+        $value = (string) preg_replace('/\s+/', '', $raw);
+        $value = (string) preg_replace('#/\d{4}$#D', '', $value);
+        if (preg_match('/^(\d+)-(\d+)$/D', $value, $m) === 1) {
+            $prefix = ltrim($m[1], '0');
+            $base = ltrim($m[2], '0');
+        } elseif (preg_match('/^\d{1,16}$/D', $value) === 1) {
+            $padded = str_pad($value, 16, '0', STR_PAD_LEFT);
+            $prefix = ltrim(substr($padded, 0, 6), '0');
+            $base = ltrim(substr($padded, 6), '0');
+        } else {
+            return null;
+        }
+        if ($base === '' || strlen($prefix) > 6 || strlen($base) > 10) {
+            return null;
+        }
+
+        return ($prefix !== '' ? $prefix . '-' : '') . $base;
+    }
+
     /** Kód banky (4 cifry) z českého IBANu, NULL pokud vstup není CZ IBAN. */
     public static function czechIbanBankCode(string $iban): ?string
     {
@@ -212,7 +243,23 @@ final class AccountNumberNormalizer
             }
         }
         $ibanPart = is_string($iban) ? self::czechSlovakIbanAccountPart($iban) : null;
-        return $ibanPart !== null && self::equals($ibanPart, $statementAccount);
+        if ($ibanPart !== null) {
+            return self::equals($ibanPart, $statementAccount);
+        }
+        // Zahraniční účet (Revolut LT…) nemá domácí číslo účtu: výpis nese celý IBAN
+        // a porovnává se s celým uloženým IBANem.
+        $foreign = is_string($iban) ? self::foreignIban($iban) : null;
+        return $foreign !== null && $foreign === self::foreignIban($statementAccount);
+    }
+
+    /** Kompaktní IBAN mimo CZ/SK, jinak null. */
+    private static function foreignIban(string $value): ?string
+    {
+        $compact = strtoupper((string) preg_replace('/\s+/', '', $value));
+        if (preg_match('/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/D', $compact) !== 1 || self::czechSlovakIbanAccountPart($compact) !== null) {
+            return null;
+        }
+        return $compact;
     }
 
     /**
@@ -245,11 +292,18 @@ final class AccountNumberNormalizer
         return $canonical === '' ? null : $canonical;
     }
 
-    /** Kód banky z explicitní hodnoty, případně z českého IBANu. */
+    /**
+     * Český kód banky z explicitní hodnoty, případně z českého IBANu. Vodicí nuly navíc
+     * (`00800`) se zahodí. Delší číslo je zahraniční kód (britský sort code, routing
+     * number) a český kód z něj nevznikne: `608464` není banka `8464`.
+     */
     public static function canonicalBankCode(?string $bankCode, ?string $iban = null): ?string
     {
         $digits = preg_replace('/\D/', '', (string) $bankCode) ?? '';
         if ($digits !== '') {
+            if (strlen($digits) > 4 && ltrim(substr($digits, 0, -4), '0') !== '') {
+                return self::czechIbanBankCode(trim((string) $iban));
+            }
             return str_pad(substr($digits, -4), 4, '0', STR_PAD_LEFT);
         }
         return self::czechIbanBankCode(trim((string) $iban));

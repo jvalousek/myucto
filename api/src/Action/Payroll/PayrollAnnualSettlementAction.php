@@ -13,6 +13,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementAnnualClaims;
+use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementClaimsService;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementFilingObligation;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementPriorEmployers;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementRequest;
@@ -20,6 +21,7 @@ use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementRequestStatus;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementStatute;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementUnavailableException;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualTaxSettlementService;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -35,12 +37,16 @@ final class PayrollAnnualSettlementAction
 {
     use PayrollActionSupport;
 
+    private const BULK_MAX_IDS = 1000;
+
     public function __construct(
         private readonly AnnualTaxSettlementService $settlements,
         private readonly PayrollAnnualSettlementRepository $repository,
         private readonly PayrollModuleAccess $moduleAccess,
         private readonly ActivityLogger $activity,
         private readonly IpMatcher $ipMatcher,
+        private readonly PayrollHistoricalPeriodService $historicalPeriods,
+        private readonly AnnualSettlementClaimsService $annualClaims,
     ) {}
 
     /** @param array<string,string> $args */
@@ -63,6 +69,10 @@ final class PayrollAnnualSettlementAction
         $offset = max(0, (int) ($query['offset'] ?? 0));
         $search = is_string($query['search'] ?? null) ? trim($query['search']) : '';
         $state = is_string($query['state'] ?? null) ? trim($query['state']) : 'all';
+        $employeeIds = self::employeeIdsFilter($query['employees'] ?? null);
+        if ($employeeIds === null) {
+            return self::invalid($response);
+        }
         try {
             $page = $this->repository->listForYear(
                 $supplierId,
@@ -71,6 +81,7 @@ final class PayrollAnnualSettlementAction
                 $offset,
                 $search,
                 $state,
+                $employeeIds,
             );
         } catch (\InvalidArgumentException $exception) {
             return Json::error(
@@ -97,6 +108,10 @@ final class PayrollAnnualSettlementAction
             'offset' => $offset,
             'search' => $search,
             'state' => $state,
+            'employees' => $employeeIds,
+            // První měsíc mezd v MyÚčtu: rok před ním zúčtoval předchozí
+            // program a stránka ho nemá nabízet jako výchozí.
+            'payroll_start_period' => $this->historicalPeriods->startPeriod($supplierId),
         ]);
     }
 
@@ -141,6 +156,7 @@ final class PayrollAnnualSettlementAction
             'credit_rows' => $preview['credit_rows'],
             'child_rows' => $preview['child_rows'],
             'certificates' => $preview['certificates'],
+            'annual_claims' => $preview['annual_claims'],
             'already_settled' => $preview['already_settled'],
         ]);
     }
@@ -161,7 +177,7 @@ final class PayrollAnnualSettlementAction
         Response $response,
         array $args,
     ): Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Tento endpoint je dostupný pouze z přihlášené webové session.');
         }
         if (!$this->approvalGuard($request, $response, AccessLevel::WRITE, $error)) {
@@ -220,13 +236,90 @@ final class PayrollAnnualSettlementAction
         ]);
     }
 
+    /**
+     * Zápis ročně uplatňovaných položek (§ 38h odst. 6) — celá sada za rok.
+     *
+     * Pod `payroll.approve` ze stejného důvodu jako potvrzení: částky jdou přímo
+     * do základu daně, ze kterého vychází přeplatek.
+     *
+     * @param array<string,string> $args
+     */
+    public function saveAnnualClaims(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (!RequestAuthorization::actsAsSession($request)) {
+            return Json::sessionRequired($response, 'Tento endpoint je dostupný pouze z přihlášené webové session.');
+        }
+        if (!$this->approvalGuard($request, $response, AccessLevel::WRITE, $error)) {
+            return $error;
+        }
+        $year = self::year($args);
+        $employeeId = (int) ($args['employeeId'] ?? 0);
+        $userId = $this->userId($request);
+        if ($year === null || $employeeId <= 0 || $userId === null) {
+            return self::invalid($response);
+        }
+        $body = $request->getParsedBody();
+        $body = is_array($body) ? $body : [];
+        $deductions = $body['deductions'] ?? [];
+        $spouse = $body['spouse'] ?? null;
+        $preschool = $body['preschool'] ?? [];
+        if (!is_array($deductions)
+            || ($spouse !== null && !is_array($spouse))
+            || !is_array($preschool)
+        ) {
+            return self::invalid($response);
+        }
+        $supplierId = $this->currentSupplierId($request);
+
+        try {
+            $saved = $this->annualClaims->save(
+                $supplierId,
+                $employeeId,
+                $year,
+                array_values($deductions),
+                $spouse,
+                $userId,
+                array_values($preschool),
+            );
+        } catch (\DomainException|\InvalidArgumentException $exception) {
+            return Json::error($response, 'validation_failed', $exception->getMessage(), 422);
+        }
+
+        $this->activity->log(
+            'payroll.annual_settlement_claims_saved',
+            $userId,
+            'payroll_employee',
+            $employeeId,
+            [
+                'tax_year' => $year,
+                'deductions' => count($saved['deductions']),
+                'spouse' => $saved['spouse'] !== null,
+                'preschool' => count($saved['preschool']),
+            ],
+            $this->ipMatcher->clientIpFromRequest(self::serverParams($request)),
+            $request->getHeaderLine('User-Agent'),
+            $supplierId,
+        );
+
+        return Json::ok($response, [
+            'tax_year' => $year,
+            'employee_id' => $employeeId,
+            'deductions' => $saved['deductions'],
+            'spouse' => $saved['spouse'],
+            'preschool' => $saved['preschool'],
+        ]);
+    }
+
     /** @param array<string,string> $args */
     public function saveRequest(
         Request $request,
         Response $response,
         array $args,
     ): Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Tento endpoint je dostupný pouze z přihlášené webové session.');
         }
         if (!$this->guard($request, $response, AccessLevel::WRITE, $error)) {
@@ -339,10 +432,111 @@ final class PayrollAnnualSettlementAction
         ]);
     }
 
+    /**
+     * Hromadné nastavení stavu žádosti (typicky „nepožádal" u stovek brigádníků).
+     * Mění jen `request_status`; neznámé nebo cizí ID odmítne celou dávku (422).
+     *
+     * @param array<string,string> $args
+     */
+    public function saveRequestsBulk(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (!RequestAuthorization::actsAsSession($request)) {
+            return Json::sessionRequired($response, 'Tento endpoint je dostupný pouze z přihlášené webové session.');
+        }
+        if (!$this->guard($request, $response, AccessLevel::WRITE, $error)) {
+            return $error;
+        }
+        $year = self::year($args);
+        if ($year === null) {
+            return self::invalid($response);
+        }
+        $body = $request->getParsedBody();
+        $body = is_array($body) ? $body : [];
+
+        $status = AnnualSettlementRequestStatus::tryFrom(
+            (string) ($body['request_status'] ?? ''),
+        );
+        if ($status === null || !in_array($status, [
+            AnnualSettlementRequestStatus::Requested,
+            AnnualSettlementRequestStatus::NotRequested,
+        ], true)) {
+            return Json::error(
+                $response,
+                'validation_failed',
+                'Hromadně lze nastavit jen stav „požádal" nebo „nepožádal".',
+                422,
+            );
+        }
+        $rawIds = $body['employee_ids'] ?? null;
+        if (!is_array($rawIds) || $rawIds === [] || count($rawIds) > self::BULK_MAX_IDS) {
+            return Json::error(
+                $response,
+                'validation_failed',
+                sprintf('Zadejte 1 až %d zaměstnanců.', self::BULK_MAX_IDS),
+                422,
+            );
+        }
+        $ids = [];
+        foreach ($rawIds as $id) {
+            if (is_string($id) && preg_match('/^[1-9][0-9]*$/D', $id) === 1) {
+                $id = (int) $id;
+            }
+            if (!is_int($id) || $id <= 0) {
+                return Json::error(
+                    $response,
+                    'validation_failed',
+                    'Seznam zaměstnanců obsahuje neplatné ID.',
+                    422,
+                );
+            }
+            $ids[] = $id;
+        }
+
+        $supplierId = $this->currentSupplierId($request);
+        $userId = $this->userId($request);
+        try {
+            $result = $this->repository->bulkSetRequestStatus(
+                $supplierId,
+                $year,
+                $ids,
+                $status->value,
+                $userId,
+            );
+        } catch (\InvalidArgumentException $exception) {
+            return Json::error($response, 'validation_failed', $exception->getMessage(), 422);
+        }
+
+        $this->activity->log(
+            'payroll.annual_settlement_requests_bulk_set',
+            $userId,
+            'payroll_annual_settlement',
+            null,
+            [
+                'tax_year' => $year,
+                'request_status' => $status->value,
+                'created' => $result['created'],
+                'updated' => $result['updated'],
+            ],
+            $this->ipMatcher->clientIpFromRequest(self::serverParams($request)),
+            $request->getHeaderLine('User-Agent'),
+            $supplierId,
+        );
+
+        return Json::ok($response, [
+            'tax_year' => $year,
+            'request_status' => $status->value,
+            'created' => $result['created'],
+            'updated' => $result['updated'],
+        ]);
+    }
+
     /** @param array<string,string> $args */
     public function settle(Request $request, Response $response, array $args): Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Tento endpoint je dostupný pouze z přihlášené webové session.');
         }
         if (!$this->approvalGuard($request, $response, AccessLevel::WRITE, $error)) {
@@ -474,7 +668,7 @@ final class PayrollAnnualSettlementAction
             $error ??= Json::error(
                 $response,
                 'forbidden',
-                'Pro tuto akci nemáš oprávnění.',
+                'Pro tuto akci nemáte oprávnění.',
                 403,
             );
 
@@ -490,6 +684,28 @@ final class PayrollAnnualSettlementAction
         $year = (int) ($args['year'] ?? 0);
 
         return $year >= 2000 && $year <= 2199 ? $year : null;
+    }
+
+    /**
+     * Zúžení na osoby z odkazu (`employees=1,2,3`). Prázdné = bez zúžení,
+     * `null` = neplatný výčet.
+     *
+     * @return list<int>|null
+     */
+    private static function employeeIdsFilter(mixed $value): ?array
+    {
+        if ($value === null || $value === '') {
+            return [];
+        }
+        if (!is_string($value) || preg_match('/^\d+(,\d+)*$/D', $value) !== 1) {
+            return null;
+        }
+        $ids = array_values(array_unique(array_map('intval', explode(',', $value))));
+        if (count($ids) > self::BULK_MAX_IDS || in_array(0, $ids, true)) {
+            return null;
+        }
+
+        return $ids;
     }
 
     private static function invalid(Response $response): Response

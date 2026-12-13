@@ -35,7 +35,7 @@ final class CrmTaxDeadlineTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db = $c->get(Connection::class);
             $this->crm = $c->get(CrmAggregationService::class);
         } catch (\Throwable $e) {
@@ -74,8 +74,8 @@ final class CrmTaxDeadlineTest extends TestCase
         $this->db->pdo()->prepare(
             'INSERT INTO tax_submissions
                 (supplier_id, form_code, period_year, period_month, period_quarter,
-                 xml_content, xml_size_bytes, xml_sha256)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+                 xml_content, xml_size_bytes, xml_sha256, status, submitted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'submitted\', NOW())'
         )->execute([
             $this->supplierId, $formCode, $year, $month, $quarter,
             '<x/>', 4, str_repeat('0', 64),
@@ -109,6 +109,7 @@ final class CrmTaxDeadlineTest extends TestCase
         $items = $this->taxItems('2026-06-19');
         self::assertArrayHasKey('tax_deadline', $items, 'Měsíční plátce dostane výzvu DPH+KH.');
         self::assertSame('DPH + KH za uplynulý měsíc', $items['tax_deadline']['title']);
+        self::assertSame('/reports/dph?year=2026&month=5&period=monthly', $items['tax_deadline']['link']);
         self::assertArrayNotHasKey('kh_deadline', $items, 'Měsíčně je KH sloučené s DPH, ne samostatně.');
     }
 
@@ -126,6 +127,7 @@ final class CrmTaxDeadlineTest extends TestCase
         $items = $this->taxItems('2026-07-20'); // 5 dní do 25. 7.
         self::assertArrayHasKey('tax_deadline', $items, 'Čtvrtletní FO dostane výzvu po skončení Q2.');
         self::assertSame('DPH + KH za 2. čtvrtletí 2026', $items['tax_deadline']['title']);
+        self::assertSame('/reports/dph?year=2026&month=4&period=quarterly', $items['tax_deadline']['link']);
         self::assertArrayNotHasKey('kh_deadline', $items, 'FO má KH sloučené s DPH (čtvrtletně).');
     }
 
@@ -144,6 +146,8 @@ final class CrmTaxDeadlineTest extends TestCase
         self::assertArrayHasKey('kh_deadline', $july, 'KH za červen.');
         self::assertArrayHasKey('tax_deadline', $july, 'DPH za Q2.');
         self::assertSame('DPH za 2. čtvrtletí 2026', $july['tax_deadline']['title']);
+        self::assertSame('/reports/dph?year=2026&month=4&period=quarterly', $july['tax_deadline']['link']);
+        self::assertSame('/reports/kh?year=2026&month=6&period=monthly', $july['kh_deadline']['link']);
     }
 
     public function testQuarterlyPoSkryjeUzPodaneKhIDph(): void

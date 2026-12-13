@@ -343,7 +343,14 @@ final class PayrollDocumentRepository
                     office.name AS office_name,
                     revision.id AS revision_id,
                     revision.revision_no,
-                    revision.status
+                    revision.status,
+                    (SELECT batch.id
+                       FROM payroll_document_batches batch
+                      WHERE batch.supplier_id = revision.supplier_id
+                        AND batch.revision_id = revision.id
+                        AND batch.status IN ("queued", "running", "retry_wait")
+                      ORDER BY batch.id DESC
+                      LIMIT 1) AS open_batch_id
                FROM payroll_runs run
                JOIN payroll_run_revisions revision
                 ON revision.supplier_id = run.supplier_id
@@ -375,9 +382,50 @@ final class PayrollDocumentRepository
             $row['office_id'] = $row['office_id'] === null
                 ? null
                 : (int) $row['office_id'];
+            $row['open_batch_id'] = $row['open_batch_id'] === null
+                ? null
+                : (int) $row['open_batch_id'];
         }
         unset($row);
         return array_values($rows);
+    }
+
+    /**
+     * Platné výplatní pásky jedné schválené revize — podklad hromadného
+     * rozeslání. Skrytá a nahrazená verze se neposílá: zaměstnanec má dostat
+     * tu, která platí, stejně jako ji ukazuje seznam dokumentů.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function currentPayslipsForRevision(int $supplierId, int $runId, int $revisionId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT document.*, employee.full_name AS employee_name
+               FROM payroll_generated_documents document
+               JOIN payroll_employees employee
+                 ON employee.supplier_id = document.supplier_id
+                AND employee.id = document.employee_id
+          LEFT JOIN payroll_generated_document_hidden hidden
+                 ON hidden.supplier_id = document.supplier_id
+                AND hidden.document_id = document.id
+              WHERE document.supplier_id = ?
+                AND document.run_id = ?
+                AND document.revision_id = ?
+                AND document.document_kind = "payslip"
+                AND hidden.document_id IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM payroll_generated_documents newer
+                     WHERE newer.supplier_id = document.supplier_id
+                       AND newer.supersedes_document_id = document.id
+                )
+              ORDER BY employee.full_name, document.id'
+        );
+        $stmt->execute([$supplierId, $runId, $revisionId]);
+
+        return array_values(array_map(
+            self::cast(...),
+            $stmt->fetchAll(PDO::FETCH_ASSOC),
+        ));
     }
 
     /** @return list<array<string,mixed>> */
@@ -674,6 +722,62 @@ final class PayrollDocumentRepository
         ));
     }
 
+    /** @return array<string,mixed>|null */
+    public function approvedWageStatementRevision(int $supplierId, int $revisionId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT * FROM payroll_wage_statement_revisions WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $revisionId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : self::cast($row);
+    }
+
+    /** @return array<string,mixed>|null */
+    public function latestForWageStatement(int $supplierId, int $employmentId): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT document.*,
+                    wage.employment_id,
+                    wage.revision_no AS wage_statement_revision_no
+               FROM payroll_generated_documents document
+               JOIN payroll_wage_statement_revisions wage
+                 ON wage.supplier_id = document.supplier_id
+                AND wage.id = document.wage_statement_revision_id
+              WHERE document.supplier_id = ? AND wage.employment_id = ?
+                AND document.document_kind = ?
+              ORDER BY document.document_revision_no DESC, document.id DESC
+              LIMIT 1'
+        );
+        $stmt->execute([$supplierId, $employmentId, 'wage_statement']);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : self::cast($row);
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function listWageStatementDocuments(int $supplierId, int $employmentId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT document.*,
+                    wage.employment_id,
+                    wage.effective_from,
+                    wage.revision_no AS wage_statement_revision_no,
+                    employee.full_name AS employee_name
+               FROM payroll_generated_documents document
+               JOIN payroll_wage_statement_revisions wage
+                 ON wage.supplier_id = document.supplier_id
+                AND wage.id = document.wage_statement_revision_id
+               JOIN payroll_employees employee
+                 ON employee.supplier_id = document.supplier_id
+                AND employee.id = document.employee_id
+              WHERE document.supplier_id = ? AND wage.employment_id = ?
+              ORDER BY document.document_revision_no DESC, document.id DESC',
+        );
+        $stmt->execute([$supplierId, $employmentId]);
+
+        return array_values(array_map(self::cast(...), $stmt->fetchAll(PDO::FETCH_ASSOC)));
+    }
+
     public function employeeBelongsToRevision(
         int $supplierId,
         int $revisionId,
@@ -717,13 +821,14 @@ final class PayrollDocumentRepository
         $stmt = $pdo->prepare(
             'INSERT INTO payroll_generated_documents
                 (supplier_id, run_id, revision_id, annual_revision_id,
-                 employment_exit_revision_id, employee_id, document_kind,
+                 employment_exit_revision_id, wage_statement_revision_id,
+                 employee_id, document_kind,
                  document_revision_no, supersedes_document_id, source_snapshot_hash,
                  revision_snapshot_hash,
                  template_version, renderer_version, file_sha256, size_bytes,
                   mime_type, storage_key, suggested_filename, manifest_json,
                   idempotency_key_hash, created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      UNHEX(?), ?, COALESCE(?, CURRENT_TIMESTAMP))'
         );
         try {
@@ -733,6 +838,7 @@ final class PayrollDocumentRepository
                 $record['revision_id'],
                 $record['annual_revision_id'] ?? null,
                 $record['employment_exit_revision_id'] ?? null,
+                $record['wage_statement_revision_id'] ?? null,
                 $record['employee_id'],
                 $record['document_kind'],
                 $record['document_revision_no'],
@@ -791,6 +897,8 @@ final class PayrollDocumentRepository
             || $found['annual_revision_id'] !== ($record['annual_revision_id'] ?? null)
             || $found['employment_exit_revision_id']
                 !== ($record['employment_exit_revision_id'] ?? null)
+            || ($found['wage_statement_revision_id'] ?? null)
+                !== ($record['wage_statement_revision_id'] ?? null)
         ) {
             throw new \RuntimeException('Payroll document idempotency key was reused for another request.');
         }
@@ -951,6 +1059,7 @@ final class PayrollDocumentRepository
             'id', 'supplier_id', 'document_revision_no',
             'size_bytes', 'revision_no', 'annual_revision_no', 'tax_year',
             'employment_id', 'employment_exit_revision_no',
+            'wage_statement_revision_no',
         ] as $key) {
             if (array_key_exists($key, $row)) {
                 $row[$key] = (int) $row[$key];
@@ -963,6 +1072,7 @@ final class PayrollDocumentRepository
             'office_id',
             'annual_revision_id',
             'employment_exit_revision_id',
+            'wage_statement_revision_id',
             'run_id',
             'revision_id',
         ] as $key) {

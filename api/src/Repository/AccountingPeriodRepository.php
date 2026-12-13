@@ -5,7 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\AccountingPeriodProvisioner;
+use MyInvoice\Service\Accounting\FiscalCalendar;
+use MyInvoice\Service\Accounting\PostingException;
 use PDO;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Clock\NativeClock;
 
 /**
  * Repository pro accounting_periods — účetní období per firma (Epic F1).
@@ -13,7 +18,12 @@ use PDO;
  */
 final class AccountingPeriodRepository
 {
-    public function __construct(private readonly Connection $db) {}
+    private const POSTING_YEARS_AHEAD = 1;
+
+    public function __construct(
+        private readonly Connection $db,
+        private readonly ClockInterface $clock = new NativeClock(),
+    ) {}
 
     /**
      * @return list<array<string,mixed>>
@@ -48,7 +58,7 @@ final class AccountingPeriodRepository
         return $row === false ? null : $this->cast($row);
     }
 
-    public function findByYear(int $supplierId, int $fiscalYear): ?array
+    public function findByYear(int $supplierId, int $fiscalYear, bool $currentRead = false): ?array
     {
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, supplier_id, fiscal_year, starts_on, ends_on, status, closed_at, created_at,
@@ -56,7 +66,7 @@ final class AccountingPeriodRepository
                     reviewed_at, reviewed_by, approval_body, approval_decision_ref, approval_document_hash,
                     created_reason
                FROM accounting_periods
-              WHERE supplier_id = ? AND fiscal_year = ?'
+              WHERE supplier_id = ? AND fiscal_year = ?' . ($currentRead ? ' FOR UPDATE' : '')
         );
         $stmt->execute([$supplierId, $fiscalYear]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -238,6 +248,44 @@ final class AccountingPeriodRepository
     }
 
     /**
+     * Posune začátek období (CAS přes row_version). Volající drží zámky období
+     * a ručí za pravidla prvního období, viz AccountingPeriodAction::updateStart.
+     *
+     * @return bool false = version_conflict nebo období už není otevřené
+     */
+    public function updateStartsOnCas(int $id, int $supplierId, string $startsOn, int $expectedVersion): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE accounting_periods
+                SET starts_on = ?, row_version = row_version + 1
+              WHERE id = ? AND supplier_id = ? AND row_version = ?
+                AND status = 'open' AND approved_at IS NULL"
+        );
+        $stmt->execute([$startsOn, $id, $supplierId, $expectedVersion]);
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
+     * Zápisy deníku období s datem před daným dnem (včetně konceptů a otevíracích).
+     *
+     * @return array{count:int, first_date:?string}
+     */
+    public function journalEntriesBefore(int $supplierId, int $periodId, string $date): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT COUNT(*) AS cnt, MIN(entry_date) AS first_date
+               FROM journal_entries
+              WHERE supplier_id = ? AND period_id = ? AND entry_date < ?'
+        );
+        $stmt->execute([$supplierId, $periodId, $date]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        return [
+            'count' => (int) ($row['cnt'] ?? 0),
+            'first_date' => isset($row['first_date']) ? (string) $row['first_date'] : null,
+        ];
+    }
+
+    /**
      * První období překrývající interval <startsOn, endsOn> (validace R5 při
      * create/update: NOT (ends_on < starts OR starts_on > ends)).
      */
@@ -264,7 +312,7 @@ final class AccountingPeriodRepository
     /**
      * Bezprostředně navazující období: starts_on = afterEndsOn + 1 den (R5).
      */
-    public function nextPeriod(int $supplierId, string $afterEndsOn): ?array
+    public function nextPeriod(int $supplierId, string $afterEndsOn, bool $forUpdate = false): ?array
     {
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, supplier_id, fiscal_year, starts_on, ends_on, status, closed_at, created_at,
@@ -273,11 +321,18 @@ final class AccountingPeriodRepository
                     created_reason
                FROM accounting_periods
               WHERE supplier_id = ? AND starts_on = DATE_ADD(?, INTERVAL 1 DAY)
-              LIMIT 1'
+              LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : '')
         );
         $stmt->execute([$supplierId, $afterEndsOn]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row === false ? null : $this->cast($row);
+    }
+
+    public function expiredReopenDeadline(string $endsOn, ?string $nextEndsOn): ?string
+    {
+        $deadline = $nextEndsOn ?? self::nextPeriodBounds($endsOn)['ends_on'];
+        $today = $this->clock->now()->setTimezone(new \DateTimeZone('Europe/Prague'))->format('Y-m-d');
+        return $today > $deadline ? $deadline : null;
     }
 
     /**
@@ -299,21 +354,122 @@ final class AccountingPeriodRepository
     }
 
     /**
-     * Zajistí existenci období pro dané datum. Vrátí existující (bez ohledu na stav
-     * — otevřenost řeší PostingService), jinak založí kalendářní rok data jako open.
-     * Pozn.: automaticky se zakládá jen kalendářní rok; hospodářský rok si firma
-     * vytváří explicitně přes create() s vlastními hranicemi (setup / Action).
+     * Kalendář účetního roku firmy — JEDINÉ místo, které rozhoduje, zda firma vede
+     * kalendářní, nebo hospodářský rok (§ 3 odst. 2 ZoÚ).
      *
+     * Má-li firma období tvaru hospodářského roku, rozhodují ta (vzniklá data jsou
+     * autoritativní). Jinak nastavení firmy `fiscal_year_start_month` — zadává se předem,
+     * aby první období (převod z jiného programu, aktivace účetnictví, automatické
+     * otevření) vzniklo hned ve správném tvaru. Bez nastavení kalendářní rok.
+     */
+    public function fiscalCalendar(int $supplierId): FiscalCalendar
+    {
+        return $this->fiscalCalendarSnapshot($supplierId)['calendar'];
+    }
+
+    /**
+     * Kalendář a jeho podklad pro náhled i atomické ověření před zápisem.
+     * Zamykací varianta nevrátí zastaralý snapshot. Při innodb_snapshot_isolation=ON
+     * může předat konflikt 1020 vlastníkovi transakce, který zopakuje celou operaci.
+     *
+     * @return array{calendar: FiscalCalendar, periods: list<array<string,mixed>>, supplier_start_month: int|null, fingerprint: string}
+     */
+    public function fiscalCalendarSnapshot(int $supplierId, bool $forUpdate = false): array
+    {
+        $pdo = $this->db->pdo();
+        if ($forUpdate && !$pdo->inTransaction()) {
+            throw new \LogicException('Zamknutí účetního kalendáře vyžaduje transakci.');
+        }
+        // Stejné pořadí zámků jako DimensionPeriodGuard a změna fiskálního roku firmy.
+        $stmt = $pdo->prepare(
+            'SELECT id, fiscal_year, starts_on, ends_on, status FROM accounting_periods
+              WHERE supplier_id = ? ORDER BY starts_on, id' . ($forUpdate ? ' FOR UPDATE' : '')
+        );
+        $stmt->execute([$supplierId]);
+        $periods = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $periodBounds = array_map(static fn (array $p): array => [(int) $p['fiscal_year'], (string) $p['starts_on'], (string) $p['ends_on']], $periods);
+        ['calendar' => $calendar, 'supplier_start_month' => $startMonth] = $this->resolveCalendar($supplierId, $periods, $forUpdate);
+        // Nepoužité nastavení firmy nemění účinný kalendář ani jeho otisk a není třeba je zamykat.
+        $fingerprint = hash('sha256', json_encode([
+            'calendar_start_month' => $calendar->startMonth(),
+            'periods' => $periodBounds,
+        ], JSON_THROW_ON_ERROR));
+        return ['calendar' => $calendar, 'periods' => $periods, 'supplier_start_month' => $startMonth, 'fingerprint' => $fingerprint];
+    }
+
+    /**
+     * Kalendář, který by firma měla s daným výčtem období — stejné pravidlo jako
+     * {@see fiscalCalendarSnapshot()}, jen nad navrhovanými hranicemi před zápisem.
+     *
+     * @param list<array<string,mixed>> $periods řádky s fiscal_year, starts_on, ends_on
+     */
+    public function fiscalCalendarFor(int $supplierId, array $periods, bool $forUpdate = false): FiscalCalendar
+    {
+        return $this->resolveCalendar($supplierId, $periods, $forUpdate)['calendar'];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $periods
+     * @return array{calendar: FiscalCalendar, supplier_start_month: int|null}
+     */
+    private function resolveCalendar(int $supplierId, array $periods, bool $forUpdate): array
+    {
+        // Historická změna hospodářského roku: rozhoduje nejnovější období, stejně jako listForTenant().
+        usort($periods, static fn (array $a, array $b): int => (int) $b['fiscal_year'] <=> (int) $a['fiscal_year']);
+        $calendar = FiscalCalendar::forPeriods($periods);
+        $startMonth = null;
+        if ($calendar->isCalendar()) {
+            $startMonth = $this->fiscalYearStartMonth($supplierId, $forUpdate);
+            $calendar = new FiscalCalendar($startMonth);
+        }
+        return ['calendar' => $calendar, 'supplier_start_month' => $startMonth];
+    }
+
+    /** Nastavení firmy „účetní rok začíná měsícem" (1 = kalendářní rok; migrace 2003). */
+    public function fiscalYearStartMonth(int $supplierId, bool $forUpdate = false): int
+    {
+        if ($forUpdate && !$this->db->pdo()->inTransaction()) {
+            throw new \LogicException('Zamknutí nastavení účetního roku vyžaduje transakci.');
+        }
+        if (!$this->db->hasColumn('supplier', 'fiscal_year_start_month')) {
+            return 1;
+        }
+        // Zámek chrání fiscal_year_start_month před souběžným uložením nastavení i u firmy bez období.
+        $stmt = $this->db->pdo()->prepare('SELECT fiscal_year_start_month FROM supplier WHERE id = ?' . ($forUpdate ? ' FOR UPDATE' : ''));
+        $stmt->execute([$supplierId]);
+        $month = (int) $stmt->fetchColumn();
+        return $month >= 1 && $month <= 12 ? $month : 1;
+    }
+
+    /**
+     * Zajistí existenci období pro dané datum. Vrátí existující (bez ohledu na stav
+     * — otevřenost řeší PostingService), jinak založí období podle kalendáře účetního
+     * roku firmy ({@see fiscalCalendar()}) jako open.
+     *
+     * @param bool $forPosting běžné zaúčtování, mimo vědomé založení při aktivaci a seedování
      * @return array<string,mixed> období obsahující $date
      */
-    public function ensureOpenPeriodFor(int $supplierId, string $date): array
+    public function ensureOpenPeriodFor(int $supplierId, string $date, bool $forPosting = true): array
     {
-        $existing = $this->findForDate($supplierId, $date);
+        $currentRead = $forPosting && $this->db->pdo()->inTransaction();
+        $existing = $currentRead
+            ? $this->findForDateForUpdate($supplierId, $date)
+            : $this->findForDate($supplierId, $date);
         if ($existing !== null) {
             return $existing;
         }
-        $year = (int) substr($date, 0, 4);
-        $this->create($supplierId, $year, sprintf('%04d-01-01', $year), sprintf('%04d-12-31', $year));
+        if ($forPosting) {
+            $this->assertCanAutomaticallyOpenForPosting($supplierId, $date);
+        }
+        $calendar = $this->fiscalCalendar($supplierId);
+        $year = $calendar->fiscalYearOfDate($date);
+        $this->create(
+            $supplierId,
+            $year,
+            $calendar->periodStart($year),
+            $calendar->periodEnd($year),
+            $forPosting ? AccountingPeriodProvisioner::REASON_POSTING : null,
+        );
         // create() může narazit na UNIQUE (supplier, year) jen když už rok existuje
         // s jinými hranicemi — pak findForDate výše vrátil null a tady dočteme znovu.
         $period = $this->findForDate($supplierId, $date);
@@ -321,6 +477,143 @@ final class AccountingPeriodRepository
             throw new \RuntimeException('Nepodařilo se zajistit účetní období pro ' . $date . '.');
         }
         return $period;
+    }
+
+    /**
+     * Kontrola před automatickým založením chybějícího období při účtování.
+     *
+     * Automaticky se zakládá první období firmy, období po konci řady, mezera uvnitř
+     * řady (zapomenutý rok mezi převzatou historií a současností) a jeden účetní rok
+     * bezprostředně před prvním obdobím (pozdní doklad nebo storno za loňský rok).
+     * Chybějící období starší než rok před začátkem nebo vzdálenější než rok po
+     * pozdějším z dnešního roku a posledního vědomě založeného období založí účetní ručně.
+     */
+    public function assertCanAutomaticallyOpenForPosting(int $supplierId, string $date): void
+    {
+        $calendar = $this->fiscalCalendar($supplierId);
+        $year = $calendar->fiscalYearOfDate($date);
+        $today = $this->clock->now()->format('Y-m-d');
+        // Horizont se měří od pozdějšího z dnešního roku a posledního období, které firma
+        // založila vědomě (ručně, uzávěrkou, převodem). Období založená samotným zaúčtováním
+        // horizont neposouvají, jinak by šlo řetězit rok za rokem do budoucna.
+        $deliberate = $this->db->pdo()->prepare(
+            "SELECT MAX(starts_on) FROM accounting_periods
+              WHERE supplier_id = ? AND (created_reason IS NULL OR created_reason <> 'posting')"
+        );
+        $deliberate->execute([$supplierId]);
+        $lastDeliberate = $deliberate->fetchColumn();
+        $baseYear = $calendar->fiscalYearOfDate($today);
+        if (is_string($lastDeliberate) && $lastDeliberate !== '') {
+            $baseYear = max($baseYear, $calendar->fiscalYearOfDate($lastDeliberate));
+        }
+        if ($year > $baseYear + self::POSTING_YEARS_AHEAD) {
+            throw new PostingException(
+                'period_after_horizon',
+                'Datum je za příštím účetním rokem firmy. Zkontrolujte, zda nejde o překlep v roce. '
+                . 'Pokud jde opravdu o budoucí rok, založte období ručně v Nástroje → Uzávěrka.',
+            );
+        }
+
+        $pdo = $this->db->pdo();
+        $stmt = $pdo->prepare(
+            'SELECT MIN(starts_on) AS first_start FROM accounting_periods WHERE supplier_id = ?'
+            . ($pdo->inTransaction() ? ' FOR UPDATE' : '')
+        );
+        $stmt->execute([$supplierId]);
+        $firstStart = $stmt->fetchColumn();
+        if ($firstStart === null || $firstStart === false || $date >= (string) $firstStart) {
+            return;
+        }
+        if ($year >= $calendar->fiscalYearOfDate((string) $firstStart) - 1) {
+            return;
+        }
+        throw new PostingException(
+            'period_before_start',
+            'Datum je před začátkem účetnictví firmy v MyÚčtu. Zkontrolujte, zda nejde o překlep v roce. '
+            . 'Pokud jde opravdu o starší rok, založte období ručně v Nástroje → Uzávěrka.',
+        );
+    }
+
+    public function knownAccountingStart(int $supplierId): ?string
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT COALESCE(s.accounting_starts_on, (
+                SELECT MIN(setup.starts_on) FROM accounting_periods setup
+                 WHERE setup.supplier_id = s.id AND setup.created_reason = 'setup'
+            )) FROM supplier s WHERE s.id = ?"
+        );
+        $stmt->execute([$supplierId]);
+        $start = $stmt->fetchColumn();
+        return is_string($start) ? $start : null;
+    }
+
+    /**
+     * Otevřená období bez zápisu v deníku, která celá předcházejí známému začátku účetnictví.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function emptyBeforeAccountingStart(int $supplierId): array
+    {
+        $start = $this->knownAccountingStart($supplierId);
+        if ($start === null) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT ap.id, ap.fiscal_year, ap.starts_on, ap.ends_on
+               FROM accounting_periods ap
+              WHERE ap.supplier_id = ? AND ap.status = 'open' AND ap.approved_at IS NULL
+                AND (ap.created_reason IS NULL OR ap.created_reason = 'posting')
+                AND ap.ends_on < ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM journal_entries je WHERE je.supplier_id = ap.supplier_id AND je.period_id = ap.id
+                )
+              ORDER BY ap.starts_on, ap.id"
+        );
+        $stmt->execute([$supplierId, $start]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Zápisy deníku jednoho období (včetně konceptů a stornovaných) s částkou MD — pro
+     * nález „předchozí období před začátkem účetnictví", kde uživatel potřebuje vidět,
+     * které doklady období drží. Taková období mívají jednotky zápisů; strop chrání
+     * před omylem zavolaným nad běžným rokem.
+     *
+     * @return array{count:int, items:list<array<string,mixed>>}
+     */
+    public function entriesOfPeriod(int $supplierId, int $periodId, int $limit = 500): array
+    {
+        $pdo = $this->db->pdo();
+        $count = $pdo->prepare('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ? AND period_id = ?');
+        $count->execute([$supplierId, $periodId]);
+        $stmt = $pdo->prepare(
+            "SELECT je.id, je.entry_date, je.document_no, je.description, je.source_type, je.source_id,
+                    je.posted_at, je.reversed_by,
+                    (SELECT COALESCE(SUM(l.signed_amount), 0) FROM journal_entry_lines l
+                      WHERE l.supplier_id = je.supplier_id AND l.entry_id = je.id AND l.side = 'debit') AS amount
+               FROM journal_entries je
+              WHERE je.supplier_id = ? AND je.period_id = ?
+              ORDER BY je.entry_date, je.id
+              LIMIT " . max(1, $limit)
+        );
+        $stmt->execute([$supplierId, $periodId]);
+        return ['count' => (int) $count->fetchColumn(), 'items' => $stmt->fetchAll(PDO::FETCH_ASSOC)];
+    }
+
+    /** @return list<array{id:int,fiscal_year:int,starts_on:string,ends_on:string,entry_count:int}> */
+    public function postingPeriodsAfterHorizon(int $supplierId): array
+    {
+        $firstYearAfterHorizon = (int) $this->clock->now()->format('Y') + self::POSTING_YEARS_AHEAD + 1;
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT ap.id, ap.fiscal_year, ap.starts_on, ap.ends_on, COUNT(je.id) AS entry_count
+               FROM accounting_periods ap
+               LEFT JOIN journal_entries je ON je.supplier_id = ap.supplier_id AND je.period_id = ap.id
+              WHERE ap.supplier_id = ? AND ap.created_reason = 'posting' AND ap.starts_on >= ?
+              GROUP BY ap.id, ap.fiscal_year, ap.starts_on, ap.ends_on
+              ORDER BY ap.starts_on, ap.id"
+        );
+        $stmt->execute([$supplierId, sprintf('%04d-01-01', $firstYearAfterHorizon)]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**
@@ -391,6 +684,28 @@ final class AccountingPeriodRepository
                     small_asset_flat_pct_materiality_limit = ?
               WHERE supplier_id = ? AND id = ?'
         )->execute([$mode, $storedPct, $storedLimit, $supplierId, $periodId]);
+    }
+
+    /**
+     * Průměrný přepočtený počet zaměstnanců uložený k období (migrace 2399); null = období
+     * vlastní údaj nemá. Čte a zapisuje ho jen {@see \MyInvoice\Service\Accounting\Reports\AverageEmployeesService}.
+     */
+    public function getAvgEmployees(int $supplierId, int $periodId): ?float
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT avg_employees FROM accounting_periods WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $periodId]);
+        $value = $stmt->fetchColumn();
+        return $value === false || $value === null ? null : (float) $value;
+    }
+
+    /** Nemění row_version, údaj není stav uzávěrky (stejně jako {@see setAccrualPolicy}). */
+    public function setAvgEmployees(int $supplierId, int $periodId, ?float $value): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE accounting_periods SET avg_employees = ? WHERE supplier_id = ? AND id = ?'
+        )->execute([$value === null ? null : number_format($value, 1, '.', ''), $supplierId, $periodId]);
     }
 
     /**

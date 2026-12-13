@@ -9,6 +9,7 @@ use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\LedgerReportRepository;
 use MyInvoice\Repository\StatementDefinitionRepository;
 use MyInvoice\Service\Tax\Return\DppoXmlBuilder;
+use MyInvoice\Service\Tax\Return\AccountingDecreeService;
 use PDO;
 
 /**
@@ -45,7 +46,7 @@ final class StatementOverrideSuggester
     private const STATEMENT_OF = ['VetaUA' => 'balance_sheet', 'VetaUD' => 'balance_sheet', 'VetaUB' => 'income_statement'];
 
     /**
-     * Souhrnné řádky pasiv, které {@see DppoXmlBuilder::buildVetaUD()} skládá přímo v kódu
+     * Souhrnné řádky pasiv, které {@see \MyInvoice\Service\Tax\Return\StatementAppendixBuilder} skládá přímo v kódu
      * (ne z konstant). Řádek 24 „B.+C." odpovídá dvěma řádkům výkazu, proto tu chybí.
      */
     private const PASIVA_TOP_C_RADKU = [1 => 'PASIVA', 2 => 'P.A.', 25 => 'P.B.', 30 => 'P.C.', 64 => 'P.D.'];
@@ -133,6 +134,52 @@ final class StatementOverrideSuggester
 
         $out = $this->suggest($supplierId, $periodId, $parsed['appendix'], $parsed['scope']);
         $out['source'] = ['type' => 'upload'];
+        $out['prior_period'] = $this->suggestPriorPeriod($supplierId, $periodId, $parsed['appendix'], $parsed['scope']);
+
+        return $out;
+    }
+
+    /**
+     * Návrhy pro sloupec minulého období: podané přiznání nese i údaje minulého období
+     * (kc_netto_min, kc_min), tedy zařazení z uzavřeného výkazu minulého roku. Porovnají
+     * se s výkazem minulého období aplikace (s výjimkami platnými v minulém roce) a návrhy
+     * dostanou platnost do minulého roku. Sloupec je pak shodný s podanou závěrkou, když má
+     * firma zapnuté převzetí srovnávacího období z uzavřeného výkazu.
+     *
+     * @param array<string, array<int, array<string,int|float>>> $filed
+     * @return array<string,mixed>|null null = firma nemá minulé období nebo podání údaje minulého období nenese
+     */
+    public function suggestPriorPeriod(int $supplierId, int $periodId, array $filed, ?string $scope = null): ?array
+    {
+        $prev = $this->ledger->previousPeriod($supplierId, (string) $this->period($supplierId, $periodId)['starts_on']);
+        if ($prev === null) {
+            return null;
+        }
+        $columns = ['VetaUA' => ['kc_netto_min' => 'kc_netto'], 'VetaUD' => ['kc_min' => 'kc_sled'], 'VetaUB' => ['kc_min' => 'kc_sled']];
+        $prior = [];
+        $any = false;
+        foreach ($columns as $sentence => $map) {
+            foreach ($filed[$sentence] ?? [] as $c => $values) {
+                foreach ($map as $from => $to) {
+                    if (array_key_exists($from, $values)) {
+                        $prior[$sentence][$c][$to] = $values[$from];
+                        $any = $any || (int) $values[$from] !== 0;
+                    }
+                }
+            }
+        }
+        if (!$any) {
+            return null;
+        }
+
+        $out = $this->suggest($supplierId, (int) $prev['id'], $prior, $scope);
+        $prevYear = (int) $prev['fiscal_year'];
+        foreach ($out['suggestions'] as $i => $s) {
+            foreach ($s['overrides'] as $j => $o) {
+                $out['suggestions'][$i]['overrides'][$j]['valid_to_year'] = $prevYear;
+            }
+            $out['suggestions'][$i]['reason'] .= sprintf(' Týká se sloupce minulého období, výjimka platí do roku %d.', $prevYear);
+        }
 
         return $out;
     }
@@ -149,6 +196,9 @@ final class StatementOverrideSuggester
     public function appAppendix(int $supplierId, int $periodId, string $scope = 'full'): array
     {
         $period = $this->period($supplierId, $periodId);
+        $decree = (new AccountingDecreeService($this->db))->assertDppoPeriodSupported(
+            $supplierId, (string) $period['starts_on'], (string) $period['ends_on'],
+        );
         // Rozvahový den = konec období. Podané přiznání je vždy za uplynulý rok, kde je to
         // totéž, co výkaz bez `as_of` v TaxReturnService.
         $endsOn = (string) $period['ends_on'];
@@ -162,6 +212,7 @@ final class StatementOverrideSuggester
             'settings'         => [],
         ];
         $meta = [
+            'accounting_decree' => $decree,
             'zdobd_od' => date('d.m.Y', (int) strtotime((string) $period['starts_on'])),
             'zdobd_do' => date('d.m.Y', (int) strtotime((string) $period['ends_on'])),
         ];
@@ -210,20 +261,35 @@ final class StatementOverrideSuggester
             }
         }
 
+        // Aktiva podání nesou brutto a korekci zvlášť. Porovnávají se pak odděleně: přesun
+        // pohledávky se hledá v brutto (s pasivy), přesun opravné položky v korekci. Na netto
+        // by se pohledávka a její opravná položka ze dvou různých řádků jako jeden přesun
+        // najít nedaly (netto záporné v jednom řádku, téměř nulové v cílovém).
+        $channels = [
+            ['balance_sheet', null, $diffByRow['balance_sheet'] ?? []],
+            ['income_statement', null, $diffByRow['income_statement'] ?? []],
+        ];
+        if (self::hasGrossAndCorrection($filed)) {
+            $channels[0] = ['balance_sheet', 'gross', self::columnDiffs($ours, $filed, 'VetaUA', 'kc_brutto', $rowByC)
+                + self::columnDiffs($ours, $filed, 'VetaUD', 'kc_sled', $rowByC)];
+            $channels[] = ['balance_sheet', 'correction', self::columnDiffs($ours, $filed, 'VetaUA', 'kc_korekce', $rowByC)];
+        }
+
         $suggestions = [];
-        foreach (['balance_sheet', 'income_statement'] as $type) {
-            $reported = $diffByRow[$type] ?? [];
+        $versions = [];
+        foreach ($channels as [$type, $channel, $reported]) {
             if (array_filter($reported) === []) {
                 continue;
             }
-            $version = $this->definitions->findVersion($type, (string) $period['ends_on']);
+            $version = $versions[$type] ??= $this->definitions->findVersion($type, (string) $period['ends_on']);
             if ($version === null) {
                 continue;
             }
-            foreach ($this->movesFor($type, $version, $supplierId, $period, $reported) as $move) {
+            foreach ($this->movesFor($type, $version, $supplierId, $period, $reported, $channel) as $move) {
                 $suggestions[] = $move;
             }
         }
+        $suggestions = self::linkCorrectionsToReceivables($suggestions);
         usort($suggestions, static fn (array $a, array $b): int => abs($b['amount_thousands']) <=> abs($a['amount_thousands'])
             ?: strcmp($a['account_code'], $b['account_code']));
 
@@ -234,6 +300,79 @@ final class StatementOverrideSuggester
             'suggestions' => $suggestions,
             'differences' => $differences,
         ];
+    }
+
+    /**
+     * Nese podání u aktiv brutto i korekci? (Příloha z EPO je nese vždy, ručně sestavené
+     * XML nemusí — pak se aktiva porovnají jen na netto jako dřív.)
+     *
+     * @param array<string, array<int, array<string,int|float>>> $filed
+     */
+    private static function hasGrossAndCorrection(array $filed): bool
+    {
+        foreach ($filed['VetaUA'] ?? [] as $values) {
+            if (array_key_exists('kc_brutto', $values) && array_key_exists('kc_korekce', $values)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Rozdíly aplikace − podání v jednom sloupci jedné věty, klíčované kódem řádku výkazu.
+     *
+     * @param array<string, array<int, array<string,int|float>>> $ours
+     * @param array<string, array<int, array<string,int|float>>> $filed
+     * @param array<string, array<int,string>>                    $rowByC
+     * @return array<string,int>
+     */
+    private static function columnDiffs(array $ours, array $filed, string $sentence, string $column, array $rowByC): array
+    {
+        $out = [];
+        $cs = array_unique(array_merge(array_keys($ours[$sentence] ?? []), array_keys($filed[$sentence] ?? [])));
+        sort($cs);
+        foreach ($cs as $c) {
+            $rowCode = $rowByC[$sentence][$c] ?? null;
+            if ($rowCode === null || isset($out[$rowCode])) {
+                continue;
+            }
+            $out[$rowCode] = (int) round((float) ($ours[$sentence][$c][$column] ?? 0))
+                - (int) round((float) ($filed[$sentence][$c][$column] ?? 0));
+        }
+
+        return $out;
+    }
+
+    /**
+     * Opravná položka přesunutá do téhož řádku jako pohledávka navržená jedním prefixem
+     * dostane vazbu na tu pohledávku (`follows_prefix`): řádek korekce se pak bere z toho,
+     * kam výkaz zařadí pohledávku, a při dalším přeřazení pohledávky ji korekce následuje.
+     *
+     * @param list<array<string,mixed>> $suggestions
+     * @return list<array<string,mixed>>
+     */
+    private static function linkCorrectionsToReceivables(array $suggestions): array
+    {
+        $receivables = [];
+        foreach ($suggestions as $s) {
+            if ($s['statement_type'] === 'balance_sheet' && $s['target'] === 'gross' && count($s['overrides']) === 1) {
+                $receivables[(string) $s['to_row_code']][] = (string) $s['overrides'][0]['account_prefix'];
+            }
+        }
+        foreach ($suggestions as $i => $s) {
+            if ($s['target'] !== 'correction' || count($receivables[(string) $s['to_row_code']] ?? []) !== 1) {
+                continue;
+            }
+            $follows = $receivables[(string) $s['to_row_code']][0];
+            foreach ($s['overrides'] as $j => $o) {
+                $suggestions[$i]['overrides'][$j]['follows_prefix'] = $follows;
+            }
+            $suggestions[$i]['follows_prefix'] = $follows;
+            $suggestions[$i]['reason'] .= sprintf(' Korekce patří k pohledávce %s a bude následovat její zařazení.', $follows);
+        }
+
+        return $suggestions;
     }
 
     /**
@@ -291,9 +430,10 @@ final class StatementOverrideSuggester
      * @param array<string,mixed> $version
      * @param array<string,mixed> $period
      * @param array<string,int>   $reported row_code → aplikace − podané (tis. Kč), řádky uvedené v příloze
+     * @param 'gross'|'correction'|null $channel rozdíly jen brutto / jen korekce; null = netto
      * @return list<array<string,mixed>>
      */
-    private function movesFor(string $type, array $version, int $supplierId, array $period, array $reported): array
+    private function movesFor(string $type, array $version, int $supplierId, array $period, array $reported, ?string $channel = null): array
     {
         $rows = $this->definitions->rows((int) $version['id']);
         $byCode = [];
@@ -328,7 +468,7 @@ final class StatementOverrideSuggester
 
         // Příspěvky účtů (po analytikách) do uzlů.
         $asOf = (string) $period['ends_on'];
-        $map = $this->maps->accountMap($version, $supplierId);
+        $map = $this->maps->accountMap($version, $supplierId, (int) $period['fiscal_year']);
         $balances = $this->ledger->syntheticBalances(
             $supplierId,
             $asOf,
@@ -346,7 +486,7 @@ final class StatementOverrideSuggester
                 foreach ($v['accounts'] as $a) {
                     $code = (string) $a['account_code'];
                     $allCodes[$code] = true;
-                    if ($node === null) {
+                    if ($node === null || ($channel !== null && (string) $a['target'] !== $channel)) {
                         continue;
                     }
                     $condition = 'any';
@@ -356,7 +496,8 @@ final class StatementOverrideSuggester
                             break;
                         }
                     }
-                    $net = $a['target'] === 'correction' ? -(float) $a['amount'] : (float) $a['amount'];
+                    // Ve sloupci korekce se porovnává korekce sama (kladná), jinak netto příspěvek.
+                    $net = $a['target'] === 'correction' && $channel !== 'correction' ? -(float) $a['amount'] : (float) $a['amount'];
                     $item = $contrib[$node][$code] ?? [
                         'net' => 0.0, 'name' => (string) $a['name'], 'row' => (string) $rowCode,
                         'target' => (string) $a['target'], 'condition' => $condition,
@@ -584,6 +725,7 @@ final class StatementOverrideSuggester
                 'balance_condition' => $c['condition'],
                 'sign'              => 1,
                 'note'              => null,
+                'follows_prefix'    => null,
             ],
             $exclusive ? [$prefix] : $members,
         );
@@ -605,13 +747,15 @@ final class StatementOverrideSuggester
             'to_is_subtotal'    => (string) $toRow['row_type'] === 'subtotal',
             'balance_condition' => (string) $c['condition'],
             'target'            => $target,
+            'follows_prefix'    => null,
             'sign'              => 1,
             'overrides'         => $overrides,
             'confidence'        => $confidence,
             'ambiguous'         => $tie || $confidence === 'fit',
             'reason'            => sprintf(
-                '%s (%s tis. Kč) aplikace vykazuje v řádku %s, podané přiznání ho má v řádku %s (%s)%s.',
+                '%s%s (%s tis. Kč) aplikace vykazuje v řádku %s, podané přiznání ho má v řádku %s (%s)%s.',
                 $label,
+                $target === 'correction' ? ' jako korekci' : '',
                 number_format($c['t'], 0, ',', ' '),
                 (string) $c['node'],
                 $to,
@@ -626,48 +770,30 @@ final class StatementOverrideSuggester
     }
 
     /**
-     * Převod čísla řádku tiskopisu na kód řádku výkazu — čte se z mapy, kterou používá
-     * sám {@see DppoXmlBuilder} (jeho konstanty), aby se převod nemohl rozejít s tím, co
-     * builder do XML skutečně zapíše. Konstanty jsou soukromé, proto reflexe; chybějící
-     * konstanta (přejmenování) jen zúží porovnání, nic nerozbije.
+     * Převod čísla řádku tiskopisu na kód řádku výkazu — z mapy, podle které věty přílohy
+     * skutečně zapisuje {@see \MyInvoice\Service\Tax\Return\StatementAppendixBuilder::appendixRowNumbers()},
+     * aby se převod nemohl rozejít s tím, co builder do XML zapíše. Dřív se mapa četla
+     * reflexí soukromých konstant builderu a po jejich přesunu tiše vyšla prázdná.
      *
      * @return array<string, array<int,string>>
      */
     public function rowCodesByCRadku(): array
     {
-        $ref = new \ReflectionClass(DppoXmlBuilder::class);
-        $pairs = static function (string ...$names) use ($ref): array {
+        $numbers = \MyInvoice\Service\Tax\Return\StatementAppendixBuilder::appendixRowNumbers();
+        $invert = static function (array $byCode): array {
             $out = [];
-            $walk = static function (mixed $node) use (&$walk, &$out): void {
-                if (!is_array($node)) {
-                    return;
-                }
-                if (count($node) === 2 && isset($node[0], $node[1]) && is_string($node[0]) && is_int($node[1])) {
-                    $out[$node[1]] ??= $node[0];
-                    return;
-                }
-                foreach ($node as $child) {
-                    $walk($child);
-                }
-            };
-            foreach ($names as $name) {
-                if ($ref->hasConstant($name)) {
-                    $walk($ref->getConstant($name));
+            foreach ($byCode as $rowCode => $cRadkuList) {
+                foreach ($cRadkuList as $cRadku) {
+                    $out[(int) $cRadku] ??= (string) $rowCode;
                 }
             }
             return $out;
         };
 
         return [
-            'VetaUA' => $pairs('AKTIVA_C_RADKU', 'AKTIVA_DETAIL_C_RADKU'),
-            'VetaUD' => self::PASIVA_TOP_C_RADKU + $pairs(
-                'PASIVA_A_C_RADKU',
-                'PASIVA_B_C_RADKU',
-                'PASIVA_C_C_RADKU',
-                'PASIVA_D_C_RADKU',
-                'PASIVA_DETAIL_C_RADKU',
-            ),
-            'VetaUB' => $pairs('VZZ_C_RADKU'),
+            'VetaUA' => $invert($numbers['assets']),
+            'VetaUD' => self::PASIVA_TOP_C_RADKU + $invert($numbers['liabilities']),
+            'VetaUB' => $invert($numbers['income_statement']),
         ];
     }
 

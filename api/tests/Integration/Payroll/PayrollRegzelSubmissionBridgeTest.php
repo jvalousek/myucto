@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollRegzelRepository;
@@ -38,6 +37,7 @@ final class PayrollRegzelSubmissionBridgeTest extends TestCase
     private PayrollObligationService $obligations;
     private PayrollSubmissionService $submissions;
     private RegzelSubmissionBridgeService $bridge;
+    private MockClock $clock;
     private int $supplierId;
     private int $foreignSupplierId;
     private int $officeId;
@@ -45,7 +45,7 @@ final class PayrollRegzelSubmissionBridgeTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         $config = $container->get(Config::class);
         if (!$db instanceof Connection || !$config instanceof Config) {
@@ -118,15 +118,17 @@ final class PayrollRegzelSubmissionBridgeTest extends TestCase
         )->execute([$this->supplierId, $this->userId]);
 
         $regzelRepository = new PayrollRegzelRepository($db);
+        $clock = new MockClock('2026-08-04 10:11:12 Europe/Prague');
+        $this->clock = $clock;
         $this->registration = new EmployerRegistrationService(
             $regzelRepository,
             new RegzelPayloadSnapshotBuilder($regzelRepository),
             new RegzelXmlGenerator(),
             new RegzelXmlValidator(new RegzelSchemaCatalog()),
             new SecretEncryption($config),
+            $clock,
         );
         $submissionRepository = new PayrollSubmissionRepository($db);
-        $clock = new MockClock('2026-08-04 10:11:12 Europe/Prague');
         $this->obligations = new PayrollObligationService(
             $submissionRepository,
             $clock,
@@ -145,6 +147,7 @@ final class PayrollRegzelSubmissionBridgeTest extends TestCase
             new RegzelSubmissionBridgeRepository($db),
             $submissionRepository,
             $this->submissions,
+            $clock,
         );
     }
 
@@ -224,6 +227,27 @@ final class PayrollRegzelSubmissionBridgeTest extends TestCase
                 [$this->supplierId, 'production'],
             ),
         );
+    }
+
+    public function testSnapshotPreparedIn2026IsNotSubmittedAfterCsszClosedRegzeldopl(): void
+    {
+        $snapshot = $this->snapshot('production', 'regzel-bridge-discontinued');
+        $obligation = $this->obligation($snapshot, 'production');
+        $this->clock->modify('2026-12-31 23:59:59');
+        $this->clock->modify('+1 second');
+
+        try {
+            $this->bridge->bridge(
+                $this->supplierId,
+                $snapshot['id'],
+                $obligation['id'],
+                'production',
+                $this->userId,
+            );
+            self::fail('REGZELDOPL po 31. 12. 2026 musí skončit chybou.');
+        } catch (RegzelValidationException $exception) {
+            self::assertSame('regzel_supplemental_discontinued', $exception->validationCode);
+        }
     }
 
     public function testRequiresVerifiedMatchingObligationAndTenant(): void

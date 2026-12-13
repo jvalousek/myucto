@@ -10,9 +10,72 @@
 @custom-variant lg (@container workspace (width >= 64rem));
 @custom-variant xl (@container workspace (width >= 80rem));
 @custom-variant 2xl (@container workspace (width >= 96rem));
+/* Telefonní varianty se řídí šířkou OKNA PROHLÍŽEČE, ne panelu: stránky běží v panelech
+   (iframe), kde by media dotaz měřil panel a úzký panel na desktopu by dostal telefonní
+   vzhled. Atribut data-phone / data-phone-sm nastavuje composables/useIsPhone.ts. */
+@custom-variant max-md (&:where([data-phone], [data-phone] *));
+@custom-variant max-sm (&:where([data-phone-sm], [data-phone-sm] *));
 
 html {
   scrollbar-gutter: stable;
+}
+
+html.workspace-shell {
+  scrollbar-gutter: auto;
+}
+
+main.workspace-main-single {
+  padding-bottom: 0;
+}
+
+main.workspace-main-single:has(> .workspace-host:only-child) {
+  padding-top: 0;
+}
+
+/* Host ruší přesně vodorovné odsazení `<main>` v AppLayout (`px-4 sm:px-8`),
+   jinak by rám přetekl okno a obsah v něm byl širší než telefon. */
+main.workspace-main-single > .workspace-host {
+  margin-inline: -1rem;
+}
+
+@container workspace (width >= 40rem) {
+  main.workspace-main-single > .workspace-host {
+    margin-inline: -2rem;
+  }
+}
+
+/* Okno bez firmy (prvotní nastavení) se nevykresluje v iframu, ale přímo
+   v panelu. Okraje, které jednopanelový host ruší, mu proto vrací stejně
+   jako `body.workspace-window-single #app` uvnitř rámu. */
+main.workspace-main-single .workspace-inline-window {
+  padding-inline: 1rem;
+  padding-bottom: 1.5rem;
+}
+
+main.workspace-main-single:has(> .workspace-host:only-child) .workspace-inline-window {
+  padding-top: 1.5rem;
+}
+
+@container workspace (width >= 40rem) {
+  main.workspace-main-single .workspace-inline-window {
+    padding-inline: 2rem;
+  }
+}
+
+html.workspace-window-frame {
+  scrollbar-gutter: auto;
+  scrollbar-color: var(--color-neutral-300) var(--color-neutral-50);
+  scrollbar-width: thin;
+}
+
+@media (width >= 48rem) {
+  html.workspace-window-frame:has(.overflow-auto.scrollbar-slim > table) {
+    scrollbar-width: none;
+  }
+
+  html.workspace-window-frame:has(.overflow-auto.scrollbar-slim > table)::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 body {
@@ -113,15 +176,35 @@ input[type="file"].form-input::file-selector-button {
 
   /* ─── Semantic (pastel) ─── */
   --color-success-50:  #ECF6F0;
+  --color-success-100: #D6EDDF;
+  --color-success-200: #B3DCC3;
+  --color-success-300: #8BC9A3;
+  --color-success-400: #6BBB8D;
   --color-success-500: #4CAF7A;   /* soft sage */
   --color-success-600: #3B9665;   /* primary „go/potvrdit" button (Vystavit, Zaplaceno…) */
   --color-success-700: #2E7B53;   /* hover plného success tlačítka */
+  --color-success-800: #245F41;
+  --color-success-900: #1A4530;
   --color-warning-50:  #FDF6E9;
+  --color-warning-100: #FAEACB;
+  --color-warning-200: #F4D79E;
+  --color-warning-300: #EEC077;
+  --color-warning-400: #EBB15E;
   --color-warning-500: #E8A547;   /* soft amber */
   --color-warning-600: #C68A30;
+  --color-warning-700: #95661E;   /* text varování */
+  --color-warning-800: #765017;
+  --color-warning-900: #573B11;
   --color-danger-50:   #FBEDED;
+  --color-danger-100:  #F7DADA;
+  --color-danger-200:  #EFBDBD;
+  --color-danger-300:  #E39595;
+  --color-danger-400:  #DA7676;
   --color-danger-500:  #D45B5B;   /* soft coral */
   --color-danger-600:  #B84545;
+  --color-danger-700:  #9C3535;   /* text chyby */
+  --color-danger-800:  #7E2A2A;
+  --color-danger-900:  #5E2020;
 
   /* ─── Status badges (faktury) ─── */
   --color-status-draft-bg:     #F4F2F8;
@@ -138,11 +221,14 @@ input[type="file"].form-input::file-selector-button {
   --color-status-cancelled-fg: #A7A0BA;
 
   /* ─── Typografie ───
-     Self-hostované subsety, viz styles/fonts.css. Display řez (Instrument Serif)
-     je záměrně jen pro H1 stránek a hero čísla — v tabulkách a formulářích nikdy. */
+     Self-hostované subsety, viz styles/fonts.css. Utilita `font-mono` u částek a čísel
+     dokladů vede na Geist Mono bez znaků mezer: číslice (s přeškrtnutou nulou) mají
+     stejnou šířku pod sebou, ale mezeru mezi trojicemi vykreslí proporcionální Geist,
+     takže není široká jako celá číslice. Úplný řez nese kód přes --font-code. */
   --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
-  --font-display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --font-mono: "Geist Mono Num", "Geist", ui-monospace, "SF Mono", Consolas, monospace;
+  --font-code: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --font-display: var(--font-sans);
 
   --radius-sm: 5px;
   --radius-md: 7px;
@@ -212,6 +298,28 @@ input[type="file"].form-input::file-selector-button {
   --color-success-500: #56A98A;   /* border Upravit */
   --color-success-600: #46A074;   /* text + ikona Upravit (a ostatní success text) */
   --color-success-700: #2A6446;   /* hover bg tint */
+  /* Škály stavů v dark: tinty (100-200) tmavé, okraje (300-400) tlumené,
+     text (700-900, u success 800-900) zesvětlený, jinak by byl na tmavém nečitelný. */
+  --color-success-100: #1C3426;
+  --color-success-200: #244531;
+  --color-success-300: #336B4C;
+  --color-success-400: #3F8A62;
+  --color-success-800: #8FD1AE;
+  --color-success-900: #B8E3CA;
+  --color-warning-100: #3A2D15;
+  --color-warning-200: #4D3B18;
+  --color-warning-300: #7A5D22;
+  --color-warning-400: #B88A3A;
+  --color-warning-700: #E2AE5C;
+  --color-warning-800: #EBC27F;
+  --color-warning-900: #F3D8A8;
+  --color-danger-100:  #3A1D1D;
+  --color-danger-200:  #4E2525;
+  --color-danger-300:  #7A3838;
+  --color-danger-400:  #B05050;
+  --color-danger-700:  #E58A8A;
+  --color-danger-800:  #F0A8A8;
+  --color-danger-900:  #F7CACA;
   --color-accent-50:  #122231;
   /* accent-100 (soft pill bg — badge Proforma) — bez tohoto override by zůstal
      světlý #D7E8F6 a v dark módu zářil. Laděno k ostatním -50 stavům. */
@@ -253,6 +361,12 @@ input[type="file"].form-input::file-selector-button {
  *
  * Accent tečky sekcí (-400/-500/-600) jsou dost syté, aby na tmavém podkladu
  * držely čitelnost — ty se schválně nepřepisují. */
+/* „.cz" ve slovní značce MyÚčto.cz má barvu amber jako na webu myucto.cz. Na světlé
+   ploše je o stupeň tmavší, aby byl čitelný; v tmavé liště a v dark režimu plný amber. */
+.brand-tld { color: #D97706; font-weight: 400; }
+.dark .brand-tld,
+.nav-inverted .brand-tld { color: #F59E0B; }
+
 .nav-inverted {
   color-scheme: dark;
   /* Text, který si barvu nikde nenastavuje, dědí `color` z <body> — a to je
@@ -290,6 +404,7 @@ input[type="file"].form-input::file-selector-button {
   --color-warning-100: #3D3013;
   --color-warning-700: #E7B968;
   --color-danger-50:  #34191C;
+  --color-danger-700: #EE9A9A;
   --color-accent-50:  #172B3D;
   --color-accent-100: #1C3A52;
   --color-teal-50:    #12313A;
@@ -368,6 +483,44 @@ body::after {
 /* Vlastní obsah aplikace musí ležet nad atmosférou. */
 #app { position: relative; z-index: 1; }
 
+body.workspace-window-frame::before,
+body.workspace-window-frame::after {
+  display: none;
+}
+
+body.workspace-window-frame #app {
+  padding-bottom: 1rem;
+}
+
+/* Vystředěný dialog nesmí na nízkém displeji utéct z obrazovky: bez scrollu by šlo
+   k Uložit dojít jen přes zoom. Auto okraje středí jako items-center, ale při přetečení
+   začínají nahoře, takže zůstane dostupná i hlavička. Pravidlo drží všechny ruční
+   dialogy, hlídá ho dialogOverflowStructure.spec.ts. */
+.fixed.inset-0.flex.items-center.justify-center:not(.pointer-events-none) {
+  align-items: flex-start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.fixed.inset-0.flex.items-center.justify-center:not(.pointer-events-none) > * {
+  margin-block: auto;
+}
+
+body.workspace-window-single #app {
+  padding-top: 0;
+  padding-bottom: 1.5rem;
+  padding-inline: 1rem;
+}
+
+@media (width >= 40rem) {
+  body.workspace-window-single #app {
+    padding-inline: 2rem;
+  }
+}
+
+body.workspace-window-single-padded #app {
+  padding-top: 1.5rem;
+}
+
 @media (prefers-reduced-transparency: reduce) {
   body::after { display: none; }
 }
@@ -406,15 +559,15 @@ body::after {
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
 }
+:where(code, kbd, samp, pre) {
+  font-family: var(--font-code);
+}
 
-/* ═══════════════════════ DISPLAY ŘEZ ═══════════════════════
- * Instrument Serif má malý x-height a pod ~20 px se rozpadá — proto ho nosí jen
- * nadpisy stránek a hero čísla, nikdy ne tabulky, formuláře nebo popisky.
- *
- * H1 stylujeme globálně (mimo @layer, aby přebilo `font-semibold` z utilit):
- * v aplikaci je přes 140 nadpisů stránek a ručně jim třídu dopisovat by znamenalo
- * sáhnout do stovky souborů. font-weight musí být 400 — řez má jen jeden tah a
- * `font-semibold` by vyrobil ošklivý syntetický tučný text.
+/* ═══════════════════════ NADPISY ═══════════════════════
+ * Nadpisy stránek a hero čísla jsou v Geistu, řezu 500 s mírně staženým proložením.
+ * H1 stylujeme globálně (mimo @layer, aby přebilo utility z jednotlivých stránek):
+ * v aplikaci je přes 140 nadpisů a ručně jim třídu dopisovat by znamenalo sáhnout
+ * do stovky souborů.
  *
  * Opt-out je `class="font-sans"` na H1 — používá ho logo v hlavičce přihlašovacích
  * a veřejných stránek, kde H1 nese značku „MyÚčto.cz" a ta musí vypadat stejně
@@ -422,21 +575,16 @@ body::after {
 .font-display,
 h1:not(.font-sans) {
   font-family: var(--font-display);
-  font-weight: 400;
-  letter-spacing: -0.015em;
-  line-height: 1.15;
+  font-weight: 500;
+  letter-spacing: -0.022em;
+  line-height: 1.2;
 }
-/* Serif s malým x-heightem opticky ubere velikost — nejčastější `text-2xl`
-   nadpisy proto o kus zvětšíme, ať mají stejnou váhu jako dřív groteskem. */
-h1:where(.text-2xl) { font-size: 1.75rem; }
-h1:where(.text-xl) { font-size: 1.5rem; }
 
 /* Nadpisy detailů nesou vedle názvu i odznaky stavu a akční tlačítka (číslo
-   faktury + „Vystaveno" + „Zaúčtováno" + …). Ty musí zůstat v groteskovém řezu —
-   `font-family` se dědí, takže by se serif propsal i do 11px pilulek, kde se
-   rozpadá. Poznáme je podle zaoblení (každý odznak i tlačítko má `rounded*`). */
+   faktury + „Vystaveno" + „Zaúčtováno" + …); stažené proložení nadpisu do nich
+   nepatří. Poznáme je podle zaoblení (každý odznak i tlačítko má `rounded*`). */
 h1 :where(.badge, button, [class*="rounded"]) {
-  font-family: var(--font-sans);
+  font-weight: 500;
   letter-spacing: normal;
 }
 
@@ -654,11 +802,39 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover { opacity: 1; }
     background-color: var(--color-neutral-50);
     z-index: 2;
   }
+  /*
+   * Lepivá buňka musí být neprůhledná, jinak pod ní při posunu prosvítají
+   * odjeté buňky. Barva řádku ale bývá poloprůhledná (zebra, hover, aktivní
+   * řádek, row-flash, utility typu bg-danger-50/40), takže samotné
+   * `inherit` nestačí. Skládáme proto dvě vrstvy:
+   *   1. background-image = neprůhledný podklad plochy (kreslí se nad
+   *      zděděnou barvou buňky, ta je tím schovaná),
+   *   2. ::after = zděděná barva řádku přes podklad.
+   * Buňka je sticky se z-indexem, tedy vlastní kontext vrstvení, takže
+   * ::after se z-index:-1 leží nad jejím pozadím a pod obsahem.
+   * Barvu dál určuje řádek (stavové tinty, utility na <tr>), tady se jen
+   * vrství. box-shadow: inherit přenese na ::after i lištu aktivního řádku,
+   * jinak by ji neprůhledná barva řádku (hover:bg-neutral-50) zakryla.
+   * ::after, ne ::before: ::before buňky patří popisku sloupce
+   * (`.column-labels td[data-column-label]::before`).
+   * Stránka sem nepřidává vlastní pozadí první buňky (scoped styl mimo vrstvu
+   * by podklad i tint přebil); hlídá to stickyFirstColumn.spec.ts.
+   */
   .table-sticky-first tbody td:first-child {
     background-color: inherit;
+    background-image: linear-gradient(var(--color-surface), var(--color-surface));
     z-index: 1;
   }
-  /* Default bg pro řádky aby td:first-child{bg:inherit} nebyl průhledný.
+  .table-sticky-first tbody td:first-child::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background-color: inherit;
+    box-shadow: inherit;
+    pointer-events: none;
+  }
+  /* Default bg pro řádky (liché řádky bez zebry).
      :where() drží specificitu na 0, takže Tailwind utility (bg-warning-50,
      hover:bg-neutral-50, …) na <tr> stále vyhrávají. */
   :where(.table-sticky-first tbody tr) {
@@ -696,10 +872,389 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover { opacity: 1; }
 
   /* F5: kompaktní hustota tabulek. Přebíjí Tailwind utility py-* na buňkách —
      jediná neinvazivní cesta bez refactoru všech <td> (upstream merge). */
-  .tbl-compact :where(th, td) {
-    padding-top: 0.3rem !important;
-    padding-bottom: 0.3rem !important;
+  .tbl-comfortable > :is(thead, tbody, tfoot) > tr:not(.table-detail-row) > :is(th, td) {
+    padding-top: 0.75rem !important;
+    padding-bottom: 0.75rem !important;
+  }
+  .tbl-compact > :is(thead, tbody, tfoot) > tr:not(.table-detail-row) > :is(th, td) {
+    padding-top: 0.2rem !important;
+    padding-bottom: 0.2rem !important;
     font-size: 0.8125rem;
+    line-height: 1.25;
+  }
+
+  /* Rozbalený detail (colspan přes celý řádek) nesmí určovat šířku tabulky:
+     tabulka je `w-max`, takže široký obsah detailu ji roztáhl a seznam se
+     začal posouvat, i když žádný sloupec tak široký nebyl. Procentní min-width
+     se do vnitřní šířky buňky nepočítá — detail jen vyplní šířku řádků. */
+  .singleline-list-table > tbody > tr.table-detail-row > td > * {
+    width: 0;
+    min-width: 100%;
+  }
+
+  @media (min-width: 768px) {
+    .singleline-list-table:not(.multirow-table) > thead > tr > th,
+    .singleline-list-table:not(.multirow-table) > tbody > tr:not(.table-detail-row) > td {
+      white-space: nowrap;
+    }
+    .singleline-list-table:not(.multirow-table) > thead > tr > th span {
+      white-space: nowrap;
+    }
+    .singleline-list-table:not(.multirow-table) > thead > tr > th:first-child,
+    .singleline-list-table:not(.multirow-table) > tbody > tr:not(.table-detail-row) > td:first-child {
+      width: 4rem;
+      min-width: 4rem;
+      max-width: 4rem;
+    }
+    /* První sloupec jen se šipkou rozbalení (kliká se na celý řádek), bez
+       zaškrtávátka a úchytu: úzký žlábek místo 4rem. */
+    .singleline-list-table.list-gutter-mini:not(.multirow-table) > thead > tr > th:first-child,
+    .singleline-list-table.list-gutter-mini:not(.multirow-table) > tbody > tr:not(.table-detail-row) > td:first-child {
+      width: 1.75rem;
+      min-width: 1.75rem;
+      max-width: 1.75rem;
+      padding-left: 0.5rem !important;
+      padding-right: 0.25rem !important;
+      text-align: center;
+    }
+    .singleline-list-table:not(.multirow-table) > tbody > tr:not(.table-detail-row) > td.wrap-cell {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      min-width: 16rem;
+    }
+    /* Buňka tabulky max-width ignoruje, strop volného místa (useAdaptiveTableRows,
+       data-adaptive-max) proto nese text uvnitř. */
+    .singleline-list-table:not(.multirow-table) > tbody > tr:not(.table-detail-row) > td.wrap-cell:has(> .adaptive-text-cap) {
+      min-width: 14rem;
+    }
+    .singleline-list-table:not(.adaptive-table) > tbody > tr:not(.table-detail-row) > td.wrap-cell .adaptive-text-cap {
+      max-width: calc(var(--adaptive-text-max, 100vw) - 1.5rem);
+    }
+  }
+
+  @media (min-width: 768px) {
+    .multirow-table,
+    .multirow-table > thead,
+    .multirow-table > tbody {
+      display: block;
+      width: 100%;
+    }
+    .multirow-table > thead > tr,
+    .multirow-table > tbody > tr:not(.table-detail-row) {
+      display: grid;
+      position: relative;
+      padding-left: 2.75rem;
+      min-height: 3.75rem;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .multirow-table > thead > tr > th,
+    .multirow-table > tbody > tr:not(.table-detail-row) > td {
+      min-width: 0;
+      text-align: left !important;
+      border-right: 1px solid color-mix(in oklab, var(--color-neutral-200) 55%, transparent);
+      padding: 0.3rem 0.65rem !important;
+      line-height: 1.25;
+      align-self: center;
+    }
+    .multirow-table > thead > tr > th {
+      background-color: var(--color-neutral-50);
+      border-bottom: 1px solid var(--color-neutral-200);
+      align-self: stretch;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .multirow-table > tbody > tr:not(.table-detail-row) {
+      border-bottom: 1px solid var(--color-neutral-200);
+    }
+    .multirow-table > tbody > tr:not(.table-detail-row) > td.wrap-cell {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .multirow-table > thead > tr > th.wrap-cell,
+    .multirow-table > tbody > tr:not(.table-detail-row) > td.wrap-cell {
+      grid-column: span 2;
+    }
+    .multirow-table > tbody > tr:not(.table-detail-row) > td.clip-cell {
+      overflow: hidden;
+    }
+    .multirow-table > thead > tr > :nth-last-child(2):not(:first-child),
+    .multirow-table > tbody > tr:not(.table-detail-row) > :nth-last-child(2):not(:first-child) {
+      border-right: 0;
+    }
+    .multirow-table > thead > tr > :first-child,
+    .multirow-table > tbody > tr:not(.table-detail-row) > :first-child {
+      position: absolute !important;
+      left: 0;
+      top: 0;
+      width: 2.75rem;
+      height: 1.75rem;
+      padding: 0 !important;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-right: 1px solid var(--color-neutral-200);
+    }
+    .multirow-table > tbody > tr:not(.table-detail-row) > td:first-child > div {
+      justify-content: flex-start;
+    }
+    .multirow-table > thead > tr > :last-child,
+    .multirow-table > tbody > tr:not(.table-detail-row) > :last-child {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 2.75rem !important;
+      height: 1.75rem;
+      padding: 0 !important;
+      text-align: center !important;
+      border-left: 0;
+      border-right: 0;
+    }
+    .multirow-table > tbody > tr:not(.table-detail-row) > td:not(:first-child) {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .multirow-table > tbody > tr.table-detail-row,
+    .multirow-table > tbody > tr.table-detail-row > td {
+      display: block;
+      width: 100%;
+    }
+  }
+  @media (min-width: 1200px) {
+    .multirow-table > thead > tr,
+    .multirow-table > tbody > tr:not(.table-detail-row) {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 1360px) {
+    .multirow-table > thead > tr,
+    .multirow-table > tbody > tr:not(.table-detail-row) {
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 1800px) {
+    .multirow-table > thead > tr,
+    .multirow-table > tbody > tr:not(.table-detail-row) {
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 1900px) {
+    .purchase-multirow-table > thead > tr,
+    .purchase-multirow-table > tbody > tr:not(.table-detail-row) {
+      grid-template-columns: repeat(9, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 768px) {
+    .singleline-list-table.adaptive-table,
+    .adaptive-table > thead,
+    .adaptive-table > tbody {
+      display: block;
+      width: 100% !important;
+    }
+    /* Šířku levého žlábku nastavuje useAdaptiveTableRows podle obsahu první
+       buňky (úchyt se zaškrtávátkem, jen zaškrtávátko, jen šipka rozbalení)
+       a ze stejné hodnoty počítá rozvržení sloupců. Tady je jen výchozí. */
+    .adaptive-table {
+      --adaptive-gutter: 2.75rem;
+    }
+    .adaptive-table > thead > tr,
+    .adaptive-table > tbody > tr:not(.table-detail-row) {
+      display: flex;
+      flex-wrap: wrap;
+      position: relative;
+      padding-left: var(--adaptive-gutter);
+      min-height: 3.75rem;
+    }
+    .singleline-list-table.adaptive-table > thead > tr > th,
+    .singleline-list-table.adaptive-table > tbody > tr:not(.table-detail-row) > td {
+      flex-grow: 1;
+      flex-shrink: 0;
+      min-width: 0 !important;
+      max-width: none !important;
+      width: auto !important;
+      padding: 0.4rem 0.65rem !important;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      border-right: 0;
+    }
+    .adaptive-table > thead > tr > th {
+      background-color: var(--color-neutral-50);
+      border-bottom: 0;
+    }
+    .adaptive-table > thead > tr {
+      gap: 0.15rem 0.5rem;
+      min-height: 0;
+      padding-top: 0.35rem;
+      padding-bottom: 0.35rem;
+    }
+    .singleline-list-table.adaptive-table.column-labels > thead > tr > th:not(:first-child):not(:last-child) {
+      flex: 0 0 auto !important;
+      padding: 0.3rem 0.45rem !important;
+      border-radius: 0.35rem;
+    }
+    .adaptive-table:not(.column-labels) > thead > tr {
+      gap: 0;
+      padding-top: 0;
+      padding-bottom: 0;
+    }
+    .adaptive-table > thead > tr > th:not(:first-child):not(:last-child):hover {
+      background-color: var(--color-neutral-100);
+    }
+    .adaptive-table > tbody > tr:not(.table-detail-row) {
+      margin-bottom: 0.35rem;
+      padding-top: 0.25rem;
+      padding-bottom: 0.25rem;
+      border-bottom: 1px solid var(--color-neutral-200);
+    }
+    .column-labels > tbody > tr:not(.table-detail-row) > td[data-column-label]::before {
+      content: attr(data-column-label);
+      display: block !important;
+      position: static;
+      inset: auto;
+      width: auto;
+      height: auto;
+      background: none;
+      opacity: 1;
+      margin-bottom: 0.2rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-sans);
+      font-size: 0.625rem;
+      font-weight: 500;
+      line-height: 1.35;
+      letter-spacing: 0.025em;
+      text-transform: uppercase;
+      color: var(--color-neutral-500);
+    }
+    .adaptive-table > tbody > tr:not(.table-detail-row) > td[data-adaptive-secondary]:not([data-custom-color="true"]) {
+      background-color: color-mix(in oklab, var(--color-neutral-100) 35%, transparent);
+    }
+    .adaptive-table > tbody > tr:not(.table-detail-row) > td[data-adaptive-secondary] {
+      border-top: 1px solid var(--color-neutral-100);
+      text-align: left !important;
+    }
+    .column-labels > tbody > tr:not(.table-detail-row) > td[data-column-label][data-custom-color="true"]::before {
+      color: inherit;
+      opacity: 0.7;
+    }
+    .singleline-list-table .adaptive-primary-text {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      max-width: 20rem;
+    }
+    .singleline-list-table.adaptive-table .adaptive-primary-text {
+      display: block;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      max-width: none;
+    }
+    .singleline-list-table.adaptive-table > thead > tr > :first-child,
+    .singleline-list-table.adaptive-table > tbody > tr:not(.table-detail-row) > :first-child,
+    .singleline-list-table.adaptive-table > thead > tr > :last-child,
+    .singleline-list-table.adaptive-table > tbody > tr:not(.table-detail-row) > :last-child {
+      position: absolute !important;
+      left: 0;
+      width: var(--adaptive-gutter) !important;
+      min-width: 0;
+      height: 1.875rem;
+      padding: 0 !important;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .adaptive-table > thead > tr > :first-child,
+    .adaptive-table > tbody > tr:not(.table-detail-row) > :first-child {
+      top: 0;
+    }
+    .adaptive-table > thead > tr > :last-child,
+    .adaptive-table > tbody > tr:not(.table-detail-row) > :last-child {
+      bottom: 0;
+    }
+    /* Žlábek se šipkou rozbalení lícuje s hodnotou prvního řádku buněk, ne s horní
+       hranou řádku: posun = odsazení řádku + odsazení buňky + výška popisku sloupce. */
+    .adaptive-table.list-gutter-first-line {
+      --gutter-row-pt: 0.25rem;
+      --gutter-cell-pt: 0.4rem;
+      --gutter-label: 0rem;
+      --gutter-line: 1.25rem;
+    }
+    .adaptive-table.list-gutter-first-line.column-labels { --gutter-label: 1.04375rem; }
+    .adaptive-table.list-gutter-first-line.tbl-comfortable { --gutter-row-pt: 0.35rem; --gutter-cell-pt: 0.6rem; }
+    .adaptive-table.list-gutter-first-line.tbl-compact { --gutter-row-pt: 0rem; --gutter-cell-pt: 0.2rem; --gutter-line: 1.015625rem; }
+    .adaptive-table.list-gutter-first-line.tbl-compact.column-labels { --gutter-label: 0.84375rem; }
+    .singleline-list-table.adaptive-table.list-gutter-first-line > tbody > tr:not(.table-detail-row) > :first-child {
+      top: calc(var(--gutter-row-pt) + var(--gutter-cell-pt) + var(--gutter-label));
+      height: var(--gutter-line);
+    }
+    .adaptive-table > tbody > tr.table-detail-row,
+    .adaptive-table > tbody > tr.table-detail-row > td {
+      display: block;
+      width: 100%;
+    }
+    :is(.adaptive-table, .multirow-table).tbl-comfortable > tbody > tr:not(.table-detail-row) {
+      min-height: 4.5rem;
+      padding-top: 0.35rem;
+      padding-bottom: 0.35rem;
+      margin-bottom: 0.5rem;
+    }
+    :is(.adaptive-table, .multirow-table).tbl-compact > tbody > tr:not(.table-detail-row) {
+      min-height: 3.5rem;
+      padding-top: 0;
+      padding-bottom: 0;
+      margin-bottom: 0.15rem;
+    }
+    .singleline-list-table.adaptive-table.list-stacked-controls > tbody > tr:not(.table-detail-row) {
+      min-height: 3.375rem;
+      padding-top: 0;
+      padding-bottom: 0;
+    }
+    .singleline-list-table.adaptive-table.list-stacked-controls > tbody > tr:not(.table-detail-row) > :last-child {
+      top: clamp(1.875rem, var(--adaptive-expand-top, 1.875rem), calc(100% - 1.5rem));
+      bottom: auto;
+      height: 1.5rem;
+    }
+    .singleline-list-table:is(.adaptive-table, .multirow-table).tbl-comfortable > tbody > tr:not(.table-detail-row) > td:not(:first-child):not(:last-child) {
+      padding-top: 0.6rem !important;
+      padding-bottom: 0.6rem !important;
+    }
+    .singleline-list-table:is(.adaptive-table, .multirow-table).tbl-compact > tbody > tr:not(.table-detail-row) > td:not(:first-child):not(:last-child) {
+      padding-top: 0.2rem !important;
+      padding-bottom: 0.2rem !important;
+    }
+    .singleline-list-table.adaptive-table.tbl-compact > thead > tr > th:not(:first-child):not(:last-child) {
+      padding-top: 0.15rem !important;
+      padding-bottom: 0.15rem !important;
+    }
+    :is(.adaptive-table, .multirow-table).tbl-compact > thead {
+      margin-bottom: 0.35rem;
+    }
+    .tbl-compact.column-labels > tbody > tr:not(.table-detail-row) > td[data-column-label]::before {
+      margin-bottom: 0;
+    }
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .pointer-fine-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .pointer-fine-hidden:focus-within {
+      position: static;
+      width: auto;
+      height: auto;
+      overflow: visible;
+      clip-path: none;
+    }
   }
 
   /*
@@ -814,6 +1369,9 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover { opacity: 1; }
    */
   tr.row-flagged > :where(td, th):first-child {
     box-shadow: inset 2px 0 0 var(--color-danger-500);
+  }
+  .adaptive-table tr.row-flagged > :where(td, th):first-child {
+    box-shadow: none;
   }
 
   /*
@@ -1108,4 +1666,21 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .field-flash { animation-duration: 1ms; box-shadow: 0 0 0 3px rgb(245 158 11 / 0.55); }
+}
+
+/* iOS přiblíží stránku při psaní do pole s písmem pod 16 px. Jen telefon (data-phone). */
+[data-phone] input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']),
+[data-phone] select,
+[data-phone] textarea {
+  font-size: 16px;
+}
+
+/* Nabídka akcí zespodu na telefonu (ActionBar): položky na palec. */
+.phone-action-sheet :is(a, button) {
+  min-height: 3rem;
+}
+
+/* Select s pevnou minimální šířkou nesmí na telefonu přetéct mimo obrazovku (panel se do strany neposouvá). */
+[data-phone] select {
+  max-width: 100%;
 }

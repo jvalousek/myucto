@@ -32,7 +32,8 @@ use Slim\Psr7\Factory\ResponseFactory;
  *     přihlašovací tok včetně passkeys a MFA step-upu; kdyby chyběl jeden
  *     krok, uživatel s povinným MFA by uvízl na půl cesty.
  *  3. **Mazání (DELETE)** — jediná cesta ven vlastními silami. Zápis, který
- *     místo UVOLŇUJE, nesmí blokovat pravidlo o nedostatku místa.
+ *     místo UVOLŇUJE, nesmí blokovat pravidlo o nedostatku místa. Stejně tak
+ *     zrušení běžícího balíčku podkladů, který by jinak dál zapisoval ZIP.
  *  4. **Objednání většího prostoru** — druhá cesta ven. Zamknout zákazníkovi
  *     i tlačítko „chci víc místa" znamená, že se odemknout nedá vůbec.
  *  5. **Odeslání exportu** — zákazník musí mít možnost data dostat ven.
@@ -72,6 +73,7 @@ final class StorageQuotaReadOnlyMiddleware implements MiddlewareInterface
      */
     private const AUTH_PATHS = [
         '/api/auth/login',
+        '/api/auth/password-token',
         '/api/auth/logout',
         '/api/auth/webauthn/login/options',
         '/api/auth/webauthn/login/verify',
@@ -80,6 +82,7 @@ final class StorageQuotaReadOnlyMiddleware implements MiddlewareInterface
         '/api/auth/domain-login/exchange',
         '/api/auth/mfa/step-up/totp',
         '/api/auth/mfa/step-up/recovery',
+        '/api/auth/oidc/apple/callback',
     ];
 
     /**
@@ -101,7 +104,12 @@ final class StorageQuotaReadOnlyMiddleware implements MiddlewareInterface
         '/api/license/tier/quote',
         '/api/license/payroll',
         '/api/license/payroll/quote',
+        '/api/license/performance',
+        '/api/license/performance/quote',
+        '/api/license/period',
+        '/api/license/period/quote',
         '/api/license/change-status',
+        '/api/license/refresh',
         '/api/license/activate',
         // Export instance — jediná cesta, jak zákazník dostane data ven.
         '/api/admin/instance-export/start',
@@ -169,7 +177,11 @@ final class StorageQuotaReadOnlyMiddleware implements MiddlewareInterface
             return true;
         }
 
-        if ($method === 'POST' && (in_array($path, ['/api/catalog/products/batch', '/api/catalog/prices/batch', '/api/stock/items/quote'], true)
+        if (in_array($path, ['/mcp', '/oauth/token', '/oauth/register', '/oauth/authorize'], true)) {
+            return true;
+        }
+
+        if ($method === 'POST' && (in_array($path, ['/api/catalog/products/batch', '/api/catalog/prices/batch', '/api/stock/items/quote', '/api/dashboard-widgets/query', '/api/tax/eet-off/projection'], true)
             || preg_match('#^/api/stock/items/[0-9]+/neighbors$#', $path) === 1
             || preg_match('#^/api/stock/intrastat/(preview|export)$#', $path) === 1)) {
             return true;
@@ -182,6 +194,11 @@ final class StorageQuotaReadOnlyMiddleware implements MiddlewareInterface
 
         // Mazání UVOLŇUJE místo — je to jediná cesta ven vlastními silami.
         if ($method === 'DELETE') {
+            return true;
+        }
+
+        // Zrušení běžícího balíčku podkladů zastaví zápis ZIPu, který by místo dál zabíral.
+        if ($method === 'POST' && preg_match('#^/api/accounting/reports/journal/document-package/jobs/[0-9]+/cancel$#', $path) === 1) {
             return true;
         }
 

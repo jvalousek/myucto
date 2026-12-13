@@ -6,6 +6,7 @@ namespace MyInvoice\Tests\Unit\Payroll\Posting;
 
 use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
 use MyInvoice\Service\Payroll\Posting\PayrollPostingLineBuilder;
+use MyInvoice\Service\Payroll\Travel\BusinessTripMaterializer;
 use PHPUnit\Framework\TestCase;
 
 final class PayrollPostingLineBuilderTest extends TestCase
@@ -75,6 +76,94 @@ final class PayrollPostingLineBuilderTest extends TestCase
             ],
             $gross,
         ));
+    }
+
+    /**
+     * Odměna za výkon funkce jednatele, který není společníkem, jde proti 331
+     * (523/331), u společníka (příznak vztahu) zůstává 523/366. Platí jen se
+     * zmrazenou předkontací; bez ní zápis jako dřív (523/366 pro všechny, viz
+     * testKeepsDirectorEmploymentPartnerIncomeAndOfficeRewardSeparate).
+     */
+    public function testStatutoryBodyWithoutPartnerShareIsPostedAgainstEmployeePayable(): void
+    {
+        $accounts = PayrollAccountingDefaults::codes()
+            + ['statutory_nonpartner_gross_credit' => '331'];
+        $preview = $this->builder->build($this->snapshot(), $this->calculatedResult(), $this->statutorySets(), $accounts);
+        self::assertSame(
+            [['523', 300_000], ['331', -300_000]],
+            $this->grossOf($preview->targetAllocations, 103),
+        );
+        self::assertSame(
+            ['331|credit' => 400_000, '366|credit' => 200_000],
+            array_intersect_key($this->lineMap($preview->lines), ['331|credit' => 0, '366|credit' => 0]),
+        );
+
+        $snapshot = $this->snapshot();
+        $snapshot['people'][0]['employments'][2]['employment']['statutory_partner'] = true;
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $partner = $this->builder->build($snapshot, $result, $this->statutorySets(), $accounts);
+        self::assertSame(
+            [['523', 300_000], ['366', -300_000]],
+            $this->grossOf($partner->targetAllocations, 103),
+        );
+
+        $legacy = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $this->statutorySets(),
+            PayrollAccountingDefaults::codes(),
+        );
+        self::assertSame(
+            [['523', 300_000], ['366', -300_000]],
+            $this->grossOf($legacy->targetAllocations, 103),
+            'Snímek bez předkontace (nenastavená se nezmrazí) = dosavadní zápis.',
+        );
+    }
+
+    /**
+     * Dvojice společníků a jednatelů ve formě single, souhrnně i po zaměstnancích:
+     * 522/366 předpis, 366/336 pojistné, 366/342 daň, 523/366 odměna jednatele
+     * společníka, 366/365 zápočet čisté mzdy na účet společníka.
+     */
+    public function testPartnerPostingPairsInSingleForm(): void
+    {
+        $snapshot = $this->snapshotWithSettlementRule();
+        $snapshot['people'][0]['employments'][2]['employment']['statutory_partner'] = true;
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $accounts = PayrollAccountingDefaults::codes()
+            + ['statutory_nonpartner_gross_credit' => '331'];
+        $preview = $this->builder->build($snapshot, $result, $this->statutorySets(), $accounts);
+
+        foreach ([null, \MyInvoice\Service\Payroll\Posting\PayrollPostingEmployees::fromSnapshot($snapshot)] as $employees) {
+            $lines = $this->builder->singleEntryLines($preview->targetAllocations, [], $employees);
+            self::assertNotNull($lines);
+            $this->assertValidPairsWithTheSameTotals($preview->lines, $lines);
+            $pairs = [];
+            for ($i = 0; $i < count($lines); $i += 2) {
+                $pairs[$lines[$i]['account_code'] . '/' . $lines[$i + 1]['account_code']] = true;
+            }
+            foreach (['522/366', '523/366', '366/336.100', '366/336.200', '366/342.100', '366/365.100'] as $expected) {
+                self::assertArrayHasKey($expected, $pairs, $expected);
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string,mixed>> $allocations
+     * @return list<array{string,int}>
+     */
+    private function grossOf(array $allocations, int $employmentId): array
+    {
+        $result = [];
+        foreach ($allocations as $allocation) {
+            if (str_starts_with($allocation['allocation_key'], "gross:employment:{$employmentId}:")) {
+                $result[] = [$allocation['account_code'], $allocation['signed_minor']];
+            }
+        }
+
+        return $result;
     }
 
     public function testUsesTenantRelationAccountsAsSingleSourceOfDefaults(): void
@@ -299,6 +388,60 @@ final class PayrollPostingLineBuilderTest extends TestCase
         self::assertArrayNotHasKey('379.100|credit', $lineMap);
         self::assertArrayNotHasKey('379.200|credit', $lineMap);
         self::assertArrayNotHasKey('379.300|credit', $lineMap);
+    }
+
+    /**
+     * Paušál plátce mzdy (§ 270 odst. 2 o. s. ř.) se oprávněnému neposílá —
+     * plátce si ho odečte. Bez převodu zůstával na 379.200 a účet se žádnou
+     * platbou nevyrovnal: 50 Kč za každý měsíc s exekucí.
+     */
+    public function testEmployerFlatFeeMovesFromEnforcementLiabilityToRevenue(): void
+    {
+        $result = $this->calculatedResult();
+        $result['people'][0]['enforcement']['result']['employer_flat_fee_minor_units'] = 5_000;
+
+        $preview = $this->builder->build(
+            $this->snapshot(),
+            $result,
+            $this->statutorySets(),
+            PayrollAccountingDefaults::codes(),
+        );
+        $lineMap = $this->lineMap($preview->lines);
+
+        // Sraženo 50 Kč, celé je paušál: závazek vůči oprávněným je nula.
+        self::assertSame(5_000, $lineMap['379.200|credit']);
+        self::assertSame(5_000, $lineMap['379.200|debit']);
+        self::assertSame(5_000, $lineMap['648|credit']);
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+
+        // Obě strany 379.200 nesou touž analytiku oprávněného, výnos žádnou.
+        $centers = [];
+        foreach ($preview->lines as $line) {
+            $centers[$line['account_code'] . '|' . $line['side']] = $line['cost_center'] ?? null;
+        }
+        self::assertStringStartsWith('MZ-EX-', (string) $centers['379.200|credit']);
+        self::assertSame($centers['379.200|credit'], $centers['379.200|debit']);
+        self::assertNull($centers['648|credit']);
+    }
+
+    /** Revize zmrazená bez výnosového účtu se zaúčtuje byte-identicky jako dřív. */
+    public function testSnapshotWithoutFeeRevenueAccountKeepsTheFeeOnTheLiability(): void
+    {
+        $accounts = PayrollAccountingDefaults::codes();
+        unset($accounts['enforcement_fee_revenue_credit']);
+        $result = $this->calculatedResult();
+        $result['people'][0]['enforcement']['result']['employer_flat_fee_minor_units'] = 5_000;
+
+        $lineMap = $this->lineMap($this->builder->build(
+            $this->snapshot(),
+            $result,
+            $this->statutorySets(),
+            $accounts,
+        )->lines);
+
+        self::assertSame(5_000, $lineMap['379.200|credit']);
+        self::assertArrayNotHasKey('379.200|debit', $lineMap);
+        self::assertArrayNotHasKey('648|credit', $lineMap);
     }
 
     /** Nedopočítaný podklad se neúčtuje — schvalování hlídá jiná brána. */
@@ -714,6 +857,63 @@ final class PayrollPostingLineBuilderTest extends TestCase
         );
     }
 
+    /**
+     * Odpočet zálohy na pracovní cestu (§ 183 ZP) vyrovná pohledávku za
+     * zaměstnancem, na které záloha visí od výplaty z pokladny: MD 331 / D 335.
+     * Náklad cestovného zůstává v plné výši nároku a odpočet nesmí nést klíč
+     * `gross:`, jinak by ho reconciliace četla jako hrubou mzdu.
+     */
+    public function testTravelAdvanceOffsetClearsTheEmployeeReceivable(): void
+    {
+        [$snapshot, $result] = $this->travelRevision();
+        $snapshot['people'][0]['employments'][0]['inputs'][] = [
+            'id' => 4,
+            'amount_minor' => -30_000,
+            'component' => [
+                'code' => BusinessTripMaterializer::COMPONENT_ADVANCE,
+                'component_kind' => 'travel_reimbursement',
+                'accounting_debit_code' => null,
+                'accounting_credit_code' => null,
+            ],
+        ];
+        $result['people'][0]['employments'][0]['inputs'][] = [
+            'input_id' => 4,
+            'totals' => [
+                'source_amount_minor' => -30_000,
+                'cash_payable_minor' => -30_000,
+            ],
+            'accounting' => [
+                'debit_code' => null,
+                'credit_code' => null,
+                'amount_minor' => -30_000,
+            ],
+        ];
+        $result['people'][0]['employments'][0]['totals']['cash_payable_minor'] = 70_000;
+        $result['people'][0]['totals']['cash_payable_minor'] = 570_000;
+        $result['people'][0]['payable_after_enforcement_minor'] = 436_000;
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $sets = $this->statutorySets();
+        $sets['net_pay']['people'][0]['result_snapshot']['net_payable_minor_units'] = 441_000;
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $sets,
+            PayrollAccountingDefaults::codes(),
+        );
+        $lineMap = $this->lineMap($preview->lines);
+
+        self::assertSame(100_000, $lineMap['512|debit'], 'náklad cestovného zůstává celý');
+        self::assertSame(30_000, $lineMap['335|credit']);
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+        $advance = array_values(array_filter(
+            $preview->targetAllocations,
+            static fn (array $allocation): bool => $allocation['account_code'] === '335',
+        ));
+        self::assertCount(1, $advance);
+        self::assertStringStartsWith('travel-advance:', $advance[0]['allocation_key']);
+    }
+
     /** Vlastní předkontace složky přebíjí i účet cestovného. */
     public function testExplicitComponentPairBeatsTheTravelAccount(): void
     {
@@ -1068,6 +1268,34 @@ final class PayrollPostingLineBuilderTest extends TestCase
         )->lines);
 
         self::assertSame(50_000, $lineMap['342.100|credit'], 'obě daně pohromadě');
+        self::assertArrayNotHasKey('342.200|credit', $lineMap);
+    }
+
+    /**
+     * Od roku 2027 je daň ze samostatného základu podle § 6 odst. 4 ZDP
+     * zálohou (zák. č. 360/2025 Sb.), odvádí se se zálohami (§ 38hb) a patří na
+     * účet zálohové daně, ne na analytiku srážkové daně 342.200.
+     */
+    public function testSeparateBaseAdvance2027PostsToTheAdvanceAccount(): void
+    {
+        $sets = $this->statutorySets();
+        $person = &$sets['income_tax']['people'][0]['result_snapshot'];
+        $person['advance_tax']['tax_after_credits_minor_units'] = 40_000;
+        $person['withholding_tax_minor_units'] = 10_000;
+        $person['calculation_date'] = '2027-01-31';
+        $person['separate_base_regime'] = 'separate-advance';
+        $person['separate_base_income_minor_units'] = 66_600;
+        unset($person);
+
+        $lines = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $sets,
+            PayrollAccountingDefaults::codes(),
+        )->lines;
+        $lineMap = $this->lineMap($lines);
+
+        self::assertSame(50_000, $lineMap['342.100|credit'], 'záloha i záloha ze samostatného základu');
         self::assertArrayNotHasKey('342.200|credit', $lineMap);
     }
 
@@ -1748,6 +1976,531 @@ final class PayrollPostingLineBuilderTest extends TestCase
     }
 
     /**
+     * F3 (mzdy na firemní dimenze) je opt-in: bez vazby na firemní dimenzi
+     * a bez procentního rozpadu musí vyjít alokace i řádky BAJTOVĚ stejně
+     * jako před ní. Otisky jsou spočtené kódem před zavedením F3 — jakákoli
+     * změna tvaru alokací (nový klíč, jiné pořadí, jiný klíč seskupení) by
+     * zaúčtovanou revizi při opakovaném zaúčtování odmítla jiným otiskem.
+     */
+    public function testPostingWithoutCompanyDimensionsIsByteIdenticalToBeforeF3(): void
+    {
+        $plain = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+        $snapshot = $this->snapshotWithCostCentres();
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $withCostCentres = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame(
+            [
+                self::PRE_F3_PLAIN_TARGET_HASH,
+                self::PRE_F3_PLAIN_DELTA_HASH,
+                self::PRE_F3_COST_CENTRE_TARGET_HASH,
+                self::PRE_F3_COST_CENTRE_DELTA_HASH,
+            ],
+            [
+                $plain->targetHash,
+                $plain->deltaHash,
+                $withCostCentres->targetHash,
+                $withCostCentres->deltaHash,
+            ],
+        );
+    }
+
+    /**
+     * Tentýž otisk přes všechny cesty, které F3 přepojila na `addCostPair()`:
+     * cestovní náhrada (512), nedaňová část benefitu podle § 25 odst. 1
+     * písm. h) ZDP (528), příspěvek na spoření u rizikové práce (527),
+     * výslovná předkontace složky (528 / 366.523) a stavba proti předchozím
+     * alokacím (opravná dávka). Otisky spočtené kódem před F3.
+     */
+    public function testEveryCostPathWithoutCompanyDimensionsIsByteIdenticalToBeforeF3(): void
+    {
+        [$snapshot, $result] = $this->everyCostPathRevision(true);
+        $sets = $this->statutorySetsWithRelationships();
+        $target = $this->builder->build(
+            $snapshot,
+            $result,
+            $sets,
+            PayrollAccountingDefaults::codes(),
+        );
+        [$plainSnapshot, $plainResult] = $this->everyCostPathRevision(false);
+        $previous = $this->builder->build(
+            $plainSnapshot,
+            $plainResult,
+            $sets,
+            PayrollAccountingDefaults::codes(),
+        );
+        $correction = $this->builder->build(
+            $snapshot,
+            $result,
+            $sets,
+            PayrollAccountingDefaults::codes(),
+            $previous->targetAllocations,
+        );
+
+        self::assertSame(
+            [
+                self::PRE_F3_EVERY_PATH_TARGET_HASH,
+                self::PRE_F3_EVERY_PATH_DELTA_HASH,
+                self::PRE_F3_EVERY_PATH_CORRECTION_HASH,
+            ],
+            [$target->targetHash, $target->deltaHash, $correction->deltaHash],
+        );
+    }
+
+    /**
+     * Zaúčtování po zaměstnancích zmrazené ve snapshotu rozdělí náklad 524 na
+     * pracovní vztahy i bez středisek. Snapshot bez volby (souhrnně) dává dál
+     * byte-identické otisky jako dřív.
+     */
+    public function testPostingByEmployeeSplitsEmployerInsuranceOnlyWhenFrozen(): void
+    {
+        $snapshot = $this->snapshot();
+        $snapshot['employer'] = ['posting_granularity' => 'employee'];
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $byEmployee = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+        $keys = array_column($byEmployee->targetAllocations, 'allocation_key');
+        self::assertContains('employer-insurance:social:employment:101:debit', $keys);
+        self::assertContains('employer-insurance:health:employment:103:debit', $keys);
+        self::assertNotContains('employer-insurance:social:debit', $keys);
+
+        $summary = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+        self::assertSame(
+            [self::PRE_F3_PLAIN_TARGET_HASH, self::PRE_F3_PLAIN_DELTA_HASH],
+            [$summary->targetHash, $summary->deltaHash],
+        );
+        self::assertSame($this->lineTotals($summary->lines), $this->lineTotals($byEmployee->lines));
+    }
+
+    /**
+     * @param list<array<string,mixed>> $lines
+     * @return array<string,int> účet|strana => haléře
+     */
+    private function lineTotals(array $lines): array
+    {
+        $map = [];
+        foreach ($lines as $line) {
+            $key = $line['account_code'] . '|' . $line['side'];
+            $map[$key] = ($map[$key] ?? 0) + $line['amount_minor'];
+        }
+        ksort($map);
+
+        return $map;
+    }
+
+    private const PRE_F3_EVERY_PATH_TARGET_HASH = '5d0b8703cbcdef5c84af0b47f061a6c9a7109c4ea058f20b9069277e9666fb34';
+    private const PRE_F3_EVERY_PATH_DELTA_HASH = '07b9765b167129a27fc6c49f2877afc6f8fec1f86749b6513dc4786e5377c1cc';
+    private const PRE_F3_EVERY_PATH_CORRECTION_HASH = '9fd4870ad7ac306252552a65cd630916f5a80c71ca117e352d8c05ad40688d19';
+
+    /**
+     * Revize se všemi nákladovými cestami: 101 cestovné, 102 benefit v koši
+     * osvobození, 103 výslovná předkontace, k tomu rizikové spoření 101 a 103.
+     *
+     * @return array{array<string,mixed>,array<string,mixed>}
+     */
+    private function everyCostPathRevision(bool $withCostCentres): array
+    {
+        $snapshot = $withCostCentres ? $this->snapshotWithCostCentres() : $this->snapshot();
+        $snapshot['people'][0]['employments'][0]['inputs'][0]['component']['component_kind'] =
+            'travel_reimbursement';
+        $snapshot['people'][0]['employments'][1]['inputs'][0]['benefit_basket'] = 'non_cash_leisure';
+        $snapshot['people'][0]['employments'][1]['inputs'][0]['benefit_exempt_minor'] = 120_000;
+        $snapshot['people'][0]['employments'][1]['inputs'][0]['benefit_taxable_minor'] = 80_000;
+        $snapshot['people'][0]['employments'][2]['inputs'][0]['component']['accounting_debit_code'] = '528';
+        $snapshot['people'][0]['employments'][2]['inputs'][0]['component']['accounting_credit_code'] = '366.523';
+        $result = $this->calculatedResult();
+        $result['people'][0]['employments'][2]['inputs'][0]['accounting'] = [
+            'debit_code' => '528',
+            'credit_code' => '366.523',
+            'amount_minor' => 300_000,
+        ];
+        $result['statutory']['risky_savings_period_start'] = '2026-06-01';
+        $result['statutory']['risky_savings'] = [
+            $this->riskySavingsRow(101, 4_000),
+            $this->riskySavingsRow(103, 2_001),
+        ];
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        return [$snapshot, $result];
+    }
+
+    private const PRE_F3_PLAIN_TARGET_HASH = '83f9879b7d1982ffa5879edad388eb311cdf07cec6963a5601557080395d4440';
+    private const PRE_F3_PLAIN_DELTA_HASH = 'a85dc49650d9ab963b062fe9b74c6ec86685e7a2fffc4d6da68276a65ba96b89';
+    private const PRE_F3_COST_CENTRE_TARGET_HASH = '974b145d7ba5e1fd38ce504670cf1593f261fba60a38376a109c2b5674bc3b4f';
+    private const PRE_F3_COST_CENTRE_DELTA_HASH = 'ced8875b9c68a894b59b94241d0194f98aceccabd2fa8d190e8dc11b212eec81';
+
+    /**
+     * Vazba mzdového střediska na firemní dimenzi jen přidá řádkům dimenzi,
+     * částky ani účty nemění. Závazky (331, 336) dimenzi nenesou.
+     */
+    public function testLinkedCompanyDimensionTagsOnlyCostLines(): void
+    {
+        $snapshot = $this->snapshotWithCostCentres();
+        $snapshot['people'][0]['employments'][0]['dimensions'][0] += [
+            'dimension_type_id' => 7,
+            'dimension_value_id' => 71,
+        ];
+        $snapshot['people'][0]['employments'][1]['dimensions'][0] += [
+            'dimension_type_id' => 7,
+            'dimension_value_id' => 72,
+        ];
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame(
+            ['7:71' => 100_000],
+            $this->dimensionMap($preview->lines, '521', 'debit'),
+        );
+        self::assertSame(
+            ['' => 101_400, '7:71' => 33_800, '7:72' => 67_600],
+            $this->dimensionMap($preview->lines, '524', 'debit'),
+        );
+        self::assertSame(['' => 100_000], $this->dimensionMap($preview->lines, '331', 'credit'));
+        self::assertSame(['' => 190_800], $this->dimensionMap($preview->lines, '336.100', 'credit'));
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+    }
+
+    /**
+     * 70 / 30 na dvě střediska: hrubá mzda i pojistné zaměstnavatele (524)
+     * se rozpadnou podle podílů, součty sedí na haléř a každá část nese
+     * středisko i firemní dimenzi svého podílu. Závazek se nedělí.
+     */
+    public function testSeventyThirtySplitDividesWagesAndEmployerInsurance(): void
+    {
+        $snapshot = $this->snapshotWithSplit(7_000, 3_000);
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame(
+            ['STR-A' => 70_000, 'STR-B' => 30_000],
+            $this->costCentreMap($preview->lines, '521', 'debit'),
+        );
+        self::assertSame(
+            ['7:71' => 70_000, '7:72' => 30_000],
+            $this->dimensionMap($preview->lines, '521', 'debit'),
+        );
+        // Vztah 101 nese 33 800 pojistného; 70 % = 23 660, 30 % = 10 140.
+        self::assertSame(
+            ['' => 169_000, '7:71' => 23_660, '7:72' => 10_140],
+            $this->dimensionMap($preview->lines, '524', 'debit'),
+        );
+        self::assertSame(202_800, array_sum($this->dimensionMap($preview->lines, '524', 'debit')));
+        self::assertSame(['' => 100_000], $this->dimensionMap($preview->lines, '331', 'credit'));
+        self::assertSame(['' => 190_800], $this->dimensionMap($preview->lines, '336.100', 'credit'));
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+    }
+
+    /** Haléř, který po dělení zbude, dostane podíl s největším zbytkem. */
+    public function testSplitKeepsTheOddHallerOnTheLargestRemainder(): void
+    {
+        $snapshot = $this->snapshotWithSplit(3_333, 6_667);
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame(
+            ['7:71' => 33_330, '7:72' => 66_670],
+            $this->dimensionMap($preview->lines, '521', 'debit'),
+        );
+        // 33 800 × 33,33 % = 11 265,54 a × 66,67 % = 22 534,46 — haléř navíc
+        // dostane první podíl (zbytek 0,54 > 0,46), součet zůstává 33 800.
+        self::assertSame(
+            ['' => 169_000, '7:71' => 11_266, '7:72' => 22_534],
+            $this->dimensionMap($preview->lines, '524', 'debit'),
+        );
+    }
+
+    /** Podíly, které nedají 100 %, by část nákladu tiše ztratily. */
+    public function testSplitThatDoesNotSumToHundredPercentFailsClosed(): void
+    {
+        $snapshot = $this->snapshotWithSplit(7_000, 2_000);
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $this->expectException(\DomainException::class);
+        $this->expectExceptionMessage('nedávají dohromady 100 %');
+        $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+    }
+
+    /**
+     * Opravná revize, která jen změní podíly, odúčtuje staré části a zaúčtuje
+     * nové — rozdíl je čistě přeúčtování mezi středisky, celkový náklad stojí.
+     */
+    public function testChangedSplitInCorrectionReclassifiesOnlyTheShares(): void
+    {
+        $before = $this->snapshotWithSplit(7_000, 3_000);
+        $beforeResult = $this->calculatedResult();
+        $beforeResult['source_snapshot_hash'] = $this->snapshotHash($before);
+        $previous = $this->builder->build(
+            $before,
+            $beforeResult,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        $after = $this->snapshotWithSplit(5_000, 5_000);
+        $afterResult = $this->calculatedResult();
+        $afterResult['source_snapshot_hash'] = $this->snapshotHash($after);
+        $correction = $this->builder->build(
+            $after,
+            $afterResult,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+            $previous->targetAllocations,
+        );
+
+        $net = [];
+        foreach ($correction->lines as $line) {
+            $key = $line['account_code'] . '|' . self::dimensionsKey($line['dimensions'] ?? []);
+            $net[$key] = ($net[$key] ?? 0)
+                + ($line['side'] === 'debit' ? $line['amount_minor'] : -$line['amount_minor']);
+        }
+        ksort($net);
+        self::assertSame([
+            '521|7:71' => -20_000,
+            '521|7:72' => 20_000,
+            '524|7:71' => -6_760,
+            '524|7:72' => 6_760,
+        ], $net);
+    }
+
+    /**
+     * Rozpad dvou typů najednou (středisko 70/30 × zakázka 50/50) dá čtyři
+     * části s vahami 35/35/15/15 a každá nese obě firemní dimenze.
+     */
+    public function testSplitOfTwoTypesCombinesAsACartesianProduct(): void
+    {
+        $snapshot = $this->snapshotWithSplit(7_000, 3_000);
+        $snapshot['people'][0]['employments'][0]['dimensions'][] =
+            $this->dimension('project', 'ZAK-1', null)
+            + ['share_bp' => 5_000, 'dimension_type_id' => 8, 'dimension_value_id' => 81];
+        $snapshot['people'][0]['employments'][0]['dimensions'][] =
+            $this->dimension('project', 'ZAK-2', null)
+            + ['share_bp' => 5_000, 'dimension_type_id' => 8, 'dimension_value_id' => 82];
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame([
+            '7:71,8:81' => 35_000,
+            '7:71,8:82' => 35_000,
+            '7:72,8:81' => 15_000,
+            '7:72,8:82' => 15_000,
+        ], $this->dimensionMap($preview->lines, '521', 'debit'));
+        self::assertSame(
+            ['STR-A' => 70_000, 'STR-B' => 30_000],
+            $this->costCentreMap($preview->lines, '521', 'debit'),
+        );
+        self::assertSame([
+            '' => 169_000,
+            '7:71,8:81' => 11_830,
+            '7:71,8:82' => 11_830,
+            '7:72,8:81' => 5_070,
+            '7:72,8:82' => 5_070,
+        ], $this->dimensionMap($preview->lines, '524', 'debit'));
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+    }
+
+    /**
+     * Záporná složka (oprava minulého měsíce) se rozdělí stejně jako kladná,
+     * jen se znaménkem: −30 001 na 70/30 = −21 001 / −9 000 (haléř navíc
+     * dostane podíl s větším zbytkem). Náklad po střediscích sedí na haléř.
+     */
+    public function testNegativeAmountSplitsLikeAPositiveOne(): void
+    {
+        $snapshot = $this->snapshotWithSplit(7_000, 3_000);
+        $snapshot['people'][0]['employments'][0]['inputs'][] = [
+            'id' => 4,
+            'amount_minor' => -30_001,
+            'component' => [
+                'code' => 'OPRAVA',
+                'accounting_debit_code' => null,
+                'accounting_credit_code' => null,
+            ],
+        ];
+        $result = $this->calculatedResult();
+        $result['people'][0]['employments'][0]['inputs'][] = [
+            'input_id' => 4,
+            'totals' => ['source_amount_minor' => -30_001, 'cash_payable_minor' => -30_001],
+            'accounting' => ['debit_code' => null, 'credit_code' => null, 'amount_minor' => -30_001],
+        ];
+        $result['people'][0]['employments'][0]['totals']['cash_payable_minor'] = 69_999;
+        $result['people'][0]['totals']['cash_payable_minor'] = 569_999;
+        $result['people'][0]['payable_after_enforcement_minor'] = 435_999;
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $sets = $this->statutorySetsWithRelationships();
+        $sets['net_pay']['people'][0]['result_snapshot']['net_payable_minor_units'] = 440_999;
+
+        $preview = $this->builder->build(
+            $snapshot,
+            $result,
+            $sets,
+            PayrollAccountingDefaults::codes(),
+        );
+
+        self::assertSame(
+            ['7:71' => 21_001, '7:72' => 9_000],
+            $this->dimensionMap($preview->lines, '521', 'credit'),
+        );
+        self::assertSame(
+            ['7:71' => 70_000, '7:72' => 30_000],
+            $this->dimensionMap($preview->lines, '521', 'debit'),
+        );
+        self::assertSame($preview->debitTotalMinor, $preview->creditTotalMinor);
+    }
+
+    /**
+     * Opravná dávka nad dávkou zaúčtovanou bez dimenzí: náklad se jen
+     * přeúčtuje z „bez dimenze" na střediska — nezdvojí se ani neztratí.
+     * Závazky (331, 336) se nemění, takže na nich nevznikne žádný řádek.
+     */
+    public function testCorrectionFromBatchWithoutDimensionsOnlyReclassifiesTheCost(): void
+    {
+        $previous = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+        );
+        $snapshot = $this->snapshotWithSplit(7_000, 3_000);
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+
+        $correction = $this->builder->build(
+            $snapshot,
+            $result,
+            $this->statutorySetsWithRelationships(),
+            PayrollAccountingDefaults::codes(),
+            $previous->targetAllocations,
+        );
+
+        $net = [];
+        foreach ($correction->lines as $line) {
+            $key = $line['account_code'] . '|' . self::dimensionsKey($line['dimensions'] ?? []);
+            $net[$key] = ($net[$key] ?? 0)
+                + ($line['side'] === 'debit' ? $line['amount_minor'] : -$line['amount_minor']);
+        }
+        ksort($net);
+        self::assertSame([
+            '521|' => -100_000,
+            '521|7:71' => 70_000,
+            '521|7:72' => 30_000,
+            '524|' => -33_800,
+            '524|7:71' => 23_660,
+            '524|7:72' => 10_140,
+        ], $net);
+        foreach ($correction->lines as $line) {
+            self::assertFalse(
+                str_starts_with($line['account_code'], '331') || str_starts_with($line['account_code'], '336'),
+                'Závazky se přeřazením na střediska nemění.',
+            );
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function snapshotWithSplit(int $firstShareBp, int $secondShareBp): array
+    {
+        $snapshot = $this->snapshotWithCostCentres();
+        $snapshot['people'][0]['employments'][0]['dimensions'] = [
+            $this->dimension('cost_center', 'STR-A', null) + [
+                'share_bp' => $firstShareBp,
+                'dimension_type_id' => 7,
+                'dimension_value_id' => 71,
+            ],
+            $this->dimension('cost_center', 'STR-B', null) + [
+                'share_bp' => $secondShareBp,
+                'dimension_type_id' => 7,
+                'dimension_value_id' => 72,
+            ],
+        ];
+        $snapshot['people'][0]['employments'][1]['dimensions'] = [];
+
+        return $snapshot;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $lines
+     * @return array<string,int> vektor firemních dimenzí („typ:hodnota") → částka
+     */
+    private function dimensionMap(array $lines, string $account, string $side): array
+    {
+        $result = [];
+        foreach ($lines as $line) {
+            if ($line['account_code'] !== $account || $line['side'] !== $side) {
+                continue;
+            }
+            $key = self::dimensionsKey($line['dimensions'] ?? []);
+            $result[$key] = ($result[$key] ?? 0) + $line['amount_minor'];
+        }
+        ksort($result, SORT_STRING);
+
+        return $result;
+    }
+
+    /** @param array<int,int> $dimensions */
+    private static function dimensionsKey(array $dimensions): string
+    {
+        $pairs = [];
+        foreach ($dimensions as $typeId => $valueId) {
+            $pairs[] = "{$typeId}:{$valueId}";
+        }
+
+        return implode(',', $pairs);
+    }
+
+    /**
      * @param list<array<string,mixed>> $lines
      * @return array<string,int>
      */
@@ -2026,5 +2779,206 @@ final class PayrollPostingLineBuilderTest extends TestCase
             'sha256',
             \MyInvoice\Service\Payroll\Ruleset\CanonicalJson::encode($snapshot),
         );
+    }
+
+    /**
+     * Jednoduchá forma zápisu: předpis po dvojicích předkontací. Součty po účtech,
+     * stranách, střediscích a dimenzích musí sedět na složené řádky, párovač je
+     * převezme beze zbytku a každá dvojice má dva různé účty.
+     *
+     * @return iterable<string, array{\Closure(self):array{0:array<string,mixed>,1:list<array<string,mixed>>}}>
+     */
+    public static function singleEntryScenarios(): iterable
+    {
+        $codes = PayrollAccountingDefaults::codes();
+        yield 'základní předpis' => [static fn (self $t): array => [
+            $t->builder->build($t->snapshot(), $t->calculatedResult(), $t->statutorySets(), $codes), [],
+        ]];
+        yield 'střediska a rozpad 524' => [static function (self $t) use ($codes): array {
+            $snapshot = $t->snapshotWithCostCentres();
+            $result = $t->calculatedResult();
+            $result['source_snapshot_hash'] = $t->snapshotHash($snapshot);
+            return [$t->builder->build($snapshot, $result, $t->statutorySetsWithRelationships(), $codes), []];
+        }];
+        yield 'procentní rozpad 70/30' => [static function (self $t) use ($codes): array {
+            $snapshot = $t->snapshotWithSplit(7_000, 3_000);
+            $result = $t->calculatedResult();
+            $result['source_snapshot_hash'] = $t->snapshotHash($snapshot);
+            return [$t->builder->build($snapshot, $result, $t->statutorySetsWithRelationships(), $codes), []];
+        }];
+        yield 'daňový bonus' => [static fn (self $t): array => [
+            $t->builder->build($t->snapshot(), $t->bonusResult(), $t->bonusStatutorySets(), $codes), [],
+        ]];
+        yield 'zápočet se společníkem' => [static function (self $t) use ($codes): array {
+            $snapshot = $t->snapshotWithSettlementRule();
+            $result = $t->calculatedResult();
+            $result['source_snapshot_hash'] = $t->snapshotHash($snapshot);
+            return [$t->builder->build($snapshot, $result, $t->statutorySets(), $codes), []];
+        }];
+        yield 'cestovné' => [static function (self $t) use ($codes): array {
+            [$snapshot, $result] = $t->travelRevision();
+            return [$t->builder->build($snapshot, $result, $t->statutorySets(), $codes), []];
+        }];
+        yield 'benefit v koši osvobození' => [static function (self $t) use ($codes): array {
+            [$snapshot, $result] = $t->benefitBasketRevision(60_000, 40_000);
+            return [$t->builder->build($snapshot, $result, $t->statutorySets(), $codes), []];
+        }];
+        yield 'všechny nákladové cesty se středisky' => [static function (self $t) use ($codes): array {
+            [$snapshot, $result] = $t->everyCostPathRevision(true);
+            return [$t->builder->build($snapshot, $result, $t->statutorySetsWithRelationships(), $codes), []];
+        }];
+        yield 'opravná revize snižuje pojistné' => [static function (self $t) use ($codes): array {
+            $first = $t->builder->build($t->snapshot(), $t->calculatedResult(), $t->statutorySets(), $codes);
+            $sets = $t->statutorySets();
+            $sets['social_insurance']['result_snapshot']['employer_contribution_minor_units'] = 138_800;
+            return [$t->builder->build($t->snapshot(), $t->calculatedResult(), $sets, $codes, $first->targetAllocations), $first->targetAllocations];
+        }];
+        yield 'opravná revize zvýší mzdu' => [static function (self $t) use ($codes): array {
+            $first = $t->builder->build($t->snapshot(), $t->calculatedResult(), $t->statutorySets(), $codes);
+            $sets = $t->statutorySets();
+            $sets['social_insurance']['result_snapshot']['employer_contribution_minor_units'] = 158_800;
+            return [$t->builder->build($t->snapshot(), $t->calculatedResult(), $sets, $codes, $first->targetAllocations), $first->targetAllocations];
+        }];
+    }
+
+    /** @param \Closure(self):array{0:\MyInvoice\Service\Payroll\Posting\PayrollPostingPreview,1:list<array<string,mixed>>} $scenario */
+    #[\PHPUnit\Framework\Attributes\DataProvider('singleEntryScenarios')]
+    public function testSingleEntryLinesArePairsWithTheSameTotals(\Closure $scenario): void
+    {
+        [$preview, $previous] = $scenario($this);
+        $lines = $this->builder->singleEntryLines($preview->targetAllocations, $previous);
+
+        self::assertNotNull($lines, 'Předpis musí jít rozdělit na dvojice.');
+        self::assertSame($this->detailedMap($preview->lines), $this->detailedMap($lines));
+
+        $resolved = array_map(static fn (array $line): array => [
+            'account_code' => $line['account_code'],
+            'side' => $line['side'],
+            'amount' => number_format($line['amount_minor'] / 100, 2, '.', ''),
+            'pair_group' => $line['pair_group'],
+        ], $lines);
+        $paired = \MyInvoice\Service\Accounting\Pair\JournalPairer::pair($resolved);
+        self::assertSame('paired', $paired['status']);
+        self::assertCount(count($lines), $paired['lines'], 'Každá skupina je přesně jedna dvojice.');
+        \MyInvoice\Service\Accounting\Pair\JournalPairInvariant::assert(
+            ['entry_date' => '2026-06-30'],
+            $paired['lines'],
+            \MyInvoice\Service\Accounting\EntryForm\EntryForm::Single,
+        );
+    }
+
+    /** Dvojice předkontací ze Zadání: 521/331, 524/336, 331/336, 331/342 souhrnně. */
+    public function testSingleEntryLinesFollowThePostingPairs(): void
+    {
+        $preview = $this->builder->build(
+            $this->snapshot(),
+            $this->calculatedResult(),
+            $this->statutorySets(),
+            PayrollAccountingDefaults::codes(),
+        );
+        $pairs = [];
+        $lines = $this->builder->singleEntryLines($preview->targetAllocations, []);
+        self::assertNotNull($lines);
+        for ($i = 0; $i < count($lines); $i += 2) {
+            $pairs[$lines[$i]['account_code'] . '/' . $lines[$i + 1]['account_code']] =
+                ($pairs[$lines[$i]['account_code'] . '/' . $lines[$i + 1]['account_code']] ?? 0) + $lines[$i]['amount_minor'];
+        }
+
+        self::assertSame(100_000, $pairs['521/331']);
+        self::assertSame(202_800, ($pairs['524/336.100'] ?? 0) + ($pairs['524/336.200'] ?? 0));
+        self::assertArrayHasKey('331/342.100', $pairs);
+        self::assertArrayHasKey('331/336.100', $pairs);
+        self::assertSame(['debit', 'credit'], [$lines[0]['side'], $lines[1]['side']]);
+    }
+
+    /**
+     * Opravná revize, která jen přeřadí středisko na stejném nákladovém účtu, by rozdílem
+     * dala MD 521 / Dal 521, a to dvojicí být nemůže. Jednotka se proto zaúčtuje jako
+     * storno původní dvojice (331/521 se starým střediskem) a nová dvojice (521/331
+     * s novým střediskem): platné dvojice se stejnými součty po účtech a střediscích.
+     */
+    public function testCostCentreMoveOnTheSameAccountIsStornoAndNewPair(): void
+    {
+        $snapshot = $this->snapshotWithCostCentres();
+        $result = $this->calculatedResult();
+        $result['source_snapshot_hash'] = $this->snapshotHash($snapshot);
+        $first = $this->builder->build($snapshot, $result, $this->statutorySets(), PayrollAccountingDefaults::codes());
+        $moved = $this->snapshotWithCostCentres();
+        $moved['people'][0]['employments'][0]['dimensions'] = [$this->dimension('cost_center', 'MONTAZ', null)];
+        $movedResult = $this->calculatedResult();
+        $movedResult['source_snapshot_hash'] = $this->snapshotHash($moved);
+        $correction = $this->builder->build($moved, $movedResult, $this->statutorySets(), PayrollAccountingDefaults::codes(), $first->targetAllocations);
+
+        $lines = $this->builder->singleEntryLines($correction->targetAllocations, $first->targetAllocations);
+        self::assertNotNull($lines);
+        $this->assertValidPairsWithTheSameTotals($correction->lines, $lines);
+        $pairs = [];
+        for ($i = 0; $i < count($lines); $i += 2) {
+            $pairs[] = $lines[$i]['account_code'] . ($lines[$i]['cost_center'] ?? '')
+                . '/' . $lines[$i + 1]['account_code'] . ($lines[$i + 1]['cost_center'] ?? '');
+        }
+        self::assertContains('521MONTAZ/331', $pairs);
+        self::assertContains('331/521VYROBA', $pairs);
+
+        [$plainSnapshot, $plainResult] = $this->everyCostPathRevision(false);
+        $sets = $this->statutorySetsWithRelationships();
+        $previous = $this->builder->build($plainSnapshot, $plainResult, $sets, PayrollAccountingDefaults::codes());
+        [$centred, $centredResult] = $this->everyCostPathRevision(true);
+        $added = $this->builder->build($centred, $centredResult, $sets, PayrollAccountingDefaults::codes(), $previous->targetAllocations);
+        $addedLines = $this->builder->singleEntryLines($added->targetAllocations, $previous->targetAllocations);
+        self::assertNotNull($addedLines);
+        $this->assertValidPairsWithTheSameTotals($added->lines, $addedLines);
+    }
+
+    /**
+     * @param list<array<string,mixed>> $composite řádky složeného zápisu z build()
+     * @param list<array<string,mixed>> $lines řádky dvojic
+     */
+    private function assertValidPairsWithTheSameTotals(array $composite, array $lines): void
+    {
+        // Storno a nová dvojice dají na protiúčtu obrat na obou stranách; zůstatek
+        // po účtech, střediscích a dimenzích musí sedět na složený zápis.
+        $net = function (array $rows): array {
+            $map = [];
+            foreach ($rows as $line) {
+                $key = $line['account_code'] . '|' . ($line['cost_center'] ?? '')
+                    . '|' . self::dimensionsKey($line['dimensions'] ?? []);
+                $map[$key] = ($map[$key] ?? 0) + ($line['side'] === 'debit' ? 1 : -1) * $line['amount_minor'];
+            }
+            $map = array_filter($map, static fn (int $value): bool => $value !== 0);
+            ksort($map);
+            return $map;
+        };
+        self::assertSame($net($composite), $net($lines));
+        $resolved = array_map(static fn (array $line): array => [
+            'account_code' => $line['account_code'],
+            'side' => $line['side'],
+            'amount' => number_format($line['amount_minor'] / 100, 2, '.', ''),
+            'pair_group' => $line['pair_group'],
+        ], $lines);
+        $paired = \MyInvoice\Service\Accounting\Pair\JournalPairer::pair($resolved);
+        self::assertSame('paired', $paired['status']);
+        self::assertCount(count($lines), $paired['lines']);
+        \MyInvoice\Service\Accounting\Pair\JournalPairInvariant::assert(
+            ['entry_date' => '2026-06-30'],
+            $paired['lines'],
+            \MyInvoice\Service\Accounting\EntryForm\EntryForm::Single,
+        );
+    }
+
+    /**
+     * @param list<array<string,mixed>> $lines
+     * @return array<string,int> účet|strana|středisko|dimenze => haléře
+     */
+    private function detailedMap(array $lines): array
+    {
+        $map = [];
+        foreach ($lines as $line) {
+            $key = $line['account_code'] . '|' . $line['side'] . '|' . ($line['cost_center'] ?? '')
+                . '|' . self::dimensionsKey($line['dimensions'] ?? []);
+            $map[$key] = ($map[$key] ?? 0) + $line['amount_minor'];
+        }
+        ksort($map);
+        return $map;
     }
 }

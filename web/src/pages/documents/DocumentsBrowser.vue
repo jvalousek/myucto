@@ -15,10 +15,12 @@ import TagInput from '@/components/documents/TagInput.vue'
 import { ICONS, BTN_BASE, OUTLINE, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import BulkActionBar from '@/components/ui/BulkActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import CapturePhotoButton from '@/components/upload/CapturePhotoButton.vue'
+import { useIsPhone } from '@/composables/useIsPhone'
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const auth = useAuthStore()
 const toast = useToast()
 
@@ -85,6 +87,8 @@ const selCount = computed(() => selDocCount.value + selFolderCount.value)
 // Mobilní odkrytí akcí složky: bez hoveru jsou ikony přejmenovat/smazat skryté.
 // První ťuk je jen odkryje (canHover=false → pointer-events vypnuté), teprve další ťuk akci spustí.
 const canHover = ref(true)
+// Telefon: seznam dokumentů jako karty místo tabulky (výběr s plochou 44 px).
+const isPhone = useIsPhone()
 const revealedFolderId = ref<number | null>(null)
 function revealFolderActions(f: DocFolder) { revealedFolderId.value = f.id }
 
@@ -381,9 +385,9 @@ async function loadJobs(signal?: AbortSignal) {
     for (const j of jobs.value) {
       const old = prev.find(p => p.id === j.id)
       if (old && (old.status === 'queued' || old.status === 'running') && old.status !== j.status) {
-        if (j.status === 'completed') {
-          // Job neeviduje názvy přeskočených souborů, jen počty — ukaž souhrn,
-          // ať uživatel ví, že se ne všechno nahrálo (např. spustitelné/nepodporované).
+        if (j.status === 'completed' || j.status === 'completed_with_warnings') {
+          // Souhrn přeskočených souborů (např. spustitelné, nepodporované, větší než
+          // limit dokumentu); jejich seznam s důvodem zůstává u úlohy.
           const notUploaded = (j.skipped_count || 0) + (j.failed_count || 0)
           if (notUploaded > 0 && j.source !== 'document_zip_export') {
             toast.warning(t('documents.job_done_skipped', { created: j.created_count, skipped: notUploaded }))
@@ -427,14 +431,14 @@ async function uploadBlobInChunks(jobId: number, file: File) {
 }
 
 async function chunkedZipImport(file: File) {
-  const { job_id } = await documentsApi.uploadStart('zip-explode', folderId.value)
+  const { job_id } = await documentsApi.uploadStart('zip-explode', folderId.value, file.name, file.size)
   await uploadBlobInChunks(job_id, file)
   await documentsApi.uploadFinish(job_id)
   toast.success(t('documents.zip_job_started', { name: file.name }))
 }
 
 async function chunkedSingle(file: File) {
-  const { job_id } = await documentsApi.uploadStart('single', folderId.value, file.name)
+  const { job_id } = await documentsApi.uploadStart('single', folderId.value, file.name, file.size)
   await uploadBlobInChunks(job_id, file)
   await documentsApi.uploadFinish(job_id)
 }
@@ -458,6 +462,18 @@ async function chunkedFolderImport(files: { file: File; path: string }[]) {
   await documentsApi.uploadFinish(job_id)
 }
 
+function mebibytes(bytes: number): string {
+  return (bytes / 1048576).toLocaleString(locale.value, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+}
+
+/** Důvod přeskočení souboru ze ZIPu; u příliš velkého i velikost a limit dokumentu. */
+function skippedLabel(s: { reason: string; size: number | null }, limit: number | null): string {
+  if (s.reason === 'file_too_large' && s.size !== null && limit !== null) {
+    return t('documents.job_skipped_too_large', { size: mebibytes(s.size), limit: mebibytes(limit) })
+  }
+  return reasonLabel(s.reason)
+}
+
 // Lokalizovaný důvod přeskočení (fallback na obecné „nenahráno").
 function reasonLabel(code: string): string {
   const key = `documents.skip_reason.${code}`
@@ -470,9 +486,20 @@ function reportSkipped(items: UploadSkip[]) {
   const head = items.length === 1
     ? t('documents.upload_skipped_one')
     : t('documents.upload_skipped_many', { n: items.length })
-  const shown = items.slice(0, 8).map(s => `• ${s.name} — ${reasonLabel(s.reason)}`)
+  const shown = items.slice(0, 8).map(s => `• ${s.name} - ${reasonLabel(s.reason)}`)
   if (items.length > 8) shown.push(t('documents.upload_skipped_more', { n: items.length - 8 }))
   toast.warning(`${head}\n${shown.join('\n')}`)
+}
+// Soubory nad limitem jednoho dokumentu odmítneme dřív, než se začnou přenášet.
+function reportTooLarge(items: File[]) {
+  if (!items.length) return
+  const limit = Math.floor(maxFileBytes.value / 1048576)
+  const head = items.length === 1
+    ? t('documents.upload_too_large_one', { limit })
+    : t('documents.upload_too_large_many', { n: items.length, limit })
+  const shown = items.slice(0, 8).map(f => `• ${f.name} (${mebibytes(f.size)} MB)`)
+  if (items.length > 8) shown.push(t('documents.upload_skipped_more', { n: items.length - 8 }))
+  toast.error(`${head}\n${shown.join('\n')}\n${t('documents.upload_too_large_hint')}`)
 }
 
 async function uploadFiles(files: { file: File; path: string }[]) {
@@ -489,6 +516,12 @@ async function uploadFiles(files: { file: File; path: string }[]) {
       const zips = files.filter(f => isZip(f.file.name))
       files = files.filter(f => !isZip(f.file.name))
       for (const z of zips) { await chunkedZipImport(z.file); usedJob = true }
+      if (files.length === 0) { if (usedJob) await loadJobs(); return }
+    }
+
+    if (maxFileBytes.value > 0) {
+      reportTooLarge(files.filter(f => f.file.size > maxFileBytes.value).map(f => f.file))
+      files = files.filter(f => f.file.size <= maxFileBytes.value)
       if (files.length === 0) { if (usedJob) await loadJobs(); return }
     }
 
@@ -606,17 +639,18 @@ onMounted(() => {
           @click="toggleTrash"
         >
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
-          {{ t('documents.trash') }}
+          <span class="max-sm:sr-only">{{ t('documents.trash') }}</span>
         </button>
         <template v-if="auth.canWrite('documents.upload') && !trashMode">
           <button type="button" :class="btnOutline('neutral')" @click="newFolder">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" /></svg>
-            {{ t('documents.new_folder') }}
+            <span class="max-sm:sr-only">{{ t('documents.new_folder') }}</span>
           </button>
-          <button type="button" :class="btnOutline('primary')" :title="t('documents.upload_folder_hint')" @click="folderInput?.click()">
+          <button type="button" :class="[btnOutline('primary'), 'max-sm:hidden']" :title="t('documents.upload_folder_hint')" @click="folderInput?.click()">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
             {{ t('documents.upload_folder') }}
           </button>
+          <CapturePhotoButton :disabled="uploading" @captured="(f: File) => uploadFiles([{ file: f, path: '' }])" />
           <button type="button" :class="btnFilled('primary')" @click="fileInput?.click()">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
             {{ t('documents.upload') }}
@@ -685,12 +719,12 @@ onMounted(() => {
     </div>
 
     <!-- ZIP mode -->
-    <div v-if="auth.canWrite('documents') && !trashMode" class="flex items-center gap-3 mb-3 text-xs text-neutral-500">
-      <span>{{ t('documents.zip_mode') }}:</span>
-      <label class="inline-flex items-center gap-1 cursor-pointer"><input type="radio" value="explode" v-model="zipMode" /> {{ t('documents.zip_explode') }}</label>
-      <label class="inline-flex items-center gap-1 cursor-pointer"><input type="radio" value="keep" v-model="zipMode" /> {{ t('documents.zip_keep') }}</label>
-      <span class="text-neutral-400" :title="phpMaxUpload ? t('documents.php_limit_note', { mb: Math.round(phpMaxUpload / 1024 / 1024) }) : ''">· {{ t('documents.limit_info', { mb: Math.round(maxFileBytes / 1024 / 1024) }) }}</span>
-      <span class="ml-auto inline-flex items-center gap-1 text-neutral-400">
+    <div v-if="auth.canWrite('documents') && !trashMode" class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 text-xs text-neutral-500">
+      <span class="whitespace-nowrap">{{ t('documents.zip_mode') }}:</span>
+      <label class="inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"><input type="radio" value="explode" v-model="zipMode" /> {{ t('documents.zip_explode') }}</label>
+      <label class="inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"><input type="radio" value="keep" v-model="zipMode" /> {{ t('documents.zip_keep') }}</label>
+      <span class="text-neutral-400 max-md:hidden" :title="phpMaxUpload ? t('documents.php_limit_note', { mb: Math.round(phpMaxUpload / 1024 / 1024) }) : ''">· {{ t('documents.limit_info', { mb: Math.round(maxFileBytes / 1024 / 1024) }) }}</span>
+      <span class="ml-auto inline-flex items-center gap-1 text-neutral-400 max-md:hidden pointer-coarse:hidden">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 0 1-.88-7.9A5 5 0 0 1 15.9 6.1 4.5 4.5 0 0 1 17 15M12 12v8m-3-3l3 3 3-3" /></svg>
         {{ t('documents.drop_here') }}
       </span>
@@ -709,13 +743,14 @@ onMounted(() => {
       <div v-for="j in jobs" :key="j.id" class="bg-surface border border-neutral-200 rounded-lg p-3">
         <div class="flex items-center gap-2 text-sm flex-wrap">
           <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path v-if="j.source === 'document_zip_import'" stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M12 4v12m-4-8l4-4 4 4" />
+            <path v-if="j.source !== 'document_zip_export'" stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M12 4v12m-4-8l4-4 4 4" />
             <path v-else stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M7 10l5 5 5-5M12 15V3" />
           </svg>
-          <span class="font-medium text-neutral-700">{{ j.source === 'document_zip_import' ? t('documents.job_import') : t('documents.job_export') }}</span>
+          <span class="font-medium text-neutral-700">{{ j.source === 'document_zip_export' ? t('documents.job_export') : j.source === 'document_zip_import' ? t('documents.job_import') : t('documents.job_upload') }}</span>
           <span :class="['px-1.5 py-0.5 rounded text-[10px] font-medium uppercase', {
             'bg-primary-50 text-primary-700': j.status === 'queued' || j.status === 'running',
             'bg-success-50 text-success-600': j.status === 'completed',
+            'bg-warning-50 text-warning-600': j.status === 'completed_with_warnings',
             'bg-danger-50 text-danger-500': j.status === 'failed',
             'bg-neutral-100 text-neutral-500': j.status === 'cancelled',
           }]">{{ t('documents.job_status_' + j.status) }}</span>
@@ -731,6 +766,16 @@ onMounted(() => {
           <button v-else type="button" class="cursor-pointer inline-flex items-center justify-center h-7 w-7 rounded-md text-neutral-400 hover:bg-neutral-100" @click="dismissJob(j)">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
           </button>
+        </div>
+        <div v-if="j.skipped?.length" class="mt-2 text-xs text-neutral-600" data-test="document-job-skipped">
+          <p v-if="j.archive_name" class="text-warning-600">{{ t('documents.job_archive_kept', { name: j.archive_name }) }}</p>
+          <ul class="mt-1 space-y-0.5">
+            <li v-for="(s, i) in j.skipped" :key="i" class="break-all">
+              <span class="font-medium">{{ s.name }}</span>
+              <span class="text-neutral-500"> - {{ skippedLabel(s, j.max_file_bytes ?? null) }}</span>
+            </li>
+          </ul>
+          <p v-if="j.skipped_count > j.skipped.length" class="mt-0.5 text-neutral-500">{{ t('documents.job_skipped_more', { n: j.skipped_count - j.skipped.length }) }}</p>
         </div>
         <div v-if="(j.status === 'running' || j.status === 'queued') && j.total_items" class="mt-2 h-1.5 bg-neutral-100 rounded-full overflow-hidden">
           <div class="h-full bg-primary-500 transition-all" :style="{ width: Math.round((j.processed / Math.max(1, j.total_items)) * 100) + '%' }"></div>
@@ -779,7 +824,7 @@ onMounted(() => {
       <ul class="space-y-1">
         <li v-for="d in searchResults" :key="d.id" class="flex items-center gap-3 px-3 py-2 bg-surface border border-neutral-200 rounded-lg hover:border-primary-300 cursor-pointer" @click="openDoc(d)">
           <span :class="['shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold', docTypeBadge(d.doc_type).class]">{{ docTypeBadge(d.doc_type).label }}</span>
-          <span class="flex-1 min-w-0"><span class="block text-sm text-neutral-800 truncate">{{ d.title }}</span><span class="block text-xs text-neutral-400">{{ formatBytes(d.size_bytes) }} · {{ d.created_at.slice(0, 10) }}</span></span>
+          <span class="flex-1 min-w-0"><span class="block text-sm text-neutral-800 truncate">{{ d.title }}</span><span class="block text-xs text-neutral-400">{{ formatBytes(d.size_bytes) }} · {{ d.created_at.slice(0, 10) }}<template v-if="d.folder_path"> · {{ d.folder_path }}</template></span><span v-if="d.ai_summary_short" class="block text-xs text-neutral-500 line-clamp-2" data-test="document-ai-summary">{{ d.ai_summary_short }}</span></span>
         </li>
       </ul>
     </div>
@@ -841,7 +886,7 @@ onMounted(() => {
       <div v-if="loading" class="text-sm text-neutral-400 py-8 text-center">…</div>
       <div v-else>
         <!-- folders -->
-        <div v-if="folders.length" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 mb-4">
+        <div v-if="folders.length" class="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-4 gap-2 mb-4">
           <div
             v-for="f in folders"
             :key="f.id"
@@ -877,11 +922,11 @@ onMounted(() => {
           boxed
           icon="folderOpen"
           :title="t('documents.empty_folder')"
-          :message="auth.canWrite('documents') ? t('documents.drop_here') : undefined"
+          :message="auth.canWrite('documents') && canHover ? t('documents.drop_here') : undefined"
         />
 
         <!-- documents: grid -->
-        <div v-else-if="documents.length && view === 'grid'" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+        <div v-else-if="documents.length && view === 'grid'" class="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
           <div
             v-for="d in sortedDocuments"
             :key="d.id"
@@ -901,7 +946,35 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- documents: list -->
+        <!-- documents: list (telefon = karty) -->
+        <div v-else-if="documents.length && isPhone" data-test="documents-phone-list">
+          <label class="flex items-center gap-2 min-h-11 px-1 text-xs text-neutral-500 cursor-pointer">
+            <span class="inline-flex items-center justify-center w-11 h-11 -my-1.5 -ml-1">
+              <input type="checkbox" class="w-5 h-5 cursor-pointer" :checked="selDocCount === documents.length && documents.length > 0"
+                @change="selDocCount === documents.length ? clearSel() : selectAll()" />
+            </span>
+            {{ t('documents.select_all') }}
+          </label>
+          <ul class="divide-y divide-neutral-100 border border-neutral-200 rounded-lg bg-surface overflow-hidden">
+            <li v-for="d in sortedDocuments" :key="d.id" data-test="documents-phone-card"
+              :class="['flex items-center gap-1 pr-3 cursor-pointer', selected.has(d.id) ? 'bg-primary-50' : 'active:bg-neutral-50']"
+              @click="openDoc(d)">
+              <label class="shrink-0 inline-flex items-center justify-center w-11 h-11 my-1 cursor-pointer" @click.stop>
+                <input type="checkbox" class="w-5 h-5 cursor-pointer" :checked="selected.has(d.id)" :aria-label="d.title" @change="toggleSel(d.id)" />
+              </label>
+              <div class="min-w-0 flex-1 py-2.5">
+                <RouterLink class="row-link block text-sm font-medium text-neutral-800 truncate"
+                  :to="{ name: 'document-detail', params: { id: d.id } }" @click.stop @auxclick.stop>{{ d.title }}</RouterLink>
+                <span v-if="d.ai_summary_short" class="block text-xs text-neutral-400 line-clamp-1">{{ d.ai_summary_short }}</span>
+                <span class="mt-1 flex items-center gap-2 text-xs text-neutral-500 tabular-nums">
+                  <span :class="['px-1.5 py-0.5 rounded text-[10px] font-semibold', docTypeBadge(d.doc_type).class]">{{ docTypeBadge(d.doc_type).label }}</span>
+                  <span>{{ formatBytes(d.size_bytes) }}</span>
+                  <span class="text-neutral-400">{{ uploadedDate(d.created_at) }}</span>
+                </span>
+              </div>
+            </li>
+          </ul>
+        </div>
         <table v-else-if="documents.length" class="w-full text-sm">
           <thead><tr class="text-left text-xs text-neutral-400 border-b border-neutral-200">
             <th class="py-2 w-8"><input type="checkbox" :checked="selDocCount === documents.length && documents.length > 0" @change="selDocCount === documents.length ? clearSel() : selectAll()" /></th>
@@ -930,6 +1003,7 @@ onMounted(() => {
               <td class="py-2" @click.stop><input type="checkbox" :checked="selected.has(d.id)" @change="toggleSel(d.id)" /></td>
               <td class="py-2 text-neutral-700 truncate">
                 <RouterLink class="row-link" :to="{ name: 'document-detail', params: { id: d.id } }" @click.stop @auxclick.stop>{{ d.title }}</RouterLink>
+                <span v-if="d.ai_summary_short" class="block text-xs text-neutral-400 whitespace-normal line-clamp-1" :title="d.ai_summary_short">{{ d.ai_summary_short }}</span>
               </td>
               <td class="py-2"><span :class="['px-1.5 py-0.5 rounded text-[10px] font-semibold', docTypeBadge(d.doc_type).class]">{{ docTypeBadge(d.doc_type).label }}</span></td>
               <td class="py-2 text-right text-neutral-500 tabular-nums pr-8">{{ formatBytes(d.size_bytes) }}</td>

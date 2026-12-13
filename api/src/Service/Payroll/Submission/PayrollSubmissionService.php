@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission;
 
 use MyInvoice\Repository\Payroll\PayrollSubmissionConflictException;
+use MyInvoice\Repository\Payroll\PayrollSubmissionManualAcceptanceRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Payroll\PayrollYearClosedException;
@@ -55,6 +56,13 @@ final class PayrollSubmissionService
         'waiting_for_identity',
         'correction_required',
     ];
+    /** Výroky ověřeného protokolu, které ruční přijetí vyvracejí. */
+    private const MANUAL_ACCEPTANCE_CONTRADICTIONS = [
+        'partially_accepted',
+        'rejected',
+        'waiting_for_identity',
+        'correction_required',
+    ];
     private const ISSUE_SEVERITIES = [
         'blocker',
         'error',
@@ -84,6 +92,12 @@ final class PayrollSubmissionService
          * kontejner.
          */
         private readonly ?JmhzReceiptIdentityService $jmhzReceiptIdentities = null,
+        /**
+         * Ruční potvrzení přijetí. Bez něj se rozpor s pozdějším ověřeným
+         * protokolem nehledá — platí jen pro testy platformy, které ruční
+         * potvrzení nepoužívají.
+         */
+        private readonly ?PayrollSubmissionManualAcceptanceRepository $manualAcceptances = null,
     ) {}
 
     /**
@@ -378,6 +392,17 @@ final class PayrollSubmissionService
     }
 
     /**
+     * Originál posledního ověřeného protokolu každé součásti podání (dílčí
+     * balíky rozděleného hlášení JMHZ).
+     *
+     * @return array<int,int> id součásti → id artefaktu originálu protokolu
+     */
+    public function packageReceiptArtifacts(int $supplierId, string $environment, int $submissionId): array
+    {
+        return $this->repository->latestTrustedReceiptArtifactByPart($supplierId, $environment, $submissionId);
+    }
+
+    /**
      * @return array{id:int,submission_row_version:int}
      */
     public function addPart(
@@ -637,6 +662,29 @@ final class PayrollSubmissionService
                 'created' => true,
             ];
         });
+    }
+
+    /**
+     * Název souboru artefaktu pro přílohu datové zprávy i stažení —
+     * jediný tvar {@see PayrollSubmissionFilename}. `null` = artefakt
+     * ve firmě neexistuje.
+     */
+    public function artifactFilename(int $supplierId, int $artifactId): ?string
+    {
+        $facts = $this->repository->artifactFilenameFacts($supplierId, $artifactId);
+        if ($facts === null) {
+            return null;
+        }
+
+        return PayrollSubmissionFilename::build(
+            $facts['agenda_code'],
+            $facts['period_start'],
+            $facts['subject_reference'],
+            $facts['business_id'],
+            $facts['submission_kind'],
+            PayrollSubmissionFilename::extensionFor($facts['mime_type']),
+            $facts['part_id'],
+        );
     }
 
     public function artifactBytes(int $supplierId, int $artifactId): string
@@ -930,23 +978,9 @@ final class PayrollSubmissionService
                 $submission['status'],
                 $targetStatus,
             );
-            $predecessor = null;
-            $predecessorObligation = null;
-            if ($targetStatus === 'accepted'
-                && $submission['corrects_submission_id'] !== null
-            ) {
-                $predecessor = $this->repository->lockSubmission(
-                    $supplierId,
-                    $submission['corrects_submission_id'],
-                );
-                $predecessorObligation = $predecessor === null
-                    ? null
-                    : $this->repository->lockObligation(
-                        $supplierId,
-                        $predecessor['obligation_id'],
-                        $predecessor['environment'],
-                    );
-            }
+            [$predecessor, $predecessorObligation] = $targetStatus === 'accepted'
+                ? $this->lockAcceptancePredecessor($supplierId, $submission)
+                : [null, null];
             $obligation = $this->repository->lockObligation(
                 $supplierId,
                 $submission['obligation_id'],
@@ -958,10 +992,7 @@ final class PayrollSubmissionService
                 );
             }
             if ($targetStatus === 'submitted') {
-                $today = \DateTimeImmutable::createFromInterface(
-                    $this->clock->now(),
-                )->setTimezone(new \DateTimeZone('Europe/Prague'))
-                    ->format('Y-m-d');
+                $today = PayrollSubmissionCalendar::today($this->clock->now());
                 if ($today < $obligation['earliest_submission_on']) {
                     throw new \DomainException(
                         'Podání ještě není v zákonném časovém okně.',
@@ -1023,69 +1054,15 @@ final class PayrollSubmissionService
                     $obligationStatus,
                 );
             }
-            if ($targetStatus === 'accepted'
-                && $submission['corrects_submission_id'] !== null
-            ) {
-                if ($predecessor === null
-                    || $predecessor['environment']
-                        !== $submission['environment']
-                    || $predecessorObligation === null
-                    || !$this->sameObligationScope(
-                        $obligation,
-                        $predecessorObligation,
-                    )
-                    || !in_array(
-                        $predecessor['status'],
-                        PayrollAgendaCorrectionPolicy::correctableStatuses(
-                            (string) $obligation['agenda_code'],
-                        ),
-                        true,
-                    )
-                ) {
-                    throw new \DomainException(
-                        'Předchůdce přijaté opravy už není způsobilý k nahrazení.',
-                    );
-                }
-                if (PayrollAgendaCorrectionPolicy::supersedesPredecessorOnAcceptance(
-                    (string) $obligation['agenda_code'],
-                    (string) $submission['submission_kind'],
-                )) {
-                    $supersedesCorrectionChain = PayrollAgendaCorrectionPolicy::supersedesCorrectionChainOnAcceptance(
-                            (string) $obligation['agenda_code'],
-                            (string) $submission['submission_kind'],
-                        );
-                    $correctionChain = $supersedesCorrectionChain
-                        ? $this->repository->resolvedCorrectionsForRoot(
-                            $supplierId,
-                            $submission['environment'],
-                            $predecessor['id'],
-                        )
-                        : [];
-                    $this->repository->updateSubmissionStatus(
-                        $supplierId,
-                        $predecessor['id'],
-                        $predecessor['row_version'],
-                        'superseded',
-                        null,
-                        null,
-                        $now,
-                    );
-                    foreach ($correctionChain as $correction) {
-                        $this->stateMachine->assertTransition(
-                            $correction['status'],
-                            'superseded',
-                        );
-                        $this->repository->updateSubmissionStatus(
-                            $supplierId,
-                            $correction['id'],
-                            $correction['row_version'],
-                            'superseded',
-                            null,
-                            null,
-                            $now,
-                        );
-                    }
-                }
+            if ($targetStatus === 'accepted') {
+                $this->applyAcceptedCorrectionEffects(
+                    $supplierId,
+                    $submission,
+                    $obligation,
+                    $predecessor,
+                    $predecessorObligation,
+                    $now,
+                );
             }
 
             return [
@@ -1094,6 +1071,319 @@ final class PayrollSubmissionService
                 'row_version' => $rowVersion,
             ];
         });
+    }
+
+    /**
+     * Přijetí podle RUČNÍHO potvrzení účetní, že úřad podání přijal.
+     *
+     * Volá ho výhradně {@see PayrollSubmissionManualAcceptanceService}, která
+     * k němu ve stejné transakci zapíše neměnný záznam: kdo, kdy, proč a z jakého
+     * stavu. Automat hranu do `accepted` z většiny těchhle stavů nezná schválně
+     * — bez protokolu ji smí projít jen tahle doložená cesta, ne obecné
+     * {@see self::transition()}.
+     *
+     * Následky jsou TYTÉŽ jako u ověřeného přijetí: povinnost se splní a přijatá
+     * oprava nahradí předchůdce. Na rozdíl od protokolu ale nic nepřebírá
+     * z jeho obsahu (identity formulářů, variabilní symbol), protože žádný
+     * obsah nemá.
+     *
+     * @return array{
+     *   id:int,status:string,previous_status:string,row_version:int,
+     *   obligation_id:int,environment:string,channel:string,
+     *   superseded_predecessor:bool
+     * }
+     */
+    public function acceptManually(
+        int $supplierId,
+        int $submissionId,
+        int $expectedRowVersion,
+    ): array {
+        $this->assertPositive($supplierId, 'Firma podání');
+        $this->assertPositive($submissionId, 'Podání');
+        $this->assertPositive($expectedRowVersion, 'Verze podání');
+
+        return $this->repository->transaction(function () use (
+            $supplierId,
+            $submissionId,
+            $expectedRowVersion,
+        ): array {
+            $submission = $this->lockedExpectedSubmission(
+                $supplierId,
+                $submissionId,
+                $expectedRowVersion,
+            );
+            $previousStatus = $submission['status'];
+            if (!in_array(
+                $previousStatus,
+                PayrollSubmissionStateMachine::MANUALLY_ACCEPTABLE_STATUSES,
+                true,
+            )) {
+                throw new \DomainException(sprintf(
+                    'Podání ve stavu „%s" nelze ručně označit za přijaté.',
+                    $previousStatus,
+                ));
+            }
+            [$predecessor, $predecessorObligation] = $this->lockAcceptancePredecessor(
+                $supplierId,
+                $submission,
+            );
+            $obligation = $this->repository->lockObligation(
+                $supplierId,
+                $submission['obligation_id'],
+                $submission['environment'],
+            );
+            if ($obligation === null) {
+                throw new \DomainException(
+                    'Povinnost podání nebyla nalezena ve stejné firmě.',
+                );
+            }
+            if ($obligation['status'] === 'cancelled') {
+                throw new \DomainException(
+                    'Povinnost podání je zrušená, přijetí k ní nelze zapsat.',
+                );
+            }
+            $now = $this->now();
+            $rowVersion = $this->repository->updateSubmissionStatus(
+                $supplierId,
+                $submissionId,
+                $expectedRowVersion,
+                'accepted',
+                null,
+                null,
+                $now,
+            );
+            $this->repository->updateObligationStatus(
+                $supplierId,
+                $submission['environment'],
+                $submission['obligation_id'],
+                $obligation['row_version'],
+                'fulfilled',
+            );
+            $superseded = $this->applyAcceptedCorrectionEffects(
+                $supplierId,
+                $submission,
+                $obligation,
+                $predecessor,
+                $predecessorObligation,
+                $now,
+            );
+
+            return [
+                'id' => $submissionId,
+                'status' => 'accepted',
+                'previous_status' => $previousStatus,
+                'row_version' => $rowVersion,
+                'obligation_id' => $submission['obligation_id'],
+                'environment' => $submission['environment'],
+                'channel' => $submission['channel'],
+                'superseded_predecessor' => $superseded,
+            ];
+        });
+    }
+
+    /**
+     * Ověřený protokol dorazil k podání, které účetní ručně označila za přijaté,
+     * a říká něco jiného.
+     *
+     * Protokol má přednost, ale rozpor se nesmí ztratit: zapíše se jako problém
+     * podání (odkaz na ruční potvrzení i protokol) a povinnost se vrátí ke
+     * kontrole. Stav podání se vrátí na výrok protokolu, jen když to jde bez
+     * vedlejších škod — tedy když ruční přijetí nenahradilo předchůdce
+     * a protokol vyslovuje rozhodnutí (`waiting_for_identity` rozhodnutím není
+     * a datum rozhodnutí by se z řádku smazat nedalo). Jinak zůstává `accepted`
+     * a o dalším rozhodne účetní podle nálezu.
+     *
+     * @return array{status:string,row_version:int,year_close_reopen_required:bool}
+     */
+    private function reconcileManualAcceptance(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        int $obligationId,
+        int $currentVersion,
+        string $remoteStatus,
+        int $receiptId,
+        ?int $importedBy,
+    ): array {
+        $unchanged = [
+            'status' => 'accepted',
+            'row_version' => $currentVersion,
+            'year_close_reopen_required' => false,
+        ];
+        if ($this->manualAcceptances === null
+            || !in_array($remoteStatus, self::MANUAL_ACCEPTANCE_CONTRADICTIONS, true)
+        ) {
+            return $unchanged;
+        }
+        $manual = $this->manualAcceptances->latest($supplierId, $environment, $submissionId);
+        if ($manual === null) {
+            return $unchanged;
+        }
+        $this->repository->insertIssue(
+            $supplierId,
+            $environment,
+            $submissionId,
+            null,
+            'error',
+            'remote',
+            PayrollSubmissionManualAcceptanceRepository::CONTRADICTION_ISSUE_CODE,
+            PayrollSubmissionManualAcceptanceRepository::CONTRADICTION_ENTITY_TYPE,
+            $manual['id'] . ':' . $receiptId,
+            null,
+            null,
+            $importedBy,
+        );
+        $currentVersion = $this->repository->bumpSubmissionVersion(
+            $supplierId,
+            $submissionId,
+            $currentVersion,
+        );
+        $status = 'accepted';
+        $yearCloseReopenRequired = false;
+        if (!$manual['superseded_predecessor']
+            && in_array($remoteStatus, ['partially_accepted', 'rejected', 'correction_required'], true)
+        ) {
+            try {
+                $currentVersion = $this->repository->updateSubmissionStatus(
+                    $supplierId,
+                    $submissionId,
+                    $currentVersion,
+                    $remoteStatus,
+                    null,
+                    null,
+                    $this->now(),
+                );
+                $status = $remoteStatus;
+            } catch (PayrollYearClosedException) {
+                $yearCloseReopenRequired = true;
+            }
+        }
+        $obligation = $this->repository->lockObligation($supplierId, $obligationId, $environment);
+        if ($obligation !== null && $obligation['status'] !== 'manual_review') {
+            $this->repository->updateObligationStatus(
+                $supplierId,
+                $environment,
+                $obligationId,
+                $obligation['row_version'],
+                'manual_review',
+            );
+        }
+
+        return [
+            'status' => $status,
+            'row_version' => $currentVersion,
+            'year_close_reopen_required' => $yearCloseReopenRequired,
+        ];
+    }
+
+    /**
+     * @param array{corrects_submission_id:?int} $submission
+     * @return array{0:?array<string,mixed>,1:?array<string,mixed>}
+     */
+    private function lockAcceptancePredecessor(int $supplierId, array $submission): array
+    {
+        if ($submission['corrects_submission_id'] === null) {
+            return [null, null];
+        }
+        $predecessor = $this->repository->lockSubmission(
+            $supplierId,
+            $submission['corrects_submission_id'],
+        );
+        $predecessorObligation = $predecessor === null
+            ? null
+            : $this->repository->lockObligation(
+                $supplierId,
+                $predecessor['obligation_id'],
+                $predecessor['environment'],
+            );
+
+        return [$predecessor, $predecessorObligation];
+    }
+
+    /**
+     * Co přijetí opravy udělá s předchůdcem — jediné místo pro ověřené
+     * i ruční přijetí, aby se obě cesty nerozešly.
+     *
+     * @param array<string,mixed> $submission
+     * @param array<string,mixed> $obligation
+     * @param array<string,mixed>|null $predecessor
+     * @param array<string,mixed>|null $predecessorObligation
+     * @return bool zda se předchůdce nahradil
+     */
+    private function applyAcceptedCorrectionEffects(
+        int $supplierId,
+        array $submission,
+        array $obligation,
+        ?array $predecessor,
+        ?array $predecessorObligation,
+        string $now,
+    ): bool {
+        if ($submission['corrects_submission_id'] === null) {
+            return false;
+        }
+        if ($predecessor === null
+            || $predecessor['environment']
+                !== $submission['environment']
+            || $predecessorObligation === null
+            || !$this->sameObligationScope(
+                $obligation,
+                $predecessorObligation,
+            )
+            || !in_array(
+                $predecessor['status'],
+                PayrollAgendaCorrectionPolicy::correctableStatuses(
+                    (string) $obligation['agenda_code'],
+                ),
+                true,
+            )
+        ) {
+            throw new \DomainException(
+                'Předchůdce přijaté opravy už není způsobilý k nahrazení.',
+            );
+        }
+        if (!PayrollAgendaCorrectionPolicy::supersedesPredecessorOnAcceptance(
+            (string) $obligation['agenda_code'],
+            (string) $submission['submission_kind'],
+        )) {
+            return false;
+        }
+        $supersedesCorrectionChain = PayrollAgendaCorrectionPolicy::supersedesCorrectionChainOnAcceptance(
+            (string) $obligation['agenda_code'],
+            (string) $submission['submission_kind'],
+        );
+        $correctionChain = $supersedesCorrectionChain
+            ? $this->repository->resolvedCorrectionsForRoot(
+                $supplierId,
+                $submission['environment'],
+                $predecessor['id'],
+            )
+            : [];
+        $this->repository->updateSubmissionStatus(
+            $supplierId,
+            $predecessor['id'],
+            $predecessor['row_version'],
+            'superseded',
+            null,
+            null,
+            $now,
+        );
+        foreach ($correctionChain as $correction) {
+            $this->stateMachine->assertTransition(
+                $correction['status'],
+                'superseded',
+            );
+            $this->repository->updateSubmissionStatus(
+                $supplierId,
+                $correction['id'],
+                $correction['row_version'],
+                'superseded',
+                null,
+                null,
+                $now,
+            );
+        }
+
+        return true;
     }
 
     /**
@@ -1185,20 +1475,40 @@ final class PayrollSubmissionService
                     'Část protokolu nepatří do stejného podání.',
                 );
             }
+            /*
+             * Dílčí balík rozděleného hlášení JMHZ se odesílá zvlášť a ČSSZ mu
+             * přidělí vlastní CorrelationID; na podání je zapsané jen to první.
+             * Protokol balíku se proto ověřuje proti CorrelationID jeho pokusu
+             * o odeslání — ale jen tehdy, když ho ledger pokusů u TOHOTO
+             * podání opravdu vede. Jiné CorrelationID vazbu nezíská.
+             */
+            $expectedCorrelation = $submission['correlation_reference'];
+            if ($expectedCorrelation !== null
+                && $correlationReference !== null
+                && !hash_equals($expectedCorrelation, $correlationReference)
+                && $this->repository->transportAttemptHasCorrelation(
+                    $supplierId,
+                    $submission['environment'],
+                    $submissionId,
+                    $correlationReference,
+                )
+            ) {
+                $expectedCorrelation = $correlationReference;
+            }
             $verified = $verifier?->verify(
                 $bytes,
                 $channel,
                 $submission['environment'],
-                $submission['correlation_reference'],
+                $expectedCorrelation,
             );
             $trusted = $verified !== null;
             $remoteStatus = $verified?->remoteStatus;
             $verifiedCorrelation = $verified?->correlationReference;
             if ($trusted
-                && $submission['correlation_reference'] !== null
+                && $expectedCorrelation !== null
                 && $verifiedCorrelation !== null
                 && !hash_equals(
-                    $submission['correlation_reference'],
+                    $expectedCorrelation,
                     $verifiedCorrelation,
                 )
             ) {
@@ -1206,8 +1516,9 @@ final class PayrollSubmissionService
                     'Ověřený protokol patří jiné correlation reference.',
                 );
             }
-            $trustedCorrelationReference = $verifiedCorrelation
-                ?? $submission['correlation_reference'];
+            // CorrelationID podání je neměnné; protokol dílčího balíku ho nepřepisuje.
+            $trustedCorrelationReference = $submission['correlation_reference']
+                ?? $verifiedCorrelation;
             $requestFingerprint = hash(
                 'sha256',
                 CanonicalJson::encode([
@@ -1424,6 +1735,22 @@ final class PayrollSubmissionService
                 $this->now(),
                 $importedBy,
             );
+            if ($trusted && $remoteStatus !== null && $currentStatus === 'accepted') {
+                $reconciled = $this->reconcileManualAcceptance(
+                    $supplierId,
+                    $submission['environment'],
+                    $submissionId,
+                    $submission['obligation_id'],
+                    $currentVersion,
+                    $remoteStatus,
+                    $receiptId,
+                    $importedBy,
+                );
+                $currentVersion = $reconciled['row_version'];
+                $currentStatus = $reconciled['status'];
+                $yearCloseReopenRequired = $yearCloseReopenRequired
+                    || $reconciled['year_close_reopen_required'];
+            }
             if ($verified !== null && $verified->formOutcomes !== []) {
                 if (!in_array(
                     $protocolCode,
@@ -1486,14 +1813,59 @@ final class PayrollSubmissionService
                         $receiptId,
                         $importedBy,
                     );
-                $this->registrationReceiptIdentities
-                    ->applyAcceptedEmploymentRegistration(
+                $registered = $this->registrationReceiptIdentities
+                    ->applyAcceptedEmploymentRegistrationOutcomes(
                         $supplierId,
                         $submission['environment'],
                         $submissionId,
                         $receiptId,
                         $importedBy,
                     );
+                /*
+                 * Protokol přihlášku přijal, ale přidělený identifikátor nemá
+                 * předepsaný tvar, takže se do evidence nezapsal. Bez nálezu
+                 * by přijaté podání vypadalo hotové a čísla by tiše chyběla.
+                 */
+                $notAdopted = [];
+                foreach ($registered['unusable'] as $unusable) {
+                    $notAdopted[] = [
+                        $unusable['employment_id'],
+                        $unusable['identifier_type'] === 'ik_mpsv'
+                            ? 'registration_receipt_oic_invalid'
+                            : 'registration_receipt_id_ppv_invalid',
+                    ];
+                }
+                // Číslo z protokolu už v evidenci nese jiná osoba nebo jiný
+                // vztah (osoba vedená dvakrát) — taky se nezapsalo.
+                foreach ($registered['conflicting'] as $conflicting) {
+                    $notAdopted[] = [
+                        $conflicting['employment_id'],
+                        $conflicting['identifier_type'] === 'ik_mpsv'
+                            ? 'registration_receipt_oic_conflict'
+                            : 'registration_receipt_id_ppv_conflict',
+                    ];
+                }
+                foreach ($notAdopted as [$notAdoptedEmploymentId, $notAdoptedCode]) {
+                    $this->repository->insertIssue(
+                        $supplierId,
+                        $submission['environment'],
+                        $submissionId,
+                        $partId,
+                        'error',
+                        'remote',
+                        $notAdoptedCode,
+                        'payroll_employment',
+                        'payroll_employment:' . $notAdoptedEmploymentId,
+                        null,
+                        null,
+                        $importedBy,
+                    );
+                    $currentVersion = $this->repository->bumpSubmissionVersion(
+                        $supplierId,
+                        $submissionId,
+                        $currentVersion,
+                    );
+                }
             }
             /*
              * Identita z protokolu JMHZ. Běží ve stejné transakci jako zbytek
@@ -1687,23 +2059,18 @@ final class PayrollSubmissionService
                 ? null
                 : $this->encryption->encryptFor(
                     $detailsJson,
-                    'payroll-submission-issue:'
-                        . hash(
-                            'sha256',
-                            CanonicalJson::encode([
-                                'supplier_id' => $supplierId,
-                                'environment' =>
-                                    $submission['environment'],
-                                'submission_id' => $submissionId,
-                                'part_id' => $partId,
-                                'severity' => $severity,
-                                'validation_stage' => $validationStage,
-                                'issue_code' => $issueCode,
-                                'entity_type' => $entityType,
-                                'entity_reference' => $entityReference,
-                                'details_hash' => $detailsHash,
-                            ]),
-                        ),
+                    self::issueDetailsContext(
+                        $supplierId,
+                        $submission['environment'],
+                        $submissionId,
+                        $partId,
+                        $severity,
+                        $validationStage,
+                        $issueCode,
+                        $entityType,
+                        $entityReference,
+                        $detailsHash,
+                    ),
                 );
             $issueId = $this->repository->insertIssue(
                 $supplierId,
@@ -1796,7 +2163,38 @@ final class PayrollSubmissionService
             && $artifact['channel'] === $channel;
     }
 
-    private function artifactContext(
+    /** Kontext (AAD) šifrovaných detailů problému podání. */
+    public static function issueDetailsContext(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        ?int $partId,
+        string $severity,
+        string $validationStage,
+        string $issueCode,
+        ?string $entityType,
+        ?string $entityReference,
+        string $detailsHash,
+    ): string {
+        return 'payroll-submission-issue:'
+            . hash(
+                'sha256',
+                CanonicalJson::encode([
+                    'supplier_id' => $supplierId,
+                    'environment' => $environment,
+                    'submission_id' => $submissionId,
+                    'part_id' => $partId,
+                    'severity' => $severity,
+                    'validation_stage' => $validationStage,
+                    'issue_code' => $issueCode,
+                    'entity_type' => $entityType,
+                    'entity_reference' => $entityReference,
+                    'details_hash' => $detailsHash,
+                ]),
+            );
+    }
+
+    public static function artifactContext(
         int $supplierId,
         string $environment,
         int $submissionId,
@@ -1933,7 +2331,7 @@ final class PayrollSubmissionService
             ->format('Y-m-d H:i:s');
     }
 
-    private static function formOutcomeErrorsContext(
+    public static function formOutcomeErrorsContext(
         int $supplierId,
         string $environment,
         int $submissionId,

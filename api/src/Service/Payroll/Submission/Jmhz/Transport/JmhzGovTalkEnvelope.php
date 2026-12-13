@@ -8,6 +8,7 @@ use DOMDocument;
 use DOMElement;
 use DOMXPath;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * Sestavení GovTalk obálky pro VREP/APEP kolem podání JMHZ.
@@ -36,8 +37,42 @@ final readonly class JmhzGovTalkEnvelope
     public const NS_CSSZ_ENVELOPE = 'http://www.cssz.cz/XMLSchema/envelope';
     public const ENVELOPE_VERSION = '2.0';
 
-    /** Doložené hodnoty `Class` z oficiálního katalogu obálek ČSSZ. */
-    private const CLASSES = ['CSSZ_JMHZ', 'CSSZ_REGZEC', 'CSSZ_PREZEC'];
+    /** Doložené hodnoty `Class` z oficiálního katalogu obálek ČSSZ (`CSSZSubmClasses.pdf`). */
+    private const CLASSES = [
+        'CSSZ_JMHZ',
+        'CSSZ_REGZEC',
+        'CSSZ_PREZEC',
+        'CSSZ_NEM_PRI',
+        'CSSZ_OZUSPOJ',
+    ];
+
+    /**
+     * Kde datová věta formuláře nese variabilní symbol zaměstnavatele.
+     *
+     * Podací protokol v1.47 (str. 30): `Key[@Type="vars"]` je u podání vázaných
+     * k organizaci povinný a „kontroluje se shoda s VS uvedeným v datové větě
+     * podání". Rozpor tedy ČSSZ odmítne; zachytit ho tady je levnější.
+     * NEMPRI25 má VS v `zamestnani/VSZamestnavatel`, HZUPN20 v
+     * `zamestnani/variabilniSymbol` (XSD HZUPN20 v1.2), OZUSPOJ23 v
+     * `zamestnavatel/vs`.
+     */
+    private const FORM_PAYLOADS = [
+        'NEMPRI25' => [
+            'root' => 'NEMPRI',
+            'namespace' => 'http://schemas.cssz.cz/nem/NEMPRI25',
+            'symbol' => '/f:NEMPRI/f:datovaVeta/f:zamestnani/f:VSZamestnavatel',
+        ],
+        'HZUPN20' => [
+            'root' => 'PodaniHZUPN',
+            'namespace' => 'http://schemas.cssz.cz/nem/HZUPN20',
+            'symbol' => '/f:PodaniHZUPN/f:FormularHZUPN/f:zamestnani/f:variabilniSymbol',
+        ],
+        'OZUSPOJ23' => [
+            'root' => 'podaniOzuspoj',
+            'namespace' => 'http://schemas.cssz.cz/POJ/OZUSPOJ23',
+            'symbol' => '/f:podaniOzuspoj/f:formularOzuspoj/f:zamestnavatel/f:vs',
+        ],
+    ];
     private const ENVIRONMENTS = ['test', 'production'];
     private const PAYLOAD_PLACEHOLDER = 'JMHZ-PAYLOAD-SLOT-2f0a1c';
 
@@ -66,9 +101,7 @@ final readonly class JmhzGovTalkEnvelope
         $environment = $this->assertEnvironment($environment);
         $this->assertEnvelopeType($shape, $class);
         $payload = $this->parsePayload($bodyXml);
-        if ($class === 'CSSZ_JMHZ') {
-            $this->assertJmhzPayload($payload, $symbol, $software);
-        }
+        $this->assertPayload($shape, $class, $payload, $symbol, $software);
 
         $dom = $this->skeleton($class, $shape->submitQualifier, $shape, $symbol);
         // Protokol: „CorrelationID … při odeslání musí být prázdné." Přiděluje
@@ -241,9 +274,7 @@ final readonly class JmhzGovTalkEnvelope
         $environment = $this->assertEnvironment($environment);
         $this->assertEnvelopeType($shape, $class);
         $payload = $this->parsePayload($bodyXml);
-        if ($class === 'CSSZ_JMHZ') {
-            $this->assertJmhzPayload($payload, $symbol, $software);
-        }
+        $this->assertPayload($shape, $class, $payload, $symbol, $software);
         // Podepisují a šifrují se přesně archivované bajty. Znovunačtení přes
         // DOM slouží jen ke kontrole tvaru; jeho saveXML() by zahodilo XML
         // deklaraci a sjednotilo konce řádků, takže by změnilo SHA-256 podání.
@@ -358,24 +389,100 @@ final readonly class JmhzGovTalkEnvelope
         return $dom;
     }
 
-    private function assertJmhzPayload(
+    private function assertPayload(
+        JmhzGovTalkRequestShape $shape,
+        string $class,
         DOMDocument $payload,
         string $variableSymbol,
         JmhzSoftwareIdentification $software,
     ): void {
+        if ($class === 'CSSZ_JMHZ') {
+            // Jmenný prostor těla musí patřit ročníku, který tvrdí `eType`:
+            // JMHZ25 nese `.../podani/1.0`, JMHZ27 `.../podani/2027`.
+            $namespace = JmhzSchemaCatalog::podaniNamespaceFor(
+                JmhzSpecVersion::forEnvelopeType($shape->bodyEnvelopeType) ?? JmhzSpecVersion::V2026,
+            );
+            $this->assertJmhzPayload($payload, $variableSymbol, $software, $namespace);
+
+            return;
+        }
+        $version = JmhzSpecVersion::forEnvelopeType($shape->bodyEnvelopeType);
+        $bodyVersion = JmhzSpecVersion::fromDocumentNamespace(
+            (string) $payload->documentElement?->namespaceURI,
+        );
+        if ($version !== null && $bodyVersion !== null && $version !== $bodyVersion) {
+            throw new JmhzTransportException(
+                'jmhz_govtalk_envelope_type_mismatch',
+                'Ročník `eType` ČSSZ obálky neodpovídá ročníku datové věty v těle podání.',
+            );
+        }
+        $form = self::FORM_PAYLOADS[$shape->bodyEnvelopeType] ?? null;
+        if ($form !== null) {
+            $this->assertFormPayload($payload, $form, $variableSymbol);
+        }
+    }
+
+    /**
+     * Kořen datové věty musí patřit ohlášenému formuláři a každý VS ve větě se
+     * musí shodovat s klíčem `vars` obálky.
+     *
+     * @param array{root:string,namespace:string,symbol:string} $form
+     */
+    private function assertFormPayload(
+        DOMDocument $payload,
+        array $form,
+        string $variableSymbol,
+    ): void {
         $root = $payload->documentElement;
         if ($root === null
-            || $root->namespaceURI !== JmhzSchemaCatalog::NS_PODANI
+            || $root->namespaceURI !== $form['namespace']
+            || $root->localName !== $form['root']
+        ) {
+            throw new JmhzTransportException(
+                'jmhz_govtalk_payload_invalid',
+                'Tělo podání nepatří formuláři, pod kterým se má odeslat (čeká se kořen `'
+                    . $form['root'] . '`).',
+            );
+        }
+        $xpath = new DOMXPath($payload);
+        $xpath->registerNamespace('f', $form['namespace']);
+        $symbols = $xpath->query($form['symbol']);
+        if ($symbols === false || $symbols->length === 0) {
+            throw new JmhzTransportException(
+                'jmhz_govtalk_variable_symbol_mismatch',
+                'Variabilní symbol obálky neodpovídá variabilnímu symbolu v datové větě podání.',
+            );
+        }
+        foreach ($symbols as $symbol) {
+            if (trim($symbol->textContent) !== $variableSymbol) {
+                throw new JmhzTransportException(
+                    'jmhz_govtalk_variable_symbol_mismatch',
+                    'Variabilní symbol obálky neodpovídá variabilnímu symbolu v datové větě podání.',
+                );
+            }
+        }
+    }
+
+    private function assertJmhzPayload(
+        DOMDocument $payload,
+        string $variableSymbol,
+        JmhzSoftwareIdentification $software,
+        string $namespace,
+    ): void {
+        $root = $payload->documentElement;
+        if ($root === null
+            || $root->namespaceURI !== $namespace
             || $root->localName !== 'jmhz'
         ) {
             throw new JmhzTransportException(
                 'jmhz_govtalk_payload_invalid',
-                'Tělo podání JMHZ musí mít kořen `jmhz` v jmenném prostoru podání.',
+                'Tělo podání JMHZ musí mít kořen `jmhz` v jmenném prostoru podání'
+                    . ' ročníku, který ohlašuje obálka.',
             );
         }
 
         $xpath = new DOMXPath($payload);
-        $xpath->registerNamespace('p', JmhzSchemaCatalog::NS_PODANI);
+        $xpath->registerNamespace('p', $namespace);
         $vendor = $xpath->query('/p:jmhz/p:VENDOR')->item(0);
         if (!$vendor instanceof DOMElement
             || $vendor->getAttribute('productName') !== $software->productName
@@ -428,8 +535,10 @@ final readonly class JmhzGovTalkEnvelope
         if (!JmhzGovTalkRequestShape::isCatalogEnvelopeType($shape->bodyEnvelopeType)) {
             return;
         }
-        if ($shape->bodyEnvelopeType
-            !== JmhzGovTalkRequestShape::envelopeTypeFor($submissionClass)
+        // Kontroluje se dvojice (Class, eType), ne eType odvozený z Class:
+        // CSSZ_NEM_PRI patří dvěma formulářům.
+        if (JmhzGovTalkRequestShape::classForForm($shape->bodyEnvelopeType)
+            !== $submissionClass
         ) {
             throw new JmhzTransportException(
                 'jmhz_govtalk_envelope_type_mismatch',

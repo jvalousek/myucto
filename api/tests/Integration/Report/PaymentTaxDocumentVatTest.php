@@ -78,7 +78,7 @@ final class PaymentTaxDocumentVatTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $c = Bootstrap::buildApp()->getContainer();
+            $c = Bootstrap::buildContainer();
             $this->db            = $c->get(Connection::class);
             $this->payments      = $c->get(InvoicePaymentService::class);
             $this->taxDocCreator = $c->get(PaymentTaxDocumentCreator::class);
@@ -104,10 +104,12 @@ final class PaymentTaxDocumentVatTest extends TestCase
         }
 
         // Daňový doklad k platbě vystavuje jen plátce — vynutit a v tearDown vrátit.
+        // Zálohy tu hradí ruční úhrada, kterou podvojné účetnictví vyúčtovat nedovolí
+        // (advance_receipt_not_posted); výkazy DPH na formě účetnictví nezávisí.
         $this->origVatFlags = $pdo->query(
-            "SELECT is_vat_payer, is_identified FROM supplier WHERE id = {$this->supplierId}"
+            "SELECT is_vat_payer, is_identified, accounting_mode FROM supplier WHERE id = {$this->supplierId}"
         )->fetch(PDO::FETCH_ASSOC) ?: [];
-        $pdo->prepare('UPDATE supplier SET is_vat_payer = 1, is_identified = 0 WHERE id = ?')
+        $pdo->prepare("UPDATE supplier SET is_vat_payer = 1, is_identified = 0, accounting_mode = 'tax_evidence' WHERE id = ?")
             ->execute([$this->supplierId]);
         $mode = $pdo->prepare('SELECT proforma_payment_document FROM supplier WHERE id = ?');
         $mode->execute([$this->supplierId]);
@@ -134,10 +136,11 @@ final class PaymentTaxDocumentVatTest extends TestCase
         }
         $pdo = $this->db->pdo();
         if ($this->origVatFlags !== null && $this->supplierId > 0) {
-            $pdo->prepare('UPDATE supplier SET is_vat_payer = ?, is_identified = ?, proforma_payment_document = ? WHERE id = ?')
+            $pdo->prepare('UPDATE supplier SET is_vat_payer = ?, is_identified = ?, accounting_mode = ?, proforma_payment_document = ? WHERE id = ?')
                 ->execute([
                     (int) ($this->origVatFlags['is_vat_payer'] ?? 1),
                     (int) ($this->origVatFlags['is_identified'] ?? 0),
+                    (string) ($this->origVatFlags['accounting_mode'] ?? 'double_entry'),
                     $this->originalPaymentDocumentMode ?? ProformaPaymentDocuments::MODE_ALWAYS_TAX_DOCUMENT,
                     $this->supplierId,
                 ]);
@@ -280,6 +283,86 @@ final class PaymentTaxDocumentVatTest extends TestCase
         self::assertEqualsWithDelta(2100.00, $vat21, 0.05, 'Σ daň 21 % = původní daň (± § 37a halíře)');
         self::assertEqualsWithDelta(5000.00, $base12, 0.02, 'Σ základ 12 % = původní plnění');
         self::assertEqualsWithDelta(600.00, $vat12, 0.05, 'Σ daň 12 % = původní daň');
+    }
+
+    /**
+     * Vyúčtování plně předplacené zálohy má po odpočtu podle § 37a nulový základ i daň.
+     * Plnění vykázal daňový doklad k platbě (A.4), vyúčtování se do KH neuvádí: ani do
+     * výkazu, ani jako sekce v Knize DPH (sloupec KH, štítky v seznamu faktur).
+     */
+    public function testFullyPrepaidFinalInvoiceIsNotInKh(): void
+    {
+        $pdo = $this->db->pdo();
+        $proformaId = $this->seedProforma('2099110901', '2099-11-02', [[12000.00, 2520.00, 21.0]]);
+        $rec = $this->payments->recordPayment($proformaId, 14520.00, '2099-11-05', ['source' => 'manual']);
+        self::assertTrue($rec['became_paid']);
+        $taxDocId = $this->taxDocCreator->createForPayment($rec['payment_id'], $this->userId);
+        $this->invoiceIds[] = $taxDocId;
+        $pdo->prepare("UPDATE invoices SET varsymbol = '2099110902', status = 'paid', paid_at = tax_date WHERE id = ?")
+            ->execute([$taxDocId]);
+
+        $finalId = $this->finalCreator->create($proformaId, $this->userId, '2099-11-20', '2099-11-20');
+        $this->invoiceIds[] = $finalId;
+        $pdo->prepare("UPDATE invoices SET varsymbol = '2099110903', status = 'paid', paid_at = '2099-11-20' WHERE id = ?")
+            ->execute([$finalId]);
+        self::assertEqualsWithDelta(0.0, (float) $this->col($finalId, 'total_with_vat'), 0.001);
+
+        $sections = [];
+        foreach ($this->kh->invoiceSections($this->supplierId, self::YEAR, 11) as $row) {
+            $sections[(int) $row['invoice_id']][] = $row['section'];
+        }
+        self::assertSame(['A.4'], $sections[$taxDocId] ?? null, 'Plnění vykazuje daňový doklad k platbě.');
+        self::assertArrayNotHasKey($finalId, $sections, 'Vyúčtování s nulovým základem i daní do KH nepatří.');
+
+        $xml = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, 11)['xml']);
+        foreach ($xml->DPHKH1->VetaA4 as $a4) {
+            self::assertNotSame('2099110903', (string) $a4['c_evid_dd']);
+        }
+
+        $finalRows = [];
+        foreach ($this->bookSections(11) as $s) {
+            foreach ($s['rows'] as $row) {
+                if ((int) $row['invoice_id'] === $finalId) {
+                    $finalRows[] = $row;
+                }
+            }
+        }
+        self::assertNotEmpty($finalRows, 'Kniha DPH doklad dál eviduje.');
+        foreach ($finalRows as $row) {
+            self::assertNull($row['kh_section'], 'Kniha DPH nesmí vyúčtování přiřadit sekci KH.');
+        }
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, 11, 'monthly')['xml']))->DPHDP3;
+        self::assertSame('12000', (string) $dp->Veta1['obrat23'], 'Přiznání DPH se nemění: plnění jednou, z dokladu k platbě.');
+        self::assertSame('2520', (string) $dp->Veta1['dan23']);
+    }
+
+    /**
+     * Limit 10 000 Kč u vyúčtování se posuzuje podle částky dokladu po odpočtu zálohy
+     * (GFŘ, KH Časté dotazy, oddíl VI: doplatek 8 470 Kč z plnění 60 500 Kč patří do A.5).
+     * Plnění 12 100 Kč, záloha s dokladem 6 050 Kč → vyúčtování na 6 050 Kč jde do A.5.
+     */
+    public function testFinalInvoiceLimitUsesAmountAfterAdvance(): void
+    {
+        $pdo = $this->db->pdo();
+        $proformaId = $this->seedProforma('2099120901', '2099-12-01', [[10000.00, 2100.00, 21.0]]);
+        $rec = $this->payments->recordPayment($proformaId, 6050.00, '2099-12-03', ['source' => 'manual']);
+        $taxDocId = $this->taxDocCreator->createForPayment($rec['payment_id'], $this->userId);
+        $this->invoiceIds[] = $taxDocId;
+        $pdo->prepare("UPDATE invoices SET varsymbol = '2099120902', status = 'paid', paid_at = tax_date WHERE id = ?")
+            ->execute([$taxDocId]);
+        $this->payments->recordPayment($proformaId, 6050.00, '2099-12-10', ['source' => 'manual']);
+        $finalId = $this->finalCreator->create($proformaId, $this->userId, '2099-12-15', '2099-12-15');
+        $this->invoiceIds[] = $finalId;
+        $pdo->prepare("UPDATE invoices SET varsymbol = '2099120903', status = 'paid', paid_at = '2099-12-15' WHERE id = ?")
+            ->execute([$finalId]);
+
+        $sections = [];
+        foreach ($this->kh->invoiceSections($this->supplierId, self::YEAR, 12) as $row) {
+            $sections[(int) $row['invoice_id']] = $row;
+        }
+        self::assertSame('A.5', $sections[$finalId]['section'] ?? null);
+        self::assertEqualsWithDelta(5000.00, $sections[$finalId]['base21'], 0.02, 'Vykazuje se rozdíl po odpočtu zálohy.');
     }
 
     public function testReverseChargeProformaRefusesPaymentTaxDocument(): void

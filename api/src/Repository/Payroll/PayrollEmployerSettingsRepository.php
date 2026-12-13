@@ -17,6 +17,7 @@ final class PayrollEmployerSettingsRepository
         'partner_gross_credit' => 'partner_gross_credit_account',
         'statutory_gross_debit' => 'statutory_gross_debit_account',
         'statutory_gross_credit' => 'statutory_gross_credit_account',
+        'statutory_nonpartner_gross_credit' => 'statutory_nonpartner_gross_credit_account',
         'employer_insurance_debit' => 'employer_insurance_debit_account',
         'social_insurance_credit' => 'social_insurance_credit_account',
         'health_insurance_credit' => 'health_insurance_credit_account',
@@ -24,12 +25,15 @@ final class PayrollEmployerSettingsRepository
         'withholding_tax_credit' => 'withholding_tax_credit_account',
         'other_deductions_credit' => 'other_deductions_credit_account',
         'enforcement_deductions_credit' => 'enforcement_deductions_credit_account',
+        'enforcement_fee_revenue_credit' => 'enforcement_fee_revenue_credit_account',
         'partner_settlement_credit' => 'partner_settlement_credit_account',
         'risky_savings_debit' => 'risky_savings_debit_account',
         'risky_savings_credit' => 'risky_savings_credit_account',
         'employee_receivable_debit' => 'employee_receivable_debit_account',
         'non_deductible_benefit_debit' => 'non_deductible_benefit_debit_account',
         'travel_expense_debit' => 'travel_expense_debit_account',
+        'accident_insurance_debit' => 'accident_insurance_debit_account',
+        'accident_insurance_credit' => 'accident_insurance_credit_account',
     ];
 
     private const STRING_COLUMNS = [
@@ -71,10 +75,16 @@ final class PayrollEmployerSettingsRepository
      */
     private function defaultAccounts(int $supplierId): array
     {
+        // Nově zakládaná firma dostane nabídnuté i předkontace, které se jinak
+        // zapínají jen výslovně (odměna jednatele bez podílu 523/331); stávající
+        // firma je má uložené prázdné a nemění se jí nic.
         $codes = PayrollAccountingDefaults::codes();
+        foreach (PayrollAccountingDefaults::EXPLICIT_ONLY_ACCOUNTS as $key) {
+            $codes[$key] = (string) PayrollAccountingDefaults::defaultCode($key);
+        }
         $analytics = [];
-        foreach ($codes as $code) {
-            if (str_contains($code, '.')) {
+        foreach ($codes as $key => $code) {
+            if (str_contains($code, '.') || PayrollAccountingDefaults::isNullable($key)) {
                 $analytics[$code] = true;
             }
         }
@@ -98,7 +108,11 @@ final class PayrollEmployerSettingsRepository
 
         foreach ($codes as $key => $code) {
             if (isset($analytics[$code]) && !isset($available[$code])) {
-                $codes[$key] = substr($code, 0, 3);
+                // Nenastavitelná předkontace bez účtu v osnově zůstává prázdná
+                // (účtuje se jako dřív), analytika degraduje na syntetiku.
+                $codes[$key] = PayrollAccountingDefaults::isNullable($key)
+                    ? ''
+                    : substr($code, 0, 3);
             }
         }
 
@@ -118,6 +132,8 @@ final class PayrollEmployerSettingsRepository
                     settings.payroll_contact_name,
                     settings.payroll_contact_email,
                     settings.payroll_contact_phone,
+                    settings.wage_rounding,
+                    settings.posting_granularity,
                     {$columns},
                     settings.row_version, settings.created_at, settings.updated_at
                FROM payroll_employer_settings settings
@@ -139,6 +155,8 @@ final class PayrollEmployerSettingsRepository
                 'payroll_contact_name' => null,
                 'payroll_contact_email' => null,
                 'payroll_contact_phone' => null,
+                'wage_rounding' => 'ceil',
+                'posting_granularity' => 'summary',
                 'accounts' => $this->defaultAccounts($supplierId),
                 'offices' => [],
                 'row_version' => 0,
@@ -154,6 +172,8 @@ final class PayrollEmployerSettingsRepository
         foreach (self::STRING_COLUMNS as $column) {
             $result[$column] = $row[$column] === null ? null : (string) $row[$column];
         }
+        $result['wage_rounding'] = (string) $row['wage_rounding'];
+        $result['posting_granularity'] = (string) $row['posting_granularity'];
         $result['accounts'] = [];
         foreach (self::ACCOUNT_COLUMNS as $key => $column) {
             $result['accounts'][$key] = (string) $row[$column];
@@ -175,7 +195,9 @@ final class PayrollEmployerSettingsRepository
      *   payroll_contact_name:?string,
      *   payroll_contact_email:?string,
      *   payroll_contact_phone:?string,
-     *   accounts:array<string,string>,
+     *   wage_rounding?:?string,
+     *   posting_granularity?:?string,
+     *   accounts:?array<string,string>,
      *   offices:list<array{
      *     code:string,
      *     name:string,
@@ -236,6 +258,72 @@ final class PayrollEmployerSettingsRepository
         }
 
         return $this->get($supplierId);
+    }
+
+    /**
+     * Doplní kód OSSZ jen tam, kde v nastavení zaměstnavatele chybí.
+     *
+     * Podmínka je v samotném UPDATE, takže souběžně vyplněnou hodnotu nepřepíše,
+     * a zvýšená `row_version` shodí rozpracovaný formulář na konflikt místo toho,
+     * aby jeho uložení doplněný kód tiše vrátilo na prázdno.
+     */
+    public function fillEmptySocialSecurityOfficeCode(int $supplierId, string $code): bool
+    {
+        $update = $this->db->pdo()->prepare(
+            "UPDATE payroll_employer_settings
+                SET social_security_office_code = ?, row_version = row_version + 1
+              WHERE supplier_id = ?
+                AND (social_security_office_code IS NULL OR TRIM(social_security_office_code) = '')"
+        );
+        $update->execute([$code, $supplierId]);
+
+        return $update->rowCount() === 1;
+    }
+
+    /** Doplní registrační číslo zaměstnavatele, jen když chybí (stejně jako kód OSSZ). */
+    public function fillEmptyEmployerRegistrationNumber(int $supplierId, string $number): bool
+    {
+        $update = $this->db->pdo()->prepare(
+            "UPDATE payroll_employer_settings
+                SET employer_registration_number = ?, row_version = row_version + 1
+              WHERE supplier_id = ?
+                AND (employer_registration_number IS NULL OR TRIM(employer_registration_number) = '')"
+        );
+        $update->execute([$number, $supplierId]);
+
+        return $update->rowCount() === 1;
+    }
+
+    /**
+     * Doplní VS ČSSZ výchozí účtárně, která ho nemá a nemá ani historii registrace.
+     *
+     * Sloupec je jinak jen poslední hodnotou historie registrace
+     * ({@see PayrollOfficeRegistrationRepository}); účtárnu s historií proto
+     * nechává být. Účinnost se nevymýšlí, historie zůstává prázdná a přidáním
+     * první registrace se sloupec srovná podle ní.
+     */
+    public function fillEmptyDefaultOfficeSocialSecuritySymbol(int $supplierId, string $symbol): bool
+    {
+        $update = $this->db->pdo()->prepare(
+            "UPDATE payroll_offices office
+               JOIN payroll_employer_settings settings
+                 ON settings.supplier_id = office.supplier_id
+                AND settings.default_office_id = office.id
+                SET office.social_security_variable_symbol = ?,
+                    office.row_version = office.row_version + 1
+              WHERE office.supplier_id = ?
+                AND (office.social_security_variable_symbol IS NULL
+                     OR office.social_security_variable_symbol = '')
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM payroll_office_registration_versions version
+                     WHERE version.supplier_id = office.supplier_id
+                       AND version.office_id = office.id
+                )"
+        );
+        $update->execute([$symbol, $supplierId]);
+
+        return $update->rowCount() === 1;
     }
 
     /**
@@ -372,16 +460,22 @@ final class PayrollEmployerSettingsRepository
     private function insertSettings(int $supplierId, int $defaultOfficeId, array $data): void
     {
         $columns = array_merge(
-            ['supplier_id', 'default_office_id'],
+            ['supplier_id', 'default_office_id', 'wage_rounding', 'posting_granularity'],
             self::STRING_COLUMNS,
             array_values(self::ACCOUNT_COLUMNS),
         );
-        $values = [$supplierId, $defaultOfficeId];
+        $values = [
+            $supplierId,
+            $defaultOfficeId,
+            $data['wage_rounding'] ?? 'ceil',
+            $data['posting_granularity'] ?? 'summary',
+        ];
         foreach (self::STRING_COLUMNS as $column) {
             $values[] = $data[$column];
         }
+        $accounts = $data['accounts'] ?? $this->defaultAccounts($supplierId);
         foreach (self::ACCOUNT_COLUMNS as $key => $_column) {
-            $values[] = $data['accounts'][$key];
+            $values[] = $accounts[$key];
         }
 
         $this->db->pdo()->prepare(
@@ -399,13 +493,23 @@ final class PayrollEmployerSettingsRepository
     ): void {
         $assignments = ['default_office_id = ?'];
         $values = [$defaultOfficeId];
+        if (($data['wage_rounding'] ?? null) !== null) {
+            $assignments[] = 'wage_rounding = ?';
+            $values[] = $data['wage_rounding'];
+        }
+        if (($data['posting_granularity'] ?? null) !== null) {
+            $assignments[] = 'posting_granularity = ?';
+            $values[] = $data['posting_granularity'];
+        }
         foreach (self::STRING_COLUMNS as $column) {
             $assignments[] = "{$column} = ?";
             $values[] = $data[$column];
         }
-        foreach (self::ACCOUNT_COLUMNS as $key => $column) {
-            $assignments[] = "{$column} = ?";
-            $values[] = $data['accounts'][$key];
+        if ($data['accounts'] !== null) {
+            foreach (self::ACCOUNT_COLUMNS as $key => $column) {
+                $assignments[] = "{$column} = ?";
+                $values[] = $data['accounts'][$key];
+            }
         }
         $assignments[] = 'row_version = row_version + 1';
         $values[] = $supplierId;

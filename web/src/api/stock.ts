@@ -1,6 +1,7 @@
+import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 import type { CatalogJob } from './catalogJobs'
-import type { ProductSetDefinition } from './eshop'
+import type { ProductSetDefinition, ProductUpdatePayload } from './eshop'
 import { downloadApiFilePost } from '@/utils/downloadFile'
 
 /**
@@ -9,11 +10,13 @@ import { downloadApiFilePost } from '@/utils/downloadFile'
  * Vše pod `X-Supplier-Id` hlavičkou (auto přes api/client.ts interceptor).
  */
 
-export type StockItemType = 'material' | 'goods' | 'product'
+export type StockItemType = 'material' | 'goods' | 'product' | 'service'
+/** Druh položky pro EET: běžné zboží, dárkový poukaz na konkrétní plnění, hodnotový poukaz / kredit. */
+export type StockItemEetKind = 'standard' | 'specific_voucher' | 'stored_value'
 export type StockItemLifecycleStatus = 'draft' | 'ready' | 'retired'
 export type StockTrackingMode = 'none' | 'lot' | 'serial'
 export type StockDocType = 'receipt' | 'issue' | 'transfer'
-export type StockDocOrigin = 'manual' | 'invoice' | 'credit_note' | 'purchase_invoice' | 'inventory' | 'purchase_order'
+export type StockDocOrigin = 'manual' | 'invoice' | 'credit_note' | 'purchase_invoice' | 'inventory' | 'purchase_order' | 'serial_assignment'
 export type StockDocStatus = 'draft' | 'posted' | 'reversed'
 export type StockTakeStatus = 'draft' | 'preparing' | 'counting' | 'closed'
 export type LandedCostAllocation = 'by_value' | 'by_qty'
@@ -30,12 +33,21 @@ export interface StockItemEffectivePrice {
   promo_qty_available?: string | null
 }
 
+/** Kde karta vyhověla hledání, když ne v kódu, názvu ani EAN (od 3 znaků). */
+export interface StockSearchMatch {
+  kind: 'serial' | 'lot' | 'attribute'
+  value: string
+  /** Název parametru u `kind = attribute`. */
+  attribute: string | null
+}
+
 export interface StockItem extends StockItemEffectivePrice {
   id: number
   supplier_id: number
   sku: string
   name: string
   item_type: StockItemType
+  eet_item_kind?: StockItemEetKind
   manufacturer_id: number | null
   unit: string
   tracking_mode?: StockTrackingMode
@@ -63,12 +75,19 @@ export interface StockItem extends StockItemEffectivePrice {
   note: string | null
   created_at: string
   updated_at: string
+  /** Jen ve výsledku hledání (`q`). */
+  search_match?: StockSearchMatch | null
+  /** Jen se `display_attribute_id`: hodnota zvoleného parametru jako text (bool = '1'/'0'). */
+  display_attribute_value?: string | null
 }
 
 export interface StockItemPayload {
+  /** Aktuální verze karty pro klientský zápis. */
+  row_version?: number
   sku?: string
   name: string
   item_type: StockItemType
+  eet_item_kind?: StockItemEetKind
   unit: string
   tracking_mode?: StockTrackingMode
   ean?: string | null
@@ -82,7 +101,13 @@ export interface StockItemPayload {
   intrastat_supplementary_unit_coefficient?: string | number | null
   is_active?: boolean
   note?: string | null
+  /** Jen při založení; služba je vždy neskladová. Hotové kartě ho mění editor produktu. */
+  is_stocked?: boolean
 }
+
+/** E-shop parametry z formuláře nové karty; server je přijme jen s právem `eshop.write`. */
+export type StockItemEshopFields = Pick<ProductUpdatePayload,
+  'manufacturer_id' | 'warranty_months' | 'delivery_days' | 'export_eshop' | 'weight_g' | 'pricing_base'>
 
 export type IntrastatDirection = 'dispatch' | 'arrival'
 export type IntrastatIssueSeverity = 'error' | 'warning'
@@ -190,6 +215,7 @@ export interface ProductAssemblyListResponse {
 }
 
 export interface StockItemSearchResult extends StockItemEffectivePrice {
+  item_type?: StockItemType
   id: number
   sku: string
   name: string
@@ -203,8 +229,20 @@ export interface StockItemSearchResult extends StockItemEffectivePrice {
   default_sale_unit?: string | null
   /** Kód balení, když dotaz přesně odpovídá EAN balení; jinak null. */
   matched_unit?: string | null
+  /** Jen čtečka (`scanItems`): načtené sériové číslo nebo šarže karty. */
+  matched_tracking?: {
+    tracking_type: 'serial' | 'lot'
+    serial_number: string | null
+    lot_code: string | null
+    expires_on: string | null
+  } | null
   /** Karta má individuální ceny zákazníků (zapíná nacenění v editoru faktury). */
   has_customer_prices?: boolean
+  search_match?: StockSearchMatch | null
+  /** Karta hlídá stav skladu (false = neskladová položka, `qty` null). */
+  is_stocked?: boolean
+  /** Stav v základní jednotce jako GET /stock/availability (s `warehouse_id` jen ten sklad). */
+  qty?: string | null
 }
 
 /**
@@ -221,6 +259,18 @@ export interface StockItemPackagingUnit {
   ean: string | null
   /** Kód používají vystavené doklady karty, backend proto odmítne jeho odebrání i změnu poměru. */
   in_use?: boolean
+}
+
+/** Účet a dimenze, které položka dokladu dostane z produktu (produkt > kategorie). */
+export interface StockItemPostingDefaults {
+  own_revenue_account_code: string | null
+  own_expense_account_code: string | null
+  revenue_account_code: string | null
+  revenue_account_source: 'product' | 'product_category' | null
+  expense_account_code: string | null
+  expense_account_source: 'product' | 'product_category' | null
+  dimensions: Record<number, number>
+  dimension_sources: Record<number, 'product' | 'product_category'>
 }
 
 export interface StockItemPackaging {
@@ -323,6 +373,8 @@ export interface StockQuoteRequestLine {
 
 export interface StockQuoteRequest {
   client_id: number | null
+  /** Cenová hladina zvolená na dokladu; null = hladina odběratele. */
+  price_level_id?: number | null
   currency: string
   date: string | null
   lines: StockQuoteRequestLine[]
@@ -341,6 +393,8 @@ export interface StockQuoteLine {
   /** Cena bez DPH za ZVOLENOU jednotku; null = pro danou měnu karta cenu nemá. */
   unit_price: string | null
   base_unit_price: string
+  /** Ceníková cena bez DPH za zvolenou jednotku (standardní cena před slevou, hladinou i akcí); null = neznámá. */
+  list_unit_price?: string | null
   price_source: StockQuotePriceSource
   customer_price_id: number | null
   /** Sleva zákazníka nebo hladiny v % (price_source = customer_discount / price_level_discount). */
@@ -373,6 +427,8 @@ export interface StockItemListFilters {
   qty_max?: string | number
   sort?: 'sku' | 'name' | 'type' | 'qty' | 'value'
   direction?: 'asc' | 'desc'
+  /** Volitelný sloupec seznamu s hodnotou jednoho parametru karty (nefiltruje). */
+  display_attribute_id?: number
   page?: number
   per_page?: number
 }
@@ -511,6 +567,18 @@ export interface WarehouseLocation {
   is_active: boolean
 }
 
+export interface StockLocationQuantity {
+  warehouse_id: number
+  location_id: number
+  location_code: string
+  location_name: string
+  stock_item_id: number
+  sku: string
+  name: string
+  unit: string
+  quantity: string
+}
+
 export interface TrackingAllocationInput {
   stock_tracking_unit_id?: number | null
   quantity: string | number
@@ -522,12 +590,45 @@ export interface TrackingAllocationInput {
   location_to_id?: number | null
 }
 
+export interface StockTrackingChoices {
+  tracking_mode: StockTrackingMode
+  base_unit: string
+  in_stock: Array<{ serial_number: string | null; lot_code: string | null; expires_on: string | null; quantity: string }>
+  /** Jen u dobropisu k faktuře: kusy vydané původní fakturou a dosud nevrácené; jinak null. */
+  returnable: Array<{ serial_number: string | null; lot_code: string | null; expires_on: string | null; quantity: string }> | null
+}
+
 export interface StockTrackingOverview {
   tracking_mode: StockTrackingMode
   base_unit: string
   units: Array<{ id: number; unit_code: string; numerator: number; denominator: number }>
   inventory: Array<{ stock_tracking_unit_id: number; tracking_type: 'lot' | 'serial'; lot_code: string | null; serial_number: string | null; expires_on: string | null; warehouse_id: number; location_id: number | null; warehouse_code: string; location_code: string | null; quantity: string }>
   history: Array<Record<string, unknown>>
+  serial_assignment_stock?: SerialAssignmentStock[]
+}
+
+export interface SerialAssignmentStock {
+  warehouse_id: number
+  warehouse_code: string
+  quantity: number
+}
+
+/** Oprava kódu a data spotřeby šarže; chybějící klíč hodnotu ponechá, `expires_on: null` expiraci smaže. */
+export interface StockTrackingUnitPayload {
+  lot_code?: string
+  expires_on?: string | null
+}
+
+/** Šarže karty v seznamu k opravě (kmen šarže bez pohybů). */
+export interface StockTrackingLotUnit {
+  id: number
+  lot_code: string
+  expires_on: string | null
+}
+
+export interface StockTrackingUnitResult {
+  unit: { id: number; lot_code: string; expires_on: string | null }
+  updated: { invoices: number; stock_drafts: number; stock_posted: number; fulfillment: number }
 }
 
 export interface StockLevelRow {
@@ -574,8 +675,28 @@ export interface StockLedgerRow {
   unit_cost: string
   value_total: string
   note: string | null
+  /** Pohyb z převzaté historie skladu (import historických dokladů). */
+  imported?: boolean
+  /** Faktura/dobropis, který výdej či vratku vyvolal (null bez práva k fakturám). */
+  invoice_id: number | null
+  invoice_number: string | null
+  invoice_type: string | null
+  purchase_invoice_id: number | null
+  purchase_invoice_number: string | null
+  /** Odběratel (FV), dodavatel (PF) nebo volný text ručního dokladu. */
+  partner: StockLedgerPartner | null
+  /** Prodejní cena řádku faktury bez DPH za `sale_unit` v měně `sale_currency`. */
+  sale_unit_price: string | null
+  sale_unit: string | null
+  sale_currency: string | null
   /** Doplněno FE (running balance dopočtená BE stránku po stránce). */
   balance_after?: string
+}
+
+export interface StockLedgerPartner {
+  kind: 'client' | 'vendor' | 'text'
+  id: number | null
+  name: string
 }
 
 export interface StockItemMovementsResponse {
@@ -598,16 +719,56 @@ export interface StockDocumentLine {
   invoice_item_id?: number | null
   purchase_invoice_item_id?: number | null
   purchase_order_line_id?: number | null
+  /** Po zaúčtování uloží kód z řádku faktury ke kartě. */
+  remember_seller_code?: boolean
+  fill_intrastat?: boolean
   source_description?: string | null
   source_qty?: string | null
   line_no?: number
   note?: string | null
+  location_id?: number | null
+  location_to_id?: number | null
   tracking_mode?: StockTrackingMode
   tracking_allocations?: TrackingAllocationInput[]
   // joined (read-only, jen v odpovědi)
   sku?: string
   name?: string
   unit?: string
+}
+
+/** Bez práva číst faktury přijdou jen čísla řádků nestornovaných faktur. */
+export interface ReceiptSalesInvoice {
+  line_nos: number[]
+  invoice_id?: number
+  varsymbol?: string | null
+  status?: string
+  client_name?: string | null
+}
+
+export interface ReceiptInvoiceWarningLine {
+  line_id: number
+  line_no: number
+  sku: string
+}
+
+export interface ReceiptInvoiceCreated {
+  id: number
+  _warnings?: string[]
+  _warning_meta?: {
+    receipt_tracking_unavailable?: { lines: (ReceiptInvoiceWarningLine & {
+      units: { serial_number: string | null; lot_code: string | null; requested: string; available: string }[]
+    })[] }
+    receipt_foreign_client_domestic_vat?: { lines: ReceiptInvoiceWarningLine[] }
+    oss_derived_notes?: { items: { item: number; manual_review: boolean; message: string }[] }
+    exchange_rate_cnb_deviation?: { used_rate: number; cnb_rate: number; diff_percent: number }
+  }
+}
+
+export interface ReceiptInvoicePayload {
+  client_id: number
+  price_level_id?: number | null
+  lines?: { line_id: number; manual_price?: boolean }[]
+  allow_duplicate?: boolean
 }
 
 export interface StockDocument {
@@ -625,6 +786,8 @@ export interface StockDocument {
   purchase_invoice_id: number | null
   purchase_order_id: number | null
   stock_take_id: number | null
+  /** Úloha importu historie skladu, která doklad převzala (převzatý doklad nejde stornovat). */
+  history_import_job_id?: number | null
   journal_entry_id: number | null
   reversal_document_id: number | null
   status: StockDocStatus
@@ -639,12 +802,16 @@ export interface StockDocument {
   warehouse_to_code?: string | null
   warehouse_to_name?: string | null
   lines?: StockDocumentLine[]
+  /** Jen detail příjemky: vydané faktury vzniklé z jejích řádků. */
+  sales_invoices?: ReceiptSalesInvoice[]
+  /** Jen příjemka: uložené vedlejší náklady. Dokud nějaké jsou, řídí extra_cost řádků. */
+  landed_costs?: Array<Required<Pick<StockReceiptLandedCost, 'description' | 'allocation'>> & { id: number; amount: string; purchase_invoice_id: number | null; purchase_invoice_item_id: number | null }>
   warnings?: string[]
 }
 
 export interface StockDocumentPayload {
   doc_type: StockDocType
-  origin?: StockDocOrigin
+  origin?: Exclude<StockDocOrigin, 'serial_assignment'>
   doc_date: string
   description: string
   warehouse_id: number
@@ -653,6 +820,8 @@ export interface StockDocumentPayload {
   invoice_id?: number
   purchase_invoice_id?: number
   stock_take_id?: number
+  /** Nahradí uložené vedlejší náklady příjemky (přidání, úprava i smazání). */
+  landed_costs?: StockReceiptLandedCost[]
   lines: Array<{
     stock_item_id: number
     qty: string | number
@@ -660,9 +829,12 @@ export interface StockDocumentPayload {
     extra_cost?: string | number
     invoice_item_id?: number
     purchase_invoice_item_id?: number
+    fill_intrastat?: boolean
     source_description?: string
     source_qty?: string | number
     note?: string | null
+    location_id?: number | null
+    location_to_id?: number | null
     tracking_allocations?: TrackingAllocationInput[]
   }>
 }
@@ -671,6 +843,9 @@ export interface StockCycleCount {
   id: number
   warehouse_id: number
   location_id: number | null
+  /** Rozsah: kategorie včetně podkategorií (null = bez omezení). */
+  category_id?: number | null
+  category_name?: string | null
   status: 'draft' | 'queued' | 'running' | 'counting' | 'closed' | 'cancelled' | 'failed'
   preparation_job_id: number | null
   preparation_job?: CatalogJob | null
@@ -717,6 +892,7 @@ export interface StockTake {
   id: number
   supplier_id: number
   warehouse_id: number
+  location_id?: number | null
   take_date: string
   status: StockTakeStatus
   note: string | null
@@ -737,9 +913,93 @@ export interface StockTake {
   issue_document?: StockDocument | null
 }
 
+/** Volitelný sloupec sestavy Stav zásob (parametr karty se vybírá přes attribute_id). */
+export type StockStatusColumn = 'avg_unit_cost' | 'value_total' | 'sale_price' | 'note'
+
+export interface StockStatusFilters extends StockLevelFilters {
+  /** Kategorie karty včetně podkategorií. */
+  category_id?: number
+  /** Volitelné sloupce oddělené čárkou, 'none' = žádný; bez parametru průměrná cena a hodnota. */
+  columns?: string
+  attribute_id?: number
+}
+
+export interface StockStatusRow extends StockLevelRow {
+  /** Jen když byl sloupec vyžádán. */
+  sale_price?: string | null
+  note?: string | null
+  /** Hodnoty parametru spojené čárkou; u typu ano/ne 'true'/'false' (překládá UI). */
+  attribute_value?: string | null
+}
+
 export interface StockStatusReport {
-  items: StockLevelRow[]
+  items: StockStatusRow[]
   totals: { value_total: string; count: number }
+  /** Jen při výběru sloupců: zobrazené volitelné sloupce, parametr jako 'attribute'. */
+  columns?: Array<StockStatusColumn | 'attribute'>
+  attribute?: { id: number; code: string; name: string; unit: string | null; data_type: string } | null
+}
+
+export interface StockSalesFilters {
+  date_from?: string
+  date_to?: string
+  client_id?: number
+  category_id?: number
+  warehouse_id?: number
+  stock_item_id?: number
+  q?: string
+  group_by?: 'none' | 'client' | 'item'
+  /** Přidá řádky importovaných faktur bez karty spárované s kartou podle kódu položky. */
+  include_imported?: boolean
+  page?: number
+  per_page?: number
+}
+
+export interface StockSalesAmount { currency: string; total_without_vat: string }
+
+export interface StockSalesRow {
+  invoice_item_id: number
+  invoice_id: number
+  invoice_number: string | null
+  invoice_type: 'invoice' | 'credit_note'
+  issue_date: string
+  tax_date: string
+  client_id: number | null
+  client_name: string
+  stock_item_id: number
+  sku: string
+  name: string
+  description: string
+  warehouse_id: number | null
+  qty: string
+  unit: string
+  unit_price: string
+  total_without_vat: string
+  currency: string
+  /** Sériová čísla a šarže vydané k řádku faktury. */
+  identifiers: string[]
+  /** Řádek importované faktury bez karty, spárovaný podle kódu položky (jen s include_imported). */
+  matched_by_code?: boolean
+}
+
+export interface StockSalesGroup {
+  /** client_id nebo stock_item_id; null = doklady bez odběratele. */
+  id: number | null
+  label: string
+  /** SKU u seskupení podle karet. */
+  code: string
+  lines: number
+  documents: number
+  qty: string
+  amounts: StockSalesAmount[]
+}
+
+export interface StockSalesReport {
+  filters: Required<Pick<StockSalesFilters, 'date_from' | 'date_to' | 'group_by'>> & StockSalesFilters
+  items: StockSalesRow[]
+  groups: StockSalesGroup[]
+  totals: { lines: number; qty: string; units: string[]; amounts: StockSalesAmount[] }
+  pagination: { page: number; per_page: number; total: number; pages: number }
 }
 
 export interface StockValuationRow {
@@ -754,6 +1014,15 @@ export interface StockValuationRow {
   value_total: string
 }
 
+export interface StockValueTrendReport {
+  job_id: number
+  computed_at: string | null
+  dates: string[]
+  parent: { id: number; code: string; name: string } | null
+  groups: Array<{ kind: 'category' | 'parent' | 'uncategorized'; category_id: number | null; code: string; name: string; values: Record<string, string> }>
+  totals: Record<string, { value_total: string; count: number }>
+}
+
 export interface StockValuationReport {
   date: string
   items: StockValuationRow[]
@@ -762,6 +1031,7 @@ export interface StockValuationReport {
 
 interface StockReceiptProposalBase {
   lines: Array<{
+    order_index: number
     purchase_invoice_item_id: number
     purchase_order_line_id: number | null
     stock_item_id: number | null
@@ -770,7 +1040,20 @@ interface StockReceiptProposalBase {
     already_received: string
     remaining_qty: string
     unit_cost: string
+    seller_item_code?: string | null
+    /** Karty, u kterých má dodavatel tento kód uložený. */
+    vendor_code_cards?: Array<{ id: number; sku: string; name: string }>
+    intrastat_cn8_code?: string | null
+    intrastat_country_of_origin?: string | null
+    matched_stock_item_id?: number | null
+    match_source?: 'vendor_sku' | 'ean' | 'sku' | 'code_ean' | null
   }>
+  /** Řádky s kódem, ke kterým se nenašla karta: člověk ji vybere v okně příjemky. */
+  unmatched_lines?: StockReceiptProposalBase['lines']
+  /** Řádky bez kódu a bez EAN, které nejsou služba: člověk jim kartu vybere v okně příjemky. */
+  uncoded_lines?: StockReceiptProposalBase['lines']
+  /** Faktura má řádek, který zbývá přijmout na sklad: podle něj se nabízí příjem. */
+  has_lines_to_receive?: boolean
   cost_candidates: Array<{
     purchase_invoice_item_id: number
     description: string
@@ -818,6 +1101,8 @@ export interface StockReceiptPayload {
     stock_item_id?: number
     quantity: string | number
     unit_cost?: string | number
+    remember_seller_code?: boolean
+    fill_intrastat?: boolean
   }>
   landed_costs?: StockReceiptLandedCost[]
 }
@@ -929,7 +1214,7 @@ function toParams<T extends object>(f: T = {} as T): Record<string, string | num
 }
 
 function downloadUrl(path: string): string {
-  const sid = localStorage.getItem('myinvoice.current_supplier_id')
+  const sid = requestSupplierId()
   const params = new URLSearchParams()
   if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
   const qs = params.toString()
@@ -945,6 +1230,8 @@ export const stockApi = {
   updateWarehouse: (id: number, payload: WarehousePayload) => api.put<Warehouse>(`/stock/warehouses/${id}`, payload).then(r => r.data),
   deleteWarehouse: (id: number) => api.delete<{ deleted: true }>(`/stock/warehouses/${id}`).then(r => r.data),
   listLocations: (warehouseId?: number) => api.get<WarehouseLocation[]>('/stock/locations', { params: warehouseId ? { warehouse_id: warehouseId } : undefined }).then(r => r.data),
+  locationContents: (locationId: number, page: number, perPage: number) =>
+    api.get<{ data: StockLocationQuantity[]; meta: StockPageMeta }>(`/stock/locations/${locationId}/contents`, { params: { page, per_page: perPage } }).then(r => r.data),
   createLocation: (payload: { warehouse_id: number; code: string; name: string; is_active?: boolean }) => api.post<WarehouseLocation>('/stock/locations', payload).then(r => r.data),
   updateLocation: (id: number, payload: { warehouse_id: number; code: string; name: string; is_active?: boolean }) => api.put<WarehouseLocation>(`/stock/locations/${id}`, payload).then(r => r.data),
 
@@ -979,10 +1266,18 @@ export const stockApi = {
     const { ids, excluded_ids, ...filters } = options
     return api.post<StockItemNeighbors>(`/stock/items/${id}/neighbors`, { filters, ids, excluded_ids }, { signal: request.signal }).then(r => r.data)
   },
-  searchItems: (q: string, limit = 50) =>
-    api.get<StockItemSearchResult[]>('/stock/items/search', { params: { q, limit } }).then(r => r.data),
+  /** `warehouseId` = sklad, pro který server spočítá `qty` (sklad řádku dokladu). */
+  searchItems: (q: string, limit = 50, warehouseId?: number | null) =>
+    api.get<StockItemSearchResult[]>('/stock/items/search', {
+      params: warehouseId ? { q, limit, warehouse_id: warehouseId } : { q, limit },
+    }).then(r => r.data),
+  /** Kód ze čtečky: jen přesné shody kódu karty, EAN karty a EAN balení (`matched_unit`). */
+  scanItems: (code: string, warehouseId?: number | null) =>
+    api.get<StockItemSearchResult[]>('/stock/items/scan', {
+      params: warehouseId ? { code, warehouse_id: warehouseId } : { code },
+    }).then(r => r.data),
   getItem: (id: number, options: { signal?: AbortSignal } = {}) => api.get<StockItem>(`/stock/items/${id}`, { signal: options.signal }).then(r => r.data),
-  createItem: (payload: StockItemPayload) => api.post<StockItem>('/stock/items', payload).then(r => r.data),
+  createItem: (payload: StockItemPayload & StockItemEshopFields) => api.post<StockItem>('/stock/items', payload).then(r => r.data),
   updateItem: (id: number, payload: StockItemPayload) => api.put<StockItem>(`/stock/items/${id}`, payload).then(r => r.data),
   updateLifecycle: (id: number, status: StockItemLifecycleStatus, rowVersion: number) =>
     api.post<StockItem>(`/stock/items/${id}/lifecycle`, { status, row_version: rowVersion }).then(r => r.data),
@@ -1003,7 +1298,28 @@ export const stockApi = {
     return downloadUrl(`/stock/items/${id}/movements/export?${params.toString()}`)
   },
   itemTracking: (id: number) => api.get<StockTrackingOverview>(`/stock/items/${id}/tracking`).then(r => r.data),
+  assignSerialNumbers: (id: number, payload: { warehouse_id: number; location_id: number | null; serial_numbers: string[] }) =>
+    api.post<{ document_id: number; assigned: number }>(`/stock/items/${id}/serial-assignments`, payload).then(r => r.data),
+  /** Nabídka kusů pro řádek faktury: skladem ve skladu, u dobropisu i kusy k vrácení (returnable). */
+  trackingChoices: (id: number, params: { warehouse_id?: number | null; invoice_id?: number | null }) =>
+    api.get<StockTrackingChoices>(`/stock/items/${id}/tracking-choices`, {
+      params: { warehouse_id: params.warehouse_id ?? undefined, invoice_id: params.invoice_id ?? undefined },
+    }).then(r => r.data),
+  /** Šarže karty po stránkách (lehké, bez historie pohybů), volitelně hledání v kódu. */
+  listTrackingUnits: (itemId: number, params: { q?: string; page?: number; per_page?: number } = {}) =>
+    api.get<{ data: StockTrackingLotUnit[]; meta: StockPageMeta }>(`/stock/items/${itemId}/tracking-units`, {
+      params: { q: params.q || undefined, page: params.page ?? undefined, per_page: params.per_page ?? undefined },
+    }).then(r => r.data),
+  /** Oprava šarže na kartě; nový text se propíše do konceptů a zaúčtovaných skladových dokladů. */
+  updateTrackingUnit: (itemId: number, unitId: number, payload: StockTrackingUnitPayload) =>
+    api.put<StockTrackingUnitResult>(`/stock/items/${itemId}/tracking-units/${unitId}`, payload).then(r => r.data),
   replaceItemUnits: (id: number, units: Array<{ unit_code: string; numerator: number; denominator: number }>) => api.put(`/stock/items/${id}/units`, { units }).then(r => r.data),
+
+  // ── Výchozí účet a dimenze produktu (Účtování podle dimenzí, F1) ─────────
+  getPostingDefaults: (id: number) =>
+    api.get<StockItemPostingDefaults>(`/stock/items/${id}/posting-defaults`).then(r => r.data),
+  savePostingAccounts: (id: number, payload: { revenue_account_code?: string | null; expense_account_code?: string | null }) =>
+    api.put<{ revenue_account_code: string | null; expense_account_code: string | null }>(`/stock/items/${id}/posting-defaults`, payload).then(r => r.data),
 
   // ── Balení a individuální ceny zákazníků (issue #17) ────────────────────
   getItemPackaging: (id: number) =>
@@ -1062,38 +1378,47 @@ export const stockApi = {
   documentPdfUrl: (id: number) => downloadUrl(`/stock/documents/${id}/pdf`),
   documentsForInvoice: (invoiceId: number) =>
     api.get<StockDocument[]>(`/invoices/${invoiceId}/stock-documents`).then(r => r.data),
+  sourceReceipts: (invoiceId: number) =>
+    api.get<StockDocument[]>(`/invoices/${invoiceId}/source-receipts`).then(r => r.data),
+  createInvoiceFromReceipt: (id: number, payload: ReceiptInvoicePayload) =>
+    api.post<ReceiptInvoiceCreated>(`/stock/documents/${id}/invoice`, payload).then(r => r.data),
 
   // ── Inventury ───────────────────────────────────────────────────────────
-  listTakes: (filters: { warehouse_id?: number; status?: StockTakeStatus } = {}) =>
+  listTakes: (filters: { warehouse_id?: number; location_id?: number; status?: StockTakeStatus } = {}) =>
     api.get<StockTake[]>('/stock/takes', { params: toParams(filters) }).then(r => r.data),
   getTake: (id: number) => api.get<StockTake>(`/stock/takes/${id}`).then(r => r.data),
-  createTake: (payload: { warehouse_id: number; take_date: string; note?: string | null; counting_method: string; responsible_count_name: string; responsible_inventory_name: string }) =>
+  createTake: (payload: { warehouse_id: number; location_id?: number; take_date: string; note?: string | null; counting_method: string; responsible_count_name: string; responsible_inventory_name: string }) =>
     api.post<StockTake>('/stock/takes', payload).then(r => r.data),
-  updateTake: (id: number, lines: Array<{ id: number; counted_qty: string | number | null; surplus_unit_cost?: string | number | null }>) =>
-    api.put<StockTake>(`/stock/takes/${id}`, { lines }).then(r => r.data),
+  updateTake: (id: number, lines: Array<{ id: number; counted_qty: string | number | null; surplus_unit_cost?: string | number | null }>, addItemIds: number[] = []) =>
+    api.put<StockTake>(`/stock/takes/${id}`, addItemIds.length > 0 ? { lines, add_item_ids: addItemIds } : { lines }).then(r => r.data),
   startTake: (id: number) => api.post<StockTake>(`/stock/takes/${id}/start`).then(r => r.data),
   closeTake: (id: number) =>
     api.post<StockTake & { receipt_document: StockDocument | null; issue_document: StockDocument | null }>(`/stock/takes/${id}/close`).then(r => r.data),
   takePdfUrl: (id: number) => downloadUrl(`/stock/takes/${id}/pdf`),
   listCycleCounts: () => api.get<StockCycleCount[]>('/stock/cycle-counts').then(r => r.data),
   getCycleCount: (id: number) => api.get<StockCycleCount>(`/stock/cycle-counts/${id}`).then(r => r.data),
-  createCycleCount: (payload: { warehouse_id: number; location_id?: number | null; take_date: string; item_ids?: number[]; note?: string | null }) => api.post<StockCycleCount>('/stock/cycle-counts', payload).then(r => r.data),
+  createCycleCount: (payload: { warehouse_id: number; location_id?: number | null; category_id?: number | null; take_date: string; item_ids?: number[]; note?: string | null }) => api.post<StockCycleCount>('/stock/cycle-counts', payload).then(r => r.data),
   updateCycleCount: (id: number, lines: Array<{ id: number; counted_qty: string | number | null; surplus_unit_cost?: string | number | null }>) => api.put<StockCycleCount>(`/stock/cycle-counts/${id}`, { lines }).then(r => r.data),
   closeCycleCount: (id: number) => api.post<StockCycleCount>(`/stock/cycle-counts/${id}/close`).then(r => r.data),
 
   // ── Sestavy ─────────────────────────────────────────────────────────────
-  reportStatus: (filters: StockLevelFilters = {}) =>
+  reportStatus: (filters: StockStatusFilters = {}) =>
     api.get<StockStatusReport>('/stock/reports/status', { params: toParams(filters) }).then(r => r.data),
   reportValuation: (filters: { date?: string; warehouse_id?: number } = {}) =>
     api.get<StockValuationReport>('/stock/reports/valuation', { params: toParams(filters) }).then(r => r.data),
-  reportExportUrl: (name: 'status' | 'valuation', format: 'pdf' | 'xlsx', filters: Record<string, unknown> = {}) => {
+  reportSales: (filters: StockSalesFilters = {}) =>
+    api.get<StockSalesReport>('/stock/reports/sales', { params: toParams(filters) }).then(r => r.data),
+  reportExportUrl: (name: 'status' | 'valuation' | 'value-trend' | 'sales', format: 'pdf' | 'xlsx', filters: Record<string, unknown> = {}) => {
     const params = new URLSearchParams(toParams({ ...filters, format }) as Record<string, string>)
     return downloadUrl(`/stock/reports/${name}/export?${params.toString()}`)
   },
 
   // ── Příjem na sklad z přijaté faktury ───────────────────────────────────
-  receiptPropose: (purchaseInvoiceId: number) =>
-    api.get<StockReceiptProposal>(`/purchase-invoices/${purchaseInvoiceId}/stock-receipt`).then(r => r.data),
+  /** `stockItemIds`: purchase_invoice_item_id → vybraná karta, řádek se přepočte podle jejího balení. */
+  receiptPropose: (purchaseInvoiceId: number, stockItemIds?: Record<number, number>) =>
+    api.get<StockReceiptProposal>(`/purchase-invoices/${purchaseInvoiceId}/stock-receipt`, {
+      params: stockItemIds ? { stock_item_ids: stockItemIds } : undefined,
+    }).then(r => r.data),
   receiptCreate: (purchaseInvoiceId: number, payload: StockReceiptPayload) =>
     api.post<StockDocument>(`/purchase-invoices/${purchaseInvoiceId}/stock-receipt`, payload).then(r => r.data),
   receiptList: (purchaseInvoiceId: number) =>

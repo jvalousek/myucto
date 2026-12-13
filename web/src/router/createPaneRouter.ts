@@ -8,6 +8,7 @@ import {
 } from 'vue-router'
 import { ensureNamespaces, namespacesForRoute } from '@/i18n'
 import { createWorkspaceRoutes } from './workspaceRoutes'
+import { payrollStartPeriodGuard } from './payrollStartPeriodGuard'
 
 interface PaneRouterOptions {
   prepareRoutes: (routes: RouteRecordRaw[]) => void
@@ -32,6 +33,11 @@ export function createPaneRouter(options: PaneRouterOptions): Router {
   })
 
   paneRouter.beforeEach(async (to, from) => {
+    // Přímý odkaz z obsahu iframe může mířit mimo pracovní plochu.
+    if (!to.matched.length) {
+      options.onGlobalNavigation(to.fullPath)
+      return false
+    }
     const decision = await options.guard(to, from)
     if (decision && decision !== true && typeof decision !== 'boolean') {
       let internal = false
@@ -45,7 +51,8 @@ export function createPaneRouter(options: PaneRouterOptions): Router {
         return false
       }
     }
-    return decision
+    if (decision !== true) return decision
+    return payrollStartPeriodGuard(to)
   })
 
   paneRouter.beforeResolve(async (to) => {

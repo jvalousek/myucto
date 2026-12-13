@@ -8,6 +8,7 @@ use MyInvoice\Service\Payroll\Ruleset\PayrollRuleValue;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetDomain;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetProvider;
 use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetVersion;
+use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetYearCoverage;
 
 /**
  * Jediná čtecí cesta k zákonným číslům absencí, průměrů a dovolené.
@@ -27,6 +28,22 @@ final class AbsenceRuleset
         return new self(
             $rulesets->forDate(PayrollRulesetDomain::CompensationAverages, $date),
         );
+    }
+
+    /**
+     * Ruleset pro okno náhrady § 192 ZP neschopnosti, která vznikla `$onset`.
+     *
+     * Den vzniku před prvním rulesetem má typicky neschopnost převzatá z předchozího
+     * programu jako historická evidence (ručně ji před prvním rulesetem zapsat nejde),
+     * která trvá do období s rulesetem. Okno ovlivní jen tu pozdější část a ta se
+     * počítá podle prvního rulesetu; délka okna (14 dnů) se od roku 2014 nezměnila.
+     * Na den PO posledním rulesetu se fallback nevztahuje, ten dál selže.
+     */
+    public static function forSicknessWindow(PayrollRulesetProvider $rulesets, string $onset): self
+    {
+        $first = PayrollRulesetYearCoverage::firstCoveredDate($rulesets, PayrollRulesetDomain::CompensationAverages);
+
+        return self::forDate($rulesets, $first !== null && $onset < $first ? $first : $onset);
     }
 
     public static function forYear(PayrollRulesetProvider $rulesets, int $year): self
@@ -55,9 +72,25 @@ final class AbsenceRuleset
         return $this->integer('wage_compensation.window_calendar_days');
     }
 
-    public function sicknessWindowEnd(\DateTimeImmutable $windowFrom): \DateTimeImmutable
-    {
-        return $windowFrom->modify('+' . ($this->sicknessWindowCalendarDays() - 1) . ' days');
+    /**
+     * Poslední den okna náhrady mzdy.
+     *
+     * `$carriedCalendarDays` jsou dny okna vyčerpané ještě PŘED `$windowFrom` — typicky
+     * u neschopnosti převzaté z jiného mzdového programu, která u nás pokračuje
+     * (`payroll_absences.sickness_window_carried_days`, migrace 1850). Okno je jedna
+     * souvislá řada kalendářních dnů od vzniku neschopnosti, ne nárok každého plátce
+     * zvlášť, takže se o ně zkracuje. Vyčerpané okno vrací den PŘED začátkem, čímž
+     * volajícím vyjde prázdný rozsah a náhrada se neposkytne vůbec.
+     */
+    public function sicknessWindowEnd(
+        \DateTimeImmutable $windowFrom,
+        int $carriedCalendarDays = 0,
+    ): \DateTimeImmutable {
+        // Vyčerpat se dá nejvýš celé okno; víc dnů než jeho délka posune konec zpět
+        // o nesmyslný počet dnů a rozsah by pak nebyl prázdný, ale obrácený.
+        $remaining = max(0, $this->sicknessWindowCalendarDays() - max(0, $carriedCalendarDays));
+
+        return $windowFrom->modify(($remaining - 1) . ' days');
     }
 
     /** Podpůrčí doba otcovské podle § 38b odst. 1 z. č. 187/2006 Sb. */

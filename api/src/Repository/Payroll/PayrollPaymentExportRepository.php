@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use PDO;
 
 final class PayrollPaymentExportRepository
@@ -46,6 +47,9 @@ final class PayrollPaymentExportRepository
 
             return $result;
         } catch (\Throwable $exception) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $exception)) {
+                throw $exception;
+            }
             if ($ownsTransaction) {
                 $pdo->rollBack();
             } elseif ($savepoint !== null) {
@@ -470,6 +474,20 @@ final class PayrollPaymentExportRepository
             : self::exportRow(
                 self::associativeRow($row, 'platební export'),
             );
+    }
+
+    /** Je dávka zahozená (migrace 1952)? Zahozená se už neexportuje ani nestahuje. */
+    public function isBatchDiscarded(int $supplierId, int $batchId): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT EXISTS (
+               SELECT 1 FROM payroll_payment_batch_discards
+                WHERE supplier_id = ? AND batch_id = ?
+             )',
+        );
+        $statement->execute([$supplierId, $batchId]);
+
+        return (bool) $statement->fetchColumn();
     }
 
     public function countStorageReferences(

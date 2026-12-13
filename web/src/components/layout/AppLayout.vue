@@ -1,41 +1,82 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
-import { RouterView, useRouter } from 'vue-router'
+import { OPERATIONAL_SETTINGS_KEYS } from '@/security/permissions'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
+import { canUsePurchaseAiExtraction } from '@/security/purchaseAiExtraction'
+import { hasFrameworkScope } from '@/security/frameworkScope'
 import { useSupplierStore } from '@/stores/supplier'
 import { useAutomationStore } from '@/stores/automation'
+import { useFavoritesStore } from '@/stores/favorites'
 import { updateApi, type PublicVersion } from '@/api/update'
 import { settingsApi } from '@/api/settings'
-import { CHROME_FILLED_PRIMARY } from '@/components/ui/buttonStyles'
+import { CHROME_FILLED_PRIMARY, ICONS as ACTION_ICONS } from '@/components/ui/buttonStyles'
 import { ensurePrefsLoaded } from '@/composables/useUserPrefs'
 import { useNavOrder } from '@/composables/useNavOrder'
+import { usePurchaseApprovalCount } from '@/composables/usePurchaseApprovalCount'
 import SupplierSwitcher from './SupplierSwitcher.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import CommandPalette from './CommandPalette.vue'
 import FooterTip from './FooterTip.vue'
 import ThemeToggle from './ThemeToggle.vue'
+import FullscreenToggle from './FullscreenToggle.vue'
 import LanguageToggle from './LanguageToggle.vue'
+import AppBrand from './AppBrand.vue'
+import AppMenuToggle from './AppMenuToggle.vue'
+import AppUserMenu from './AppUserMenu.vue'
+import { APP_BRAND_LINK, APP_HEADER, APP_HEADER_ROW, DRAWER_ITEM, DRAWER_ITEM_ACTIVE, DRAWER_ITEM_IDLE } from './navStyles'
 import DesktopMenuBar from './DesktopMenuBar.vue'
 import DesktopUtilityActions from './DesktopUtilityActions.vue'
 import TabletNavigationRail from './TabletNavigationRail.vue'
+import MobileTabBar, { type MobileTab } from './MobileTabBar.vue'
+import MobileNavSheet, { type SheetAction, type SheetLink } from './MobileNavSheet.vue'
+
+// Stav účtů a pokladen se načítá až s nabídkou Peníze, ne s layoutem.
+const MobileMoneySummary = defineAsyncComponent(() => import('./MobileMoneySummary.vue'))
 import StorageQuotaBanner from './StorageQuotaBanner.vue'
 import InstanceCriticalBar from './InstanceCriticalBar.vue'
+import MaintenanceNoticeBanner from './MaintenanceNoticeBanner.vue'
+import MyeetSubscriptionNotice from './MyeetSubscriptionNotice.vue'
+import MfaRecoveryBanner from '@/components/security/MfaRecoveryBanner.vue'
 import InstancePreviewBar from './InstancePreviewBar.vue'
 import { instanceStatus } from '@/api/instanceStatus'
 import { hostingNavAttention, resolveHostingActions } from '@/api/hostingActions'
 import WorkspaceHost from '@/components/workspace/WorkspaceHost.vue'
 import WorkspaceNavLink from '@/components/workspace/WorkspaceNavLink.vue'
-import PaneActivityScope from '@/components/workspace/PaneActivityScope.vue'
+import WorkspaceWindowSwitcher from '@/components/workspace/WorkspaceWindowSwitcher.vue'
+import WorkspaceWindowTabs from '@/components/workspace/WorkspaceWindowTabs.vue'
+import { windowTabKey } from '@/workspace/windowTabs'
+import WorkspaceWindowButton from '@/components/workspace/WorkspaceWindowButton.vue'
+import WorkspaceReloadButton from '@/components/workspace/WorkspaceReloadButton.vue'
+import WorkspaceFavorites from '@/components/workspace/WorkspaceFavorites.vue'
+import WorkspaceFavoritesButton from '@/components/workspace/WorkspaceFavoritesButton.vue'
+import { getWindowManager } from '@/workspace/windowRegistry'
 import type { AccessLevel, PermissionKey } from '@/security/permissions'
 import { useSessionSecurityStore } from '@/stores/sessionSecurity'
 import { useToast } from '@/composables/useToast'
+import { ssoErrorCode, takeSsoNotice } from '@/security/oidc'
 import { formatShortcut, useKeyboardShortcuts, type ShortcutAction } from '@/composables/useKeyboardShortcuts'
 import { usesClientNavigation } from '@/security/clientRoutePolicy'
 import { useWorkspaceNavigation } from '@/composables/useWorkspaceNavigation'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { manualChapter } from '@/config/manualChapters'
-import { canFitCompactNavigation, prefersCompactNavigation, shouldUseAutomaticSideNavigation } from '@/utils/navigationLayout'
+import { resolveIntegrationTab } from '@/config/integrationTabs'
+import { manualHelpHref } from '@/config/manualChapters'
+import { payrollMenuGroupForRoute, payrollMenuItems, type PayrollMenuGroup } from '@/pages/payroll/payrollNavigation'
+import {
+  canFitCompactNavigation,
+  NAV_COMPACT_SIDE,
+  NAV_LAYOUT_TOGGLE_SAVING,
+  NAV_LOGO_TEXT_GAP,
+  NAV_LOGO_TEXT_WIDTH_FALLBACK,
+  NAV_MENU_ARROW_WIDTH,
+  NAV_MENU_PADDING_SAVING,
+  NAV_MENU_PADDING_SAVING_XL,
+  NAV_USER_COMPACT_WIDTH,
+  NAV_USER_FULL_WIDTH_FALLBACK,
+  prefersCompactNavigation,
+  selectNavCompactLevel,
+} from '@/utils/navigationLayout'
 
 const { t, locale } = useI18n()
 
@@ -43,19 +84,23 @@ const router = useRouter()
 const auth = useAuthStore()
 const supplierStore = useSupplierStore()
 const automationStore = useAutomationStore()
+const approvalCount = usePurchaseApprovalCount()
 const sessionSecurity = useSessionSecurityStore()
 const toast = useToast()
 const keyboardShortcuts = useKeyboardShortcuts()
 const paletteShortcutLabel = formatShortcut('ctrl+k')
 const workspace = useWorkspaceStore()
+const favoritesStore = useFavoritesStore()
 const workspaceNavigation = useWorkspaceNavigation()
 const activeRoute = computed(() => router.resolve(workspace.activeFullPath))
+const canExtractPurchase = computed(() => canUsePurchaseAiExtraction(auth, supplierStore.currentSupplier))
 const clientExperience = computed(() => usesClientNavigation(auth.isClientRole, auth.domainContext))
 const desktopSearchRef = ref<InstanceType<typeof GlobalSearch> | null>(null)
 const mobileSearchRef = ref<InstanceType<typeof GlobalSearch> | null>(null)
 
 const mobileOpen = ref(false)
 const userMenuOpen = ref(false)
+const quickAddOpen = ref(false)
 const navigationLayoutOpen = ref(false)
 const supportOpen = ref(false)
 const featureOpen = ref(false)
@@ -128,6 +173,7 @@ interface NavItem {
   newTo?: string
   permission?: PermissionKey
   additionalPermissions?: PermissionKey[]
+  payrollMenuGroup?: PayrollMenuGroup
   access?: AccessLevel
   newPermission?: PermissionKey
   badge?: number
@@ -221,6 +267,7 @@ const hostingAttention = computed(() => hostingNavAttention(resolveHostingAction
 /** Outline icon paths — Heroicons style, stroke 2, viewBox 24, currentColor */
 const ICONS = {
   dashboard:  'M3 12l9-9 9 9M5 10v10h14V10',
+  property:   'M3 12l9-9 9 9M5 10v10h14V10M10 20v-5h4v5',
   invoices:   'M9 12h6m-6 4h6m2 5H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5.586a1 1 0 0 1 .707.293l5.414 5.414a1 1 0 0 1 .293.707V19a2 2 0 0 1-2 2z',
   proforma:   'M2.25 8.25h19.5M2.25 9v6.75A2.25 2.25 0 0 0 4.5 18h15a2.25 2.25 0 0 0 2.25-2.25V9A2.25 2.25 0 0 0 19.5 6.75h-15A2.25 2.25 0 0 0 2.25 9zM14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0z',
   recurring:  'M4 4v5h5M4 9a8 8 0 0 1 14.13-4.06M20 20v-5h-5M20 15a8 8 0 0 1-14.13 4.06',
@@ -232,27 +279,30 @@ const ICONS = {
   reports:    'M9 12h6m-6 4h6m2 5H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5.586a1 1 0 0 1 .707.293l5.414 5.414a1 1 0 0 1 .293.707V19a2 2 0 0 1-2 2zM9 7h1',
   clients:    'M17 20h5v-2a4 4 0 0 0-3-3.87M9 20H4v-2a3 3 0 0 1 5.356-1.857M15 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
   projects:   'M3 7l9-4 9 4-9 4-9-4zM3 12l9 4 9-4M3 17l9 4 9-4',
-  settings:   'M10.325 4.317a1 1 0 0 1 1.94 0l.31 1.241a7.5 7.5 0 0 1 2.106.873l1.097-.633a1 1 0 0 1 1.371.366l.97 1.683a1 1 0 0 1-.366 1.366l-1.094.632a7.5 7.5 0 0 1 0 2.428l1.094.632a1 1 0 0 1 .366 1.366l-.97 1.683a1 1 0 0 1-1.371.366l-1.097-.633a7.5 7.5 0 0 1-2.106.873l-.31 1.241a1 1 0 0 1-1.94 0l-.31-1.241a7.5 7.5 0 0 1-2.106-.873l-1.097.633a1 1 0 0 1-1.371-.366l-.97-1.683a1 1 0 0 1 .366-1.366l1.094-.632a7.5 7.5 0 0 1 0-2.428l-1.094-.632a1 1 0 0 1-.366-1.366l.97-1.683a1 1 0 0 1 1.371-.366l1.097.633a7.5 7.5 0 0 1 2.106-.873l.31-1.241zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  settings: ACTION_ICONS.settings,
   branding:   'M4 16l4.586-4.586a2 2 0 0 1 2.828 0L16 16m-2-2 1.586-1.586a2 2 0 0 1 2.828 0L20 14m-6-6h.01M6 20h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z',
   suppliers:  'M17 20h5v-2a4 4 0 0 0-3-3.87M9 20H4v-2a3 3 0 0 1 5.356-1.857M15 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM23 11a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
   codebooks:  'M19 11H5m14 0a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2m14 0V9a2 2 0 0 0-2-2M5 11V9a2 2 0 0 1 2-2m0 0V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2M7 7h10',
   imports:    'M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1m-4-8l-4-4m0 0l-4 4m4-4v12',
   exports:    'M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4',
   payment_orders: 'M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 0 0 3-3V8a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3z',
-  users:      'M17 20h5v-2a4 4 0 0 0-3-3.87M9 20H4v-2a3 3 0 0 1 5.356-1.857M15 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
+  renumber:   'M7 20V4m0 0L3 8m4-4l4 4m6-4v16m0 0l-4-4m4 4l4-4',
+  users:     'M17 20h5v-2a4 4 0 0 0-3-3.87M9 20H4v-2a3 3 0 0 1 5.356-1.857M15 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
   email:      'M3 8l7.89 5.26a2 2 0 0 0 2.22 0L21 8M5 19h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z',
-  sent_email: 'M6 12L3.269 3.126A59.768 59.768 0 0 1 21.485 12 59.77 59.77 0 0 1 3.27 20.876L5.999 12Zm0 0h7.5',
+  sent_email: ACTION_ICONS.paperPlane,
   approvals:  'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0 1 12 2.944a11.955 11.955 0 0 1-8.618 3.04A12.02 12.02 0 0 0 3 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z',
   log:        'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2M9 12h6m-6 4h4',
-  cron:       'M12 8v4l3 3m6-3a9 9 0 1 1-18 0 9 9 0 0 1 18 0z',
+  cron: ACTION_ICONS.clock,
+  calendar: ACTION_ICONS.calendar,
   updates:    'M4 4v5h5M4 9a8 8 0 0 1 14.13-4.06M20 20v-5h-5M20 15a8 8 0 0 1-14.13 4.06',
-  api_tokens: 'M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.743 5.743L11 17H9v2H7v2H4a1 1 0 0 1-1-1v-2.586a1 1 0 0 1 .293-.707l5.964-5.964A6 6 0 1 1 21 9z',
+  api_tokens: ACTION_ICONS.key,
   mcp:        'M9.75 3.104v5.714a2.25 2.25 0 0 1-.659 1.591L5 14.5M9.75 3.104c-.251.023-.501.05-.75.082m.75-.082a24.301 24.301 0 0 1 4.5 0m0 0v5.714c0 .597.237 1.17.659 1.591L19.8 15.3M14.25 3.104c.251.023.501.05.75.082M19.8 15.3l-1.57.393A9.065 9.065 0 0 1 12 15a9.065 9.065 0 0 0-6.23-.693L5 14.5m14.8.8 1.402 1.402c1.232 1.232.65 3.318-1.067 3.611A48.309 48.309 0 0 1 12 21c-2.773 0-5.491-.235-8.135-.687-1.718-.293-2.3-2.379-1.067-3.61L5 14.5',
   help:       'M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827V14m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
   diagnostics: 'M3 12h4l2-7 4 14 2-7h6',
   ai:         'M13 10V3L4 14h7v7l9-11h-7z',
   documents:  'M7 21h10a2 2 0 0 0 2-2V9.414a1 1 0 0 0-.293-.707l-5.414-5.414A1 1 0 0 0 12.586 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2zM9 13h6m-6 4h6',
-  logbook:    'M5 13l1.4-4.2A2 2 0 0 1 8.3 7.5h7.4a2 2 0 0 1 1.9 1.3L19 13m-14 0h14m-14 0v4a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1h8v1a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-4M7.5 16h.01M16.5 16h.01',
+  messages:   'M7 8h10M7 12h6m-7 7 3-3h9a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v6a3 3 0 0 0 3 3v3z',
+  logbook: ACTION_ICONS.car,
   fuel:       'M4 21h9M6 21V5a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v16M6 11h7M15 7l2.5 2.5a2 2 0 0 1 .5 1.4V17a1.5 1.5 0 0 0 3 0V10l-2-2',
   // Daně sekce — různé ikony pro každý report
   tax_dph:    'M3 10h18M3 14h18M5 21V3a1 1 0 011-1h12a1 1 0 011 1v18M9 7h6M9 11h6M9 15h6',
@@ -260,7 +310,7 @@ const ICONS = {
   tax_shv:    'M12 21l-8-8 8-8m0 0l8 8-8 8M3 12h18',
   tax_income: 'M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
   tax_archive: 'M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4',
-  tax_book:   'M12 6.042A8.967 8.967 0 0 0 6 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 0 1 6 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 0 1 6-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0 0 18 18a8.967 8.967 0 0 0-6 2.292m0-14.25v14.25',
+  tax_book: ACTION_ICONS.book,
   tax_optimizer: 'M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z',
   // Účetnictví (podvojné) — kniha / deník
   accounting: 'M12 6.042A8.967 8.967 0 0 0 6 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 0 1 6 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 0 1 6-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0 0 18 18a8.967 8.967 0 0 0-6 2.292m0-14.25v14.25M9 8.25h.008M9 11.25h.008',
@@ -310,8 +360,8 @@ function sectionIcon(section: NavSection): string {
 }
 
 const navSections = computed<NavSection[]>(() => {
-  // Role client (Epic F6): samostatný, minimální nav. Sekce Firma se přidá jen
-  // při `settings.company = WRITE`; vše ostatní drží BE deny-by-default.
+  const isStockEnabled = !auth.stockModuleDisabled && auth.hasCommercialFeatures && supplierStore.currentSupplier?.stock_enabled === true
+  // Klientská navigace zobrazuje jen agendy povolené pro aktuální firmu.
   if (clientExperience.value) {
     return filterNavigation([
       { key: 'dashboard', title: t('nav.dashboard'), accent: 'teal', items: [{ to: '/portal', label: t('nav.portal'), icon: ICONS.dashboard }] },
@@ -322,6 +372,10 @@ const navSections = computed<NavSection[]>(() => {
         items: [
           { to: '/invoices',  label: t('nav.invoices'),  icon: ICONS.invoices,  newTo: '/invoices/new' },
           { to: '/recurring', label: t('nav.recurring'), icon: ICONS.recurring, newTo: '/recurring/new' },
+          { to: '/projects', label: t('nav.projects'), icon: ICONS.projects, newTo: '/projects/new' },
+          ...(!isStockEnabled ? [{ to: '/admin/price-list', label: t('nav.price_list'), icon: ICONS.price_list, permission: 'price_list' as PermissionKey }] : []),
+          // Se skladem Ceník v menu není, šablony účtování výkazů mají vlastní položku.
+          ...(isStockEnabled ? [{ to: '/admin/work-report-billing-templates', label: t('nav.work_report_billing_templates'), icon: ICONS.price_list, permission: 'price_list' as PermissionKey }] : []),
         ],
       },
       {
@@ -330,8 +384,12 @@ const navSections = computed<NavSection[]>(() => {
         accent: 'warning',
         items: [
           { to: '/purchase-invoices', label: t('nav.purchase_invoices'), icon: ICONS.purchase, newTo: '/purchase-invoices/new' },
+          ...(canExtractPurchase.value ? [{ to: '/purchase-invoices/ai-import', label: t('nav.ai_import'), icon: ICONS.ai }] : []),
         ],
       },
+      { key: 'bank_cash', title: t('nav.section_bank_cash'), accent: 'success', items: [
+        { to: '/bank', label: t('nav.bank_accounts'), icon: ICONS.bank, permission: 'bank' as PermissionKey },
+      ] },
       {
         key: 'contacts',
         title: t('nav.section_contacts'),
@@ -346,19 +404,28 @@ const navSections = computed<NavSection[]>(() => {
         title: t('nav.section_documents'),
         accent: 'neutral',
         items: [
-          { to: '/portal/purchase-invoice-submissions', label: t('nav.submit_documents'), icon: ICONS.documents, permission: 'documents.submit' as PermissionKey },
+          { to: '/portal/purchase-invoice-submissions', label: t('nav.submit_documents'), icon: ICONS.documents, permission: 'documents.submit' as PermissionKey, access: 'write' as const },
           { to: '/portal/document-requests', label: t('nav.document_requests'), icon: ICONS.requestDoc, permission: 'documents.submit' as PermissionKey },
+          { to: '/documents/collection', label: t('nav.document_collections'), icon: ICONS.requestDoc, permission: 'documents.submit' as PermissionKey },
+          { to: '/reports/submissions', label: t('nav.reports_submissions'), icon: ICONS.tax_archive, permission: 'reports.submissions' as PermissionKey },
+          { to: '/logbook', label: t('nav.logbook'), icon: ICONS.logbook, dividerBefore: true },
+          { to: '/documents/messages', label: t('company_messages.title'), icon: ICONS.messages, permission: 'documents.messages' as PermissionKey, dividerBefore: true },
         ],
       },
+      ...(isStockEnabled ? [{
+        key: 'stock', title: t('nav.section_stock'), accent: 'warning' as const, items: [
+          { to: '/stock/items', label: t('nav.stock_items'), icon: ICONS.stock_items, newTo: '/stock/items/new' },
+          { to: '/stock/fulfillment', label: t('nav.stock_fulfillment'), icon: ICONS.stock_items },
+        ],
+      }] : []),
       {
         key: 'company',
         title: t('nav.section_company'),
         accent: 'primaryDeep',
-        items: [{
+        items: [{ to: '/portal/mcp', label: t('nav.mcp_server'), icon: ICONS.mcp, permission: 'profile' as PermissionKey }, {
           to: '/portal/settings',
           label: t('nav.company_settings'),
           icon: ICONS.settings,
-          permission: 'settings.company' as PermissionKey,
           access: 'write',
         }],
       },
@@ -386,8 +453,16 @@ const navSections = computed<NavSection[]>(() => {
   const isDoubleEntry = accountingEnabled && supplierStore.currentSupplier?.accounting_mode === 'double_entry'
   // Daňová evidence (Epic DE) — zrcadlo isDoubleEntry; sekce jen pro režim daňové evidence.
   const isTaxEvidence = accountingEnabled && supplierStore.currentSupplier?.accounting_mode === 'tax_evidence'
+  // Pokladna patří do bezplatné části (§ 104 manuálu) a nezávisí na „Vést účetnictví"
+  // ani na licenci; za licencí je jen její zaúčtování. Zrcadlí route guard requiresCashMode.
+  const cashAvailable = ['double_entry', 'tax_evidence'].includes(supplierStore.currentSupplier?.accounting_mode ?? '')
   // Sklad (Epic SKLAD) — nezávislé na accounting_mode (funguje i pro tax_evidence).
-  const isStockEnabled = auth.hasCommercialFeatures && supplierStore.currentSupplier?.stock_enabled === true
+  // Firma → Dimenze (migrace 1860) — opt-in; vypnuté nesmí v menu nic přidat.
+  const dimensionsEnabled = auth.hasCommercialFeatures && supplierStore.currentSupplier?.dimensions_enabled === true
+  // Agendy NNO/504 a SVJ jen firmám, kterých se týkají; stejnou podmínku vynucuje router.
+  const nonprofitScope = hasFrameworkScope(supplierStore.currentSupplier, 'nonprofit504')
+  const conversionScope = hasFrameworkScope(supplierStore.currentSupplier, 'conversion504')
+  const svjScope = hasFrameworkScope(supplierStore.currentSupplier, 'svj')
   const sections: NavSection[] = [
     {
       // Grafy — přehledové/analytické položky nahoře v menu: akce k řešení, náhled
@@ -398,11 +473,14 @@ const navSections = computed<NavSection[]>(() => {
       items: [
         { to: '/', label: t('crm.action_items.title'), icon: ICONS.dashboard },
         // Náhled klientského portálu (Epic F6) — i pro admina/účetní, ne jen roli client
-        // (ta má vlastní samostatnou nav větev výše a sem se nedostane).
-        { to: '/portal',          label: t('nav.portal'),         icon: ICONS.dashboard },
+        // (ta má vlastní samostatnou nav větev výše a sem se nedostane). Ukazuje obrat
+        // celé firmy, proto stejné právo jako Akce pro vás a Tržby, ne `profile`.
+        { to: '/portal',          label: t('nav.portal'),         icon: ICONS.dashboard, permission: 'dashboard' as PermissionKey },
         { to: '/crm',             label: t('nav.crm'),            icon: ICONS.crm },
         { to: '/stats',           label: t('nav.stats'),          icon: ICONS.stats },
         { to: '/purchase-stats',  label: t('nav.purchase_stats'), icon: ICONS.purchase },
+        ...(dimensionsEnabled && (isDoubleEntry || isTaxEvidence) ? [{ to: '/dimension-stats', label: t('nav.dimensions'), icon: ICONS.tag, permission: 'accounting' as PermissionKey }] : []),
+        ...(auth.hasCommercialFeatures && supplierStore.hasMultiple && auth.canRead('dashboard.portfolio') ? [{ to: '/group-stats', label: t('nav.group_stats'), icon: ICONS.stock_warehouses, permission: 'dashboard.portfolio' as PermissionKey }] : []),
       ],
     },
     {
@@ -412,25 +490,37 @@ const navSections = computed<NavSection[]>(() => {
       title: t('nav.section_sales'),
       accent: 'primary',
       items: [
+        // 1) Doklady a jejich pořízení.
         { to: '/invoices',         label: t('nav.invoices'),   icon: ICONS.invoices,  newTo: '/invoices/new' },
-        ...(isStockEnabled ? [{ to: '/stock/sales-orders', label: t('nav.stock_sales_orders'), icon: ICONS.stock_documents, newTo: '/stock/sales-orders/new', newPermission: 'stock.orders.write' as PermissionKey }] : []),
-        { to: '/recurring',        label: t('nav.recurring'),  icon: ICONS.recurring, newTo: '/recurring/new' },
-        ...(auth.isCompanyAdminRole && !isStockEnabled ? [{
-          to: '/admin/price-list',
-          label: t('nav.price_list'),
-          icon: ICONS.price_list,
-          permission: 'settings.company.write' as PermissionKey,
-          access: 'write' as const,
-        }] : []),
-        { to: '/clients',          label: t('nav.clients'),    icon: ICONS.clients,   newTo: '/clients/new' },
-        { to: '/projects',         label: t('nav.projects'),   icon: ICONS.projects },
         // AI import vydané faktury — prodejní zrcadlo Nákup → AI import. Nahrát PDF/ISDOC →
         // draft vydané faktury. Permission invoices.create zrcadlí BE AiExtractPdfIssuedAction.
         { to: '/invoices/ai-import', label: t('nav.ai_import'),  icon: ICONS.ai, permission: 'invoices.create' },
-        // Export/Import vydaných (reorg UX 2026-07, vytažené z Nástrojů).
-        { to: '/invoices/export',  label: t('nav.export'),     icon: ICONS.exports },
         { to: '/invoices/import', label: t('nav.import'), icon: ICONS.imports, permission: 'utilities.import' as PermissionKey, access: 'write' },
+        ...(isStockEnabled ? [{ to: '/stock/sales-orders', label: t('nav.stock_sales_orders'), icon: ICONS.stock_documents, newTo: '/stock/sales-orders/new', newPermission: 'stock.orders.write' as PermissionKey }] : []),
+        { to: '/recurring',        label: t('nav.recurring'),  icon: ICONS.recurring, newTo: '/recurring/new' },
         { to: '/admin/approvals', label: t('nav.approvals'), icon: ICONS.approvals, permission: 'invoices.approval' as PermissionKey },
+        // 2) Obchodní data. Předěl nese položka bez zvláštního oprávnění, aby se nikomu neztratil.
+        { to: '/clients',          label: t('nav.clients'),    icon: ICONS.clients,   newTo: '/clients/new', dividerBefore: true },
+        { to: '/projects',         label: t('nav.projects'),   icon: ICONS.projects },
+        ...(auth.hasCommercialFeatures ? [{ to: '/sales-quotes', label: t('nav.sales_quotes'), icon: ICONS.documents, newTo: '/sales-quotes/new', permission: 'sales_quotes' as const, newPermission: 'sales_quotes.write' as const }] : []),
+        ...(!isStockEnabled ? [{
+          to: '/admin/price-list',
+          label: t('nav.price_list'),
+          icon: ICONS.price_list,
+          permission: 'price_list' as PermissionKey,
+          access: 'read' as const,
+        }] : []),
+        // Se skladem Ceník v menu není (nahrazuje ho katalog), šablony účtování
+        // výkazů proto mají vlastní položku; bez skladu se otevírají z Ceníku.
+        ...(isStockEnabled ? [{
+          to: '/admin/work-report-billing-templates',
+          label: t('nav.work_report_billing_templates'),
+          icon: ICONS.price_list,
+          permission: 'price_list' as PermissionKey,
+          access: 'read' as const,
+        }] : []),
+        // 3) Export vydaných (reorg UX 2026-07, vytažené z Nástrojů).
+        { to: '/invoices/export',  label: t('nav.export'),     icon: ICONS.exports, dividerBefore: true },
       ],
     },
     {
@@ -438,20 +528,27 @@ const navSections = computed<NavSection[]>(() => {
       title: t('nav.section_purchase'),
       accent: 'warning',
       items: [
+        // 1) Doklady a jejich pořízení.
         { to: '/purchase-invoices',          label: t('nav.purchase_invoices'),  icon: ICONS.purchase, newTo: '/purchase-invoices/new' },
         { to: '/purchase-invoices/incoming', label: t('nav.incoming_documents'), icon: ICONS.documents, permission: 'documents.inbox' as PermissionKey },
         // AI import přijaté faktury (§12b) — denní operativa účetní (nahrát PDF → draft PF);
         // nastavení AI brány (klíče, DPA) zůstává v adminu (Firma → AI nastavení).
-        // Explicitní permission: scan zrcadlí BE check AiExtractPdfAction; readonly ji nevidí.
-        { to: '/purchase-invoices/ai-import', label: t('nav.ai_import'),         icon: ICONS.ai, permission: 'purchase_invoices.scan' },
-        { to: '/clients?role=vendors',       label: t('nav.vendors'),            icon: ICONS.suppliers, newTo: '/clients/new?role=vendor' },
+        // Samostatné oprávnění extrakce zrcadlí backend; readonly ji nevidí.
+        { to: '/purchase-invoices/ai-import', label: t('nav.ai_import'),         icon: ICONS.ai, permission: 'purchase_invoices.extract', access: 'write' },
+        { to: '/purchase-invoices/import', label: t('nav.import'), icon: ICONS.imports, permission: 'utilities.import' as PermissionKey, access: 'write' },
+        // Schvalování dokladů manažerem střediska (F6); badge = čeká na moje rozhodnutí.
+        ...(dimensionsEnabled || approvalCount.workflowEnabled.value || approvalCount.pending.value > 0
+          ? [{ to: '/purchase-approvals', label: t('nav.purchase_approvals'), icon: ICONS.approvals, badge: approvalCount.pending.value, permission: 'purchase_invoices.approve' as PermissionKey }] : []),
+        // 2) Dodavatelé a platby. Předěl nese položka bez zvláštního oprávnění, aby se nikomu neztratil.
+        { to: '/clients?role=vendors',       label: t('nav.vendors'),            icon: ICONS.suppliers, newTo: '/clients/new?role=vendor', dividerBefore: true },
         { to: '/purchase-invoices/payment-orders', label: t('nav.payment_orders'), icon: ICONS.payment_orders },
         // Pravidla zaúčtování nákladů se přesunula pod Šablony (záložka „Pravidla nákladů" na
         // /templates?section=expense) — patří k šablonám, ne do fronty přijatých faktur.
-        // Export/Import přijatých (reorg UX 2026-07, vytažené z Nástrojů).
-        { to: '/purchase-invoices/export',   label: t('nav.export'),             icon: ICONS.exports },
-        { to: '/purchase-invoices/import', label: t('nav.import'), icon: ICONS.imports, permission: 'utilities.import' as PermissionKey, access: 'write' },
-        // Majetek patří logicky k nákupu — pořizuje se přijatou fakturou. Zůstává
+        // 3) Export přijatých (reorg UX 2026-07, vytažené z Nástrojů) a přečíslování podle
+        // data — to jen účetní (klient interní čísla nespravuje).
+        { to: '/purchase-invoices/export',   label: t('nav.export'),             icon: ICONS.exports, dividerBefore: true },
+        ...(!auth.isClientRole ? [{ to: '/purchase-invoices/renumber', label: t('nav.purchase_renumber'), icon: ICONS.renumber, access: 'write' as const }] : []),
+        // 4) Majetek patří logicky k nákupu — pořizuje se přijatou fakturou. Zůstává
         // ale účetní funkcí (odpisy, 042/02x), takže se ukazuje jen firmám s aktivním
         // účetnictvím; stejná podmínka jako u sekce Účetnictví níž.
         // Drobný majetek stojí před Majetkem — je to jeho levnější varianta pod
@@ -459,7 +556,14 @@ const navSections = computed<NavSection[]>(() => {
         // Explicitní `permission`: navPermission() by z prefixu /accounting/ vrátil
         // totéž, jenže spoléhat na odvození z cesty je křehké.
         ...(auth.hasCommercialFeatures && isDoubleEntry ? [
-          { to: '/accounting/small-assets', label: t('nav.small_assets'),      icon: ICONS.tag,        permission: 'accounting' as PermissionKey },
+          { to: '/accounting/small-assets', label: t('nav.small_assets'),      icon: ICONS.tag,        permission: 'accounting' as PermissionKey, dividerBefore: true },
+          { to: '/accounting/assets',       label: t('nav.accounting_assets'), icon: ICONS.accounting, newTo: '/accounting/assets/new' },
+        ] : []),
+        // Daňová evidence vede hmotný majetek a daňové odpisy (§ 7b, § 26–33 ZDP) bez
+        // účtů. Drobný majetek tam povinný není (§ 28/5 ZoÚ je účetní předpis), evidence
+        // ale pomáhá doložit výdaj a inventuru, takže ji nabízíme také.
+        ...(auth.hasCommercialFeatures && isTaxEvidence ? [
+          { to: '/accounting/small-assets', label: t('nav.small_assets'),      icon: ICONS.tag,        permission: 'accounting' as PermissionKey, dividerBefore: true },
           { to: '/accounting/assets',       label: t('nav.accounting_assets'), icon: ICONS.accounting, newTo: '/accounting/assets/new' },
         ] : []),
       ],
@@ -472,8 +576,9 @@ const navSections = computed<NavSection[]>(() => {
       items: [
         { to: '/bank',           label: t('nav.bank_accounts'),  icon: ICONS.bank },
         { to: '/payment-cards',  label: t('payment_cards.nav'),  icon: ICONS.coin, permission: 'settings.bank_accounts' as PermissionKey },
-        ...((isDoubleEntry || isTaxEvidence) ? [{ to: '/accounting/cash', label: t('nav.accounting_cash'), icon: ICONS.cash, newTo: '/accounting/cash/new' }] : []),
-        ...(isDoubleEntry && auth.hasCommercialFeatures ? [{ to: '/gopay', label: t('nav.gopay'), icon: ICONS.payment_orders, permission: 'bank' as PermissionKey }] : []),
+        { to: '/credit-cards',   label: t('nav.credit_cards'),   icon: ICONS.payment_orders, permission: 'bank' as PermissionKey },
+        ...(cashAvailable ? [{ to: '/accounting/cash', label: t('nav.accounting_cash'), icon: ICONS.cash, newTo: '/accounting/cash/new' }] : []),
+        ...((isDoubleEntry || isTaxEvidence) && auth.hasCommercialFeatures ? [{ to: '/gopay', label: t('nav.gopay'), icon: ICONS.payment_orders, permission: 'bank' as PermissionKey }] : []),
       ],
     },
     {
@@ -482,8 +587,26 @@ const navSections = computed<NavSection[]>(() => {
       accent: 'neutral',
       items: [
         { to: '/documents', label: t('nav.documents'), icon: ICONS.documents },
+        { to: '/document-requests', label: t('nav.document_requests'), icon: ICONS.requestDoc },
+        { to: '/documents/collection', label: t('nav.document_collections'), icon: ICONS.requestDoc, permission: (auth.canRead('documents.requests') ? 'documents.requests' : 'documents.submit') as PermissionKey },
+        // Předání dokladů účetní řídí právo `documents.submit` (klient i interní role).
+        { to: '/portal/purchase-invoice-submissions', label: t('nav.submit_documents'), icon: ICONS.documents, permission: 'documents.submit' as PermissionKey, access: 'write' as const },
+        // Požadavky účetní na straně předávajícího. Kdo vidí interní Požadavky klientovi
+        // (`documents.requests`), má je tam, druhá položka se stejným názvem by mátla.
+        ...(!auth.canRead('documents.requests') ? [{ to: '/portal/document-requests', label: t('nav.document_requests'), icon: ICONS.requestDoc, permission: 'documents.submit' as PermissionKey }] : []),
         { to: '/documents/scan-attach', label: t('scan_attach.nav'), icon: ICONS.documents, permission: 'documents.upload' },
-        { to: '/logbook', label: t('nav.logbook'), icon: ICONS.logbook, newTo: '/logbook?tab=trips&new=trip' },
+        { to: '/logbook', label: t('nav.logbook'), icon: ICONS.logbook, newTo: '/logbook?tab=trips&new=trip', dividerBefore: true },
+        { to: '/documents/messages', label: t('company_messages.title'), icon: ICONS.messages, permission: 'documents.messages' as PermissionKey, dividerBefore: true },
+        ...(svjScope && auth.hasCommercialFeatures ? [
+          { to: '/property/registry', label: t('nav.property_registry'), icon: ICONS.property, permission: 'property' as PermissionKey, dividerBefore: true },
+          { to: '/property/charges', label: t('nav.property_charges'), icon: ICONS.property, permission: 'property' as PermissionKey },
+          { to: '/property/charges/issues', label: t('nav.property_issuance'), icon: ICONS.property, permission: 'property' as PermissionKey },
+          { to: '/property/service-settlements', label: t('nav.property_settlements'), icon: ICONS.payment_orders, permission: 'property' as PermissionKey },
+          { to: '/property/service-lifecycles', label: t('nav.property_service_lifecycle'), icon: ICONS.payment_orders, permission: 'property' as PermissionKey },
+          { to: '/property/funds', label: t('nav.property_funds'), icon: ICONS.payment_orders, permission: 'property' as PermissionKey },
+          { to: '/property/openings', label: t('nav.property_openings'), icon: ICONS.payment_orders, permission: 'property' as PermissionKey },
+          { to: '/property/payments', label: t('nav.property_payments'), icon: ICONS.payment_orders, permission: 'property' as PermissionKey },
+        ] : []),
       ],
     },
     ...(isStockEnabled ? [{
@@ -498,6 +621,8 @@ const navSections = computed<NavSection[]>(() => {
         { to: '/stock/purchase-orders', label: t('nav.stock_purchase_orders'), icon: ICONS.purchase, newTo: '/stock/purchase-orders/new', newPermission: 'stock.orders.write' },
         // „U dodavatele" — kdo zboží nabízí, za kolik a kolik kusů (fáze 3 epicu SKLAD).
         { to: '/stock/vendor-offers', label: t('nav.stock_vendor_offers'), icon: ICONS.factory },
+        // Kompletace výrobků — vydá komponenty virtuálního setu a přijme oceněný výrobek.
+        { to: '/stock/assemblies', label: t('nav.stock_assemblies'), icon: ICONS.swap, permission: 'stock' as PermissionKey },
         // E-shop — číselníky (Sklady/Výrobci/Kategorie/Atributy/Tagy/Poplatky) + import
         // jako záložky; 3. položka sekce „Zboží" (za Skladovými doklady).
         { to: '/eshop',            label: t('nav.section_eshop'),    icon: ICONS.folderOpen },
@@ -514,38 +639,50 @@ const navSections = computed<NavSection[]>(() => {
       title: t('nav.section_taxes'),
       accent: 'danger',
       items: [
+        // 1) DPH.
         { to: '/reports/dph',         label: t('nav.reports_dph'),         icon: ICONS.tax_dph },
         { to: '/reports/kh',          label: t('nav.reports_kh'),          icon: ICONS.tax_kh },
         { to: '/reports/dph-book',    label: t('nav.reports_dph_book'),    icon: ICONS.tax_book },
+        // DPH podle dimenze: rozpad evidence DPH po hodnotách dimenze, jen se zapnutými dimenzemi.
+        ...(dimensionsEnabled ? [{ to: '/reports/vat-by-dimension', label: t('nav.reports_vat_by_dimension'), icon: ICONS.tax_book }] : []),
         { to: '/reports/shv',         label: t('nav.reports_shv'),         icon: ICONS.tax_shv },
         // OSS hned za souhrnným hlášením: obojí je hlášení plnění do jiných členských
         // států, účetní je vyplňuje ve stejné části měsíce.
         ...(ossEnabled ? [{ to: '/reports/oss', label: t('nav.reports_oss'), icon: ICONS.tax_shv }] : []),
-        // Daň z příjmů je komerční modul: základ daně se počítá z výsledku
-        // hospodaření nebo z peněžního deníku a obojí je za licencí.
         ...(auth.hasCommercialFeatures ? [
-          { to: '/reports/income-tax',  label: t('nav.reports_income_tax'),  icon: ICONS.tax_income },
-          // Oznámení o příjmech do zahraničí a zajištění daně (§ 38da, § 38e).
-          // Patří sem, ne ke mzdám: § 38da odst. 5 písm. b) vylučuje příjmy
-          // podle § 6 odst. 4 a § 38e poslední větou vylučuje závislou činnost,
-          // takže se mezd netýkají. Obrazovka byla dostupná jen přímou adresou.
-          { to: '/reports/foreign-income', label: t('nav.reports_foreign_income'), icon: ICONS.tax_income },
+          { to: '/reports/oss-threshold', label: t('nav.reports_oss_threshold'), icon: ICONS.stats },
         ] : []),
         // Oprava odpočtu §74b se přesunula do Účetních nástrojů za Spojené osoby
         // (vedle §46 — obě jsou korekce DPH nad saldem, ne běžná měsíční agenda).
         ...(auth.hasCommercialFeatures ? [
           { to: '/reports/vat-corrections', label: t('nav.reports_vat_corrections'), icon: ICONS.tax_dph },
         ] : []),
-        { to: '/reports/cnb-rate-audit', label: t('nav.reports_cnb_audit'), icon: ICONS.coin },
-        { to: '/reports/invoice-series-completeness', label: t('nav.reports_series_completeness'), icon: ICONS.logbook },
+        // 2) Daň z příjmů je komerční modul: základ daně se počítá z výsledku
+        // hospodaření nebo z peněžního deníku a obojí je za licencí.
+        ...(auth.hasCommercialFeatures ? [
+          { to: '/reports/income-tax',  label: t('nav.reports_income_tax'),  icon: ICONS.tax_income, dividerBefore: true },
+          // Oznámení o příjmech do zahraničí a zajištění daně (§ 38da, § 38e).
+          // Patří sem, ne ke mzdám: § 38da odst. 5 písm. b) vylučuje příjmy
+          // podle § 6 odst. 4 a § 38e poslední větou vylučuje závislou činnost,
+          // takže se mezd netýkají. Obrazovka byla dostupná jen přímou adresou.
+          { to: '/reports/foreign-income', label: t('nav.reports_foreign_income'), icon: ICONS.tax_income },
+        ] : []),
         ...(isOsvc && auth.hasCommercialFeatures ? [{ to: '/tax', label: t('nav.tax_optimizer'), icon: ICONS.tax_optimizer }] : []),
+        // 3) Kontroly a podklady.
+        { to: '/reports/cnb-rate-audit', label: t('nav.reports_cnb_audit'), icon: ICONS.coin, dividerBefore: true },
+        { to: '/reports/invoice-series-completeness', label: t('nav.reports_series_completeness'), icon: ICONS.logbook },
         { to: '/reports/monthly-export', label: t('nav.reports_monthly_export'), icon: ICONS.exports, permission: 'reports.export' },
-        // Úplně dole: EPO podání a archív je poslední krok měsíční agendy — výkaz se
+        // 4) Úplně dole: EPO podání a archív je poslední krok měsíční agendy — výkaz se
         // nejdřív postaví výše v sekci a teďka se podá. Komerční modul (EPO napojení),
         // proto stejné hradítko jako u ostatních placených položek téhle sekce.
         ...(auth.hasCommercialFeatures ? [
-          { to: '/reports/submissions', label: t('nav.reports_submissions'), icon: ICONS.tax_archive },
+          // Bez agendy výkazů stačí archiv připravených podání (`reports.submissions`).
+          { to: '/reports/submissions', label: t('nav.reports_submissions'), icon: ICONS.tax_archive, dividerBefore: true,
+            permission: (auth.canRead('reports') ? 'reports' : 'reports.submissions') as PermissionKey },
         ] : []),
+        // Datová schránka i pro firmu bez mezd: odesílá daňová podání a přijímá
+        // doručenky a zprávy od FÚ. Ve Mzdách zůstává taky, tam patří k podáním.
+        { to: '/admin/databox', label: t('nav.databox'), icon: ICONS.documents, permission: 'settings.signing' as PermissionKey },
       ],
     },
   ]
@@ -556,28 +693,49 @@ const navSections = computed<NavSection[]>(() => {
       title: t('nav.section_accounting'),
       accent: 'primary',
       items: [
+        // 1) Účetní doklady.
         { to: '/accounting/journal',        label: t('nav.accounting_journal'),  icon: ICONS.accounting, newTo: '/accounting/journal/new' },
-        { to: '/automation',                label: t('nav.automation'),          icon: ICONS.ai, badge: automationStore.actionable, permission: 'accounting' },
+        { to: '/other-items', label: t('nav.other_items'), icon: ICONS.crm, permission: 'other_items' as PermissionKey, newTo: '/other-items/new' },
+        // Interní doklady (ID) hned pod ostatními pohledávkami a závazky: zápočty, přeúčtování, odpisy, kurzové rozdíly.
+        { to: '/accounting/internal-documents', label: t('nav.internal_documents'), icon: ICONS.documents, permission: 'accounting' as PermissionKey, newTo: '/accounting/internal-documents/new' },
+        // Časové rozlišení (381/384) hned pod interními doklady: položky s plánem rozpouštění.
+        { to: '/accounting/accruals', label: t('nav.accruals'), icon: ICONS.recurring, permission: 'accounting.accruals' as PermissionKey, newTo: '/accounting/accruals/new', newPermission: 'accounting.accruals.write' as PermissionKey },
+        // 2) Automatizace a doúčtování.
+        { to: '/automation',                label: t('nav.automation'),          icon: ICONS.ai, badge: automationStore.actionable, permission: 'accounting', dividerBefore: true },
+        { to: '/accounting/ai-assistant',   label: t('nav.ai_assistant'),        icon: ICONS.ai, permission: 'accounting' },
         { to: '/accounting/manual-posting-queue', label: t('nav.manual_posting_queue'), icon: ICONS.approvals, permission: 'accounting' },
         // Doúčtování nezaúčtovaných dokladů — po importu historie je to jediná cesta,
         // jak je dostat do deníku. Automatika účtování je háček na vznik dokladu, ne
         // zametač existujících, a hromadné zaúčtování ze seznamu má strop 500 dokladů.
         { to: '/accounting/posting-backfill', label: t('nav.posting_backfill'), icon: ICONS.accounting, permission: 'accounting' },
-        { to: '/accounting/general-ledger',   label: t('nav.accounting_general_ledger'),   icon: ICONS.tax_book },
+        { to: '/accounting/journal-rebook', label: t('nav.journal_rebook'), icon: ICONS.accounting, permission: 'accounting' },
+        // 3) Sestavy.
+        { to: '/accounting/general-ledger',   label: t('nav.accounting_general_ledger'),   icon: ICONS.tax_book, dividerBefore: true },
         { to: '/accounting/trial-balance',    label: t('nav.accounting_trial_balance'),    icon: ICONS.stats },
         { to: '/accounting/balance-sheet',    label: t('nav.accounting_balance_sheet'),    icon: ICONS.reports },
         { to: '/accounting/income-statement', label: t('nav.accounting_income_statement'), icon: ICONS.tax_income },
         { to: '/accounting/income-statement-by-function', label: t('nav.accounting_income_statement_by_function'), icon: ICONS.tax_income },
-        { to: '/accounting/statement-mapping', label: t('nav.accounting_statement_mapping'), icon: ICONS.codebooks, permission: 'accounting' },
+        ...(dimensionsEnabled ? [{ to: '/accounting/dimension-profit', label: t('nav.accounting_dimension_profit'), icon: ICONS.tax_income, permission: 'accounting' as PermissionKey }] : []),
+        ...(nonprofitScope ? [{ to: '/accounting/nonprofit-dppo', label: t('nonprofitDppo.title'), icon: ICONS.tax_income, permission: 'accounting' as PermissionKey }] : []),
         { to: '/accounting/saldo',            label: t('nav.accounting_saldo'),            icon: ICONS.coin },
-        { to: '/accounting/document-completeness', label: t('nav.accounting_document_completeness'), icon: ICONS.approvals, permission: 'accounting' },
-        { to: '/accounting/monthly-check',    label: t('nav.accounting_monthly_check'),    icon: ICONS.approvals },
+        { to: '/accounting/unsettled-advances', label: t('nav.accounting_unsettled_advances'), icon: ICONS.coin, permission: 'accounting' },
+        // 4) Ostatní: kontroly a nastavení. Předěl nese položka bez zvláštního oprávnění, aby se nikomu neztratil.
+        { to: '/accounting/monthly-check',    label: t('nav.accounting_monthly_check'),    icon: ICONS.approvals, dividerBefore: true },
         { to: '/accounting/monthly-report',   label: t('nav.accounting_monthly_report'),   icon: ICONS.reports },
+        { to: '/accounting/document-completeness', label: t('nav.accounting_document_completeness'), icon: ICONS.approvals, permission: 'accounting' },
+        { to: '/accounting/statement-mapping', label: t('nav.accounting_statement_mapping'), icon: ICONS.codebooks, permission: 'accounting' },
+        ...(nonprofitScope ? [
+          { to: '/accounting/securities/debt', label: t('securitiesDebt.title'), icon: ICONS.accounting, permission: 'accounting' as PermissionKey },
+        ] : []),
+        ...(conversionScope ? [
+          { to: '/accounting/framework-conversion', label: t('nav.framework_conversion'), icon: ICONS.accounting, permission: 'accounting' as PermissionKey },
+        ] : []),
+        { to: '/accounting/parallel-run',     label: t('nav.accounting_parallel_run'),     icon: ICONS.approvals, permission: 'accounting' },
         // Mzdová rekapitulace zůstává ZDE záměrně: položky nejdou přetáhnout mezi
         // sekcemi (useNavOrder), takže přesun do Nástrojů by byl nevratný.
-        // V demu je skrytá — počítá odvody za konkrétního poplatníka a na sdílených
-        // ukázkových datech nedává smysl.
-        ...(auth.isDemo ? [] : [{ to: '/accounting/payroll', label: t('nav.accounting_payroll'), icon: ICONS.users }]),
+        ...(!auth.payrollModuleDisabled ? [
+          { to: '/accounting/payroll', label: t('nav.accounting_payroll'), icon: ICONS.users },
+        ] : []),
         // Majetek a Drobný majetek se přesunuly do sekce Nákup (pořizují se přijatou
         // fakturou), pořád ale jen pro firmy s aktivním účetnictvím — viz tam.
       ],
@@ -590,27 +748,37 @@ const navSections = computed<NavSection[]>(() => {
       title: t('nav.section_tools'),
       accent: 'primaryDeep',
       items: [
+        // 1) Nastavení účtování.
         { to: '/templates', label: t('nav.section_templates'), icon: ICONS.documents, permission: 'accounting.templates' },
         { to: '/accounting/setup-assistant', label: t('nav.accounting_setup_assistant'), icon: ICONS.ai, permission: 'accounting' },
-        { to: '/admin/bank-rule-templates', label: t('nav.bank_rule_templates'), icon: ICONS.bank, permission: 'bank.rules' as PermissionKey },
+        ...(dimensionsEnabled && nonprofitScope ? [{ to: '/accounting/joint-allocations', label: t('jointAllocations.title'), icon: ICONS.reports, permission: 'accounting' as PermissionKey }] : []),
+        // Katalog šablon bankovních pravidel je záložkou Šablon účtování; samostatná položka
+        // jen pro toho, kdo má správu bankovních pravidel, ale Šablony účtování nevidí.
+        ...(auth.canRead('accounting.templates') ? [] : [{ to: '/admin/bank-rule-templates', label: t('nav.bank_rule_templates'), icon: ICONS.bank, permission: 'bank.rules' as PermissionKey }]),
         { to: '/accounting/accounts',       label: t('nav.accounting_accounts'), icon: ICONS.codebooks },
         { to: '/accounting/offsets',          label: t('nav.accounting_offsets'),          icon: ICONS.coin },
-        { to: '/admin/accounting-activation', label: t('nav.accounting_activation'), icon: ICONS.updates, permission: 'accounting.periods.manage' as PermissionKey, access: 'write' },
-        { to: '/accounting/balance-inventory', label: t('nav.accounting_balance_inventory'), icon: ICONS.reports },
+        // 2) Daňové a inventurní přehledy.
+        { to: '/accounting/balance-inventory', label: t('nav.accounting_balance_inventory'), icon: ICONS.reports, dividerBefore: true },
         { to: '/accounting/section18-statements', label: t('nav.accounting_section18'), icon: ICONS.reports },
         { to: '/reports/related-parties', label: t('nav.reports_related_parties'), icon: ICONS.clients },
         { to: '/reports/s74b', label: t('nav.reports_s74b'), icon: ICONS.recurring },
         // Audit UI mezer 2026-07: dříve backend-only funkce zpřístupněné v menu.
         { to: '/reports/vat-coefficient', label: t('nav.reports_vat_coefficient'), icon: ICONS.tax_income },
         { to: '/reports/s46', label: t('nav.reports_s46'), icon: ICONS.coin },
+        // 3) Uzávěrka, období a správa. Uzávěrka: účetní období vytažená ze záložky Nástrojů
+        // do vlastní položky menu (jen podvojné účetnictví).
+        { to: '/accounting/periods', label: t('nav.section_closing'), icon: ICONS.approvals, dividerBefore: true },
+        { to: '/admin/accounting-activation', label: t('nav.accounting_activation'), icon: ICONS.updates, permission: 'accounting.periods.manage' as PermissionKey, access: 'write' },
+        ...(nonprofitScope ? [
+          { to: '/accounting/nonprofit-capital', label: t('nonprofitCapital.title'), icon: ICONS.approvals, dividerBefore: true },
+          { to: '/accounting/nonprofit-funding', label: t('nonprofitFunding.title'), icon: ICONS.approvals },
+          { to: '/accounting/nonprofit-membership', label: t('nonprofitMembership.title'), icon: ICONS.approvals },
+        ] : []),
         { to: '/accounting/retention', label: t('nav.accounting_retention'), icon: ICONS.tax_archive },
         // Nástroje — jedna položka, uvnitř záložky pro méně používané/setup funkce
         // (archivy, kurzový režim, repo sazba, předkontace). Hromadný export je
         // samostatná stránka v sekci Daně.
         { to: '/utilities', label: t('nav.accounting_settings'), icon: ICONS.exports },
-        // Uzávěrka — účetní období vytažená ze záložky Nástrojů do vlastní top-level
-        // položky menu (jen podvojné účetnictví).
-        { to: '/accounting/periods', label: t('nav.section_closing'), icon: ICONS.approvals },
         // EPO podání a archív se přesunulo dolů do sekce Daně — archív podání patří
         // k výkazům, které se jím podávají, ne mezi setup nástroje.
       ],
@@ -626,6 +794,14 @@ const navSections = computed<NavSection[]>(() => {
       items: [
         { to: '/tax-evidence/cash-journal',         label: t('nav.de_cash_journal'),         icon: ICONS.tax_book },
         { to: '/tax-evidence/receivables-payables', label: t('nav.de_receivables_payables'), icon: ICONS.crm },
+        { to: '/accounting/unsettled-advances', label: t('nav.accounting_unsettled_advances'), icon: ICONS.coin, permission: 'accounting' },
+        { to: '/tax-evidence/tax-estimate',         label: t('nav.de_tax_estimate'),         icon: ICONS.tax_income },
+        // Výsledovka po dimenzi stojí v daňové evidenci na peněžním deníku.
+        ...(dimensionsEnabled ? [{ to: '/accounting/dimension-profit', label: t('nav.accounting_dimension_profit'), icon: ICONS.tax_income, permission: 'accounting' as PermissionKey }] : []),
+        { to: '/accounting/document-completeness', label: t('nav.accounting_document_completeness'), icon: ICONS.approvals, permission: 'accounting' },
+        { to: '/tax-evidence/expense-rules', label: t('accounting.expense_rules.title'), icon: ICONS.codebooks, permission: 'accounting' },
+        { to: '/tax-evidence/bank-rules', label: t('nav.tax_evidence_bank_rules'), icon: ICONS.bank, permission: 'tax_evidence' as PermissionKey },
+        { to: '/other-items', label: t('nav.other_items'), icon: ICONS.coin, permission: 'other_items' as PermissionKey, newTo: '/other-items/new' },
         // Přechodový můstek § 7b → § 24 — jen u firem na DE (chystaný/probíhající přechod);
         // firmě, co už podvojné vede, se v menu neukazuje (stránka zůstává na URL).
         { to: '/accounting/transition-report', label: t('nav.accounting_transition_report'), icon: ICONS.reports, permission: 'tax_evidence' as PermissionKey },
@@ -638,73 +814,28 @@ const navSections = computed<NavSection[]>(() => {
         // Pokladna (PPD/VPD) je v sekci Peníze hned za Bankovní účty (jako u podvojného).
         // Export/Import vydaných/přijaté faktury jsou nezávisle na účetním režimu pod Prodej/Nákup.
         // Šablony (předkontace, pravidla nákladů a zaúčtování banky) tu ZÁMĚRNĚ nejsou:
-        // všechny tři jsou k účtování do deníku, takže stránka v daňové evidenci nemá
-        // co zobrazit a odkaz vedl na prázdno.
+        // jsou k účtování do deníku. Pravidla výdajů mají v daňové evidenci vlastní
+        // stránku výše (druh a daňová uznatelnost výdaje, bez účtů).
       ],
     })
   }
 
-  // Mzdy stojí za Nástroji, tedy až za účetními sekcemi a těsně před Firmou.
-  if (payrollEnabled) {
-    sections.push({
-      key: 'payroll',
-      title: t('nav.section_payroll'),
-      accent: 'payroll',
-      // Pořadí = pořadí měsíčního mzdového kroku, ne abeceda ani historie vzniku
-      // stránek. Sled drží `PayrollGuide.vue` („Jak to funguje" na přehledu):
-      // nepřítomnosti → docházka → rychlé vstupy → běh → platby → doklady →
-      // podání. Menu do teď začínalo Běhy a Platbami, tedy prostředkem měsíce, a
-      // vstupy, bez kterých běh nespočítá správně, měl uživatel až pod nimi.
-      items: [
-        // 1) Měsíční sled — přehled je rozcestník, zbytek jde v pořadí kroků.
-        { to: '/payroll', label: t('nav.payroll_overview'), icon: ICONS.users, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/absences', label: t('nav.payroll_absences'), icon: ICONS.log, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/time', label: t('nav.payroll_time'), icon: ICONS.approvals, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/travel', label: t('nav.payroll_travel'), icon: ICONS.logbook, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/quick-inputs', label: t('nav.payroll_quick_inputs'), icon: ICONS.log, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/runs', label: t('nav.payroll_runs'), icon: ICONS.approvals, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/posting-reconciliation', label: t('nav.payroll_posting_reconciliation'), icon: ICONS.accounting, permission: 'payroll.post' as PermissionKey },
-        { to: '/payroll/payments', label: t('nav.payroll_payments'), icon: ICONS.payment_orders, permission: 'payroll.payments' as PermissionKey },
-        { to: '/payroll/documents', label: t('nav.payroll_documents'), icon: ICONS.documents, permission: 'payroll.documents' as PermissionKey },
-        // Roční zúčtování stojí hned za dokumenty, protože je to jejich roční
-        // protějšek — nepatří do měsíčního sledu, běží jen v lednu až březnu.
-        { to: '/payroll/annual-settlement', label: t('nav.payroll_annual_settlement'), icon: ICONS.accounting, permission: 'payroll.documents' as PermissionKey },
-        { to: '/payroll/submissions', label: t('nav.payroll_submissions'), icon: ICONS.exports, permission: 'payroll.submissions' as PermissionKey },
-        // 2) Kmenová evidence zaměstnance — nemá měsíční takt, udržuje se průběžně.
-        { to: '/payroll/people', label: t('nav.payroll_people'), icon: ICONS.clients, permission: 'payroll' as PermissionKey, dividerBefore: true },
-        { to: '/payroll/deduction-agreements', label: t('nav.payroll_deduction_agreements'), icon: ICONS.tag, permission: 'payroll' as PermissionKey },
-        { to: '/payroll/enforcement', label: t('nav.payroll_enforcement'), icon: ICONS.coin, permission: 'payroll.enforcement' as PermissionKey },
-        { to: '/payroll/enforcement/cooperation', label: t('nav.payroll_enforcement_cooperation'), icon: ICONS.requestDoc, permission: 'payroll.enforcement.cooperation' as PermissionKey },
-        { to: '/payroll/insolvency', label: t('nav.payroll_insolvency'), icon: ICONS.documents, permission: 'payroll.insolvency' as PermissionKey, additionalPermissions: ['payroll.enforcement'] },
-        // Roční koše osvobození benefitů se sledují průběžně, ne v měsíčním
-        // taktu: kdo se dozví o překročení až u prosincového vstupu, dozví se to
-        // pozdě.
-        { to: '/payroll/benefit-baskets', label: t('nav.payroll_benefit_baskets'), icon: ICONS.stats, permission: 'payroll' as PermissionKey },
-        // 3) Jednorázové nastavení — sáhne se do něj při zavádění a pak výjimečně.
-        { to: '/payroll/settings', label: t('nav.payroll_settings'), icon: ICONS.settings, permission: 'payroll.settings' as PermissionKey, dividerBefore: true },
-        // Importy patří k zavádění: převzetí zaměstnanců z registrací ČSSZ
-        // a měsíčních podkladů z docházkového systému.
-        { to: '/payroll/imports', label: t('nav.payroll_imports'), icon: ICONS.exports, permission: 'payroll.inputs.write' as PermissionKey },
-        { to: '/payroll/components', label: t('nav.payroll_components'), icon: ICONS.tag, permission: 'payroll' as PermissionKey },
-        // Legislativní pravidla: stránka existovala od commitu 88853785, ale
-        // nevedl na ni jediný odkaz — dalo se tam jen ručně napsanou URL.
-        { to: '/payroll/rulesets', label: t('nav.payroll_rulesets'), icon: ICONS.codebooks, permission: 'payroll.rulesets' as PermissionKey },
-        // Retenční lhůty patří k nastavení: sáhne se do nich při zavádění
-        // (odchylka firmy) a pak už jen když se někdo ptá, jak dlouho co držíme.
-        { to: '/payroll/retention', label: t('nav.payroll_retention'), icon: ICONS.tax_archive, permission: 'payroll.retention' as PermissionKey },
-        // Výmaz stojí hned za lhůtami — bez nich nedává smysl —, ale má vlastní
-        // právo: číst lhůty smí i ten, kdo nesmí odklepnout nevratné smazání.
-        { to: '/payroll/erasure', label: t('nav.payroll_erasure'), icon: ICONS.erasure, permission: 'payroll.erasure' as PermissionKey },
-        // 4) Odesílací cesty. Obě obrazovky byly dřív jinde — datová schránka
-        // ve Firmě, odesílací brána v Systému — a uživatel z toho nepoznal, že
-        // spolu souvisí. Přes ISDS chodí prakticky jen mzdová podání (přehledy
-        // a hlášení zdravotním pojišťovnám, JMHZ jako alternativa k VREP,
-        // součinnost exekutorům), takže patří sem, vedle sebe a v tomhle pořadí:
-        // nejdřív schránka firmy, pak brána, přes kterou zprávy fyzicky odchází.
-        { to: '/admin/databox', label: t('nav.databox'), icon: ICONS.documents, permission: 'settings.signing' as PermissionKey, dividerBefore: true },
-        ...(isAdmin ? [{ to: '/admin/isds-gateway', label: t('nav.isds_gateway'), icon: ICONS.documents }] : []),
-      ],
-    } as NavSection)
+  if (supplierStore.hasSupplier) {
+    const items = payrollMenuItems(router, { can: auth.can, isSuperadmin: isAdmin, payrollEnabled })
+    if (items.length) {
+      sections.push({
+        key: 'payroll',
+        title: t('nav.section_payroll'),
+        accent: 'payroll',
+        items: items.map(item => ({
+          to: item.to,
+          label: t(item.label),
+          icon: ICONS[item.icon],
+          payrollMenuGroup: item.group,
+          dividerBefore: item.dividerBefore,
+        })),
+      })
+    }
   }
 
   // Firma se sestaví pro každou interní roli. Jednotlivé odkazy následně projdou
@@ -714,27 +845,22 @@ const navSections = computed<NavSection[]>(() => {
     key: 'company',
     title: t('nav.section_company'),
     accent: 'warning',
-    items: auth.isDemo ? [
-      { to: '/admin/settings', label: t('nav.settings'), icon: ICONS.settings },
-      { to: '/admin/branding', label: t('nav.branding'), icon: ICONS.branding, permission: 'settings.branding' as PermissionKey },
-      { to: '/admin/codebooks?scope=company', label: t('nav.codebooks'), icon: ICONS.codebooks, permission: 'settings.company' as PermissionKey },
-      // MCP server je v demu záměrně vidět: stránka jen čte (návod, přehled nástrojů,
-      // log volání) a je to jedna z věcí, kvůli kterým si zájemce demo pouští.
-      // Vydat token v demu nejde, mutace zastaví DemoReadOnlyMiddleware.
-      { to: '/profile/mcp-server', label: t('nav.mcp_server'), icon: ICONS.mcp, permission: 'profile.tokens' as PermissionKey },
-    ] : [
+    items: [
       { to: '/admin/settings',              label: t('nav.settings'),        icon: ICONS.settings },
+      { to: '/portal/settings', label: t('nav.company_settings'), icon: ICONS.settings },
       { to: '/admin/integrations',          label: t('nav.integrations'),    icon: ICONS.api_tokens },
       { to: '/admin/integrations?tab=ai',   label: t('nav.ai_settings'),     icon: ICONS.ai },
       { to: '/admin/branding',              label: t('nav.branding'),        icon: ICONS.branding },
       { to: '/admin/codebooks?scope=company', label: t('nav.codebooks'),     icon: ICONS.codebooks, permission: 'settings.company' as PermissionKey },
-      { to: '/profile/api-tokens',          label: t('nav.api_tokens'),      icon: ICONS.api_tokens },
+      ...(dimensionsEnabled ? [{ to: '/company/dimensions', label: t('nav.dimensions'), icon: ICONS.codebooks, permission: 'accounting' as PermissionKey }] : []),
+      { to: '/profile/api-tokens',          label: t('nav.api_tokens'),      icon: ICONS.api_tokens, dividerBefore: true },
       { to: '/profile/mcp-server',          label: t('nav.mcp_server'),      icon: ICONS.mcp },
-      { to: '/document-requests',           label: t('nav.document_requests'), icon: ICONS.requestDoc },
+      { to: '/eet/records',                label: t('eet.records.nav'),     icon: ICONS.cash, permission: 'eet' as PermissionKey, dividerBefore: true },
+      { to: '/eet/settings',               label: t('eet.nav'),             icon: ICONS.cash, permission: 'eet.settings' as PermissionKey },
     ],
   })
 
-  if (isAdmin || isAdminPlus || auth.isDemo) {
+  if (isAdmin || isAdminPlus) {
     // Systém — globální nastavení a licenční agenda v jednom menu.
     sections.push({
       key: 'system_global',
@@ -742,19 +868,17 @@ const navSections = computed<NavSection[]>(() => {
       accent: 'neutral',
       items: [
         ...(supplierStore.hasMultiple ? [{ to: '/portfolio', label: t('nav.portfolio'), icon: ICONS.stock_warehouses }] : []),
-        ...(auth.isDemo ? [
-        { to: '/admin/codebooks?scope=global', label: t('nav.codebooks_global'), icon: ICONS.codebooks, permission: 'settings.company' as PermissionKey },
-        { to: '/admin/tax-constants', label: t('codebooks.tab_tax_constants'), icon: ICONS.tax_optimizer, permission: 'settings.company' as PermissionKey },
-      ] : [
         ...(isAdmin ? [
           { to: '/admin/codebooks?scope=global', label: t('nav.codebooks_global'), icon: ICONS.codebooks },
           { to: '/admin/tax-constants', label: t('codebooks.tab_tax_constants'), icon: ICONS.tax_optimizer },
         ] : []),
         ...((isAdmin || isAdminPlus) ? [{ to: '/admin/suppliers', label: t('nav.suppliers'), icon: ICONS.suppliers }] : []),
         ...(isAdmin ? [
-          { to: '/admin/users',        label: t('nav.users'),      icon: ICONS.users },
+          // Uživatelé a jejich relace jsou na ukázkové instanci skutečné účty, ne demo data.
+          ...(auth.isDemo ? [] : [{ to: '/admin/users', label: t('nav.users'), icon: ICONS.users }]),
           { to: '/admin/roles',        label: t('nav.roles'),      icon: ICONS.approvals },
           { to: '/admin/emails',       label: t('nav.emails'),     icon: ICONS.email },
+          ...(auth.isDemo ? [] : [{ to: '/admin/access-credentials', label: t('nav.access_credentials'), icon: ICONS.api_tokens }]),
           { to: '/admin/activity-log', label: t('nav.log'),        icon: ICONS.log },
           { to: '/admin/cron-jobs',    label: t('nav.cron_jobs'),  icon: ICONS.cron },
           { to: '/admin/update',       label: t('nav.updates'),    icon: ICONS.updates },
@@ -774,17 +898,20 @@ const navSections = computed<NavSection[]>(() => {
             accent: 'warning' as const,
             attention: hostingAttention.value,
           }] : []),
-          { to: '/activation/license',  label: t('nav.license'),               icon: ICONS.approvals, dividerBefore: true },
-          { to: '/activation/terms',    label: t('nav.terms'),                 icon: ICONS.documents },
-          { to: '/activation/purchase', label: t('nav.purchase_subscription'), icon: ICONS.coin },
+          // Licenční agenda je jediná výjimka z „demo vidí všechno": ukázková
+          // instance má vlastní služební licenci a její tarif, klíč ani nabídka
+          // předplatného o produktu nic neříkají — jen matou.
+          ...(auth.isDemo ? [] : [
+            { to: '/activation/license',  label: t('nav.license'),               icon: ICONS.approvals, dividerBefore: true },
+            { to: '/activation/terms',    label: t('nav.terms'),                 icon: ICONS.documents },
+            { to: '/activation/purchase', label: t('nav.purchase_subscription'), icon: ICONS.coin },
+          ]),
           // Kompletní export dat firmy — stažení všeho v jednom archivu (H-14).
           { to: '/admin/instance-export', label: t('nav.instance_export'),     icon: ICONS.exports, dividerBefore: true },
           // Automatické zálohy ke stažení — protějšek exportu: ne balíček na vyžádání,
           // ale historie toho, co crony odkládají samy.
           { to: '/admin/backups', label: t('nav.backups'), icon: ICONS.tax_archive },
-          // Převod celé agendy z Money S3 — protějšek exportu: data dovnitř. I pro firmu
-          // v daňové evidenci (převod ji přepne).
-          { to: '/imports/money-s3', label: t('nav.money_s3_migration'), icon: ICONS.imports, permission: 'utilities.import' as PermissionKey, access: 'write' as const },
+          { to: '/imports', label: t('nav.accounting_migrations'), icon: ICONS.imports, permission: 'utilities.import' as PermissionKey, access: 'write' as const },
           // Podklady k incidentu a rozcestník podpory — vlastní skupina na konci.
           { to: '/admin/diagnostics',   label: t('nav.diagnostics'),           icon: ICONS.diagnostics, dividerBefore: true },
           { to: '/admin/support',       label: t('nav.support'),               icon: ICONS.help },
@@ -795,12 +922,11 @@ const navSections = computed<NavSection[]>(() => {
         // Manuál je poslední položka Systému — v novém tabu, ať člověk nepřijde
         // o rozdělanou práci.
         { to: '/manual', label: t('nav.manual'), icon: ICONS.documents, external: true },
-      ]),
       ],
     })
   }
 
-  if (!isAdmin && !isAdminPlus && !auth.isDemo) {
+  if (!isAdmin && !isAdminPlus) {
     const nonAdminSystemItems: NavItem[] = []
     if (supplierStore.hasMultiple) {
       nonAdminSystemItems.push({ to: '/portfolio', label: t('nav.portfolio'), icon: ICONS.stock_warehouses })
@@ -861,6 +987,7 @@ function navPermission(item: NavItem): PermissionKey | null {
   if (path.startsWith('/stock')) return 'stock'
   if (path.startsWith('/eshop')) return 'eshop'
   if (path.startsWith('/logbook')) return 'logbook'
+  if (path.startsWith('/property')) return 'property'
   if (path === '/templates') return 'accounting.templates'
   if (path === '/utilities') return 'utilities'
   if (path === '/admin/electronic-signatures') return 'settings.signing'
@@ -875,11 +1002,22 @@ function navPermission(item: NavItem): PermissionKey | null {
 function filterNavigation(sections: NavSection[]): NavSection[] {
   return sections.map(section => ({
     ...section,
-    items: section.items.filter(item => {
+    items: section.key === 'payroll' ? section.items : section.items.filter(item => {
       if (item.external) return true
+      if (item.to.startsWith('/portal/settings')) {
+        const allowed = OPERATIONAL_SETTINGS_KEYS.some(permission => auth.canWrite(permission))
+        if (!allowed || clientExperience.value) return allowed
+        // Interní menu má Branding samostatně, QR a šablony v Nastavení firmy
+        // a superadmin odesílací profily v Systém → E-maily. Druhá položka se
+        // ukáže jen kvůli oblasti, kterou role jinde v menu nenajde; firemní
+        // podpisové profily mají jen tady.
+        if (auth.isSuperadmin) return false
+        return auth.canWrite('settings.email_profiles') || auth.canWrite('settings.signing_profiles') || (!auth.canWrite('settings.company.write')
+          && (auth.canWrite('settings.payment_qr') || auth.canWrite('settings.invoice_defaults') || auth.canWrite('settings.email_templates')))
+      }
       const permission = navPermission(item)
-      if (item.to.startsWith('/admin/settings') || item.to.startsWith('/admin/integrations')) return auth.isDemo || auth.canWrite('settings.company.write')
-      if (item.to.startsWith('/admin/branding')) return auth.isDemo ? auth.canRead('settings.branding') : auth.canWrite('settings.branding')
+      if (item.to.startsWith('/admin/settings') || item.to.startsWith('/admin/integrations')) return auth.canWrite('settings.company.write')
+      if (item.to.startsWith('/admin/branding')) return auth.canWrite('settings.branding')
       if (item.to.startsWith('/admin/electronic-signatures')) return auth.canWrite('settings.signing')
       if (item.to.startsWith('/admin/databox')) return auth.canWrite('settings.signing')
       if (item.to.startsWith('/admin/suppliers')) return auth.isSuperadmin || auth.isAdminPlusRole
@@ -891,13 +1029,6 @@ function filterNavigation(sections: NavSection[]): NavSection[] {
 
 function canCreate(item: NavItem): boolean {
   if (!item.newTo) return false
-  if (auth.isDemo && [
-    '/invoices/new',
-    '/purchase-invoices/new',
-    '/clients/new',
-    '/clients/new?role=vendor',
-    '/accounting/journal/new',
-  ].includes(item.newTo)) return true
   if (item.newPermission) return auth.canWrite(item.newPermission)
   const path = item.newTo
   if (path.startsWith('/invoices')) return auth.canWrite('invoices.create')
@@ -928,6 +1059,9 @@ const orderedNav = computed(() => nav.orderedSections(navSections.value))
 const isDesktop = ref(false)
 const compactNavigationFits = ref(false)
 let desktopResizeObserver: ResizeObserver | null = null
+const appHeader = ref<HTMLElement | null>(null)
+const appHeaderHeight = ref(48)
+let headerResizeObserver: ResizeObserver | null = null
 const appFooter = ref<HTMLElement | null>(null)
 const appFooterHeight = ref(48)
 let footerResizeObserver: ResizeObserver | null = null
@@ -975,6 +1109,20 @@ const desktopNavigationMode = computed<'top' | 'side' | 'rail'>(() => {
   if (sideNavigation.value) return 'side'
   return 'top'
 })
+// Úroveň šetření místem v horní liště (0 = plná podoba, 1..5 = kumulativní úspory;
+// 6 = boční menu, to drží `autoSideNavigation`). Platí jen pro automatický horní režim.
+const navCompactLevel = ref(0)
+const displayedCompactLevel = computed(() => (topNavigation.value ? navCompactLevel.value : 0))
+const userCompact = computed(() => displayedCompactLevel.value >= 1)
+const logoTextHidden = computed(() => displayedCompactLevel.value >= 2)
+const menuArrowsHidden = computed(() => displayedCompactLevel.value >= 3)
+const menuTight = computed(() => displayedCompactLevel.value >= 4)
+const layoutToggleCompact = computed(() => displayedCompactLevel.value >= 5)
+const userMenu = ref<InstanceType<typeof AppUserMenu> | null>(null)
+const brand = ref<InstanceType<typeof AppBrand> | null>(null)
+// Naposledy změřené šířky prvků, které se v úsporných úrovních skrývají.
+let userFullWidth = NAV_USER_FULL_WIDTH_FALLBACK
+let logoTextWidth = NAV_LOGO_TEXT_WIDTH_FALLBACK
 let navResizeObserver: ResizeObserver | null = null
 let navFitFrame: number | null = null
 let desktopStateFrame: number | null = null
@@ -983,21 +1131,46 @@ function evaluateDesktopNavFit(): void {
   const host = desktopNavHost.value
   if (!isDesktop.value || !host) {
     autoSideNavigation.value = false
+    navCompactLevel.value = 0
     return
   }
   const row = host.querySelector<HTMLElement>('nav')
   const requiredWidth = row
     ? [...row.children].reduce((width, child) => width + (child as HTMLElement).offsetWidth, 0)
     : 0
+  const sectionCount = row?.children.length ?? 0
   const reclaimableSideControls = sideSupplierHost.value
     ? sideSupplierHost.value.offsetWidth + 4
     : 0
-  const useSideNavigation = shouldUseAutomaticSideNavigation(
-    requiredWidth,
-    host.clientWidth + reclaimableSideControls,
-    autoSideNavigation.value,
-  )
+
+  // Boční menu měří plnou podobu horní lišty (úsporné úrovně platí jen nahoře).
+  const sideDisplayed = sideNavigation.value || tabletNavigationRail.value
+  const measuredLevel = sideDisplayed ? NAV_COMPACT_SIDE : navCompactLevel.value
+  const userMenuButton = userMenu.value?.button
+  if (displayedCompactLevel.value === 0 && userMenuButton && userMenuButton.offsetWidth > 0) {
+    userFullWidth = userMenuButton.offsetWidth
+  }
+  const logoText = brand.value?.text
+  if (logoText && logoText.offsetWidth > 0) logoTextWidth = logoText.offsetWidth
+
+  const wide = window.matchMedia('(min-width: 96rem)').matches // 2xl: utility vpravo a text loga
+  const extraLarge = window.matchMedia('(min-width: 80rem)').matches // xl: širší padding položek
+  const logoSaving = wide ? logoTextWidth + NAV_LOGO_TEXT_GAP : 0
+  // V postranním režimu je text loga vždy vidět, i tam, kde ho horní lišta schovává.
+  const sideLogoExtra = sideDisplayed && !wide ? logoTextWidth + NAV_LOGO_TEXT_GAP : 0
+  const savings = [
+    Math.max(0, userFullWidth - NAV_USER_COMPACT_WIDTH),
+    logoSaving,
+    sectionCount * NAV_MENU_ARROW_WIDTH,
+    sectionCount * (extraLarge ? NAV_MENU_PADDING_SAVING_XL : NAV_MENU_PADDING_SAVING),
+    wide ? NAV_LAYOUT_TOGGLE_SAVING : 0,
+  ]
+  const slack = host.clientWidth + reclaimableSideControls + sideLogoExtra - requiredWidth
+  const nextLevel = selectNavCompactLevel(slack, measuredLevel, savings)
+  const useSideNavigation = nextLevel === NAV_COMPACT_SIDE
   if (useSideNavigation !== autoSideNavigation.value) autoSideNavigation.value = useSideNavigation
+  const nextCompact = useSideNavigation ? 0 : nextLevel
+  if (nextCompact !== navCompactLevel.value) navCompactLevel.value = nextCompact
 }
 
 function scheduleDesktopNavFit(): void {
@@ -1034,6 +1207,7 @@ function setDesktopNavigationMode(mode: 'top' | 'side' | 'rail'): void {
     desktopNavigationPreference.value = null
     saveNavigationPreference(null)
     autoSideNavigation.value = false
+    navCompactLevel.value = 0
     void nextTick(scheduleDesktopNavFit)
     return
   }
@@ -1072,25 +1246,29 @@ function onResetNavOrder(): void {
 /** Paleta příkazů — otevírá ji i tlačítko v patičce, nejen zkratka. */
 const paletteRef = ref<InstanceType<typeof CommandPalette> | null>(null)
 
-const activeSectionAccent = computed<string>(() => {
+function sectionAccent(fullPath: string): string {
+  const resolved = router.resolve(fullPath)
   for (const section of orderedNav.value) {
-    if (section.items.some(item => !item.external && isActive(item))) {
+    if (section.items.some(item => !item.external && isActive(item, resolved))) {
       return section.accent ?? 'primary'
     }
   }
   return 'primary'
-})
+}
+const activeSectionAccent = computed(() => sectionAccent(workspace.activeFullPath))
+
+/** Agenda stránky = položka menu, ke které patří (seznam, detail i úprava faktury sdílejí jednu záložku). */
+function sectionAgenda(fullPath: string): string {
+  const resolved = router.resolve(fullPath)
+  for (const section of orderedNav.value) {
+    const item = section.items.find(candidate => !candidate.external && isActive(candidate, resolved))
+    if (item) return item.to
+  }
+  return `/${resolved.path.split('/')[1] ?? ''}`
+}
 
 /** Rychlé zkratky v topbaru (desktop) — ikony navazují na menu (ICONS). */
 const quickActions = computed(() => {
-  if (auth.isDemo && !clientExperience.value) return [
-    { to: '/invoices/new', label: t('nav.quick_invoice'), icon: ICONS.invoices },
-    { to: '/purchase-invoices/new', label: t('nav.quick_purchase'), icon: ICONS.purchase },
-    { to: '/clients/new', label: t('nav.quick_client'), icon: ICONS.clients },
-    { to: '/clients/new?role=vendor', label: t('nav.quick_vendor'), icon: ICONS.suppliers },
-    { to: '/logbook?tab=fuel&new=fuel', label: t('nav.quick_fueling'), icon: ICONS.fuel },
-    { to: '/accounting/journal/new', label: t('nav.quick_journal'), icon: ICONS.accounting },
-  ]
   const actions = [
     { to: '/invoices/new',          label: t('nav.quick_invoice'),   icon: ICONS.invoices },
     { to: '/invoices/new?type=proforma', label: t('nav.quick_proforma'), icon: ICONS.proforma },
@@ -1100,12 +1278,13 @@ const quickActions = computed(() => {
     { to: '/purchase-invoices/new', label: t('nav.quick_purchase'), icon: ICONS.purchase },
     ...(!clientExperience.value && auth.hasCommercialFeatures && auth.canWrite('accounting.journal.write') ? [
       { to: '/accounting/journal/new', label: t('nav.quick_journal'), icon: ICONS.accounting },
+      { to: '/accounting/internal-documents/new', label: t('nav.quick_internal_document'), icon: ICONS.documents },
     ] : []),
     ...(clientExperience.value ? [] : [
       { to: '/logbook?tab=trips&new=trip', label: t('nav.quick_trip'),    icon: ICONS.logbook },
       { to: '/logbook?tab=fuel&new=fuel',  label: t('nav.quick_fueling'), icon: ICONS.fuel },
     ]),
-    ...(!clientExperience.value && auth.hasCommercialFeatures && supplierStore.currentSupplier?.stock_enabled ? [
+    ...(!clientExperience.value && !auth.stockModuleDisabled && auth.hasCommercialFeatures && supplierStore.currentSupplier?.stock_enabled ? [
       { to: '/stock/documents/new?doc_type=receipt', label: t('nav.quick_stock_receipt'), icon: ICONS.stock_documents },
       { to: '/stock/documents/new?doc_type=issue',   label: t('nav.quick_stock_issue'),   icon: ICONS.stock_documents },
       { to: '/stock/items/new',                      label: t('nav.quick_stock_item'),    icon: ICONS.stock_items },
@@ -1118,7 +1297,7 @@ const quickActions = computed(() => {
      * níž, takže bez něj položka ZMIZÍ, nešedne (jako ostatní podmíněné).
      * Zakládání nemá vlastní routu, otevírá ho povel `?new=1` na seznamu osob.
      */
-    ...(!clientExperience.value && auth.hasCommercialFeatures
+    ...(!clientExperience.value && auth.hasCommercialFeatures && !auth.payrollModuleDisabled
       && supplierStore.currentSupplier?.payroll_enabled === true ? [
       { to: '/payroll/people?new=1', label: t('nav.quick_employee'), icon: ICONS.users },
     ] : []),
@@ -1131,9 +1310,8 @@ const quickActions = computed(() => {
   // AI import přijaté faktury patří do rychlého „+" hned za Přijatou fakturu —
   // je to druhá nejčastější cesta, jak doklad do systému dostat (nahraju PDF,
   // AI z něj udělá draft). Nejde o zakládací route, takže `canCreate` by ji
-  // vyhodila; gate je stejný jako u položky v menu — právo `purchase_invoices.scan`
-  // (zrcadlí BE check v AiExtractPdfAction, readonly ji nevidí).
-  if (!clientExperience.value && !auth.isDemo && auth.canWrite('purchase_invoices.scan')) {
+  // vyhodila; gate sdílí s menu a importní stránkou.
+  if (canExtractPurchase.value) {
     const purchaseIdx = actions.findIndex(a => a.to === '/purchase-invoices/new')
     const aiImport = { to: '/purchase-invoices/ai-import', label: t('nav.ai_import'), icon: ICONS.ai }
     if (purchaseIdx === -1) actions.push(aiImport)
@@ -1176,6 +1354,22 @@ const shortcutActions = computed<ShortcutAction[]>(() => {
     id: 'search.global',
     label: t('keyboard_shortcuts.search'),
     group: 'general',
+  }, {
+    id: 'windows.switcher', label: t('workspace.windows'), group: 'general',
+  }, {
+    id: 'windows.previous', label: t('workspace.previous_window'), group: 'general',
+  }, {
+    id: 'windows.next', label: t('workspace.next_window'), group: 'general',
+  }, {
+    id: 'windows.recent', label: t('workspace.recent_windows'), group: 'general',
+  }, {
+    id: 'windows.reload', label: t('workspace.reload_window'), group: 'general',
+  }, {
+    id: 'windows.favorites', label: t('favorites.title'), group: 'general',
+  }, {
+    id: 'windows.new_tab', label: t('workspace.tab_new'), group: 'general',
+  }, {
+    id: 'windows.close_tab', label: t('workspace.tab_close'), group: 'general',
   }, {
     // Registruje se vždy, i když v aktuální agendě zakládat nejde — jinak by
     // zkratka zmizela z nastavení v profilu. Prázdné `to` handler ignoruje.
@@ -1234,17 +1428,46 @@ function isEditableTarget(target: EventTarget | null): boolean {
     && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
 }
 
+/** Zavře záložku aktivního panelu se všemi jejími okny. */
+function closeActiveTab(): void {
+  const active = workspace.windows.find(window => window.paneId === workspace.activePaneId)
+  if (!active) return
+  const key = windowTabKey(active)
+  void getWindowManager()?.closeWindows(workspace.windows.filter(window => windowTabKey(window) === key).map(window => window.id))
+}
+
 function onGlobalShortcut(event: KeyboardEvent): void {
   if (event.repeat || event.isComposing || sessionSecurity.privacyCurtain) return
   const target = event.target instanceof HTMLElement ? event.target : null
   if (target?.closest('[data-shortcut-capture]')) return
-  if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return
-
   const action = keyboardShortcuts.actionForEvent(event)
   if (!action) return
-  if (isEditableTarget(event.target) && action.id !== 'search.global') return
+  const windowAction = action.id.startsWith('windows.')
+  const modalOpen = [...document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]')]
+    .some(dialog => !dialog.closest('[hidden], [aria-hidden="true"]'))
+  if (modalOpen && !(windowAction && (workspace.windowSwitcherOpen || favoritesStore.open))) return
+  if (isEditableTarget(event.target) && action.id !== 'search.global' && !windowAction) return
 
   event.preventDefault()
+  if (windowAction) {
+    event.stopImmediatePropagation()
+    if (action.id === 'windows.switcher') workspace.windowSwitcherOpen = !workspace.windowSwitcherOpen
+    else if (action.id === 'windows.favorites') {
+      workspace.windowSwitcherOpen = false
+      favoritesStore.open = !favoritesStore.open
+    }
+    else {
+      workspace.windowSwitcherOpen = false
+      const manager = getWindowManager()
+      if (action.id === 'windows.previous') void manager?.previous()
+      else if (action.id === 'windows.next') void manager?.next()
+      else if (action.id === 'windows.recent') void manager?.toggleRecent()
+      else if (action.id === 'windows.reload' && !workspace.companySwitching) void manager?.reloadPane(workspace.activePaneId)
+      else if (action.id === 'windows.new_tab' && !workspace.companySwitching) void manager?.openTab()
+      else if (action.id === 'windows.close_tab' && !workspace.companySwitching) closeActiveTab()
+    }
+    return
+  }
   if (action.id === 'search.global') {
     if (isDesktop.value) {
       desktopSearchRef.value?.focus()
@@ -1258,21 +1481,16 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   if (action.external) {
     window.open(action.to, '_blank', 'noopener')
   } else {
-    void workspaceNavigation.navigate(action.to)
+    void workspaceNavigation.navigate(action.to, action.group === 'create' ? { fresh: true } : undefined)
   }
 }
 
-/** Ploché položky menu pro globální search (našeptávač skáče přímo na body menu). */
-const flatNavItems = computed(() =>
-  navSections.value.flatMap(s => s.items.map(it => ({ to: it.to, label: it.label, icon: it.icon, external: it.external })))
-)
-
 /**
- * Totéž pro paletu příkazů, ale s kontextem sekce: název jde pod položku jako
- * popisek („Vydané faktury" / Prodej) a accent barví ikonu, takže se výsledky
- * dají rozeznat podle barev, ne jen čtením.
+ * Ploché položky menu pro globální hledání (pole Alt+Q, paleta Ctrl+K i nová
+ * záložka) s kontextem sekce: název jde pod položku jako popisek („Vydané
+ * faktury" / Prodej) a accent barví ikonu.
  */
-const paletteNavItems = computed(() =>
+const searchMenuItems = computed(() =>
   navSections.value.flatMap(s => s.items.map(it => ({
     to: it.to,
     label: it.label,
@@ -1289,16 +1507,9 @@ const tabletNavSections = computed(() => orderedNav.value.map(section => ({
 })))
 
 const manualHref = computed(() => {
-  const chapter = manualChapter(activeRoute.value.path)
-  const path = chapter ? `/manual?ch=${chapter}` : '/manual'
-  const canonicalBaseUrl = auth.domainContext?.canonical_base_url
-  if (!auth.domainContext?.locked || !canonicalBaseUrl) return path
-
-  try {
-    return `${new URL(canonicalBaseUrl).origin}${path}`
-  } catch {
-    return path
-  }
+  const { name, path, query } = activeRoute.value
+  const tab = name === 'admin-integrations' ? resolveIntegrationTab(query.tab, auth.canManageWebhooks) : query.tab
+  return manualHelpHref(path, tab, auth.domainContext?.locked ? auth.domainContext.canonical_base_url : null)
 })
 
 /**
@@ -1308,12 +1519,12 @@ const manualHref = computed(() => {
  * by matchoval /reports/dph-book). Query klíče z URL musí všechny sedět
  * s route.query; `queried` říká, že shoda vznikla i přes query (= specifičtější).
  */
-function urlCoversRoute(url: string): { covers: boolean; queried: boolean } {
+function urlCoversRoute(url: string, resolved = activeRoute.value): { covers: boolean; queried: boolean } {
   const [path, qs] = url.split('?', 2)
-  if (activeRoute.value.path !== path && !activeRoute.value.path.startsWith(path + '/')) return { covers: false, queried: false }
+  if (resolved.path !== path && !resolved.path.startsWith(path + '/')) return { covers: false, queried: false }
   if (!qs) return { covers: true, queried: false }
   for (const [k, v] of new URLSearchParams(qs)) {
-    if (String(activeRoute.value.query[k] ?? '') !== v) return { covers: false, queried: false }
+    if (String(resolved.query[k] ?? '') !== v) return { covers: false, queried: false }
   }
   return { covers: true, queried: true }
 }
@@ -1329,14 +1540,15 @@ function itemUrls(item: { to: string; newTo?: string }): string[] {
   return item.newTo ? [item.to, item.newTo] : [item.to]
 }
 
-function isActive(item: NavItem): boolean {
-  if (!workspace.activePane?.fullPath) return false
+function isActive(item: NavItem, resolved = activeRoute.value): boolean {
   const to = item.to
-  if (to === '/') return activeRoute.value.path === '/'
+  if (to === '/') return resolved.path === '/'
+  if (to === '/payroll') return resolved.path === '/payroll'
+  if (item.payrollMenuGroup) return payrollMenuGroupForRoute(resolved.name, resolved.query) === item.payrollMenuGroup
 
   const [toPath] = to.split('?', 2)
 
-  const matches = itemUrls(item).map(urlCoversRoute)
+  const matches = itemUrls(item).map(url => urlCoversRoute(url, resolved))
   if (!matches.some(m => m.covers)) return false
 
   // Match bez query shody prohrává s itemem, který route pokrývá včetně query —
@@ -1346,7 +1558,7 @@ function isActive(item: NavItem): boolean {
     for (const section of navSections.value) {
       for (const it of section.items) {
         if (it.to === to) continue
-        if (itemUrls(it).some(u => urlCoversRoute(u).queried)) return false
+        if (itemUrls(it).some(u => urlCoversRoute(u, resolved).queried)) return false
       }
     }
   }
@@ -1354,7 +1566,7 @@ function isActive(item: NavItem): boolean {
   // Delší `to` v menu má prednost (např. /purchase-invoices vs /purchase-invoices/export).
   for (const section of navSections.value) {
     for (const it of section.items) {
-      if (it.to !== to && it.to.startsWith(toPath + '/') && activeRoute.value.path.startsWith(it.to.split('?')[0])) {
+      if (it.to !== to && it.to.startsWith(toPath + '/') && resolved.path.startsWith(it.to.split('?')[0])) {
         return false
       }
     }
@@ -1363,6 +1575,7 @@ function isActive(item: NavItem): boolean {
 }
 
 function syncActivePaneTitle(): void {
+  if (workspace.windows.some(window => window.paneId === workspace.activePaneId)) return
   if (!workspace.activePane?.fullPath) {
     workspace.updatePane(workspace.activePaneId, { title: null })
     return
@@ -1375,10 +1588,244 @@ function syncActivePaneTitle(): void {
   })
 }
 
+// ── Telefon: spodní lišta agend ──
+// Na výšku (bez lišty ikon) nese navigaci spodní lišta Přehled / Prodej / Nákup /
+// Peníze / Menu. Agendy otevírají nabídku s velkými dlaždicemi, Menu celé menu
+// se všemi sekcemi (daně, účetnictví, mzdy, firma, systém).
+type MobileSheetKey = 'sales' | 'purchase' | 'bank_cash'
+const MOBILE_SHEET_KEYS: MobileSheetKey[] = ['sales', 'purchase', 'bank_cash']
+const MOBILE_SHEET_ACCENT: Record<MobileSheetKey, 'primary' | 'warning' | 'success'> = {
+  sales: 'primary',
+  purchase: 'warning',
+  bank_cash: 'success',
+}
+const MOBILE_ICONS = {
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  camera: 'M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9zM15 13a3 3 0 11-6 0 3 3 0 016 0z',
+  receipt: 'M9 14l2 2 4-4M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-3-2-2 2-2-2-2 2-2-2-3 2z',
+  cashIn: 'M12 4v12m0 0l-4-4m4 4l4-4M4 20h16',
+  cashOut: 'M12 16V4m0 0L8 8m4-4l4 4M4 20h16',
+  search: 'M21 21l-4.35-4.35M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z',
+  plus: 'M12 5v14M5 12h14',
+}
+
+const phoneNavigation = computed(() => !isDesktop.value && !tabletNavigationRail.value)
+/** Zásuvka a nabídky na telefonu leží mezi hlavičkou a spodní lištou, obě zůstávají vidět. */
+const phoneOverlayStyle = { top: 'var(--app-header-height)', bottom: 'var(--app-footer-height)', height: 'auto' }
+// Menu na telefonu zakryje i hlavičku s výběrem firmy, aby měl seznam celou výšku.
+const phoneDrawerStyle = { top: 'var(--instance-alert-h, 0px)', bottom: 'var(--app-footer-height)', height: 'auto', zIndex: 40, paddingTop: 'env(safe-area-inset-top, 0px)' }
+const openDrawerSections = ref<Set<string>>(new Set())
+
+function drawerSectionOpen(key: string): boolean {
+  return openDrawerSections.value.has(key)
+}
+
+function toggleDrawerSection(key: string): void {
+  const next = new Set(openDrawerSections.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  openDrawerSections.value = next
+}
+
+// Při otevření úplného menu je rozbalená sekce, ve které uživatel právě je.
+watch(mobileOpen, open => {
+  if (!open || !phoneNavigation.value) return
+  const current = orderedNav.value.find(section => sectionIsCurrent(section))
+  openDrawerSections.value = new Set(current ? [current.key] : [])
+})
+const mobileSheet = ref<MobileSheetKey | null>(null)
+
+function mobileSection(key: string): NavSection | undefined {
+  return orderedNav.value.find(section => section.key === key)
+}
+
+function sectionIsCurrent(section: NavSection | undefined): boolean {
+  return !!section?.items.some(item => !item.external && isActive(item))
+}
+
+const homeTarget = computed(() => (clientExperience.value ? '/portal' : '/'))
+
+/** Sekce menu, které na telefonu patří pod záložku (Dokumenty jsou v nabídce Peníze). */
+const MOBILE_TAB_SECTIONS: Record<MobileSheetKey, string[]> = {
+  sales: ['sales'],
+  purchase: ['purchase'],
+  bank_cash: ['bank_cash', 'documents'],
+}
+
+function tabIsCurrent(key: MobileSheetKey): boolean {
+  return MOBILE_TAB_SECTIONS[key].some(section => sectionIsCurrent(mobileSection(section)))
+}
+
+const mobileTabs = computed<MobileTab[]>(() => {
+  const anySheetCurrent = MOBILE_SHEET_KEYS.some(key => tabIsCurrent(key))
+  const tabs: MobileTab[] = [{
+    key: 'home',
+    label: t('nav.dashboard'),
+    icon: ICONS.dashboard,
+    current: activeRoute.value.path === homeTarget.value && !mobileSheet.value && !mobileOpen.value,
+    open: false,
+  }]
+  const labels: Record<MobileSheetKey, string> = {
+    sales: t('nav.section_sales'),
+    purchase: t('nav.section_purchase'),
+    bank_cash: t('nav.section_bank_cash'),
+  }
+  const icons: Record<MobileSheetKey, string> = {
+    sales: ICONS.invoices,
+    purchase: ICONS.purchase,
+    bank_cash: ICONS.coin,
+  }
+  for (const key of MOBILE_SHEET_KEYS) {
+    const section = mobileSection(key)
+    if (!section) continue
+    tabs.push({
+      key,
+      label: labels[key],
+      icon: icons[key],
+      current: tabIsCurrent(key) && !mobileOpen.value && !mobileSheet.value,
+      open: mobileSheet.value === key,
+      badge: section.items.reduce((sum, item) => sum + (item.badge ?? 0), 0) || undefined,
+    })
+  }
+  tabs.push({
+    key: 'menu',
+    label: t('nav.mobile.menu'),
+    icon: MOBILE_ICONS.menu,
+    current: !anySheetCurrent && activeRoute.value.path !== homeTarget.value && !mobileSheet.value && !mobileOpen.value,
+    open: mobileOpen.value,
+  })
+  return tabs
+})
+
+function onMobileTab(key: string): void {
+  quickAddOpen.value = false
+  if (key === 'home') {
+    mobileSheet.value = null
+    mobileOpen.value = false
+    void workspaceNavigation.navigate(homeTarget.value)
+    return
+  }
+  if (key === 'menu') {
+    mobileSheet.value = null
+    mobileOpen.value = !mobileOpen.value
+    return
+  }
+  mobileOpen.value = false
+  mobileSheet.value = mobileSheet.value === key ? null : key as MobileSheetKey
+}
+
+function openMobileSearch(): void {
+  mobileSheet.value = null
+  quickAddOpen.value = false
+  mobileOpen.value = true
+  void nextTick(() => mobileSearchRef.value?.focus())
+}
+
+/** Velké dlaždice nabídky: nejčastější kroky agendy, každý jen s právem k němu. */
+const mobileSheetActions = computed<SheetAction[]>(() => {
+  const key = mobileSheet.value
+  if (!key) return []
+  const can = (to: string) => canCreate({ to, label: '', icon: '', newTo: to })
+  const actions: SheetAction[] = []
+  if (key === 'sales') {
+    if (can('/invoices/new')) {
+      actions.push({ key: 'invoice', to: '/invoices/new', label: t('nav.mobile.issue_invoice'), hint: t('nav.mobile.issue_invoice_hint'), icon: ICONS.invoices })
+      if (!clientExperience.value) {
+        actions.push({ key: 'receipt', to: '/invoices/new?simplified=1', label: t('nav.mobile.receipt'), hint: t('nav.mobile.receipt_hint'), icon: MOBILE_ICONS.receipt })
+      }
+    }
+    if (auth.canRead('invoices')) {
+      actions.push({ key: 'invoices', to: '/invoices', label: t('nav.invoices'), hint: t('nav.mobile.issued_invoices_hint'), icon: ICONS.invoices })
+    }
+    if (can('/clients/new')) {
+      actions.push({ key: 'client', to: '/clients/new', label: t('nav.mobile.new_client'), hint: t('nav.mobile.new_client_hint'), icon: ICONS.clients })
+    }
+  } else if (key === 'purchase') {
+    if (canExtractPurchase.value) {
+      actions.push({ key: 'capture', capture: true, label: t('nav.mobile.capture_document'), hint: t('nav.mobile.capture_document_hint'), icon: MOBILE_ICONS.camera })
+      actions.push({ key: 'ai_upload', to: '/purchase-invoices/ai-import', label: t('nav.mobile.upload_document'), hint: t('nav.mobile.upload_document_hint'), icon: ICONS.imports })
+    }
+    if (can('/purchase-invoices/new')) {
+      actions.push({ key: 'purchase', to: '/purchase-invoices/new', label: t('nav.quick_purchase'), hint: t('nav.mobile.purchase_hint'), icon: ICONS.purchase })
+    }
+    if (can('/clients/new?role=vendor')) {
+      actions.push({ key: 'vendor', to: '/clients/new?role=vendor', label: t('nav.mobile.new_vendor'), hint: t('nav.mobile.new_vendor_hint'), icon: ICONS.suppliers })
+    }
+  } else {
+    const items = mobileSection('bank_cash')?.items ?? []
+    if (items.some(item => item.to === '/accounting/cash') && can('/accounting/cash/new')) {
+      actions.push({ key: 'cash_in', to: '/accounting/cash/new?doc_type=in', label: t('nav.mobile.cash_in'), hint: t('nav.mobile.cash_in_hint'), icon: MOBILE_ICONS.cashIn })
+      actions.push({ key: 'cash_out', to: '/accounting/cash/new?doc_type=out', label: t('nav.mobile.cash_out'), hint: t('nav.mobile.cash_out_hint'), icon: MOBILE_ICONS.cashOut })
+    }
+    if (!clientExperience.value && auth.canRead('invoices')) {
+      actions.push({ key: 'receivables', to: '/invoices?unpaid=1', label: t('nav.mobile.receivables'), hint: t('nav.mobile.receivables_hint'), icon: ICONS.invoices })
+    }
+    if (!clientExperience.value && auth.canRead('purchase_invoices')) {
+      actions.push({ key: 'payables', to: '/purchase-invoices?unpaid=1', label: t('nav.mobile.payables'), hint: t('nav.mobile.payables_hint'), icon: ICONS.payment_orders })
+    }
+    if (!clientExperience.value && auth.canRead('bank')) {
+      actions.push({ key: 'bank_movements', to: '/bank?tab=all_movements', label: t('nav.mobile.bank_movements'), hint: t('nav.mobile.bank_movements_hint'), icon: ICONS.bank })
+    }
+    // Kniha jízd je v sekci Dokumenty: zápis jízdy z auta je typicky telefonní úkon.
+    const logbook = mobileSection('documents')?.items.find(item => item.to === '/logbook')
+    if (logbook && canCreate(logbook)) {
+      actions.push({ key: 'trip', to: createTarget(logbook), label: t('nav.mobile.log_trip'), hint: t('nav.mobile.log_trip_hint'), icon: ICONS.logbook })
+    }
+  }
+  return actions
+})
+
+const mobileSheetLinks = computed<SheetLink[]>(() => {
+  const section = mobileSheet.value ? mobileSection(mobileSheet.value) : undefined
+  return (section?.items ?? []).map(item => ({
+    to: item.to,
+    label: item.label,
+    icon: item.icon,
+    external: item.external,
+    badge: item.badge,
+    dividerBefore: item.dividerBefore,
+    active: !item.external && isActive(item),
+  }))
+})
+
+/** Druhá skupina odkazů v nabídce: Peníze nesou i Dokumenty (šestá záložka by se nevešla). */
+const mobileSheetMoreLinks = computed<SheetLink[]>(() => {
+  if (mobileSheet.value !== 'bank_cash') return []
+  return (mobileSection('documents')?.items ?? []).map(item => ({
+    to: item.to,
+    label: item.label,
+    icon: item.icon,
+    external: item.external,
+    badge: item.badge,
+    dividerBefore: item.dividerBefore,
+    active: !item.external && isActive(item),
+  }))
+})
+const mobileSheetMoreLabel = computed(() => mobileSection('documents')?.title ?? '')
+
+const mobileMoneyBank = computed(() => mobileSheet.value === 'bank_cash' && !clientExperience.value && auth.canRead('bank'))
+const mobileMoneyCash = computed(() => mobileSheet.value === 'bank_cash'
+  && (mobileSection('bank_cash')?.items.some(item => item.to === '/accounting/cash') ?? false)
+  && auth.canRead('cash'))
+
+function onMobileCapture(file: File): void {
+  mobileSheet.value = null
+  const manager = getWindowManager()
+  if (!manager) {
+    toast.error(t('workspace.load_error'))
+    return
+  }
+  void manager.openPurchaseCapture(file, supplierStore.currentSupplierId, workspace.activePaneId)
+}
+
+watch(phoneNavigation, phone => { if (!phone) mobileSheet.value = null })
+
 // Zavři mobile drawer + popupy po navigaci
 watch([() => workspace.activeFullPath, () => workspace.layoutRevision], () => {
   mobileOpen.value = false
+  mobileSheet.value = null
   userMenuOpen.value = false
+  quickAddOpen.value = false
   syncActivePaneTitle()
 }, { immediate: true })
 
@@ -1396,8 +1843,8 @@ const licenseBanner = computed<{ variant: 'primary' | 'warning' | 'danger'; text
   if (lic.state === 'trial') {
     if (!lic.trial_ends_at) return null
     const daysLeft = Math.max(Math.ceil((lic.trial_ends_at - now) / 86400), 0)
-    // Odpočet zobrazíme až od 3. dne trialu (zbývá 5 a méně dní ze 7).
-    return daysLeft <= 5 ? { variant: 'primary', text: t('license.banner_trial', { days: daysLeft }) } : null
+    // Bez licence je banner vidět po celé zkušební období, ke konci jako varování.
+    return { variant: daysLeft <= 5 ? 'warning' : 'primary', text: t('license.banner_trial', { days: daysLeft }, daysLeft) }
   }
   if (lic.state === 'overage') {
     const daysLeft = lic.overage_deadline ? Math.max(Math.ceil((lic.overage_deadline - now) / 86400), 0) : null
@@ -1413,12 +1860,44 @@ const licenseBanner = computed<{ variant: 'primary' | 'warning' | 'danger'; text
   return null
 })
 
+/** První věta textu banneru (před pomlčkou) pro telefon. */
+const licenseBannerShort = computed(() => licenseBanner.value?.text.split(/ [-—] /)[0].replace(/[.\s]+$/, '') ?? '')
+
 const versionInfo = ref<PublicVersion | null>(null)
+
+/*
+ * Ukázkový režim: mutaci odmítne backend (403 `demo_read_only`) a interceptor
+ * v `api/client.ts` o tom vyšle událost. Překlad se dělá až tady schválně —
+ * `createI18n` se nesmí dostat do HTTP klienta, jinak se vtáhne do každého testu,
+ * který klienta jen naimportuje.
+ */
+function demoReadOnly(): void {
+  toast.info(t('demo.read_only'))
+}
+
+/** Zápis odmítnutý ochrannou lhůtou MyEET: profil bez lhůty u firmy je zastaralý, obnoví se. */
+function myeetReadonly(): void {
+  if (!supplierStore.currentSupplier?.myeet_readonly_until) void auth.refresh()
+}
+
 onMounted(async () => {
+  // Jednorázová hláška po návratu od poskytovatele identity (propojení / chyba).
+  const ssoNotice = takeSsoNotice()
+  if (ssoNotice?.kind === 'linked') toast.success(t('sso.linked_toast'))
+  else if (ssoNotice?.kind === 'error') toast.error(t(`sso.errors.${ssoErrorCode(ssoNotice.code)}`))
   void ensurePrefsLoaded()   // F5: prefetch per-user UI stavu (filtry + preference tabulek)
   void keyboardShortcuts.load()
   window.addEventListener('keydown', onGlobalShortcut)
+  window.addEventListener('myinvoice:demo-read-only', demoReadOnly)
+  window.addEventListener('myinvoice:myeet-readonly', myeetReadonly)
   window.addEventListener('resize', scheduleDesktopStateUpdate)
+  headerResizeObserver = new ResizeObserver(() => {
+    appHeaderHeight.value = appHeader.value?.getBoundingClientRect().height ?? 48
+  })
+  if (appHeader.value) {
+    headerResizeObserver.observe(appHeader.value)
+    appHeaderHeight.value = appHeader.value.getBoundingClientRect().height
+  }
   footerResizeObserver = new ResizeObserver(() => {
     appFooterHeight.value = appFooter.value?.getBoundingClientRect().height ?? 0
   })
@@ -1440,9 +1919,23 @@ onMounted(async () => {
   }
   try { versionInfo.value = await updateApi.publicVersion() } catch {}
 })
+watch([() => supplierStore.currentSupplierId, clientExperience, () => auth.canRead('purchase_invoices.approve')], ([id, client, canApprove]) => {
+  approvalCount.reset()
+  if (id && !client && canApprove) void approvalCount.refresh()
+}, { immediate: true })
+
+function refreshPurchaseApprovalNav(supplierId: number, path: string) {
+  if (supplierId !== supplierStore.currentSupplierId || clientExperience.value || !auth.canRead('purchase_invoices.approve')) return
+  if (/^\/(?:purchase-approval-workflow\/settings|purchase-invoice-approvals\/\d+\/decide|purchase-invoices\/\d+\/(?:transition|approvals\/(?:request|cancel)))$/.test(path)) {
+    void approvalCount.refresh(true)
+  }
+}
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalShortcut)
+  window.removeEventListener('myinvoice:demo-read-only', demoReadOnly)
+  window.removeEventListener('myinvoice:myeet-readonly', myeetReadonly)
   window.removeEventListener('resize', scheduleDesktopStateUpdate)
+  headerResizeObserver?.disconnect()
   footerResizeObserver?.disconnect()
   desktopResizeObserver?.disconnect()
   navResizeObserver?.disconnect()
@@ -1452,22 +1945,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div :style="{ '--app-footer-height': `${appFooterHeight}px` }" class="min-h-screen flex flex-col overflow-x-clip bg-neutral-50" @keydown.esc="userMenuOpen = false; navigationLayoutOpen = false">
+  <div :style="{ '--app-footer-height': `${appFooterHeight}px`, '--app-header-height': `${appHeaderHeight}px` }" class="min-h-screen flex flex-col overflow-x-clip bg-neutral-50" @keydown.esc="userMenuOpen = false; navigationLayoutOpen = false">
 
     <!-- ═════════════════════ TOPBAR ═════════════════════ -->
-    <header class="nav-inverted sticky top-0 z-30 bg-surface border-b border-neutral-200 shadow-md">
+    <header ref="appHeader" :class="APP_HEADER">
       <!-- Blokující stav instalace (H-31) — červená linka úplně nahoře, uvnitř
            připnuté lišty, takže nejde odrolovat. Nemá zavírací prvek a na
            self-hosted instalaci se nezobrazí vůbec. Výšku hlásí do
            `--instance-alert-h`, o kterou se odsadí připnutý sidebar. -->
       <InstancePreviewBar />
       <InstanceCriticalBar />
-      <div class="h-12 px-3 flex items-center gap-1">
-        <WorkspaceNavLink to="/" class="flex h-10 items-center gap-2 shrink-0 px-1.5 rounded-md hover:bg-neutral-100" @click="mobileOpen = false">
-          <img src="/styles/logo.svg" alt="MyÚčto" class="w-7 h-7" />
-          <span class="text-sm font-semibold leading-tight select-none" :class="sideNavigation || tabletNavigationRail ? 'inline' : 'inline lg:hidden 2xl:inline'">
-            My<span class="text-primary-600">Účto</span><span class="text-neutral-400 font-normal">.cz</span>
-          </span>
+      <div :class="APP_HEADER_ROW">
+        <WorkspaceNavLink to="/" :class="APP_BRAND_LINK" @click="mobileOpen = false">
+          <AppBrand ref="brand" :text-class="sideNavigation || tabletNavigationRail ? 'inline' : (logoTextHidden ? 'hidden' : 'inline lg:hidden 2xl:inline')" />
         </WorkspaceNavLink>
 
         <div
@@ -1484,6 +1974,8 @@ onBeforeUnmount(() => {
             :shortcut-for="navShortcutLabel"
             :quick-new-label="t('nav.quick_new')"
             :menu-label="t('nav.main_menu')"
+            :show-arrows="!menuArrowsHidden"
+            :tight="menuTight"
           />
         </div>
 
@@ -1493,6 +1985,7 @@ onBeforeUnmount(() => {
             :quick-actions="quickActions"
             :manual-href="manualHref"
             placement="below"
+            :compact-layout="layoutToggleCompact"
           />
 
           <div
@@ -1511,105 +2004,76 @@ onBeforeUnmount(() => {
             />
           </div>
 
-          <div class="relative hidden lg:flex h-full items-center">
+          <!-- Telefon na šířku má místo draweru lištu ikon a hamburger chybí,
+               uživatelské menu proto zůstává nahoře vpravo i pod lg. -->
+          <AppUserMenu
+            ref="userMenu"
+            v-model:open="userMenuOpen"
+            :class="tabletNavigationRail ? 'flex' : 'hidden lg:flex'"
+            :link="WorkspaceNavLink"
+            :compact="userCompact"
+            :logout-busy="logoutBusy"
+            @logout="logout"
+          />
+
+          <!-- Telefon: hledání a zakládání vpravo nahoře, menu je ve spodní liště. -->
+          <template v-if="phoneNavigation">
+            <!-- Okna jsou nahoře: počítadlo ukazuje rozpracované doklady bez otevírání menu. -->
+            <WorkspaceWindowButton class="lg:hidden h-10! w-10! rounded-full! border border-neutral-200 text-neutral-700!" data-testid="mobile-windows" />
+            <WorkspaceReloadButton class="lg:hidden h-10! w-10! rounded-full! border border-neutral-200 text-neutral-700!" />
             <button
               type="button"
-              class="cursor-pointer inline-flex max-w-44 items-center gap-1.5 h-8 px-2 rounded-md text-neutral-700 hover:bg-neutral-100 hover:text-primary-700"
-              :class="{ 'bg-neutral-100 text-primary-700': userMenuOpen }"
-              :aria-expanded="userMenuOpen"
-              aria-haspopup="menu"
-              @click="userMenuOpen = !userMenuOpen"
+              class="lg:hidden inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-neutral-200 text-neutral-700 hover:bg-neutral-100"
+              :aria-label="t('nav.mobile.search')"
+              :title="t('nav.mobile.search')"
+              data-testid="mobile-search"
+              @click="openMobileSearch"
             >
-              <span class="inline-flex w-6 h-6 shrink-0 items-center justify-center rounded-full bg-primary-100 text-primary-700">
-                <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill-rule="evenodd" d="M12 2.75a5 5 0 1 0 0 10 5 5 0 0 0 0-10ZM4 20.25a8 8 0 0 1 16 0 1 1 0 0 1-1 1H5a1 1 0 0 1-1-1Z" clip-rule="evenodd" />
-                </svg>
-              </span>
-              <span class="truncate">{{ auth.user?.name }}</span>
-              <svg class="w-3 h-3 shrink-0 transition-transform" :class="{ 'rotate-180': userMenuOpen }" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+              <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" :d="MOBILE_ICONS.search" />
               </svg>
             </button>
-            <transition
-              enter-active-class="transition duration-100 ease-out"
-              enter-from-class="opacity-0 -translate-y-1"
-              enter-to-class="opacity-100 translate-y-0"
-              leave-active-class="transition duration-75 ease-in"
-              leave-from-class="opacity-100 translate-y-0"
-              leave-to-class="opacity-0 -translate-y-1"
-            >
-              <div v-if="userMenuOpen" class="absolute right-0 top-full w-64 bg-surface border border-neutral-200 rounded-b-lg shadow-xl py-1.5 z-40" role="menu">
-                <div class="px-3 pt-1 pb-2 border-b border-neutral-200 mb-1">
-                  <div class="font-medium text-neutral-900 truncate">{{ auth.user?.name }}</div>
-                  <div class="text-xs text-neutral-500 truncate">{{ auth.user?.email }}</div>
-                </div>
-                <template v-if="!auth.isDemo">
-                  <WorkspaceNavLink to="/profile/password" class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700" role="menuitem">
-                    <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 1 1 2 2m4 0a6 6 0 1 1-7.7 5.75L11 17H9v2H7v2H4a1 1 0 0 1-1-1v-2.6a1 1 0 0 1 .3-.7l6-6A6 6 0 0 1 21 9z"/></svg>
-                    {{ t('auth.change_password_title') }}
-                  </WorkspaceNavLink>
-                  <WorkspaceNavLink to="/profile/password?tab=totp" class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700" role="menuitem">
-                    <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2zm10-10V7a4 4 0 0 0-8 0v4h8z"/></svg>
-                    {{ t('auth.totp_tab') }}
-                  </WorkspaceNavLink>
-                  <WorkspaceNavLink to="/profile/password?tab=passkeys" class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700" role="menuitem">
-                    <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 1 1 2 2m4 0a6 6 0 1 1-7.7 5.75L11 17H9v2H7v2H4a1 1 0 0 1-1-1v-2.6a1 1 0 0 1 .3-.7l6-6A6 6 0 0 1 21 9z"/></svg>
-                    {{ t('passkeys.title') }}
-                  </WorkspaceNavLink>
-                  <WorkspaceNavLink to="/profile/password?tab=session-lock" class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700" role="menuitem">
-                    <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l4 2m5-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>
-                    {{ t('session_lock.preference_tab') }}
-                  </WorkspaceNavLink>
-                  <WorkspaceNavLink to="/profile/password?tab=shortcuts" class="flex items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700" role="menuitem">
-                    <svg class="w-4 h-4 text-neutral-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 6.75A1.75 1.75 0 0 1 4.75 5h14.5A1.75 1.75 0 0 1 21 6.75v10.5A1.75 1.75 0 0 1 19.25 19H4.75A1.75 1.75 0 0 1 3 17.25V6.75zM6 9h.01M9 9h.01M12 9h.01M15 9h.01M18 9h.01M7 13h.01M10 13h.01M13 13h.01M16 13h.01M8 16h8"/></svg>
-                    {{ t('keyboard_shortcuts.title') }}
-                  </WorkspaceNavLink>
-                </template>
-                <button
-                  v-if="canLockSession"
-                  type="button"
-                  class="cursor-pointer flex w-full items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700"
+            <div v-if="quickActions.length > 0" class="relative lg:hidden">
+              <button
+                type="button"
+                class="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-primary-400 text-[#211A4B] shadow-sm transition-colors hover:bg-primary-300 active:translate-y-px"
+                :aria-label="t('nav.quick_new')"
+                :title="t('nav.quick_new')"
+                :aria-expanded="quickAddOpen"
+                aria-haspopup="menu"
+                data-testid="mobile-quick-add"
+                @click="quickAddOpen = !quickAddOpen; mobileSheet = null; mobileOpen = false"
+              >
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="MOBILE_ICONS.plus" />
+                </svg>
+              </button>
+              <div v-if="quickAddOpen" class="fixed inset-0 z-10" aria-hidden="true" @click="quickAddOpen = false"></div>
+              <div v-if="quickAddOpen" class="absolute right-0 top-full z-40 mt-2 w-64 max-h-[calc(100dvh-var(--app-header-height,3rem)-var(--app-footer-height,3rem)-1rem)] overflow-y-auto overscroll-contain rounded-xl border border-neutral-200 bg-surface py-1 shadow-xl" role="menu">
+                <WorkspaceNavLink
+                  v-for="action in quickActions"
+                  :key="action.to"
+                  :to="action.to"
+                  fresh
+                  class="flex items-center gap-3 px-3 py-3 text-[15px] text-neutral-700 hover:bg-neutral-50 hover:text-primary-700"
                   role="menuitem"
-                  @click="userMenuOpen = false; sessionSecurity.lock()"
+                  @click="quickAddOpen = false"
                 >
-                  <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 10V8a6 6 0 0 1 12 0v2m-11 0h10a2 2 0 0 1 2 2v7H5v-7a2 2 0 0 1 2-2Z"/></svg>
-                  {{ t('session_lock.lock_now') }}
-                </button>
-                <div class="my-1 border-t border-neutral-200" aria-hidden="true"></div>
-                <button
-                  type="button"
-                  class="cursor-pointer flex w-full items-center gap-2.5 px-3 py-2 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-danger-600 disabled:opacity-60"
-                  :disabled="logoutBusy"
-                  role="menuitem"
-                  @click="logout"
-                >
-                  <svg class="w-4 h-4 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6A2.25 2.25 0 0 0 5.25 5.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15m3-6 3 3m0 0-3 3m3-3H9"/></svg>
-                  {{ t('nav.logout') }}
-                </button>
+                  <svg class="h-5 w-5 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="action.icon" />
+                  </svg>
+                  <span>{{ action.label }}</span>
+                </WorkspaceNavLink>
               </div>
-            </transition>
-            <div v-if="userMenuOpen" class="fixed inset-0 z-10" aria-hidden="true" @click="userMenuOpen = false"></div>
-          </div>
-
-          <button
-            v-if="!tabletNavigationRail"
-            type="button"
-            class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-md text-neutral-700 hover:bg-neutral-100"
-            :aria-expanded="mobileOpen"
-            aria-label="Menu"
-            @click="mobileOpen = !mobileOpen"
-          >
-            <svg v-if="!mobileOpen" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
-            </svg>
-            <svg v-else class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
+            </div>
+          </template>
+          <AppMenuToggle v-else-if="!tabletNavigationRail" v-model="mobileOpen" />
         </div>
       </div>
 
-      <div v-if="supplierStore.hasMultiple && supplierStore.currentSupplier" class="lg:hidden bg-primary-50 border-t border-primary-100">
+      <!-- S lištou ikon (telefon na šířku) je přepínač firmy uprostřed patičky
+           a hlavička si ušetří řádek. -->
+      <div v-if="supplierStore.hasMultiple && supplierStore.currentSupplier && !tabletNavigationRail" class="lg:hidden bg-primary-50 border-t border-primary-100">
         <div class="px-3 py-1.5">
           <span class="sr-only">{{ t('supplier.active_label') }}</span>
           <SupplierSwitcher full-width />
@@ -1630,22 +2094,14 @@ onBeforeUnmount(() => {
         :menu-label="t('nav.tablet_menu_rail_label')"
         :expand-label="isDesktop ? t('nav.menu_full') : undefined"
         @expand="setDesktopNavigationMode('side')"
-        :class="[
-          'sticky top-[calc(var(--instance-alert-h,0px)+3rem)] h-[calc(100vh-3rem-var(--instance-alert-h,0px))]',
-          // Lišta s přepínačem dodavatele (2,125rem) je uvnitř hlavičky, ale `lg:hidden` —
-          // od 1024 px má nulovou výšku. Bez `lg:` prefixu se o ni rail odsazoval i na
-          // desktopu, takže mu nad hlavou zůstal pruh plátna. Zrcadlí to, co níž dělá
-          // plný sidebar: pod lg offset s lištou, od lg bez ní.
-          supplierStore.hasMultiple && supplierStore.currentSupplier
-            ? 'top-[calc(var(--instance-alert-h,0px)+5.125rem)] h-[calc(100vh-5.125rem-var(--instance-alert-h,0px))] lg:top-[calc(var(--instance-alert-h,0px)+3rem)] lg:h-[calc(100vh-3rem-var(--instance-alert-h,0px))]'
-            : '',
-        ]"
+        class="sticky top-[calc(var(--instance-alert-h,0px)+3rem)] h-[calc(100dvh-3rem-var(--instance-alert-h,0px)-1px)]"
       />
 
       <!-- Mobile backdrop -->
       <div
         v-if="mobileOpen" @click="mobileOpen = false"
         class="lg:hidden fixed inset-0 bg-black/50 z-20"
+        :style="phoneNavigation ? { ...phoneDrawerStyle, zIndex: 39, paddingTop: undefined } : undefined"
         aria-hidden="true"
       ></div>
 
@@ -1655,10 +2111,10 @@ onBeforeUnmount(() => {
            o první položku menu. -->
       <aside
         :class="[
-          'fixed right-0 z-30 lg:right-auto lg:sticky lg:top-[calc(var(--instance-alert-h,0px)+3rem)] lg:h-[calc(100vh-3rem-var(--instance-alert-h,0px))]',
+          'fixed right-0 z-30 lg:right-auto lg:sticky lg:top-[calc(var(--instance-alert-h,0px)+3rem)] lg:h-[calc(100dvh-3rem-var(--instance-alert-h,0px)-1px)]',
           supplierStore.hasMultiple && supplierStore.currentSupplier
-            ? 'top-[calc(var(--instance-alert-h,0px)+5.125rem)] h-[calc(100vh-5.125rem-var(--instance-alert-h,0px))]'
-            : 'top-[calc(var(--instance-alert-h,0px)+3rem)] h-[calc(100vh-3rem-var(--instance-alert-h,0px))]',
+            ? 'top-[calc(var(--instance-alert-h,0px)+5.125rem)] h-[calc(100dvh-5.125rem-var(--instance-alert-h,0px))]'
+            : 'top-[calc(var(--instance-alert-h,0px)+3rem)] h-[calc(100dvh-3rem-var(--instance-alert-h,0px))]',
           'w-[calc(100vw-3rem)] max-w-80 shrink-0',
           'lg:w-60',
           'nav-inverted bg-surface border-l border-neutral-200 shadow-lg lg:border-l-0 lg:border-r lg:shadow-none',
@@ -1667,17 +2123,48 @@ onBeforeUnmount(() => {
           sideNavigation ? 'lg:flex lg:translate-x-0 lg:z-auto' : 'lg:hidden',
           mobileOpen ? 'translate-x-0' : 'translate-x-full lg:translate-x-0',
         ]"
+        :style="phoneNavigation ? phoneDrawerStyle : undefined"
+        data-testid="app-drawer"
       >
-        <nav class="flex-1 overflow-y-auto scrollbar-slim px-2.5 py-3">
+        <nav class="min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-slim px-2.5 py-3">
           <!-- Globální vyhledávač (před Přehled) — našeptává menu + hledá klienty/faktury -->
           <div class="lg:hidden">
-            <GlobalSearch ref="mobileSearchRef" :menu-items="flatNavItems" @navigated="mobileOpen = false" />
+            <GlobalSearch ref="mobileSearchRef" :menu-items="searchMenuItems" :quick-actions="quickActions" @navigated="mobileOpen = false" />
           </div>
 
           <template v-for="(section, si) in orderedNav" :key="section.key">
+            <!-- Telefon: sekce jako rozbalovací řádky, jinak by úplné menu bylo
+                 nekonečný seznam. Otevřená je sekce, ve které uživatel je. -->
+            <button
+              v-if="section.title && phoneNavigation"
+              type="button"
+              class="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2.5 py-3 text-left text-[15px] font-semibold text-neutral-800 hover:bg-neutral-100"
+              :class="si === 0 ? '' : 'mt-0.5'"
+              :aria-expanded="drawerSectionOpen(section.key)"
+              :data-section="section.key"
+              @click="toggleDrawerSection(section.key)"
+            >
+              <span
+                class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-neutral-100"
+                aria-hidden="true"
+              >
+                <svg class="h-[18px] w-[18px] text-neutral-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="sectionIcon(section)" />
+                </svg>
+              </span>
+              <span class="min-w-0 flex-1 truncate">{{ section.title }}</span>
+              <span class="h-2 w-2 shrink-0 rounded-full" :class="section.accent ? ACCENT_DOT[section.accent] : 'bg-neutral-400'" aria-hidden="true"></span>
+              <svg
+                class="h-4 w-4 shrink-0 text-neutral-400 transition-transform"
+                :class="drawerSectionOpen(section.key) ? 'rotate-180' : ''"
+                fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+              </svg>
+            </button>
             <!-- Section title — soft pill; §10: chytni za hlavičku a přetáhni celý blok -->
             <div
-              v-if="section.title"
+              v-else-if="section.title"
               :class="[
                 si === 0 ? 'pt-1 pb-1.5' : 'pt-2.5 pb-1.5 mt-2',
                 // Hairline mezi sekcemi. Při přetahování ho nahradí silnější
@@ -1730,8 +2217,9 @@ onBeforeUnmount(() => {
                  Levá lišta v barvě sekce váže položky k hlavičce nad nimi; sekce
                  bez nadpisu (Nápověda) ji nemá, není co rámovat. -->
             <div
+              v-show="!phoneNavigation || !section.title || drawerSectionOpen(section.key)"
               :class="section.title
-                ? ['ml-2 border-l-2', section.accent ? ACCENT_RAIL[section.accent] : 'border-neutral-200']
+                ? ['border-l-2', section.accent ? ACCENT_RAIL[section.accent] : 'border-neutral-200', phoneNavigation ? 'mb-2 ml-6' : 'ml-2']
                 : ''"
             >
             <template v-for="item in section.items" :key="item.to">
@@ -1770,13 +2258,14 @@ onBeforeUnmount(() => {
                   :draggable="false"
                   active-class=""
                   exact-active-class=""
-                  class="flex items-center gap-2.5 px-2.5 py-[7px] rounded-md text-sm transition-colors leading-tight"
                   :class="[
+                    DRAWER_ITEM,
+                    'max-lg:py-2.5 max-lg:text-[15px]',
                     isActive(item)
-                      ? 'bg-primary-50 text-primary-700 font-medium'
+                      ? DRAWER_ITEM_ACTIVE
                       : item.accent
                         ? [ACCENT_ITEM[item.accent], 'font-medium']
-                        : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100',
+                        : DRAWER_ITEM_IDLE,
                     canCreate(item) ? 'pr-8' : '',
                   ]"
                 >
@@ -1802,10 +2291,12 @@ onBeforeUnmount(() => {
                 <WorkspaceNavLink
                   v-if="canCreate(item)"
                   :to="createTarget(item)"
+                  fresh
+                  @click="mobileOpen = false"
                   :draggable="false"
                   :title="t('nav.quick_new')"
                   :aria-label="t('nav.quick_new')"
-                  class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-5 h-5 rounded-md text-neutral-400 hover:text-primary-700 hover:bg-primary-100 transition-all opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100"
+                  class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-5 h-5 max-lg:w-8 max-lg:h-8 rounded-md text-neutral-400 hover:text-primary-700 hover:bg-primary-100 transition-all opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100"
                 >
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v8m4-4H8M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" />
@@ -1833,7 +2324,7 @@ onBeforeUnmount(() => {
         </nav>
 
         <!-- Mobile only: profil + ovládání relace (na dně sidebaru) -->
-        <div class="lg:hidden border-t border-neutral-200 px-4 py-3 bg-neutral-50 space-y-3">
+        <div class="lg:hidden shrink-0 border-t border-neutral-200 bg-neutral-50" :class="phoneNavigation ? 'space-y-2 px-3 py-2.5' : 'space-y-3 px-4 py-3'">
           <div class="flex items-center justify-between">
             <WorkspaceNavLink
               to="/profile/password"
@@ -1855,18 +2346,54 @@ onBeforeUnmount(() => {
                 <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.help" />
               </svg>
             </a>
+            <!-- Na telefonu je odhlášení vedle jména, ať nezabírá samostatný řádek. -->
+            <button
+              v-if="phoneNavigation"
+              type="button"
+              data-test="mobile-logout"
+              class="ml-1 inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-neutral-300 px-2.5 text-sm text-neutral-700 hover:bg-surface disabled:opacity-60"
+              :disabled="logoutBusy"
+              @click="logout"
+            >
+              <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 17l5-5-5-5M20 12H9M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7" />
+              </svg>
+              {{ t('nav.logout') }}
+            </button>
           </div>
-          <div class="grid gap-2" :class="canLockSession ? 'grid-cols-2' : 'grid-cols-1'">
+          <!-- Na telefonu nemá jazyk, motiv ani oblíbené místo ve spodní liště, žijí tady
+               v jednom řádku se zamknutím, ať menu zůstane co nejvíc místa. Okna jsou v hlavičce.
+               Zamknutí a odhlášení jsou pro obě podoby tatáž tlačítka, mění se jen vzhled. -->
+          <div :class="phoneNavigation ? 'flex flex-wrap items-center gap-1.5' : ['grid gap-2', canLockSession ? 'grid-cols-2' : 'grid-cols-1']">
+            <template v-if="phoneNavigation">
+              <LanguageToggle class="h-9! w-10!" />
+              <ThemeToggle class="h-9! w-10!" />
+              <FullscreenToggle />
+              <WorkspaceFavoritesButton class="h-9! w-10! border border-neutral-200" />
+            </template>
             <button
               v-if="canLockSession"
+              type="button"
+              class="cursor-pointer h-9 border border-neutral-300 rounded-md text-neutral-700 hover:bg-surface"
+              :class="phoneNavigation ? 'ml-auto inline-flex w-9 shrink-0 items-center justify-center' : 'w-full px-2 text-sm'"
+              :title="phoneNavigation ? t('session_lock.lock_now') : undefined"
+              :aria-label="phoneNavigation ? t('session_lock.lock_now') : undefined"
               @click="sessionSecurity.lock"
-              class="cursor-pointer w-full px-2 h-9 text-sm border border-neutral-300 rounded-md text-neutral-700 hover:bg-surface"
-            >{{ t('session_lock.lock_now') }}</button>
+            >
+              <svg v-if="phoneNavigation" class="h-[18px] w-[18px]" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5V11z" />
+              </svg>
+              <template v-else>{{ t('session_lock.lock_now') }}</template>
+            </button>
             <button
-              @click="logout"
+              v-if="!phoneNavigation"
+              type="button"
+              class="cursor-pointer h-9 w-full border border-neutral-300 rounded-md px-2 text-sm text-neutral-700 hover:bg-surface disabled:opacity-60"
               :disabled="logoutBusy"
-              class="cursor-pointer w-full px-2 h-9 text-sm border border-neutral-300 rounded-md text-neutral-700 hover:bg-surface disabled:opacity-60"
-            >{{ t('nav.logout') }}</button>
+              @click="logout"
+            >
+              {{ t('nav.logout') }}
+            </button>
           </div>
           <!-- Klávesové zkratky tu byly, ale na dotykovém zařízení je není čím
                vyvolat — odkaz jen zabíral místo na dně zásuvky. Na desktopu
@@ -1876,13 +2403,16 @@ onBeforeUnmount(() => {
 
       <!-- ── HLAVNÍ OBSAH ── -->
       <div class="flex-1 min-w-0 flex flex-col">
+        <WorkspaceWindowTabs :accent-for="sectionAccent" :disabled="tabletNavigationRail" />
         <!-- Paleta příkazů (Ctrl/⌘+K) — sama si registruje zkratku i teleport,
              stačí ji mít v layoutu jednou. -->
-        <CommandPalette ref="paletteRef" :nav-items="paletteNavItems" :quick-actions="quickActions" />
+        <CommandPalette ref="paletteRef" :nav-items="searchMenuItems" :quick-actions="quickActions" />
+        <WorkspaceWindowSwitcher />
+        <WorkspaceFavorites />
 
         <main
-          class="flex-1 px-5 sm:px-8 py-6 w-full"
-          :class="workspace.paneCount > 1 ? 'workspace-main-multi' : ''"
+          class="flex-1 px-4 py-4 sm:px-8 sm:py-6 w-full"
+          :class="workspace.paneCount > 1 ? 'workspace-main-multi' : 'workspace-main-single'"
           :data-accent="activeSectionAccent"
         >
           <div v-if="auth.isDemo" class="mb-5 rounded-lg border border-primary-200 bg-primary-50 px-4 py-3 text-sm text-primary-800">
@@ -1892,37 +2422,45 @@ onBeforeUnmount(() => {
                dokud backend nic nehlásí (zdravá instalace, vypnutý režim nebo
                zatím NEZMĚŘENÁ spotřeba). -->
           <StorageQuotaBanner />
+          <MaintenanceNoticeBanner poll />
+          <MyeetSubscriptionNotice v-if="(auth.myeetCompanyBlocked || supplierStore.currentSupplier?.myeet_readonly_until) && activeRoute.name !== 'profile-subscription'" compact />
+          <!-- Přihlášení záložním kódem a docházející záložní kódy: navede
+               k obnově přístupového klíče nebo TOTP. Data jen z auth store. -->
+          <MfaRecoveryBanner />
           <div
             v-if="licenseBanner"
-            class="mb-5 rounded-lg border px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-2"
+            class="mb-3 sm:mb-5 rounded-lg border px-3 py-2 sm:px-4 sm:py-3 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-x-2 gap-y-1"
             :class="BANNER_CLASS[licenseBanner.variant]"
           >
-            <span>{{ licenseBanner.text }}</span>
-            <WorkspaceNavLink v-if="auth.isSuperadmin && !clientExperience" to="/activation/purchase" class="font-medium underline whitespace-nowrap">
-              {{ auth.license?.state === 'overage' ? t('license.banner_upgrade_cta') : t('license.banner_cta') }}
-            </WorkspaceNavLink>
+            <span class="max-md:hidden">{{ licenseBanner.text }}</span>
+            <!-- Telefon: jen první věta, celé znění by zabralo čtvrtinu obrazovky. -->
+            <span class="hidden max-md:inline font-medium">{{ licenseBannerShort }}</span>
+            <span class="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <a v-if="['trial', 'trial_expired', 'degraded'].includes(auth.license?.state ?? '')" href="https://myucto.cz/objednavka" target="_blank" rel="noopener" class="font-medium underline whitespace-nowrap" data-license-buy>
+                {{ t('license.banner_buy_web') }}
+              </a>
+              <WorkspaceNavLink v-if="auth.isSuperadmin && !clientExperience" to="/activation/purchase" class="font-medium underline whitespace-nowrap max-md:hidden">
+                {{ auth.license?.state === 'overage' ? t('license.banner_upgrade_cta') : t('license.banner_cta') }}
+              </WorkspaceNavLink>
+            </span>
           </div>
-          <WorkspaceHost>
-            <template #primary="{ revision }">
-              <PaneActivityScope pane-id="primary">
-                <RouterView v-slot="{ Component }">
-                  <component :is="Component" :key="revision" />
-                </RouterView>
-              </PaneActivityScope>
-            </template>
-          </WorkspaceHost>
+          <WorkspaceHost :accent-for="sectionAccent" :agenda-for="sectionAgenda" :menu-items="searchMenuItems" @data-mutation="refreshPurchaseApprovalNav" />
         </main>
 
         <!-- Patička je stejné „chrome" jako topbar (globální hledání, jazyk, motiv),
              takže nosí i stejnou tmavou plochu. Světlá patička pod tmavou lištou
              působila jako nedodělaná půlka — takhle obsah rámují z obou stran. -->
-        <footer ref="appFooter" class="nav-inverted sticky bottom-0 z-20 border-t border-neutral-200 bg-surface shadow-[0_-2px_10px_rgba(21,19,29,0.10)]">
-          <div class="hidden lg:grid h-11 grid-cols-[minmax(14rem,1fr)_auto_minmax(14rem,1fr)] 2xl:grid-cols-[minmax(14rem,1fr)_auto_minmax(23rem,1fr)] items-center gap-4 px-3">
-            <div class="flex w-full max-w-lg items-center gap-2">
+        <footer ref="appFooter" class="nav-inverted sticky bottom-0 z-20 border-t border-neutral-200 bg-surface pb-[env(safe-area-inset-bottom)] shadow-[0_-2px_10px_rgba(21,19,29,0.10)]">
+          <!-- Pod 2xl nese pravý sloupec i ikony oblíbených, oken a panelů, takže má
+               šířku podle obsahu (`auto`) a zužuje se hledání vlevo; jinak by přetekl
+               přes přepínač firmy uprostřed. -->
+          <div class="hidden lg:grid h-11 grid-cols-[minmax(10rem,1fr)_auto_auto] 2xl:grid-cols-[minmax(14rem,1fr)_auto_minmax(23rem,1fr)] items-center gap-4 px-3">
+            <div class="flex w-full max-w-60 2xl:max-w-lg items-center gap-2">
               <div class="min-w-0 flex-1">
                 <GlobalSearch
                   ref="desktopSearchRef"
-                  :menu-items="flatNavItems"
+                  :menu-items="searchMenuItems"
+                  :quick-actions="quickActions"
                   placement="above"
                   compact
                   :shortcut="searchShortcutLabel"
@@ -1981,7 +2519,7 @@ onBeforeUnmount(() => {
                   <svg v-else class="w-[18px] h-[18px]" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M3 4h5v16H3V4zm2 3h1m-1 4h1m-1 4h1m6-10h9m-9 5h9m-9 5h9" />
                   </svg>
-                  {{ t('nav.menu_style') }}
+                  <span class="hidden 2xl:inline">{{ t('nav.menu_style') }}</span>
                 </button>
                 <div v-if="navigationLayoutOpen" class="fixed inset-0 z-10" aria-hidden="true" @click="navigationLayoutOpen = false"></div>
                 <div v-if="navigationLayoutOpen" class="absolute bottom-full right-0 z-40 mb-2 w-56 rounded-lg border border-neutral-200 bg-surface p-1.5 text-sm shadow-xl" role="menu">
@@ -2060,7 +2598,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="lg:hidden min-h-12 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500">
+          <MobileTabBar v-if="phoneNavigation" class="lg:hidden" :tabs="mobileTabs" :label="t('nav.main_menu')" @select="onMobileTab" />
+          <div v-else class="lg:hidden min-h-12 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500">
             <div class="flex items-center gap-1.5">
               <button
                 v-if="compactNavigationFits"
@@ -2078,19 +2617,93 @@ onBeforeUnmount(() => {
               </button>
               <LanguageToggle />
               <ThemeToggle />
+              <div class="flex h-8 items-center gap-0.5 rounded-lg bg-neutral-100/80 p-0.5 shadow-inner ring-1 ring-neutral-200/80" role="group" :aria-label="t('favorites.group_label')">
+                <WorkspaceFavoritesButton class="h-7! hover:bg-surface!" />
+                <WorkspaceReloadButton class="h-7! hover:bg-surface!" />
+                <WorkspaceWindowButton class="h-7! hover:bg-surface!" />
+              </div>
             </div>
-            <div class="flex flex-wrap items-center justify-end gap-1.5">
-              <WorkspaceNavLink v-if="!clientExperience" to="/admin/support" :class="supportBtnClass" :title="t('support.help_title')">
-                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.help" />
+            <div v-if="tabletNavigationRail && supplierStore.hasMultiple" class="flex min-w-0 flex-1 justify-center">
+              <SupplierSwitcher placement="above" compact />
+            </div>
+            <!-- Podpora je na mobilu v menu; v patičce je místo ní zakládání dokladů. -->
+            <div v-if="quickActions.length > 0" class="relative">
+              <button
+                type="button"
+                :class="supportBtnClass"
+                class="h-8! px-3! text-xs!"
+                :aria-expanded="quickAddOpen"
+                aria-haspopup="menu"
+                @click="quickAddOpen = !quickAddOpen"
+              >
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
                 </svg>
-                {{ t('support.help_link') }}
-              </WorkspaceNavLink>
+                {{ t('common.add') }}
+              </button>
+              <div v-if="quickAddOpen" class="fixed inset-0 z-10" aria-hidden="true" @click="quickAddOpen = false"></div>
+              <div v-if="quickAddOpen" class="absolute bottom-full right-0 z-40 mb-2 w-60 max-h-[calc(100dvh-var(--app-header-height,3rem)-var(--app-footer-height,3rem)-1rem)] overflow-y-auto overscroll-contain rounded-lg border border-neutral-200 bg-surface py-1 shadow-xl" role="menu">
+                <WorkspaceNavLink
+                  v-for="action in quickActions"
+                  :key="action.to"
+                  :to="action.to"
+                  fresh
+                  class="flex items-center gap-2.5 px-3 py-2.5 text-sm text-neutral-700 hover:bg-neutral-50 hover:text-primary-700"
+                  role="menuitem"
+                  @click="quickAddOpen = false"
+                >
+                  <svg class="w-4 h-4 shrink-0 text-neutral-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" :d="action.icon" />
+                  </svg>
+                  <span>{{ action.label }}</span>
+                </WorkspaceNavLink>
+              </div>
             </div>
           </div>
         </footer>
       </div>
     </div>
+
+    <!-- ── TELEFON: nabídka agendy nad spodní lištou ── -->
+    <template v-if="phoneNavigation">
+      <Transition
+        enter-active-class="transition-opacity duration-200"
+        enter-from-class="opacity-0"
+        leave-active-class="transition-opacity duration-150"
+        leave-to-class="opacity-0"
+      >
+        <div v-if="mobileSheet" class="lg:hidden fixed inset-x-0 z-20 bg-black/40" :style="phoneOverlayStyle" aria-hidden="true" @click="mobileSheet = null"></div>
+      </Transition>
+      <Transition
+        enter-active-class="transition-transform duration-200 ease-out"
+        enter-from-class="translate-y-full"
+        leave-active-class="transition-transform duration-150 ease-in"
+        leave-to-class="translate-y-full"
+      >
+        <div
+          v-if="mobileSheet"
+          :key="mobileSheet"
+          class="lg:hidden pointer-events-none fixed inset-x-0 z-20 flex flex-col justify-end pt-6"
+          :style="phoneOverlayStyle"
+        >
+          <MobileNavSheet
+            class="pointer-events-auto"
+            :title="mobileSection(mobileSheet)?.title ?? ''"
+            :accent="MOBILE_SHEET_ACCENT[mobileSheet]"
+            :actions="mobileSheetActions"
+            :links="mobileSheetLinks"
+            :close-label="t('common.close')"
+            :links-label="t('nav.mobile.all_in_section')"
+            :more-links="mobileSheetMoreLinks"
+            :more-links-label="mobileSheetMoreLabel"
+            @close="mobileSheet = null"
+            @capture="onMobileCapture"
+          >
+            <MobileMoneySummary v-if="mobileMoneyBank || mobileMoneyCash" :show-bank="mobileMoneyBank" :show-cash="mobileMoneyCash" />
+          </MobileNavSheet>
+        </div>
+      </Transition>
+    </template>
 
     <!-- ── MODÁL: Podpora autora ── -->
     <div v-if="supportOpen" class="fixed inset-0 bg-black/40 z-50 flex items-start justify-center p-4 overflow-y-auto"

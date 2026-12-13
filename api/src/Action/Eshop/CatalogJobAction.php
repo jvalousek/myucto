@@ -31,6 +31,7 @@ final class CatalogJobAction
         private readonly CatalogJobService $jobs,
         private readonly CatalogPriceJobService $prices,
         private readonly CatalogJobItemRepository $items,
+        private readonly \MyInvoice\Service\Stock\StockValueTrendService $valueTrend,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -95,7 +96,7 @@ final class CatalogJobAction
 
     public function change(Request $request, Response $response, array $args): Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $supplierId = $this->currentSupplierId($request);
@@ -110,18 +111,39 @@ final class CatalogJobAction
         if (!CatalogJobAccessPolicy::allows($request, $job['kind'], write: true)) {
             return Json::error($response, 'forbidden', 'K této operaci nemáte oprávnění.', 403);
         }
-        if ($job['kind'] === 'stock_valuation'
+        if (in_array($job['kind'], ['stock_valuation', 'stock_value_trend'], true)
             && !$this->requirePermission($request, $response, 'stock', \MyInvoice\Security\AccessLevel::WRITE, $err)) {
             return $err;
         }
         if (!empty($job['input']['stock_take_id'])) {
             return Json::error($response, 'stock_take_preparation', 'Přípravu inventury ovládejte v detailu inventury.', 409);
         }
+        $historyKinds = [
+            \MyInvoice\Service\Stock\StockHistoryImportService::APPLY_KIND,
+            \MyInvoice\Service\Stock\StockHistoryImportService::ROLLBACK_KIND,
+        ];
+        if ($args['operation'] === 'cancel' && $job['kind'] === $historyKinds[0]
+            && !RequestAuthorization::canRollbackStockHistoryImport($request)) {
+            // Zastavené převzetí bez data přechodu nechá zamčený celý sklad, jako rozjeté vrácení.
+            return Json::error($response, 'forbidden', 'Převzetí historie skladu může zastavit jen správce firmy.', 403);
+        }
+        if ($args['operation'] === 'retry' && in_array($job['kind'], $historyKinds, true)) {
+            // Opakovat jde jen poslední převzetí nebo vrácení; starší úloha by přepsala novější stav.
+            $stmt = $this->db->pdo()->prepare('SELECT MAX(id) FROM catalog_jobs WHERE supplier_id = ? AND kind IN (?, ?)');
+            $stmt->execute([$supplierId, ...$historyKinds]);
+            if ((int) $stmt->fetchColumn() !== $id) {
+                return Json::error($response, 'history_import_retry_unsupported', 'Opakovat jde jen poslední převzetí nebo vrácení historie skladu.', 409);
+            }
+        }
         $changed = $args['operation'] === 'retry' ? $this->jobs->retry($supplierId, $id) : $this->jobs->cancel($supplierId, $id);
         if (!$changed) {
             return Json::error($response, 'job_state_conflict', 'Aktuální stav úlohy tuto operaci nepovoluje.', 409);
         }
-        return Json::ok($response, $this->present($this->jobs->find($supplierId, $id)));
+        $changed = $this->jobs->find($supplierId, $id);
+        if ($args['operation'] === 'cancel' && $changed['kind'] === \MyInvoice\Service\Stock\StockValueTrendService::KIND && $changed['status'] === 'cancelled') {
+            $this->valueTrend->dropQueue($supplierId, $id); // běžící úloha se uklidí v další dávce
+        }
+        return Json::ok($response, $this->present($changed));
     }
 
     public function prices(Request $request, Response $response): Response
@@ -155,10 +177,11 @@ final class CatalogJobAction
     private function present(array $job): array
     {
         $job['stock_take_id'] = $job['input']['stock_take_id'] ?? null;
-        if (in_array($job['kind'], ['price_matrix_preview', 'catalog_import_stage', 'stock_opening_import_stage'], true)) {
+        if (in_array($job['kind'], ['price_matrix_preview', 'catalog_import_stage', 'stock_opening_import_stage', 'stock_history_import_stage'], true)) {
             $applyKind = match ($job['kind']) {
                 'price_matrix_preview' => 'price_matrix_apply',
                 'catalog_import_stage' => 'catalog_import_apply',
+                'stock_history_import_stage' => 'stock_history_import_apply',
                 default => 'stock_opening_import_apply',
             };
             $stmt = $this->db->pdo()->prepare('SELECT id FROM catalog_jobs WHERE supplier_id = ? AND kind = ?
@@ -168,6 +191,9 @@ final class CatalogJobAction
             $job['apply_job_id'] = $applyId === false ? null : (int) $applyId;
         }
         unset($job['input']);
+        if ($job['kind'] === 'stock_value_trend') {
+            $job['report'] = []; // průběžné součty po kategoriích patří jen výsledku s kontrolou práv
+        }
         return $job;
     }
 }

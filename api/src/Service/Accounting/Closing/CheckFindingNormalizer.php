@@ -66,6 +66,7 @@ final class CheckFindingNormalizer
         'paid_purchases_open_saldo' => 'purchase_invoice',
         'paid_proformas_no_advance' => 'invoice',
         'paid_advances_no_payment'  => 'purchase_invoice',
+        'purchase_final_missing_advance_deduction' => 'purchase_invoice',
         'drafts_in_period'          => 'journal_entry',
         'vat_clearing_stale'        => 'journal_entry',
     ];
@@ -227,8 +228,9 @@ final class CheckFindingNormalizer
             'account_code' => (string) ($row['account_code'] ?? ''),
             'name'         => (string) ($row['name'] ?? ''),
             'amount'       => self::pick($row, self::AMOUNT_KEYS),
-            'note'         => isset($row['line_count']) ? (int) $row['line_count'] . '×' : null,
-        ];
+            'note'         => isset($row['note']) ? (string) $row['note']
+                : (isset($row['line_count']) ? (int) $row['line_count'] . '×' : null),
+        ] + (isset($row['issues']) ? ['issues' => $row['issues']] : []);
     }
 
     /**
@@ -267,11 +269,11 @@ final class CheckFindingNormalizer
             }
         }
 
-        // `entry_id` vedle vlastního dokladu (cancelled_with_entry) je samostatný odkaz
-        // do deníku — bez něj by uživatel neměl jak najít zápis, který má stornovat.
-        $entryId = isset($row['entry_id']) && $docId !== (int) $row['entry_id']
-            ? (int) $row['entry_id']
-            : null;
+        // Odkaz do deníku je duplicitní jen tehdy, když hlavní odkaz míří na stejný zápis.
+        $entryId = isset($row['entry_id']) ? (int) $row['entry_id'] : null;
+        if ($docType === 'journal_entry' && $docId === $entryId) {
+            $entryId = null;
+        }
 
         return [
             'doc_type'     => $docType,

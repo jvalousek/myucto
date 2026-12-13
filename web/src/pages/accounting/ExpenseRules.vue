@@ -6,7 +6,7 @@
  * dodavatele / fragmentu názvu / fragmentu popisu. Shoda = VŠECHNA vyplněná kritéria (AND),
  * první podle priority vyhrává. Účtování samo neřeší — jen navrhuje druh a případně účet.
  */
-import { ref, reactive, computed, onMounted, useId } from 'vue'
+import { ref, reactive, computed, onMounted, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   expenseRulesApi,
@@ -16,7 +16,9 @@ import {
   type ExpenseRulePayload,
 } from '@/api/expenseRules'
 import { accountingApi, type ChartAccount } from '@/api/accounting'
+import { isDocumentItemAccount } from '@/utils/settlementAccounts'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
 import Modal from '@/components/ui/Modal.vue'
@@ -28,7 +30,7 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 // embedded = vykresleno jako záložka pod Šablony (menší nadpis, stránka má vlastní hlavičku).
 const props = defineProps<{
   embedded?: boolean
-  initialDraft?: { vendorId: number | null; vendorName?: string | null; description?: string | null; ruleId?: number; rule?: Partial<ExpenseRulePayload> }
+  initialDraft?: { vendorId: number | null; vendorName?: string | null; description?: string | null; descriptionOptions?: string[]; ruleId?: number; rule?: Partial<ExpenseRulePayload> }
 }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
@@ -38,6 +40,17 @@ const toast = useToast()
 const pageId = useId()
 
 const canWrite = computed(() => auth.canWrite('accounting'))
+// Daňová evidence nemá účtovou osnovu: pravidlo v ní určuje druh a daňovou uznatelnost
+// výdaje, účty se nenačítají (endpoint osnovy je jen pro podvojné účetnictví).
+const supplierStore = useSupplierStore()
+const isTaxEvidence = computed(() => supplierStore.currentSupplier?.accounting_mode === 'tax_evidence')
+type DeductibleChoice = '' | 'true' | 'false'
+function deductibleLabel(v: boolean | null | undefined): string {
+  return v == null ? '' : t(v ? 'accounting.expense_rules.deductible_yes' : 'accounting.expense_rules.deductible_no')
+}
+async function loadAccounts(): Promise<ChartAccount[]> {
+  return isTaxEvidence.value ? [] : accountingApi.listAccounts()
+}
 
 const EXPENSE_KINDS: ExpenseKind[] = ['service', 'material', 'small_asset', 'small_intangible', 'fixed_asset']
 // Účet odvozený z druhu nákladu, když pravidlo nemá vlastní target_account_code.
@@ -75,12 +88,9 @@ const accountByCode = computed<Record<string, ChartAccount>>(() => {
 function accountName(code: string): string {
   return accountByCode.value[code]?.name ?? ''
 }
-// Účty na výběr do cíle: jen nákladové (501/518/548…) a aktivní.
-const expenseAccounts = computed(() =>
-  accounts.value
-    .filter(a => (a.account_type === 'expense' || a.account_code.startsWith('04')) && a.is_active && !a.is_synthetic)
-    .sort((a, b) => a.account_code.localeCompare(b.account_code)),
-)
+// Účty na výběr do cíle: stejný rozsah jako pravidla výnosů, tedy i pořízení zboží (131)
+// nebo vnitřní zúčtování (395), jen ne saldokontní, daňové a peněžní účty.
+const expenseAccounts = computed(() => accounts.value.filter(isDocumentItemAccount))
 
 function effectiveAccount(r: ExpenseRule): string {
   return r.target_account_code || KIND_DEFAULT_ACCOUNT[r.expense_kind]
@@ -102,7 +112,7 @@ async function load() {
         active: filters.active === '' ? undefined : filters.active === 'true',
         page: page.value,
       }),
-      accountingApi.listAccounts(),
+      loadAccounts(),
     ])
     if (r.items.length === 0 && r.total > 0 && page.value > 1) {
       page.value = Math.max(1, Math.ceil(r.total / r.per_page))
@@ -170,6 +180,7 @@ const form = reactive({
   amount_max: null as number | null,
   expense_kind: 'service' as ExpenseKind,
   target_account_code: '',
+  tax_deductible: '' as DeductibleChoice,
   application_mode: 'auto' as 'suggest' | 'auto',
   priority: 100,
   is_active: true,
@@ -182,6 +193,20 @@ const hasCriteria = computed(() =>
   form.description_contains.trim() !== '',
 )
 const recommendationCreate = computed(() => !!props.initialDraft && !props.initialDraft.ruleId)
+// Texty položek dokladu, ze kterých se pravidlo zakládá — výběr místo opisování.
+const descriptionOptions = computed(() => [...new Set(
+  (props.initialDraft?.descriptionOptions ?? []).map(d => d.replace(/\s+/g, ' ').trim()).filter(d => d !== ''),
+)])
+// Šířka sloupců pravidla (VARCHAR(120), znaky). Delší text se nezkracuje sám: fragment
+// zvolí uživatel, zkrácení by mohlo chytat jiné položky.
+const TEXT_MAX = 120
+type TextField = 'name' | 'vendor_name_contains' | 'description_contains'
+const textLength = (field: TextField) => [...form[field].trim()].length
+const textTooLong = (field: TextField) => textLength(field) > TEXT_MAX
+const anyTextTooLong = computed(() => (['name', 'vendor_name_contains', 'description_contains'] as const).some(textTooLong))
+/** Chyba délky z API (`value_too_long`) u konkrétního pole. */
+const serverFieldError = ref<{ field: string; message: string } | null>(null)
+watch(() => [form.name, form.vendor_name_contains, form.description_contains], () => { serverFieldError.value = null })
 const validCriteria = computed(() => recommendationCreate.value
   ? form.description_contains.trim() !== '' && (!bindVendor.value || form.vendor_client_id != null || form.vendor_name_contains.trim() !== '')
   : hasCriteria.value)
@@ -195,6 +220,7 @@ function resetForm() {
   form.amount_max = null
   form.expense_kind = 'service'
   form.target_account_code = ''
+  form.tax_deductible = ''
   form.application_mode = 'auto'
   form.priority = 100
   form.is_active = true
@@ -221,6 +247,7 @@ function openEdit(r: ExpenseRule) {
   form.amount_max = r.amount_max
   form.expense_kind = r.expense_kind
   form.target_account_code = r.target_account_code ?? ''
+  form.tax_deductible = r.tax_deductible == null ? '' : (r.tax_deductible ? 'true' : 'false')
   form.application_mode = r.application_mode
   form.priority = r.priority
   form.is_active = r.is_active
@@ -236,6 +263,10 @@ async function saveRule() {
     toast.error(t(recommendationCreate.value ? 'accounting.template.expense_description_hint' : 'accounting.expense_rules.err_criteria_missing'))
     return
   }
+  if (anyTextTooLong.value) {
+    toast.error(t('accounting.expense_rules.err_too_long', { max: TEXT_MAX }))
+    return
+  }
   saving.value = true
   try {
     const payload: ExpenseRulePayload = {
@@ -246,7 +277,8 @@ async function saveRule() {
       amount_min: form.amount_min,
       amount_max: form.amount_max,
       expense_kind: form.expense_kind,
-      target_account_code: form.target_account_code.trim() || null,
+      target_account_code: isTaxEvidence.value ? null : form.target_account_code.trim() || null,
+      tax_deductible: form.tax_deductible === '' ? null : form.tax_deductible === 'true',
       application_mode: form.application_mode,
       priority: Number(form.priority),
       is_active: form.is_active,
@@ -262,6 +294,10 @@ async function saveRule() {
     if (props.initialDraft) emit('saved')
     else await load()
   } catch (e) {
+    const error = (e as any)?.response?.data?.error
+    if (error?.code === 'value_too_long' && typeof error.field === 'string') {
+      serverFieldError.value = { field: error.field, message: String(error.message ?? '') }
+    }
     toast.error(expenseRuleErrorMessage(e, t))
   } finally {
     saving.value = false
@@ -271,7 +307,7 @@ async function saveRule() {
 onMounted(async () => {
   if (!props.initialDraft) return load()
 
-  try { accounts.value = await accountingApi.listAccounts() }
+  try { accounts.value = await loadAccounts() }
   catch (e) { toast.error(expenseRuleErrorMessage(e, t)) }
 
   if (props.initialDraft.ruleId) {
@@ -289,7 +325,8 @@ onMounted(async () => {
   openNew()
   form.vendor_client_id = props.initialDraft.vendorId
   form.name = props.initialDraft.vendorName || ''
-  form.description_contains = props.initialDraft.description || ''
+  form.description_contains = props.initialDraft.description
+    || (descriptionOptions.value.length === 1 ? descriptionOptions.value[0] : '')
   if (props.initialDraft.rule) {
     Object.assign(form, props.initialDraft.rule)
     form.vendor_name_contains = props.initialDraft.rule.vendor_name_contains ?? ''
@@ -343,9 +380,9 @@ onMounted(async () => {
       <EmptyState v-else-if="items.length === 0" icon="cycle"
         :title="t('accounting.expense_rules.empty')"
         :cta="canWrite ? t('accounting.expense_rules.new') : undefined"
-        :secondary="t('accounting.setup_assistant.open')"
-        secondary-to="/accounting/setup-assistant"
-        secondary-icon="chart"
+        :secondary="isTaxEvidence ? undefined : t('accounting.setup_assistant.open')"
+        :secondary-to="isTaxEvidence ? undefined : '/accounting/setup-assistant'"
+        :secondary-icon="isTaxEvidence ? undefined : 'chart'"
         @action="openNew" />
       <div v-else class="overflow-x-auto">
         <table class="w-full text-sm">
@@ -380,7 +417,10 @@ onMounted(async () => {
                 <span class="ml-1 text-xs px-2 py-0.5 rounded-full" :class="r.application_mode === 'auto' ? 'bg-success-50 text-success-600' : 'bg-warning-50 text-warning-600'">
                   {{ t(`accounting.expense_rules.mode_${r.application_mode}`) }}
                 </span>
-                <div class="text-xs text-neutral-500 mt-0.5 font-mono" :title="accountName(effectiveAccount(r))">
+                <div v-if="isTaxEvidence" class="text-xs mt-0.5" :class="r.tax_deductible === false ? 'text-warning-600' : 'text-neutral-500'">
+                  {{ deductibleLabel(r.tax_deductible) || t('accounting.expense_rules.deductible_keep') }}
+                </div>
+                <div v-else class="text-xs text-neutral-500 mt-0.5 font-mono" :title="accountName(effectiveAccount(r))">
                   → {{ effectiveAccount(r) }}
                   <span v-if="!r.target_account_code" class="not-italic text-neutral-400">({{ t('accounting.expense_rules.derived') }})</span>
                 </div>
@@ -436,7 +476,11 @@ onMounted(async () => {
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div class="sm:col-span-2">
           <label :for="`${pageId}-name`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.expense_rules.form_name') }} *</label>
-          <input :id="`${pageId}-name`" v-model="form.name" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface" />
+          <input :id="`${pageId}-name`" v-model="form.name" :maxlength="TEXT_MAX"
+            :class="['w-full h-9 px-2 border rounded-md text-sm bg-surface', textTooLong('name') ? 'border-danger-500' : 'border-neutral-300']" />
+          <p v-if="textTooLong('name') || serverFieldError?.field === 'name'" data-test="expense-rule-name-too-long" class="mt-1 text-xs text-danger-600">
+            {{ t('accounting.expense_rules.text_too_long', { length: textLength('name'), max: TEXT_MAX }) }}
+          </p>
         </div>
 
         <!-- Kritéria (AND) -->
@@ -453,11 +497,28 @@ onMounted(async () => {
             </div>
             <div v-if="!initialDraft || bindVendor">
               <label :for="`${pageId}-vendor-name`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.expense_rules.form_vendor_name_contains') }}</label>
-              <input :id="`${pageId}-vendor-name`" v-model="form.vendor_name_contains" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface" />
+              <input :id="`${pageId}-vendor-name`" v-model="form.vendor_name_contains" :maxlength="TEXT_MAX"
+                :class="['w-full h-9 px-2 border rounded-md text-sm bg-surface', textTooLong('vendor_name_contains') ? 'border-danger-500' : 'border-neutral-300']" />
+              <p v-if="textTooLong('vendor_name_contains') || serverFieldError?.field === 'vendor_name_contains'" class="mt-1 text-xs text-danger-600">
+                {{ t('accounting.expense_rules.text_too_long', { length: textLength('vendor_name_contains'), max: TEXT_MAX }) }}
+              </p>
             </div>
             <div>
           <label :for="`${pageId}-description`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.expense_rules.form_description_contains') }}{{ recommendationCreate ? ' *' : '' }}</label>
-          <input :id="`${pageId}-description`" v-model="form.description_contains" :required="recommendationCreate" :placeholder="recommendationCreate ? t('accounting.template.expense_description_placeholder') : undefined" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface" />
+          <select v-if="descriptionOptions.length > 0" :id="`${pageId}-description-pick`"
+            :value="descriptionOptions.includes(form.description_contains) ? form.description_contains : ''"
+            :aria-label="t('accounting.template.expense_description_pick')"
+            class="w-full h-9 px-2 mb-2 border border-neutral-300 rounded-md text-sm bg-surface"
+            @change="e => { const v = (e.target as HTMLSelectElement).value; if (v) form.description_contains = v }">
+            <option value="">{{ t('accounting.template.expense_description_pick') }}</option>
+            <option v-for="d in descriptionOptions" :key="d" :value="d">{{ d }}</option>
+          </select>
+          <input :id="`${pageId}-description`" v-model="form.description_contains" :required="recommendationCreate" :maxlength="TEXT_MAX"
+            :placeholder="recommendationCreate ? t('accounting.template.expense_description_placeholder') : undefined"
+            :class="['w-full h-9 px-2 border rounded-md text-sm bg-surface', textTooLong('description_contains') ? 'border-danger-500' : 'border-neutral-300']" />
+          <p v-if="textTooLong('description_contains') || serverFieldError?.field === 'description_contains'" data-test="expense-rule-description-too-long" class="mt-1 text-xs text-danger-600">
+            {{ t('accounting.expense_rules.text_too_long', { length: textLength('description_contains'), max: TEXT_MAX }) }}
+          </p>
             </div>
           </div>
           <p class="text-xs mt-2" :class="validCriteria ? 'text-neutral-400' : 'text-danger-500'">
@@ -484,12 +545,23 @@ onMounted(async () => {
           <select v-model="form.expense_kind" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
             <option v-for="k in EXPENSE_KINDS" :key="k" :value="k">{{ kindLabel(k) }}</option>
           </select>
-          <p class="text-xs text-neutral-400 mt-1">{{ t('accounting.expense_rules.kind_hint') }}</p>
+          <p class="text-xs text-neutral-400 mt-1">{{ t(isTaxEvidence ? 'accounting.expense_rules.kind_hint_tax_evidence' : 'accounting.expense_rules.kind_hint') }}</p>
         </div>
-        <div>
+        <div v-if="isTaxEvidence">
+          <label :for="`${pageId}-deductible`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.expense_rules.form_tax_deductible') }}</label>
+          <select :id="`${pageId}-deductible`" v-model="form.tax_deductible" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
+            <option value="">{{ t('accounting.expense_rules.deductible_keep') }}</option>
+            <option value="true">{{ t('accounting.expense_rules.deductible_yes') }}</option>
+            <option value="false">{{ t('accounting.expense_rules.deductible_no') }}</option>
+          </select>
+          <p class="text-xs text-neutral-400 mt-1">{{ t('accounting.expense_rules.tax_deductible_hint') }}</p>
+        </div>
+        <div v-else>
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.expense_rules.form_target_account') }}</label>
           <ChartAccountSelect v-model="form.target_account_code" :accounts="expenseAccounts"
-            :input-id="`${pageId}-target-account`" :aria-label="t('accounting.expense_rules.form_target_account')" />
+            :input-id="`${pageId}-target-account`" :aria-label="t('accounting.expense_rules.form_target_account')"
+            allow-create :create-parent="KIND_DEFAULT_ACCOUNT[form.expense_kind]" :create-name="form.description_contains"
+            @created="a => accounts.push(a)" />
           <p class="text-xs text-neutral-400 mt-1">{{ t('accounting.expense_rules.target_account_hint') }}</p>
         </div>
 
@@ -517,7 +589,7 @@ onMounted(async () => {
 
       <div class="flex flex-wrap justify-end gap-2 mt-4">
         <button @click="closeForm" :class="btnOutline('neutral')">{{ t('common.cancel') }}</button>
-        <button :disabled="saving || !validCriteria || !form.name.trim()" @click="saveRule" :class="btnFilled('primary')">
+        <button :disabled="saving || !validCriteria || !form.name.trim() || anyTextTooLong" @click="saveRule" :class="btnFilled('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
           {{ t('common.save') }}
         </button>

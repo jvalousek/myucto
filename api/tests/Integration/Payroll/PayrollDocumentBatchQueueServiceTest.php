@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollDocumentBatchRepository;
 use MyInvoice\Service\Payroll\Document\PayrollDocumentBatchQueueService;
@@ -35,7 +34,7 @@ final class PayrollDocumentBatchQueueServiceTest extends TestCase
         $this->dataDir = sys_get_temp_dir()
             . '/myucto-payroll-document-queue-' . bin2hex(random_bytes(6));
         putenv('MYINVOICE_DATA_DIR=' . $this->dataDir);
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         $this->queue = $container->get(PayrollDocumentBatchQueueService::class);
         $this->batches = $container->get(PayrollDocumentBatchRepository::class);
@@ -76,6 +75,35 @@ final class PayrollDocumentBatchQueueServiceTest extends TestCase
         self::assertSame('queued', $batch['status']);
         self::assertSame(0, $this->documentCount($revisionId));
         self::assertSame(500, $this->itemCount((int) $batch['id']));
+    }
+
+    /**
+     * Q15-15: na instalaci bez cronu dávka visela na 0 z N a UI neřeklo proč.
+     * Položka k vyzvednutí déle než dvě minuty = fronta stojí.
+     */
+    public function testBatchWaitingLongerThanWorkerTickIsReportedAsStalled(): void
+    {
+        [$runId, $revisionId] = $this->approvedRevision(2, null, false);
+        $batch = $this->queue->enqueueApprovedRevision($this->supplierId, $runId, $revisionId, null);
+
+        $fresh = $this->queue->detail($this->supplierId, (int) $batch['id']);
+        self::assertIsArray($fresh);
+        self::assertFalse($fresh['worker_stalled']);
+
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_document_batch_items
+                SET available_at = UTC_TIMESTAMP() - INTERVAL 10 MINUTE
+              WHERE supplier_id = ? AND batch_id = ?',
+        )->execute([$this->supplierId, (int) $batch['id']]);
+        $stalled = $this->queue->detail($this->supplierId, (int) $batch['id']);
+        self::assertIsArray($stalled);
+        self::assertTrue($stalled['worker_stalled']);
+        self::assertNotNull($stalled['waiting_since']);
+
+        $this->queue->processAvailable(10);
+        $done = $this->queue->detail($this->supplierId, (int) $batch['id']);
+        self::assertIsArray($done);
+        self::assertFalse($done['worker_stalled']);
     }
 
     public function testOneBrokenPersonDoesNotCancelSuccessfulNeighboursAndPreventsZip(): void

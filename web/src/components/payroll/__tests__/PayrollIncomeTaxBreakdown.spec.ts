@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import type { PayrollRunResultPerson } from '@/api/payroll'
 
-vi.mock('vue-i18n', () => ({
+// Sdílené formátování (`useFormat`) táhne @/i18n se skutečným `createI18n`,
+// proto továrna původní modul rozprostírá a přepisuje jen `useI18n`.
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
     locale: ref('cs-CZ'),
     t: (key: string, params?: Record<string, unknown>) =>
@@ -109,7 +112,7 @@ function fixture(): PayrollRunResultPerson[] {
       statutory: {
         person_reference: 'employee:32',
         status: 'manual_review',
-        issues: ['tax-residence-unverified'],
+        issues: ['tax-residence-unverified', 'health_insurance:payroll_component_missing:employee:32:employment:201'],
         income_tax: {
           status: 'manual-review',
           calculation_date: '2026-08-31',
@@ -177,6 +180,15 @@ describe('PayrollIncomeTaxBreakdown', () => {
     expect(bonus.text()).toContain('50')
   })
 
+  it('datum výpočtu daně píše česky, ne ve tvaru ISO', () => {
+    const wrapper = mount(PayrollIncomeTaxBreakdown, {
+      props: { people: fixture(), personNames: { 31: 'Syntetická osoba' } },
+    })
+
+    expect(wrapper.text()).toContain('31. 08. 2026')
+    expect(wrapper.text()).not.toContain('2026-08-31')
+  })
+
   it('vysvětlí nulový měsíční bonus příjmem pod hranicí', () => {
     const people = fixture()
     const advance = people[0]!.statutory!.income_tax!.advance_tax!
@@ -211,6 +223,11 @@ describe('PayrollIncomeTaxBreakdown', () => {
     expect(reasons).toContain('payroll.runs.tax.issues.tax-residence-unverified')
     expect(reasons).toContain('payroll.runs.tax.issues.unknown')
     expect(reasons.match(/tax-residence-unverified/g)).toHaveLength(1)
+    // Q8-33: složený klíč se přeloží, surové id se nevypisuje.
+    expect(reasons).toContain('payroll.runs.tax.structured_issues.payroll_component_missing')
+    expect(reasons).not.toContain('employment:201')
+    expect(wrapper.text()).toContain('payroll.runs.tax.relationship_number')
+    expect(wrapper.text()).not.toContain('employment:201')
     expect(wrapper.text()).toContain('payroll.runs.tax.relationship_kind.statutory-body')
     expect(wrapper.text()).toContain('payroll.runs.tax.not_calculated')
   })

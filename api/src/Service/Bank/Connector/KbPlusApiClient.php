@@ -22,6 +22,15 @@ final class KbPlusApiClient
     private const MAX_STATEMENT_FILES = 400;
     private const MAX_STATEMENT_POLLS = 30;
     private const MAX_STATEMENT_DURATION_SECONDS = 120;
+    /**
+     * Ruční načtení běží ve webovém požadavku. IIS počítá max_execution_time
+     * i FastCGI activityTimeout/requestTimeout jako reálný čas včetně spánku,
+     * takže dvouminutové čekání na výpis STATDA proces zabil dřív, než stihl
+     * vrátit chybu, a prohlížeč dostal holou 500 (activityTimeout 70 s,
+     * requestTimeout 90 s). Web proto celé stažení výpisu utne po 20 s
+     * a vrátí kb_plus_statement_pending; cron (CLI) má plný limit.
+     */
+    public const INTERACTIVE_STATEMENT_DURATION_SECONDS = 20;
     private const TOKEN_URL = 'https://api-gateway.kb.cz/oauth2/v3/access_token';
     private const AUTHORIZE_URL = 'https://login.kb.cz/autfe/ssologin';
     private const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -31,11 +40,22 @@ final class KbPlusApiClient
     private const MAX_TRANSACTIONS = 50_000;
     private const MAX_TRANSACTION_DURATION_SECONDS = 120.0;
 
+    private readonly int $maxStatementDurationSeconds;
+
     public function __construct(
         private readonly ClientInterface $http,
         private readonly ClockInterface $clock = new NativeClock(),
         private readonly LoggerInterface $logger = new NullLogger(),
-    ) {}
+        ?int $maxStatementDurationSeconds = null,
+        private readonly ?BankBroker $broker = null,
+    ) {
+        $this->maxStatementDurationSeconds = max(1, min(
+            self::MAX_STATEMENT_DURATION_SECONDS,
+            $maxStatementDurationSeconds ?? (PHP_SAPI === 'cli'
+                ? self::MAX_STATEMENT_DURATION_SECONDS
+                : self::INTERACTIVE_STATEMENT_DURATION_SECONDS),
+        ));
+    }
 
     /** BATCHDA autorizuje access token; dávky smí jen souhlas se scope bpisp. */
     public static function grantsBatchPayments(string $scope): bool
@@ -303,7 +323,7 @@ final class KbPlusApiClient
             'toDate' => $to,
             'format' => self::STATEMENT_FORMAT,
             'preferredLanguage' => 'cs',
-        ], '', '&', PHP_QUERY_RFC3986), $accessToken);
+        ], '', '&', PHP_QUERY_RFC3986), $accessToken, $this->statementTimeout($startedAt));
         if ($response->getStatusCode() === 204) {
             return [];
         }
@@ -313,7 +333,7 @@ final class KbPlusApiClient
             if ($status['status'] === 'PENDING') {
                 $this->waitForStatement($poll, $status['pollingInterval'], $startedAt);
             }
-            $response = $this->statementRequest('GET', $url . '/' . rawurlencode($statementId), $accessToken);
+            $response = $this->statementRequest('GET', $url . '/' . rawurlencode($statementId), $accessToken, $this->statementTimeout($startedAt));
             if ($response->getStatusCode() === 204) {
                 return [];
             }
@@ -356,12 +376,12 @@ final class KbPlusApiClient
             }
         }
         try {
-            $payload = json_encode(
+            $payload = BankPaymentJson::encode(
                 ['batchPaymentDataCollectionRequest' => $payments],
-                JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
                 64,
             );
-        } catch (\JsonException) {
+        } catch (\JsonException|\LogicException) {
             throw $this->invalidPaymentOrder('KB+ dávku nelze bezpečně serializovat.');
         }
         if (strlen($payload) > self::MAX_RESPONSE_BYTES) {
@@ -582,15 +602,7 @@ final class KbPlusApiClient
     ): array
     {
         try {
-            $stream = $response->getBody();
-            $body = '';
-            while (!$stream->eof() && strlen($body) <= self::MAX_RESPONSE_BYTES) {
-                $chunk = $stream->read(min(8192, self::MAX_RESPONSE_BYTES + 1 - strlen($body)));
-                if ($chunk === '') {
-                    throw new \RuntimeException();
-                }
-                $body .= $chunk;
-            }
+            $body = BankResponseStream::read($response->getBody(), self::MAX_RESPONSE_BYTES);
             if ($body === '' || strlen($body) > self::MAX_RESPONSE_BYTES) {
                 throw new \RuntimeException();
             }
@@ -617,10 +629,30 @@ final class KbPlusApiClient
         return $decoded;
     }
 
+    /** Přístup připojený přes aplikaci MyÚčta: klíče aplikace v něm nejsou, drží je licenční server ({@see BankBroker}). */
+    public static function viaBroker(#[\SensitiveParameter] array $credentials): bool
+    {
+        return ($credentials['broker'] ?? false) === true;
+    }
+
+    /**
+     * Klíč aplikace u KB (OAuth, ADAA, BATCHDA): u přístupu přes aplikaci MyÚčta z licenčního
+     * serveru, jinak z přístupu, kam ho zadala firma.
+     *
+     * @param array<string,mixed> $credentials
+     */
+    private function appKey(#[\SensitiveParameter] array $credentials, string $key): string
+    {
+        if (!self::viaBroker($credentials)) return trim((string) ($credentials[$key] ?? ''));
+        if ($this->broker === null) throw $this->invalidToken('Konfigurace KB+ OAuth není úplná.');
+        return $this->broker->credentials(BankBroker::KB_PLUS)[$key] ?? '';
+    }
+
     /** @param array<string,mixed> $credentials */
     private function credential(#[\SensitiveParameter] array $credentials, string $key, int $maxLength): string
     {
-        $value = $credentials[$key] ?? null;
+        $value = in_array($key, ['oauth_api_key', 'adaa_api_key', 'batchda_api_key'], true)
+            ? $this->appKey($credentials, $key) : ($credentials[$key] ?? null);
         if (!is_string($value) || trim($value) === '' || strlen($value) > $maxLength || preg_match('/[\x00-\x1F\x7F]/', $value)) {
             throw $this->invalidToken('Konfigurace KB+ OAuth není úplná.');
         }
@@ -637,7 +669,7 @@ final class KbPlusApiClient
      */
     private function batchApiKey(#[\SensitiveParameter] array $credentials): ?string
     {
-        return trim((string) ($credentials['batchda_api_key'] ?? '')) !== ''
+        return $this->appKey($credentials, 'batchda_api_key') !== ''
             ? $this->credential($credentials, 'batchda_api_key', 16384)
             : null;
     }
@@ -727,8 +759,12 @@ final class KbPlusApiClient
     }
 
     /** STATDA autorizuje jen access token se scope statda; API klíč její OpenAPI definice nezná. */
-    private function statementRequest(string $method, string $url, #[\SensitiveParameter] string $accessToken): ResponseInterface
-    {
+    private function statementRequest(
+        string $method,
+        string $url,
+        #[\SensitiveParameter] string $accessToken,
+        ?float $timeout = null,
+    ): ResponseInterface {
         return $this->request($method, $url, [
             'headers' => [
                 'Accept' => 'application/json, application/octet-stream, application/zip',
@@ -736,7 +772,22 @@ final class KbPlusApiClient
                 'x-correlation-id' => $this->correlationId(),
                 'User-Agent' => 'MyUcto-KBPlus-Connector/1.0',
             ],
-        ], false, $method === 'GET');
+        ] + ($timeout !== null ? ['timeout' => $timeout] : []), false, $method === 'GET');
+    }
+
+    /**
+     * Každý požadavek výpisu smí trvat jen do termínu celého stažení, jinak by
+     * se k čekání na PENDING připočetly plné timeouty požadavků a webový
+     * požadavek by přesto přetekl limit IIS.
+     */
+    private function statementTimeout(\DateTimeImmutable $startedAt): float
+    {
+        $remaining = $this->maxStatementDurationSeconds
+            - ($this->clock->now()->getTimestamp() - $startedAt->getTimestamp());
+        if ($remaining < 1) {
+            throw new BankConnectorException('kb_plus_statement_pending', 'KB+ výpis v časovém limitu nepřipravila.');
+        }
+        return (float) min(20, $remaining);
     }
 
     /** @return array{status:string,statementId:string,pollingInterval:?int} */
@@ -761,7 +812,7 @@ final class KbPlusApiClient
     {
         $seconds = max(1, min(10, $interval ?? 2));
         $elapsed = $this->clock->now()->getTimestamp() - $startedAt->getTimestamp();
-        if ($poll >= self::MAX_STATEMENT_POLLS || $elapsed + $seconds > self::MAX_STATEMENT_DURATION_SECONDS) {
+        if ($poll >= self::MAX_STATEMENT_POLLS || $elapsed + $seconds > $this->maxStatementDurationSeconds) {
             throw new BankConnectorException('kb_plus_statement_pending', 'KB+ výpis v časovém limitu nepřipravila.');
         }
         if ($this->clock instanceof \Symfony\Component\Clock\ClockInterface) {
@@ -828,15 +879,7 @@ final class KbPlusApiClient
     private function rawBody(ResponseInterface $response): string
     {
         try {
-            $stream = $response->getBody();
-            $body = '';
-            while (!$stream->eof() && strlen($body) <= self::MAX_STATEMENT_BYTES) {
-                $chunk = $stream->read(min(65536, self::MAX_STATEMENT_BYTES + 1 - strlen($body)));
-                if ($chunk === '') {
-                    throw new \RuntimeException();
-                }
-                $body .= $chunk;
-            }
+            $body = BankResponseStream::read($response->getBody(), self::MAX_STATEMENT_BYTES, 65536);
         } catch (\Throwable) {
             throw $this->invalidResponse($response, 'KB+ vrátila nečitelný výpis.');
         }
@@ -892,11 +935,9 @@ final class KbPlusApiClient
             && $this->isPaymentAccount($payment['debtorAccount'] ?? null)
             && $this->isPaymentAccount($payment['creditorAccount'] ?? null)
             && is_array($amount)
-            && (is_int($amount['value'] ?? null) || is_float($amount['value'] ?? null))
-            && is_finite((float) $amount['value'])
-            && $amount['value'] >= 0.01
-            && $amount['value'] <= 1000000000000000
-            && round((float) $amount['value'], 2) === (float) $amount['value']
+            && ($amount['value'] ?? null) instanceof BankPaymentAmount
+            && $amount['value']->minor >= 1
+            && $amount['value']->minor <= 100000000000000000
             && is_string($amount['currency'] ?? null)
             && preg_match('/^[A-Z]{3}$/D', $amount['currency']) === 1
             && is_string($payment['requestedExecutionDate'] ?? null)

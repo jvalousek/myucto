@@ -38,6 +38,27 @@ final class JmhzExternalCodebookCatalogTest extends TestCase
         );
     }
 
+    /**
+     * Hledání obce pracoviště: bez diakritiky a s nejlepší shodou vpředu.
+     * „Praha" v profilu A1 nevracela Prahu a „Plzen" bez háčku nic.
+     */
+    public function testMunicipalitySearchFoldsDiacriticsAndRanksBestMatchFirst(): void
+    {
+        $catalog = $this->catalog();
+
+        $praha = $catalog->searchMunicipalities('Praha', '2026-10-31', 5);
+        self::assertSame('554782', $praha[0]['code']);
+        self::assertSame('Hlavní město Praha', $praha[0]['label']);
+
+        $plzen = $catalog->searchMunicipalities('plzen', '2026-10-31', 5);
+        self::assertSame('Plzeň', $plzen[0]['label']);
+
+        self::assertSame(
+            [['code' => '537004', 'label' => 'Nymburk']],
+            $catalog->searchMunicipalities('537004', '2026-10-31', 5),
+        );
+    }
+
     public function testDateRegistryUses511ThroughAugustAnd145FromSeptember(): void
     {
         $catalog = $this->catalog();
@@ -56,26 +77,53 @@ final class JmhzExternalCodebookCatalogTest extends TestCase
         }
     }
 
-    public function testHistoricalPackageIdentityAndHashRemainLoadable(): void
+    /**
+     * Soubory historického otisku se nedistribuují (bajtově shodné s pokrytím
+     * do 31. 8.). Provenience uložená s jeho identitou dál projde ověřením
+     * pro období, protože balíček zůstává registrovaný.
+     */
+    public function testHistoricalIdentityStaysRegisteredWithoutShippedFiles(): void
     {
         $catalog = $this->catalog();
-        $manifest = $catalog->manifestForIdentity(
-            JmhzExternalCodebookCatalog::HISTORICAL_OVERLAY_KEY,
-            JmhzExternalCodebookCatalog::HISTORICAL_MANIFEST_SHA256,
-        );
 
-        self::assertSame(
-            JmhzExternalCodebookCatalog::HISTORICAL_OVERLAY_KEY,
-            $manifest['payload']['overlay_key'],
-        );
-        self::assertSame(JmhzExternalCodebookCatalog::HISTORICAL_MANIFEST_SHA256, $manifest['manifest_sha256']);
-        self::assertTrue($catalog->hasLoadableIdentity(
+        self::assertFalse($catalog->hasLoadableIdentity(
             JmhzExternalCodebookCatalog::HISTORICAL_OVERLAY_KEY,
             JmhzExternalCodebookCatalog::HISTORICAL_MANIFEST_SHA256,
         ));
-        self::assertFalse($catalog->hasLoadableIdentity(
+        self::assertNotNull($catalog->workplaceProvenanceForPeriod(
+            '554782', 'Hlavní město Praha', 'CZ',
             JmhzExternalCodebookCatalog::HISTORICAL_OVERLAY_KEY,
-            str_repeat('0', 64),
+            JmhzExternalCodebookCatalog::HISTORICAL_MANIFEST_SHA256,
+            '2026-08-01', '2026-08-31',
+        ));
+    }
+
+    /**
+     * Připnutí nové verze specifikace mění otisk manifestu registrovaného
+     * balíčku. Pracoviště převzaté dřív (se starším otiskem) muselo dál projít
+     * ověřením pro období — jinak by každé přepnutí verze zablokovalo měsíční
+     * hlášení všem převzatým vztahům. Neznámý balíček ani neplatná obec projít
+     * nesmí.
+     */
+    public function testStaleManifestHashOfRegisteredPackageStillVerifiesThePeriod(): void
+    {
+        $catalog = $this->catalog();
+        $stale = str_repeat('3', 64);
+
+        self::assertNotNull($catalog->workplaceProvenanceForPeriod(
+            '554782', 'Hlavní město Praha', 'CZ',
+            JmhzExternalCodebookCatalog::AUGUST_2026_OVERLAY_KEY, $stale,
+            '2026-09-01', '2026-09-30',
+        ));
+        self::assertNull($catalog->workplaceProvenanceForPeriod(
+            '554782', 'Hlavní město Praha', 'CZ',
+            'jmhz-external-codebooks-neexistujici-v1', $stale,
+            '2026-09-01', '2026-09-30',
+        ));
+        self::assertNull($catalog->workplaceProvenanceForPeriod(
+            '554782', 'Praha', 'CZ',
+            JmhzExternalCodebookCatalog::AUGUST_2026_OVERLAY_KEY, $stale,
+            '2026-09-01', '2026-09-30',
         ));
     }
 
@@ -108,7 +156,7 @@ final class JmhzExternalCodebookCatalogTest extends TestCase
     public function testSelfConsistentTamperedManifestStillFailsPinnedTrustAnchor(): void
     {
         $path = dirname(__DIR__, 5)
-            . '/api/resources/payroll/jmhz/external-codebooks-2026-08-13/manifest.json';
+            . '/api/resources/payroll/jmhz/external-codebooks-2026-08-31/manifest.json';
         $manifest = json_decode((string) file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
         $manifest['payload']['codebooks'][1]['entries'][55]['label'] = 'Pozměněné Česko';
         $entry = $manifest['payload']['codebooks'][1]['entries'][55];
@@ -131,6 +179,22 @@ final class JmhzExternalCodebookCatalogTest extends TestCase
         $this->expectException(\UnexpectedValueException::class);
         $this->expectExceptionMessage('připnutý SHA-256');
         JmhzExternalCodebookCatalog::validateManifest($manifest, true);
+    }
+
+    /** Nález neověřeného pracoviště řekne konkrétní nesoulad a úřední název. */
+    public function testWorkplaceMismatchMessageNamesTheOfficialMunicipality(): void
+    {
+        $catalog = $this->catalog();
+
+        $message = $catalog->workplaceMismatchMessage('554782', 'Praha', '2026-10-01');
+        self::assertIsString($message);
+        self::assertStringContainsString('Místo výkonu práce „Praha"', $message);
+        self::assertStringContainsString('opravte na „Hlavní město Praha"', $message);
+        self::assertStringContainsString('Kód obce pracoviště 999999', (string) $catalog->workplaceMismatchMessage('999999', 'Praha', '2026-10-01'));
+        self::assertNull($catalog->workplaceMismatchMessage('554782', 'Hlavní město Praha', '2026-10-01'));
+        // Měsíc mimo pokrytí číselníku: příčina je mezera číselníku, ne název.
+        self::assertNull($catalog->workplaceMismatchMessage('554782', 'Praha', '2027-01-01'));
+        self::assertNull($catalog->workplaceMismatchMessage(null, 'Praha', '2026-10-01'));
     }
 
     private function catalog(): JmhzExternalCodebookCatalog

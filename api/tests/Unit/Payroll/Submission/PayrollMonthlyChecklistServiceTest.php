@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission;
 
+use MyInvoice\Repository\Payroll\PayrollSigningProfileRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpStatementService;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
 use MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessment;
+use MyInvoice\Service\Payroll\Submission\PayrollDispatchCapabilityCatalog;
 use MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessmentService;
 use MyInvoice\Service\Payroll\Submission\PayrollMonthlyAgendaDutyService;
 use MyInvoice\Service\Payroll\Submission\PayrollMonthlyChecklistService;
@@ -60,11 +62,12 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
     }
 
     /**
-     * Bez brány a bez doložené datové schránky appka slib odeslání dát
-     * NEMŮŽE — položka proto musí nést jednovětý DŮVOD, ne prázdné
-     * „nepodporováno".
+     * Bez brány a bez uloženého Mobilního klíče se datovkou odeslat DÁ:
+     * jménem a heslem nebo SMS kódem bez čehokoli uloženého. Dřív tu svítilo
+     * „firma nemá odesílací bránu — odešlete ručně" a tlačítko Odeslat
+     * spadlo na chybějící podpisový certifikát VREP.
      */
-    public function testGeneratedJmhzWithoutTransportIsManualWithReason(): void
+    public function testGeneratedJmhzWithoutCertificateIsSentViaDataBox(): void
     {
         $service = $this->service(
             submissionRows: [$this->submissionRow(
@@ -75,9 +78,34 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         );
 
         $item = $this->onlyItem($service, 'submission');
-        self::assertSame('manual', $item['action']['kind']);
-        self::assertNotNull($item['action']['reason']);
-        self::assertStringContainsString('ručně', $item['action']['reason']);
+        self::assertSame('send', $item['action']['kind']);
+        self::assertNull($item['action']['reason']);
+        self::assertSame(PayrollDispatchCapabilityCatalog::MODE_ISDS_PAYROLL, $item['dispatch_mode']);
+        self::assertSame([PayrollDispatchCapabilityCatalog::MODE_ISDS_PAYROLL], $item['dispatch_modes']);
+        self::assertSame('datová schránka', $item['channel']['label']);
+    }
+
+    /**
+     * Se zvoleným podpisovým certifikátem zůstává výchozí VREP a datovka je
+     * na výběr. Sloupec „Jakou cestou" pak nesmí tvrdit datovou schránku.
+     */
+    public function testJmhzWithCertificateDefaultsToVrepAndOffersDataBox(): void
+    {
+        $service = $this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: JmhzSubmissionBridgeService::AGENDA_CODE,
+                latestSubmissionStatus: 'ready',
+            )],
+            signingProfile: true,
+        );
+
+        $item = $this->onlyItem($service, 'submission');
+        self::assertSame(PayrollDispatchCapabilityCatalog::MODE_VREP_JMHZ, $item['dispatch_mode']);
+        self::assertSame(
+            [PayrollDispatchCapabilityCatalog::MODE_VREP_JMHZ, PayrollDispatchCapabilityCatalog::MODE_ISDS_PAYROLL],
+            $item['dispatch_modes'],
+        );
+        self::assertStringContainsString('VREP', $item['channel']['label']);
     }
 
     /** ELDP nemá zapojený transport vůbec — appka XML jen sestaví. */
@@ -122,10 +150,10 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
     }
 
     /**
-     * A když firma ani bránu, ani doloženou schránku nemá, je to `manual`
-     * s jednou konkrétní větou — ne prázdné „nepodporováno".
+     * Ani bez brány a doložené schránky to není `manual`: jménem a heslem
+     * nebo SMS se k datovce přihlásí kdokoli, kdo ke schránce má přístup.
      */
-    public function testPreparedHzupnWithoutTransportIsManualWithReason(): void
+    public function testPreparedHzupnWithoutStoredTransportStillOffersSend(): void
     {
         $service = $this->service(
             submissionRows: [$this->submissionRow(agendaCode: 'HZUPN', latestSubmissionStatus: 'ready')],
@@ -133,9 +161,9 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         );
 
         $item = $this->onlyItem($service, 'submission');
-        self::assertSame('manual', $item['action']['kind']);
+        self::assertSame('send', $item['action']['kind']);
         self::assertSame('/payroll/submissions/sickness', $item['action']['path']);
-        self::assertStringContainsString('ručně', $item['action']['reason']);
+        self::assertStringContainsString('zvolíte při odeslání', $item['channel']['note']);
     }
 
     /**
@@ -179,6 +207,8 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         $item = $this->onlyItem($service, 'sickness_case');
         self::assertSame('generate', $item['action']['kind']);
         self::assertSame('/payroll/submissions/sickness', $item['action']['path']);
+        // Přehled umí podání připravit i hromadně: nese případ a druh podání.
+        self::assertSame(['case_id' => 1, 'document' => 'nempri'], $item['action']['sickness']);
     }
 
     /**
@@ -359,6 +389,35 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         self::assertSame('Vyřídí se v kartě zaměstnance.', $item['channel']['note']);
     }
 
+    public function testEldpChecklistOpensStatementForThePersonEmploymentAndEndYear(): void
+    {
+        $deadline = $this->checklistItem('eldp_submission');
+        $deadline['employment_end_date'] = '2025-12-31';
+        $service = $this->service(deadlineItems: [$deadline]);
+
+        $item = $this->onlyItem($service, 'checklist');
+
+        self::assertSame(
+            '/payroll/submissions/eldp?person=3&employment=4&year=2025',
+            $item['action']['path'],
+        );
+        self::assertSame('Otevřít evidenční listy', $item['action']['label']);
+        self::assertStringNotContainsString('kartě zaměstnance', $item['document']['note']);
+        self::assertStringNotContainsString('kartě zaměstnance', $item['channel']['note']);
+    }
+
+    public function testTerminationChecklistOpensExitDocumentsForTheCorrectEmployment(): void
+    {
+        $service = $this->service(deadlineItems: [$this->checklistItem('termination_document')]);
+
+        $item = $this->onlyItem($service, 'checklist');
+
+        self::assertSame(
+            '/payroll/people?person=3&employment=4&panel=exit_documents',
+            $item['action']['path'],
+        );
+    }
+
     /**
      * REGZEC nemá žádnou odesílací cestu (appka umí jen náhled) — kanál je
      * proto „netýká se", ne „neznámo". Důvod zůstává v `action.reason`.
@@ -437,6 +496,48 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         self::assertSame('2026-08-20', $item['due_on']);
         self::assertSame(self::PERIOD, $item['period']);
         self::assertFalse($item['done']);
+    }
+
+    /**
+     * Sloupec „Jakou cestou" říká u nepřipravené povinnosti totéž, co pak
+     * odeslání opravdu udělá: se zvoleným podpisovým certifikátem VREP, bez
+     * něj datová schránka. Dřív řádek tvrdil datovou schránku, dokud se podání
+     * nepřipravilo, a potom VREP.
+     */
+    public function testUnpreparedJmhzDutyNamesTheSameChannelAsThePreparedSubmission(): void
+    {
+        $withCertificate = $this->onlyItem($this->service(
+            agendaDuties: [$this->agendaDuty(JmhzSubmissionBridgeService::AGENDA_CODE)],
+            signingProfile: true,
+        ), 'agenda_duty');
+        self::assertSame('VREP ČSSZ (podpisový certifikát)', $withCertificate['channel']['label']);
+
+        $withoutCertificate = $this->onlyItem($this->service(
+            agendaDuties: [$this->agendaDuty(JmhzSubmissionBridgeService::AGENDA_CODE)],
+        ), 'agenda_duty');
+        self::assertSame('datová schránka', $withoutCertificate['channel']['label']);
+    }
+
+    /**
+     * Povinnost v evidenci, ke které nevzniklo podání (příprava se zastavila
+     * až na katalogu kontrol): řádek je „Nepřipraveno" a nabízí přípravu.
+     * Dřív „Otevřeno" s odkazem na záložku JMHZ, která vedla zpět do přehledu.
+     */
+    public function testJmhzObligationWithoutSubmissionIsNotPreparedAndPreparable(): void
+    {
+        $item = $this->onlyItem($this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: JmhzSubmissionBridgeService::AGENDA_CODE,
+                latestSubmissionStatus: null,
+            )],
+        ), 'submission');
+
+        self::assertSame('not_prepared', $item['status']);
+        self::assertSame(
+            ['agenda_code' => JmhzSubmissionBridgeService::AGENDA_CODE, 'period' => self::PERIOD, 'insurer_code' => null],
+            $item['action']['prepare'],
+        );
+        self::assertNull($item['action']['prepare_blocked']);
     }
 
     /**
@@ -521,6 +622,148 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         self::assertTrue($this->onlyItem($service, 'submission')['done']);
     }
 
+    /** JMHZ podané přes VREP nemá odchozí zprávu; sloupec nesmí tvrdit datovou schránku. */
+    public function testFiledJmhzShowsTheChannelItActuallyWentThrough(): void
+    {
+        $row = $this->submissionRow(
+            agendaCode: JmhzSubmissionBridgeService::AGENDA_CODE,
+            latestSubmissionStatus: 'accepted',
+            obligationStatus: 'fulfilled',
+        );
+        $row['latest_submission']['channel'] = 'vrep_apep';
+
+        $item = $this->onlyItem($this->service(submissionRows: [$row]), 'submission');
+
+        self::assertStringContainsString('VREP', (string) $item['channel']['label']);
+        self::assertStringNotContainsString('datová schránka', (string) $item['channel']['label']);
+    }
+
+    /**
+     * Odeslaný přehled VZP: dřív u něj svítila věta „firma nemá nastavenou
+     * odesílací bránu ani datovou schránku", přestože zpráva právě odešla
+     * Mobilním klíčem. Odeslaný řádek čeká na doručení a o kanálu nepoučuje.
+     */
+    public function testDispatchedOverviewWaitsForDeliveryWithoutChannelAdvice(): void
+    {
+        $service = $this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW,
+                latestSubmissionStatus: 'submitted',
+                obligationStatus: 'submitted',
+            )],
+            outboxes: [31 => [
+                'id' => 4,
+                'dispatch_state' => 'sent',
+                'acceptance_state' => 'unknown',
+                'delivered_at' => null,
+                'receipt_document_id' => null,
+            ]],
+        );
+
+        $item = $this->onlyItem($service, 'submission');
+        self::assertSame('await', $item['action']['kind']);
+        self::assertSame('Čeká na doručení', $item['action']['label']);
+        self::assertNull($item['action']['reason']);
+        self::assertSame('datová schránka', $item['channel']['label']);
+        self::assertSame('', $item['channel']['note']);
+        self::assertSame(4, $item['dispatch']['outbox_id']);
+        self::assertSame(31, $item['submission_id']);
+        self::assertFalse($item['fulfilled_by_delivery']);
+        self::assertSame(1, $service->checklist(11, 'production', self::PERIOD)['summary']['await']);
+    }
+
+    /**
+     * Připravené podání odesílatelné frontou nese `dispatchable`, aby šlo
+     * odeslat přímo z přehledu; odeslané ani ELDP (aplikace ho neodesílá) ne.
+     */
+    public function testPreparedDispatchableSubmissionIsMarkedForSending(): void
+    {
+        $ready = $this->onlyItem($this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW,
+                latestSubmissionStatus: 'ready',
+            )],
+        ), 'submission');
+        self::assertTrue($ready['dispatchable']);
+
+        $sent = $this->onlyItem($this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW,
+                latestSubmissionStatus: 'submitted',
+            )],
+        ), 'submission');
+        self::assertFalse($sent['dispatchable']);
+
+        $eldp = $this->onlyItem($this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: EldpStatementService::AGENDA_CODE,
+                latestSubmissionStatus: 'ready',
+            )],
+        ), 'submission');
+        self::assertFalse($eldp['dispatchable']);
+    }
+
+    /**
+     * Stránka Podání má jedno období. Otevřené hromadné oznámení pojišťovně
+     * z jiného měsíce (osmidenní lhůta) se ukáže jako samostatný řádek,
+     * ne přes druhý výběr období.
+     */
+    public function testOpenHozFromAnotherMonthIsListedOutsidePeriod(): void
+    {
+        $hoz = $this->submissionRow(
+            agendaCode: HealthInsuranceSubmissionService::AGENDA_BULK_NOTIFICATION,
+            latestSubmissionStatus: null,
+        );
+        $hoz['id'] = 99;
+        $hoz['period_start'] = '2026-08-01';
+        $hoz['period_end'] = '2026-08-31';
+        $closed = $hoz;
+        $closed['id'] = 100;
+        $closed['status'] = 'fulfilled';
+
+        $result = $this->service(healthRows: [$hoz, $closed])->checklist(11, 'production', self::PERIOD);
+
+        $outside = array_values(array_filter($result['items'], static fn (array $item): bool => $item['outside_period']));
+        self::assertCount(1, $outside);
+        self::assertSame('submission:99', $outside[0]['key']);
+        self::assertSame('2026-08', $outside[0]['period']);
+    }
+
+    /** Bez nesplněného měsíce přehled navrhne předchozí měsíc. */
+    public function testSuggestedPeriodFallsBackToPreviousMonth(): void
+    {
+        $result = $this->service()->checklist(11, 'production', self::PERIOD);
+
+        self::assertSame(
+            (new \DateTimeImmutable('first day of previous month'))->format('Y-m'),
+            $result['suggested_period'],
+        );
+    }
+
+    /** Doručený přehled se splněnou povinností nese, že ho splnilo doručení. */
+    public function testDeliveredOverviewIsMarkedAsFulfilledByDelivery(): void
+    {
+        $service = $this->service(
+            submissionRows: [$this->submissionRow(
+                agendaCode: HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW,
+                latestSubmissionStatus: 'submitted',
+                obligationStatus: 'fulfilled',
+            )],
+            outboxes: [31 => [
+                'id' => 4,
+                'dispatch_state' => 'delivered',
+                'acceptance_state' => 'unknown',
+                'delivered_at' => '2026-08-25 10:00:00',
+                'receipt_document_id' => 9,
+            ]],
+        );
+
+        $item = $this->onlyItem($service, 'submission');
+        self::assertTrue($item['done']);
+        self::assertTrue($item['fulfilled_by_delivery']);
+        self::assertTrue($item['dispatch']['has_receipt']);
+    }
+
     /**
      * @param list<array<string,mixed>> $submissionRows
      * @param list<array<string,mixed>> $deadlineItems
@@ -532,12 +775,18 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
         array $deadlineItems = [],
         array $transport = ['automatic' => false, 'channel' => 'manual_upload', 'reason' => 'isds_transport_unavailable'],
         array $agendaDuties = [],
+        array $outboxes = [],
+        array $healthRows = [],
+        bool $signingProfile = false,
     ): PayrollMonthlyChecklistService {
         $submissions = $this->createStub(PayrollSubmissionRepository::class);
-        $submissions->method('listOverview')->willReturn([
-            'items' => $submissionRows,
-            'total' => count($submissionRows),
-        ]);
+        $submissions->method('listOverview')->willReturnCallback(
+            static fn (int $supplierId, string $environment, string $from, string $to, int $limit, int $offset, ?string $group): array
+                => $group === 'health'
+                    ? ['items' => $healthRows, 'total' => count($healthRows)]
+                    : ['items' => $submissionRows, 'total' => count($submissionRows)],
+        );
+        $submissions->method('dispatchOutboxesBySubmission')->willReturn($outboxes);
 
         $deadlines = $this->createStub(PayrollDeadlineOverviewService::class);
         $deadlines->method('itemsForWindow')->willReturn($deadlineItems);
@@ -570,7 +819,16 @@ final class PayrollMonthlyChecklistServiceTest extends TestCase
             new PayrollStatutoryAgendaCatalog(),
             $transportAvailability,
             $duties,
+            signingProfiles: $this->signingProfiles($signingProfile),
         );
+    }
+
+    private function signingProfiles(bool $present): PayrollSigningProfileRepository
+    {
+        $profiles = $this->createStub(PayrollSigningProfileRepository::class);
+        $profiles->method('find')->willReturn($present ? ['credential_id' => 1] : null);
+
+        return $profiles;
     }
 
     /** @return array<string,mixed> */

@@ -51,11 +51,20 @@ final class AiSuggestionAction
         $pdo->beginTransaction();
         try {
             if ($row['entity_type'] === 'purchase_invoice') {
-                $document = $pdo->prepare('SELECT status FROM purchase_invoices WHERE supplier_id=? AND id=? FOR UPDATE');
+                // Návrh se použije na koncept i na přijatý doklad, který ještě není zaúčtovaný
+                // (dotaz ze zaúčtovacího náhledu). Zaúčtovaný nebo stornovaný doklad už ne.
+                $document = $pdo->prepare(
+                    'SELECT pi.status,
+                            EXISTS(SELECT 1 FROM journal_entries je
+                                    WHERE je.supplier_id=pi.supplier_id AND je.source_type="purchase_invoice"
+                                      AND je.source_id=pi.id AND je.reversed_by IS NULL) posted
+                       FROM purchase_invoices pi WHERE pi.supplier_id=? AND pi.id=? FOR UPDATE'
+                );
                 $document->execute([$supplierId, (int) $row['entity_id']]);
-                if ($document->fetchColumn() !== 'draft') {
+                $state = $document->fetch(PDO::FETCH_ASSOC);
+                if (!is_array($state) || $state['status'] === 'cancelled' || (int) $state['posted'] === 1) {
                     $pdo->rollBack();
-                    return Json::error($response, 'document_locked', 'Návrh lze použít jen na rozpracovaný doklad.', 409);
+                    return Json::error($response, 'document_locked', 'Návrh lze použít jen na doklad, který ještě není zaúčtovaný.', 409);
                 }
                 $currentHash = $this->service->purchaseInputHash($supplierId, (int) $row['entity_id']);
                 if (!is_string($row['input_hash'] ?? null) || $currentHash === null
@@ -63,7 +72,6 @@ final class AiSuggestionAction
                     $pdo->rollBack();
                     try {
                         $this->service->invalidatePurchase($supplierId, (int) $row['entity_id']);
-                        $this->service->enqueuePurchase($supplierId, (int) $row['entity_id']);
                     } catch (\Throwable) {
                     }
                     return Json::error($response, 'document_changed', 'Doklad se od vytvoření návrhu změnil. Nechte návrh přepočítat.', 409);
@@ -115,13 +123,13 @@ final class AiSuggestionAction
     private function validPayload(int $supplierId, array $payload): bool
     {
         $debit = trim((string) ($payload['debit_account_code'] ?? ''));
-        if ($debit === '' || preg_match('/^(?:311|321|314|324|325|33|34|221|211)/', $debit) === 1) return false;
+        if ($debit === '' || \MyInvoice\Service\Accounting\SettlementAccounts::isSettlement($debit)) return false;
         $stmt = $this->db->pdo()->prepare('SELECT 1 FROM chart_of_accounts WHERE supplier_id=? AND account_code=? AND is_active=1');
         $stmt->execute([$supplierId, $debit]);
         if ($stmt->fetchColumn() === false) return false;
         if (array_key_exists('credit_account_code', $payload)) {
             $credit = trim((string) $payload['credit_account_code']);
-            if ($credit === '' || preg_match('/^(?:311|321|314|324|325|33|34|221|211)/', $credit) === 1) return false;
+            if ($credit === '' || \MyInvoice\Service\Accounting\SettlementAccounts::isSettlement($credit)) return false;
             $stmt->execute([$supplierId, $credit]);
             if ($stmt->fetchColumn() === false) return false;
         }

@@ -8,6 +8,11 @@ import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import { getCredential, isWebAuthnAvailable, webAuthnErrorKey } from '@/security/webauthn'
 import { ICONS, btnFilled, btnOutline, btnOutlineSm } from '@/components/ui/buttonStyles'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
+import { takeSsoStepUpProof } from '@/security/oidc'
+import { useSsoStepUp } from '@/composables/useSsoStepUp'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -25,9 +30,12 @@ const actionError = ref('')
 const drafts = reactive<Record<number, { purpose: DomainPurpose; primary: boolean }>>({})
 const canWrite = computed(() => auth.canWrite('settings.domains'))
 const mfaMethods = computed(() => auth.user?.mfa_methods || [])
-const canPasskey = computed(() => mfaMethods.value.includes('passkey') && isWebAuthnAvailable())
-const canTotp = computed(() => mfaMethods.value.includes('totp'))
+// Při vynucení silného poskytovatele potvrzuje aktivaci jen účet organizace.
+const { localFactorsAllowed } = useSsoEnforcement()
+const canPasskey = computed(() => localFactorsAllowed.value && mfaMethods.value.includes('passkey') && isWebAuthnAvailable())
+const canTotp = computed(() => localFactorsAllowed.value && mfaMethods.value.includes('totp'))
 const canonicalBaseUrl = computed(() => auth.domainContext?.canonical_base_url || '')
+const ssoAvailable = useSsoStepUp('domain.activate').available
 
 async function load() {
   loading.value = true
@@ -41,7 +49,18 @@ async function load() {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  // Návrat z ověření přes Microsoft: aktivace téže domény se dokončí rovnou.
+  for (const domain of domains.value) {
+    const proof = takeSsoStepUpProof(`domain.activate:${domain.id}`)
+    if (proof) {
+      openActivation(domain)
+      await activateWithProof(domain, proof)
+      return
+    }
+  }
+})
 watch(() => suppliers.currentSupplierId, load)
 
 async function createDomain() {
@@ -149,6 +168,19 @@ async function activateWithTotp() {
   }
 }
 
+async function activateWithProof(domain: SupplierDomain, proof: string) {
+  busy.value = domain.id
+  try {
+    replace(await domainsApi.activate(domain.id, proof, draftFor(domain).primary))
+    activation.value = null
+    toast.success(t('domains.activated'))
+  } catch (e: any) {
+    actionError.value = e?.response?.data?.error?.message || t('domains.activate_failed')
+  } finally {
+    busy.value = null
+  }
+}
+
 async function disable(domain: SupplierDomain) {
   if (!confirm(t('domains.disable_confirm', { hostname: domain.hostname }))) return
   busy.value = domain.id
@@ -158,7 +190,7 @@ async function disable(domain: SupplierDomain) {
     toast.success(t('domains.disabled'))
     if (window.location.hostname.toLowerCase() === domain.hostname.toLowerCase()) {
       const canonical = auth.domainContext?.canonical_login_url
-      if (canonical) window.location.assign(new URL('/admin/settings?tab=company', canonical).toString())
+      if (canonical) navigateFullPage(new URL('/admin/settings?tab=company', canonical))
     }
   } catch (e: any) {
     actionError.value = e?.response?.data?.error?.message || t('common.error')
@@ -314,7 +346,10 @@ function statusClass(status: SupplierDomain['status']): string {
         </div>
         <button type="button" :class="btnOutline('neutral')" @click="activation = null"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>{{ t('common.cancel') }}</button>
       </div>
-      <p v-if="!canPasskey && !canTotp" class="mt-3 text-sm text-warning-700">{{ t('domains.activate_no_mfa') }}</p>
+      <SsoStepUpOption :key="activation.id" class="mt-3" :operation="`domain.activate:${activation.id}`"
+        :disabled="busy === activation.id"
+        @verified="(proof: string) => { if (activation) void activateWithProof(activation, proof) }" />
+      <p v-if="localFactorsAllowed && !canPasskey && !canTotp && !ssoAvailable" class="mt-3 text-sm text-warning-700">{{ t('domains.activate_no_mfa') }}</p>
     </div>
   </section>
 </template>

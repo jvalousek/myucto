@@ -34,7 +34,43 @@ final readonly class JmhzProtocolParser
     private const QUALIFIER_ACCEPTED = 'response';
     private const QUALIFIER_REJECTED = 'error';
 
-    private const CLASSES = ['CSSZ_JMHZ', 'CSSZ_REGZEC', 'CSSZ_PREZEC'];
+    private const CLASSES = [
+        'CSSZ_JMHZ',
+        'CSSZ_REGZEC',
+        'CSSZ_PREZEC',
+        'CSSZ_NEM_PRI',
+        'CSSZ_OZUSPOJ',
+    ];
+
+    /**
+     * Registrační protokoly mají jiný tvar než protokol JMHZ, viz
+     * {@see parseRegistrationSubmission()}. Klíčem je `Class`, hodnotou jediný
+     * doložený `Item/@subtype` téže agendy.
+     */
+    private const REGISTRATION_SUBTYPES = [
+        // REGZEC27 = verze 2027 pro události od 1. 1. 2027 (JmhzSpecVersion).
+        // Tvar protokolu 2027 zatím doložený není; přijme se jen tentýž tvar
+        // s ročníkem 2027 a jeden protokol nesmí ročníky míchat.
+        'CSSZ_REGZEC' => ['REGZEC25', 'REGZEC27'],
+        'CSSZ_PREZEC' => ['PREZEC26'],
+    ];
+
+    /**
+     * Podání jednoho formuláře (NEMPRI25 a HZUPN20 pod `CSSZ_NEM_PRI`,
+     * OZUSPOJ23 pod `CSSZ_OZUSPOJ`), viz {@see parseCsszFormSubmission()}.
+     * Klíčem je `Class`, hodnotou doložené `Item/@subtype` téže třídy.
+     */
+    private const CSSZ_FORM_SUBTYPES = [
+        'CSSZ_NEM_PRI' => ['NEMPRI25', 'HZUPN20'],
+        'CSSZ_OZUSPOJ' => ['OZUSPOJ23'],
+    ];
+
+    /**
+     * Protokol k podání jednoho formuláře, který neodpovídá doloženému tvaru.
+     * Odpověď se nesmí vyložit podle JMHZ ani zahodit: parser ji pojmenuje
+     * tímhle kódem a transport ji uloží k ručnímu vyřízení.
+     */
+    public const UNDOCUMENTED_SHAPE_CODE = 'jmhz_protocol_shape_undocumented';
     private const ERROR_KINDS = ['prijem', 'zpracovani'];
     private const PART_SCOPES = [
         'global' => JmhzProtocolPartKind::General,
@@ -115,12 +151,40 @@ final readonly class JmhzProtocolParser
         $correlation = trim(
             $this->text($xpath, "//g:Header/g:MessageDetails/g:CorrelationID"),
         );
-
         $result = $xpath->query("//*[local-name()='ProcessingResult']")->item(0);
+        if (isset(self::CSSZ_FORM_SUBTYPES[$class])) {
+            try {
+                if (!$result instanceof DOMElement) {
+                    throw new JmhzTransportException(
+                        'jmhz_protocol_unreadable',
+                        'Protokol neobsahuje element ProcessingResult.',
+                    );
+                }
+
+                return $this->parseCsszFormSubmission($result, $class, $qualifier, $correlation);
+            } catch (JmhzTransportException $exception) {
+                throw new JmhzTransportException(
+                    self::UNDOCUMENTED_SHAPE_CODE,
+                    'ČSSZ vrátila protokol k podání ' . $class . ', který neodpovídá'
+                        . ' doloženému tvaru (' . $exception->getMessage() . ').'
+                        . ' Aplikace ho uloží k podání a výsledek zpracování'
+                        . ' zapište podle protokolu ručně.',
+                );
+            }
+        }
+
         if (!$result instanceof DOMElement) {
             throw new JmhzTransportException(
                 'jmhz_protocol_unreadable',
                 'Protokol z dílčího podání neobsahuje element ProcessingResult.',
+            );
+        }
+        if (isset(self::REGISTRATION_SUBTYPES[$class])) {
+            return $this->parseRegistrationSubmission(
+                $result,
+                $class,
+                $qualifier,
+                $correlation,
             );
         }
         $outcome = $this->assertOutcome($result->getAttribute('result'));
@@ -205,6 +269,418 @@ final readonly class JmhzProtocolParser
         }
 
         return $parts;
+    }
+
+    /**
+     * Protokol k registraci zaměstnance (PREZEC, REGZEC).
+     *
+     * Zdroj tvaru: MPSV „Interpretace protokolů pro JMHZ — REGZEC" v1.0
+     * (10/2025, `private/normy/zdroje/prezec26/doplnkove/protokoly_regzec_v1.0`)
+     * a protokoly zkušebních podání do testovacího prostředí ČSSZ z 8. 10. 2026.
+     * Od protokolu JMHZ se liší ve čtyřech věcech a podle JMHZ se číst nesmí:
+     *
+     * 1. `Item/@subtype` nese název formuláře (`REGZEC25`, `PREZEC26`), ne
+     *    `FORM`/`SOUHRN`/`PVPOJ`.
+     * 2. `Item/@sqnr` je pořadí věty v podání (atribut `employee/@sqnr`), ne
+     *    GUID formuláře. GUID nese jen PREZEC, a to v `identifier`.
+     * 3. `identifier` má tvar „RČ;IKMPSV;IDPPV" u REGZEC akce 1, „RČ" u ostatních
+     *    akcí REGZEC a „RČ;GUID" u PREZEC; každá část smí být prázdná.
+     * 4. Chybové kódy nejsou kontroly katalogu MH (např. `103901602` post DIS
+     *    validace evidence ČSSZ, `604`, `306`); `errNum` položky je někdy jen
+     *    poslední trojčíslí kódu z textu a `errNumber` souhrnu číslo chyby
+     *    GovTalk. O stavu podání kódy nerozhodují — rozhoduje `result`.
+     *
+     * Výklad stavu je stejný jako u JMHZ s jedním balíkem (obecná kontrola
+     * zamítá celé podání, všechny formuláře chybné zamítají celé podání, jinak
+     * částečné přijetí). Zamítnuté podání se podle Interpretace posílá znovu
+     * celé, takže u něj se nepřijatým vede i formulář s `result="OK"`.
+     */
+    private function parseRegistrationSubmission(
+        DOMElement $result,
+        string $class,
+        string $qualifier,
+        string $correlation,
+    ): JmhzProtocolReport {
+        $outcome = $this->assertOutcome($result->getAttribute('result'));
+        $errors = $this->parseRegistrationErrors(
+            $result->getAttribute('errMsg'),
+            $result->getAttribute('errNumber'),
+            false,
+        );
+        $subtypes = self::REGISTRATION_SUBTYPES[$class];
+        $subtype = null;
+        $parts = [];
+        $sequences = [];
+        foreach ($result->getElementsByTagName('Item') as $item) {
+            $itemSubtype = trim($item->getAttribute('subtype'));
+            if (!in_array($itemSubtype, $subtypes, true)
+                || ($subtype !== null && $subtype !== $itemSubtype)
+            ) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_part_unknown',
+                    'Část registračního protokolu nemá doložený druh `'
+                        . implode('`/`', $subtypes) . '`.',
+                );
+            }
+            $subtype = $itemSubtype;
+            $itemOutcome = $this->assertOutcome($item->getAttribute('result'));
+            $sequence = trim($item->getAttribute('sqnr'));
+            $itemErrors = $this->parseRegistrationErrors(
+                $item->getAttribute('errMsg'),
+                $item->getAttribute('errNum'),
+                true,
+            );
+            $status = $itemOutcome === 'OK'
+                ? JmhzSubmissionStatus::ProcessedAndComplete
+                : JmhzSubmissionStatus::Rejected;
+            if ($sequence === '') {
+                $parts[] = new JmhzProtocolPart(
+                    JmhzProtocolPartKind::General,
+                    $status,
+                    null,
+                    null,
+                    null,
+                    $itemErrors,
+                );
+                continue;
+            }
+            if (preg_match('/^[1-9][0-9]{0,3}$/D', $sequence) !== 1
+                || isset($sequences[$sequence])
+            ) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_form_unidentified',
+                    'Formulář registračního protokolu nemá jednoznačné pořadové číslo.',
+                );
+            }
+            $sequences[$sequence] = true;
+            [$personReference, $employmentReference, $formGuid] =
+                $this->registrationIdentifier($class, $item->getAttribute('identifier'));
+            if ($formGuid === null && $class === 'CSSZ_PREZEC' && $itemOutcome === 'OK') {
+                // Na GUID přijaté P1 se odkazuje ukončení P2. Odvozený klíč
+                // by P2 poslal s referencí, kterou ČSSZ nezná.
+                throw new JmhzTransportException(
+                    'jmhz_protocol_form_unidentified',
+                    'Přijatý formulář PREZEC v protokolu neuvádí GUID formuláře.',
+                );
+            }
+            $parts[] = new JmhzProtocolPart(
+                JmhzProtocolPartKind::Form,
+                $status,
+                $formGuid ?? self::registrationFormKey($class, $correlation, $sequence),
+                $personReference,
+                $employmentReference,
+                $itemErrors,
+            );
+        }
+        $status = $this->derivePartialStatus(
+            $outcome,
+            $parts,
+            1,
+            $this->intAttribute($result, 'countWar'),
+        );
+        $rejected = $status === JmhzSubmissionStatus::Rejected;
+        if (($qualifier === self::QUALIFIER_REJECTED) !== $rejected) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_qualifier_conflict',
+                'Obálka registračního protokolu hlásí jiný výsledek než ProcessingResult.',
+            );
+        }
+        $formStatuses = [];
+        foreach ($parts as $index => $part) {
+            if ($part->kind !== JmhzProtocolPartKind::Form || $part->formGuid === null) {
+                continue;
+            }
+            if ($rejected && $part->status !== JmhzSubmissionStatus::Rejected) {
+                $part = new JmhzProtocolPart(
+                    $part->kind,
+                    JmhzSubmissionStatus::Rejected,
+                    $part->formGuid,
+                    $part->ikMpsv,
+                    $part->idPpv,
+                    $part->errors,
+                );
+                $parts[$index] = $part;
+            }
+            $formStatuses[$part->formGuid] = $part->status;
+        }
+
+        return new JmhzProtocolReport(
+            JmhzProtocolKind::PartialSubmission,
+            $class,
+            $status,
+            $this->correlationReference($correlation),
+            array_values($parts),
+            $errors,
+            $formStatuses,
+        );
+    }
+
+    /**
+     * @return array{0:?string,1:?string,2:?string} IK MPSV, ID PPV, GUID formuláře
+     */
+    private function registrationIdentifier(string $class, string $identifier): array
+    {
+        $trimmed = trim($identifier);
+        if ($trimmed === '') {
+            return [null, null, null];
+        }
+        $pieces = array_map('trim', explode(';', $trimmed));
+        $expected = $class === 'CSSZ_PREZEC' ? [1, 2] : [1, 3];
+        if (!in_array(count($pieces), $expected, true)) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_identifier_unreadable',
+                'Atribut `identifier` registračního protokolu nemá doložený tvar.',
+            );
+        }
+        // Rodné číslo na prvním místě se nikam nepřebírá: osobu podání
+        // identifikuje už zmrazená věta a protokol ho jen zopakuje.
+        if ($class === 'CSSZ_PREZEC') {
+            return [null, null, $this->formGuid($pieces[1] ?? '')];
+        }
+        $person = ($pieces[1] ?? '') === '' ? null : $pieces[1];
+        $employment = ($pieces[2] ?? '') === '' ? null : $pieces[2];
+        foreach ([$person, $employment] as $reference) {
+            if ($reference !== null && preg_match('/^[0-9]{1,32}$/D', $reference) !== 1) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_identifier_unreadable',
+                    'OIČ nebo ID PPV v registračním protokolu nemá tvar čísla.',
+                );
+            }
+        }
+
+        return [$person, $employment, null];
+    }
+
+    /**
+     * Klíč výsledku formuláře, když ho ČSSZ nevrací (REGZEC nemá GUID věty
+     * a protokol páruje formulář jen pořadím). Je deterministický, takže
+     * opakované načtení téhož protokolu vede na tentýž klíč; tvar GUID
+     * (verze 8, RFC 9562) drží jen kvůli úložišti výsledků formulářů.
+     */
+    private static function registrationFormKey(
+        string $class,
+        string $correlation,
+        string $sequence,
+    ): string {
+        $hex = substr(hash('sha256', "cssz-registration-form:{$class}:{$correlation}:{$sequence}"), 0, 32);
+        $hex[12] = '8';
+        $hex[16] = '89ab'[hexdec($hex[16]) % 4];
+
+        return strtoupper(sprintf(
+            '%s-%s-%s-%s-%s',
+            substr($hex, 0, 8),
+            substr($hex, 8, 4),
+            substr($hex, 12, 4),
+            substr($hex, 16, 4),
+            substr($hex, 20, 12),
+        ));
+    }
+
+    /**
+     * Protokol k podání jednoho formuláře: NEMPRI25 a HZUPN20 (`CSSZ_NEM_PRI`),
+     * OZUSPOJ23 (`CSSZ_OZUSPOJ`).
+     *
+     * Zdroj tvaru: protokoly zkušebních podání do testovacího prostředí ČSSZ
+     * z 8. 10. 2026 (kolo 2). Tvar je registrační protokol s jediným
+     * formulářem:
+     *
+     * 1. `Item/@subtype` nese název formuláře; obecná položka má prázdné `sqnr`,
+     *    formulář pořadí věty (OZUSPOJ23 ho čísluje od nuly).
+     * 2. `identifier` formuláře je rodné číslo; nikam se nepřebírá, osobu podání
+     *    identifikuje zmrazená věta. GUID formuláře protokol nenese, takže se
+     *    výsledek formuláře neukládá zvlášť — podání má formulář jediný.
+     * 3. Chyba komunikace (třeba 103 „pověření k e-službě není zaznamenáno
+     *    v registru podávajících") podání vůbec nezpracuje: `ProcessingResult`
+     *    nese kód v `errNumber` a holý text v `errMsg` a jediná položka je
+     *    celá prázdná.
+     *
+     * Výklad stavu je stejný jako u registrace s jedním formulářem; částečné
+     * přijetí u jediného formuláře nastat nemůže, a když z protokolu vyjde,
+     * protokol si odporuje. Cokoli mimo tenhle tvar volající pojmenuje jako
+     * nedoložený tvar a podání jde k ručnímu vyřízení.
+     */
+    private function parseCsszFormSubmission(
+        DOMElement $result,
+        string $class,
+        string $qualifier,
+        string $correlation,
+    ): JmhzProtocolReport {
+        $outcome = $this->assertOutcome($result->getAttribute('result'));
+        $errors = $this->parseRegistrationErrors(
+            $result->getAttribute('errMsg'),
+            $result->getAttribute('errNumber'),
+            false,
+        );
+        $subtypes = self::CSSZ_FORM_SUBTYPES[$class];
+        $subtype = null;
+        $formSeen = false;
+        $parts = [];
+        foreach ($result->getElementsByTagName('Item') as $item) {
+            $itemSubtype = trim($item->getAttribute('subtype'));
+            $sequence = trim($item->getAttribute('sqnr'));
+            if ($itemSubtype === ''
+                && $sequence === ''
+                && trim($item->getAttribute('result')) === ''
+                && trim($item->getAttribute('identifier')) === ''
+                && trim($item->getAttribute('errMsg')) === ''
+            ) {
+                if ($outcome !== 'ERROR') {
+                    throw new JmhzTransportException(
+                        'jmhz_protocol_part_unknown',
+                        'Přijatý protokol obsahuje prázdnou položku.',
+                    );
+                }
+                continue;
+            }
+            if (!in_array($itemSubtype, $subtypes, true)
+                || ($subtype !== null && $subtype !== $itemSubtype)
+            ) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_part_unknown',
+                    'Položka protokolu nemá doložený druh formuláře.',
+                );
+            }
+            $subtype = $itemSubtype;
+            $status = $this->assertOutcome($item->getAttribute('result')) === 'OK'
+                ? JmhzSubmissionStatus::ProcessedAndComplete
+                : JmhzSubmissionStatus::Rejected;
+            $itemErrors = $this->parseRegistrationErrors(
+                $item->getAttribute('errMsg'),
+                $item->getAttribute('errNum'),
+                true,
+            );
+            if ($sequence === '') {
+                $parts[] = new JmhzProtocolPart(
+                    JmhzProtocolPartKind::General,
+                    $status,
+                    null,
+                    null,
+                    null,
+                    $itemErrors,
+                );
+                continue;
+            }
+            if (preg_match('/^[0-9]{1,4}$/D', $sequence) !== 1 || $formSeen) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_form_unidentified',
+                    'Protokol nemá právě jeden formulář s pořadovým číslem.',
+                );
+            }
+            $formSeen = true;
+            $parts[] = new JmhzProtocolPart(
+                JmhzProtocolPartKind::Form,
+                $status,
+                null,
+                null,
+                null,
+                $itemErrors,
+            );
+        }
+        if ($outcome === 'OK' && !$formSeen) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_form_unidentified',
+                'Přijatý protokol neuvádí výsledek formuláře.',
+            );
+        }
+        $status = $this->derivePartialStatus(
+            $outcome,
+            $parts,
+            1,
+            $this->intAttribute($result, 'countWar'),
+        );
+        if ($status === JmhzSubmissionStatus::PartiallyAccepted) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_outcome_conflict',
+                'Protokol hlásí chybu, ale jeho jediný formulář je přijatý.',
+            );
+        }
+        if (($qualifier === self::QUALIFIER_REJECTED) !== ($status === JmhzSubmissionStatus::Rejected)) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_qualifier_conflict',
+                'Obálka protokolu hlásí jiný výsledek než ProcessingResult.',
+            );
+        }
+
+        return new JmhzProtocolReport(
+            JmhzProtocolKind::PartialSubmission,
+            $class,
+            $status,
+            $this->correlationReference($correlation),
+            $parts,
+            $errors,
+            [],
+        );
+    }
+
+    /**
+     * Chyby registračního protokolu. Text bývá „PREFIX: kód - popis" (víc
+     * chyb oddělených středníkem) i holý popis s kódem jen v `errNum`.
+     * Stejně je píší i protokoly k podání jednoho formuláře.
+     *
+     * @return list<JmhzProtocolError>
+     */
+    private function parseRegistrationErrors(
+        string $message,
+        string $declaredCode,
+        bool $checkDeclared,
+    ): array {
+        $normalized = trim($message);
+        if ($normalized === '') {
+            return [];
+        }
+        $declared = trim($declaredCode);
+        $normalized = preg_replace('/^[A-Za-z0-9_]+:\s*/', '', $normalized) ?? $normalized;
+        if (preg_match('/^[0-9]+\s*-\s*/', $normalized) !== 1) {
+            if (preg_match('/^[1-9][0-9]{0,9}$/D', $declared) !== 1) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_error_message_unreadable',
+                    self::unreadableMessage($message),
+                );
+            }
+
+            return [JmhzProtocolError::fromRegistrationCode((int) $declared, $normalized)];
+        }
+        $errors = [];
+        foreach (preg_split('/;\s*(?=[0-9]+\s*-\s*)/u', $normalized) ?: [] as $segment) {
+            $segment = trim($segment);
+            if ($segment === '') {
+                continue;
+            }
+            if (preg_match('/^([0-9]+)\s*-\s*(.*)$/us', $segment, $matches) !== 1
+                || (int) $matches[1] <= 0
+            ) {
+                throw new JmhzTransportException(
+                    'jmhz_protocol_error_message_unreadable',
+                    self::unreadableMessage($message),
+                );
+            }
+            $errors[] = JmhzProtocolError::fromRegistrationCode(
+                (int) $matches[1],
+                rtrim(trim($matches[2]), ';'),
+            );
+        }
+        if ($errors === []) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_error_message_unreadable',
+                self::unreadableMessage($message),
+            );
+        }
+        // Položka nese v `errNum` celý kód, nebo jen jeho poslední trojčíslí
+        // (103901602 → 602). Jiné číslo znamená, že text a kód si odporují.
+        $first = $errors[0]->code;
+        if ($checkDeclared
+            && $declared !== ''
+            && $declared !== '0'
+            && (int) $declared !== $first
+            && (int) $declared !== $first % 1000
+        ) {
+            throw new JmhzTransportException(
+                'jmhz_protocol_error_code_conflict',
+                'Deklarovaný kód první chyby neodpovídá chybové hlášce.',
+            );
+        }
+
+        return $errors;
     }
 
     /**

@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { payrollQueryId } from '@/pages/payroll/payrollAgendaLinks'
 import {
   deductionAgreementKinds,
+  deductionJmhzTargets,
+  deductionLegalBases,
+  defaultDeductionJmhzTarget,
   deductionPriorityCeiling,
   deductionPriorityFloor,
   payrollDeductionsApi,
@@ -13,6 +17,8 @@ import {
   type DeductionAgreementKind,
   type DeductionAgreementStatus,
   type DeductionAgreementSummary,
+  type DeductionJmhzTarget,
+  type DeductionLegalBasis,
 } from '@/api/payrollDeductions'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import { btnFilled, btnOutline, btnOutlineSm, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
@@ -67,6 +73,20 @@ const COLUMNS: ColumnDef[] = [
   { key: 'actions', labelKey: 'common.detail', required: true },
 ]
 const tbl = useTablePrefs('payroll-deduction-agreements', COLUMNS)
+const detailColspan = computed(() => COLUMNS.filter(column => tbl.isVisible(column.key)).length)
+/*
+ * Detail patří pod rozkliknutý řádek, ne za celou stránkovanou tabulku — jinak
+ * se u řádku uprostřed seznamu otevře pod ohybem stránky. Panel existuje jen
+ * jednou (slouží i formuláři nové dohody), takže se přenáší do hostitele toho
+ * rozvržení, které je zrovna vidět; bez hostitele (zakládání) zůstává na místě.
+ * Práh 768 px = Tailwind `md`.
+ */
+const desktopLayout = useMediaQuery('(min-width: 768px)')
+const desktopDetailHost = ref<HTMLElement[]>([])
+const mobileDetailHost = ref<HTMLElement[]>([])
+const detailHost = computed<HTMLElement | null>(
+  () => (desktopLayout.value ? desktopDetailHost.value[0] : mobileDetailHost.value[0]) ?? null,
+)
 
 const today = appIsoDate()
 
@@ -74,12 +94,14 @@ interface AgreementForm {
   employee_id: number | null
   title: string
   deduction_kind: DeductionAgreementKind
+  legal_basis: DeductionLegalBasis
   priority_no: number
   amount_mode: 'amount' | 'percentage'
   amount_czk: string
   percent: string
   base_czk: string
   limit_czk: string
+  taken_over_czk: string
   valid_from: string
   valid_to: string
   delivered_on: string
@@ -87,6 +109,9 @@ interface AgreementForm {
   note: string
   effective_from: string
   activate_now: boolean
+  /** Věřitel srážky pro JMHZ 10349; prázdné = nerozhodnuto. */
+  jmhz_creditor: '' | 'employer' | 'third_party'
+  jmhz_target: DeductionJmhzTarget | ''
 }
 
 function emptyForm(): AgreementForm {
@@ -94,12 +119,14 @@ function emptyForm(): AgreementForm {
     employee_id: employeeFilter.value,
     title: '',
     deduction_kind: 'meal',
+    legal_basis: 'agreement',
     priority_no: 100,
     amount_mode: 'amount',
     amount_czk: '',
     percent: '',
     base_czk: '',
     limit_czk: '',
+    taken_over_czk: '',
     valid_from: today,
     valid_to: '',
     delivered_on: '',
@@ -107,9 +134,28 @@ function emptyForm(): AgreementForm {
     note: '',
     effective_from: today,
     activate_now: true,
+    jmhz_creditor: '',
+    jmhz_target: '',
   }
 }
 const form = ref<AgreementForm>(emptyForm())
+
+/*
+ * Srážka ze zákona (§ 147 odst. 1 písm. c) až e) ZP) se provádí bez dohody;
+ * pořadí jí dává den ZAHÁJENÍ srážek, proto je povinný. Náhradu škody ze
+ * zákona srážet nelze (§ 147 odst. 3 ZP), takže ten druh se nenabízí.
+ */
+const statutory = computed(() => form.value.legal_basis !== 'agreement')
+const availableKinds = computed<DeductionAgreementKind[]>(() =>
+  statutory.value ? deductionAgreementKinds.filter(kind => kind !== 'damage') : deductionAgreementKinds)
+/** Změna titulu uživatelem (ne načtení dohody) předvyplní druh a den zahájení. */
+function legalBasisChanged() {
+  const basis = form.value.legal_basis
+  if (basis === 'agreement') return
+  // Písm. c) a d) jsou zálohy, písm. e) náhrada mzdy.
+  form.value.deduction_kind = basis === 'zp_147_1_e' ? 'other' : 'advance'
+  if (form.value.delivered_on === '') form.value.delivered_on = form.value.valid_from
+}
 
 function percent(basisPoints: number | null): string {
   if (basisPoints === null) return '—'
@@ -220,6 +266,10 @@ const saveBlockedReason = computed<string | null>(() => {
     return t('payroll.deductions.validation.employee')
   }
   if (form.value.title.trim() === '') return t('payroll.deductions.validation.title')
+  if (statutory.value && form.value.delivered_on === '') return t('payroll.deductions.validation.started_on')
+  if (!statutory.value && form.value.jmhz_creditor === 'employer' && form.value.jmhz_target === '') {
+    return t('payroll.deductions.validation.jmhz_target')
+  }
   return null
 })
 
@@ -247,12 +297,14 @@ function fillForm(item: DeductionAgreementDetail) {
     employee_id: item.employee_id,
     title: item.title,
     deduction_kind: item.deduction_kind,
+    legal_basis: item.legal_basis ?? 'agreement',
     priority_no: item.priority_no,
     amount_mode: item.basis_points === null ? 'amount' : 'percentage',
     amount_czk: fromMinor(item.requested_minor),
     percent: item.basis_points === null ? '' : String(item.basis_points / 100),
     base_czk: fromMinor(item.basis_amount_minor),
     limit_czk: fromMinor(item.total_limit_minor),
+    taken_over_czk: item.taken_over_withheld_minor ? fromMinor(item.taken_over_withheld_minor) : '',
     valid_from: item.valid_from,
     valid_to: item.valid_to ?? '',
     delivered_on: item.delivered_on ?? '',
@@ -260,6 +312,37 @@ function fillForm(item: DeductionAgreementDetail) {
     note: item.note ?? '',
     effective_from: today,
     activate_now: item.status === 'active',
+    jmhz_creditor: item.creditor_is_employer === true
+      ? 'employer'
+      : item.creditor_is_employer === false ? 'third_party' : '',
+    jmhz_target: item.jmhz_target ?? '',
+  }
+}
+
+/** Volba „věřitelem je zaměstnavatel" předvyplní zařazení podle titulu srážky. */
+function jmhzCreditorChanged() {
+  if (form.value.jmhz_creditor !== 'employer') {
+    form.value.jmhz_target = ''
+    return
+  }
+  if (form.value.jmhz_target === '') {
+    form.value.jmhz_target = defaultDeductionJmhzTarget(form.value.deduction_kind) ?? ''
+  }
+}
+
+/**
+ * Věřitel a zařazení pro JMHZ (10349 až 10353). Srážka ze zákona je nemá,
+ * server je u ní sám vynuluje; u dohody se posílají vždy, i nerozhodnuté.
+ */
+function jmhzClassificationPayload() {
+  if (statutory.value) return {}
+  return {
+    creditor_is_employer: form.value.jmhz_creditor === ''
+      ? null
+      : form.value.jmhz_creditor === 'employer',
+    jmhz_target: form.value.jmhz_creditor === 'employer' && form.value.jmhz_target !== ''
+      ? form.value.jmhz_target
+      : null,
   }
 }
 
@@ -284,25 +367,34 @@ async function openDetail(item: DeductionAgreementSummary) {
   }
 }
 
+const formSection = ref<HTMLElement | null>(null)
+
 function startCreate() {
   expandedId.value = null
   detail.value = null
   formError.value = ''
   form.value = emptyForm()
   creating.value = true
+  // Formulář nové dohody stojí pod seznamem, a ten může mít i dvacet řádků: bez posunutí
+  // se otevře pod ohybem a vypadá to, jako by tlačítko nic neudělalo. Detail řádku tenhle
+  // problém nemá, ten se kreslí rovnou u svého řádku.
+  void nextTick(() => formSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
 }
 
 function payloadFromForm() {
   const base = {
     title: form.value.title.trim(),
     deduction_kind: form.value.deduction_kind,
+    legal_basis: form.value.legal_basis,
     priority_no: Number(form.value.priority_no),
     total_limit_minor: toMinor(form.value.limit_czk, false),
+    taken_over_withheld_minor: toMinor(form.value.taken_over_czk, false) ?? 0,
     valid_from: form.value.valid_from,
     valid_to: form.value.valid_to || null,
     delivered_on: form.value.delivered_on || null,
     recipient_reference: form.value.recipient_reference.trim() || null,
     note: form.value.note.trim() || null,
+    ...jmhzClassificationPayload(),
   }
   if (form.value.amount_mode === 'percentage') {
     return {
@@ -469,7 +561,7 @@ onMounted(load)
             <DensityToggle class="hidden md:block" :ctrl="tbl" />
           </div>
           <div class="overflow-x-auto">
-          <table class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
+          <table v-column-labels="tbl" class="min-w-full divide-y divide-neutral-200 text-sm" :class="tbl.densityClass.value">
             <thead>
               <tr class="text-left text-xs uppercase tracking-wide text-neutral-500">
                 <th v-if="tbl.isVisible('employee')" class="px-4 py-3">{{ t('payroll.deductions.employee') }}</th>
@@ -484,11 +576,14 @@ onMounted(load)
               </tr>
             </thead>
             <tbody class="divide-y divide-neutral-100">
-              <tr v-for="item in agreements" :key="item.id" :class="expandedId === item.id ? 'bg-payroll-50/50' : ''">
+              <template v-for="item in agreements" :key="item.id">
+              <tr :class="expandedId === item.id ? 'bg-payroll-50/50' : ''">
                 <td v-if="tbl.isVisible('employee')" class="px-4 py-3 font-medium text-neutral-900">{{ item.full_name }}</td>
                 <td v-if="tbl.isVisible('title')" class="px-4 py-3">
                   {{ item.title }}
                   <span class="ml-1 text-xs text-neutral-500">{{ t(`payroll.deductions.kinds.${item.deduction_kind}`) }}</span>
+                  <span v-if="item.legal_basis && item.legal_basis !== 'agreement'" class="ml-1 rounded-full bg-warning-50 px-2 py-0.5 text-xs text-warning-700" :data-test="`deduction-statutory-${item.id}`">{{ t(`payroll.deductions.legal_basis_short.${item.legal_basis}`) }}</span>
+                  <span v-if="item.jmhz_target" class="ml-1 rounded-full bg-payroll-50 px-2 py-0.5 text-xs text-payroll-600" :data-test="`deduction-jmhz-target-${item.id}`">{{ t('payroll.deductions.jmhz_target_badge', { attribute: item.jmhz_target }) }}</span>
                 </td>
                 <td v-if="tbl.isVisible('status')" class="px-4 py-3">
                   <span class="rounded-full px-2 py-1 text-xs font-medium" :class="statusClass(item.status)">
@@ -510,6 +605,12 @@ onMounted(load)
                   </button>
                 </td>
               </tr>
+              <tr v-if="expandedId === item.id">
+                <td :colspan="detailColspan" class="bg-neutral-50 px-4 py-4">
+                  <div ref="desktopDetailHost" />
+                </td>
+              </tr>
+              </template>
             </tbody>
           </table>
           </div>
@@ -522,7 +623,10 @@ onMounted(load)
                 {{ t(`payroll.deductions.status.${item.status}`) }}
               </span>
             </div>
-            <p class="mt-1 break-words text-sm text-neutral-500">{{ item.full_name }}</p>
+            <p class="mt-1 break-words text-sm text-neutral-500">
+              {{ item.full_name }}
+              <span v-if="item.legal_basis && item.legal_basis !== 'agreement'" class="ml-1 rounded-full bg-warning-50 px-2 py-0.5 text-xs text-warning-700">{{ t(`payroll.deductions.legal_basis_short.${item.legal_basis}`) }}</span>
+            </p>
             <dl class="mt-3 grid grid-cols-2 gap-3 text-sm">
               <div>
                 <dt class="text-xs text-neutral-500">{{ t('payroll.deductions.requested') }}</dt>
@@ -549,6 +653,7 @@ onMounted(load)
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>
               {{ t(expandedId === item.id ? 'common.close' : 'common.detail') }}
             </button>
+            <div v-if="expandedId === item.id" ref="mobileDetailHost" class="-mx-4 -mb-4 mt-4 border-t border-neutral-200 bg-neutral-50 px-4 py-4" />
           </article>
         </div>
       </template>
@@ -563,7 +668,8 @@ onMounted(load)
       />
     </section>
 
-    <section v-if="creating || detail" data-test="deduction-detail-panel" class="rounded-xl border border-neutral-200 bg-neutral-50 p-4 shadow-sm sm:p-6">
+    <Teleport v-if="creating || detail" :to="detailHost" :disabled="!detailHost || creating">
+    <section ref="formSection" data-test="deduction-detail-panel" :class="detailHost && !creating ? 'text-left' : 'rounded-xl border border-neutral-200 bg-neutral-50 p-4 shadow-sm sm:p-6'">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="min-w-0">
           <h2 class="text-lg font-semibold text-neutral-900">
@@ -596,9 +702,22 @@ onMounted(load)
               <input v-model="form.title" required maxlength="190" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm">
             </label>
             <label class="text-xs font-medium text-neutral-600">
+              {{ t('payroll.deductions.legal_basis_label') }}
+              <select
+                v-model="form.legal_basis"
+                data-test="deduction-legal-basis"
+                :disabled="!!detail && detail.withheld_total_minor > 0"
+                @change="legalBasisChanged"
+                class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm disabled:bg-neutral-100"
+              >
+                <option v-for="basis in deductionLegalBases" :key="basis" :value="basis">{{ t(`payroll.deductions.legal_basis.${basis}`) }}</option>
+              </select>
+              <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t(statutory ? 'payroll.deductions.legal_basis_hint_statutory' : 'payroll.deductions.legal_basis_hint_agreement') }}</span>
+            </label>
+            <label class="text-xs font-medium text-neutral-600">
               {{ t('payroll.deductions.kind') }}
               <select v-model="form.deduction_kind" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm">
-                <option v-for="kind in deductionAgreementKinds" :key="kind" :value="kind">{{ t(`payroll.deductions.kinds.${kind}`) }}</option>
+                <option v-for="kind in availableKinds" :key="kind" :value="kind">{{ t(`payroll.deductions.kinds.${kind}`) }}</option>
               </select>
             </label>
             <label class="text-xs font-medium text-neutral-600">
@@ -634,6 +753,11 @@ onMounted(load)
                 {{ t('payroll.deductions.remaining_limit', { value: detail.remaining_limit_minor === null ? '∞' : money(detail.remaining_limit_minor) }) }}
               </span>
             </label>
+            <label class="text-xs font-medium text-neutral-600">
+              {{ t('payroll.deductions.taken_over_czk') }}
+              <input v-model="form.taken_over_czk" inputmode="decimal" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" data-test="deduction-taken-over">
+              <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t('payroll.deductions.taken_over_hint') }}</span>
+            </label>
           </div>
         </fieldset>
 
@@ -648,10 +772,10 @@ onMounted(load)
               {{ t('payroll.deductions.valid_to') }}
               <DateInput v-model="form.valid_to" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
             </label>
-            <label class="text-xs font-medium text-neutral-600">
-              {{ t('payroll.deductions.delivered_on') }}
-              <DateInput v-model="form.delivered_on" :disabled="!!detail && detail.withheld_total_minor > 0" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm disabled:bg-neutral-100" />
-              <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t('payroll.deductions.delivered_on_hint') }}</span>
+            <label class="text-xs font-medium text-neutral-600" data-test="deduction-delivered-on">
+              {{ t(statutory ? 'payroll.deductions.started_on' : 'payroll.deductions.delivered_on') }}
+              <DateInput v-model="form.delivered_on" :required="statutory" :disabled="!!detail && detail.withheld_total_minor > 0" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm disabled:bg-neutral-100" />
+              <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t(statutory ? 'payroll.deductions.started_on_hint' : 'payroll.deductions.delivered_on_hint') }}</span>
             </label>
             <label class="text-xs font-medium text-neutral-600">
               {{ t('payroll.deductions.effective_from') }}
@@ -661,6 +785,29 @@ onMounted(load)
             <label v-if="creating" class="flex items-center gap-2 pt-5 text-sm text-neutral-700">
               <input v-model="form.activate_now" type="checkbox" class="rounded border-neutral-300 text-payroll-600">
               {{ t('payroll.deductions.activate_now') }}
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset v-if="!statutory" class="rounded-lg border border-neutral-200 bg-surface p-4" data-test="deduction-jmhz-section">
+          <legend class="px-1 text-sm font-medium text-neutral-800">{{ t('payroll.deductions.section_jmhz') }}</legend>
+          <p class="mb-3 text-xs text-neutral-500">{{ t('payroll.deductions.jmhz_hint') }}</p>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label class="text-xs font-medium text-neutral-600">
+              {{ t('payroll.deductions.jmhz_creditor') }}
+              <select v-model="form.jmhz_creditor" data-test="deduction-jmhz-creditor" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" @change="jmhzCreditorChanged">
+                <option value="">{{ t('payroll.deductions.jmhz_creditor_options.undecided') }}</option>
+                <option value="employer">{{ t('payroll.deductions.jmhz_creditor_options.employer') }}</option>
+                <option value="third_party">{{ t('payroll.deductions.jmhz_creditor_options.third_party') }}</option>
+              </select>
+            </label>
+            <label v-if="form.jmhz_creditor === 'employer'" class="text-xs font-medium text-neutral-600">
+              {{ t('payroll.deductions.jmhz_target') }}
+              <select v-model="form.jmhz_target" required data-test="deduction-jmhz-target" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm">
+                <option value="" disabled>{{ t('payroll.deductions.jmhz_target_select') }}</option>
+                <option v-for="target in deductionJmhzTargets" :key="target" :value="target">{{ t(`payroll.deductions.jmhz_targets.${target}`) }}</option>
+              </select>
+              <span v-if="form.jmhz_target" class="mt-1 block text-xs font-normal text-neutral-500">{{ t(`payroll.deductions.jmhz_target_hints.${form.jmhz_target}`) }}</span>
             </label>
           </div>
         </fieldset>
@@ -683,7 +830,7 @@ onMounted(load)
           {{ formError }}
         </p>
 
-        <div class="sticky bottom-0 -mx-4 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-neutral-50/95 px-4 py-3 sm:-mx-6 sm:px-6">
+        <div class="sticky bottom-[var(--app-footer-height,0px)] -mx-4 flex flex-wrap justify-end gap-2 border-t border-neutral-200 bg-neutral-50/95 px-4 py-3 sm:-mx-6 sm:px-6">
           <button type="button" :class="btnOutline('neutral')" @click="creating = false; expandedId = null; detail = null; formError = ''">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
             {{ t('common.cancel') }}
@@ -729,5 +876,6 @@ onMounted(load)
         </section>
       </div>
     </section>
+    </Teleport>
   </div>
 </template>

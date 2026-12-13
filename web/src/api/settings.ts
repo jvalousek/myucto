@@ -1,6 +1,8 @@
 import { api } from './client'
-import { appendStepUpProof } from './epoSubmissions'
+import { appendStepUpProof, stepUpProofBody } from './epoSubmissions'
 import type { EpoSigningCredential, EpoStepUpProof } from './epoSubmissions'
+import type { InvoiceRoundingMode } from './invoices'
+import type { EmailOversizedMessage } from './purchaseInvoiceSubmissions'
 
 /** Typy zpráv pro kopii dodavateli — zrcadlí RecipientResolver::TYPE_*. */
 export type SelfCopyType = 'documents' | 'reminders' | 'approvals'
@@ -40,10 +42,12 @@ export type AiAssistScope = 'bank_tx' | 'purchase_invoices'
 export interface AiAssistSettings {
   enabled: boolean
   scope: AiAssistScope[]
-  provider: 'anthropic' | 'azure_openai' | 'openai' | 'gemini'
+  provider: 'anthropic' | 'azure_openai' | 'openai' | 'gemini' | 'ollama'
   provider_label: string
   data_region: 'eu' | 'us'
   dpa_confirmed: Record<string, string | null>
+  /** Ollama na lokální/privátní adrese — DPA potvrzení není potřeba. */
+  dpa_exempt: boolean
   embedding_available: boolean
   knn_warm: {
     bank_transaction: boolean
@@ -109,19 +113,35 @@ export interface VatStatusState {
   suggest_s79?: VatStatusS79Suggest
 }
 
-/** Řádek historie zastoupení daňovým poradcem/advokátem (supplier_tax_representation_history). */
+/** Kód podepisující osoby podle číselníku EPO (zast_kod). */
+export type TaxRepresentationCode = '1' | '2' | '3' | '4a' | '4b' | '4c' | '5a' | '5b' | '6a' | '6b' | '7a' | '7b'
+
+/** Kódy přípustné podle typu zástupce (zrcadlí TaxRepresentationService::CODES_*). */
+export const TAX_REPRESENTATION_CODES: Record<'F' | 'P', TaxRepresentationCode[]> = {
+  F: ['4b', '4a', '1', '2', '3', '5a', '5b', '6a', '6b', '7b'],
+  P: ['4c', '4a', '1', '2', '3', '5a', '5b', '6a', '6b', '7a', '7b'],
+}
+
+/** Řádek historie zastoupení a podepisující osoby (supplier_tax_representation_history). */
 export interface TaxRepresentationHistoryEntry {
   id: number
   effective_from: string
   represented: boolean
-  /** F = fyzická osoba (daňový poradce/advokát), P = právnická osoba. Jen když represented. */
+  /** F = fyzická osoba, P = právnická osoba. Jen když represented. */
   type: 'F' | 'P' | null
+  code: TaxRepresentationCode | null
   first_name: string | null
   last_name: string | null
   company_name: string | null
   ico: string | null
   /** Evidenční číslo v seznamu KDP ČR / ČAK. */
   ev_number: string | null
+  /** Datum narození zástupce fyzické osoby bez evidenčního čísla. */
+  birth_date: string | null
+  /** Osoba podepisující za zástupce právnickou osobu (opr_*). */
+  signer_first_name: string | null
+  signer_last_name: string | null
+  signer_position: string | null
   power_of_attorney_granted_on: string | null
   note: string | null
 }
@@ -130,11 +150,16 @@ export interface TaxRepresentationSavePayload {
   effective_from: string
   represented: boolean
   type?: 'F' | 'P' | null
+  code?: TaxRepresentationCode | null
   first_name?: string | null
   last_name?: string | null
   company_name?: string | null
   ico?: string | null
   ev_number?: string | null
+  birth_date?: string | null
+  signer_first_name?: string | null
+  signer_last_name?: string | null
+  signer_position?: string | null
   power_of_attorney_granted_on?: string | null
   note?: string | null
 }
@@ -160,6 +185,34 @@ export interface VatRegistrationCheck {
   application_deadline_basis: 'statutory' | 'informative' | null
 }
 
+export type AccountingDecree = '500' | '501' | '502' | '503' | '504' | '325' | '410'
+
+export type AccountingFramework = 'cz_500' | 'cz_504'
+
+export interface AccountingFrameworkHistoryEntry {
+  id: number
+  effective_from: string
+  accounting_framework: AccountingFramework
+  created_at: string
+  created_by: number | null
+}
+
+/** Doporučení účetního rámce podle právní formy; rozhoduje výhradně server. */
+export interface AccountingProfileRecommendation {
+  entity_profile: 'nonprofit' | 'svj' | 'unknown'
+  accounting_framework: 'cz_504' | null
+  public_benefit_taxpayer: boolean | null
+}
+
+export interface AccountingFrameworkState {
+  id: number
+  readonly accounting_profile_recommendation?: AccountingProfileRecommendation
+  accounting_framework?: AccountingFramework
+  accounting_framework_history?: AccountingFrameworkHistoryEntry[]
+  tax_accounting_decree_effective?: AccountingDecree
+  tax_accounting_decree_is_derived?: boolean
+}
+
 export interface Supplier {
   id: number
   company_name: string
@@ -173,9 +226,15 @@ export interface Supplier {
   country_name_en?: string
   ic: string | null
   dic: string | null
+  legal_form?: string | null
+  readonly accounting_profile_recommendation?: AccountingProfileRecommendation
   is_vat_payer: boolean
   vat_status_effective_from?: string
   vat_status_history?: VatStatusHistoryEntry[]
+  accounting_framework?: AccountingFramework
+  accounting_framework_history?: AccountingFrameworkHistoryEntry[]
+  tax_accounting_decree_effective?: AccountingDecree
+  tax_accounting_decree_is_derived?: boolean
   /** Identifikovaná osoba (§ 6g–6l ZDPH, issue #94) — neplátce v tuzemsku
    *  s přeshraničními povinnostmi. Nelze kombinovat s is_vat_payer. */
   is_identified: boolean
@@ -191,18 +250,49 @@ export interface Supplier {
   default_payment_due_unit: 'days' | 'month'
   /** Výchozí režim cen u nových faktur (false = bez DPH, true = ceny s DPH). */
   default_prices_include_vat: boolean
+  /** Výchozí zaokrouhlení nových faktur (migrace 2031). */
+  default_rounding_mode?: InvoiceRoundingMode
+  /**
+   * Výchozí poznámka pod položkami na nově zakládaných dokladech (#79, migrace 1855).
+   * Vypnuto + prázdné texty = dnešní chování. Text se drží podle JAZYKA dokladu,
+   * ne podle měny; vyhodnocuje ho `pages/invoices/invoiceDefaultNote.ts`.
+   */
+  default_note_below_items_enabled: boolean
+  default_note_below_items_cs: string | null
+  default_note_below_items_en: string | null
   default_hourly_rate: number
   auto_send_reminders: boolean
   reminder_days_after_due: number
   auto_generate_recurring: boolean
   embed_isdoc: boolean
+  public_isdoc_enabled: boolean
+  email_attach_isdoc: boolean
   /** Přidat SPAYD DT se splatností do QR vystavených dokladů. */
   invoice_qr_include_due_date: boolean
   /** Přidat SPAYD DT se splatností do QR přijatých dokladů. */
   purchase_invoice_qr_include_due_date: boolean
   proforma_payment_document: 'final_on_full_payment' | 'always_tax_document' | 'manual'
-  logo_path: string | null
-  signature_path: string | null
+  /**
+   * Vyúčtování s výsledkem k vyplacení (migrace 1937): faktura smí skončit zápornou
+   * částkou k úhradě, pokud má aspoň jeden kladný řádek. Zapíná i vratky dobropisů
+   * v platebních příkazech a výplatu v hotovosti.
+   */
+  allow_refund_invoices: boolean
+  /** Vydaný dobropis k nezaplacené faktuře se při vystavení hned započte i v podvojném účetnictví (migrace 2410), výchozí vypnuto. */
+  credit_note_auto_offset: boolean
+  /** Výkazy práce (rozpracované koncepty) na úvodní stránce, výchozí zapnuto. */
+  dashboard_work_reports: boolean
+  /** Interní štítky na fakturách a šablonách pravidelné fakturace (migrace 2349), výchozí vypnuto. */
+  tags_enabled: boolean
+  /**
+   * Datum přijetí u importovaných přijatých dokladů (migrace 1848). 'issue_date' =
+   * datum z dokladu (vystavení, jinak DUZP) — výchozí; 'import_date' = den importu.
+   * Platí pro všechny formáty importu, ne jen AI extrakci.
+   */
+  purchase_import_received_at: 'issue_date' | 'import_date'
+  /** Interní cesty; server je posílá jen s `settings.branding` (zápis). UI čte `has_email_logo`. */
+  logo_path?: string | null
+  signature_path?: string | null
   pohoda_account_code: string | null
   pohoda_centre_code: string | null
   pohoda_activity_code: string | null
@@ -215,14 +305,29 @@ export interface Supplier {
   invoice_number_format: string | null
   proforma_number_format: string | null
   credit_note_number_format: string | null
+  /** Řada zjednodušených daňových dokladů (migrace 2037); null = řada faktur.
+   *  `undefined` = starší backend bez pole. */
+  simplified_number_format?: string | null
+  /** Výchozí „netisknout odběratele" na novém zjednodušeném dokladu (migrace 2037). */
+  simplified_hide_customer_default?: boolean
   // Šablona interního čísla přijaté faktury (migrace 0095). null = vestavěný
   // default '{PP}{YY}{MM}{CCC}'. {PP} = daňový prefix (PF/PN/KU/KN/NU/NN).
   purchase_invoice_number_format: string | null
+  // Číslování přijatých dokladů (migrace 2001): jedna řada, nebo řada podle typu dokladu.
+  // Šablony typů platí jen v režimu by_kind, null = vestavěná výchozí šablona typu.
+  purchase_invoice_numbering?: 'shared' | 'by_kind'
+  purchase_receipt_number_format?: string | null
+  purchase_credit_note_number_format?: string | null
+  purchase_advance_number_format?: string | null
+  purchase_tax_document_number_format?: string | null
+  /** Datum pro měsíc a rok čísla přijatých dokladů i přečíslování (migrace 2336). */
+  purchase_numbering_date_basis?: 'issue' | 'received' | 'tax'
   invoice_number_period: 'year' | 'month' | 'none'
   // Per-supplier email branding (migrace 0016)
   email_branding_enabled: boolean
   email_accent_color: string  // #RRGGBB
   pdf_logo_show_name: boolean // vedle loga v PDF zobrazit i název firmy (migrace 0058)
+  invoice_pdf_monochrome?: boolean // úsporná černobílá faktura (migrace 2033)
   branding_profiles_enabled: boolean
   has_email_logo?: boolean    // server flag (existence storage/supplier-logos/sup-{id}.png)
   // Děkovný e-mail za úhradu (issue #57)
@@ -230,6 +335,7 @@ export interface Supplier {
   payment_thanks_auto_send: boolean
   payment_thanks_default_checked: boolean
   payment_thanks_attach_paid_pdf: boolean
+  payment_thanks_max_age_days: number // 0 = bez omezení stáří platby (migrace 2073)
   // Kopie odchozích e-mailů dodavateli (migrace 0102). Klíč chybí / objekt null
   // = typ jede dle cfg fallbacku (cfg_self_copy_fallback níže).
   self_copy?: Partial<Record<SelfCopyType, SelfCopyMode>> | null
@@ -242,6 +348,8 @@ export interface Supplier {
   accounting_enabled?: boolean
   // „Vést mzdy" (migrace 1187) — výchozí opt-in modulu. Na licenci zatím nemá vliv.
   payroll_enabled?: boolean
+  /** Firma → Dimenze (migrace 1860) — opt-in analytického členění. */
+  dimensions_enabled?: boolean
   // Skladová evidence (Epic SKLAD, migrace 1022) — nezávislé na accounting_mode.
   // Smí přepínat i účetní (ne jen admin) — viz SettingsAction::$stockOnlyFields.
   stock_enabled?: boolean
@@ -250,10 +358,33 @@ export interface Supplier {
   stock_in_transit_from?: 'sent' | 'confirmed'
   /** Na PDF faktury doplnit u balení celkové množství v základní jednotce (issue #17). */
   invoice_pdf_show_base_qty?: boolean
+  /** Na PDF faktury tisknout řádek „Vystavil" (migrace 2032). */
+  invoice_pdf_show_issued_by?: boolean
+  /** Na PDF faktury rozepsat slevu z ceníkové ceny (Cena/j před slevou, Sleva, Cena/j po slevě). Výchozí vypnuto. */
+  work_report_display_options?: Partial<import('./invoices').WorkReportDisplayOptions> | null
+  invoice_pdf_show_line_discount?: boolean
+  /** Kompaktní řádky položek na PDF faktury (migrace 2199). Výchozí vypnuto. */
+  invoice_pdf_compact_items?: boolean
+  /** Kompaktní hlavička PDF faktury (migrace 2366). Výchozí vypnuto. */
+  invoice_pdf_compact_header?: boolean
+  /** Bankovní spojení v patičce PDF faktury, u součtu jen QR (migrace 2200). Výchozí vypnuto. */
+  invoice_pdf_bank_in_footer?: boolean
+  /** Bankovní spojení na všech dokladech bez ohledu na formu úhrady (migrace 2367). Výchozí vypnuto. */
+  invoice_pdf_bank_always?: boolean
+  /** Sloupec „Kód" s kódem položky v tabulce položek PDF faktury (migrace 2385). Výchozí vypnuto. */
+  invoice_pdf_show_item_code?: boolean
+  /** Plátce DPH netiskne u položek PDF faktury sloupec „S DPH" (migrace 2385). Výchozí vypnuto. */
+  invoice_pdf_hide_item_with_vat?: boolean
   // Auto-post hook (A2, migrace 1035) — auto-zaúčtování FV po vystavení / PF po přijetí;
   // účinek jen v režimu double_entry.
   auto_post_invoices?: boolean
   auto_post_purchases?: boolean
+  /** Automatické párování banky s ostatními pohledávkami a závazky (migrace 2239). */
+  auto_match_other_items?: boolean
+  /** Účet závazku pro účtenky / paragony (migrace 2204); null = závazek z předkontace (321). */
+  receipt_payable_account_code?: string | null
+  /** Účet závazku pro dodavatele z jiné země než firma (migrace 2353); null = předkontace. */
+  foreign_payable_account_code?: string | null
   // Tax settings pro EPO výkazy DPH/KH (migrace 0038, fáze 6)
   taxpayer_type?: 'fo' | 'po' | null
   vat_period?: 'monthly' | 'quarterly' | null
@@ -274,6 +405,8 @@ export interface Supplier {
   tax_entity_status?: 'normal' | 'liquidation' | 'insolvency' | 'transformation'
   tax_entity_status_date?: string | null
   tax_accounting_decree?: '500' | '501' | '502' | '503' | '504' | '325' | '410'
+  /** Měsíc začátku účetního roku (1 = kalendářní rok, 2–12 = hospodářský rok; migrace 2003). */
+  fiscal_year_start_month?: number
   tax_investment_incentive?: boolean
   tax_atad_cfc?: boolean
   tax_public_benefit?: boolean
@@ -294,15 +427,20 @@ export interface Supplier {
   // Doplňky pro DPH/KH XML VetaP (migrace 0043)
   street_number_pop?: string | null
   street_number_orient?: string | null
+  person_title?: string | null
   opr_jmeno?: string | null
   opr_prijmeni?: string | null
   opr_postaveni?: string | null
-  // Přehled OSVČ pro ČSSZ XML (Fáze 3)
+  // Přehled OSVČ pro ČSSZ XML (Fáze 3). Osobní identifikátory chodí jen s právem
+  // `settings.company.write`; bez něj klíče v odpovědi chybí.
   cssz_vsdp?: string | null
   cssz_ossz_code?: string | null
   health_insurance_number?: string | null
   // AI extrakční brána (Epic F7) — non-secret volby (secrety jen přes /ai/credentials).
-  ai_provider?: 'anthropic' | 'azure_openai' | 'openai' | 'gemini'
+  // Server je posílá jen s `settings.ai_provider`; stránka Integrace je čte z vlastního endpointu.
+  client_ai_extraction_enabled?: boolean
+  client_ai_extraction_monthly_limit?: number
+  ai_provider?: 'anthropic' | 'azure_openai' | 'openai' | 'gemini' | 'ollama'
   ai_data_region?: 'eu' | 'us'
   ai_eu_residency_required?: boolean
   // Globální cfg fallback (read-only) — UI ho ukáže jako placeholder
@@ -324,8 +462,31 @@ export interface PaymentQrSettings {
   purchase_invoice_qr_include_due_date: boolean
 }
 
+/** Typy dokladů, které mají supplier-wide počítadlo číselné řady. `simplified` = vlastní
+ *  řada zjednodušených daňových dokladů (jen s vyplněnou `simplified_number_format`). */
+export type InvoiceCounterType = 'invoice' | 'proforma' | 'credit_note' | 'simplified'
+
+/** Odpověď PUT /settings/supplier/invoice-counter. */
+export interface InvoiceCounterResult {
+  type: InvoiceCounterType
+  /** Číslo, které dostane PŘÍŠTÍ vystavený doklad. */
+  next_number: number
+  /** Uložená hodnota počítadla (= next_number - 1). */
+  counter: number
+  /** Období počítadla dle `invoice_number_period` ('2026' / '202601' / 'ALL'). */
+  period: string
+  /** Výsledné číslo vyrenderované SERVEREM — nedopočítávat v prohlížeči. */
+  preview: string
+  /** Osa, na které počítadlo reálně vzniklo (0 = řada dodavatele). */
+  client_id: number
+  revenue_category_id: number
+}
+
+/** Odpověď GET /settings/supplier/invoice-counter. */
+export type InvoiceCounterPeek = InvoiceCounterResult | { type: InvoiceCounterType; next_number: null }
+
 export interface NumberSeriesSide {
-  type: 'invoice' | 'proforma' | 'credit_note'
+  type: 'invoice' | 'proforma' | 'credit_note' | 'simplified'
   client_id: number | null
   client_name: string | null
   revenue_category_id: number | null
@@ -359,6 +520,18 @@ export interface BrandingProfile {
 }
 
 /** Úzký supplier-scoped výřez, který lze delegovat klientské roli. */
+export interface InvoiceDefaultsSettings {
+  id: number
+  default_currency: string
+  default_payment_due_days: number
+  default_payment_due_unit: 'days' | 'month'
+  default_hourly_rate: number
+  default_note_below_items_enabled: boolean
+  default_note_below_items_cs: string | null
+  default_note_below_items_en: string | null
+}
+export type InvoiceDefaultsPayload = Omit<InvoiceDefaultsSettings, 'id' | 'default_currency'>
+
 export interface OperationalBrandingSettings {
   id: number
   company_name: string
@@ -370,6 +543,17 @@ export interface OperationalBrandingSettings {
   email_branding_enabled: boolean
   email_accent_color: string
   pdf_logo_show_name: boolean
+  invoice_pdf_monochrome?: boolean
+  invoice_pdf_show_issued_by?: boolean
+  invoice_pdf_show_line_discount?: boolean
+  invoice_pdf_compact_items?: boolean
+  invoice_pdf_compact_header?: boolean
+  invoice_pdf_bank_in_footer?: boolean
+  invoice_pdf_bank_always?: boolean
+  invoice_pdf_show_item_code?: boolean
+  invoice_pdf_hide_item_with_vat?: boolean
+  invoice_pdf_show_base_qty?: boolean
+  work_report_display_options?: Partial<import('./invoices').WorkReportDisplayOptions> | null
   branding_profiles_enabled: boolean
   logo_path: string | null
   has_email_logo?: boolean
@@ -393,6 +577,8 @@ export interface CurrencyAccount {
   invoices_count?: number
 }
 
+export type ImapAuthMode = 'password' | 'microsoft365'
+
 export interface BankEmailImapSettings {
   id: number | null
   supplier_id: number
@@ -404,7 +590,16 @@ export interface BankEmailImapSettings {
   validate_cert: boolean
   require_email_auth: boolean
   allow_forwarded: boolean
+  ingest_notices: boolean
+  mark_seen_after_import: boolean
   ingest_pdf_invoices: boolean
+  ingest_pdf_statements: boolean
+  /** Výpisy, avíza a PDF doklady se rozdělují mezi všechny firmy vlastníka rozdělování. */
+  distribute_to_suppliers: boolean
+  distribute_user_id?: number | null
+  distribute_user_name?: string | null
+  /** Do kolika firem účet právě rozděluje (počet, jména se správci schránky neposílají). */
+  distribute_supplier_count?: number
   forwarded_from: string | null
   email_auth_serv_id: string | null
   username: string
@@ -420,9 +615,18 @@ export interface BankEmailImapSettings {
   retry_failed: boolean
   max_attempts: number
   has_password: boolean
+  auth_mode?: ImapAuthMode
+  oauth_tenant_id?: string | null
+  oauth_client_id?: string | null
+  has_oauth_client_secret?: boolean
   last_scan_at?: string | null
   last_scan_status?: 'ok' | 'error' | null
   last_scan_message?: string | null
+}
+
+export type BankEmailImapPayload = Partial<BankEmailImapSettings> & {
+  password?: string
+  oauth_client_secret?: string | null
 }
 
 export interface BankEmailProvider {
@@ -482,8 +686,21 @@ export interface BankEmailProcessedMessage {
   matched_invoice_id: number | null
   matched_purchase_invoice_id?: number | null
   matched_varsymbol?: string | null
+  /** Firma, do které avízo odešlo při rozdělování schránky (null = firma schránky). */
+  target_supplier_id?: number | null
+  target_supplier_name?: string | null
+  /** Odešlo do firmy, do které přihlášený uživatel nemá přístup; název se nepošle. */
+  target_hidden?: boolean
   error_message: string | null
   processed_at: string
+}
+
+export interface BankEmailMessagePreview {
+  sender: string | null
+  subject: string | null
+  message_date: string | null
+  text: string | null
+  truncated: boolean
 }
 
 /** Posouzená PDF příloha z e-mailu (i zamítnutá — drží se kvůli dohledatelnosti). */
@@ -498,8 +715,14 @@ export interface BankEmailAttachmentIngest {
   sha256: string
   size_bytes: number
   status: 'imported' | 'skipped_duplicate' | 'skipped_not_invoice' | 'rejected' | 'failed'
+    | 'imported_statement' | 'skipped_not_statement'
   reason: string | null
   submission_id: number | null
+  /** Firma, do které příloha odešla při rozdělování schránky (null = firma schránky). */
+  target_supplier_id?: number | null
+  target_supplier_name?: string | null
+  target_hidden?: boolean
+  bank_statement_id: number | null
   submission_status?: string | null
   purchase_invoice_id: number | null
   matched_by: string | null
@@ -515,6 +738,10 @@ export interface BankEmailOverview {
   messages: BankEmailProcessedMessage[]
   messages_total: number
   attachments?: BankEmailAttachmentIngest[]
+  /** Do kolika firem smí přihlášený uživatel z e-mailu zapisovat; pod 2 se rozdělování nenabízí. */
+  distribution_supplier_count?: number
+  oversized_messages?: EmailOversizedMessage[]
+  oversized_limit_mb?: number
 }
 
 export interface BankEmailMessagePage {
@@ -556,6 +783,8 @@ export interface Unit {
   is_default: boolean
   display_order: number
   items_count?: number
+  /** Desetinná místa množství (0 až 3), null = bez omezení. */
+  quantity_decimals?: number | null
 }
 
 export interface PdfSigningDiagnostics {
@@ -682,6 +911,10 @@ export interface EmailProfile {
   imap_validate_cert: boolean
   imap_username: string | null
   has_imap_password: boolean
+  imap_auth_mode?: ImapAuthMode
+  imap_oauth_tenant_id?: string | null
+  imap_oauth_client_id?: string | null
+  has_imap_oauth_client_secret?: boolean
   imap_folder: string | null
   imap_create_folder: boolean
   imap_mark_seen: boolean
@@ -730,6 +963,10 @@ export interface EmailProfilePayload {
   imap_validate_cert?: boolean
   imap_username?: string | null
   imap_password?: string | null
+  imap_auth_mode?: ImapAuthMode
+  imap_oauth_tenant_id?: string | null
+  imap_oauth_client_id?: string | null
+  imap_oauth_client_secret?: string | null
   imap_folder?: string | null
   imap_create_folder?: boolean
   imap_mark_seen?: boolean
@@ -781,6 +1018,22 @@ export interface EmailProfileTestResult {
  */
 export type CertificateVaultItem = EpoSigningCredential
 
+export interface CertificateVaultCompanyUsage {
+  supplier_id: number
+  name: string
+  epo: 'eligible' | 'invalid' | 'disabled'
+  payroll: {
+    environment: 'production' | 'test'
+    registration: 'missing' | 'matches' | 'mismatch' | 'unknown'
+  }[]
+  databox: {
+    environment: 'production' | 'test'
+    box_id: string
+    source: 'company' | 'shared'
+    operations: ('send' | 'receive' | 'receipts')[]
+  }[]
+}
+
 export interface CertificateVaultUploadPayload {
   file: File
   /** Prázdný label backend nahradí jménem souboru. */
@@ -788,6 +1041,39 @@ export interface CertificateVaultUploadPayload {
   /** Heslo k PFX/P12, ne heslo do aplikace. */
   password: string
   proof: EpoStepUpProof
+  /** Povolit certifikát i v dalších firmách; cílové firmy určuje server. */
+  shareWithOtherSuppliers?: boolean
+  /** Jen do firem, kde uživatel ještě nemá platný certifikát. */
+  shareOnlyWithoutValid?: boolean
+  /** Starý certifikát, který nový nahradí ve všech firmách (má přednost před sdílením). */
+  replaceCredentialId?: number | null
+}
+
+export type CertificateVaultSharingStatus =
+  | 'enabled'
+  | 'already_enabled'
+  | 'replaced'
+  | 'skipped_has_valid'
+  | 'skipped_no_permission'
+
+export interface CertificateVaultSharingResult {
+  supplier_id: number
+  name: string
+  status: CertificateVaultSharingStatus
+  /** Jen u náhrady: kolik míst firmy se přepojilo ze starého certifikátu. */
+  replaced?: { data_box: number; signing_profiles: number; payroll: number }
+}
+
+export type CertificateVaultUploadResult = CertificateVaultItem & {
+  supplier_sharing?: CertificateVaultSharingResult[]
+  /** Certifikát se uložil, ale náhrada starého neproběhla. */
+  supplier_sharing_error?: string
+}
+
+export interface CertificateVaultDeleteResult {
+  deleted: boolean
+  /** Volby certifikátu pro mzdová podání, které se se smazáním zrušily. */
+  payroll_selections_removed: { supplier_id: number; environment: 'production' | 'test' }[]
 }
 
 export type SigningCredentialPassphrasePolicy = 'encrypted_store' | 'passphrase_file' | 'prompt_on_use'
@@ -889,12 +1175,74 @@ export interface PdfSignatureOutputSettingsBatchResult {
   output_settings: PdfSignatureOutputSetting[]
 }
 
+export type TaxOfficeAccountKind = 'vat' | 'dppo' | 'dpfo' | 'employment' | 'withholding'
+
+export interface TaxOffice {
+  code: string
+  name: string
+  data_box: string | null
+  accounts: Partial<Record<TaxOfficeAccountKind, string>>
+}
+
+export interface TaxOfficeWorkplace {
+  code: string
+  name: string
+  office_code: string
+}
+
+export interface TaxOfficeCatalog {
+  offices: TaxOffice[]
+  workplaces: TaxOfficeWorkplace[]
+}
+
 export const settingsApi = {
   getSupplier: () => api.get<Supplier>('/settings/supplier').then(r => r.data),
+  taxOffices: () => api.get<TaxOfficeCatalog>('/settings/tax-offices').then(r => r.data),
   updateSupplier: (payload: Partial<Supplier>) => api.put<Supplier>('/settings/supplier', payload).then(r => r.data),
+  updateAccountingFramework: (id: number, framework: AccountingFramework, effectiveFrom: string) =>
+    api.put<Supplier>(`/suppliers/${id}`, {
+      accounting_framework: framework,
+      accounting_framework_effective_from: effectiveFrom,
+    }).then(r => r.data),
+  /**
+   * Nastaví počítadlo tak, aby PŘÍŠTÍ doklad daného typu dostal číslo `nextNumber` —
+   * navázání na rozjetou řadu při přechodu z jiného software. Ukládá se mimo
+   * `updateSupplier()`, je to samostatný endpoint. `date` určuje, do kterého období se
+   * počítadlo zapíše (default dnes).
+   *
+   * Scope: bez `clientId` i `revenueCategoryId` jde o řadu dodavatele, s jedním z nich
+   * o vlastní řadu klienta, resp. kategorie tržby. Obě naráz backend odmítá a osa musí
+   * mít vlastní šablonu — u zděděné je řada společná s dodavatelem.
+   */
+  setInvoiceCounter: (
+    type: InvoiceCounterType,
+    nextNumber: number,
+    date?: string,
+    clientId = 0,
+    revenueCategoryId = 0,
+  ) =>
+    api.put<InvoiceCounterResult>('/settings/supplier/invoice-counter', {
+      type,
+      next_number: nextNumber,
+      ...(date ? { date } : {}),
+      ...(clientId ? { client_id: clientId } : {}),
+      ...(revenueCategoryId ? { revenue_category_id: revenueCategoryId } : {}),
+    }).then(r => r.data),
+  /** Číslo, které dostane PŘÍŠTÍ vystavený doklad řady (bez zápisu). `next_number: null` = řada bez čítače. */
+  getInvoiceCounter: (type: InvoiceCounterType, clientId = 0, revenueCategoryId = 0) =>
+    api.get<InvoiceCounterPeek>('/settings/supplier/invoice-counter', {
+      params: {
+        type,
+        ...(clientId ? { client_id: clientId } : {}),
+        ...(revenueCategoryId ? { revenue_category_id: revenueCategoryId } : {}),
+      },
+    }).then(r => r.data),
+  getClientInvoiceDefaults: () => api.get<InvoiceDefaultsSettings>('/settings/client/invoice-defaults').then(r => r.data),
+  updateClientInvoiceDefaults: (payload: InvoiceDefaultsPayload, supplierId: number) =>
+    api.put<InvoiceDefaultsSettings>('/settings/client/invoice-defaults', payload, { headers: { 'X-Supplier-Id': String(supplierId) } }).then(r => r.data),
   getClientBranding: () => api.get<OperationalBrandingSettings>('/settings/client/branding').then(r => r.data),
-  updateClientBranding: (payload: Partial<OperationalBrandingSettings>) =>
-    api.put<OperationalBrandingSettings>('/settings/client/branding', payload).then(r => r.data),
+  updateClientBranding: (payload: Partial<OperationalBrandingSettings>, supplierId?: number) =>
+    api.put<OperationalBrandingSettings>('/settings/client/branding', payload, supplierId ? { headers: { 'X-Supplier-Id': String(supplierId) } } : undefined).then(r => r.data),
   getClientPaymentQrSettings: () =>
     api.get<PaymentQrSettings>('/settings/client/payment-qr').then(r => r.data),
   updateClientPaymentQrSettings: (payload: PaymentQrSettings) =>
@@ -932,19 +1280,19 @@ export const settingsApi = {
 
   getBankEmailOverview: () =>
     api.get<BankEmailOverview>('/settings/bank-email-notices').then(r => r.data),
-  updateBankEmailImap: (payload: Partial<BankEmailImapSettings> & { password?: string }) =>
+  updateBankEmailImap: (payload: BankEmailImapPayload) =>
     api.put<BankEmailImapSettings>('/settings/bank-email-notices/imap', payload).then(r => r.data),
   testBankEmailImap: () =>
     api.post<{ ok: boolean; message: string; folders?: string[] }>('/settings/bank-email-notices/imap/test', {}).then(r => r.data),
-  createBankEmailImapAccount: (payload: Partial<BankEmailImapSettings> & { password?: string }) =>
+  createBankEmailImapAccount: (payload: BankEmailImapPayload) =>
     api.post<BankEmailImapSettings>('/settings/bank-email-notices/imap-accounts', payload).then(r => r.data),
-  updateBankEmailImapAccount: (id: number, payload: Partial<BankEmailImapSettings> & { password?: string }) =>
+  updateBankEmailImapAccount: (id: number, payload: BankEmailImapPayload) =>
     api.put<BankEmailImapSettings>(`/settings/bank-email-notices/imap-accounts/${id}`, payload).then(r => r.data),
   deleteBankEmailImapAccount: (id: number) =>
     api.delete<{ deleted: boolean }>(`/settings/bank-email-notices/imap-accounts/${id}`).then(r => r.data),
   testBankEmailImapAccount: (id: number) =>
     api.post<{ ok: boolean; message: string; folders?: string[] }>(`/settings/bank-email-notices/imap-accounts/${id}/test`, {}).then(r => r.data),
-  browseBankEmailImapFolders: (payload: Partial<BankEmailImapSettings> & { password?: string }, id?: number | null) =>
+  browseBankEmailImapFolders: (payload: BankEmailImapPayload, id?: number | null) =>
     api.post<{ ok: boolean; message: string; folders?: string[] }>(
       id ? `/settings/bank-email-notices/imap-accounts/${id}/folders` : '/settings/bank-email-notices/imap-accounts/folders',
       payload,
@@ -966,8 +1314,12 @@ export const settingsApi = {
     api.post<Record<string, any>>('/settings/bank-email-notices/scan', limit ? { limit } : {}).then(r => r.data),
   listBankEmailMessages: (page = 1) =>
     api.get<BankEmailMessagePage>('/settings/bank-email-notices/messages', { params: { page } }).then(r => r.data),
+  getBankEmailMessagePreview: (id: number, signal?: AbortSignal) =>
+    api.get<BankEmailMessagePreview>(`/settings/bank-email-notices/messages/${id}/preview`, { signal }).then(r => r.data),
   deleteBankEmailMessage: (id: number) =>
     api.delete<{ deleted: boolean }>(`/settings/bank-email-notices/messages/${id}`).then(r => r.data),
+  dismissBankEmailOversized: (id: number) =>
+    api.post<{ dismissed: boolean }>(`/settings/bank-email-notices/oversized/${id}/dismiss`, {}).then(r => r.data),
 
   listVatRates:   () => api.get<VatRate[]>('/settings/vat-rates').then(r => r.data),
   createVatRate:  (p: Partial<VatRate>) => api.post('/settings/vat-rates', p).then(r => r.data),
@@ -1051,36 +1403,60 @@ export const settingsApi = {
     api.get<PdfSigningDiagnostics>('/settings/pdf-signing/diagnostics').then(r => r.data),
   listCertificates: () =>
     api.get<{ items: CertificateVaultItem[] }>('/settings/certificates').then(r => r.data.items),
+  getCertificateUsage: (credentialId: number) =>
+    api.get<{ companies: CertificateVaultCompanyUsage[] }>(`/settings/certificates/${credentialId}/usage`).then(r => r.data.companies),
   uploadCertificate: (payload: CertificateVaultUploadPayload) => {
     const data = new FormData()
     data.append('file', payload.file, payload.file.name)
     data.append('label', payload.label)
-    data.append('password', payload.password)
+    data.append('pfx_password', payload.password)
     appendStepUpProof(data, payload.proof)
-    return api.post<CertificateVaultItem>('/settings/certificates', data, {
+    if (payload.replaceCredentialId) {
+      data.append('replace_credential_id', String(payload.replaceCredentialId))
+    } else if (payload.shareWithOtherSuppliers) {
+      data.append('share_with_other_suppliers', '1')
+      data.append('share_only_without_valid', payload.shareOnlyWithoutValid ? '1' : '0')
+    }
+    return api.post<CertificateVaultUploadResult>('/settings/certificates', data, {
       headers: { 'Content-Type': 'multipart/form-data' },
     }).then(r => r.data)
   },
+  deleteCertificate: (id: number, proof: EpoStepUpProof) =>
+    api.delete<CertificateVaultDeleteResult>(`/settings/certificates/${id}`, {
+      data: stepUpProofBody(proof),
+    }).then(r => r.data),
+  shareCertificateWithOtherSuppliers: (
+    id: number,
+    onlyWithoutValid: boolean,
+    proof: EpoStepUpProof,
+    replaceCredentialId: number | null = null,
+  ) =>
+    api.post<{ supplier_sharing: CertificateVaultSharingResult[] }>(`/settings/certificates/${id}/share`, {
+      share_only_without_valid: onlyWithoutValid,
+      ...(replaceCredentialId ? { replace_credential_id: replaceCredentialId } : {}),
+      ...stepUpProofBody(proof),
+    }).then(r => r.data.supplier_sharing),
   getSigningSettings: () =>
     api.get<SigningSettings>('/settings/signing').then(r => r.data),
   updateSigningSettings: (payload: Pick<SigningSettings, 'accountant_profiles_enabled'>) =>
     api.put<SigningSettings>('/settings/signing', payload).then(r => r.data),
-  listSigningProfiles: () =>
-    api.get<SigningProfile[]>('/settings/signing/profiles').then(r => r.data),
-  createSigningProfile: (payload: SigningProfilePayload) =>
-    api.post<SigningProfile>('/settings/signing/profiles', payload).then(r => r.data),
-  updateSigningProfile: (id: number, payload: Partial<SigningProfilePayload>) =>
-    api.put<SigningProfile>(`/settings/signing/profiles/${id}`, payload).then(r => r.data),
-  deleteSigningProfile: (id: number) =>
-    api.delete<{ deleted: boolean }>(`/settings/signing/profiles/${id}`).then(r => r.data),
-  getSigningProfileCredential: (id: number) =>
-    api.get<SigningProfileCredentialMeta>(`/settings/signing/profiles/${id}/credentials/certificate`).then(r => r.data),
+  listSigningProfiles: (clientScoped = false) =>
+    api.get<SigningProfile[]>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles`).then(r => r.data),
+  createSigningProfile: (payload: SigningProfilePayload, clientScoped = false) =>
+    api.post<SigningProfile>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles`, payload).then(r => r.data),
+  updateSigningProfile: (id: number, payload: Partial<SigningProfilePayload>, clientScoped = false) =>
+    api.put<SigningProfile>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}`, payload).then(r => r.data),
+  deleteSigningProfile: (id: number, clientScoped = false) =>
+    api.delete<{ deleted: boolean }>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}`).then(r => r.data),
+  getSigningProfileCredential: (id: number, clientScoped = false) =>
+    api.get<SigningProfileCredentialMeta>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}/credentials/certificate`).then(r => r.data),
   uploadSigningProfileCredential: (
     id: number,
     file: File,
     password: string,
     passphrasePolicy: SigningCredentialPassphrasePolicy,
     passphraseProfileId: string | null,
+    clientScoped = false,
   ) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -1088,7 +1464,7 @@ export const settingsApi = {
     fd.append('passphrase_policy', passphrasePolicy)
     if (passphraseProfileId) fd.append('passphrase_profile_id', passphraseProfileId)
     return api.post<SigningProfileCredentialMeta>(
-      `/settings/signing/profiles/${id}/credentials/certificate`,
+      `/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}/credentials/certificate`,
       fd,
       { headers: { 'Content-Type': 'multipart/form-data' } },
     ).then(r => r.data)
@@ -1096,36 +1472,36 @@ export const settingsApi = {
   updateSigningProfileCredentialPassphrase: (
     id: number,
     payload: SigningProfileCredentialPassphrasePayload,
+    clientScoped = false,
   ) =>
     api.put<SigningProfileCredentialMeta>(
-      `/settings/signing/profiles/${id}/credentials/certificate`,
+      `/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}/credentials/certificate`,
       payload,
     ).then(r => r.data),
-  deleteSigningProfileCredential: (id: number) =>
-    api.delete<SigningProfileCredentialMeta>(`/settings/signing/profiles/${id}/credentials/certificate`).then(r => r.data),
+  deleteSigningProfileCredential: (id: number, clientScoped = false) =>
+    api.delete<SigningProfileCredentialMeta>(`/settings/${clientScoped ? 'client/' : ''}signing/profiles/${id}/credentials/certificate`).then(r => r.data),
   listPersonalSigningCertificates: () =>
     api.get<EpoSigningCredential[]>('/settings/signing/personal-certificates').then(r => r.data),
   linkPersonalSigningCertificate: (
     profileId: number,
     credentialId: number,
-    password: string,
-    totpCode: string,
+    /** Stejný step-up jako u trezoru: passkey proof, nebo heslo (+ TOTP). */
+    proof: EpoStepUpProof,
   ) => api.put<SigningProfileCredentialMeta>(
     `/settings/signing/profiles/${profileId}/credentials/personal-vault`,
     {
       credential_id: credentialId,
-      password,
-      totp_code: totpCode || undefined,
+      ...stepUpProofBody(proof),
     },
   ).then(r => r.data),
-  getPdfSigningSettings: () =>
-    api.get<PdfSignatureSettings>('/settings/pdf-signing').then(r => r.data),
-  testPdfSigning: (outputType: string) =>
-    api.post<PdfSignatureTestResult>('/settings/pdf-signing/test', { output_type: outputType }).then(r => r.data),
-  updatePdfSignatureOutputSetting: (outputType: string, payload: PdfSignatureOutputSettingPayload) =>
-    api.put<PdfSignatureOutputSetting>(`/settings/pdf-signing/output-settings/${outputType}`, payload).then(r => r.data),
-  updatePdfSignatureOutputSettings: (settings: Array<PdfSignatureOutputSettingPayload & { output_type: string }>) =>
-    api.put<PdfSignatureOutputSettingsBatchResult>('/settings/pdf-signing/output-settings', { settings }).then(r => r.data),
+  getPdfSigningSettings: (clientScoped = false) =>
+    api.get<PdfSignatureSettings>(`/settings/${clientScoped ? 'client/' : ''}pdf-signing`).then(r => r.data),
+  testPdfSigning: (outputType: string, clientScoped = false) =>
+    api.post<PdfSignatureTestResult>(`/settings/${clientScoped ? 'client/' : ''}pdf-signing/test`, { output_type: outputType }).then(r => r.data),
+  updatePdfSignatureOutputSetting: (outputType: string, payload: PdfSignatureOutputSettingPayload, clientScoped = false) =>
+    api.put<PdfSignatureOutputSetting>(`/settings/${clientScoped ? 'client/' : ''}pdf-signing/output-settings/${outputType}`, payload).then(r => r.data),
+  updatePdfSignatureOutputSettings: (settings: Array<PdfSignatureOutputSettingPayload & { output_type: string }>, clientScoped = false) =>
+    api.put<PdfSignatureOutputSettingsBatchResult>(`/settings/${clientScoped ? 'client/' : ''}pdf-signing/output-settings`, { settings }).then(r => r.data),
   getPdfSigningUserDefaults: () =>
     api.get<PdfSignatureUserDefaults>('/settings/pdf-signing/user-defaults').then(r => r.data),
   updatePdfSigningUserDefault: (outputType: string, profileId: number | null) =>

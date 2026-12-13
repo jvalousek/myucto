@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use PDO;
 use PDOException;
@@ -16,10 +17,33 @@ final class PayrollStatutoryAccumulatorRepository
     /** Velikost dávky pro množinové načtení nad zmrazenou sadou osob. */
     private const CHUNK_SIZE = 500;
 
-    /** @var array<string,list<string>> */
-    private const VALUE_FIELDS = [
+    /**
+     * Sada hodnot podle druhu kumulace — JEDINÝ zdroj pravdy o tom, co kumulace
+     * nese. Veřejná proto, že z ní odvozuje sloupce měsíčního rozpisu
+     * {@see \MyInvoice\Service\Payroll\PayrollOpeningBalanceService::monthColumns()};
+     * kdyby si je držel vlastní seznam, nové pole by se do počátečních stavů
+     * nedostalo a roční úhrn by tiše chyběl.
+     *
+     * @var array<string,list<string>>
+     */
+    public const VALUE_FIELDS = [
         'social_insurance' => [
             'assessment_base_minor_units',
+        ],
+        /*
+         * Zdravotní pojištění nemá roční strop ani roční slevu, takže z téhle
+         * kumulace nic nevstupuje zpátky do měsíčního výpočtu — nese roční úhrn
+         * pro rekonciliaci a přehledy pojišťoven. Základ je ten VYKÁZANÝ
+         * (`ppz_assessment_base_minor_units`), protože při dopočtu do minima se
+         * pojišťovně hlásí minimum, ne skutečný příjem. Celkové pojistné se
+         * neukládá: je to vždy součet obou stran a druhá kopie téhož čísla se
+         * umí rozejít.
+         */
+        'health_insurance' => [
+            'assessment_base_minor_units',
+            'employee_contribution_minor_units',
+            'employer_contribution_minor_units',
+            'minimum_top_up_minor_units',
         ],
         'income_tax' => [
             'completed_months',
@@ -251,15 +275,31 @@ final class PayrollStatutoryAccumulatorRepository
                     $calculationKind,
                     true,
                 );
+                // Osoba, kterou opravná revize přidala (zapomenutý nebo
+                // dodatečně zadaný zaměstnanec), za období ještě žádný
+                // příspěvek nemá. Její příspěvek je první, nic nenahrazuje.
+                // Má-li osoba za období příspěvek z jiné revize, oprava na něj
+                // navázat musí, jinak by se období započetlo dvakrát.
                 if ($previous === null
+                    && !$this->hasPeriodEntry(
+                        $supplierId,
+                        $employeeId,
+                        $year,
+                        $periodStart,
+                        $calculationKind,
+                    )
+                ) {
+                    $replacesEntryId = null;
+                } elseif ($previous === null
                     || $previous['period_start'] !== $periodStart
                     || $this->hasEntrySuccessor($supplierId, $previous['id'])
                 ) {
                     throw new \DomainException(
                         'Opravná revize nenavazuje na aktuální zákonný výsledek období.',
                     );
+                } else {
+                    $replacesEntryId = $previous['id'];
                 }
-                $replacesEntryId = $previous['id'];
             }
 
             $recordHash = hash('sha256', CanonicalJson::encode([
@@ -622,6 +662,50 @@ final class PayrollStatutoryAccumulatorRepository
     }
 
     /**
+     * Počáteční stav smí pokrývat jen měsíce PŘED počítaným obdobím.
+     *
+     * Převod z předchozího programu zapisuje počáteční stav za měsíce před
+     * prvním mzdovým obdobím. Když firma první období posune zpět (rozpracovaný
+     * měsíc má přepočítat MyÚčto), zůstane v počátečním stavu i měsíc, který
+     * teď počítá běh, a započetl by se do kumulace dvakrát. Pozná se to podle
+     * rozpisu měsíců v dokladu počátečního stavu a u daně i podle počtu
+     * uzavřených měsíců, který před měsícem M nemůže přesáhnout M − 1.
+     *
+     * @param array<string,mixed> $opening
+     */
+    private static function assertOpeningPrecedesPeriod(
+        array $opening,
+        string $periodStart,
+        string $calculationKind,
+    ): void {
+        $month = (int) substr($periodStart, 5, 2);
+        $covered = [];
+        $months = $opening['evidence']['months'] ?? [];
+        foreach (is_array($months) ? $months : [] as $row) {
+            if (is_array($row) && is_int($row['month'] ?? null) && $row['month'] >= $month) {
+                $covered[] = $row['month'];
+            }
+        }
+        $completed = $calculationKind === 'income_tax'
+            ? (int) ($opening['values']['completed_months'] ?? 0)
+            : 0;
+        if ($covered === [] && $completed <= $month - 1) {
+            return;
+        }
+        sort($covered);
+        $through = $covered === [] ? $completed : max($covered);
+
+        throw new PayrollStatutoryAccumulatorUnavailableException(sprintf(
+            'Počáteční stav kumulací pokrývá měsíce až do %d., ale MyÚčto počítá už %d. měsíc, '
+            . 'takže by se započetl dvakrát. Opravte počáteční stav na kartě pracovního vztahu '
+            . 'tak, aby končil %d. měsícem, nebo zopakujte převod z předchozího programu.',
+            $through,
+            $month,
+            $month - 1,
+        ));
+    }
+
+    /**
      * Sečte kumulaci a zapečetí ji otiskem.
      *
      * Sdílené jádro dotazované i dávkové cesty — kdyby existovalo dvakrát, mohly
@@ -642,6 +726,9 @@ final class PayrollStatutoryAccumulatorRepository
         array $entries,
         bool $wholeYear = false,
     ): array {
+        if (!$wholeYear) {
+            self::assertOpeningPrecedesPeriod($opening, $periodStart, $calculationKind);
+        }
         $totals = $opening['values'];
         foreach ($entries as $entry) {
             foreach ($entry['values'] as $field => $value) {
@@ -1005,23 +1092,231 @@ final class PayrollStatutoryAccumulatorRepository
     }
 
     /**
-     * Má zaměstnanec za daný rok schválený zákonný výsledek?
+     * Aktuální (nenahrazené) počáteční stavy CELÉ firmy za rok, podle osob.
      *
-     * Řádek kumulace vzniká JEN schválením revize, takže je to nejlevnější
-     * a nejpřesnější doklad o tom, že se z počátečního stavu už počítalo.
-     * Po něm ho měnit nelze — přepsal by se základ hotového výpočtu.
+     * Totéž „aktuální" jako {@see openingBalance()} — nenahrazený článek
+     * řetězu oprav —, jen dávkově. Čte z toho převzatou část roku vyúčtování
+     * daně, kontrola úplnosti převzetí i kontrola shody s převzatými mzdami,
+     * takže vidí PŘESNĚ ta čísla, ze kterých počítá roční zúčtování
+     * ({@see stateForYear()}) a potvrzení o zdanitelných příjmech.
+     *
+     * @return array<int,array<string,mixed>> employee_id => opening
      */
-    public function hasApprovedResult(int $supplierId, int $employeeId, int $year): bool
+    public function currentOpeningsForSupplier(
+        int $supplierId,
+        int $year,
+        string $calculationKind,
+    ): array {
+        if ($supplierId <= 0 || $year < 2000 || $year > 2200) {
+            throw new \InvalidArgumentException(
+                'Firma nebo rok zákonné kumulace nejsou platné.',
+            );
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT opening.*
+               FROM payroll_statutory_accumulator_openings opening
+              WHERE opening.supplier_id = ?
+                AND opening.tax_year = ?
+                AND opening.calculation_kind = ?
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM payroll_statutory_accumulator_openings successor
+                   WHERE successor.supplier_id = opening.supplier_id
+                     AND successor.replaces_opening_id = opening.id
+                )
+              ORDER BY opening.employee_id, opening.id'
+        );
+        $stmt->execute([$supplierId, $year, $calculationKind]);
+        $openings = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $openings[(int) $row['employee_id']] ??= $this->castOpening($row);
+        }
+
+        return $openings;
+    }
+
+    /**
+     * Osoby, které mají za rok aktuální (nenahrazený) počáteční stav aspoň
+     * jednoho z uvedených druhů kumulace. Dávková obdoba {@see openingBalance()}.
+     *
+     * @param list<string> $calculationKinds
+     * @param list<int> $employeeIds
+     * @return list<int>
+     */
+    public function employeesWithCurrentOpening(
+        int $supplierId,
+        int $year,
+        array $calculationKinds,
+        array $employeeIds,
+    ): array {
+        $found = [];
+        if ($calculationKinds === []) {
+            return [];
+        }
+        $kinds = implode(', ', array_fill(0, count($calculationKinds), '?'));
+        foreach (array_chunk(array_values(array_unique($employeeIds)), 500) as $chunk) {
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT DISTINCT opening.employee_id
+                   FROM payroll_statutory_accumulator_openings opening
+                  WHERE opening.supplier_id = ?
+                    AND opening.tax_year = ?
+                    AND opening.calculation_kind IN (' . $kinds . ')
+                    AND opening.employee_id IN (' . implode(', ', array_fill(0, count($chunk), '?')) . ')
+                    AND NOT EXISTS (
+                      SELECT 1
+                        FROM payroll_statutory_accumulator_openings successor
+                       WHERE successor.supplier_id = opening.supplier_id
+                         AND successor.replaces_opening_id = opening.id
+                    )'
+            );
+            $stmt->execute([$supplierId, $year, ...$calculationKinds, ...$chunk]);
+            foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $employeeId) {
+                $found[] = (int) $employeeId;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Období roku, za která už zaměstnanec má schválený zákonný výsledek.
+     *
+     * Není to zámek — je to seznam měsíců, které se počítaly NAD tehdejším
+     * počátečním stavem. Když se stav opraví, tyhle měsíce se samy
+     * nepřepočítají a uživatel to musí vidět.
+     *
+     * @return list<string> období ve tvaru `YYYY-MM`, od nejstaršího
+     */
+    public function approvedPeriods(int $supplierId, int $employeeId, int $year): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT 1
+            'SELECT DISTINCT period_start
                FROM payroll_statutory_accumulator_entries
               WHERE supplier_id = ? AND employee_id = ? AND tax_year = ?
-              LIMIT 1'
+              ORDER BY period_start'
         );
         $stmt->execute([$supplierId, $employeeId, $year]);
 
-        return $stmt->fetchColumn() !== false;
+        return array_map(
+            static fn (mixed $value): string => substr((string) $value, 0, 7),
+            $stmt->fetchAll(PDO::FETCH_COLUMN),
+        );
+    }
+
+    /**
+     * Doklad o tom, že se z počátečního stavu roku už stalo něco nevratného.
+     *
+     * Schválený mzdový běh sám o sobě počáteční stav NEZAMYKÁ. U firmy, která
+     * přešla na MyÚčto v průběhu roku, se převzatá čísla dolaďují a chyba
+     * nalezená v listopadu musí jít opravit — zámek na prvním schváleném běhu
+     * to znemožnil hned v prvním měsíci. Zamyká se až to, co ven skutečně
+     * odešlo:
+     *
+     *  - `submission` — podané hlášení (produkční prostředí, `submitted_at`)
+     *    postavené nad revizí běhu, ve kterém ta OSOBA byla. Vazba přes
+     *    `source_revision_id` je to, co dělá zámek per-osoba a per-období:
+     *    registrace a jiná podání, do kterých roční kumulace nevstupuje,
+     *    počáteční stav nezamykají.
+     *  - `annual_document` — vydaný roční doklad osoby (potvrzení o
+     *    zdanitelných příjmech, mzdový list, výsledek ročního zúčtování).
+     *    Je to neměnný snapshot CELÉHO roku včetně převzatých měsíců.
+     *  - `year_closed` — uzavřený mzdový rok.
+     *
+     * @return array{kind:string,reference:string}|null
+     */
+    public function openingLock(int $supplierId, int $employeeId, int $year): ?array
+    {
+        $from = sprintf('%04d-01-01', $year);
+        $to = sprintf('%04d-12-31', $year);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT run.period_start
+               FROM payroll_submissions submission
+               JOIN payroll_run_revisions revision
+                 ON revision.supplier_id = submission.supplier_id
+                AND revision.id = submission.source_revision_id
+               JOIN payroll_runs run
+                 ON run.supplier_id = revision.supplier_id
+                AND run.id = revision.run_id
+               JOIN payroll_run_persons person
+                 ON person.supplier_id = revision.supplier_id
+                AND person.revision_id = revision.id
+                AND person.employee_id = ?
+              WHERE submission.supplier_id = ?
+                AND submission.environment = 'production'
+                AND submission.submitted_at IS NOT NULL
+                AND submission.status <> 'cancelled_in_time'
+                AND run.period_start BETWEEN ? AND ?
+              ORDER BY run.period_start, submission.id
+              LIMIT 1"
+        );
+        $stmt->execute([$employeeId, $supplierId, $from, $to]);
+        $period = $stmt->fetchColumn();
+        if (is_string($period) && $period !== '') {
+            return ['kind' => 'submission', 'reference' => substr($period, 0, 7)];
+        }
+        // Měsíční hlášení vazbu na revizi nenese, běh zná jeho povinnost
+        // (`payroll_run:<id>:…`). Bez toho by zámek po podání JMHZ nezabral.
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT obligation.period_start
+               FROM payroll_obligations obligation
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = obligation.supplier_id
+                AND submission.environment = obligation.environment
+                AND submission.obligation_id = obligation.id
+               JOIN payroll_runs run
+                 ON run.supplier_id = obligation.supplier_id
+                AND run.id = CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(obligation.subject_reference, ':', 2), ':', -1) AS UNSIGNED)
+               JOIN payroll_run_revisions revision
+                 ON revision.supplier_id = run.supplier_id
+                AND revision.run_id = run.id
+                AND revision.revision_no = run.current_revision_no
+               JOIN payroll_run_persons person
+                 ON person.supplier_id = revision.supplier_id
+                AND person.revision_id = revision.id
+                AND person.employee_id = ?
+              WHERE obligation.supplier_id = ?
+                AND obligation.environment = 'production'
+                AND obligation.agenda_code = 'JMHZ25'
+                AND obligation.subject_type = 'payroll_run'
+                AND obligation.period_start BETWEEN ? AND ?
+                AND submission.submitted_at IS NOT NULL
+                AND submission.status <> 'cancelled_in_time'
+              ORDER BY obligation.period_start, submission.id
+              LIMIT 1"
+        );
+        $stmt->execute([$employeeId, $supplierId, $from, $to]);
+        $period = $stmt->fetchColumn();
+        if (is_string($period) && $period !== '') {
+            return ['kind' => 'submission', 'reference' => substr($period, 0, 7)];
+        }
+
+        if ($this->db->hasTable('payroll_annual_document_revisions')) {
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT purpose
+                   FROM payroll_annual_document_revisions
+                  WHERE supplier_id = ? AND employee_id = ? AND tax_year = ?
+                  ORDER BY id
+                  LIMIT 1'
+            );
+            $stmt->execute([$supplierId, $employeeId, $year]);
+            $purpose = $stmt->fetchColumn();
+            if (is_string($purpose) && $purpose !== '') {
+                return ['kind' => 'annual_document', 'reference' => $purpose];
+            }
+        }
+
+        if ($this->db->hasTable('payroll_year_closures')) {
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT status FROM payroll_year_closures
+                  WHERE supplier_id = ? AND calendar_year = ?'
+            );
+            $stmt->execute([$supplierId, $year]);
+            if ($stmt->fetchColumn() === 'closed') {
+                return ['kind' => 'year_closed', 'reference' => (string) $year];
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1126,6 +1421,35 @@ final class PayrollStatutoryAccumulatorRepository
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return is_array($row) ? $this->castEntry($row) : null;
+    }
+
+    private function hasPeriodEntry(
+        int $supplierId,
+        int $employeeId,
+        int $year,
+        string $periodStart,
+        string $calculationKind,
+    ): bool {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM payroll_statutory_accumulator_entries
+              WHERE supplier_id = ?
+                AND employee_id = ?
+                AND tax_year = ?
+                AND period_start = ?
+                AND calculation_kind = ?
+              LIMIT 1
+              FOR UPDATE'
+        );
+        $stmt->execute([
+            $supplierId,
+            $employeeId,
+            $year,
+            $periodStart,
+            $calculationKind,
+        ]);
+
+        return $stmt->fetchColumn() !== false;
     }
 
     private function hasEntrySuccessor(int $supplierId, int $entryId): bool
@@ -1253,6 +1577,9 @@ final class PayrollStatutoryAccumulatorRepository
             }
             return $result;
         } catch (\Throwable $e) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                throw $e;
+            }
             if ($nested) {
                 $pdo->exec('ROLLBACK TO SAVEPOINT ' . self::SAVEPOINT);
                 $pdo->exec('RELEASE SAVEPOINT ' . self::SAVEPOINT);

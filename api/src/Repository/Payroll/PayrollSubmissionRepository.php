@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Payroll\PayrollYearCloseGuard;
 use MyInvoice\Service\Payroll\Submission\PayrollAgendaGroupCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
+use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService;
+use MyInvoice\Service\Payroll\Submission\PayrollSubmissionStateMachine;
 use PDO;
 
 final class PayrollSubmissionRepository
@@ -125,6 +129,9 @@ final class PayrollSubmissionRepository
 
             return $result;
         } catch (\Throwable $exception) {
+            if (TransactionFailure::rollbackIfAborted($pdo, $exception)) {
+                throw $exception;
+            }
             if ($ownsTransaction) {
                 $pdo->rollBack();
             } elseif ($savepoint !== null) {
@@ -157,8 +164,8 @@ final class PayrollSubmissionRepository
      *   id:int,environment:string,agenda_code:string,subject_type:string,
      *   subject_reference:string,period_start:string,period_end:string,
      *   obligation_kind:string,preferred_channel:string,status:string,
-     *   row_version:int,agenda_group:string,
-     *   earliest_submission_on:string,due_on:string,
+     *   row_version:int,source_event_type:string,source_event_reference:string,
+     *   agenda_group:string,earliest_submission_on:string,due_on:string,
      *   calendar_basis:string,latest_submission:?array{
      *     id:int,status:string,submission_kind:string,channel:string,
      *     submitted_at:?string,decided_at:?string
@@ -199,6 +206,8 @@ final class PayrollSubmissionRepository
                     obligation.period_end, obligation.obligation_kind,
                     obligation.preferred_channel, obligation.status,
                     obligation.row_version,
+                    obligation.source_event_type,
+                    obligation.source_event_reference,
                     ' . self::agendaGroupSql() . ' AS agenda_group,
                     deadline.earliest_submission_on, deadline.due_on,
                     deadline.calendar_basis,
@@ -238,6 +247,8 @@ final class PayrollSubmissionRepository
                 ),
                 'status' => self::string($row, 'status'),
                 'row_version' => self::integer($row, 'row_version'),
+                'source_event_type' => self::string($row, 'source_event_type'),
+                'source_event_reference' => self::string($row, 'source_event_reference'),
                 'agenda_group' => self::string($row, 'agenda_group'),
                 'earliest_submission_on' => self::string(
                     $row,
@@ -287,6 +298,46 @@ final class PayrollSubmissionRepository
      *   submission_status:?string
      * }>
      */
+    /**
+     * Nejstarší období (`RRRR-MM`) s nesplněnou řádnou povinností některé
+     * z daných agend v okně `[$fromPeriodStart, $toPeriodStart]`, jinak `null`.
+     * Slouží k volbě výchozího měsíce Měsíčního přehledu.
+     *
+     * @param list<string> $agendaCodes
+     */
+    public function oldestOpenRegularPeriod(
+        int $supplierId,
+        string $environment,
+        array $agendaCodes,
+        string $fromPeriodStart,
+        string $toPeriodStart,
+    ): ?string {
+        if ($agendaCodes === []) {
+            return null;
+        }
+        $placeholders = implode(', ', array_fill(0, count($agendaCodes), '?'));
+        $statement = $this->db->pdo()->prepare(
+            'SELECT MIN(period_start)
+               FROM payroll_obligations
+              WHERE supplier_id = ?
+                AND environment = ?
+                AND obligation_kind = "regular"
+                AND status NOT IN ("fulfilled", "cancelled")
+                AND agenda_code IN (' . $placeholders . ')
+                AND period_start BETWEEN ? AND ?',
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            ...$agendaCodes,
+            $fromPeriodStart,
+            $toPeriodStart,
+        ]);
+        $value = $statement->fetchColumn();
+
+        return is_string($value) && $value !== '' ? substr($value, 0, 7) : null;
+    }
+
     public function overviewSummaryRows(
         int $supplierId,
         string $environment,
@@ -295,7 +346,7 @@ final class PayrollSubmissionRepository
         ?string $agendaGroup = null,
     ): array {
         $statement = $this->db->pdo()->prepare(
-            'SELECT obligation.status,
+            'SELECT obligation.status, obligation.agenda_code, obligation.subject_reference,
                     deadline.earliest_submission_on, deadline.due_on,
                     latest_submission.status AS submission_status'
             . self::OVERVIEW_FROM
@@ -314,6 +365,8 @@ final class PayrollSubmissionRepository
             $row = self::associativeRow($row, 'souhrn mzdových podání');
             $rows[] = [
                 'status' => self::string($row, 'status'),
+                'agenda_code' => self::string($row, 'agenda_code'),
+                'subject_reference' => self::string($row, 'subject_reference'),
                 'earliest_submission_on' => self::string(
                     $row,
                     'earliest_submission_on',
@@ -452,6 +505,45 @@ final class PayrollSubmissionRepository
             'status' => self::string($row, 'status'),
             'period_start' => self::string($row, 'period_start'),
         ];
+    }
+
+    /**
+     * Řádná povinnost období, ke které ještě NIKDY nevzniklo podání.
+     *
+     * Povinnost se eviduje dřív, než se podání zmrazí. Když zmrazení neprojde
+     * (katalog kontrol, datum), povinnost zůstane bez podání. Další příprava
+     * z opravené revize ji musí převzít: jako „druhé řádné hlášení" by ji
+     * pojistka období odmítla, ačkoli se nic nepodalo.
+     */
+    public function findUnfiledRegularObligationId(
+        int $supplierId,
+        string $environment,
+        string $agendaCode,
+        string $subjectReference,
+        string $periodStart,
+    ): ?int {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT obligation.id
+               FROM payroll_obligations obligation
+              WHERE obligation.supplier_id = ?
+                AND obligation.environment = ?
+                AND obligation.agenda_code = ?
+                AND obligation.subject_reference = ?
+                AND obligation.regular_period_scope_on = ?
+                AND obligation.status = "open"
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM payroll_submissions submission
+                     WHERE submission.supplier_id = obligation.supplier_id
+                       AND submission.obligation_id = obligation.id
+                )
+              ORDER BY obligation.id
+              LIMIT 1',
+        );
+        $statement->execute([$supplierId, $environment, $agendaCode, $subjectReference, $periodStart]);
+        $id = $statement->fetchColumn();
+
+        return $id === false ? null : (int) $id;
     }
 
     /**
@@ -907,6 +999,64 @@ final class PayrollSubmissionRepository
     }
 
     /**
+     * Všechna řádná i opravná podání jedné povinnosti v daných stavech, bez
+     * zámku a od nejstaršího. Čtecí protějšek
+     * {@see self::latestSubmissionForScopeForUpdate()}: co pojišťovně odešlo,
+     * nese i dřívější podání, ne jen poslední oprava.
+     *
+     * @param list<string> $statuses
+     * @return list<int>
+     */
+    public function submissionIdsForScope(
+        int $supplierId,
+        string $environment,
+        string $agendaCode,
+        string $subjectType,
+        string $subjectReference,
+        string $periodStart,
+        string $periodEnd,
+        array $statuses,
+    ): array {
+        if ($statuses === []) {
+            return [];
+        }
+        $placeholders = implode(',', array_fill(0, count($statuses), '?'));
+        $statement = $this->db->pdo()->prepare(
+            'SELECT submission.id
+               FROM payroll_obligations obligation
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = obligation.supplier_id
+                AND submission.environment = obligation.environment
+                AND submission.obligation_id = obligation.id
+              WHERE obligation.supplier_id = ?
+                AND obligation.subject_type = ?
+                AND obligation.subject_reference = ?
+                AND obligation.environment = ?
+                AND obligation.agenda_code = ?
+                AND obligation.period_start = ?
+                AND obligation.period_end = ?
+                AND submission.submission_kind IN (\'regular\', \'correction\')
+                AND submission.status IN (' . $placeholders . ')
+              ORDER BY submission.id ASC',
+        );
+        $statement->execute([
+            $supplierId,
+            $subjectType,
+            $subjectReference,
+            $environment,
+            $agendaCode,
+            $periodStart,
+            $periodEnd,
+            ...$statuses,
+        ]);
+
+        return array_map(
+            static fn (mixed $id): int => (int) $id,
+            $statement->fetchAll(PDO::FETCH_COLUMN),
+        );
+    }
+
+    /**
      * @param list<string> $statuses
      * @return array{id:int,status:string,submission_kind:string}|null
      */
@@ -1110,6 +1260,52 @@ final class PayrollSubmissionRepository
         }
 
         return $rows;
+    }
+
+    /**
+     * @param list<string> $agendaCodes
+     * @return list<int> At most two roots are needed to distinguish a match from ambiguity.
+     */
+    public function vrepJmhzInboxChainRoots(
+        int $supplierId,
+        string $environment,
+        string $periodStart,
+        array $agendaCodes,
+        ?string $correlation,
+    ): array {
+        $placeholders = implode(', ', array_fill(0, count($agendaCodes), '?'));
+        $correlationFilter = $correlation === null ? '' : '
+                AND s.id IN (
+                    SELECT id FROM payroll_submissions
+                     WHERE supplier_id = ? AND environment = ?
+                       AND channel = "vrep_apep" AND correlation_reference = ? AND BINARY correlation_reference = ?
+                    UNION
+                    SELECT submission_id FROM payroll_submission_transport_attempts
+                     WHERE supplier_id = ? AND environment = ?
+                       AND channel = "vrep_apep" AND correlation_reference = ?
+                       AND BINARY correlation_reference = ?
+                       AND sent_at IS NOT NULL
+                )';
+        $statement = $this->db->pdo()->prepare(
+            'SELECT DISTINCT COALESCE(s.corrects_submission_id, s.id) AS root_id
+               FROM payroll_obligations o
+               JOIN payroll_submissions s
+                 ON s.supplier_id = o.supplier_id AND s.environment = o.environment
+                AND s.obligation_id = o.id
+              WHERE o.supplier_id = ? AND o.environment = ? AND o.period_start = ?
+                AND o.agenda_code IN (' . $placeholders . ')
+                AND s.channel = "vrep_apep" AND s.submitted_at IS NOT NULL
+                ' . $correlationFilter . '
+              LIMIT 2',
+        );
+        $parameters = [$supplierId, $environment, $periodStart, ...$agendaCodes];
+        if ($correlation !== null) {
+            array_push($parameters, $supplierId, $environment, $correlation, $correlation,
+                $supplierId, $environment, $correlation, $correlation);
+        }
+        $statement->execute($parameters);
+
+        return array_map('intval', $statement->fetchAll(PDO::FETCH_COLUMN));
     }
 
     public function insertSubmission(
@@ -1403,8 +1599,11 @@ final class PayrollSubmissionRepository
      * skutečně dostala, je artefakt odeslaného XML; dohledávat symbol jinde
      * (nastavení pracovišť) by mohlo tiše sáhnout po jiném.
      *
-     * Bere se NEJSTARŠÍ odchozí XML, protože to je ten dokument, který se
-     * zmrazil a odeslal.
+     * Bere se NEJNOVĚJŠÍ odchozí XML. Podání má běžně jediné; druhé vzniká jen
+     * znovuzmrazením po zamítnutí zpracováním (řádné podání dostává nový GUID,
+     * {@see \MyInvoice\Service\Payroll\Submission\Jmhz\JmhzRejectedSubmissionRefreezeService}),
+     * a odesílat, dotazovat se i navazovat opravu či storno se pak musí na TEN
+     * nový dokument. Původní zůstává v archivu jako doklad o prvním odeslání.
      */
     public function findOutboundXmlArtifactId(
         int $supplierId,
@@ -1472,6 +1671,223 @@ final class PayrollSubmissionRepository
         return $ids === [] ? null : (int) $ids[0];
     }
 
+    /**
+     * Dílčí balíky rozděleného hlášení (nad 1500 formulářů): pro každou
+     * součást s referencí `…:package:N` nejnovější odchozí XML, seřazené podle
+     * pořadí balíku. Prázdný seznam = podání se nedělí a platí
+     * {@see self::findOutboundXmlArtifactId()}.
+     *
+     * @return list<array{ordinal:int,part_id:int,artifact_id:int,artifact_sha256:string}>
+     */
+    public function listPackageOutboundXmlArtifacts(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+    ): array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT part.id AS part_id, part.part_reference,
+                    artifact.id AS artifact_id, artifact.artifact_sha256
+               FROM payroll_submission_parts part
+               JOIN payroll_submission_artifacts artifact
+                 ON artifact.supplier_id = part.supplier_id
+                AND artifact.environment = part.environment
+                AND artifact.submission_id = part.submission_id
+                AND artifact.part_id = part.id
+                AND artifact.artifact_kind = "outbound_xml"
+                AND artifact.direction = "outbound"
+              WHERE part.supplier_id = ?
+                AND part.environment = ?
+                AND part.submission_id = ?
+                AND part.part_reference LIKE "%:package:%"
+              ORDER BY part.id, artifact.id',
+        );
+        $statement->execute([$supplierId, $environment, $submissionId]);
+        $byPart = [];
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if (preg_match('/:package:(\d+)$/D', (string) $row['part_reference'], $match) !== 1) {
+                continue;
+            }
+            $byPart[(int) $row['part_id']] = [
+                'ordinal' => (int) $match[1],
+                'part_id' => (int) $row['part_id'],
+                'artifact_id' => (int) $row['artifact_id'],
+                'artifact_sha256' => (string) $row['artifact_sha256'],
+            ];
+        }
+        $packages = array_values($byPart);
+        usort($packages, static fn (array $left, array $right): int => $left['ordinal'] <=> $right['ordinal']);
+
+        return $packages;
+    }
+
+    /**
+     * Patří CorrelationID některému pokusu o odeslání TOHOTO podání? Dílčí
+     * balík rozděleného hlášení se odesílá zvlášť a má vlastní CorrelationID;
+     * na podání je zapsané jen CorrelationID prvního balíku. Ledger pokusů
+     * ho plní výhradně z potvrzení převzetí ČSSZ, takže vazbu protokolu na
+     * podání nese dál vlastní záznam aplikace, ne obsah protokolu.
+     */
+    public function transportAttemptHasCorrelation(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        string $correlationReference,
+    ): bool {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM payroll_submission_transport_attempts
+              WHERE supplier_id = ? AND environment = ? AND submission_id = ?
+                AND correlation_reference = ?
+              LIMIT 1',
+        );
+        $statement->execute([$supplierId, $environment, $submissionId, $correlationReference]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    /**
+     * Čeká podání v odchozí frontě datové schránky (nebo jí už odešlo)?
+     *
+     * Totéž zařazení, které ukazuje fronta podání
+     * ({@see PayrollSubmissionQueueRepository}); zrušená nebo selhaná položka
+     * nic neblokuje. Druhý kanál (VREP) se nesmí otevřít nad podáním, které
+     * už jde datovou schránkou — u ČSSZ by vzniklo dvakrát.
+     */
+    public function hasActiveIsdsOutbox(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+    ): bool {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT 1
+               FROM submission_outbox candidate
+               JOIN payroll_submission_artifacts queued_artifact
+                 ON queued_artifact.supplier_id = candidate.supplier_id
+                AND queued_artifact.environment = candidate.environment
+                AND queued_artifact.id = candidate.artifact_id
+                AND queued_artifact.submission_id = ?
+              WHERE candidate.supplier_id = ?
+                AND candidate.environment = ?
+                AND candidate.channel = "isds"
+                AND candidate.artifact_kind = "payroll_submission"
+                AND candidate.dispatch_state NOT IN ("failed", "cancelled")
+              LIMIT 1',
+        );
+        $statement->execute([$submissionId, $supplierId, $environment]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    /** @return list<int> */
+    public function cancelUnsentPreviousRunSubmissions(int $supplierId, int $runId, int $revisionId): array
+    {
+        return $this->transaction(function () use ($supplierId, $runId, $revisionId): array {
+            $this->lockSupplier($supplierId);
+            $agendas = ['JMHZ', ...JmhzSpecVersion::MONTHLY_AGENDA_CODES];
+            $agendaPlaceholders = implode(',', array_fill(0, count($agendas), '?'));
+            $statement = $this->db->pdo()->prepare(
+                'SELECT DISTINCT submission.id, submission.environment, submission.obligation_id,
+                        submission.status, submission.row_version, obligation.row_version AS obligation_row_version,
+                        approved.approved_at
+                   FROM payroll_run_revisions previous
+                   JOIN payroll_run_revisions approved
+                     ON approved.supplier_id = previous.supplier_id
+                    AND approved.run_id = previous.run_id
+                    AND approved.id = ? AND approved.status = "approved"
+                   JOIN payroll_runs run
+                     ON run.supplier_id = previous.supplier_id AND run.id = previous.run_id
+                   JOIN payroll_obligations obligation
+                     ON obligation.supplier_id = previous.supplier_id
+                    AND obligation.period_start = run.period_start
+                   JOIN payroll_submissions submission
+                     ON submission.supplier_id = obligation.supplier_id
+                    AND submission.environment = obligation.environment
+                    AND submission.obligation_id = obligation.id
+                   LEFT JOIN payroll_jmhz_preparation_snapshots preparation
+                     ON preparation.supplier_id = previous.supplier_id
+                    AND preparation.environment = submission.environment
+                    AND preparation.source_revision_id = previous.id
+                    AND obligation.source_event_reference = CONCAT("jmhz_preparation:", preparation.id)
+                  WHERE previous.supplier_id = ? AND previous.run_id = ?
+                    AND previous.revision_no < approved.revision_no
+                    AND submission.status IN ("draft", "validated", "prepared", "ready")
+                    AND (
+                        (obligation.agenda_code = ?
+                         AND (submission.source_revision_id = previous.id
+                              OR obligation.source_event_reference LIKE CONCAT("payroll_health_payment_overview:", previous.id, ":%")))
+                        OR (obligation.agenda_code IN (' . $agendaPlaceholders . ')
+                            AND (submission.source_revision_id = previous.id OR preparation.id IS NOT NULL))
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM payroll_submission_transport_attempts attempt
+                         WHERE attempt.supplier_id = submission.supplier_id
+                           AND attempt.environment = submission.environment
+                           AND attempt.submission_id = submission.id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM payroll_submission_artifacts artifact
+                        JOIN submission_outbox outbox
+                          ON outbox.supplier_id = artifact.supplier_id
+                         AND outbox.environment = artifact.environment AND outbox.artifact_id = artifact.id
+                         AND outbox.channel = "isds" AND outbox.artifact_kind = "payroll_submission"
+                         AND outbox.dispatch_state NOT IN ("failed", "cancelled")
+                         WHERE artifact.supplier_id = submission.supplier_id
+                           AND artifact.environment = submission.environment AND artifact.submission_id = submission.id
+                    )
+                  ORDER BY submission.id FOR UPDATE',
+            );
+            $statement->execute([$revisionId, $supplierId, $runId, HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW, ...$agendas]);
+            $submissions = $statement->fetchAll(PDO::FETCH_ASSOC);
+            $machine = new PayrollSubmissionStateMachine();
+            foreach ($submissions as $submission) {
+                $machine->assertTransition((string) $submission['status'], 'cancelled_in_time');
+                $this->updateSubmissionStatus(
+                    $supplierId, (int) $submission['id'], (int) $submission['row_version'],
+                    'cancelled_in_time', null, null, (string) $submission['approved_at'],
+                );
+                $this->updateObligationStatus(
+                    $supplierId, (string) $submission['environment'], (int) $submission['obligation_id'],
+                    (int) $submission['obligation_row_version'], 'cancelled',
+                );
+            }
+
+            return array_map(static fn (array $submission): int => (int) $submission['id'], $submissions);
+        });
+    }
+
+    /**
+     * Originál posledního ověřeného protokolu každé součásti podání.
+     *
+     * Vrací artefakt, ne `remote_status`: ten u protokolu dílčího balíku nese
+     * SLOŽENÝ stav celého podání v okamžiku importu (po prvním balíku
+     * „zpracovává se"), ne výsledek balíku. Skládat z něj stav znovu by
+     * podání nikdy nepustilo dál než do `processing`.
+     *
+     * @return array<int,int> id součásti → id artefaktu originálu protokolu
+     */
+    public function latestTrustedReceiptArtifactByPart(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+    ): array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT part_id, artifact_id
+               FROM payroll_submission_receipts
+              WHERE supplier_id = ? AND environment = ? AND submission_id = ?
+                AND part_id IS NOT NULL
+                AND verification_status = "trusted"
+                AND remote_status IS NOT NULL
+              ORDER BY id',
+        );
+        $statement->execute([$supplierId, $environment, $submissionId]);
+        $artifacts = [];
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $artifacts[(int) $row['part_id']] = (int) $row['artifact_id'];
+        }
+
+        return $artifacts;
+    }
+
     private function findOutboundArtifactId(
         int $supplierId,
         string $environment,
@@ -1489,7 +1905,7 @@ final class PayrollSubmissionRepository
                 AND submission_id = ?
                 AND artifact_kind = ?
                 AND direction = "outbound"
-              ORDER BY id
+              ORDER BY id DESC
               LIMIT 1',
         );
         $statement->execute([
@@ -1546,6 +1962,46 @@ final class PayrollSubmissionRepository
             'subject_reference' => (string) $row['subject_reference'],
             'period_start' => (string) $row['period_start'],
             'period_end' => (string) $row['period_end'],
+        ];
+    }
+
+    /**
+     * Na co se váže výsledek podání jednoho formuláře: reference jeho jediné
+     * součásti (`sickness:<případ>:<tiskopis>`, `ozuspoj:<záměr>:<druh>`)
+     * a okamžik odeslání (UTC). Podání bez součásti nebo s více součástmi
+     * vrací `null` — výsledek by se nedal jednoznačně přiřadit.
+     *
+     * @return array{status:string,submitted_at:?string,part_reference:string}|null
+     */
+    public function singlePartReceiptTarget(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+    ): ?array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT submission.status, submission.submitted_at,
+                    part.part_reference
+               FROM payroll_submissions submission
+               JOIN payroll_submission_parts part
+                 ON part.supplier_id = submission.supplier_id
+                AND part.environment = submission.environment
+                AND part.submission_id = submission.id
+              WHERE submission.supplier_id = ?
+                AND submission.environment = ?
+                AND submission.id = ?
+              LIMIT 2',
+        );
+        $statement->execute([$supplierId, $environment, $submissionId]);
+        $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        if (count($rows) !== 1 || !is_array($rows[0])) {
+            return null;
+        }
+        $row = $rows[0];
+
+        return [
+            'status' => (string) $row['status'],
+            'submitted_at' => $row['submitted_at'] === null ? null : (string) $row['submitted_at'],
+            'part_reference' => (string) $row['part_reference'],
         ];
     }
 
@@ -1706,6 +2162,47 @@ final class PayrollSubmissionRepository
      *   xsd_version:?string,catalog_version:?string,channel:string
      * }|null
      */
+    /**
+     * Údaje pro název souboru artefaktu ({@see \MyInvoice\Service\Payroll\Submission\PayrollSubmissionFilename}).
+     *
+     * @return array{agenda_code:string,period_start:string,subject_reference:string,submission_kind:string,part_id:?int,business_id:?string,mime_type:string}|null
+     */
+    public function artifactFilenameFacts(int $supplierId, int $artifactId): ?array
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT obligation.agenda_code, obligation.period_start,
+                    obligation.subject_reference, submission.submission_kind,
+                    artifact.part_id, artifact.mime_type, supplier.ic
+               FROM payroll_submission_artifacts artifact
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = artifact.supplier_id
+                AND submission.environment = artifact.environment
+                AND submission.id = artifact.submission_id
+               JOIN payroll_obligations obligation
+                 ON obligation.supplier_id = submission.supplier_id
+                AND obligation.environment = submission.environment
+                AND obligation.id = submission.obligation_id
+               JOIN supplier
+                 ON supplier.id = artifact.supplier_id
+              WHERE artifact.supplier_id = ? AND artifact.id = ?',
+        );
+        $statement->execute([$supplierId, $artifactId]);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+        if ($row === false || !is_array($row)) {
+            return null;
+        }
+
+        return [
+            'agenda_code' => (string) $row['agenda_code'],
+            'period_start' => (string) $row['period_start'],
+            'subject_reference' => (string) $row['subject_reference'],
+            'submission_kind' => (string) $row['submission_kind'],
+            'part_id' => $row['part_id'] === null ? null : (int) $row['part_id'],
+            'business_id' => $row['ic'] === null ? null : (string) $row['ic'],
+            'mime_type' => (string) $row['mime_type'],
+        ];
+    }
+
     public function findArtifact(int $supplierId, int $artifactId): ?array
     {
         $statement = $this->db->pdo()->prepare(
